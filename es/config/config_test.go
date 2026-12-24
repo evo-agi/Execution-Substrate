@@ -3,10 +3,14 @@ package config
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -136,7 +140,9 @@ func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 }
 
 func TestRetainedResultAuthIdentifierShapeAndBounds(t *testing.T) {
-	for _, id := range []string{"a", "test_store", "a1", "a-b", "a_b", strings.Repeat("a", 32)} {
+	for _, id := range []string{
+		"a", "z", "a0", "a9", "az", "test_store", "a1", "a-b", "a_b", strings.Repeat("a", 32),
+	} {
 		cfg := RetainedResultAuthConfig{StoreID: id, KeyID: id, KeyFile: "/tmp/external-auth/key"}
 		if err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results"); err != nil {
 			t.Fatalf("valid retained result identifier %q refused: %v", id, err)
@@ -151,10 +157,14 @@ func TestRetainedResultAuthIdentifierShapeAndBounds(t *testing.T) {
 		{"starts with punctuation above z", "{a"},
 		{"uppercase letter later", "aB"},
 		{"space", "a b"},
+		{"brace later", "a{b"},
+		{"colon later", "a:b"},
+		{"slash later", "a/b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := RetainedResultAuthConfig{StoreID: tc.id, KeyID: "test_key", KeyFile: "/tmp/external-auth/key"}
 			err := cfg.Validate("execution.retained_result_auth", "/tmp/stage", "/tmp/results")
+			t.Logf("retained result identifier %q error: %v", tc.id, err)
 			if err == nil || !strings.Contains(err.Error(), "retained_result_auth.store_id") || !strings.Contains(err.Error(), "canonical 1-32 byte identifier") {
 				t.Fatalf("Validate() = %v, want the store_id identifier refusal", err)
 			}
@@ -476,12 +486,14 @@ func TestWorkloadVaultAuthResolveUsesVaultRuntimeFields(t *testing.T) {
 	cfg := WorkloadVaultAuthConfig{
 		DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT,
 	}
+	caBundle := testWorkloadVaultCABundle(t)
 
 	plan, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
 		Address:     "https://vault.internal:8200",
 		AuthMount:   "jwt",
 		AuthRole:    "service_execution",
 		JWTAudience: "vault",
+		CABundlePEM: caBundle,
 	})
 	if err != nil {
 		t.Fatalf("expected workload vault auth plan to resolve, got %v", err)
@@ -490,25 +502,51 @@ func TestWorkloadVaultAuthResolveUsesVaultRuntimeFields(t *testing.T) {
 	if plan.Mode != WorkloadVaultAuthModeVaultIdentityJWT {
 		t.Fatalf("expected default auth mode to be preserved, got %q", plan.Mode)
 	}
-	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" || plan.JWTAudience != "vault" {
+	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" ||
+		plan.JWTAudience != "vault" || plan.CABundlePEM != strings.TrimSpace(caBundle) {
 		t.Fatalf("unexpected resolved plan: %+v", plan)
 	}
 }
 
 func TestWorkloadVaultAuthResolveNormalizesVaultRuntimeFields(t *testing.T) {
 	cfg := WorkloadVaultAuthConfig{DefaultMode: WorkloadVaultAuthModeVaultIdentityJWT}
+	caBundle := testWorkloadVaultCABundle(t)
 	plan, err := cfg.Resolve(runtimeconfig.WorkloadZoneVaultConfig{
 		Address:     " https://vault.internal:8200 ",
 		AuthMount:   " jwt ",
 		AuthRole:    " service_execution ",
 		JWTAudience: " vault ",
+		CABundlePEM: " \n" + caBundle + "\n ",
 	})
 	if err != nil {
 		t.Fatalf("padded vault runtime config refused: %v", err)
 	}
-	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" || plan.JWTAudience != "vault" {
+	if plan.Address != "https://vault.internal:8200" || plan.AuthMount != "jwt" || plan.AuthRole != "service_execution" ||
+		plan.JWTAudience != "vault" || plan.CABundlePEM != strings.TrimSpace(caBundle) {
 		t.Fatalf("resolved plan = %+v, want trimmed Vault fields", plan)
 	}
+}
+
+func testWorkloadVaultCABundle(t *testing.T) string {
+	t.Helper()
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate test CA key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test vault ca"},
+		NotBefore:             time.Unix(0, 0),
+		NotAfter:              time.Unix(3600, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, publicKey, privateKey)
+	if err != nil {
+		t.Fatalf("create test CA certificate: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
 func TestWorkloadVaultAuthPlanCarriesOnlyNonSecretVaultMetadata(t *testing.T) {
@@ -644,6 +682,7 @@ func TestConfigValidateChecksDependencySettings(t *testing.T) {
 				{"missing base URL", "base_url is required", func(d *DependencyConfig) { d.BaseURL = "" }},
 				{"plain http base URL", "base_url must be a valid absolute https URL", func(d *DependencyConfig) { d.BaseURL = "http://ars.internal:8443" }},
 				{"base URL without host", "base_url must be a valid absolute https URL", func(d *DependencyConfig) { d.BaseURL = "https://" }},
+				{"malformed base URL", "base_url must be a valid absolute https URL", func(d *DependencyConfig) { d.BaseURL = "https://registry.example/%zz" }},
 				{"missing server name", "server_name is required", func(d *DependencyConfig) { d.ServerName = "" }},
 				{"whitespace server name", "server_name is required", func(d *DependencyConfig) { d.ServerName = " \t" }},
 				{"missing client cert file", "client_cert_file is required", func(d *DependencyConfig) { d.ClientCertFile = "" }},
@@ -655,6 +694,7 @@ func TestConfigValidateChecksDependencySettings(t *testing.T) {
 					cfg := validTestConfig()
 					tc.edit(dependency.dep(&cfg))
 					err := cfg.Validate()
+					t.Logf("%s dependency error: %v", tc.name, err)
 					want := "dependencies." + dependency.name + "." + tc.want
 					if err == nil || !strings.Contains(err.Error(), want) {
 						t.Fatalf("Validate() = %v, want an error containing %q", err, want)
@@ -725,7 +765,9 @@ func TestConfiguredLiteralDenyPolicyLimitsArePinned(t *testing.T) {
 }
 
 func TestConfiguredLiteralDenyEntryIDRules(t *testing.T) {
-	for _, id := range []string{"marker", "A.b_c-9", strings.Repeat("a", 64)} {
+	for _, id := range []string{
+		"a", "z", "0", "9", "0a", "a0", "z9", "9z", "marker", "A.b_c-9", strings.Repeat("a", 64),
+	} {
 		policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
 		policy.Entries[0].ID = id
 		if err := policy.Validate("policy"); err != nil {
@@ -743,11 +785,17 @@ func TestConfiguredLiteralDenyEntryIDRules(t *testing.T) {
 		{"ends with hyphen", "marker-", "must start and end with an ASCII letter or digit"},
 		{"starts with dot", ".marker", "must start and end with an ASCII letter or digit"},
 		{"ends with underscore", "marker_", "must start and end with an ASCII letter or digit"},
+		{"brace later", "a{b", "may contain only ASCII letters, digits, dot, underscore, or hyphen"},
+		{"at sign later", "a@b", "may contain only ASCII letters, digits, dot, underscore, or hyphen"},
+		{"bracket later", "a[b", "may contain only ASCII letters, digits, dot, underscore, or hyphen"},
+		{"slash later", "a/b", "may contain only ASCII letters, digits, dot, underscore, or hyphen"},
+		{"colon later", "a:b", "may contain only ASCII letters, digits, dot, underscore, or hyphen"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := validConfiguredStaticScriptLiteralDenyPolicyConfig()
 			policy.Entries[0].ID = tc.id
 			err := policy.Validate("policy")
+			t.Logf("policy entry ID %q error: %v", tc.id, err)
 			if err == nil || !strings.Contains(err.Error(), "entries[0].id") || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Validate() = %v, want an entries[0].id error containing %q", err, tc.want)
 			}
@@ -897,15 +945,25 @@ func TestAdmissionPolicyConfigValidateRejectsEnforceWithoutEntries(t *testing.T)
 }
 
 func TestAdmissionPolicyConfigValidateRejectsInvalidMode(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Mode = ConfiguredStaticScriptLiteralDenyPolicyMode("audit")
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected invalid configured literal deny mode to fail validation")
-	}
-	if !strings.Contains(err.Error(), "mode") {
-		t.Fatalf("expected mode validation error, got %v", err)
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{"audit", "audit"},
+		{"leading space", " enforce"},
+		{"trailing space", "enforce "},
+		{"trailing newline", "enforce\n"},
+		{"disabled trailing space", "disabled "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+			cfg.Mode = ConfiguredStaticScriptLiteralDenyPolicyMode(tc.mode)
+			err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
+			t.Logf("invalid mode %q error: %v", tc.mode, err)
+			if err == nil || !strings.Contains(err.Error(), "mode") {
+				t.Fatalf("invalid mode %q error = %v, want a mode refusal", tc.mode, err)
+			}
+		})
 	}
 }
 
@@ -943,15 +1001,23 @@ func TestAdmissionPolicyConfigValidateRejectsDisabledWithInvalidEntries(t *testi
 }
 
 func TestAdmissionPolicyConfigValidateRejectsUnsupportedInputClass(t *testing.T) {
-	cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
-	cfg.Entries[0].InputClass = ConfiguredStaticScriptLiteralDenyInputClass("workspace_archive")
-
-	err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
-	if err == nil {
-		t.Fatalf("expected unsupported configured literal deny input class to fail validation")
-	}
-	if !strings.Contains(err.Error(), "entries[0].input_class") {
-		t.Fatalf("expected input class validation error, got %v", err)
+	for _, tc := range []struct {
+		name       string
+		inputClass string
+	}{
+		{"unsupported", "workspace_archive"},
+		{"leading space", " static_script_payload_text"},
+		{"trailing space", "static_script_payload_text "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfiguredStaticScriptLiteralDenyPolicyConfig()
+			cfg.Entries[0].InputClass = ConfiguredStaticScriptLiteralDenyInputClass(tc.inputClass)
+			err := cfg.Validate("admission_policy.configured_static_script_literal_deny")
+			t.Logf("input class %q error: %v", tc.inputClass, err)
+			if err == nil || !strings.Contains(err.Error(), "entries[0].input_class") {
+				t.Fatalf("input class %q error = %v, want an entries[0].input_class refusal", tc.inputClass, err)
+			}
+		})
 	}
 }
 
@@ -1739,7 +1805,10 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 		}
 	}
 	longServerName := strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63), strings.Repeat("c", 63), strings.Repeat("d", 61)}, ".")
-	for _, name := range []string{"server.global.nomad", "nomad1.example", "nomad-node.example", longServerName} {
+	for _, name := range []string{
+		"server.global.nomad", "nomad1.example", "nomad-node.example", longServerName,
+		"a", "z", "0", "9", "a0.z9", "0a.9z", "a-0.z-9",
+	} {
 		cfg := validSubmitTestConfig()
 		cfg.Nomad.ServerName = name
 		if err := cfg.Validate(); err != nil {
@@ -1777,16 +1846,30 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 		{"server name label starts with hyphen", func(c *NomadConfig) { c.ServerName = "-server.global.nomad" }, "nomad.server_name"},
 		{"server name label ends with hyphen", func(c *NomadConfig) { c.ServerName = "nomad-.example" }, "nomad.server_name"},
 		{"server name label too long", func(c *NomadConfig) { c.ServerName = strings.Repeat("a", 64) + ".example" }, "nomad.server_name"},
+		{"server name with brace", func(c *NomadConfig) { c.ServerName = "server{global.nomad" }, "nomad.server_name"},
+		{"server name with underscore", func(c *NomadConfig) { c.ServerName = "server_global.nomad" }, "nomad.server_name"},
+		{"server name with colon", func(c *NomadConfig) { c.ServerName = "server:global.nomad" }, "nomad.server_name"},
+		{"server name with slash", func(c *NomadConfig) { c.ServerName = "server/global.nomad" }, "nomad.server_name"},
+		{"server name with tilde", func(c *NomadConfig) { c.ServerName = "server~global.nomad" }, "nomad.server_name"},
+		{"server name with non-ASCII letter", func(c *NomadConfig) { c.ServerName = "server.global.nomäd" }, "nomad.server_name"},
 		{"server name too long", func(c *NomadConfig) {
 			c.ServerName = strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63), strings.Repeat("c", 63), strings.Repeat("d", 62)}, ".")
 		}, "nomad.server_name"},
 		{"no root CA file", func(c *NomadConfig) { c.RootCAFile = "" }, "nomad.root_ca_file"},
 		{"relative root CA file", func(c *NomadConfig) { c.RootCAFile = "tls/ca.pem" }, "nomad.root_ca_file"},
 		{"unclean root CA file", func(c *NomadConfig) { c.RootCAFile = "/etc/nomad.d/tls/../ca.pem" }, "nomad.root_ca_file"},
+		{"root CA file with trailing space", func(c *NomadConfig) { c.RootCAFile = "/etc/nomad.d/tls/ca.pem " }, "nomad.root_ca_file"},
+		{"root CA file with NUL", func(c *NomadConfig) { c.RootCAFile = "/etc/nomad.d/tls/ca.pem\x00" }, "nomad.root_ca_file"},
+		{"empty datacenter", func(c *NomadConfig) { c.Datacenter = "" }, "nomad.datacenter is required"},
+		{"space datacenter", func(c *NomadConfig) { c.Datacenter = " " }, "nomad.datacenter is required"},
+		{"zero timeout", func(c *NomadConfig) { c.TimeoutSeconds = 0 }, "nomad.timeout_seconds must be greater than 0"},
+		{"negative timeout", func(c *NomadConfig) { c.TimeoutSeconds = -1 }, "nomad.timeout_seconds must be greater than 0"},
 		{"no pin", func(c *NomadConfig) { c.ServerSPKISHA256 = "" }, "nomad.server_spki_sha256"},
 		{"short pin", func(c *NomadConfig) { c.ServerSPKISHA256 = testNomadServerSPKISHA256[:62] }, "nomad.server_spki_sha256"},
 		{"long pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.Repeat("a", 65) }, "nomad.server_spki_sha256"},
 		{"non-hex letter pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.Repeat("g", 64) }, "nomad.server_spki_sha256"},
+		{"dot pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.Repeat(".", 64) }, "nomad.server_spki_sha256"},
+		{"colon pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.Repeat(":", 64) }, "nomad.server_spki_sha256"},
 		{"upper-case pin", func(c *NomadConfig) { c.ServerSPKISHA256 = strings.ToUpper(testNomadServerSPKISHA256) }, "nomad.server_spki_sha256"},
 		{"pin with prefix", func(c *NomadConfig) { c.ServerSPKISHA256 = "sha256:" + testNomadServerSPKISHA256[7:] }, "nomad.server_spki_sha256"},
 	} {
@@ -1794,6 +1877,7 @@ func TestNomadConfigRequiresHTTPSOnLoopbackWithAPinnedServerKey(t *testing.T) {
 			cfg := validSubmitTestConfig()
 			test.edit(&cfg.Nomad)
 			err := cfg.Validate()
+			t.Logf("%s error: %v", test.name, err)
 			if err == nil || !strings.Contains(err.Error(), test.reason) {
 				t.Fatalf("configuration accepted or misreported: %v", err)
 			}

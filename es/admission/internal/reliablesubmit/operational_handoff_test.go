@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1507,6 +1508,32 @@ func TestOperationalEstablishRefusesUnregisteredKeys(t *testing.T) {
 	}
 	if claims := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5"); claims != 0 {
 		t.Fatalf("unregistered key establish stored %d claims", claims)
+	}
+}
+
+func TestOperationalEstablishRetiredAfterCommitIsReleaseFailed(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.sqliteStore()
+	reads := 0
+	store.a1ReadBeginAttempt = func(ctx context.Context, conn *sql.Conn) error {
+		reads++
+		if reads == 2 {
+			a1ReadRetireIndependently(t, store, f.keys)
+		}
+		return beginRead(ctx, conn)
+	}
+	t.Cleanup(func() { store.a1ReadBeginAttempt = nil })
+	raw := operationalFixturePayload(t, f.base, f.keys, f.root)
+	check := f.c.EstablishOperational(ctx, f.base.claim, f.base.plan, f.keys, raw, f.token)
+	t.Logf("retired-after-commit establish disposition=%d reason=%d reads=%d", check.Disposition(), check.Reason(), reads)
+	if check.Disposition() != OperationalAppliedReleaseFailed || reads != 2 {
+		t.Fatalf("retired-after-commit establish disposition=%d reason=%d reads=%d, want applied release failed after second read",
+			check.Disposition(), check.Reason(), reads)
+	}
+	loaded, err := store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil || loaded.codecVersion != durableClaimCodecVersionOperational {
+		t.Fatalf("retired-after-commit claim: codec=%d error=%v, want committed operational claim", loaded.codecVersion, err)
 	}
 }
 

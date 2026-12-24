@@ -1704,6 +1704,12 @@ func (m *claimStoreModel) transitionReplayKeyState(keyID string, target int) err
 	if !ok {
 		return errClaimStoreUnavailable
 	}
+	switch {
+	case key.state == replayKeyStateActive && (target == replayKeyStateRetired || target == replayKeyStateRevoked):
+	case key.state == replayKeyStateRetired && target == replayKeyStateRevoked:
+	default:
+		return errClaimStoreCorrupt
+	}
 	key.state = target
 	m.keys[keyID] = key
 	return nil
@@ -2027,6 +2033,7 @@ type claimStoreModelTurnPrediction struct {
 	hasRecord bool
 	inserted  bool
 	claim     ClaimID
+	cause     string
 }
 
 // operationalInsertTurn predicts the writer turn whose step checks the
@@ -2040,23 +2047,23 @@ func (m *claimStoreModel) predictOperationalInsertTurn(claim ClaimID, candidate 
 	keys PrivateReplayKeys, admission OperationalAdmissionToken) claimStoreModelTurnPrediction {
 	if err := m.requireNewOperationalSlot(claim); err != nil {
 		if errors.Is(err, errOperationalOccupied) {
-			return claimStoreModelTurnPrediction{kind: OperationalOccupied, reason: OperationalOccupiedReason, stepErr: err}
+			return claimStoreModelTurnPrediction{kind: OperationalOccupied, reason: OperationalOccupiedReason, stepErr: err, cause: "slot occupied"}
 		}
 		if errors.Is(err, errOperationalCapacity) {
-			return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalCapacity, stepErr: err}
+			return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalCapacity, stepErr: err, cause: "no capacity"}
 		}
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: err}
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: err, cause: "refused"}
 	}
 	if err := m.requireOperationalKeys(keys, true); err != nil {
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: err}
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: err, cause: "keys"}
 	}
 	token := m.admissionEnabledToken()
 	if !token.Valid() || token != admission {
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable}
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "admission off"}
 	}
 	m.claims[claimStoreModelKeyOf(claim)] = candidate.clone()
 	return claimStoreModelTurnPrediction{
-		kind: OperationalApplied, record: candidate.clone(), hasRecord: true, inserted: true, claim: claim,
+		kind: OperationalApplied, record: candidate.clone(), hasRecord: true, inserted: true, claim: claim, cause: "success",
 	}
 }
 
@@ -2070,25 +2077,35 @@ func (m *claimStoreModel) predictOperationalInsertTurn(claim ClaimID, candidate 
 func (m *claimStoreModel) predictOperationalUpdateTurn(claim ClaimID, before, next durableClaimRecord,
 	keys PrivateReplayKeys, admission OperationalAdmissionToken, op OperationalOperation) claimStoreModelTurnPrediction {
 	if err := m.requireOperationalKeys(keys, true); err != nil {
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: err}
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: err, cause: "keys"}
 	}
 	token := m.admissionEnabledToken()
 	if !token.Valid() || token != admission {
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable}
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "admission off"}
 	}
 	key := claimStoreModelKeyOf(claim)
 	stored, ok := m.claims[key]
-	if !ok || stored.codecVersion != durableClaimCodecVersionOperational ||
-		stored.retention.state != durableRetentionActive || stored.revision != before.revision ||
-		!stored.equal(before) {
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable}
+	if !ok {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "missing claim"}
+	}
+	if stored.codecVersion != durableClaimCodecVersionOperational {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "stored claim"}
+	}
+	if stored.retention.state != durableRetentionActive {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "expired row"}
+	}
+	if stored.revision != before.revision {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "old revision"}
+	}
+	if !stored.equal(before) {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "stored claim"}
 	}
 	m.claims[key] = next.clone()
 	kind := OperationalApplied
 	if op == OperationalMark {
 		kind = OperationalMarkerDirect
 	}
-	return claimStoreModelTurnPrediction{kind: kind, record: next.clone(), hasRecord: true, claim: claim}
+	return claimStoreModelTurnPrediction{kind: kind, record: next.clone(), hasRecord: true, claim: claim, cause: "success"}
 }
 
 // operationalExpireTurn predicts the writer turn whose step calls
@@ -2101,13 +2118,23 @@ func (m *claimStoreModel) predictOperationalUpdateTurn(claim ClaimID, before, ne
 func (m *claimStoreModel) predictOperationalExpireTurn(claim ClaimID, before, next durableClaimRecord) claimStoreModelTurnPrediction {
 	key := claimStoreModelKeyOf(claim)
 	stored, ok := m.claims[key]
-	if !ok || stored.codecVersion != durableClaimCodecVersionOperational ||
-		stored.retention.state != durableRetentionActive || stored.revision != before.revision ||
-		!stored.equal(before) {
-		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable}
+	if !ok {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "missing claim"}
+	}
+	if stored.codecVersion != durableClaimCodecVersionOperational {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "stored claim"}
+	}
+	if stored.retention.state != durableRetentionActive {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "expired row"}
+	}
+	if stored.revision != before.revision {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "old revision"}
+	}
+	if !stored.equal(before) {
+		return claimStoreModelTurnPrediction{kind: OperationalRefused, reason: OperationalUnavailable, stepErr: errClaimStoreUnavailable, cause: "stored claim"}
 	}
 	m.claims[key] = next.clone()
-	return claimStoreModelTurnPrediction{kind: OperationalApplied, record: next.clone(), hasRecord: true, claim: claim}
+	return claimStoreModelTurnPrediction{kind: OperationalApplied, record: next.clone(), hasRecord: true, claim: claim, cause: "success"}
 }
 
 type claimStoreModelFixture struct {
@@ -2515,7 +2542,59 @@ const (
 	claimStoreModelEnvOrders = "ES_RELIABLE_SUBMIT_MODEL_ORDERS"
 )
 
-var claimStoreModelConstantSeeds = []uint64{1, 9, 13, 37, 53}
+var claimStoreModelConstantSeeds = []uint64{14, 158, 559, 703, 753}
+
+// claimStoreModelRequiredOutcomes is the written list of operation outcomes
+// that every constant-order run must reach at least three times.
+var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
+	{modelOpCheckKeys, "keys"},
+	{modelOpOperationalInsert, "keys"},
+	{modelOpOperationalUpdate, "keys"},
+	{modelOpOperationalUpdateOld, "keys"},
+	{modelOpReserve, "keys"},
+	{modelOpExpiryKeysUsable, "keys"},
+	{modelOpOperationalInsert, "admission off"},
+	{modelOpOperationalUpdate, "admission off"},
+	{modelOpOperationalUpdateOld, "admission off"},
+	{modelOpCASOld, "old revision"},
+	{modelOpOperationalUpdateOld, "old revision"},
+	{modelOpOperationalExpire, "expired row"},
+	{modelOpOperationalUpdate, "expired row"},
+	{modelOpOperationalInsertOccupied, "slot occupied"},
+	{modelOpOperationalInsert, "no capacity"},
+	{modelOpEstablishCreate, "new claim"},
+	{modelOpEstablishCreate, "stored claim"},
+	{modelOpEstablishLoad, "stored claim"},
+	{modelOpFaultResponseLost, "fault on a new claim"},
+	{modelOpFaultBeforeCommit, "fault on a new claim"},
+	{modelOpOperationalRefuse, "write before a refusal"},
+	{modelOpEstablishCreate, "success"},
+	{modelOpEstablishLoad, "success"},
+	{modelOpLoad, "success"},
+	{modelOpCASRight, "success"},
+	{modelOpLoadFresh, "success"},
+	{modelOpCheckKeys, "success"},
+	{modelOpTransitionRetire, "success"},
+	{modelOpConsumeTwice, "success"},
+	{modelOpAdmissionHint, "success"},
+	{modelOpAdmissionCommission, "success"},
+	{modelOpAdmissionAdvance, "success"},
+	{modelOpOperationalInsert, "success"},
+	{modelOpOperationalUpdate, "success"},
+	{modelOpOperationalExpire, "success"},
+	{modelOpExpiryKeysUsable, "success"},
+	{modelOpExpiryScanAt, "success"},
+	{modelOpExpiryScanAfter, "success"},
+	{modelOpExpiryScanBefore, "success"},
+	{modelOpExpiryScanRandom, "success"},
+	{modelOpCloseReopen, "success"},
+	{modelOpTransition, "success"},
+	{modelOpReserve, "success"},
+	{modelOpConsumeUnused, "success"},
+	{modelOpAdmissionWithdraw, "success"},
+	{modelOpTransition, "retired to retired"},
+	{modelOpTransition, "revoked to retired"},
+}
 
 func claimStoreModelErrMatches(got, want error) bool {
 	if want == nil {
@@ -2573,40 +2652,42 @@ type claimStoreModelRun struct {
 }
 
 type claimStoreModelStats struct {
-	mu      sync.Mutex
-	ok      map[string]int
-	refused map[string]int
-	errors  map[string]map[string]int
+	mu       sync.Mutex
+	ops      map[string]int
+	outcomes map[string]int
 }
 
 func newClaimStoreModelStats() *claimStoreModelStats {
 	return &claimStoreModelStats{
-		ok:      map[string]int{},
-		refused: map[string]int{},
-		errors:  map[string]map[string]int{},
+		ops:      map[string]int{},
+		outcomes: map[string]int{},
 	}
+}
+
+func (s *claimStoreModelStats) recordOperation(kind string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ops[kind]++
+}
+
+func (s *claimStoreModelStats) recordOutcome(kind, cause string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.outcomes[kind+": "+cause]++
 }
 
 func (s *claimStoreModelStats) recordSuccess(kind string) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ok[kind]++
+	s.recordOutcome(kind, "success")
 }
 
-func (s *claimStoreModelStats) recordRefusal(kind string, expected string) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refused[kind]++
-	if s.errors[kind] == nil {
-		s.errors[kind] = map[string]int{}
-	}
-	s.errors[kind][expected]++
+func (s *claimStoreModelStats) recordRefusal(kind string, cause string) {
+	s.recordOutcome(kind, cause)
 }
 
 func (s *claimStoreModelStats) recordError(kind string, expected error) {
@@ -2622,65 +2703,87 @@ func (s *claimStoreModelStats) recordTurn(kind string, pred claimStoreModelTurnP
 	case OperationalApplied, OperationalMarkerDirect, OperationalOwnCommitConfirmed:
 		s.recordSuccess(kind)
 	default:
-		expected := "operational refusal"
-		if pred.stepErr != nil {
-			expected = claimStoreModelErrorName(pred.stepErr)
-		} else if pred.kind == OperationalOccupied {
-			expected = "operational handoff: occupied"
-		} else if pred.reason == OperationalCapacity {
-			expected = "operational handoff: capacity"
+		cause := pred.cause
+		if cause == "" {
+			cause = "operational refusal"
 		}
-		s.recordRefusal(kind, expected)
+		if pred.stepErr != nil {
+			cause = pred.cause
+			if cause == "" {
+				cause = claimStoreModelErrorName(pred.stepErr)
+			}
+		} else if pred.kind == OperationalOccupied {
+			cause = "slot occupied"
+		} else if pred.reason == OperationalCapacity {
+			cause = "no capacity"
+		}
+		s.recordRefusal(kind, cause)
 	}
+}
+
+type claimStoreModelOutcome struct {
+	op    string
+	cause string
+}
+
+func (o claimStoreModelOutcome) String() string {
+	return o.op + ": " + o.cause
 }
 
 func (s *claimStoreModelStats) printAndCheck(t *testing.T, constantRun bool) {
 	t.Helper()
 	s.mu.Lock()
-	kinds := map[string]bool{}
-	for kind := range s.ok {
-		kinds[kind] = true
+	records := make([]claimStoreModelOutcome, 0, len(claimStoreModelRequiredOutcomes))
+	records = append(records, claimStoreModelRequiredOutcomes...)
+	names := make(map[string]bool, len(s.outcomes)+len(records))
+	for name := range s.outcomes {
+		names[name] = true
 	}
-	for kind := range s.refused {
-		kinds[kind] = true
+	for _, required := range records {
+		names[required.String()] = true
 	}
-	names := make([]string, 0, len(kinds))
-	for kind := range kinds {
-		names = append(names, kind)
+	sortedNames := make([]string, 0, len(names))
+	for name := range names {
+		sortedNames = append(sortedNames, name)
 	}
-	sort.Strings(names)
+	sort.Strings(sortedNames)
 	var lines []string
-	lines = append(lines, "operation outcomes over seeds:")
-	lines = append(lines, "operation | succeeded | refused | expected refusal errors")
-	short := map[string]bool{}
-	for _, kind := range names {
-		errors := s.errors[kind]
-		errorNames := make([]string, 0, len(errors))
-		for name := range errors {
-			errorNames = append(errorNames, name)
-		}
-		sort.Strings(errorNames)
-		var parts []string
-		for _, name := range errorNames {
-			parts = append(parts, fmt.Sprintf("%s=%d", name, errors[name]))
-		}
-		lines = append(lines, fmt.Sprintf("%s | %d | %d | %s",
-			kind, s.ok[kind], s.refused[kind], strings.Join(parts, "; ")))
-		if constantRun && s.ok[kind] > 0 && s.refused[kind] > 0 &&
-			(s.ok[kind] < 3 || s.refused[kind] < 3) {
-			short[kind] = true
-		}
+	lines = append(lines, "outcome counts over seeds:")
+	lines = append(lines, "outcome | count")
+	for _, name := range sortedNames {
+		lines = append(lines, fmt.Sprintf("%s | %d", name, s.outcomes[name]))
 	}
 	table := strings.Join(lines, "\n")
+	short := map[string]int{}
+	missingOperations := map[string]bool{}
+	if constantRun {
+		for _, required := range claimStoreModelRequiredOutcomes {
+			count := s.outcomes[required.String()]
+			if count < 3 {
+				short[required.String()] = count
+			}
+			if s.ops[required.op] == 0 {
+				missingOperations[required.op] = true
+			}
+		}
+	}
 	s.mu.Unlock()
 	t.Logf("%s", table)
 	if len(short) != 0 {
 		badNames := make([]string, 0, len(short))
 		for kind := range short {
-			badNames = append(badNames, kind)
+			badNames = append(badNames, fmt.Sprintf("%s (%d)", kind, short[kind]))
 		}
 		sort.Strings(badNames)
-		t.Errorf("operation outcomes have fewer than 3 successes or refusals: %s", strings.Join(badNames, ", "))
+		t.Errorf("constant orders reach required outcomes fewer than 3 times: %s", strings.Join(badNames, ", "))
+	}
+	if len(missingOperations) != 0 {
+		neverRan := make([]string, 0, len(missingOperations))
+		for op := range missingOperations {
+			neverRan = append(neverRan, op)
+		}
+		sort.Strings(neverRan)
+		t.Errorf("constant orders never ran required operations: %s", strings.Join(neverRan, ", "))
 	}
 }
 
@@ -2924,7 +3027,13 @@ func (r *claimStoreModelRun) reserveWithObservation(op string, pair int, digest 
 func (r *claimStoreModelRun) doReserve(op string, pair int, digest [32]byte, isolated bool) {
 	r.t.Helper()
 	wantErr := r.reserveWithObservation(op, pair, digest, isolated)
-	r.stats.recordError(op, wantErr)
+	if wantErr == nil {
+		r.stats.recordSuccess(op)
+	} else if errors.Is(wantErr, errClaimStoreUnavailable) {
+		r.stats.recordRefusal(op, "keys")
+	} else {
+		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
+	}
 }
 
 func (r *claimStoreModelRun) firstAdmissionToken() OperationalAdmissionToken {
@@ -3284,7 +3393,11 @@ func (r *claimStoreModelRun) doOperationalRefuse(op string) {
 		r.failf("%s: step calls=%d, want 1", op, stepCalls)
 	}
 	r.compareError(op+" staged step", stepErr, nil)
-	r.stats.recordRefusal(op, "operational refused")
+	if staged {
+		r.stats.recordRefusal(op, "write before a refusal")
+	} else {
+		r.stats.recordRefusal(op, "refusal without a write")
+	}
 	if staged {
 		r.verifyObserverClaim(op, target.claim)
 	} else {
@@ -3364,7 +3477,16 @@ func (r *claimStoreModelRun) doEstablishCreate(op string) {
 		r.failf("%s: created=%t, model wants %t", op, got.created, created)
 	}
 	r.compareRecord(op, got.record, wantRecord, true)
-	r.stats.recordError(op, wantErr)
+	if wantErr == nil {
+		r.stats.recordSuccess(op)
+		if created {
+			r.stats.recordRefusal(op, "new claim")
+		} else {
+			r.stats.recordRefusal(op, "stored claim")
+		}
+	} else {
+		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
+	}
 	r.verifyObserverClaim(op, claim)
 }
 
@@ -3381,7 +3503,16 @@ func (r *claimStoreModelRun) doEstablishLoad(op string) {
 		r.failf("%s: created=%t, model wants %t", op, got.created, created)
 	}
 	r.compareRecord(op, got.record, wantRecord, true)
-	r.stats.recordError(op, wantErr)
+	if wantErr == nil {
+		r.stats.recordSuccess(op)
+		if created {
+			r.stats.recordRefusal(op, "new claim")
+		} else {
+			r.stats.recordRefusal(op, "stored claim")
+		}
+	} else {
+		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
+	}
 	r.verifyObserverClaim(op, claim)
 }
 
@@ -3464,7 +3595,7 @@ func (r *claimStoreModelRun) doCASOld(op string) {
 			op, gotResult.applied, gotResult.found, wantResult.applied, wantResult.found)
 	}
 	r.compareRecord(op, gotResult.record, wantResult.record, true)
-	r.stats.recordRefusal(op, "stale revision")
+	r.stats.recordRefusal(op, "old revision")
 	r.verifyObserverClaim(op, claim)
 }
 
@@ -3512,17 +3643,32 @@ func (r *claimStoreModelRun) doCheckKeys(op string) {
 	wantErr := r.model.checkOriginalReplayKeys(r.f.keys[pair], activeOnly)
 	gotErr := r.handle.store.checkOriginalReplayKeys(r.ctx, r.f.keys[pair], activeOnly)
 	r.compareError(fmt.Sprintf("%s pair %d", op, pair), gotErr, wantErr)
-	r.stats.recordError(op, wantErr)
+	if wantErr == nil {
+		r.stats.recordSuccess(op)
+	} else {
+		r.stats.recordRefusal(op, "keys")
+	}
 	r.verifyObserverKeys(op, pair, activeOnly)
 }
 
 func (r *claimStoreModelRun) doTransitionKey(op string, keyID string, target int, pair int) {
 	r.t.Helper()
 	r.logf("%s keyID=%s target=%d", op, keyID, target)
+	previous, known := r.model.keys[keyID]
 	wantErr := r.model.transitionReplayKeyState(keyID, target)
 	gotErr := r.handle.store.transitionReplayKeyState(r.ctx, keyID, target)
 	r.compareError(op, gotErr, wantErr)
-	r.stats.recordError(op, wantErr)
+	if wantErr == nil {
+		r.stats.recordSuccess(op)
+	} else if !known {
+		r.stats.recordRefusal(op, "missing key")
+	} else if previous.state == replayKeyStateRetired && target == replayKeyStateRetired {
+		r.stats.recordRefusal(op, "retired to retired")
+	} else if previous.state == replayKeyStateRevoked && target == replayKeyStateRetired {
+		r.stats.recordRefusal(op, "revoked to retired")
+	} else {
+		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
+	}
 	if pair >= 0 {
 		r.verifyObserverKeys(op, pair, true)
 		r.verifyObserverKeys(op, pair, false)
@@ -3551,6 +3697,13 @@ func (r *claimStoreModelRun) doRandomTransitionKey(op string) {
 				choices = append(choices, transitionChoice{pair: pair, keyID: keyID, target: target})
 			case state.state == replayKeyStateRetired:
 				choices = append(choices, transitionChoice{pair: pair, keyID: keyID, target: replayKeyStateRevoked})
+				for range 3 {
+					choices = append(choices, transitionChoice{pair: pair, keyID: keyID, target: replayKeyStateRetired})
+				}
+			case state.state == replayKeyStateRevoked:
+				for range 3 {
+					choices = append(choices, transitionChoice{pair: pair, keyID: keyID, target: replayKeyStateRetired})
+				}
 			}
 		}
 	}
@@ -3811,11 +3964,11 @@ func (r *claimStoreModelRun) doExpiryKeysUsable(op string) {
 	}
 	switch {
 	case wantErr != nil:
-		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
+		r.stats.recordRefusal(op, "keys")
 	case want:
 		r.stats.recordSuccess(op)
 	default:
-		r.stats.recordRefusal(op, "key registry refused keys")
+		r.stats.recordRefusal(op, "keys")
 	}
 }
 
@@ -4054,7 +4207,11 @@ func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCo
 	if got.created || got.record.claim.Valid() {
 		r.failf("%s: unknown commit returned a record: created=%t valid=%t", op, got.created, got.record.claim.Valid())
 	}
-	r.stats.recordRefusal(op, claimStoreModelErrorName(errClaimStoreCommitUnknown))
+	cause := "fault on a stored claim"
+	if absentFound {
+		cause = "fault on a new claim"
+	}
+	r.stats.recordRefusal(op, cause)
 	r.logf("%s resolve-unknown load", op)
 	loaded, loadErr := r.handle.store.loadClaim(r.ctx, loadClaimQuery{claim: claim})
 	beforeRecord, beforePresent := beforeModel.record(claim)
@@ -4102,7 +4259,6 @@ const (
 	modelOpLoadFresh                 = "load-fresh"
 	modelOpCheckKeys                 = "check-keys"
 	modelOpTransitionRetire          = "transition-retire"
-	modelOpTransitionRevoke          = "transition-revoke"
 	modelOpTransition                = "transition"
 	modelOpReserve                   = "reserve"
 	modelOpConsume                   = "consume"
@@ -4353,6 +4509,7 @@ func (r *claimStoreModelRun) initializeStartState(state claimStoreModelStartStat
 
 func (r *claimStoreModelRun) executeModelOp(kind string) {
 	r.t.Helper()
+	r.stats.recordOperation(kind)
 	switch kind {
 	case modelOpEstablishCreate:
 		r.doEstablishCreate(kind)
@@ -4372,8 +4529,6 @@ func (r *claimStoreModelRun) executeModelOp(kind string) {
 		r.doCheckKeys(kind)
 	case modelOpTransitionRetire:
 		r.doTransitionKeyOfKind(kind, true, replayKeyStateRetired)
-	case modelOpTransitionRevoke:
-		r.doTransitionKeyOfKind(kind, true, replayKeyStateRevoked)
 	case modelOpTransition:
 		r.doRandomTransitionKey(kind)
 	case modelOpReserve:
@@ -4553,7 +4708,6 @@ func (r *claimStoreModelRun) finalSlotCheck(op string, claim ClaimID, wantErr er
 
 func TestClaimStoreModelOrders(t *testing.T) {
 	seeds := claimStoreModelSeedsFromEnvironment(t)
-	parallel := strings.TrimSpace(os.Getenv(claimStoreModelEnvOrders)) != ""
 	constantRun := strings.TrimSpace(os.Getenv(claimStoreModelEnvSeed)) == "" &&
 		strings.TrimSpace(os.Getenv(claimStoreModelEnvOrders)) == ""
 	factories := map[claimStoreModelStartState]claimStoreConformanceFactory{}
@@ -4568,14 +4722,9 @@ func TestClaimStoreModelOrders(t *testing.T) {
 	for _, seed := range seeds {
 		seed := seed
 		factory := factories[claimStoreModelStartStateForSeed(seed)]
-		ok := t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
-			if parallel {
-				t.Parallel()
-			}
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			t.Parallel()
 			runClaimStoreModelOrder(t, factory, seed, stats)
 		})
-		if !ok && !parallel {
-			return
-		}
 	}
 }

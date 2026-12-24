@@ -1713,6 +1713,10 @@ func TestOperationalAdmissionReaderRejectsMalformedRows(t *testing.T) {
 		{"trust digest too long", inst[:], digest[:], long(floor.Digest), 1, 1, 1, 5},
 		{"zero installation", zero, digest[:], floor.Digest[:], 1, 1, 1, 5},
 		{"zero digest", inst[:], zero, floor.Digest[:], 1, 1, 1, 5},
+		{"zero epoch", inst[:], digest[:], floor.Digest[:], 0, 1, 1, 5},
+		{"negative epoch", inst[:], digest[:], floor.Digest[:], -1, 1, 1, 5},
+		{"zero generation", inst[:], digest[:], floor.Digest[:], 1, 0, 1, 5},
+		{"negative generation", inst[:], digest[:], floor.Digest[:], 1, -1, 1, 5},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1971,6 +1975,76 @@ func TestOperationalTurnRules(t *testing.T) {
 		t.Logf("turn key error: %v", keyErr)
 		if result.kind != OperationalNoChange || !errors.Is(keyErr, errClaimStoreUnavailable) {
 			t.Fatalf("turn key check: kind=%d keyErr=%v", result.kind, keyErr)
+		}
+	})
+	t.Run("qualify fails at third call after known commit", func(t *testing.T) {
+		store, _, current, _ := legacyCASFixture(t)
+		qualifyCalls, stepCalls := 0, 0
+		result := store.runOperationalTurn(ctx, operationalTurnSpec{
+			op: OperationalAssign,
+			qualify: func() error {
+				qualifyCalls++
+				if qualifyCalls == 3 {
+					return errors.New("third qualification failed")
+				}
+				return nil
+			},
+			step: func(claimWriter) operationalTurnResult {
+				stepCalls++
+				return operationalTurnResult{kind: OperationalApplied, record: current}
+			},
+		})
+		if result.kind != OperationalAppliedReleaseFailed || qualifyCalls != 3 || stepCalls != 1 {
+			t.Fatalf("known commit third qualification: kind=%d qualifyCalls=%d stepCalls=%d",
+				result.kind, qualifyCalls, stepCalls)
+		}
+	})
+	t.Run("qualify fails at third call after lost commit answer", func(t *testing.T) {
+		store, _, current, _ := legacyCASFixture(t)
+		qualifyCalls, stepCalls := 0, 0
+		result := store.runOperationalTurn(ctx, operationalTurnSpec{
+			op: OperationalAssign,
+			qualify: func() error {
+				qualifyCalls++
+				if qualifyCalls == 3 {
+					return errors.New("third qualification failed")
+				}
+				return nil
+			},
+			step: func(claimWriter) operationalTurnResult {
+				stepCalls++
+				return operationalTurnResult{kind: OperationalApplied, record: current}
+			},
+			fault: operationalCommitFault{op: OperationalAssign},
+		})
+		if result.kind != OperationalUnknown || qualifyCalls != 3 || stepCalls != 1 {
+			t.Fatalf("lost commit third qualification: kind=%d qualifyCalls=%d stepCalls=%d",
+				result.kind, qualifyCalls, stepCalls)
+		}
+	})
+	t.Run("lost commit answer with ended context is unknown", func(t *testing.T) {
+		store, _, current, _ := legacyCASFixture(t)
+		lost, cancel := context.WithCancel(ctx)
+		defer cancel()
+		qualifyCalls, stepCalls := 0, 0
+		result := store.runOperationalTurn(lost, operationalTurnSpec{
+			op: OperationalAssign,
+			qualify: func() error {
+				qualifyCalls++
+				if qualifyCalls == 3 {
+					return errors.New("third qualification failed")
+				}
+				return nil
+			},
+			step: func(claimWriter) operationalTurnResult {
+				stepCalls++
+				return operationalTurnResult{kind: OperationalApplied, record: current}
+			},
+			fault: operationalCommitFault{op: OperationalAssign, replyLost: func() { cancel() }},
+		})
+		if result.kind != OperationalUnknown || lost.Err() == nil || qualifyCalls != 2 || stepCalls != 1 {
+			t.Fatalf("lost commit canceled context: kind=%d contextErr=%v qualifyCalls=%d stepCalls=%d",
+				result.kind, lost.Err(), qualifyCalls, stepCalls)
 		}
 	})
 }
