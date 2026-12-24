@@ -537,9 +537,9 @@ example configs and to the scripts' defaults.
   bare `user` prefix.
 
 No other repo-owned script or runbook adds a caller to either allowlist. The
-Remote Alpha ES upgrade does not write the allowlist, and the AGS upgrade
-changes only a single-segment `operator` entry, which it turns into
-`operator/local`.
+Remote Alpha ES upgrade does not write the allowlist, and the service upgrade
+changes only a single-segment `operator` entry of AGS's or ARS's, which it
+turns into `operator/local`.
 
 ## ES
 
@@ -1539,7 +1539,10 @@ drop-in of their own, such as
 `/etc/systemd/system/ars.service.d/20-runtime-directory.conf`, not in
 `10-account.conf`, because a later run of this step writes `10-account.conf`
 again with only `User`, `Group` and `UMask`. One upgrade step changes the
-binary, the `ars.json` field and that drop-in together.
+binary, the `ars.json` field and that drop-in together:
+`scripts/remote_alpha_upgrade_service.sh` with `--service ars`
+(`.docs/system_overview/remote_supported_host_alpha.md`, section "Remote
+Service Upgrade").
 
 The repo-owned host-local hardening command for that landed ARS de-root step is
 `scripts/remote_alpha_harden_ars_service.sh`. It must be run as root,

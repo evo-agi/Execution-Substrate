@@ -267,6 +267,7 @@ case "$1" in
       # ARS reads its index when it starts and keeps it in memory.
       if [[ "$2" == ars ]]; then cat "$root/var/lib/ars/index.json" > "$s/ars-loaded-index" 2>/dev/null || :; fi
     fi ;;
+  reset-failed) ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 2 ;;
 esac
 if [[ -e "$s/write-config-once-at-$1-${2:-}" ]]; then
