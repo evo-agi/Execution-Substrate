@@ -277,23 +277,19 @@ func testOperationalQualificationWith(a *OperationalAccess, held OperationalAdmi
 func testOperationalStagePreimage(p OperationalProjection) []byte {
 	// These descriptors are synthetic storage operands. The admission tests
 	// prove real held descriptors before issuing any sender.
-	buf := append([]byte("ESOHSTG1"), p.original[:]...)
+	buf := append([]byte("ESOHSTG2"), p.original[:]...)
 	frame := func(data []byte) { buf = append(binary.BigEndian.AppendUint32(buf, uint32(len(data))), data...) }
 	frame([]byte(p.run))
 	buf = append(buf, p.intent[:]...)
 	project := [32]byte{32}
 	buf = append(buf, project[:]...)
-	identity := func(tag byte, ino uint64, mode uint32) {
+	metadata := func(tag byte, mode uint32) {
 		buf = append(buf, tag)
-		buf = binary.BigEndian.AppendUint64(buf, 17)
-		buf = binary.BigEndian.AppendUint64(buf, ino)
 		buf = binary.BigEndian.AppendUint32(buf, 501)
 		buf = binary.BigEndian.AppendUint32(buf, 20)
 		buf = binary.BigEndian.AppendUint32(buf, mode)
-		buf = binary.BigEndian.AppendUint64(buf, 1)
 	}
-	identity(1, 22, 0o750)
-	identity(1, 23, 0o750)
+	metadata(1, 0o750)
 	buf = binary.BigEndian.AppendUint16(buf, 6)
 	for i, entry := range []struct {
 		name string
@@ -304,7 +300,7 @@ func testOperationalStagePreimage(p OperationalProjection) []byte {
 		{"run", 1, 0o750}, {"run/platform", 1, 0o750}, {"run/platform/es-runtime-support", 2, 0o750}, {"run/result", 1, 0o750},
 	} {
 		frame([]byte(entry.name))
-		identity(entry.tag, uint64(24+i), entry.mode)
+		metadata(entry.tag, entry.mode)
 		var digest [32]byte
 		var length uint64
 		if entry.tag == 2 {
@@ -314,6 +310,116 @@ func testOperationalStagePreimage(p OperationalProjection) []byte {
 		buf = append(binary.BigEndian.AppendUint64(buf, length), digest[:]...)
 	}
 	return buf
+}
+
+// A row at revision 3 has no stamp and takes any well-formed stage. A row at
+// revision 4 has the stamp of a stopped attempt, and only a stage that
+// measures the same ref goes on to the marker. No other revision binds one.
+func TestOperationalStageBindsToTheRetainedStamp(t *testing.T) {
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	bind := func(a *OperationalAccess, p OperationalProjection, project, locator [32]byte, raw []byte) (*OperationalStageProof, error) {
+		return a.BindOperationalStage(p, project, locator, raw, func() ([]byte, error) { return bytes.Clone(raw), nil })
+	}
+	project, locator := [32]byte{32}, [32]byte{31}
+	if f.borrow(f.c, f.base, func(a *OperationalAccess, p OperationalProjection) {
+		held := OperationalAdmissionToken{installation: operationalStoreFixtureInstallation, epoch: operationalStoreFixtureEpoch,
+			generation: 1, digest: operationalStoreFixtureDigest}
+		for revision := int64(1); revision <= 5; revision++ {
+			p = operationalDriveTo(t, a, p, revision, held)
+			// The cut before the stage takes the same two revisions: no row
+			// without its intent, and none that has the marker.
+			cut := a.Prestage(context.Background(), p, testOperationalQualificationWith(a, held)).Disposition()
+			if want := revision == 3 || revision == 4; (cut == OperationalNoChange) != want {
+				t.Fatalf("revision %d: the cut before the stage: %d", revision, cut)
+			}
+			same := testOperationalStagePreimage(p)
+			// The same layout with other contents: the last file's digest differs.
+			other := bytes.Clone(same)
+			other[len(other)-93] ^= 1
+			if !validOperationalStagePreimage(p, project, other) && revision >= 3 {
+				t.Fatal("the other stage is not well formed")
+			}
+			stage, err := bind(a, p, project, locator, same)
+			if want := revision == 3 || revision == 4; (err == nil) != want || (stage != nil) != want {
+				t.Fatalf("revision %d: the measured stage: %v", revision, err)
+			}
+			stage, err = bind(a, p, project, locator, other)
+			if want := revision == 3; (err == nil) != want || (stage != nil) != want {
+				t.Fatalf("revision %d: another stage: %v", revision, err)
+			}
+			for name, refused := range map[string]func() (*OperationalStageProof, error){
+				"another project":   func() (*OperationalStageProof, error) { return bind(a, p, [32]byte{33}, locator, same) },
+				"no project":        func() (*OperationalStageProof, error) { return bind(a, p, [32]byte{}, locator, same) },
+				"another locator":   func() (*OperationalStageProof, error) { return bind(a, p, project, [32]byte{33}, same) },
+				"no locator":        func() (*OperationalStageProof, error) { return bind(a, p, project, [32]byte{}, same) },
+				"no second measure": func() (*OperationalStageProof, error) { return a.BindOperationalStage(p, project, locator, same, nil) },
+			} {
+				if stage, err := refused(); err == nil || stage != nil {
+					t.Fatalf("revision %d: a stage with %s was bound", revision, name)
+				}
+			}
+		}
+	}) != OperationalCurrent {
+		t.Fatal("borrow")
+	}
+}
+
+// The preimage of a stage ref is exactly the layout the handoff document
+// names. Every byte of it but a file's length and digest is fixed by the row
+// and the layout, so any other value is refused.
+func TestOperationalStagePreimageIsTheOneLayout(t *testing.T) {
+	p := OperationalProjection{original: [32]byte{1}, run: "esoh-run", intent: [32]byte{2}}
+	project := [32]byte{32}
+	raw := testOperationalStagePreimage(p)
+	if !validOperationalStagePreimage(p, project, raw) {
+		t.Fatal("the real layout is refused")
+	}
+	for name, changed := range map[string][]byte{
+		"nothing": nil, "a byte less": raw[:len(raw)-1], "a byte more": append(bytes.Clone(raw), 0),
+		"the earlier label": bytes.Replace(raw, []byte("ESOHSTG2"), []byte("ESOHSTG1"), 1),
+		"only the prefix":   raw[:8+32+4+len(p.run)+64],
+	} {
+		if validOperationalStagePreimage(p, project, changed) {
+			t.Fatalf("%s is accepted", name)
+		}
+	}
+	// Where the lengths, digests, owners and groups are. The root's owner and
+	// group are free, and every entry repeats them.
+	prefix := 8 + 32 + 4 + len(p.run) + 64
+	owners := map[int]bool{}
+	for i := 1; i < 9; i++ {
+		owners[prefix+i] = true
+	}
+	free := map[int]bool{}
+	at := prefix + 13 + 2
+	for _, entry := range []struct {
+		name string
+		file bool
+	}{{"payload", false}, {"payload/artifact.tar.gz", true}, {"run", false}, {"run/platform", false}, {"run/platform/es-runtime-support", true}, {"run/result", false}} {
+		at += 4 + len(entry.name) + 13
+		for i := 0; i < 40; i++ {
+			free[at+i] = entry.file
+		}
+		at += 40
+	}
+	if at != len(raw) {
+		t.Fatalf("layout ends at %d of %d bytes", at, len(raw))
+	}
+	for i := range raw {
+		changed := bytes.Clone(raw)
+		changed[i] ^= 0x80
+		if got := validOperationalStagePreimage(p, project, changed); got && !free[i] {
+			t.Fatalf("another value at byte %d (owner %t) is accepted", i, owners[i])
+		}
+	}
+	// The same owner and group everywhere is another commissioned owner.
+	owned := bytes.ReplaceAll(raw, []byte{0, 0, 1, 245, 0, 0, 0, 20}, []byte{0, 0, 1, 246, 0, 0, 0, 21})
+	if !validOperationalStagePreimage(p, project, owned) {
+		t.Fatal("another owner of the whole stage is refused")
+	}
 }
 
 func testOperationalMarker(t *testing.T, a *OperationalAccess, p OperationalProjection, m OperationalMutation) *OperationalMarkerCandidate {
@@ -596,6 +702,19 @@ func TestOperationalHandoffSchema4BinaryRefusesSchema5(t *testing.T) {
 			payload, err := os.ReadFile(name)
 			if err != nil {
 				t.Fatal(err)
+			}
+			// This opener turns the write-ahead log on before it reads the
+			// schema version. That changes these fields of the header: the
+			// write and read version, the change counter and its copy. It
+			// also deletes the empty journal.
+			if suffix == "-journal" && len(payload) == 0 {
+				out[suffix] = "absent"
+				continue
+			}
+			if suffix == "" && len(payload) >= 100 {
+				for _, field := range [][]byte{payload[18:20], payload[24:28], payload[92:96]} {
+					clear(field)
+				}
 			}
 			sys, ok := info.Sys().(*syscall.Stat_t)
 			if !ok || sys.Nlink != 1 || sys.Uid != uint32(os.Getuid()) || sys.Gid != uint32(os.Getgid()) {

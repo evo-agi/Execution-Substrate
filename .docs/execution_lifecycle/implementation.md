@@ -443,8 +443,8 @@ Where ES stops and Nomad takes over:
   visible root and close descriptors best-effort. This includes partial
   materialization, ordinary failure, ambiguous Nomad registration, and accepted
   registration. Close failures never replace the primary error or accepted
-  receipt. No marker, reopening, adoption, quarantine, scan, or recursive
-  whole-root deletion exists.
+  receipt. An ordinary Submit has no marker, reopening, adoption, quarantine,
+  scan, or recursive whole-root deletion.
 - Payload staging, runtime mount staging, and base runtime mounts share one
   explicit internal execution-package layout. The complete runtime executable
   and supervisor argument grammar instead live in one private
@@ -782,7 +782,8 @@ Submission has visible local side effects under the configured staging root.
   `resolveExecutionForSubmit`; after that resolver freezes the typed plan,
   Submit qualifies a fresh root pair, compares the held owner with the frozen
   owner, reobserves immediately before claim, and transfers the qualified
-  staging descriptor to `claimStagingCustodyFromQualifiedRoot`.
+  staging descriptor to `claimStagingCustodyFromQualifiedRoot`, which makes a
+  new run root through the one constructor `claimRunRoot`.
   `materializeExecutionInputs` then consumes only the resolved run, host, and
   material projections plus that claimed custody to create the current
   run-scoped execution-package layout:
@@ -809,7 +810,9 @@ Staging custody and retention visible in code:
 - No run-scoped filesystem side effect starts before resolved-plan freeze.
 - Exclusive `mkdirat` of `<staging_root>/<run_id>` is the first filesystem
   mutation. A pre-existing object of any type refuses the claim and is never
-  adopted or reopened.
+  adopted or reopened. Only the private keyed handoff completes the root that a
+  stopped attempt at the same run left
+  ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 - The claimed directory is opened no-follow, verified by device/inode identity,
   normalized through descriptor-based owner/mode operations, and held with its
   parent descriptor until the complete expected tree is revalidated immediately
