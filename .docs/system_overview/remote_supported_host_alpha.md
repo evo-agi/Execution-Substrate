@@ -6669,10 +6669,21 @@ The required operator flow for this binary-deployment surface is:
    to `es-binary-deployment-apply-summary.json`. It does so only when apply
    names the summary last on its stdout, which apply does once it has written
    it: without that line, a file at the path is incomplete or an earlier
-   run's. With `--apply` the wrapper first removes an earlier run's file of
-   that name from the output folder, so a run that stops, at whatever step,
-   leaves none there.
+   run's. With `--apply` the wrapper removes an earlier run's file of that
+   name from the output folder before it stages anything, so a run that
+   stops, at whatever step, leaves none there.
    `scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.
+   The wrapper removes an earlier run's
+   `es-binary-deployment-helper-staging-record.json` from the output folder
+   before it checks commands or stages anything, in both check-only and apply
+   modes; if it cannot remove it, the run stops there and the error names the
+   path. The wrapper writes the record to a new file beside its path and
+   renames it into place, so the record is whole or absent: if that write
+   fails, one stderr line names the record's path and the reason, a run that
+   would have ended `0` ends `1`, a run that already failed keeps its exit
+   code, the host cleanup and the removal of the temporary folder still run,
+   and the bytes of a record that is written are unchanged.
+   `scripts/remote_alpha_deploy_run_record_test.go` holds this.
    Root refuses to write the
    summary through a symbolic link, and then names the backup path in its
    error instead. A hard link at that path is not refused: root writes the

@@ -55,6 +55,7 @@ REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_OUTPUT_ARTIFACT_PATH=""
 # The stage step's local upload tree, which the build writes from its clone
 # of the commit (stage_main sets it).
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_UPLOAD_DIR=""
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_TMP_DIR=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -2154,8 +2155,10 @@ remote_alpha_deploy_es_binaries_stage_write_provenance() {
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED}" \
     "${remote_alpha_deploy_es_binaries_stage_schema_version}" <<'PY'
 import json
+import os
 import pathlib
 import sys
+import tempfile
 
 (
     output_path,
@@ -2251,7 +2254,33 @@ payload = {
         },
     ],
 }
-pathlib.Path(output_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+output_path = pathlib.Path(output_path)
+temp_path = None
+try:
+    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    umask = os.umask(0)
+    os.umask(umask)
+    temp_fd, temp_name = tempfile.mkstemp(prefix=f".{output_path.name}.", dir=os.fspath(output_path.parent))
+    temp_path = pathlib.Path(temp_name)
+    try:
+        with os.fdopen(temp_fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o666 & ~umask)
+            handle.write(data)
+        os.replace(os.fspath(temp_path), os.fspath(output_path))
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+except Exception as exc:
+    reason = getattr(exc, "strerror", None) or str(exc) or exc.__class__.__name__
+    reason = " ".join(str(reason).splitlines())
+    sys.stderr.write(
+        f"remote alpha ES binary deployment: could not write the helper staging record {output_path} ({reason})\n"
+    )
+    raise SystemExit(1)
 PY
 }
 
@@ -2289,7 +2318,23 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit() {
     fi
   fi
   if [[ -n "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_PROVENANCE_OUTPUT_PATH:-}" ]]; then
-    remote_alpha_deploy_es_binaries_stage_write_provenance >/dev/null 2>&1 || true
+    local record_status=0
+    remote_alpha_deploy_es_binaries_stage_write_provenance >/dev/null || record_status=$?
+    if [[ "${record_status}" != "0" ]]; then
+      return 1
+    fi
+  fi
+}
+
+remote_alpha_deploy_es_binaries_stage_exit_trap() {
+  local exit_status=$?
+  local record_status=0
+  remote_alpha_deploy_es_binaries_stage_finalize_on_exit || record_status=$?
+  if [[ -n "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_TMP_DIR}" ]]; then
+    rm -rf -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_TMP_DIR}" || true
+  fi
+  if [[ "${record_status}" != "0" && "${exit_status}" == "0" ]]; then
+    exit 1
   fi
 }
 
@@ -2302,8 +2347,10 @@ remote_alpha_deploy_es_binaries_stage_main() {
   fi
   remote_alpha_deploy_es_binaries_stage_finalize_paths
 
-  # An output folder can be used again: an earlier apply's summary must not
-  # stay in it when this run stops, wherever that is.
+  # An output folder can be used again: an earlier run's record, and with
+  # --apply an earlier apply's summary, must not stay in it when this run
+  # stops, wherever that is.
+  rm -f -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_PROVENANCE_OUTPUT_PATH}" || return 1
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
     rm -f -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
   fi
@@ -2329,7 +2376,8 @@ remote_alpha_deploy_es_binaries_stage_main() {
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_FILE_META_PATH="${tmpdir}/local-files.json"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_STAGE_STAT_META_PATH="${tmpdir}/stage-stat.json"
   REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_VALIDATION_META_PATH="${tmpdir}/check-validation.json"
-  trap "remote_alpha_deploy_es_binaries_stage_finalize_on_exit; rm -rf -- '${tmpdir}'" EXIT
+  REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_LOCAL_TMP_DIR="${tmpdir}"
+  trap remote_alpha_deploy_es_binaries_stage_exit_trap EXIT
 
   if ! remote_alpha_deploy_es_binaries_stage_make_local_upload_tree "${local_upload_dir}"; then
     remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error "could not assemble the local ES binary deployment upload tree"

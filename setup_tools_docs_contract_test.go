@@ -36,7 +36,8 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"So after an apply that was refused, for example because another tool holds the lock, the folder holds no apply summary.",
 		"When the connection breaks during apply, the wrapper cannot see whether apply still runs, and its message names the path to look at on the host.",
 		"It does so only when apply names the summary last on its stdout, which apply does once it has written it: without that line, a file at the path is incomplete or an earlier run's.",
-		"With `--apply` the wrapper first removes an earlier run's file of that name from the output folder, so a run that stops, at whatever step, leaves none there.",
+		"With `--apply` the wrapper removes an earlier run's file of that name from the output folder before it stages anything, "+
+			"so a run that stops, at whatever step, leaves none there.",
 		"`scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.",
 		"When the connection broke while apply ran, an absent summary counts as an answer the host cannot give, because apply may still write it. The same holds when apply's stdout cannot be fetched.",
 	)
