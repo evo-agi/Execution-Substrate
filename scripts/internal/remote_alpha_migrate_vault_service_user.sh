@@ -453,6 +453,10 @@ def run_command(args):
     return subprocess.run(args, check=False, capture_output=True, text=True)
 
 
+def run_command_bytes(args):
+    return subprocess.run(args, check=False, capture_output=True)
+
+
 def mode_string(mode_bits):
     return format(mode_bits & 0o7777, "04o")
 
@@ -898,6 +902,20 @@ def parse_value(raw):
     return value
 
 
+# A quoted string, or a comment: "#" or "//" to the end of the line, or "/* */".
+HCL_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\\n])*"|#[^\n]*|//[^\n]*|/\*[\s\S]*?\*/')
+
+
+def strip_hcl_comments(raw_text):
+    # Strings come first, so the "//" of a quoted https:// address stays. A
+    # comment over several lines still separates the lines around it.
+    def keep_string(match):
+        text = match.group(0)
+        return text if text.startswith('"') else "\n" * text.count("\n") or " "
+
+    return HCL_STRING_OR_COMMENT.sub(keep_string, raw_text)
+
+
 def parse_vault_hcl(raw_text):
     payload = {
         "api_addr": "",
@@ -907,8 +925,8 @@ def parse_vault_hcl(raw_text):
         "audit_paths": [],
     }
     current = None
-    for raw in raw_text.splitlines():
-        line = raw.split("#", 1)[0].split("//", 1)[0].strip()
+    for raw in strip_hcl_comments(raw_text).splitlines():
+        line = raw.strip()
         if not line:
             continue
         block = re.match(r'([A-Za-z_][A-Za-z0-9_]*)\s+"([^"]+)"\s*\{', line)
@@ -1009,6 +1027,7 @@ def parse_vault_config(config_path):
 
     listeners = payload.get("listeners") or []
     listener_tls_paths = []
+    listener_client_ca = ""
     listener_urls = []
     for listener in listeners:
         tls_cert_file = str(listener.get("tls_cert_file") or "").strip()
@@ -1017,6 +1036,7 @@ def parse_vault_config(config_path):
         for item in (tls_cert_file, tls_key_file, tls_client_ca_file):
             if item and item not in listener_tls_paths:
                 listener_tls_paths.append(item)
+        listener_client_ca = listener_client_ca or tls_client_ca_file
         listener_url = normalize_listener_url(str(listener.get("address") or ""), listener.get("tls_disable"))
         if listener_url and listener_url not in listener_urls:
             listener_urls.append(listener_url)
@@ -1036,6 +1056,7 @@ def parse_vault_config(config_path):
         "api_addr": payload.get("api_addr") or "",
         "listener_urls": listener_urls,
         "tls_read_paths": listener_tls_paths,
+        "listener_client_ca": listener_client_ca,
         "log_file": payload.get("log_file") or "",
         "audit_paths": payload.get("audit_paths") or [],
         "local_storage_type": local_storage_type,
@@ -1248,8 +1269,41 @@ def load_es_runtime():
     }, ""
 
 
+# The only URLs this helper gives to curl: http or https, a host name or an
+# address, an optional port, an optional path and query. No user name.
+PLAIN_HTTP_URL = re.compile(
+    r"https?://(?:[A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~!$&'()*+,;=:%/?-]*)?"
+)
+PLAIN_HTTP_URL_RULE = "is not a plain http or https URL (host, optional port and path, no user name)"
+
+
+def vault_health_target(vault_config):
+    # Returns the Vault health URL, its CA file and what is wrong with the URL.
+    # An empty URL without a problem means that the config names no address and
+    # the check asks systemd instead.
+    if EXPLICIT_VAULT_HEALTH_URL:
+        url, source = EXPLICIT_VAULT_HEALTH_URL, "--vault-health-url"
+        cacert = EXPLICIT_VAULT_HEALTH_CACERT
+    else:
+        api_addr = vault_config.get("api_addr") or ""
+        base_url = api_addr or (vault_config.get("listener_urls") or [""])[0]
+        url = base_url.rstrip("/") + "/v1/sys/health" if base_url else ""
+        source = f"the {'api_addr' if api_addr else 'listener address'} in {vault_config.get('config_path')}"
+        # Without either, curl_json trusts healthcheck.env's CA_CERT.
+        cacert = EXPLICIT_VAULT_HEALTH_CACERT or vault_config.get("listener_client_ca") or ""
+    if url and not PLAIN_HTTP_URL.fullmatch(url):
+        return "", "", (
+            f"the Vault health URL from {source} {PLAIN_HTTP_URL_RULE}; "
+            "give one with --vault-health-url, such as https://127.0.0.1:8200/v1/sys/health"
+        )
+    return url, cacert, ""
+
+
 def curl_json(url, health_env, cacert_override=""):
-    args = ["curl", "--fail-with-body", "--silent", "--show-error"]
+    if not PLAIN_HTTP_URL.fullmatch(url):
+        return None, f"the URL {PLAIN_HTTP_URL_RULE}, so curl was not run"
+    args = ["curl", "--fail-with-body", "--silent", "--show-error", "--write-out", "\n%{http_code}"]
+    args.extend(["--proto", "=http,https", "--connect-timeout", "5", "--max-time", "20"])
     cacert = cacert_override or health_env.get("CA_CERT", "")
     if cacert:
         args.extend(["--cacert", cacert])
@@ -1257,12 +1311,30 @@ def curl_json(url, health_env, cacert_override=""):
         args.extend(["--cert", health_env["OPERATOR_CERT"]])
     if health_env.get("OPERATOR_KEY"):
         args.extend(["--key", health_env["OPERATOR_KEY"]])
-    args.append(url)
-    proc = run_command(args)
-    if proc.returncode != 0:
-        return None, proc.stderr.strip() or proc.stdout.strip() or f"curl failed for {url}"
+    args.extend(["--url", url])
+    proc = run_command_bytes(args)
+    body_bytes, _, code_bytes = proc.stdout.rpartition(b"\n")
     try:
-        return json.loads(proc.stdout), ""
+        code = code_bytes.strip().decode("ascii")
+    except UnicodeDecodeError:
+        code = ""
+    if len(code) != 3 or not code.isdigit() or code == "000":
+        code = ""
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        if code and code != "200":
+            return None, f"HTTP {code}"
+        return None, stderr or f"curl failed for {url}"
+    if not code:
+        return None, "HTTP status missing"
+    if code != "200":
+        return None, f"HTTP {code}"
+    try:
+        body = body_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "HTTP 200 answer is not valid UTF-8"
+    try:
+        return json.loads(body), ""
     except Exception as exc:  # noqa: BLE001
         return None, f"failed to decode json from {url}: {exc}"
 
@@ -1304,6 +1376,8 @@ def probe_es_health(es_runtime, health_env):
     payload, error = curl_json(es_runtime["health_url"], health_env)
     if payload is None:
         return {"status": "fail", "url": es_runtime["health_url"], "summary": error}
+    if not isinstance(payload, dict):
+        return {"status": "fail", "url": es_runtime["health_url"], "summary": "ES /health answer is not a JSON object"}
     ok = payload.get("ready") is True and payload.get("status") == "healthy"
     return {"status": "pass" if ok else "fail", "url": es_runtime["health_url"], "summary": "ES /health responded"}
 
@@ -1491,6 +1565,9 @@ def plan_summary():
         for conflict in planned_directory_conflicts(config_access, tls_items, storage_access, log_access, audit_access):
             blockers.append({"name": "path_ownership_conflict", "summary": conflict})
 
+    vault_health_problem = vault_health_target(vault_config or {})[2]
+    if vault_health_problem:
+        blockers.append({"name": "vault_health_url", "summary": vault_health_problem})
     if health_env is None:
         blockers.append({"name": "healthcheck_env", "summary": health_env_error})
     if es_runtime is None:
@@ -1933,6 +2010,24 @@ def build_apply_summary(result_status, ok, preflight_summary, backup, changes, p
     }
 
 
+def build_blocked_apply_summary(preflight_summary, summary_text):
+    # For an apply that is refused before its first change.
+    blocked = build_apply_summary(
+        "preflight_blocked",
+        False,
+        preflight_summary,
+        {"path": "", "snapshot_path": "", "rollback_notes_path": "", "rollback_notes": []},
+        {"changed_paths": []},
+        {},
+        [],
+        summary_text,
+    )
+    blocked["apply_performed"] = False
+    blocked["governed_smoke_performed"] = False
+    blocked["proof"].update(host_mutation_performed=False, governed_execution_smoke_run=False)
+    return blocked
+
+
 summary = {}
 exit_code = 0
 
@@ -1945,46 +2040,34 @@ try:
             preflight_summary, preflight_error = read_json_file(PRECHECK_PATH)
             if preflight_summary is None:
                 preflight_summary = plan_summary()
-                summary = build_apply_summary(
-                    "preflight_blocked",
-                    False,
-                    preflight_summary,
-                    {"path": "", "snapshot_path": "", "rollback_notes_path": "", "rollback_notes": []},
-                    {"changed_paths": []},
-                    {},
-                    [],
-                    f"existing preflight artifact could not be read: {preflight_error}",
+                summary = build_blocked_apply_summary(
+                    preflight_summary, f"existing preflight artifact could not be read: {preflight_error}"
                 )
                 exit_code = 1
             else:
                 if (preflight_summary.get("schema_version") != SCHEMA_VERSION or (preflight_summary.get("mode") or {}).get("name") != "check_only" or (preflight_summary.get("mode") or {}).get("non_mutating") is not True or (preflight_summary.get("plan") or {}).get("apply_ready") is not True):
-                    summary = build_apply_summary(
-                        "preflight_blocked",
-                        False,
-                        preflight_summary,
-                        {"path": "", "snapshot_path": "", "rollback_notes_path": "", "rollback_notes": []},
-                        {"changed_paths": []},
-                        {},
-                        [],
-                        "existing preflight artifact did not prove apply readiness",
+                    summary = build_blocked_apply_summary(
+                        preflight_summary, "existing preflight artifact did not prove apply readiness"
                     )
                     exit_code = 1
-                else:
-                    pass
         else:
             preflight_summary = plan_summary()
             write_json(PRECHECK_PATH, preflight_summary)
             if (preflight_summary.get("plan") or {}).get("apply_ready") is not True:
-                summary = build_apply_summary(
-                    "preflight_blocked",
-                    False,
-                    preflight_summary,
-                    {"path": "", "snapshot_path": "", "rollback_notes_path": "", "rollback_notes": []},
-                    {"changed_paths": []},
-                    {},
-                    [],
-                    "preflight checks were rerun and are not ready for apply",
+                summary = build_blocked_apply_summary(
+                    preflight_summary, "preflight checks were rerun and are not ready for apply"
                 )
+                exit_code = 1
+
+        if not summary:
+            # Read again here, because the preflight artifact may be older than
+            # the config. The checks after the restart use this address.
+            config_path = ((preflight_summary.get("validation") or {}).get("config_access") or {}).get("path", "")
+            vault_config, vault_health_problem = parse_vault_config(config_path)
+            if vault_config is not None:
+                vault_health_url, vault_cacert, vault_health_problem = vault_health_target(vault_config)
+            if vault_health_problem:
+                summary = build_blocked_apply_summary(preflight_summary, f"{vault_health_problem}; nothing was changed")
                 exit_code = 1
 
         if not summary:
@@ -2009,20 +2092,6 @@ try:
 
             health_env, health_env_error = load_health_env()
             es_runtime, es_runtime_error = load_es_runtime()
-            vault_health_url = EXPLICIT_VAULT_HEALTH_URL
-            vault_cacert = EXPLICIT_VAULT_HEALTH_CACERT
-            if not vault_health_url:
-                config_node = preflight_summary.get("validation", {}).get("config_access", {})
-                config_path = config_node.get("path", "")
-                if config_path:
-                    config_meta, config_meta_error = parse_vault_config(config_path)
-                    if config_meta_error == "":
-                        base_url = config_meta.get("api_addr") or (config_meta.get("listener_urls") or [""])[0]
-                        if base_url:
-                            vault_health_url = base_url.rstrip("/") + "/v1/sys/health"
-                        if not vault_cacert and config_meta.get("tls_read_paths"):
-                            vault_cacert = config_meta["tls_read_paths"][-1]
-
             vault_health = (
                 probe_vault_health(vault_health_url, vault_cacert, health_env or {})
                 if health_env is not None

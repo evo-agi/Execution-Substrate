@@ -890,8 +890,21 @@ func TestFollowsEveryPlaceESReadsItsParts(t *testing.T) {
 		"es/admission/service.go NewService reads cfg.Verification.Provenance in: provenanceVerifier, err := newEd25519Verifier(cfg.Verification.Provenance)",
 		"es/admission/service.go NewService uses egsClient in: Service{egsClient: egsClient}",
 		"es/admission/service.go NewService uses provenanceVerifier in: Service{provenanceVerifier: provenanceVerifier}",
+		// The files that ES holds to the parent-folder rule when it starts
+		// (internal/pathtrust). An es.json that names a file the rule refuses
+		// has no running ES, which checkInEffect reports. The command does not
+		// repeat the rule: it judges by the user that runs it, and this
+		// command runs as root, not as ES's user, so it would refuse folders
+		// that ES accepts.
+		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths reads c.Dependencies.ExecutionGovernance in: paths := []pathtrust.Path{",
+		"es/config/config.go (Config).TrustedPaths uses paths in: paths = append(paths, pathtrust.Path{Name: \"environment variable SSL_CERT_FILE\", Value: c.SystemCABundleFile})",
+		"es/config/config.go (Config).TrustedPaths uses paths in: return append(paths,",
+		"es/config/config.go (Config).TrustedPaths uses paths in: return paths",
 		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: egsAndNomadTimeout := uint64(c.Dependencies.ExecutionGovernance.TimeoutSeconds) + uint64(c.Nomad.TimeoutSeconds)",
-		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.Validate(\"dependencies.execution_governance\")",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.validateFields(\"dependencies.execution_governance\")",
+		"es/config/config.go (Config).Validate reads c.Dependencies.ExecutionGovernance in: err := c.Dependencies.ExecutionGovernance.validateTimeoutLimit(\"dependencies.execution_governance\")",
 		// The limit on the EGS timeout plus nomad.timeout_seconds (SEC-1,
 		// the revocation runbook's two-minute wait): an es.json above it has
 		// no running ES, which checkInEffect reports. The command reads no

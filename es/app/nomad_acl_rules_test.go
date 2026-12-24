@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -591,17 +592,35 @@ func TestNomadACLToolCheckTokenFileRules(t *testing.T) {
 		rulesMust(t, os.Symlink(realDir, link))
 		return filepath.Join(link, "es-token")
 	}
-	openParent := func(t *testing.T) string {
+	openParent := func(t *testing.T, mode os.FileMode) string {
 		parent := filepath.Join(t.TempDir(), "open")
 		rulesMust(t, os.Mkdir(parent, 0o700))
-		rulesMust(t, os.Chmod(parent, 0o777))
+		rulesMust(t, os.Chmod(parent, mode))
 		path := filepath.Join(parent, "es-token")
 		rulesMust(t, os.WriteFile(path, []byte(testESNomadToken+"\n"), 0o400))
 		return path
 	}
+	linkedToken := func(t *testing.T) string {
+		target := writeToken(t, testESNomadToken+"\n", 0o400)
+		link := filepath.Join(t.TempDir(), "es-token")
+		rulesMust(t, os.Symlink(target, link))
+		return link
+	}
 	hardLinked := func(t *testing.T) string {
 		path := writeToken(t, testESNomadToken+"\n", 0o400)
 		rulesMust(t, os.Link(path, filepath.Join(filepath.Dir(path), "other-name")))
+		return path
+	}
+	namedPipe := func(t *testing.T) string {
+		path := filepath.Join(t.TempDir(), "es-token")
+		rulesMust(t, syscall.Mkfifo(path, 0o600))
+		rulesMust(t, os.Chmod(path, 0o600))
+		go func() {
+			writer, openErr := os.OpenFile(path, os.O_WRONLY, 0)
+			if openErr == nil {
+				_ = writer.Close()
+			}
+		}()
 		return path
 	}
 	type row struct {
@@ -636,11 +655,56 @@ func TestNomadACLToolCheckTokenFileRules(t *testing.T) {
 			"parent directory",
 		},
 		{
-			"parent directory writable by others",
+			"parent directory group-writable (mode 0770)",
 			func(t *testing.T) []string {
-				return []string{"--es-token-file", openParent(t)}
+				return []string{"--es-token-file", openParent(t, 0o770)}
 			},
 			"must not be writable by group or others",
+		},
+		{
+			"parent directory writable by others (mode 0703)",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", openParent(t, 0o703)}
+			},
+			"must not be writable by group or others",
+		},
+		{
+			"token file is a symbolic link to a good token file",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", linkedToken(t)}
+			},
+			"unavailable or is a symbolic link",
+		},
+		{
+			"token file does not exist",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", filepath.Join(t.TempDir(), "missing-es-token")}
+			},
+			"does not exist",
+		},
+		{
+			"root-owned parent directory is allowed for a missing token",
+			func(t *testing.T) []string {
+				path := filepath.Join("/usr", ".es-acl-rules-missing-token-"+strconv.Itoa(os.Getpid()))
+				return []string{"--es-token-file", path}
+			},
+			"does not exist",
+		},
+		{
+			"token file is a directory",
+			func(t *testing.T) []string {
+				path := filepath.Join(t.TempDir(), "es-token")
+				rulesMust(t, os.Mkdir(path, 0o700))
+				return []string{"--es-token-file", path}
+			},
+			"must be a regular file with one link",
+		},
+		{
+			"token file is a named pipe and not a regular file",
+			func(t *testing.T) []string {
+				return []string{"--es-token-file", namedPipe(t)}
+			},
+			"must be a regular file with one link",
 		},
 		{"token owner has trailing text", func(*testing.T) []string {
 			return []string{"--es-token-file", f.esTokenFile, "--es-token-owner", owner + ":extra"}
@@ -672,6 +736,23 @@ func TestNomadACLToolCheckTokenFileRules(t *testing.T) {
 			rulesExpectRefusal(t, test.name, output, err, test.want)
 		})
 	}
+}
+
+func TestNomadACLToolCheckRefusesATokenFolderOwnedByAnotherUser(t *testing.T) {
+	if !continueTestAsRoot(t, "to own a token folder by another user") {
+		return
+	}
+	f := newRulesACLCheckFixture(t)
+	parent := filepath.Join(t.TempDir(), "other-owned")
+	rulesMust(t, os.Mkdir(parent, 0o700))
+	tokenFile := filepath.Join(parent, "es-token")
+	rulesMust(t, os.WriteFile(tokenFile, []byte(testESNomadToken+"\n"), 0o400))
+	rulesMust(t, os.Chown(parent, 12345, 12345))
+	rulesMust(t, os.Chmod(parent, 0o700))
+	output, err := runNomadACLTool(t, "check", "--addr", f.server, "--ca-file", f.caFile,
+		"--es-token-file", tokenFile)
+	rulesExpectRefusal(t, "folder owned by another user", output, err,
+		"must belong to root or the current user")
 }
 
 func rulesWriteESConfig(t *testing.T, body string) string {
@@ -798,6 +879,20 @@ func TestNomadACLToolPlacementRules(t *testing.T) {
 			}
 		})
 	}
+	t.Run("an ES config that is a directory is refused", func(t *testing.T) {
+		config := filepath.Join(t.TempDir(), "es.json")
+		rulesMust(t, os.Mkdir(config, 0o700))
+		fake := &fakeNomadForPlacement{
+			nodes:  []map[string]any{placementNodeStub("eligible")},
+			detail: healthy,
+			plan:   placementPlanPlaced,
+		}
+		output, err := run(t, fake, config, "--wait-seconds", "0")
+		rulesExpectRefusal(t, "config directory", output, err, "is not a regular file")
+		if fake.requests != 0 {
+			t.Fatalf("an ES config directory reached Nomad %d time(s)", fake.requests)
+		}
+	})
 	for _, flag := range []string{"--es-token-owner", "--observer-token-owner"} {
 		t.Run("an owner mismatch is refused before any request "+flag, func(t *testing.T) {
 			fake := &fakeNomadForPlacement{nodes: []map[string]any{placementNodeStub("eligible")}, detail: healthy, plan: placementPlanPlaced}
@@ -1024,6 +1119,28 @@ func TestNomadACLToolProvisionWritesTokensWithCustody(t *testing.T) {
 	}
 }
 
+func TestNomadACLToolProvisionRefusesALongManagementTokenFileName(t *testing.T) {
+	server := startRulesProvisionServer(t)
+	dir := filepath.Join(t.TempDir(), "nomad-acl")
+	rulesMust(t, os.Mkdir(dir, 0o700))
+	managementFile := filepath.Join(dir, strings.Repeat("m", 240))
+	esTokenFile := filepath.Join(dir, "es-token")
+	fake := newRulesProvisionNomad()
+	output, err := server.provision(t, fake, managementFile, esTokenFile)
+	rulesExpectRefusal(t, "long management token file name", output, err, "could not write")
+	requests := fake.snapshotRequests()
+	for _, request := range requests {
+		if request.Method != http.MethodGet {
+			t.Fatalf("provision sent %s %s after refusing to write the management token file",
+				request.Method, request.Path)
+		}
+	}
+	names := rulesDirEntries(t, dir)
+	if len(names) != 0 {
+		t.Fatalf("refused provision left files in the token folder: %v", names)
+	}
+}
+
 func TestNomadACLToolProvisionChecksBootstrapAndTokenAnswers(t *testing.T) {
 	server := startRulesProvisionServer(t)
 	t.Run("a 200 bootstrap answer whose secret is not a management token is refused", func(t *testing.T) {
@@ -1075,6 +1192,34 @@ func TestNomadACLToolProvisionChecksBootstrapAndTokenAnswers(t *testing.T) {
 		data, readErr := os.ReadFile(managementFile)
 		if readErr != nil || strings.TrimSpace(string(data)) != keptSecret {
 			t.Fatalf("provision changed or removed the management token file after HTTP 500: %v", readErr)
+		}
+	})
+	t.Run("a 400 for another reason keeps the management file and quotes the answer", func(t *testing.T) {
+		managementFile, esTokenFile, fake := rulesProvisionCase(t)
+		existedAtBootstrap := false
+		var before []byte
+		fake.bootstrap = func(string) (int, any) {
+			data, readErr := os.ReadFile(managementFile)
+			existedAtBootstrap = readErr == nil
+			before = data
+			return http.StatusBadRequest, map[string]string{"error": "invalid acl token"}
+		}
+		output, err := server.provision(t, fake, managementFile, esTokenFile)
+		want := "nomad acl: refused: nomad ACL bootstrap returned HTTP 400: " +
+			`{"error":"invalid acl token"}; the management token was kept in the ` +
+			"management token file, so a rerun can finish or reuse it\n"
+		t.Logf("400 invalid acl token: err=%v output=%q", err, output)
+		if err == nil || output != want {
+			t.Fatalf("invalid acl token 400 was not refused as quoted: err=%v output=%q want=%q",
+				err, output, want)
+		}
+		if !existedAtBootstrap {
+			t.Fatal("the management token file was not written before bootstrap")
+		}
+		after, readErr := os.ReadFile(managementFile)
+		if readErr != nil || !bytes.Equal(after, before) {
+			t.Fatalf("provision changed or removed the management token file after HTTP 400: %v",
+				readErr)
 		}
 	})
 	t.Run("a created token answer without an accessor is refused", func(t *testing.T) {
@@ -1202,20 +1347,33 @@ func TestNomadACLToolProvisionRefusesUnsafeStatesSafely(t *testing.T) {
 		}
 	})
 	if os.Geteuid() != 0 {
-		t.Run("a non-root owner mismatch is refused and leaves no temporary file", func(t *testing.T) {
-			managementFile, esTokenFile, fake := rulesProvisionCase(t)
-			other := strconv.Itoa(os.Geteuid()+1) + ":" + strconv.Itoa(os.Getegid()+1)
-			output, err := server.provision(t, fake, managementFile, esTokenFile, "--es-token-owner", other)
-			rulesExpectRefusal(t, "owner mismatch write", output, err, "only root can write ES token file")
-			_, statErr := os.Lstat(esTokenFile)
-			if !os.IsNotExist(statErr) {
-				t.Fatalf("refused provision wrote the ES token file: %v", statErr)
-			}
-			names := rulesDirEntries(t, filepath.Dir(managementFile))
-			if len(names) != 1 || names[0] != "management-token" {
-				t.Fatalf("refused provision left files behind: %v", names)
-			}
-		})
+		for _, test := range []struct {
+			name, owner string
+		}{
+			{
+				"a non-root uid mismatch is refused and leaves no temporary file",
+				strconv.Itoa(os.Geteuid()+1) + ":" + strconv.Itoa(os.Getegid()),
+			},
+			{
+				"a non-root gid mismatch is refused and leaves no temporary file",
+				strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid()+1),
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				managementFile, esTokenFile, fake := rulesProvisionCase(t)
+				output, err := server.provision(t, fake, managementFile, esTokenFile,
+					"--es-token-owner", test.owner)
+				rulesExpectRefusal(t, test.name, output, err, "only root can write ES token file")
+				_, statErr := os.Lstat(esTokenFile)
+				if !os.IsNotExist(statErr) {
+					t.Fatalf("refused provision wrote the ES token file: %v", statErr)
+				}
+				names := rulesDirEntries(t, filepath.Dir(managementFile))
+				if len(names) != 1 || names[0] != "management-token" {
+					t.Fatalf("refused provision left files behind: %v", names)
+				}
+			})
+		}
 	}
 }
 

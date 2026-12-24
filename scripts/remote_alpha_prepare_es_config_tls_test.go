@@ -120,7 +120,7 @@ exit 2
 	writeExecutable(t, dir, "chown", esConfigTLSPrepMutationScript("chown", ""))
 	writeExecutable(t, dir, "chmod", esConfigTLSPrepMutationScript("chmod", ""))
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(esConfigPath)+`case "$1" in
   restart)
     if [ "${REMOTE_ALPHA_TEST_FORBID_MUTATIONS:-false}" = "true" ]; then
       echo "systemctl restart should not be called in check-only mode" >&2
@@ -190,10 +190,20 @@ EOF
 esac
 exit 1
 `, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
-	writeExecutable(t, dir, "curl", `#!/bin/sh
-url=""
+	writeExecutable(t, dir, "curl", `#!/bin/bash
+`+serviceConfigCurlTimeLimits+`url=""
+wformat=""
+prev=""
 for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
   case "$arg" in
+    --write-out)
+      prev="--write-out"
+      ;;
     http://*|https://*)
       url="$arg"
       ;;
@@ -215,6 +225,10 @@ EOF
     exit 1
     ;;
 esac
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/200}"
+fi
 `)
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 if [ "$1" != "-c" ]; then
@@ -239,9 +253,10 @@ func esConfigTLSPrepExpectedSliceShell(binaryPath, configPath, healthcheckEnvPat
 remote_alpha_es_config_tls_prep_expected_binary_path=%q
 remote_alpha_es_config_tls_prep_expected_config_path=%q
 remote_alpha_es_config_tls_prep_expected_healthcheck_env_path=%q
+remote_alpha_es_config_tls_prep_expected_user_identity_lock_path=%q
 remote_alpha_es_config_tls_prep_expected_service_unit_path=%q
 remote_alpha_es_config_tls_prep_expected_tls_dir=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, tlsDir)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, tlsDir)
 }
 
 func slicesContain(values []string, want string) bool {
@@ -255,7 +270,30 @@ func slicesContain(values []string, want string) bool {
 
 func TestRemoteAlphaESConfigTLSPrepPassWritesSummaryAndRewritesConfig(t *testing.T) {
 	t.Parallel()
+	runESConfigTLSPrep(t, "")
+}
 
+// The wrapper on another machine fetches whatever is at the path that the
+// tool names last on stdout, so the tool must not name a summary that it
+// could not write.
+func TestRemoteAlphaESConfigTLSPrepDoesNotNameASummaryItCannotWrite(t *testing.T) {
+	t.Parallel()
+	runESConfigTLSPrepWith(t, "", true)
+}
+
+// runESConfigTLSPrep runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runESConfigTLSPrep(t *testing.T, silentURL string) {
+	t.Helper()
+	runESConfigTLSPrepWith(t, silentURL, false)
+}
+
+// runESConfigTLSPrepWith is runESConfigTLSPrep, and with summaryIsFolder a
+// folder stands where the tool writes its summary: then it checks only that
+// the tool fails and names no summary.
+func runESConfigTLSPrepWith(t *testing.T, silentURL string, summaryIsFolder bool) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -470,15 +508,40 @@ ExecStart=%s -config %s
 
 	setupFakeESConfigTLSPrepCommands(t, fakeBin, unitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, "es", "ds adm wheel", ownerships)
 
-	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin,
+	call := "remote_alpha_es_config_tls_prep_main"
+	if summaryIsFolder {
+		if err := os.Mkdir(summaryPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if silentURL != "" || summaryIsFolder {
+		call += " | sed 's/^/stdout: /'"
+	}
+	output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
+
 		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+backupRoot,
 		"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH="+backupSentinelPath,
 		"REMOTE_ALPHA_TEST_BACKUP_PATH_FILE="+backupPathFile,
 		"REMOTE_ALPHA_TEST_BACKUP_TIMESTAMP="+backupTimestamp,
 		"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+mutationLogPath,
-	), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+"remote_alpha_es_config_tls_prep_main")
+	)...), esConfigTLSPrepExpectedSliceShell(esBinaryPath, esConfigPath, healthcheckEnvPath, unitPath, dedicatedTLSDir)+call)
+	if summaryIsFolder {
+		if err == nil || !strings.Contains(string(output), "Is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
+			t.Fatalf("the tool returned %v with a folder at its summary's path, want a failure that says so and names no summary:\n%s", err, output)
+		}
+		return
+	}
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(esConfigPath), summaryPath, output, err)
+		// The wrapper for another machine fetches a summary only when stdout
+		// names it, after failed checks too.
+		if !strings.Contains(string(output), "stdout: "+summaryPath+"\n") {
+			t.Errorf("stdout does not name the summary that the tool wrote:\n%s", output)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("ES config/TLS prep helper failed: %v\n%s", err, output)
 	}
@@ -1690,14 +1753,16 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideEnv(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		env     string
-		snippet string
+		name     string
+		env      string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "service name",
-			env:     "REMOTE_ALPHA_SERVICE_NAME=other",
-			snippet: "REMOTE_ALPHA_SERVICE_NAME",
+			name:     "service name",
+			env:      "REMOTE_ALPHA_SERVICE_NAME=other",
+			snippet:  "REMOTE_ALPHA_SERVICE_NAME",
+			wantLine: "remote alpha ES config/TLS prep does not accept REMOTE_ALPHA_SERVICE_NAME: it always uses es (got other)",
 		},
 		{
 			name:    "prep user",
@@ -1749,6 +1814,11 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideEnv(t *testing.T) {
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
 			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
 		})
 	}
 }
@@ -1757,14 +1827,16 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideFlags(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		body    string
-		snippet string
+		name     string
+		body     string
+		snippet  string
+		wantLine string
 	}{
 		{
-			name:    "service name",
-			body:    "remote_alpha_es_config_tls_prep_main --service-name other",
-			snippet: "--service-name",
+			name:     "service name",
+			body:     "remote_alpha_es_config_tls_prep_main --service-name other",
+			snippet:  "--service-name",
+			wantLine: "remote alpha ES config/TLS prep does not accept --service-name: it always uses the value in this repository",
 		},
 		{
 			name:    "prep user",
@@ -1816,6 +1888,11 @@ func TestRemoteAlphaESConfigTLSPrepRejectsSliceOverrideFlags(t *testing.T) {
 			if !strings.Contains(string(output), tc.snippet) {
 				t.Fatalf("expected output to mention %q, got %q", tc.snippet, output)
 			}
+			if tc.wantLine != "" {
+				if got := strings.TrimSpace(string(output)); got != tc.wantLine {
+					t.Fatalf("expected output line %q, got %q", tc.wantLine, got)
+				}
+			}
 		})
 	}
 }
@@ -1843,5 +1920,35 @@ exec /usr/bin/id "$@"
 	}
 	if !strings.Contains(string(output), "must run as root") {
 		t.Fatalf("expected root failure message, got %q", output)
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepHealthProbeRequiresStatus200(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range healthProbeStatusCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmpDir := t.TempDir()
+			fakeBin := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+				t.Fatalf("mkdir fake bin: %v", err)
+			}
+			writeHealthProbeCurlStandIn(t, fakeBin)
+			healthEnvMetaPath := filepath.Join(tmpDir, "health-env-meta.json")
+			writeHealthEnvMeta(t, healthEnvMetaPath, tmpDir)
+
+			output, err := runSourcedESConfigTLSPrepHelper(t, envWithPath(fakeBin, healthProbeCaseEnv(tc)...), fmt.Sprintf(
+				"remote_alpha_es_config_tls_prep_health_probe_meta %q %q %q %q %q || exit $?",
+				"https://10.0.0.10:8445/health",
+				healthEnvMetaPath,
+				filepath.Join(tmpDir, "health.out"),
+				filepath.Join(tmpDir, "health.err"),
+				"artifact_registry",
+			))
+			checkHealthProbeStatusCase(t, tc, output, err)
+		})
 	}
 }
