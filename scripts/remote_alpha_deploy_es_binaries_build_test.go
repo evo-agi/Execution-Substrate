@@ -4,7 +4,7 @@ package scripts_test
 // which the stage step runs on the caller's workstation, is the hermetic
 // build of the AGS and ES upgrades, with their build inputs block and go
 // build info block (O93-4 of the AGS upgrade's audits): these tests run it
-// with the fake go and the fixture of the AGS upgrade's build tests
+// with the fake go and the fixture of the service upgrade's build tests
 // (newBuildRepo), for what the deployment adds (its five binaries, their
 // build info, its provenance, a payload folder in the clone's output
 // folder) and the block's refusals that reach it.

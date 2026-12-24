@@ -3664,7 +3664,8 @@ func newLocalStartRulesServiceLaunch(t *testing.T, service string) *LocalStartRu
 	if service == "ars" {
 		inline := []string{"python", "-I", "-X", "utf8", "-", config, "4242:4343", f.image, launch.name, checker}
 		inline = append(inline, launch.specs...)
-		launch.events = [][]string{idEvents[0], idEvents[1], imageEvent, rmEvent, inline, runEvent}
+		stopEvent := LocalStartRulesParts("docker", "stop", launch.name)
+		launch.events = [][]string{idEvents[0], idEvents[1], imageEvent, stopEvent, rmEvent, inline, runEvent}
 		return launch
 	}
 	pathEvent := append([]string{"python"}, launch.pathCheck...)
@@ -3864,7 +3865,7 @@ func TestLocalStartRulesServiceLauncherRunCommands(t *testing.T) {
 		if code != 1 || stdout != "" || stderr != refusal+"\n" {
 			t.Fatalf("exit=%d stdout=%q stderr=%q, want exit 1 and %q", code, stdout, stderr, refusal+"\n")
 		}
-		launch.f.LocalStartRulesRequireEvents(t, launch.events[:5]...)
+		launch.f.LocalStartRulesRequireEvents(t, launch.events[:6]...)
 		if _, err := os.Lstat(passed); !os.IsNotExist(err) {
 			t.Fatalf("refused ARS check created the passed file: %v", err)
 		}
@@ -4155,7 +4156,7 @@ func TestLocalStartRulesServiceLauncherSignalTraps(t *testing.T) {
 			if got := command.ProcessState.ExitCode(); got != test.want {
 				t.Fatalf("launcher exit = %d, want %d: %s", got, test.want, output.String())
 			}
-			launch.f.LocalStartRulesRequireEvents(t, launch.events[:5]...)
+			launch.f.LocalStartRulesRequireEvents(t, launch.events[:6]...)
 			if _, err := os.Lstat(passed); !os.IsNotExist(err) {
 				t.Fatalf("signalled launcher created the passed-check file: %v", err)
 			}
