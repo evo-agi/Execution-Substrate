@@ -77,6 +77,11 @@ type SignerConfig struct {
 	PublicKeyHex  string `json:"public_key_hex"`
 }
 
+// MaxTimeoutSeconds bounds each timeout AGS turns into a time.Duration, as in
+// ES. A larger value is refused at startup, so a mistyped number cannot wrap
+// around to a negative duration, or to 0, which is no limit at all.
+const MaxTimeoutSeconds = 3600
+
 func Load(path string) (Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return Config{}, fmt.Errorf("config path is required")
@@ -124,14 +129,14 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if c.HTTP.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.read_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.write_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.ShutdownTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.shutdown_timeout_seconds must be greater than 0")
+	if err := validateTimeoutSeconds("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.TLS.CertFile) == "" {
@@ -183,8 +188,15 @@ func (c DependencyConfig) Validate(field string) error {
 	if strings.TrimSpace(c.RootCAFile) == "" {
 		return fmt.Errorf("%s.root_ca_file is required", field)
 	}
-	if c.TimeoutSeconds <= 0 {
-		return fmt.Errorf("%s.timeout_seconds must be greater than 0", field)
+	return validateTimeoutSeconds(field+".timeout_seconds", c.TimeoutSeconds)
+}
+
+func validateTimeoutSeconds(field string, seconds int) error {
+	if seconds <= 0 {
+		return fmt.Errorf("%s must be greater than 0", field)
+	}
+	if seconds > MaxTimeoutSeconds {
+		return fmt.Errorf("%s is %d, above the limit of %d: lower it", field, seconds, MaxTimeoutSeconds)
 	}
 	return nil
 }

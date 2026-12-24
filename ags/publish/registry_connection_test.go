@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -13,13 +14,17 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"execution-substrate/ags/config"
+	arscontract "execution-substrate/ars/contract"
 )
 
 // net/http goes on making a connection after the request that wanted it has
@@ -53,11 +58,13 @@ func TestRegistryClientGivesUpConnectionsWithItsTimeout(t *testing.T) {
 	t.Run("a registry that takes no connection", func(t *testing.T) {
 		t.Parallel()
 		address := fullListener(t)
-		transport := newRegistryClient(t, address).client.Transport.(interface{ Unwrap() http.RoundTripper }).Unwrap().(*http.Transport)
+		client := newRegistryClient(t, address)
+		transport := registryTransport(client)
 		if transport.DialContext == nil {
 			t.Fatal("AGS sets no limit for making a connection")
 		}
 		ended := make(chan error, 1)
+		start := time.Now()
 		go func() {
 			connection, err := transport.DialContext(context.Background(), "tcp", address)
 			if err == nil {
@@ -71,21 +78,88 @@ func TestRegistryClientGivesUpConnectionsWithItsTimeout(t *testing.T) {
 			if !errors.As(err, &limit) || !limit.Timeout() {
 				t.Errorf("the connection ended with %v, want a timeout", err)
 			}
+			if after := time.Since(start); after < client.client.Timeout {
+				t.Errorf("AGS gave up the connection after %v, before its timeout of %v", after, client.client.Timeout)
+			}
 		case <-time.After(20 * time.Second):
 			t.Error("after 20 seconds AGS still tries to connect, with a timeout of 1")
 		}
 	})
 }
 
+func TestRegistryClientKeepsConnectionsOnlyForAWhile(t *testing.T) {
+	client := newRegistryClient(t, "127.0.0.1:1")
+	transport := registryTransport(client)
+	if transport.TLSHandshakeTimeout != client.client.Timeout {
+		t.Errorf("a TLS handshake may take %v, want the request's timeout of %v", transport.TLSHandshakeTimeout, client.client.Timeout)
+	}
+	if transport.IdleConnTimeout != 90*time.Second {
+		t.Errorf("AGS keeps a connection that no request uses for %v, want 90 seconds", transport.IdleConnTimeout)
+	}
+}
+
+// A redirect is the registry's answer. Followed, it would send the bytes of
+// an upload to any address the registry names, and leave a connection open to
+// each.
+func TestRegistryClientFollowsNoRedirect(t *testing.T) {
+	var followed atomic.Int32
+	healthy := func(w http.ResponseWriter, _ *http.Request) {
+		followed.Add(1)
+		_, _ = io.WriteString(w, `{"status":"healthy","ready":true}`)
+	}
+	other := httptest.NewServer(http.HandlerFunc(healthy))
+	defer other.Close()
+
+	for name, target := range map[string]string{"another path of the registry": "/moved", "another address": other.URL + "/moved"} {
+		t.Run(name, func(t *testing.T) {
+			var asked atomic.Int32
+			registry := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/moved" {
+					healthy(w, r)
+					return
+				}
+				asked.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Location", target)
+				w.WriteHeader(http.StatusTemporaryRedirect)
+			}))
+			client := newRegistryClient(t, registry.Listener.Addr().String())
+			registry.TLS = &tls.Config{Certificates: registryTransport(client).TLSClientConfig.Certificates}
+			registry.StartTLS()
+			defer registry.Close()
+
+			if client.checkReady(t.Context()) {
+				t.Error("a registry that answers /health with a redirect is ready")
+			}
+			for what, err := range map[string]error{
+				"an upload":      client.putBlob(t.Context(), "sha256:"+strings.Repeat("ab", 32), []byte("blob")),
+				"a registration": client.registerArtifact(t.Context(), arscontract.RegisterArtifactRequest{}),
+			} {
+				var status *registryStatusError
+				if !errors.As(err, &status) || status.status != http.StatusTemporaryRedirect {
+					t.Errorf("%s answered with a redirect gives %v, want the registry's status 307", what, err)
+				}
+			}
+			if asked.Load() != 3 || followed.Load() != 0 {
+				t.Errorf("the registry got %d requests and the address in its answer %d, want 3 and 0", asked.Load(), followed.Load())
+			}
+		})
+	}
+}
+
+func registryTransport(client *dependencyClient) *http.Transport {
+	return client.client.Transport.(interface{ Unwrap() http.RoundTripper }).Unwrap().(*http.Transport)
+}
+
 // newRegistryClient returns AGS's client for a registry at address, with a
-// timeout of 1 second.
+// timeout of 1 second. The registry's certificate is the client's own.
 func newRegistryClient(t *testing.T, address string) *dependencyClient {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"registry.example"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)

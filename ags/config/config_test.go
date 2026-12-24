@@ -41,6 +41,36 @@ func validTestConfig(t *testing.T) Config {
 	}
 }
 
+// A number of seconds that is too large for a time.Duration can wrap around to
+// 0, and a timeout of 0 is no limit at all.
+func TestTimeoutsAreAtMostOneHour(t *testing.T) {
+	for name, field := range map[string]func(*Config) *int{
+		"http.read_timeout_seconds":                      func(c *Config) *int { return &c.HTTP.ReadTimeoutSeconds },
+		"http.write_timeout_seconds":                     func(c *Config) *int { return &c.HTTP.WriteTimeoutSeconds },
+		"http.shutdown_timeout_seconds":                  func(c *Config) *int { return &c.HTTP.ShutdownTimeoutSeconds },
+		"dependencies.artifact_registry.timeout_seconds": func(c *Config) *int { return &c.Dependencies.ArtifactRegistry.TimeoutSeconds },
+	} {
+		for seconds, want := range map[int]string{
+			-1:                name + " must be greater than 0",
+			0:                 name + " must be greater than 0",
+			1:                 "",
+			3600:              "",
+			3601:              name + " is 3601, above the limit of 3600: lower it",
+			36028797018963968: name + " is 36028797018963968, above the limit of 3600: lower it",
+		} {
+			cfg := validTestConfig(t)
+			*field(&cfg) = seconds
+			got := ""
+			if err := cfg.Validate(); err != nil {
+				got = err.Error()
+			}
+			if got != want {
+				t.Errorf("%s = %d: %q, want %q", name, seconds, got, want)
+			}
+		}
+	}
+}
+
 // security.namespace_issuers binds caller namespaces to client CAs; AGS
 // refuses at startup any list the shared caller authentication rule refuses,
 // and names the entry.

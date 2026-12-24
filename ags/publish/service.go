@@ -511,6 +511,10 @@ func expectedInvokerForCaller(caller CallerIdentity) (InvokerInfo, *Error) {
 	}, nil
 }
 
+// idleConnectionTimeout is how long AGS keeps a connection that no request
+// uses, the same time as Go's default transport.
+const idleConnectionTimeout = 90 * time.Second
+
 func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error) {
 	certificate, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
 	if err != nil {
@@ -540,6 +544,7 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 		Transport: observability.WrapRoundTripper(builderServiceName, "artifact-registry", true, &http.Transport{
 			DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 			TLSHandshakeTimeout: timeout,
+			IdleConnTimeout:     idleConnectionTimeout,
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{certificate},
@@ -547,6 +552,11 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 				ServerName:   cfg.ServerName,
 			},
 		}),
+		// A redirect is the registry's answer, never an instruction: AGS
+		// sends requests to the configured address only.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	return &dependencyClient{

@@ -29,8 +29,10 @@ var clientLimits = map[string][]string{
 // "Shared Conventions"). Outside the tests, each http.Transport and
 // net.Dialer therefore sets a limit for a connection where it is made.
 //
-// Not claimed: the size of a limit, a DialContext that uses no net.Dialer,
-// and connections made in another way, such as net.Dial.
+// Not claimed: the size of a limit, a limit taken away after the literal or on
+// a copy of http.DefaultTransport, a DialContext that uses no net.Dialer, a
+// DialTLSContext, which net/http uses instead of both limits, and connections
+// made in another way, such as net.Dial.
 func TestEveryClientLimitsItsConnections(t *testing.T) {
 	found := map[string]int{}
 	err := filepath.WalkDir(testutil.Root, func(path string, entry fs.DirEntry, err error) error {
@@ -118,10 +120,19 @@ func clientLimitProblems(name, source string) (problems, made []string, err erro
 	// good holds the places where a type is named and nothing without a limit
 	// is made: a literal that sets the fields, and a pointer to the type.
 	good := map[ast.Expr]bool{}
+	// elements holds the element types of lists and maps: []*net.Dialer{{}}
+	// makes a net.Dialer without naming it where it is made.
+	elements := map[ast.Expr]bool{}
 	ast.Inspect(file, func(node ast.Node) bool {
 		switch node := node.(type) {
+		case *ast.ArrayType:
+			elements[node.Elt] = true
+		case *ast.MapType:
+			elements[node.Key], elements[node.Value] = true, true
 		case *ast.StarExpr:
-			good[node.X] = true
+			if !elements[node] {
+				good[node.X] = true
+			}
 		case *ast.CompositeLit:
 			literal := typeName(node.Type)
 			if literal == "" {
@@ -168,6 +179,10 @@ func TestClientLimitProblemsFindsEachKind(t *testing.T) {
 		"a variable":                    {"var d net.Dialer; _ = d", []string{"a.go:10: make a net.Dialer as a literal that sets Timeout"}},
 		"a type of its own":             {"type transport http.Transport", []string{"a.go:10: make a net/http.Transport as a literal that sets DialContext and TLSHandshakeTimeout"}},
 		"literals without their type":   {"_ = []net.Dialer{{KeepAlive: 1}}", []string{"a.go:10: make a net.Dialer as a literal that sets Timeout"}},
+		"a list of pointers":            {"_ = []*net.Dialer{{KeepAlive: 1}}", []string{"a.go:10: make a net.Dialer as a literal that sets Timeout"}},
+		"a map of pointers":             {"_ = map[string]*http.Transport{\"a\": {}}", []string{"a.go:10: make a net/http.Transport as a literal that sets DialContext and TLSHandshakeTimeout"}},
+		"a map with pointers as keys":   {"_ = map[*net.Dialer]string{{}: \"\"}", []string{"a.go:10: make a net.Dialer as a literal that sets Timeout"}},
+		"a named list of pointers":      {"type list []*net.Dialer; _ = list{{}}", []string{"a.go:10: make a net.Dialer as a literal that sets Timeout"}},
 		"a literal inside another type": {"_ = struct{ d *net.Dialer }{&net.Dialer{}}", []string{"a.go:10: this net.Dialer sets no Timeout, so nothing limits a connection that it makes"}},
 	} {
 		source := "package a\n\nimport (\n\t\"net\"\n\t\"net/http\"\n\tweb \"net/http\"\n)\n\nfunc f() {\n" + test.body + "\n}\n"
