@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 
+# Every request through client_run_request has these two curl limits, so a
+# service that accepts the connection and never answers cannot make a helper
+# wait forever.
+CLIENT_CONNECT_TIMEOUT_SECONDS=10
+CLIENT_MAX_TIME_SECONDS=300
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -138,10 +144,12 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code: the
-  # HTTP service code logs_unavailable or execution_not_found,
-  # curl_certificate_verify, exit_code_<code> of a run that has ended, or
+  # HTTP service code logs_unavailable or execution_not_found, the curl
+  # certificate-verify causes curl_certificate_verify and
+  # curl_certificate_verify_60, exit_code_<code> of a run that has ended, or
   # execution_timeout when the helper stopped waiting for a run's end.
   local cause=${3:-}
+  local certificate_verify_note=""
   local reference
   local diagnostics
 
@@ -185,8 +193,11 @@ client_next_step_for_category() {
       esac
       ;;
     "$(client_category_input)")
-      if [[ "${cause}" == "curl_certificate_verify" ]]; then
-        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator. Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+      if [[ "${cause}" == "curl_certificate_verify" || "${cause}" == "curl_certificate_verify_60" ]]; then
+        if [[ "${cause}" == "curl_certificate_verify_60" ]]; then
+          certificate_verify_note=" If curl names no reason, also check that your own CALLER_CERT has not expired."
+        fi
+        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note} Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
       elif [[ "${cause}" == "execution_not_found" ]]; then
         printf '%s\n' "Check the run_id, and ask with the caller identity that submitted the run: ES gives every other caller this answer. If both are right, Nomad no longer shows the run, and its workload may still be running: ask the operator to check that before you submit it as a new run. ${diagnostics} ${reference}"
       else
@@ -334,6 +345,8 @@ client_run_request() {
   args=(
     --silent
     --show-error
+    --connect-timeout "${CLIENT_CONNECT_TIMEOUT_SECONDS}"
+    --max-time "${CLIENT_MAX_TIME_SECONDS}"
     --cacert "${CA_CERT}"
     --cert "${cert}"
     --key "${key}"
@@ -349,18 +362,48 @@ client_run_request() {
     args+=(-H 'Content-Type: application/json' --data @"${body_path}")
   fi
 
+  local client_request_status_path
+  local client_request_hup="false"
   local http_status=""
   local curl_exit=0
+  trap 'client_request_hup="true"' HUP
+  if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
+    trap - HUP
+    if [[ "${client_request_hup}" == "true" ]]; then
+      kill -HUP "$$"
+    fi
+    printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
+    return 7
+  fi
+  trap - HUP
+  if [[ "${client_request_hup}" == "true" ]]; then
+    kill -HUP "$$"
+  fi
+  exec 3<>"${client_request_status_path}"
+  exec 4<"${client_request_status_path}"
+  rm -f "${client_request_status_path}"
+  trap 'trap - INT; kill -INT "$$"' INT
   set +e
-  http_status="$(curl "${args[@]}" "${url}" 2>"${stderr_path}")"
+  curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
+  IFS= read -r -u 4 http_status
+  exec 3>&-
+  exec 4<&-
   set -e
+  trap - INT
 
   if (( curl_exit != 0 )); then
     return "${curl_exit}"
   fi
+  if ! (LC_ALL=C; [[ "${http_status}" =~ ^[0-9]{3}$ ]]); then
+    return 23
+  fi
 
   printf -v "${status_var}" '%s' "${http_status}"
+}
+
+client_cleanup_request_status_files() {
+  rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".* 2>/dev/null || true
 }
 
 client_transport_failure_is_certificate_verify_failure() {
@@ -551,7 +594,11 @@ client_next_step_for_transport_failure() {
     return 0
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
-    client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+    if [[ "${curl_exit}" == "60" ]]; then
+      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60"
+    else
+      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+    fi
     return 0
   fi
   client_next_step_for_category "${category}" "${phase}"

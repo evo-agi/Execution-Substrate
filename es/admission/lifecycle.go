@@ -273,12 +273,12 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 		}
 	}
 
+	if run.over {
+		s.maybeRetainTerminalResult(locator, submitter)
+	}
 	logs, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
 	if err != nil {
 		return ExecutionLogsResult{}, err
-	}
-	if run.over {
-		s.maybeRetainTerminalResult(locator, submitter)
 	}
 	return ExecutionLogsResult{
 		OutcomeEvidence: logsOutcomeEvidence(run.over),

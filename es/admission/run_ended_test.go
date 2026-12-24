@@ -478,6 +478,11 @@ func TestARunEndRecordThatIsNotTheSupervisorsIsNoEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"in a folder that another group owns with it": func(t *testing.T, layout executionPackageLayout, path string) {
+			writeRunEndRecord(t, layout, good)
+			giveToAnotherGroup(t, path)
+			giveToAnotherGroup(t, filepath.Dir(path))
+		},
 		"a link": func(t *testing.T, _ executionPackageLayout, path string) {
 			if err := os.WriteFile(path+"-elsewhere", []byte(good), 0o600); err != nil {
 				t.Fatal(err)

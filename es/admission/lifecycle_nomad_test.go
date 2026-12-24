@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -144,6 +145,82 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 		result.OutcomeEvidence.ProviderTerminalObserved == nil ||
 		*result.OutcomeEvidence.ProviderTerminalObserved {
 		t.Fatalf("unexpected logs outcome evidence %+v", result.OutcomeEvidence)
+	}
+}
+
+func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
+	const (
+		terminalAllocation = `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`
+		runningAllocation  = `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`
+		resultContent      = "finished\n"
+	)
+	newService := func(t *testing.T, jobStatus string, allocation string, logsStatus int) (*Service, executionLocator) {
+		t.Helper()
+		service, locator, _ := newResultTestService(t)
+		custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+		if err := custody.writeFile("run/result/summary.txt", []byte(resultContent), stableStageFileMode); err != nil {
+			t.Fatalf("write staged result: %v", err)
+		}
+		if err := custody.close(); err != nil {
+			t.Fatalf("close staged result: %v", err)
+		}
+		if jobStatus == "dead" {
+			writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
+		}
+		service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/job/exec-" + locator.RunID:
+				_, _ = w.Write([]byte(nomadJobForTest(locator, jobStatus)))
+			case "/v1/job/exec-" + locator.RunID + "/allocations":
+				_, _ = w.Write([]byte("[" + allocation + "]"))
+			case "/v1/client/fs/logs/alloc-1":
+				if logsStatus == 0 {
+					t.Fatal("unexpected logs request")
+				}
+				http.Error(w, "synthetic log failure", logsStatus)
+			default:
+				t.Fatalf("unexpected path %q", r.URL.Path)
+			}
+		}))
+		return service, locator
+	}
+	wantErr := &Error{Status: http.StatusConflict, Code: codeLogsUnavailable, Message: "execution logs are not available"}
+
+	statusService, statusLocator := newService(t, "dead", terminalAllocation, 0)
+	if status, err := statusService.Status(testCallerContext(), statusLocator.RunID); err != nil || !status.Terminal {
+		t.Fatalf("terminal status: status=%+v err=%+v", status, err)
+	}
+	statusBundle, ok, readErr := statusService.readRetainedResultBundle(statusLocator, testRunSubmitter)
+	if readErr != nil || !ok {
+		t.Fatalf("terminal status retained no result: ok=%t err=%+v", ok, readErr)
+	}
+
+	terminalService, terminalLocator := newService(t, "dead", terminalAllocation, http.StatusNotFound)
+	_, err := terminalService.Logs(testCallerContext(), terminalLocator.RunID)
+	if err == nil || *err != *wantErr {
+		t.Fatalf("terminal logs failure = %+v, want %+v", err, wantErr)
+	}
+	terminalBundle, ok, readErr := terminalService.readRetainedResultBundle(terminalLocator, testRunSubmitter)
+	if readErr != nil || !ok {
+		t.Fatalf("terminal logs failure retained no result: ok=%t err=%+v", ok, readErr)
+	}
+	if !bytes.Equal(terminalBundle.Payload, statusBundle.Payload) {
+		t.Fatal("terminal logs failure stored a different result than status")
+	}
+	if entries := readAdmissionResultBundleEntries(t, terminalBundle.Payload); entries["summary.txt"] != resultContent {
+		t.Fatalf("retained result entries = %v, want summary.txt=%q", entries, resultContent)
+	}
+
+	runningService, runningLocator := newService(t, "running", runningAllocation, http.StatusNotFound)
+	_, err = runningService.Logs(testCallerContext(), runningLocator.RunID)
+	if err == nil || *err != *wantErr {
+		t.Fatalf("running logs failure = %+v, want %+v", err, wantErr)
+	}
+	if _, ok, readErr := runningService.readRetainedResultBundle(runningLocator, testRunSubmitter); readErr != nil || ok {
+		t.Fatalf("running logs failure retained a result: ok=%t err=%+v", ok, readErr)
+	}
+	if _, statErr := os.Stat(runningService.retainedResultRunDir(runningLocator)); !os.IsNotExist(statErr) {
+		t.Fatalf("running logs failure created a retained result directory: %v", statErr)
 	}
 }
 
