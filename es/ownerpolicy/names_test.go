@@ -75,6 +75,27 @@ func TestLoadRulesRefusesAFactOfAPackageOutsideTheRequest(t *testing.T) {
 	}
 }
 
+// A fact that a later schema adds is no package of the request by its type or
+// its name alone.
+func TestOnlyResourceAndContextPackageArePackagesOfTheRequest(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		part cedarast.Node
+		want bool
+	}{
+		{"resource", cedarast.Resource(), true},
+		{"context.package", cedarast.Context().Access("package"), true},
+		{"another fact of context", cedarast.Context().Access("parent"), false},
+		{"a package of a package", cedarast.Resource().Access("package"), false},
+		{"principal", cedarast.Principal(), false},
+		{"a package written out", cedarast.EntityUID(packageType, "sha256:0b"), false},
+	} {
+		if got := isPackageOfTheRequest(c.part.AsIsNode()); got != c.want {
+			t.Errorf("%s: %t, want %t", c.name, got, c.want)
+		}
+	}
+}
+
 // ES finds such a name wherever it stands in a rule, also where Cedar's
 // validation does not look: behind a part that is always false.
 func TestLoadRulesChecksTheNamesInEveryPartOfARule(t *testing.T) {
