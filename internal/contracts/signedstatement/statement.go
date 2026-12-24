@@ -1,6 +1,6 @@
 // Package signedstatement holds the message that AGS and EGS sign, and that
 // everyone who checks their signatures rebuilds: a short statement about a
-// document, instead of the document. It is a few hundred bytes long however
+// document, instead of the document. It is less than 256 bytes long however
 // long the document is, so the key can lie in a store that signs only short
 // messages.
 package signedstatement
