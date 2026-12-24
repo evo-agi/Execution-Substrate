@@ -56,6 +56,17 @@ func TestPrivateReplayStrictUnicodeDuplicateAndBounds(t *testing.T) {
 	}
 }
 
+// Keyed submit takes an output ID as long as Submit does and no longer one.
+func TestPrivateReplayLimitsTheOutputID(t *testing.T) {
+	caller := privateReplayCaller(t)
+	for length, accepted := range map[int]bool{256: true, 257: false} {
+		raw := bytes.Replace(privateReplayJSON(t, ``, ``), []byte(`"output_id":"o"`), []byte(`"output_id":"`+strings.Repeat("o", length)+`"`), 1)
+		if _, err := parsePrivateReplayDelivery(raw, caller); (err == nil) != accepted {
+			t.Errorf("an output ID of %d bytes: %v, want accepted = %v", length, err, accepted)
+		}
+	}
+}
+
 func TestPrivateReplayIntentPresenceAndCanonicalOrder(t *testing.T) {
 	caller := privateReplayCaller(t)
 	first, err := parsePrivateReplayDelivery(privateReplayJSON(t, ``, `,"env":{"b":"2","a":"1"},"argv":[],"annotations":{"execution_substrate.runtime_profile":"  x  "}`), caller)

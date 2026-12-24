@@ -25,12 +25,14 @@ func TestAGSHealthReportsReadinessAndDependencies(t *testing.T) {
 		wantStarted  string
 		wantSigner   string
 		wantRegistry string
+		wantBody     string
 	}{
-		{"ready", started, true, true, "healthy", true, "started", "initialized", "healthy"},
-		{"server_not_started", notStarted, true, true, "unhealthy", false, "not_started", "initialized", "healthy"},
-		{"signer_missing", started, false, true, "unhealthy", false, "started", "missing", "healthy"},
-		{"registry_unhealthy", started, true, false, "unhealthy", false, "started", "initialized", "unhealthy"},
-		{"no_started_check", nil, true, true, "unhealthy", false, "not_started", "initialized", "healthy"},
+		{"ready", started, true, true, "healthy", true, "started", "initialized", "healthy",
+			"{\"status\":\"healthy\",\"ready\":true,\"service\":\"artifact-governance\",\"additional_properties\":{\"dependencies\":{\"artifact_registry\":\"healthy\"},\"readiness\":{\"server_started\":\"started\",\"signer\":\"initialized\"}}}\n"},
+		{"server_not_started", notStarted, true, true, "unhealthy", false, "not_started", "initialized", "healthy", ""},
+		{"signer_missing", started, false, true, "unhealthy", false, "started", "missing", "healthy", ""},
+		{"registry_unhealthy", started, true, false, "unhealthy", false, "started", "initialized", "unhealthy", ""},
+		{"no_started_check", nil, true, true, "unhealthy", false, "not_started", "initialized", "healthy", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			publisher := &recordingPublisher{snapshot: publish.HealthSnapshot{
@@ -55,6 +57,9 @@ func TestAGSHealthReportsReadinessAndDependencies(t *testing.T) {
 			}
 			if recorder.Code != http.StatusOK || got != want {
 				t.Fatalf("health answered %d %+v, want 200 %+v", recorder.Code, got, want)
+			}
+			if tc.wantBody != "" && recorder.Body.String() != tc.wantBody {
+				t.Fatalf("health body %q, want %q", recorder.Body.String(), tc.wantBody)
 			}
 		})
 	}

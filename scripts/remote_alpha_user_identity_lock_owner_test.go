@@ -9,14 +9,16 @@ import (
 	"testing"
 )
 
-// The user identity helper, the ES upgrade, the service upgrade and the signing
-// key rotation take one lock, /run/execution-substrate-remote-alpha-user-identity.lock, and
-// each refuses a lock file that another account owns: that account could
+// The user identity helper, the ES upgrade, the service upgrade, the signing key
+// rotation and the shell tools that rewrite a service config take one lock,
+// /run/execution-substrate-remote-alpha-user-identity.lock, and each refuses a lock file that another account owns: that account could
 // open it, and flock needs only a descriptor open for reading, so it could
 // hold the lock and keep every tool that takes it out (re-check 18, N18-1).
 // Only root can give a file to another account, so the test runs as root and
 // skips itself otherwise; go.yml runs it as root. Each tool's own lock
-// function runs in its own process, under a temporary host root.
+// function runs in its own process, under a temporary host root; the shell
+// tools' copies of theirs are held identical to its definition, which runs
+// here.
 
 const userIdentityLockOwnerDriver = `
 import importlib.util, sys, types
@@ -44,6 +46,7 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give the lock file to another account")
 	}
+	const shellTools = "the shell tools"
 	for _, tool := range []struct{ name, which, source, want string }{
 		{"the user identity helper", "helper", "scripts/internal/remote_alpha_user_identity.py",
 			"lock file %s is not a regular file owned by this user"},
@@ -53,6 +56,8 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the service upgrade", "ags", "scripts/internal/remote_alpha_upgrade_service.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
+		{shellTools, "", serviceConfigLockDefinitionPath,
+			"remote alpha user identity lock: the lock file %s is not a regular file owned by this user; nothing was changed"},
 	} {
 		t.Run(tool.name, func(t *testing.T) {
 			// 65534 (nobody) stands for a service account, 1000 for the first
@@ -69,6 +74,9 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 				take := func() string {
 					t.Helper()
 					cmd := exec.Command("python3", "-I", "-c", userIdentityLockOwnerDriver, repoPath(tool.source), root, tool.which)
+					if tool.name == shellTools {
+						cmd = serviceConfigLockShell(t, `if refusal="$(`+takeServiceConfigLock+` 2>&1)"; then echo took the lock; else echo "refused: $refusal"; fi`, lock)
+					}
 					cmd.Dir = root
 					out, err := cmd.CombinedOutput()
 					if err != nil {

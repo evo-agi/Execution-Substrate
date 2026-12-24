@@ -65,6 +65,57 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Copy of remote_alpha_take_user_identity_lock from
+# scripts/internal/remote_alpha_user_identity_lock.sh, which explains it;
+# TestRemoteAlphaUserIdentityLockCopiesMatch keeps the two identical.
+remote_alpha_take_user_identity_lock() {
+  # Judged before the open below, which would follow a link, make the file it
+  # names, and wait at a named pipe.
+  if [[ -L "$1" || (-e "$1" && ! -f "$1") ]]; then
+    echo "remote alpha user identity lock: the lock file $1 is not a regular file owned by this user; nothing was changed" >&2
+    return 1
+  fi
+  if ! (umask 077 && : >>"$1") || ! exec 9<>"$1"; then
+    echo "remote alpha user identity lock: cannot open the lock file $1; nothing was changed" >&2
+    return 1
+  fi
+  python3 -I - "$1" <<'REMOTE_ALPHA_USER_IDENTITY_LOCK_PY'
+import fcntl
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+info = os.fstat(9)
+mode = stat.S_IMODE(info.st_mode)
+if info.st_uid != os.geteuid():
+    sys.exit(f"remote alpha user identity lock: the lock file {path} is not a regular file owned by this user; nothing was changed")
+if mode & 0o077:
+    # flock needs only a descriptor open for reading, so an account that can
+    # open the file can hold the lock and keep every tool that takes it out.
+    sys.exit(
+        f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
+        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "
+        "the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+        f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
+        "remove it and run this again: the next run makes it 0600"
+    )
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(
+        "remote alpha user identity lock: another run of this step, a run of the user identity helper "
+        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the "
+        "service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation "
+        "(scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
+        "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+        "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
+        f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds {path}; nothing was "
+        f"changed. Run this again once it has finished (fuser -v {path} lists each process that has it open)"
+    )
+REMOTE_ALPHA_USER_IDENTITY_LOCK_PY
+}
+
 remote_alpha_es_config_tls_prep_init_expected_slice_inputs() {
   remote_alpha_es_config_tls_prep_expected_service_name="${remote_alpha_es_config_tls_prep_expected_service_name:-es}"
   remote_alpha_es_config_tls_prep_expected_prep_user="${remote_alpha_es_config_tls_prep_expected_prep_user:-es}"
@@ -72,6 +123,7 @@ remote_alpha_es_config_tls_prep_init_expected_slice_inputs() {
   remote_alpha_es_config_tls_prep_expected_binary_path="${remote_alpha_es_config_tls_prep_expected_binary_path:-/usr/local/lib/execution-substrate/bin/es}"
   remote_alpha_es_config_tls_prep_expected_config_path="${remote_alpha_es_config_tls_prep_expected_config_path:-/etc/execution-substrate/es.json}"
   remote_alpha_es_config_tls_prep_expected_healthcheck_env_path="${remote_alpha_es_config_tls_prep_expected_healthcheck_env_path:-/etc/execution-substrate/healthcheck.env}"
+  remote_alpha_es_config_tls_prep_expected_user_identity_lock_path="${remote_alpha_es_config_tls_prep_expected_user_identity_lock_path:-/run/execution-substrate-remote-alpha-user-identity.lock}"
   remote_alpha_es_config_tls_prep_expected_service_unit_path="${remote_alpha_es_config_tls_prep_expected_service_unit_path:-/etc/systemd/system/es.service}"
   remote_alpha_es_config_tls_prep_expected_tls_dir="${remote_alpha_es_config_tls_prep_expected_tls_dir:-/etc/execution-substrate/es-tls}"
 }
@@ -1298,7 +1350,7 @@ remote_alpha_es_config_tls_prep_health_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error \
+  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1390,7 +1442,7 @@ remote_alpha_es_config_tls_prep_contract_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error \
+  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1978,6 +2030,13 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_require_root || return 1
 
   remote_alpha_es_config_tls_prep_require_command python3 || return 1
+  # Before the first read of a config, and held until this process ends, so
+  # each curl below has a time limit: a service that never answers must not
+  # keep the other tools out.
+  # Check-only changes nothing, so it takes no lock.
+  if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" ]]; then
+    remote_alpha_take_user_identity_lock "${remote_alpha_es_config_tls_prep_expected_user_identity_lock_path}" || return 1
+  fi
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   # Only apply writes backups; check-only must leave the backup root alone.
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" ]]; then
@@ -2211,14 +2270,15 @@ remote_alpha_es_config_tls_prep_main() {
     "${REMOTE_ALPHA_SERVICE_UNIT_PATH}" \
     "${pre_es_meta_path}" \
     "${backup_meta_path}" \
-    "${remote_alpha_es_config_tls_prep_backup_root_dir}"
+    "${remote_alpha_es_config_tls_prep_backup_root_dir}" || return 1
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 
+  # On stdout after failed checks too: the wrapper that starts this over SSH
+  # fetches the summary only when this run says that it wrote it.
+  printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"
   if [[ "${overall_ok}" != "true" ]]; then
     echo "remote alpha ES config/TLS prep finished with validation failures; see ${REMOTE_ALPHA_SUMMARY_PATH}" >&2
     return 1
   fi
-
-  printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"
 }

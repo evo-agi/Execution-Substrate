@@ -9,7 +9,7 @@ source "${SCRIPT_DIR}/internal/bringup.sh"
 source "${SCRIPT_DIR}/internal/client_failures.sh"
 trap 'trap "" INT TERM HUP PIPE; client_cleanup_request_status_files' EXIT
 
-OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-${TMPDIR:-/tmp}/client-diagnostics}"
+OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-}"
 BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
 BRINGUP_LOGS_DIR="${BRINGUP_DIR}/logs"
 
@@ -33,13 +33,18 @@ Usage:
 Options:
   --category <value>    Accepts the short aliases above or the surfaced failure labels
   --run-id <run_id>     Collect post-submit diagnostics through the public ES lifecycle path
-  --output-dir <path>   Base directory for created bundles
+  --output-dir <path>   Base directory for created bundles; without it, and
+                        without DIAGNOSTICS_OUTPUT_DIR, a bundle is made as
+                        client-diagnostics-* in $TMPDIR, or in /tmp. A base
+                        directory that another account can change, also as a
+                        member of its group, is refused
   -h, --help            Show this help
 
 Notes:
   The troubleshooting matrix remains the human-readable source of truth:
     .runbooks/system/Governed Execution ES System Bring-Up.md
   This helper only gathers the bounded checks, logs, lifecycle output, and staging signals already referenced there.
+  A bundle is a new directory that only the caller can open.
   After collection, run scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json> for a compact summary.
 EOF
 }
@@ -587,12 +592,15 @@ else
 fi
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-BUNDLE_DIR="${OUTPUT_DIR_BASE}/${bundle_name}-${timestamp}-$$"
+if [[ -z "${OUTPUT_DIR_BASE}" ]]; then
+  OUTPUT_DIR_BASE="${TMPDIR:-/tmp}"
+  bundle_name="client-diagnostics-${bundle_name}"
+fi
+BUNDLE_DIR="$(client_make_output_folder_or_die "diagnostics" "${OUTPUT_DIR_BASE}" "${bundle_name}-${timestamp}")"
 SUMMARY_PATH="${BUNDLE_DIR}/summary.txt"
 COMPONENTS_PATH="${BUNDLE_DIR}/components.tsv"
 BUNDLE_JSON_PATH="${BUNDLE_DIR}/bundle.json"
 
-mkdir -p "${BUNDLE_DIR}"
 : >"${SUMMARY_PATH}"
 : >"${COMPONENTS_PATH}"
 

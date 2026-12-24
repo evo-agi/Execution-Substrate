@@ -60,8 +60,12 @@ func upgradeProbe(t *testing.T, script, body string, got any, env []string, args
 // the pinned settings, whatever the caller's HOME (check 4 of the AGS
 // upgrade, S94-4).
 func TestAGSAndESUpgradesGiveGitTheBuildsOwnHome(t *testing.T) {
+	t.Parallel()
+
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got map[string]string
 			upgradeProbe(t, script, `print(json.dumps(m.build_git_env("/the/build/home")))`, &got, []string{"HOME=/the/caller/home"})
 			want := map[string]string{"HOME": "/the/build/home", "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
@@ -86,6 +90,8 @@ func TestAGSAndESUpgradesGiveGitTheBuildsOwnHome(t *testing.T) {
 // clone of the commit, so such a .git could only come from go; the probe
 // puts one into a repository of the test's and asks clone_tree_problems.
 func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
+	t.Parallel()
+
 	repo := filepath.Join(t.TempDir(), "repo")
 	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
 		t.Fatal(err)
@@ -105,6 +111,7 @@ func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
 	git("commit", "-q", "-m", "fixture")
 	const probe = `print(json.dumps(m.clone_tree_problems(sys.argv[2], m.build_git_env(sys.argv[3]))))`
 	home := t.TempDir()
+	// The subtests share one repository, which the test changes between the two groups, so they stay in order.
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			var got []string
@@ -150,6 +157,8 @@ func TestAGSAndESUpgradesRefuseANestedDotGitInTheClone(t *testing.T) {
 // too (W93-2 and S96-2 of check 6). The probe runs on every system: it reads
 // text only.
 func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
+	t.Parallel()
+
 	const uuid = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C"
 	writes := []string{"write", "append", "add_file", "add_subdirectory", "delete", "delete_child", "writeattr", "writeextattr", "writesecurity", "chown"}
 	cases := map[string]string{
@@ -206,6 +215,8 @@ func TestAGSAndESUpgradesReadMacOSAccessControlLists(t *testing.T) {
 	const probe = `print(json.dumps([m.darwin_acl_write_problem(text, 501) or "" for text in json.loads(sys.argv[2])]))`
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got []string
 			upgradeProbe(t, script, probe, &got, nil, string(raw))
 			if len(got) != len(wants) {
@@ -284,6 +295,8 @@ func macACL(t *testing.T, path, entry string) {
 // carries any list (check 4 of the AGS upgrade, U93-1). Each system's
 // cases run on that system, with its own way of setting a list.
 func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *testing.T) {
+	t.Parallel()
+
 	type aclCase struct {
 		name string
 		set  func(t *testing.T, r *agsBuildRepo) (out string)
@@ -371,6 +384,8 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		for _, tc := range cases {
 			t.Run(filepath.Base(script)+": "+tc.name, func(t *testing.T) {
+				t.Parallel()
+
 				r := newBuildRepo(t, script)
 				goBin := r.fakeGo("go1.26.12", r.commit, "false")
 				out := tc.set(t, r)
@@ -404,6 +419,8 @@ func TestAGSAndESUpgradesRefuseAccessControlListsOthersCouldWriteThrough(t *test
 // or its bytes hold a generic right that acl_to_text does not print (X93-1
 // of check 7).
 func TestAGSAndESUpgradesJudgeMacOSListsOnAnySystem(t *testing.T) {
+	t.Parallel()
+
 	const uuid = "ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C"
 	builders := "user:" + uuid + ":builder:501:allow,directory_inherit:write,append"
 	others := "group:" + uuid + ":everyone:12:allow:write,append"
@@ -438,6 +455,8 @@ print(json.dumps(answers))`
 	}
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got [][2]string
 			upgradeProbe(t, script, probe, &got, nil, string(raw))
 			if len(got) != len(wants) {
@@ -478,6 +497,8 @@ func macOSACLBytes(magic uint32, count int, rights ...uint32) []byte {
 // 14 named ones are read, the 18 others refused (S98-1 of check 8). The
 // probe runs on every system: it reads bytes only.
 func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
+	t.Parallel()
+
 	const magic = 0x012CC16D
 	const named = 0x00103FFE
 	cannot := func(rights uint32) string {
@@ -525,6 +546,8 @@ func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
 	const probe = `print(json.dumps([m.darwin_acl_bits_problem(bytes.fromhex(h)) or "" for h in json.loads(sys.argv[2])]))`
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got []string
 			upgradeProbe(t, script, probe, &got, nil, string(raw))
 			if len(got) != len(cases) {
@@ -547,6 +570,8 @@ func TestAGSAndESUpgradesReadMacOSAccessControlListBits(t *testing.T) {
 // upgrade. The lists are Linux's, so on another system only the folders and
 // the link are judged.
 func TestAGSAndESUpgradesJudgeStickyFoldersLinksAndLinuxLists(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o755); err != nil {
 		t.Fatal(err)
@@ -610,6 +635,8 @@ print(json.dumps({
 	}
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got struct {
 				ListAny         string   `json:"list_any"`
 				ListDefaultOnly string   `json:"list_default_only"`
@@ -647,6 +674,8 @@ print(json.dumps({
 // targets reached through one link in a tight folder pass, and a loop of
 // links is refused.
 func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o755); err != nil {
 		t.Fatal(err)
@@ -761,6 +790,8 @@ print(json.dumps({
 	}
 	for _, script := range sharedBuildBlockCarriers {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got map[string][]string
 			upgradeProbe(t, script, probe, &got, nil, base)
 			for _, name := range []string{"go program", "GOROOT", "temporary folder", ".git", "payload folder's place", "link/../.."} {
@@ -807,6 +838,8 @@ print(json.dumps({
 // the commit's mode, or the build refuses; a name that is no file of the
 // commit is refused too.
 func TestScriptsBuildsHandOnOnlyTheCommitsFiles(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import stat
 clone, home = sys.argv[2], sys.argv[3]
@@ -858,6 +891,7 @@ print(json.dumps(out))`
 		}
 	}
 	const changed = "the build's clone changed while go built: a.sh differs from the commit"
+	// The subtests share one clone, which each probe changes and the next restores, so they stay in order.
 	for _, script := range sharedBuildBlockCarriers {
 		t.Run(filepath.Base(script), func(t *testing.T) {
 			// Each carrier gets the commit as it is: the probe changes a.sh.
@@ -911,6 +945,8 @@ print(json.dumps(out))`
 // macOS test (remote_alpha_build_volume_ownership_darwin_test.go) reads a
 // real disk image mounted with ownership ignored, and one without.
 func TestScriptsBuildsRefuseAVolumeThatIgnoresOwnership(t *testing.T) {
+	t.Parallel()
+
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o755); err != nil {
 		t.Fatal(err)
@@ -974,6 +1010,8 @@ print(json.dumps(out))`
 	const ignores = "/ lies on a volume that ignores ownership (mounted on /Volumes/owners off), where every account sees itself as the owner of every file"
 	for _, script := range sharedBuildBlockCarriers {
 		t.Run(filepath.Base(script), func(t *testing.T) {
+			t.Parallel()
+
 			var got map[string]any
 			upgradeProbe(t, script, probe, &got, nil, base)
 			if fmt.Sprint(got["ignores"]) != fmt.Sprint([]any{float64(0x00201000), "/Volumes/owners off"}) {
@@ -1032,6 +1070,7 @@ print(json.dumps(out))`
 // (O97-1 and O97-2 of check 7). The probe cuts the real wait to 0.3 s, and
 // go is a script that sleeps.
 func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
+	// The probe cuts the wait for go to 0.3 s to test the timeout path, so the test stays sequential.
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -1168,6 +1207,8 @@ func moduleZip(t *testing.T, path, version string, files map[string]string) []by
 // (S95-4 of check 5 of the AGS upgrade). The ES upgrade carries the same
 // block (TestAGSAndESUpgradesCheckTheBuildInputsAlike).
 func TestAGSUpgradeBuildTakesModulesOnlyAsGoSumPinsThem(t *testing.T) {
+	t.Parallel()
+
 	const dep, version = "example.invalid/dep", "v1.0.0"
 	goBin, err := exec.LookPath("go")
 	if err != nil {
@@ -1326,6 +1367,8 @@ func TestAGSUpgradeBuildTakesModulesOnlyAsGoSumPinsThem(t *testing.T) {
 // mode file that go telemetry off wrote, so go build wrote no counter file
 // and started no telemetry process in the root (V93-3 of check 5).
 func TestAGSUpgradeBuildTakesAShallowCheckoutWithGoTelemetryOff(t *testing.T) {
+	t.Parallel()
+
 	realGo, err := exec.LookPath("go")
 	if err != nil {
 		t.Fatal(err)
