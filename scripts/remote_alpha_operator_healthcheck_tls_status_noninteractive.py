@@ -78,7 +78,9 @@ SAFE_MODE_LABELS = {
 }
 SSH_BATCH_LABELS = {"used", "not_attempted"}
 LINEAGE_AUTHORITY_LABELS = {"none"}
-TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# The hour ends at 23 here, because Python 3.14 and later read 24:00:00 as the
+# next midnight and older versions refuse it.
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}Z$")
 
 FAILURE_CLASSES = {
     "ssh_batch_mode_failed",
@@ -771,9 +773,7 @@ def require_keys(label: str, value: dict[str, Any], allowed: set[str]) -> None:
 
 
 def require_status(value: Any) -> str:
-    if value not in STATUS_VALUES:
-        raise ProtocolError()
-    return str(value)
+    return require_enum(value, STATUS_VALUES)
 
 
 def require_enum(value: Any, allowed: set[str]) -> str:
@@ -864,6 +864,56 @@ def require_exact_list(value: Any, expected: list[str]) -> list[str]:
     return value
 
 
+def require_ok_status_document(document: dict[str, Any], *, auth_ready: bool) -> None:
+    certificate = require_object(document["certificate"])
+    key_pair = require_object(document["key_pair"])
+    identity = require_object(document["identity"])
+    trust_chain = require_object(document["trust_chain"])
+    for part in (certificate, key_pair, identity, trust_chain):
+        if part["status"] != "pass" or part["failure_class"] is not None:
+            raise ProtocolError()
+    if certificate["expired"] is not False or certificate["not_yet_valid"] is not False:
+        raise ProtocolError()
+    if certificate["not_before"] is None or certificate["not_after"] is None:
+        raise ProtocolError()
+    if (
+        certificate["not_before"] is not None
+        and certificate["not_after"] is not None
+        and certificate["not_after"] < certificate["not_before"]
+    ):
+        raise ProtocolError()
+    if (
+        certificate["public_fingerprint_sha256"] is None
+        or certificate["file_sha256"] is None
+        or certificate["public_key_sha256"] is None
+    ):
+        raise ProtocolError()
+    if key_pair["public_key_match"] is not True:
+        raise ProtocolError()
+    if key_pair["cert_public_key_sha256"] != key_pair["key_public_key_sha256"]:
+        raise ProtocolError()
+    if key_pair["cert_public_key_sha256"] is None:
+        raise ProtocolError()
+    if (
+        key_pair["cert_public_key_sha256"] is not None
+        and certificate["public_key_sha256"] is not None
+        and key_pair["cert_public_key_sha256"] != certificate["public_key_sha256"]
+    ):
+        raise ProtocolError()
+    if (
+        identity["matches_expected"] is not True
+        or identity["legacy_operator_uri_present"] is not False
+        or identity["classification"] != "expected_operator_local_identity"
+    ):
+        raise ProtocolError()
+    if trust_chain["classification"] != "trusted_by_fixed_ca":
+        raise ProtocolError()
+    if trust_chain["issuer_digest_sha256"] != certificate["issuer_digest_sha256"]:
+        raise ProtocolError()
+    if auth_ready is not True:
+        raise ProtocolError()
+
+
 def validate_remote_protocol_bytes(stdout: bytes, stderr: bytes, collector_sha256: str) -> dict[str, Any]:
     if stderr:
         raise ProtocolError()
@@ -950,11 +1000,24 @@ def validate_remote_protocol(payload: dict[str, Any], collector_sha256: str) -> 
         if require_bool(value) is not False:
             raise ProtocolError()
 
+    for part in (cert, key_pair, identity, trust):
+        if part["status"] == "pass":
+            if part["failure_class"] is not None:
+                raise ProtocolError()
+        elif part["failure_class"] is None:
+            raise ProtocolError()
+
     if result["ok"]:
         if result["status"] != "pass" or result["failure_class"] is not None or payload["helper_exit_code"] != 0:
             raise ProtocolError()
         if payload["status_available"] is not True:
             raise ProtocolError()
+        if result["summary_label"] != "remote_status_passed":
+            raise ProtocolError()
+        require_ok_status_document(
+            payload,
+            auth_ready=auth["noninteractive_auth_required"] is False,
+        )
     else:
         if result["failure_class"] is None or payload["helper_exit_code"] != 1:
             raise ProtocolError()
@@ -962,6 +1025,9 @@ def validate_remote_protocol(payload: dict[str, Any], collector_sha256: str) -> 
             raise ProtocolError()
         if payload["status_available"] and result["status"] == "not_available":
             raise ProtocolError()
+        if all(part["status"] == "pass" for part in (cert, key_pair, identity, trust)):
+            if auth["noninteractive_auth_required"] is not True:
+                raise ProtocolError()
 
 
 def default_status_objects() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -1270,6 +1336,8 @@ def validate_final_document(document: dict[str, Any]) -> bytes:
         if document["schema_version"] != FINAL_SCHEMA_VERSION:
             raise FinalSchemaError()
         route = document["route"]
+        for key in ("requires_interactive_tty", "supports_noninteractive", "scheduled_execution_allowed"):
+            final_protocol_error_to_schema_error(lambda key=key: require_bool(route[key]))
         if route != {
             "id": ROUTE_ID,
             "version": ROUTE_VERSION,
@@ -1363,6 +1431,9 @@ def validate_final_document(document: dict[str, Any]) -> bytes:
                 raise FinalSchemaError()
             if exit_codes["helper_exit_code"] not in (0, None):
                 raise FinalSchemaError()
+            final_protocol_error_to_schema_error(
+                lambda: require_ok_status_document(document, auth_ready=auth["noninteractive_ready"] is True)
+            )
         else:
             if failure_class is None or result_status not in {"fail", "not_available"}:
                 raise FinalSchemaError()

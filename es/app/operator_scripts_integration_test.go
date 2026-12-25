@@ -4205,22 +4205,6 @@ func requireBringupCapabilities(t *testing.T) {
 	}
 }
 
-func executionLoopRunIDFromOutput(t *testing.T, output string) string {
-	t.Helper()
-
-	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(line, "execution: success run_id=") {
-			pieces := strings.Split(line, "run_id=")
-			if len(pieces) < 2 {
-				continue
-			}
-			return strings.Fields(pieces[1])[0]
-		}
-	}
-	t.Fatalf("expected execute-loop run_id in output, got %s", output)
-	return ""
-}
-
 func readExecutionLoopResultFromWorkdirBase(t *testing.T, workdirBase string) executionLoopResult {
 	t.Helper()
 

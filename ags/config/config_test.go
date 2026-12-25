@@ -438,3 +438,45 @@ func TestSignerConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
 		})
 	}
 }
+
+// authorization.allowed_spiffe_path_prefixes is checked with the shared
+// caller-allowlist rule, and each refused entry is named by its field and
+// index.
+func TestValidateRejectsAnEntryOfTheAuthorizationAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prefixes []string
+		want     string
+	}{
+		{
+			name:     "too broad prefix",
+			prefixes: []string{"service"},
+			want:     "authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must have at least 2 path segments",
+		},
+		{
+			name:     "prefix with a leading slash",
+			prefixes: []string{"/operator/local"},
+			want:     "authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must be the path of a SPIFFE ID",
+		},
+		{
+			name:     "workload prefix",
+			prefixes: []string{"workload/codex-agent"},
+			want:     `authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must not start with the segment "workload"`,
+		},
+		{
+			name:     "second entry is too broad",
+			prefixes: []string{"operator/local", "service"},
+			want:     "authorization.allowed_spiffe_path_prefixes[1]: callerallowlist: a path prefix must have at least 2 path segments",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig(t)
+			cfg.Authorization.AllowedSPIFFEPathPrefixes = tc.prefixes
+			err := cfg.Validate()
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
+			}
+			t.Logf("Validate refused the authorization allowlist: %v", err)
+		})
+	}
+}

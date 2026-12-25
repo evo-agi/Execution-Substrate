@@ -874,12 +874,3 @@ func copyStringMap(values map[string]string) map[string]string {
 	}
 	return result
 }
-
-func copyBytes(values []byte) []byte {
-	if values == nil {
-		return nil
-	}
-	result := make([]byte, len(values))
-	copy(result, values)
-	return result
-}

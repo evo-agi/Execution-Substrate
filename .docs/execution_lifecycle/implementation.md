@@ -869,7 +869,7 @@ Staging custody and retention visible in code:
   object identity cannot be proved. No pathname-based cleanup, scan, or
   whole-root reclamation is selected.
 - ES attempts idempotent retained-result capture from `<staging_root>/<run_id>/run/result` when `status`, `logs`, or `result` observes terminal execution.
-- Result capture may use `openStagingTree` to reopen a retained root read-only
+- Result capture may use `openStagingTreeFromQualifiedRoot` to reopen a retained root read-only
   solely for packaging. The handle exposes verification, read-only directory
   opening, and close operations only; it has no mutation, deletion, adoption,
   cleanup, quarantine, or reclamation method. Result capture never reopens a
