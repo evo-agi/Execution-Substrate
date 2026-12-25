@@ -137,13 +137,24 @@ can write.
   a folder that only root can enter. Without that, the launcher refuses a path
   it cannot see.
 - The tools that install a new build (`scripts/remote_alpha_upgrade_service.sh`
-  for ARS, AGS and EGS, and `scripts/remote_alpha_deploy_es_binaries.sh` for
-  ES) ask the new build's config check program first, which calls the same
-  `Config.CheckTrustedPaths` as the service at its start. It refuses a folder
-  above a trusted path that another account can change, with the service's
-  words, before the tool stops a service or changes a file. It only looks: it
-  makes no folder or file, takes no lock, opens no database and contacts
-  nothing. A build whose check program calls only `config.Load` still works.
+  for ARS, AGS and EGS, `scripts/remote_alpha_upgrade_es.sh` for ES, and
+  `scripts/remote_alpha_deploy_es_binaries.sh` for ES's binary deployment)
+  ask the new build's config check program first, which calls the same
+  `Config.CheckTrustedPaths` as the service at its start. For ARS's config
+  that the upgrade would write, it calls
+  `CheckTrustedPathsWithRuntimeDirMadeAtStart`, which accepts a missing
+  `storage.runtime_dir` when the upgrade's drop-in is what makes the folder,
+  and still holds the folders above it to the rule; the live config and ARS's
+  own start still require the folder. The ES upgrade's first check leaves out
+  only the Nomad CA file `apply` creates, and its check after the files are
+  there judges the whole config. The check program refuses a folder above a
+  trusted path that another account can change, with the service's words,
+  before the tool stops a service or changes a file. The program only looks:
+  it makes no folder or file, takes no lock, opens no database and contacts
+  nothing. Each tool copies the program, and the upgrade tools also the
+  config it judges, into new root:<service> `0750` folders under
+  `/usr/local/lib/execution-substrate` and `/run` and removes them at once. A
+  build whose check program calls only `config.Load` still works.
 
 What the rule does not cover:
 

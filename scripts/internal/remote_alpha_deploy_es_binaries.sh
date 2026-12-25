@@ -349,13 +349,17 @@ remote_alpha_deploy_es_binaries_python() {
     "${REPO_ROOT}" \
     "$((10#${remote_alpha_deploy_es_binaries_health_wait_seconds}))" \
     "${remote_alpha_deploy_es_binaries_proc_root}" <<'PY'
+import contextlib
+import fcntl
 import grp
 import hashlib
 import json
 import os
 import pathlib
 import pwd
+import secrets
 import shutil
+import signal
 import stat as statmod
 import subprocess
 import sys
@@ -471,6 +475,129 @@ def checker_account(service):
     if uid == 0:
         raise AccountRefusal(f"the account {service} is root")
     return uid, group_id(service)
+
+
+def checker_parent():
+    """The folder the config checks run from: /usr/local/lib/execution-substrate
+    on the host, on the file system ES runs from, since /run may not allow
+    running programs (Ubuntu mounts it noexec). A test gives it a folder of
+    its own."""
+    if TEST_MODE:
+        override = test_env("CHECKER_PARENT")
+        if override:
+            return override
+    return os.path.dirname(os.path.dirname(BINARY_PATH))
+
+
+def check_prefix(service):
+    return f"execution-substrate-{service}-deployment-check."
+
+
+def root_uid():
+    if TEST_MODE:
+        value = test_env("ROOT_UID")
+        return int(value) if value else os.getuid()
+    return 0
+
+
+def open_dir(path):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def new_check_folder(parent, gid, folders, prefix):
+    """Make a new root:<service> 0750 folder under parent for one config
+    check, noting it in folders before anything else can fail."""
+    folder = os.path.join(parent, prefix + secrets.token_hex(8))
+    os.mkdir(folder, 0o700)
+    try:
+        dir_fd = open_dir(folder)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    folders[folder] = dir_fd
+    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+    if os.geteuid() == 0:
+        os.fchown(dir_fd, root_uid(), gid)
+    os.fchmod(dir_fd, 0o750)
+    return folder
+
+
+def write_checker_file(path, data, gid):
+    """Write the verified checker bytes into path as root:<service> 0750."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        if os.geteuid() == 0:
+            os.fchown(fd, root_uid(), gid)
+        os.fchmod(fd, 0o750)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def left_check_folder_problems():
+    """The folders of config checks that were not removed: their run was
+    stopped, or could not remove them."""
+    parent = checker_parent()
+    prefixes = {check_prefix(service): service for service, _checker, _config in CONFIG_CHECKS}
+    try:
+        names = sorted(os.listdir(parent))
+    except FileNotFoundError:
+        return []
+    problems = []
+    for name in names:
+        service = next((s for prefix, s in prefixes.items() if name.startswith(prefix)), None)
+        if service is None:
+            continue
+        path = os.path.join(parent, name)
+        try:
+            dir_fd = open_dir(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            finally:
+                os.close(dir_fd)
+        problems.append(f"{path} was left by a config check of this deployment and may hold a copy of "
+                        f"{service}configcheck: remove it with `rm -r {path}`")
+    return problems
+
+
+class Interrupted(Exception):
+    pass
+
+
+INTERRUPT_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
+
+
+@contextlib.contextmanager
+def config_check_interrupts():
+    previous = {signum: signal.getsignal(signum) for signum in INTERRUPT_SIGNALS}
+    stopped = False
+
+    def handler(signum, _frame):
+        for one in INTERRUPT_SIGNALS:
+            signal.signal(one, signal.SIG_IGN)
+        raise Interrupted(f"signal {signal.Signals(signum).name}")
+
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, handler)
+    try:
+        yield
+    except Interrupted:
+        stopped = True
+        raise
+    finally:
+        if not stopped:
+            for signum, previous_handler in previous.items():
+                signal.signal(signum, previous_handler)
 
 
 def utc_now():
@@ -878,8 +1005,7 @@ def load_staged_payload(repo_root):
         return None, make_status("blocker", "staged payload binaries are missing from the sealed helper payload directory; "
                                  "root on the box builds nothing: build the payload with the stage step, which builds "
                                  "it unprivileged, from a new clone of the commit in a build root of its own")
-    config_checks = {checker: payload_dir / checker for _service, checker, _config in CONFIG_CHECKS}
-    missing = [name for name, path in config_checks.items() if not path.exists()]
+    missing = [checker for _service, checker, _config in CONFIG_CHECKS if not (payload_dir / checker).exists()]
     if missing:
         return None, make_status("blocker", "staged payload config checks are missing from the sealed helper payload directory: " + ", ".join(missing))
     provenance = {}
@@ -888,6 +1014,19 @@ def load_staged_payload(repo_root):
             provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
             return None, make_status("blocker", f"staged build provenance is malformed: {exc}")
+    sums = provenance.get("sha256") if isinstance(provenance, dict) else None
+    if not isinstance(sums, dict):
+        return None, make_status(
+            "blocker", "staged build provenance has no SHA-256 record for the payload's config checks")
+    config_checks = {}
+    for _service, checker, _config in CONFIG_CHECKS:
+        try:
+            blob = (payload_dir / checker).read_bytes()
+        except OSError as exc:
+            return None, make_status("blocker", f"staged payload config check {checker} could not be read: {exc}")
+        if sums.get(checker) != hashlib.sha256(blob).hexdigest():
+            return None, make_status("blocker", f"the payload file {checker} does not match its build-provenance.json SHA-256")
+        config_checks[checker] = blob
     return {
         "es_path": es_path,
         "runtime_path": runtime_path,
@@ -906,51 +1045,93 @@ def discover_payload():
 def run_config_checks(payload):
     """Run each config check of the payload on the config it judges, as the
     service's account with no other groups, with an environment of its own.
-    A config the new binary would refuse, a check that cannot run, and an
+    Each program is written into a new root:<service> 0750 folder under
+    checker_parent() and started there, and the folder is removed at once,
+    also when the check fails, times out or a signal stops this tool. A
+    config the new binary would refuse, a check that cannot run, and an
     account that is missing, root or cannot be used are blockers."""
     results = {}
-    for service, checker, config_path in CONFIG_CHECKS:
-        fields = {"config_path": config_path, "checker": checker}
-        if payload is None:
-            results[service] = make_status("not_observed", "no payload, so the config check did not run", **fields)
-            continue
-        try:
-            account = checker_account(service)
-        except AccountRefusal as exc:
-            results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
-            continue
-        as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
-        try:
-            proc = subprocess.run([os.fspath(payload["config_checks"][checker]), config_path], capture_output=True, text=True,
-                                  env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=False, **as_account)
-        except (OSError, subprocess.SubprocessError) as exc:
-            results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
-            continue
-        if proc.returncode == 0:
-            results[service] = make_status("pass", f"the new {service} accepts {config_path}", **fields)
-            continue
-        if proc.returncode < 0:
-            # A check that a signal ended gave no verdict on the config.
+    with config_check_interrupts():
+        for service, checker, config_path in CONFIG_CHECKS:
+            fields = {"config_path": config_path, "checker": checker}
+            if payload is None:
+                results[service] = make_status("not_observed", "no payload, so the config check did not run", **fields)
+                continue
+            try:
+                account = checker_account(service)
+                gid = group_id(service)
+            except AccountRefusal as exc:
+                results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
+                continue
+            as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
+            folders = {}
+            try:
+                blob = payload["config_checks"][checker]
+                if not isinstance(blob, (bytes, bytearray)):
+                    blob = pathlib.Path(blob).read_bytes()
+                folder = new_check_folder(checker_parent(), gid, folders, check_prefix(service))
+                checker_path = os.path.join(folder, checker)
+                write_checker_file(checker_path, bytes(blob), gid)
+                proc = subprocess.run([checker_path, config_path], capture_output=True, text=True,
+                                      env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=False, **as_account)
+            except subprocess.TimeoutExpired:
+                results[service] = make_status(
+                    "blocker",
+                    f"the config check {checker} did not finish within 60 s; check that {config_path} is readable "
+                    "and that the check finishes, then run again",
+                    **fields,
+                )
+                continue
+            except (OSError, subprocess.SubprocessError) as exc:
+                results[service] = make_status(
+                    "blocker",
+                    f"the config check {checker} could not run: {exc}; check that {checker_parent()} is a root-owned "
+                    "folder that allows programs to run (not mounted noexec), then run again",
+                    **fields,
+                )
+                continue
+            finally:
+                for one, dir_fd in folders.items():
+                    try:
+                        shutil.rmtree(one, ignore_errors=True)
+                    except OSError:
+                        pass
+                    if dir_fd is not None:
+                        try:
+                            os.close(dir_fd)
+                        except OSError:
+                            pass
+            if proc.returncode == 0:
+                results[service] = make_status("pass", f"the new {service} accepts {config_path}", **fields)
+                continue
+            if proc.returncode < 0:
+                # A check that a signal ended gave no verdict on the config.
+                results[service] = make_status(
+                    "blocker",
+                    f"the config check {checker} was ended by signal {-proc.returncode}, so nothing is installed",
+                    exit_status=proc.returncode,
+                    **fields,
+                )
+                continue
+            reason = (proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}")[:600]
+            for one in folders:
+                reason = reason.replace(one, "<check folder>")
             results[service] = make_status(
                 "blocker",
-                f"the config check {checker} was ended by signal {-proc.returncode}, so nothing is installed",
+                f"the new {service} would refuse {config_path}, so nothing is installed: {reason}",
                 exit_status=proc.returncode,
                 **fields,
             )
-            continue
-        reason = (proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}")[:600]
-        results[service] = make_status(
-            "blocker",
-            f"the new {service} would refuse {config_path}, so nothing is installed: {reason}",
-            exit_status=proc.returncode,
-            **fields,
-        )
     return results
 
 
 def compute_check_summary():
     payload, payload_status = discover_payload()
     config_check_status = run_config_checks(payload)
+    try:
+        left_check_folders = left_check_folder_problems()
+    except OSError as exc:
+        left_check_folders = [f"cannot look for folders a config check left: {exc}"]
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
     health_env_status = load_healthcheck_env()
@@ -987,6 +1168,8 @@ def compute_check_summary():
     ] + [(f"{service}_config_check", config_check_status[service]) for service, _checker, _config in CONFIG_CHECKS]:
         if status["classification"] == "blocker":
             blockers.append({"scope": scope, "summary": status["summary"]})
+    for problem in left_check_folders:
+        blockers.append({"scope": "config_check_folders", "summary": problem})
 
     if payload is not None and binary_status["classification"] != "blocker" and runtime_status["classification"] != "blocker":
         hash_mismatch = (
@@ -1259,27 +1442,32 @@ def run_apply():
 
 
 def main():
-    if MODE == "check_only":
-        summary, _payload = compute_check_summary()
-        print(json.dumps(summary, indent=2, sort_keys=True))
-        raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
-    summary = run_apply()
-    pathlib.Path(SUMMARY_PATH).parent.mkdir(parents=True, exist_ok=True)
     try:
-        write_json(SUMMARY_PATH, summary)
-    except OSError as exc:
-        # The summary is the one record of the backup, so its path goes to
-        # the operator here instead.
-        backup = (summary.get("backup") or {}).get("path") or "none"
+        if MODE == "check_only":
+            summary, _payload = compute_check_summary()
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
+        summary = run_apply()
+        pathlib.Path(SUMMARY_PATH).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            write_json(SUMMARY_PATH, summary)
+        except OSError as exc:
+            # The summary is the one record of the backup, so its path goes to
+            # the operator here instead.
+            backup = (summary.get("backup") or {}).get("path") or "none"
+            sys.stderr.write(
+                f"remote alpha ES binary deployment: could not write the apply summary {SUMMARY_PATH} ({exc.strerror}); "
+                f"apply ended as {summary['overall_classification']} and its backup is {backup}\n"
+            )
+            raise SystemExit(1)
+        # Last on stdout, and only now: the wrapper takes the file at this path
+        # for this run's summary when apply names it.
+        print(SUMMARY_PATH)
+        raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
+    except Interrupted as exc:
         sys.stderr.write(
-            f"remote alpha ES binary deployment: could not write the apply summary {SUMMARY_PATH} ({exc.strerror}); "
-            f"apply ended as {summary['overall_classification']} and its backup is {backup}\n"
-        )
+            f"remote alpha ES binary deployment refused: {exc} before any change; nothing was changed\n")
         raise SystemExit(1)
-    # Last on stdout, and only now: the wrapper takes the file at this path
-    # for this run's summary when apply names it.
-    print(SUMMARY_PATH)
-    raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
 
 
 main()

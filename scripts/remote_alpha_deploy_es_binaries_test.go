@@ -30,6 +30,10 @@ type esBinaryDeploymentFixture struct {
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
+	// CheckerParent is where the deployment writes each config check's
+	// program before it starts it. It lies outside tmpDir and is 0755, so a
+	// test may make tmpDir a 0750 folder of another group.
+	CheckerParent string
 }
 
 // esBinaryDeploymentConfigChecks are the payload's config checks and the
@@ -84,13 +88,14 @@ const esBinaryStageFakeScripts = `  if [ "${2:-}" = "--scripts" ]; then
 func esBinaryDeploymentExpectedSliceShell(f esBinaryDeploymentFixture) string {
 	return fmt.Sprintf(`
 export REPO_ROOT=%q
+export ES_DEPLOY_TEST_CHECKER_PARENT=%q
 remote_alpha_deploy_es_binaries_expected_binary_path=%q
 remote_alpha_deploy_es_binaries_expected_runtime_support_path=%q
 remote_alpha_deploy_es_binaries_expected_config_path=%q
 remote_alpha_deploy_es_binaries_expected_healthcheck_env_path=%q
 remote_alpha_deploy_es_binaries_expected_service_unit_path=%q
 remote_alpha_deploy_es_binaries_proc_root=%q
-`, f.RepoRoot, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
+`, f.RepoRoot, f.CheckerParent, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
 }
 
 func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploymentFixture {
@@ -156,6 +161,18 @@ echo "%s config accepted"
 	if err := os.WriteFile(filepath.Join(payloadDir, "build-provenance.json"), append(buildProvenanceBytes, '\n'), 0o644); err != nil {
 		t.Fatalf("write build provenance: %v", err)
 	}
+	checkerParent, err := os.MkdirTemp("/tmp", "es-binary-deployment-checkers-")
+	if err != nil {
+		t.Fatalf("mkdir checker parent: %v", err)
+	}
+	if err := os.Chmod(checkerParent, 0o755); err != nil {
+		t.Fatalf("chmod checker parent: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(checkerParent); err != nil {
+			t.Errorf("remove the checker parent %s: %v", checkerParent, err)
+		}
+	})
 
 	if err := os.WriteFile(liveES, []byte("old es live binary\n"), 0o755); err != nil {
 		t.Fatalf("write live es: %v", err)
@@ -188,7 +205,7 @@ echo "%s config accepted"
 		t.Fatalf("write service unit: %v", err)
 	}
 
-	return esBinaryDeploymentFixture{
+	fixture := esBinaryDeploymentFixture{
 		RepoRoot:         repoRoot,
 		PayloadDir:       payloadDir,
 		LiveESBinaryPath: liveES,
@@ -201,6 +218,40 @@ echo "%s config accepted"
 		ProcRoot:         procRoot,
 		ProcExePath:      procExePath,
 		ConfigCheckLog:   configCheckLog,
+		CheckerParent:    checkerParent,
+	}
+	rewriteESBinaryDeploymentProvenance(t, fixture)
+	return fixture
+}
+
+// rewriteESBinaryDeploymentProvenance records the SHA-256 of every payload
+// file in build-provenance.json, as the build does after it writes them.
+func rewriteESBinaryDeploymentProvenance(t *testing.T, fixture esBinaryDeploymentFixture) {
+	t.Helper()
+	path := filepath.Join(fixture.PayloadDir, "build-provenance.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prov map[string]any
+	if err := json.Unmarshal(data, &prov); err != nil {
+		t.Fatal(err)
+	}
+	sums := map[string]string{}
+	for _, name := range []string{"es", "es-runtime-support", "esconfigcheck", "agsconfigcheck", "egsconfigcheck"} {
+		blob, err := os.ReadFile(filepath.Join(fixture.PayloadDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sums[name] = sha256Hex(blob)
+	}
+	prov["sha256"] = sums
+	out, err := json.MarshalIndent(prov, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1964,19 +2015,24 @@ func runESBinaryDeploymentCheckOnlyWith(t *testing.T, prepare func(f esBinaryDep
 	return parseESBinaryDeploymentOutput(t, output)
 }
 
-// A staged config check that is there but cannot run is a blocker, not a
+// A staged config check that is there but cannot start is a blocker, not a
 // pass (Sonnet shadow audit D08; a check missing from the payload is
-// another branch, tested above).
+// another branch, tested above), and the blocker says what to do next.
 func TestRemoteAlphaESBinaryDeploymentConfigCheckThatCannotRunIsABlocker(t *testing.T) {
 	t.Parallel()
 	payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
-		if err := os.Chmod(filepath.Join(f.PayloadDir, "agsconfigcheck"), 0o644); err != nil {
+		script := []byte("not a program the kernel can start\n")
+		if err := os.WriteFile(filepath.Join(f.PayloadDir, "agsconfigcheck"), script, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rewriteESBinaryDeploymentProvenance(t, f)
 	})
 	ags := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "ags")
-	if ags["classification"] != "blocker" || !strings.Contains(fmt.Sprint(ags["summary"]), "the config check agsconfigcheck could not run") {
-		t.Fatalf("a config check that cannot run is not a blocker: %v", ags)
+	summary := fmt.Sprint(ags["summary"])
+	if ags["classification"] != "blocker" ||
+		!strings.Contains(summary, "the config check agsconfigcheck could not run") ||
+		!strings.Contains(summary, "then run again") {
+		t.Fatalf("a config check that cannot start is not a blocker that says what to do next: %v", ags)
 	}
 }
 
@@ -1990,6 +2046,7 @@ func TestRemoteAlphaESBinaryDeploymentConfigChecksDoNotSeeTheCallersEnvironment(
 		if err := os.WriteFile(filepath.Join(f.PayloadDir, "esconfigcheck"), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rewriteESBinaryDeploymentProvenance(t, f)
 	}, "DEPLOYMENT_TEST_CALLER_VARIABLE=1")
 	es := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "es")
 	if es["classification"] != "pass" {
@@ -2006,6 +2063,7 @@ func TestRemoteAlphaESBinaryDeploymentConfigCheckEndedByASignalIsABlocker(t *tes
 		if err := os.WriteFile(filepath.Join(f.PayloadDir, "egsconfigcheck"), []byte("#!/bin/sh\nkill -9 $$\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rewriteESBinaryDeploymentProvenance(t, f)
 	})
 	egs := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "egs")
 	if egs["classification"] != "blocker" || !strings.Contains(fmt.Sprint(egs["summary"]), "the config check egsconfigcheck was ended by signal 9, so nothing is installed") {

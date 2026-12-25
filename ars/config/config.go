@@ -157,7 +157,27 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 // lock, opens no database and contacts nothing. The config checker calls it
 // too, so both apply the same rule to the same paths.
 func (c Config) CheckTrustedPaths() error {
-	for _, path := range c.TrustedPaths() {
+	return c.checkTrustedPaths(c.TrustedPaths())
+}
+
+// CheckTrustedPathsWithRuntimeDirMadeAtStart holds the paths of c to the
+// same rule as CheckTrustedPaths, except that a missing storage.runtime_dir
+// is accepted when the folder above it passes the rule: systemd makes that
+// folder for ARS at its start through the drop-in the service upgrade
+// writes. ARS itself starts only with the folder there, and the live
+// config's check still calls CheckTrustedPaths.
+func (c Config) CheckTrustedPathsWithRuntimeDirMadeAtStart() error {
+	paths := c.TrustedPaths()
+	for i := range paths {
+		if paths[i].Name == RuntimeDirPath {
+			paths[i].MadeAtStart = true
+		}
+	}
+	return c.checkTrustedPaths(paths)
+}
+
+func (c Config) checkTrustedPaths(paths []pathtrust.Path) error {
+	for _, path := range paths {
 		err := pathtrust.Service("ARS").Check(path)
 		if err != nil && path.Name == RuntimeDirPath {
 			err = runtimeDirRefused(err)

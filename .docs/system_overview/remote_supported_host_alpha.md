@@ -6766,8 +6766,19 @@ The required operator flow for this binary-deployment surface is:
    signing keys (`.docs/system_overview/contracts.md`, section 3B) or a
    trusted path whose folder another account can change, is the blocker
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
-   then installs nothing and restarts nothing. The check makes no folder or
-   file, takes no lock, opens no database and contacts nothing. A payload
+   then installs nothing and restarts nothing. The check program makes no
+   folder or file, takes no lock, opens no database and contacts nothing.
+   The deployment reads each check program once, compares its bytes with
+   `build-provenance.json`'s SHA-256, writes those bytes into a new
+   root:<service> `0750` folder under `/usr/local/lib/execution-substrate`,
+   starts the program there, and removes the folder at once, also when the
+   check fails, times out or a signal stops the tool; the program runs from
+   that folder, so a staging top folder that is `0750` and belongs to another
+   group does not stop it, and when it cannot be started the blocker says what
+   to do next. A folder an earlier killed run left
+   (`execution-substrate-<service>-deployment-check.<random>` under
+   `/usr/local/lib/execution-substrate`) is named as a blocker and refused
+   until it is removed with `rm -r`. A payload
    whose check program calls only `config.Load`, as an older build's does,
    still works. On the box this puts the
    signing key rotation ("Remote Signing Key Rotation") before a binary
@@ -8572,8 +8583,13 @@ Scripts:
   with `python3 -I -B`
 - internal: `scripts/internal/remote_alpha_upgrade_es.py`
 - config check: `scripts/internal/esconfigcheck`, a Go program that calls
-  ES's own `config.Load` and `CheckTrustedPaths` on a file and reports
-  their answer. Tests keep it to those two calls.
+  ES's own `config.Load` and one of its `CheckTrustedPaths` methods on a file
+  and reports their answer. For the first check of a `locked-http` host,
+  whose config is the one `apply` would write, the Nomad CA file
+  `/etc/nomad.d/tls/ca.pem` that `apply` creates is marked made-at-start, so
+  its absence is accepted while the folders above it are still held to the
+  rule; the second check, after the files are there, judges the whole config.
+  Tests keep it to those calls.
 - reused: the `nomad_tls` functions of `scripts/70_linux_setup.sh`, which
   issue and check Nomad's TLS material on every supported host,
   `scripts/nomad_acl_setup.sh` and `scripts/internal/nomad_tls_identity.py`,
@@ -8676,8 +8692,19 @@ binary deployment ("Remote ES Binary Deployment Surface").
   `/etc/nomad.d` holds another `.hcl` or `.json` file that Nomad would load,
   or `/etc/nomad.d`, `/opt/nomad` (0755) and `/opt/nomad/data` (0700) are not
   `root:root` folders with those modes (audit INF-16)
-- on `locked-http`: the new ES's `config.Load` refuses the migrated
-  `es.json` (with a stand-in pin, since the key does not exist yet); a token
+- on `locked-http`: the new ES's config check refuses the migrated
+  `es.json` (with a stand-in pin, since the key does not exist yet). The
+  check runs as `es`, with no other groups, from a new root:es `0750` folder
+  under `/usr/local/lib/execution-substrate`, with the config it judges in a
+  new root:es `0750` folder under `/run`, and removes both folders at once,
+  also when the check fails, times out or a signal stops the tool. The first
+  check, before `apply`, leaves out only `/etc/nomad.d/tls/ca.pem`, which
+  `apply` creates, and reports that in `es_config`'s
+  `new_es_accepts_migrated_config_left_out` line; it still holds the folders
+  above that path to the rule. A folder an earlier killed run left
+  (`execution-substrate-es-upgrade-check.<random>` under `/run` and under
+  `/usr/local/lib/execution-substrate`) is named and refused until it is
+  removed with `rm -r`. A token
   file under `/etc/execution-substrate/nomad-acl` is not as provision left it
   (`management-token` root 0600, `es-token` `es` 0400, `observer-token` root
   0400); the retained-result key is missing or breaks ES's rules for it;
@@ -8721,8 +8748,11 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `placement`.
 6. writes `es.json` with `nomad.base_url` `https://127.0.0.1:4646` and
    `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256`
-   added after it, and nothing else changed, after the new ES's
-   `config.Load` accepts it; requires the retained-result key and ES's token
+   added after it, and nothing else changed, after the new ES's config check
+   accepts the whole config, now that `/etc/nomad.d/tls` is there: it runs as
+   `es` with no other groups from the two new folders, as its first check
+   does, and if it refuses, the rollback stays as it is. It also requires the
+   retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
 7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
@@ -9545,8 +9575,13 @@ its signing key, from a clone of a reviewed commit, and run `check` and `apply`
 only on such a payload.
 
 The payload's config checker calls the service's own `config.Load` and the
-service's `CheckTrustedPaths`, the same Go code the service calls when it
-starts, and nothing else (a test keeps each that thin). `check` and `apply`
+service's `CheckTrustedPaths` (for ARS's config that `apply` would write,
+`CheckTrustedPathsWithRuntimeDirMadeAtStart`, which holds the same paths to
+the same rule with a missing `storage.runtime_dir` accepted when the
+drop-in of this upgrade is what makes the folder, while the folders above it
+are still held to the rule; the live config and ARS's own start stay
+strict), the same Go code the service calls when it starts, and nothing else
+(a test keeps each that thin). `check` and `apply`
 run it on the config `apply` would write and on the live one as the service's
 account (`ars`, `ags` or `egs`, with no other groups), never as root, so no
 code of the payload runs as root. It refuses a folder above a trusted path

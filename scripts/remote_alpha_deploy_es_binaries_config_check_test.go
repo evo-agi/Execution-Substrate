@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	agsconfig "execution-substrate/ags/config"
 	arsconfig "execution-substrate/ars/config"
@@ -73,7 +74,12 @@ const arsConfigCheckMainBody = `{
 		fmt.Fprintf(os.Stderr, "ars config refused: %v\n", err)
 		os.Exit(1)
 	}
-	if err := cfg.CheckTrustedPaths(); err != nil {
+	if os.Getenv("ARS_CONFIG_CHECK_RUNTIME_DIR_MADE") == "1" {
+		if err := cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart(); err != nil {
+			fmt.Fprintf(os.Stderr, "ars config refused: %v\n", err)
+			os.Exit(1)
+		}
+	} else if err := cfg.CheckTrustedPaths(); err != nil {
 		fmt.Fprintf(os.Stderr, "ars config refused: %v\n", err)
 		os.Exit(1)
 	}
@@ -657,6 +663,7 @@ func installDeploymentConfigCheckers(t *testing.T, fixture esBinaryDeploymentFix
 			t.Fatal(err)
 		}
 	}
+	rewriteESBinaryDeploymentProvenance(t, fixture)
 }
 
 // runDeploymentMode runs the deployment's host helper in mode ("check-only"
@@ -911,81 +918,114 @@ func TestRemoteAlphaESBinaryDeploymentRefusesAConfigCheckItCannotRunAsTheService
 // TestRemoteAlphaESBinaryDeploymentRunsConfigChecksAsTheServices runs the
 // deployment as root with a supplementary group and requires each config
 // check to run as its service's account (es, ags, egs), with that account's
-// primary group and no other groups.
+// primary group and no other groups. It also runs it where the test's top
+// folder is 0750 and belongs to another group, as the box's staging top may
+// be: the checks still run, from folders of their own below
+// /usr/local/lib/execution-substrate, and leave nothing behind.
 func TestRemoteAlphaESBinaryDeploymentRunsConfigChecksAsTheServices(t *testing.T) {
 	if !testutil.ContinueAsRoot(t) {
 		return
 	}
 	const serviceUID, serviceGID, extraGroup = 65534, 4243, 4242
-	tmpDir, err := os.MkdirTemp("/tmp", "es-binary-deployment-account-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.RemoveAll(tmpDir); err != nil {
-			t.Errorf("remove the test folder %s: %v", tmpDir, err)
-		}
-	})
-	if err := os.Chmod(tmpDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fakeBin := filepath.Join(tmpDir, "bin")
-	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	fixture := setupESBinaryDeploymentFixture(t, tmpDir)
-	setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
-	for _, service := range []string{"es", "ags", "egs"} {
-		checker := fmt.Sprintf(`#!/bin/sh
+	for _, tc := range []struct {
+		name     string
+		mode     os.FileMode
+		otherGID int
+		restrict bool
+	}{
+		{name: "top folder 0755", mode: 0o755},
+		{name: "top folder 0750 of another group", mode: 0o750, otherGID: extraGroup, restrict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir, err := os.MkdirTemp("/tmp", "es-binary-deployment-account-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(tmpDir); err != nil {
+					t.Errorf("remove the test folder %s: %v", tmpDir, err)
+				}
+			})
+			if err := os.Chmod(tmpDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fakeBin := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fixture := setupESBinaryDeploymentFixture(t, tmpDir)
+			setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
+			for _, service := range []string{"es", "ags", "egs"} {
+				checker := fmt.Sprintf(`#!/bin/sh
 if [ "$(id -u)" != "%d" ] || [ "$(id -g)" != "%d" ] || [ "$(id -G)" != "%d" ]; then
   echo "ran as uid=$(id -u) gid=$(id -g) groups=$(id -G)" >&2
   exit 1
 fi
 echo "%s config accepted"
 `, serviceUID, serviceGID, serviceGID, service)
-		if err := os.WriteFile(filepath.Join(fixture.PayloadDir, service+"configcheck"), []byte(checker), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	info, err := os.Stat(tmpDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gid := info.Sys().(*syscall.Stat_t).Gid
-	if int(gid) == serviceGID || int(gid) == extraGroup {
-		t.Fatalf("the test's files already have group %d", gid)
-	}
-	credential := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: gid, Groups: []uint32{extraGroup}}}
-	probe := exec.Command("id", "-G")
-	probe.Dir = tmpDir
-	probe.SysProcAttr = credential
-	if out, err := probe.Output(); err != nil || !strings.Contains(" "+string(out), fmt.Sprintf(" %d", extraGroup)) {
-		t.Fatalf("a process started like the deployment has groups %q (%v), want %d among them", out, err, extraGroup)
-	}
-	summaryPath := filepath.Join(tmpDir, "summary.json")
-	script := fmt.Sprintf("set -euo pipefail\nsource %q\n%s\nremote_alpha_deploy_es_binaries_main --summary-path %q\n",
-		repoPath("scripts/internal/remote_alpha_deploy_es_binaries.sh"),
-		esBinaryDeploymentExpectedSliceShell(fixture), summaryPath)
-	cmd := exec.Command("/bin/bash", "-c", script)
-	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = envWithPath(fakeBin,
-		fmt.Sprintf("ES_DEPLOY_TEST_UID_ES=%d", serviceUID), fmt.Sprintf("ES_DEPLOY_TEST_GID_ES=%d", serviceGID),
-		fmt.Sprintf("ES_DEPLOY_TEST_UID_AGS=%d", serviceUID), fmt.Sprintf("ES_DEPLOY_TEST_GID_AGS=%d", serviceGID),
-		fmt.Sprintf("ES_DEPLOY_TEST_UID_EGS=%d", serviceUID), fmt.Sprintf("ES_DEPLOY_TEST_GID_EGS=%d", serviceGID),
-		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+filepath.Join(tmpDir, "backup-root"))
-	cmd.SysProcAttr = credential
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("deployment check as root: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
-	}
-	payload := parseESBinaryDeploymentOutput(t, stdout.Bytes())
-	for _, service := range []string{"es", "ags", "egs"} {
-		status := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), service)
-		if status["classification"] != "pass" {
-			t.Fatalf("the %s config check did not run as %d:%d with group %d alone: %v",
-				service, serviceUID, serviceGID, serviceGID, status)
-		}
+				if err := os.WriteFile(filepath.Join(fixture.PayloadDir, service+"configcheck"), []byte(checker), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rewriteESBinaryDeploymentProvenance(t, fixture)
+			info, err := os.Stat(tmpDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gid := info.Sys().(*syscall.Stat_t).Gid
+			if int(gid) == serviceGID || int(gid) == extraGroup {
+				t.Fatalf("the test's files already have group %d", gid)
+			}
+			if tc.restrict {
+				if err := os.Lchown(tmpDir, -1, tc.otherGID); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(tmpDir, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Chmod(tmpDir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			credential := &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 0, Gid: gid, Groups: []uint32{extraGroup}}}
+			probe := exec.Command("id", "-G")
+			probe.Dir = tmpDir
+			probe.SysProcAttr = credential
+			if out, err := probe.Output(); err != nil || !strings.Contains(" "+string(out), fmt.Sprintf(" %d", extraGroup)) {
+				t.Fatalf("a process started like the deployment has groups %q (%v), want %d among them", out, err, extraGroup)
+			}
+			summaryPath := filepath.Join(tmpDir, "summary.json")
+			script := fmt.Sprintf("set -euo pipefail\nsource %q\n%s\nremote_alpha_deploy_es_binaries_main --summary-path %q\n",
+				repoPath("scripts/internal/remote_alpha_deploy_es_binaries.sh"),
+				esBinaryDeploymentExpectedSliceShell(fixture), summaryPath)
+			cmd := exec.Command("/bin/bash", "-c", script)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = envWithPath(fakeBin,
+				fmt.Sprintf("ES_DEPLOY_TEST_UID_ES=%d", serviceUID), fmt.Sprintf("ES_DEPLOY_TEST_GID_ES=%d", serviceGID),
+				fmt.Sprintf("ES_DEPLOY_TEST_UID_AGS=%d", serviceUID), fmt.Sprintf("ES_DEPLOY_TEST_GID_AGS=%d", serviceGID),
+				fmt.Sprintf("ES_DEPLOY_TEST_UID_EGS=%d", serviceUID), fmt.Sprintf("ES_DEPLOY_TEST_GID_EGS=%d", serviceGID),
+				"REMOTE_ALPHA_TEST_BACKUP_ROOT="+filepath.Join(tmpDir, "backup-root"))
+			cmd.SysProcAttr = credential
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("deployment check as root: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			payload := parseESBinaryDeploymentOutput(t, stdout.Bytes())
+			for _, service := range []string{"es", "ags", "egs"} {
+				status := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), service)
+				if status["classification"] != "pass" {
+					t.Fatalf("the %s config check did not run as %d:%d with group %d alone: %v",
+						service, serviceUID, serviceGID, serviceGID, status)
+				}
+			}
+			entries, err := os.ReadDir(fixture.CheckerParent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("the config checks left %v in %s", entries, fixture.CheckerParent)
+			}
+		})
 	}
 }
 
@@ -1088,6 +1128,9 @@ results["own_gid"] = os.getgid()
 ns["test_env"] = lambda name: {"UID_ES": "0"}.get(name)
 results["account_test_root"] = catch(ns["checker_account"], "es")
 
+import tempfile
+checker_parent = tempfile.mkdtemp(prefix="deploy-checkers-")
+os.chmod(checker_parent, 0o755)
 calls = []
 class Completed:
     returncode = 0
@@ -1095,17 +1138,25 @@ class Completed:
     stderr = ""
 
 def fake_run(args, **kwargs):
-    calls.append({"args": args, "kwargs": kwargs})
+    folder = os.path.dirname(args[0])
+    info = os.stat(folder)
+    calls.append({"args": args, "kwargs": kwargs,
+                  "folder_mode": format(info.st_mode & 0o777, "04o"),
+                  "checker": open(args[0], "rb").read().decode()})
     return Completed()
 
 ns["subprocess"] = types.SimpleNamespace(run=fake_run, SubprocessError=Exception)
-ns["test_env"] = lambda name: {"UID_ES": "1111", "GID_ES": "2222", "UID_AGS": "0"}.get(name)
+ns["test_env"] = lambda name: {"UID_ES": "1111", "GID_ES": "2222", "UID_AGS": "0",
+                               "CHECKER_PARENT": checker_parent}.get(name)
 payload = {"config_checks": {
-    "esconfigcheck": "/payload/esconfigcheck",
-    "agsconfigcheck": "/payload/agsconfigcheck",
-    "egsconfigcheck": "/payload/egsconfigcheck"}}
+    "esconfigcheck": b"#!/bin/sh\necho es\n",
+    "agsconfigcheck": b"#!/bin/sh\necho ags\n",
+    "egsconfigcheck": b"#!/bin/sh\necho egs\n"}}
 results["run_checks"] = ns["run_config_checks"](payload)
 results["calls"] = calls
+results["checker_parent"] = checker_parent
+results["left"] = os.listdir(checker_parent)
+os.rmdir(checker_parent)
 print(json.dumps(results, sort_keys=True))
 `
 	if err := os.WriteFile(harness, []byte(program), 0o600); err != nil {
@@ -1164,11 +1215,25 @@ print(json.dumps(results, sort_keys=True))
 	if len(calls) != 2 {
 		t.Fatalf("ran %d config checks, want es and egs only: %v", len(calls), calls)
 	}
-	first := calls[0].(map[string]any)
-	kwargs := first["kwargs"].(map[string]any)
-	if fmt.Sprint(first["args"]) != "[/payload/esconfigcheck /etc/execution-substrate/es.json]" {
-		t.Fatalf("the es check arguments: %v", first["args"])
+	checkerParent := fmt.Sprint(got["checker_parent"])
+	if left := fmt.Sprint(got["left"]); left != "[]" {
+		t.Fatalf("config checks left %s behind in %s", left, checkerParent)
 	}
+	first := calls[0].(map[string]any)
+	firstArgs := first["args"].([]any)
+	folder := filepath.Dir(fmt.Sprint(firstArgs[0]))
+	if filepath.Dir(folder) != checkerParent || !strings.HasPrefix(filepath.Base(folder), "execution-substrate-es-deployment-check.") ||
+		filepath.Base(fmt.Sprint(firstArgs[0])) != "esconfigcheck" ||
+		fmt.Sprint(firstArgs[1]) != "/etc/execution-substrate/es.json" {
+		t.Fatalf("the es check arguments: %v (checker parent %s)", firstArgs, checkerParent)
+	}
+	if first["folder_mode"] != "0750" {
+		t.Fatalf("the es check folder mode: %v", first["folder_mode"])
+	}
+	if first["checker"] != "#!/bin/sh\necho es\n" {
+		t.Fatalf("the es check ran other bytes: %q", first["checker"])
+	}
+	kwargs := first["kwargs"].(map[string]any)
 	if fmt.Sprint(kwargs["user"]) != "1111" || fmt.Sprint(kwargs["group"]) != "2222" ||
 		fmt.Sprint(kwargs["extra_groups"]) != "[]" {
 		t.Fatalf("the es check account: %v", kwargs)
@@ -1180,5 +1245,528 @@ print(json.dumps(results, sort_keys=True))
 	secondKwargs := second["kwargs"].(map[string]any)
 	if _, hasUser := secondKwargs["user"]; hasUser || secondKwargs["extra_groups"] != nil {
 		t.Fatalf("the egs check ran with an account: %v", secondKwargs)
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentConfigCheckFolders runs without root and
+// holds where each config check program is started from, that the folder and
+// program are asked to be root:<service> 0750, that the program is the bytes
+// of the payload, and that nothing is left behind.
+func TestRemoteAlphaESBinaryDeploymentConfigCheckFolders(t *testing.T) {
+	t.Parallel()
+	block := filepath.Join(t.TempDir(), "deploy_helper.py")
+	if err := os.WriteFile(block, []byte(deploymentHelperPython(t)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(t.TempDir(), "harness.py")
+	const program = `import json
+import os
+import sys
+import tempfile
+import types
+
+block_path, source_root = sys.argv[1], sys.argv[2]
+checker_parent = os.path.join(source_root, "checkers")
+os.mkdir(checker_parent, 0o755)
+os.environ["ES_DEPLOY_TEST_UID_ES"] = "1111"
+os.environ["ES_DEPLOY_TEST_GID_ES"] = "2222"
+os.environ["ES_DEPLOY_TEST_UID_AGS"] = "1111"
+os.environ["ES_DEPLOY_TEST_GID_AGS"] = "2222"
+os.environ["ES_DEPLOY_TEST_UID_EGS"] = "1111"
+os.environ["ES_DEPLOY_TEST_GID_EGS"] = "2222"
+os.environ["ES_DEPLOY_TEST_CHECKER_PARENT"] = checker_parent
+os.environ["ES_DEPLOY_TEST_ROOT_UID"] = "0"
+sys.argv = ["-", "schema", "check_only", "/tmp/summary.json", "es",
+            source_root + "/live/bin/es", source_root + "/live/bin/es-runtime-support",
+            source_root + "/config/es.json", source_root + "/config/healthcheck.env",
+            source_root + "/etc/systemd/system/es.service", "/tmp/backup", "/tmp/repo", "60", "/proc"]
+source = open(block_path, encoding="utf-8").read()
+ns = {"__name__": "__main__"}
+exec(compile(source, block_path, "exec"), ns)
+assert ns["TEST_MODE"] is True
+
+# Stand in for root's ability to chown, recording what was asked for.
+owners = []
+def fake_fchown(fd, uid, gid):
+    owners.append([uid, gid])
+ns["os"].fchown = fake_fchown
+ns["os"].geteuid = lambda: 0
+modes = []
+real_fchmod = os.fchmod
+def fake_fchmod(fd, mode):
+    modes.append(mode)
+    real_fchmod(fd, mode)
+ns["os"].fchmod = fake_fchmod
+
+calls = []
+class Completed:
+    returncode = 0
+    stdout = "accepted\n"
+    stderr = ""
+def fake_run(args, **kwargs):
+    folder = os.path.dirname(args[0])
+    info = os.stat(folder)
+    calls.append({"args": args, "kwargs": kwargs, "folder_mode": format(info.st_mode & 0o777, "04o"),
+                  "folder": folder, "checker": open(args[0], "rb").read().decode()})
+    return Completed()
+ns["subprocess"] = types.SimpleNamespace(run=fake_run, SubprocessError=Exception)
+payload = {"config_checks": {
+    "esconfigcheck": b"#!/bin/sh\necho es\n",
+    "agsconfigcheck": b"#!/bin/sh\necho ags\n",
+    "egsconfigcheck": b"#!/bin/sh\necho egs\n"}}
+results = ns["run_config_checks"](payload)
+print(json.dumps({"results": results, "calls": calls, "owners": owners,
+                  "modes": modes, "left": os.listdir(checker_parent)}))
+`
+	if err := os.WriteFile(harness, []byte(program), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sourceRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sourceRoot, "live", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", "-B", harness, block, sourceRoot)
+	cmd.Dir = t.TempDir()
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("run the folder probe: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatal(err)
+	}
+	if left := fmt.Sprint(got["left"]); left != "[]" {
+		t.Fatalf("the config checks left %s behind", left)
+	}
+	calls := got["calls"].([]any)
+	if len(calls) != 3 {
+		t.Fatalf("ran %d config checks, want three: %v", len(calls), calls)
+	}
+	wantBytes := map[string]string{"esconfigcheck": "#!/bin/sh\necho es\n", "agsconfigcheck": "#!/bin/sh\necho ags\n", "egsconfigcheck": "#!/bin/sh\necho egs\n"}
+	for i, raw := range calls {
+		call := raw.(map[string]any)
+		args := call["args"].([]any)
+		folder := fmt.Sprint(call["folder"])
+		if filepath.Base(folder) == "" || !strings.HasPrefix(filepath.Base(folder), "execution-substrate-"+[]string{"es", "ags", "egs"}[i]+"-deployment-check.") ||
+			filepath.Base(folder) == "execution-substrate-"+[]string{"es", "ags", "egs"}[i]+"-deployment-check." {
+			t.Fatalf("the check folder is %q", folder)
+		}
+		if call["folder_mode"] != "0750" {
+			t.Fatalf("the check folder %s has mode %v, want 0750", folder, call["folder_mode"])
+		}
+		checker := fmt.Sprint(args[0])
+		if filepath.Base(checker) != []string{"esconfigcheck", "agsconfigcheck", "egsconfigcheck"}[i] ||
+			call["checker"] != wantBytes[filepath.Base(checker)] {
+			t.Fatalf("the check started %q holding %q", checker, call["checker"])
+		}
+		if args[1] != filepath.Join(sourceRoot, "config", []string{"es.json", "ags.json", "egs.json"}[i]) {
+			t.Fatalf("the check config argument: %v", args)
+		}
+		kwargs := call["kwargs"].(map[string]any)
+		if fmt.Sprint(kwargs["user"]) != "1111" || fmt.Sprint(kwargs["group"]) != "2222" ||
+			fmt.Sprint(kwargs["extra_groups"]) != "[]" {
+			t.Fatalf("the check account: %v", kwargs)
+		}
+	}
+	owners := got["owners"].([]any)
+	if len(owners) != 6 {
+		t.Fatalf("asked for %d owners, want 6: %v", len(owners), owners)
+	}
+	for _, raw := range owners {
+		entry := raw.([]any)
+		if fmt.Sprint(entry[0]) != "0" || fmt.Sprint(entry[1]) != "2222" {
+			t.Fatalf("the owner asked for is %v, want 0:2222", entry)
+		}
+	}
+	modes := got["modes"].([]any)
+	if len(modes) != 6 {
+		t.Fatalf("asked for %d modes, want 6: %v", len(modes), modes)
+	}
+	for _, raw := range modes {
+		if fmt.Sprint(raw) != fmt.Sprint(0o750) {
+			t.Fatalf("the mode asked for is %v, want 0750", raw)
+		}
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentRefusesAnUnreadableConfigCheck replaces a
+// payload config check with a folder: reading it fails, and the deployment
+// reports a structured blocker rather than failing with a traceback.
+func TestRemoteAlphaESBinaryDeploymentRefusesAnUnreadableConfigCheck(t *testing.T) {
+	t.Parallel()
+	payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
+		path := filepath.Join(f.PayloadDir, "agsconfigcheck")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	})
+	found := false
+	for _, raw := range payload["blockers"].([]any) {
+		blocker := raw.(map[string]any)
+		if blocker["scope"] == "local_payload" &&
+			strings.Contains(fmt.Sprint(blocker["summary"]), "staged payload config check agsconfigcheck could not be read") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("an unreadable config check was not a structured blocker: %v", payload["blockers"])
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentConfigCheckTimeoutRemovesItsFolder makes
+// the config check exceed its 60-second limit and requires the folder to be
+// removed and the blocker to say what to do next.
+func TestRemoteAlphaESBinaryDeploymentConfigCheckTimeoutRemovesItsFolder(t *testing.T) {
+	t.Parallel()
+	block := filepath.Join(t.TempDir(), "deploy_helper.py")
+	if err := os.WriteFile(block, []byte(deploymentHelperPython(t)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(t.TempDir(), "harness.py")
+	const program = `import json
+import os
+import subprocess as real_subprocess
+import sys
+import types
+
+block_path, source_root = sys.argv[1], sys.argv[2]
+checker_parent = os.path.join(source_root, "checkers")
+os.mkdir(checker_parent, 0o755)
+os.environ["ES_DEPLOY_TEST_UID_ES"] = "1111"
+os.environ["ES_DEPLOY_TEST_GID_ES"] = "2222"
+os.environ["ES_DEPLOY_TEST_UID_AGS"] = "0"
+os.environ["ES_DEPLOY_TEST_UID_EGS"] = "0"
+os.environ["ES_DEPLOY_TEST_CHECKER_PARENT"] = checker_parent
+sys.argv = ["-", "schema", "check_only", "/tmp/summary.json", "es",
+            source_root + "/live/bin/es", source_root + "/live/bin/es-runtime-support",
+            source_root + "/config/es.json", source_root + "/config/healthcheck.env",
+            source_root + "/etc/systemd/system/es.service", "/tmp/backup", "/tmp/repo", "60", "/proc"]
+source = open(block_path, encoding="utf-8").read()
+ns = {"__name__": "__main__"}
+exec(compile(source, block_path, "exec"), ns)
+def fake_run(args, **kwargs):
+    raise real_subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 60))
+ns["subprocess"] = types.SimpleNamespace(run=fake_run, TimeoutExpired=real_subprocess.TimeoutExpired,
+                                         SubprocessError=real_subprocess.SubprocessError)
+payload = {"config_checks": {"esconfigcheck": b"#!/bin/sh\nexit 0\n",
+                             "agsconfigcheck": b"#!/bin/sh\nexit 0\n",
+                             "egsconfigcheck": b"#!/bin/sh\nexit 0\n"}}
+results = ns["run_config_checks"](payload)
+print(json.dumps({"es": results["es"], "left": os.listdir(checker_parent)}))
+`
+	if err := os.WriteFile(harness, []byte(program), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sourceRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sourceRoot, "live", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", "-B", harness, block, sourceRoot)
+	cmd.Dir = t.TempDir()
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("run the timeout probe: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatal(err)
+	}
+	if left := fmt.Sprint(got["left"]); left != "[]" {
+		t.Fatalf("a timed-out config check left %s behind", left)
+	}
+	es := got["es"].(map[string]any)
+	summary := fmt.Sprint(es["summary"])
+	if es["classification"] != "blocker" || !strings.Contains(summary, "did not finish within 60 s") ||
+		!strings.Contains(summary, "then run again") {
+		t.Fatalf("a timed-out config check: %v", es)
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentRefusesAConfigCheckThatDoesNotMatchItsRecord
+// alters a payload config check without its build-provenance.json SHA-256 and
+// requires the deployment to refuse it before starting anything.
+func TestRemoteAlphaESBinaryDeploymentRefusesAConfigCheckThatDoesNotMatchItsRecord(t *testing.T) {
+	t.Parallel()
+	payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
+		if err := os.WriteFile(filepath.Join(f.PayloadDir, "agsconfigcheck"), []byte("#!/bin/sh\necho tampered\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	})
+	blockers := payload["blockers"].([]any)
+	found := false
+	for _, raw := range blockers {
+		blocker := raw.(map[string]any)
+		if blocker["scope"] == "local_payload" &&
+			strings.Contains(fmt.Sprint(blocker["summary"]), "the payload file agsconfigcheck does not match its build-provenance.json SHA-256") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a config check that does not match its record was not refused: %v", blockers)
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentRefusesAConfigCheckWithoutAProvenanceHash
+// removes the SHA-256 record and requires the deployment to refuse before
+// starting any config check.
+func TestRemoteAlphaESBinaryDeploymentRefusesAConfigCheckWithoutAProvenanceHash(t *testing.T) {
+	t.Parallel()
+	payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
+		path := filepath.Join(f.PayloadDir, "build-provenance.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prov map[string]any
+		if err := json.Unmarshal(data, &prov); err != nil {
+			t.Fatal(err)
+		}
+		delete(prov, "sha256")
+		out, err := json.MarshalIndent(prov, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	found := false
+	for _, raw := range payload["blockers"].([]any) {
+		blocker := raw.(map[string]any)
+		if blocker["scope"] == "local_payload" &&
+			strings.Contains(fmt.Sprint(blocker["summary"]), "staged build provenance has no SHA-256 record for the payload's config checks") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("a payload without a provenance SHA-256 record was not refused: %v", payload["blockers"])
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentNamesALeftConfigCheckFolder plants a folder
+// a stopped run could have left, and requires it to be named as the service
+// upgrade names its left folders, before anything runs.
+func TestRemoteAlphaESBinaryDeploymentNamesALeftConfigCheckFolder(t *testing.T) {
+	t.Parallel()
+	var planted string
+	payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
+		planted = filepath.Join(f.CheckerParent, "execution-substrate-es-deployment-check.abcd1234")
+		if err := os.Mkdir(planted, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	})
+	blockers := payload["blockers"].([]any)
+	want := planted + " was left by a config check of this deployment and may hold a copy of esconfigcheck: remove it with `rm -r " + planted + "`"
+	found := false
+	for _, raw := range blockers {
+		blocker := raw.(map[string]any)
+		if blocker["scope"] == "config_check_folders" && blocker["summary"] == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no blocker names the left folder %q: %v", want, blockers)
+	}
+}
+
+// TestRemoteAlphaESBinaryDeploymentRemovesTheConfigCheckFolderOnAFailedCheckAndSignal
+// makes a config check fail, and another wait until it is stopped by a signal,
+// and requires both to leave no folder behind.
+func TestRemoteAlphaESBinaryDeploymentRemovesTheConfigCheckFolderOnAFailedCheckAndSignal(t *testing.T) {
+	t.Parallel()
+	t.Run("a failed check", func(t *testing.T) {
+		t.Parallel()
+		var checkerParent string
+		payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
+			checkerParent = f.CheckerParent
+			if err := os.WriteFile(filepath.Join(f.PayloadDir, "esconfigcheck"), []byte("#!/bin/sh\necho refused >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			rewriteESBinaryDeploymentProvenance(t, f)
+		})
+		es := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "es")
+		if es["classification"] != "blocker" {
+			t.Fatalf("a failed check did not block: %v", es)
+		}
+		entries, err := os.ReadDir(checkerParent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("a failed config check left %v in %s", entries, checkerParent)
+		}
+	})
+	t.Run("a signal", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		fakeBin := filepath.Join(tmpDir, "bin")
+		if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fixture := setupESBinaryDeploymentFixture(t, tmpDir)
+		setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
+		marker := filepath.Join(tmpDir, "checker-started")
+		checker := fmt.Sprintf("#!/bin/sh\n: > %q\nwhile :\ndo sleep 1\ndone\n", marker)
+		if err := os.WriteFile(filepath.Join(fixture.PayloadDir, "esconfigcheck"), []byte(checker), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rewriteESBinaryDeploymentProvenance(t, fixture)
+		summaryPath := filepath.Join(tmpDir, "summary.json")
+		script := fmt.Sprintf("set -euo pipefail\nsource %q\n%s\nremote_alpha_deploy_es_binaries_main --summary-path %q\n",
+			repoPath("scripts/internal/remote_alpha_deploy_es_binaries.sh"),
+			esBinaryDeploymentExpectedSliceShell(fixture), summaryPath)
+		cmd := exec.Command("/bin/bash", "-c", script)
+		cmd.Dir = executionSubstrateRepoRoot
+		cmd.Env = envWithPath(fakeBin,
+			"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+fixture.MutationLogPath,
+			"REMOTE_ALPHA_TEST_BACKUP_ROOT="+filepath.Join(tmpDir, "backup-root"))
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(60 * time.Second)
+		for {
+			if _, err := os.Lstat(marker); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("the config check never started:\n%s", out.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		err := cmd.Wait()
+		if err == nil {
+			t.Fatalf("the deployment passed after a signal:\n%s", out.String())
+		}
+		entries, readErr := os.ReadDir(fixture.CheckerParent)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("a config check stopped by a signal left %v in %s:\n%s", entries, fixture.CheckerParent, out.String())
+		}
+	})
+}
+
+func runConfigCheckProgramWithEnv(t *testing.T, helper, configPath string, extra ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(helper, configPath)
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(), extra...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err == nil {
+		return stdout.String(), stderr.String(), 0
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("run %s: %v", helper, err)
+	}
+	return stdout.String(), stderr.String(), exitErr.ExitCode()
+}
+
+// TestARSConfigCheckAcceptsAMissingRuntimeDirOnlyForTheUpgradeCandidate holds
+// the ARS check to the upgrade's candidate rule: a missing
+// storage.runtime_dir is accepted only when the upgrade says its drop-in
+// makes the folder, and only when the folder above it passes the rule; the
+// ordinary check, and the live config's, still refuse it. An unknown
+// variable value is not the candidate rule.
+func TestARSConfigCheckAcceptsAMissingRuntimeDirOnlyForTheUpgradeCandidate(t *testing.T) {
+	t.Setenv("SSL_CERT_FILE", "")
+	helper := buildConfigCheck(t, "arsconfigcheck")
+	path, _ := writeLocalConfig(t, "ars")
+	var runtimeDir string
+	for _, trusted := range trustedPathsOf(t, "ars", path) {
+		if trusted.Name == arsconfig.RuntimeDirPath {
+			runtimeDir = trusted.Value
+		}
+	}
+	if runtimeDir == "" {
+		t.Fatal("the ARS config trusts no runtime directory")
+	}
+	if err := os.RemoveAll(runtimeDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runConfigCheckProgram(t, helper, path); code != 1 || !strings.Contains(stderr, "no such file or directory") {
+		t.Fatalf("the ordinary ARS check with a missing runtime directory: exit %d %q", code, stderr)
+	}
+	if stdout, stderr, code := runConfigCheckProgramWithEnv(t, helper, path, "ARS_CONFIG_CHECK_RUNTIME_DIR_MADE=1"); code != 0 ||
+		stdout != "ars config accepted\n" || stderr != "" {
+		t.Fatalf("the candidate ARS check with a missing runtime directory: exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if _, stderr, code := runConfigCheckProgramWithEnv(t, helper, path, "ARS_CONFIG_CHECK_RUNTIME_DIR_MADE=0"); code != 1 ||
+		!strings.Contains(stderr, "no such file or directory") {
+		t.Fatalf("the ARS check with another variable value: exit %d %q", code, stderr)
+	}
+	parent := filepath.Dir(runtimeDir)
+	if err := os.Chmod(parent, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chmod(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, stderr, code := runConfigCheckProgramWithEnv(t, helper, path, "ARS_CONFIG_CHECK_RUNTIME_DIR_MADE=1"); code != 1 ||
+		!strings.Contains(stderr, parent) || !strings.Contains(stderr, "has mode 0775") {
+		t.Fatalf("the candidate ARS check below a group-writable folder: exit %d %q", code, stderr)
+	}
+}
+
+// TestESConfigCheckAcceptsAMissingMadeByApplyPathOnlyWhenNamed holds the ES
+// check to its first check's rule: only a trusted path named in
+// ES_CONFIG_CHECK_MADE_AT_START may be missing, with its folders above held
+// to the rule; the ordinary check still refuses it and an unknown name is
+// refused.
+func TestESConfigCheckAcceptsAMissingMadeByApplyPathOnlyWhenNamed(t *testing.T) {
+	t.Setenv("SSL_CERT_FILE", "")
+	helper := buildConfigCheck(t, "esconfigcheck")
+	path, _ := writeLocalConfig(t, "es")
+	var ca string
+	for _, trusted := range trustedPathsOf(t, "es", path) {
+		if trusted.Name == "nomad.root_ca_file" {
+			ca = trusted.Value
+		}
+	}
+	if ca == "" {
+		t.Fatal("the ES config trusts no nomad.root_ca_file")
+	}
+	if err := os.Remove(ca); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runConfigCheckProgram(t, helper, path); code != 1 || !strings.Contains(stderr, "no such file or directory") {
+		t.Fatalf("the ordinary ES check with the Nomad CA file missing: exit %d %q", code, stderr)
+	}
+	if stdout, stderr, code := runConfigCheckProgramWithEnv(t, helper, path, "ES_CONFIG_CHECK_MADE_AT_START=nomad.root_ca_file"); code != 0 ||
+		stdout != "es config accepted\n" || stderr != "" {
+		t.Fatalf("the first ES check with the Nomad CA file missing: exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if _, stderr, code := runConfigCheckProgramWithEnv(t, helper, path, "ES_CONFIG_CHECK_MADE_AT_START=no.such_path"); code != 1 ||
+		!strings.Contains(stderr, "is not a trusted path") {
+		t.Fatalf("the ES check with an unknown made-at-start path: exit %d %q", code, stderr)
+	}
+	parent := filepath.Dir(ca)
+	if err := os.Chmod(parent, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chmod(parent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, stderr, code := runConfigCheckProgramWithEnv(t, helper, path, "ES_CONFIG_CHECK_MADE_AT_START=nomad.root_ca_file"); code != 1 ||
+		!strings.Contains(stderr, parent) || !strings.Contains(stderr, "has mode 0775") {
+		t.Fatalf("the first ES check below a group-writable folder: exit %d %q", code, stderr)
 	}
 }

@@ -221,7 +221,7 @@ m.es_unit_problems = lambda: []
 m.service_health = lambda: {u: ("ready" if u.endswith("/health") else "200") for u in m.health_urls()}
 m.nomad_leader_named = lambda addr: True
 m.run = lambda args, **kw: m.Completed(args, 0, "", "")
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.setup_tls_functions = lambda: ""
 
 def inspect():
@@ -1661,7 +1661,7 @@ os.lstat = wrapped` + printBlockers,
 		{
 			name: "the new ES refuses the migrated config",
 			body: `
-m.esconfigcheck = lambda helper, doc: (False, "refused")` + printBlockers,
+m.esconfigcheck = lambda *args, **kwargs: (False, "refused")` + printBlockers,
 			scope: "es_config",
 			says:  "the new ES refuses the migrated config",
 		},
@@ -1716,18 +1716,81 @@ print(json.dumps({"blockers": blockers, "changes": report["changes"]}))
 		if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "run"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "usr/local/lib/execution-substrate"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		got := esRulesProbe[struct {
 			OK  bool   `json:"ok"`
 			Out string `json:"out"`
 		}](t, `
+m.HOST_ROOT = sys.argv[3]
+m.test_mode = lambda: True
 ok, out = m.esconfigcheck(sys.argv[2], {})
 print(json.dumps({"ok": ok, "out": out}))
-`, helper)
+`, helper, root)
 		if got.OK || got.Out != "helper refused" {
 			t.Fatalf("esconfigcheck on a failing helper: ok %v, out %q", got.OK, got.Out)
 		}
 		t.Logf("refusal: %s", got.Out)
 	})
+	t.Run("esconfigcheck refuses a checker changed after it was read", func(t *testing.T) {
+		helper := filepath.Join(t.TempDir(), "esconfigcheck")
+		if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, `
+m.HOST_ROOT = sys.argv[3]
+m.test_mode = lambda: True
+try:
+    m.esconfigcheck(sys.argv[2], {}, expected_sha256="0" * 64)
+    answer = ""
+except m.Refusal as exc:
+    answer = str(exc)
+print(json.dumps({"error": answer}))
+`, helper, root)
+		if got.Error != "the payload file esconfigcheck changed after it was read" {
+			t.Fatalf("esconfigcheck with another record hash: %q", got.Error)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRulesNamesALeftConfigCheckFolder(t *testing.T) {
+	h := esRulesHost(t)
+	left := []string{
+		"run/execution-substrate-es-upgrade-check.abcd",
+		"usr/local/lib/execution-substrate/execution-substrate-es-upgrade-check.efgh",
+	}
+	for _, rel := range left {
+		if err := os.MkdirAll(h.path(rel), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := esRulesInspect(t, h, `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`)
+	blockers := got["blockers"].([]any)
+	for _, rel := range left {
+		path := "/" + rel
+		want := path + " was left by a config check of this upgrade and may hold a copy of es.json: remove it with `rm -r " + path + "`"
+		found := false
+		for _, raw := range blockers {
+			blocker := raw.(map[string]any)
+			if blocker["scope"] == "es_config" && blocker["summary"] == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("no es_config blocker names %q in %v", want, blockers)
+		}
+	}
 }
 
 func TestRemoteAlphaUpgradeESRulesInstallESOwnsModesAndChecksConfig(t *testing.T) {
@@ -1743,7 +1806,7 @@ m.user_ids = lambda name: (501, 20)
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.read_regular_file = lambda path: (b"", FakeStat())
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 m.install_es("/stage", {"a": 1}, lambda msg: None)
@@ -1782,7 +1845,7 @@ m.user_ids = lambda name: (501, 20)
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (False, "refused")
+m.esconfigcheck = lambda *args, **kwargs: (False, "refused")
 m.read_regular_file = lambda path: (b"", FakeStat())
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 error = ""
@@ -1831,7 +1894,7 @@ m.user_ids = lambda name: (501, 20)
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.read_regular_file = lambda path: (b"", FakeStat())
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 error = ""
@@ -2361,7 +2424,7 @@ calls = []
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 error = ""
 try:

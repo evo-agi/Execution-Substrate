@@ -11,6 +11,11 @@
 //
 // Usage: arsconfigcheck <absolute path to ars.json>
 // Exit status: 0 accepted, 1 refused (the reason is on stderr), 2 usage.
+//
+// When ARS_CONFIG_CHECK_RUNTIME_DIR_MADE is "1", the check is of the config a
+// service upgrade would write, whose drop-in makes storage.runtime_dir with
+// systemd: a missing storage.runtime_dir is then accepted when the folder
+// above it passes the rule. ARS's own start always requires the folder.
 package main
 
 import (
@@ -30,7 +35,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "ars config refused: %v\n", err)
 		os.Exit(1)
 	}
-	if err := cfg.CheckTrustedPaths(); err != nil {
+	if os.Getenv("ARS_CONFIG_CHECK_RUNTIME_DIR_MADE") == "1" {
+		if err := cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart(); err != nil {
+			fmt.Fprintf(os.Stderr, "ars config refused: %v\n", err)
+			os.Exit(1)
+		}
+	} else if err := cfg.CheckTrustedPaths(); err != nil {
 		fmt.Fprintf(os.Stderr, "ars config refused: %v\n", err)
 		os.Exit(1)
 	}

@@ -922,7 +922,7 @@ func TestRemoteAlphaUpgradeESReadsGoBuildInfoLikeGoVersion(t *testing.T) {
 	if err := os.WriteFile(fixture, newESBuild, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, binary := range []string{buildConfigCheckBeforePathRule(t, "esconfigcheck"), fixture} {
+	for _, binary := range []string{buildConfigCheck(t, "esconfigcheck"), fixture} {
 		goVersion := exec.Command("go", "version", "-m", binary)
 		goVersion.Dir = dir
 		out, err := goVersion.Output()
@@ -1633,6 +1633,252 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	// After the rollback the host checks clean again.
 	if report, stderr, code := h.check(); code != 0 || report["shape"] != "locked-http" {
 		t.Fatalf("check after rollback exited %d: %s %v", code, stderr, report["blockers"])
+	}
+}
+
+// esConfigCheckFolders lists the config check folders a test's upgrade left
+// under the host root's /run and /usr/local/lib/execution-substrate.
+func esConfigCheckFolders(t *testing.T, h *upgradeHost) []string {
+	t.Helper()
+	var out []string
+	for _, parent := range []string{"run", "usr/local/lib/execution-substrate"} {
+		found, err := filepath.Glob(h.path(parent + "/execution-substrate-es-upgrade-check.*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, found...)
+	}
+	return out
+}
+
+// TestRemoteAlphaUpgradeESConfigCheckFoldersAndKilledRun pauses the real
+// check program's setup at config-check-written: the checker and the config
+// it judges are in new root:es 0750 folders under
+// /usr/local/lib/execution-substrate and /run, the program is the payload's
+// bytes, a signal removes both folders, and a killed run leaves them named
+// by the next check.
+func TestRemoteAlphaUpgradeESConfigCheckFoldersAndKilledRun(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	script := "#!/bin/sh\necho es config accepted\n"
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newUpgradeHost(t, helper)
+	marker := filepath.Join(h.state, "paused")
+	h.env["ES_UPGRADE_TEST_PAUSE_AT"] = "config-check-written"
+	h.env["ES_UPGRADE_TEST_PAUSE_MARKER"] = marker
+	cmd := h.command("check", "--payload", h.payload, "--commit", h.commit)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if _, err := os.Lstat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("check did not reach config-check-written:\n%s", out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	paused := esConfigCheckFolders(t, h)
+	if len(paused) != 2 {
+		t.Fatalf("the config check made folders %v, want two", paused)
+	}
+	var checkerPath, configPath string
+	for _, folder := range paused {
+		if mode := modeOf(t, folder).Perm(); mode != 0o750 {
+			t.Fatalf("%s has mode %04o, want 0750", folder, mode)
+		}
+		if mode := modeOf(t, folder).Perm(); mode == 0o750 {
+			// the folder itself is 0750; the one file it holds carries its own
+		}
+		checker := filepath.Join(folder, "esconfigcheck")
+		config := filepath.Join(folder, "es.json")
+		if _, err := os.Lstat(checker); err == nil {
+			if mode := modeOf(t, checker).Perm(); mode != 0o750 {
+				t.Fatalf("%s has mode %04o, want 0750", checker, mode)
+			}
+			checkerPath = checker
+		} else if _, err := os.Lstat(config); err == nil {
+			if mode := modeOf(t, config).Perm(); mode != 0o640 {
+				t.Fatalf("%s has mode %04o, want 0640", config, mode)
+			}
+			configPath = config
+		} else {
+			t.Fatalf("%s holds neither esconfigcheck nor es.json", folder)
+		}
+	}
+	if checkerPath == "" || configPath == "" {
+		t.Fatalf("the check folders %v lack the checker or config", paused)
+	}
+	if got := mustRead(t, checkerPath); got != script {
+		t.Fatalf("started checker holds %q, want the payload's %q", got, script)
+	}
+	if !strings.Contains(mustRead(t, configPath), `"nomad"`) {
+		t.Fatalf("the config it judges is not the migrated one: %s", mustRead(t, configPath))
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 || !strings.Contains(out.String(), "SIGTERM") {
+		t.Fatalf("check after SIGTERM: %v\n%s", err, out.String())
+	}
+	if left := esConfigCheckFolders(t, h); len(left) != 0 {
+		t.Fatalf("a signal left config check folders %v", left)
+	}
+
+	killed := newUpgradeHost(t, helper)
+	killed.env["ES_UPGRADE_TEST_KILL_AT"] = "config-check-written"
+	if _, stderr, code := killed.run("check", "--payload", killed.payload, "--commit", killed.commit); code == 0 {
+		t.Fatalf("a check killed at config-check-written passed: %s", stderr)
+	}
+	stayed := esConfigCheckFolders(t, killed)
+	if len(stayed) != 2 {
+		t.Fatalf("a killed check left %v, want two folders", stayed)
+	}
+	delete(killed.env, "ES_UPGRADE_TEST_KILL_AT")
+	report, _, code := killed.check()
+	if code != 1 {
+		t.Fatalf("check with a folder left exited %d", code)
+	}
+	for _, folder := range stayed {
+		shown := strings.TrimPrefix(folder, killed.root)
+		want := shown + " was left by a config check of this upgrade and may hold a copy of es.json: remove it with `rm -r " + shown + "`"
+		found := false
+		for _, raw := range report["blockers"].([]any) {
+			blocker := raw.(map[string]any)
+			if blocker["scope"] == "es_config" && blocker["summary"] == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("check did not name the left folder %q: %v", want, report["blockers"])
+		}
+	}
+}
+
+// TestRemoteAlphaUpgradeESSecondConfigCheckRefusesAndRollsBack makes the
+// first check accept the config (with the created Nomad CA file left out) and
+// the second, after /etc/nomad.d/tls is there, refuse the whole config. The
+// rollback stays as it is: the host is put back and the result is
+// rolled_back.
+func TestRemoteAlphaUpgradeESSecondConfigCheckRefusesAndRollsBack(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	script := `#!/bin/sh
+if [ -n "${ES_CONFIG_CHECK_MADE_AT_START:-}" ]; then
+  exit 0
+fi
+echo "the whole config is refused" >&2
+exit 1
+`
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newUpgradeHost(t, helper)
+	before := h.snapshot()
+	stdout, stderr, code := h.apply()
+	if code != 1 || !strings.Contains(stderr, "result rolled_back") {
+		t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	assertRestored(t, before, h.snapshot())
+	_, summary := readSummary(t, h)
+	if summary["result"] != "rolled_back" || !strings.Contains(fmt.Sprint(summary["failure"]), "the whole config is refused") {
+		t.Fatalf("summary result %v, failure %v", summary["result"], summary["failure"])
+	}
+	if folders := esConfigCheckFolders(t, h); len(folders) != 0 {
+		t.Fatalf("apply left config check folders %v", folders)
+	}
+}
+
+// createESConfigHostPaths puts files and folders under the test host root at
+// every absolute path of the box's es.json, so the real config checker,
+// which runs as a process of its own and reads the host root's paths in test
+// mode, can judge the config apply writes. /etc/nomad.d/tls is left out:
+// apply makes it.
+func createESConfigHostPaths(t *testing.T, h *upgradeHost) {
+	t.Helper()
+	var doc any
+	if err := json.Unmarshal([]byte(mustRead(t, h.path("etc/execution-substrate/es.json"))), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var walk func(prefix string, value any)
+	walk = func(prefix string, value any) {
+		switch value := value.(type) {
+		case map[string]any:
+			for key, child := range value {
+				walk(strings.TrimPrefix(prefix+"."+key, "."), child)
+			}
+		case []any:
+			for i, child := range value {
+				walk(fmt.Sprintf("%s.%d", prefix, i), child)
+			}
+		case string:
+			if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "/etc/nomad.d/tls") {
+				return
+			}
+			path := h.path(strings.TrimPrefix(value, "/"))
+			if _, err := os.Lstat(path); err == nil {
+				return
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(prefix, "_dir") || strings.HasSuffix(prefix, ".dir") {
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	walk("", doc)
+}
+
+// TestRemoteAlphaUpgradeESAppliesFromLockedHTTPWithTheRealConfigCheck runs a
+// full apply from locked-http with the real esconfigcheck built from this
+// tree. The first check leaves out only /etc/nomad.d/tls/ca.pem, which apply
+// creates, and says so in the report; the second judges the whole config
+// once the files are there. Nomad, systemctl, docker and the ACL setup are
+// the tests' stand-ins; openssl and the setup's nomad_tls functions are real.
+func TestRemoteAlphaUpgradeESAppliesFromLockedHTTPWithTheRealConfigCheck(t *testing.T) {
+	helper := buildConfigCheck(t, "esconfigcheck")
+	h := newUpgradeHost(t, helper)
+	createESConfigHostPaths(t, h)
+	report, stderr, code := h.check()
+	if code != 0 || report["shape"] != "locked-http" || report["result"] != "ready" {
+		t.Fatalf("check: exit %d shape %v result %v blockers %v\n%s", code, report["shape"], report["result"], report["blockers"], stderr)
+	}
+	esConfig := report["es_config"].(map[string]any)
+	if esConfig["new_es_accepts_migrated_config"] != true ||
+		!strings.Contains(fmt.Sprint(esConfig["new_es_accepts_migrated_config_left_out"]), "nomad.root_ca_file") ||
+		!strings.Contains(fmt.Sprint(esConfig["new_es_accepts_migrated_config_left_out"]), "/etc/nomad.d/tls/ca.pem") {
+		t.Fatalf("es_config report %v", esConfig)
+	}
+	if folders := esConfigCheckFolders(t, h); len(folders) != 0 {
+		t.Fatalf("check left config check folders %v", folders)
+	}
+	stdout, stderr, code := h.apply()
+	if code != 0 || !strings.Contains(stdout, `"result": "applied"`) {
+		t.Fatalf("apply: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	_, summary := readSummary(t, h)
+	if summary["result"] != "applied" || summary["shape"] != "locked-http" {
+		t.Fatalf("summary result %v shape %v", summary["result"], summary["shape"])
+	}
+	if folders := esConfigCheckFolders(t, h); len(folders) != 0 {
+		t.Fatalf("apply left config check folders %v", folders)
 	}
 }
 

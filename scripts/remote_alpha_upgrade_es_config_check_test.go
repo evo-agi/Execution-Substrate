@@ -35,7 +35,12 @@ const esConfigCheckMainBody = `{
 		fmt.Fprintf(os.Stderr, "es config refused: %v\n", err)
 		os.Exit(1)
 	}
-	if err := cfg.CheckTrustedPaths(); err != nil {
+	if made := os.Getenv("ES_CONFIG_CHECK_MADE_AT_START"); made != "" {
+		if err := cfg.CheckTrustedPathsWithMadeAtStart(made); err != nil {
+			fmt.Fprintf(os.Stderr, "es config refused: %v\n", err)
+			os.Exit(1)
+		}
+	} else if err := cfg.CheckTrustedPaths(); err != nil {
 		fmt.Fprintf(os.Stderr, "es config refused: %v\n", err)
 		os.Exit(1)
 	}
@@ -47,9 +52,9 @@ const esConfigCheckMainBody = `{
 // check of its trusted paths. If the helper grew checks of its own, the
 // upgrade could accept a config ES refuses, or refuse one ES accepts. The
 // helper may import only fmt, os and es/config, declare only main, and call
-// only config.Load (once), cfg.CheckTrustedPaths (once), len, and the fmt and
-// os functions it needs to report the result; and main must be exactly
-// esConfigCheckMainBody.
+// only config.Load (once), one of its CheckTrustedPaths methods (once),
+// append, len, and the fmt and os functions it needs to report the result;
+// and main must be exactly esConfigCheckMainBody.
 func TestESConfigCheckOnlyCallsConfigLoad(t *testing.T) {
 	requireThinConfigCheck(t, "esconfigcheck", esConfigCheckSource, "execution-substrate/es/config", esConfigCheckMainBody)
 }
@@ -57,8 +62,9 @@ func TestESConfigCheckOnlyCallsConfigLoad(t *testing.T) {
 // requireThinConfigCheck holds the config check of one service, in the one
 // file source, to these rules: it imports only fmt, os and the service's
 // config package (configImport), declares only main, calls only config.Load
-// (once), cfg.CheckTrustedPaths (once), len, and the fmt and os functions it
-// needs to report the result, and its main is exactly mainBody.
+// (once), one of its CheckTrustedPaths methods (once), append, len, and the
+// fmt and os functions it needs to report the result, and its main is
+// exactly mainBody.
 func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody string) {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -111,10 +117,13 @@ func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody s
 	}
 
 	allowed := map[string]bool{
-		"config.Load": true, "cfg.CheckTrustedPaths": true, "len": true,
+		"config.Load": true, "cfg.CheckTrustedPaths": true,
+		"cfg.CheckTrustedPathsWithMadeAtStart": true, "cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart": true,
+		"append": true, "len": true, "os.Getenv": true,
 		"fmt.Fprintln": true, "fmt.Fprintf": true, "fmt.Println": true, "os.Exit": true,
 	}
-	loads, checks := 0, 0
+	loads := 0
+	checks := map[string]int{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.FuncLit:
@@ -135,8 +144,8 @@ func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody s
 			if called == "config.Load" {
 				loads++
 			}
-			if called == "cfg.CheckTrustedPaths" {
-				checks++
+			if strings.HasPrefix(called, "cfg.CheckTrustedPaths") {
+				checks[called]++
 			}
 		}
 		return true
@@ -144,8 +153,13 @@ func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody s
 	if loads != 1 {
 		t.Fatalf("%s calls config.Load %d times, want once", name, loads)
 	}
-	if checks != 1 {
-		t.Fatalf("%s calls cfg.CheckTrustedPaths %d times, want once", name, checks)
+	if len(checks) == 0 {
+		t.Fatalf("%s calls no CheckTrustedPaths method", name)
+	}
+	for method, count := range checks {
+		if count != 1 {
+			t.Fatalf("%s calls %s %d times, want once", name, method, count)
+		}
 	}
 }
 

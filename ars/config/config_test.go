@@ -298,3 +298,80 @@ func TestValidatePortRefusalMessageIsExact(t *testing.T) {
 	}
 	t.Logf("Validate refused port 65536: %v", err)
 }
+
+// ARS's own start, CheckTrustedPaths, still needs storage.runtime_dir. The
+// config check of the config a service upgrade would write accepts a missing
+// one when the folder above it passes the rule, because the upgrade's
+// drop-in makes it with systemd; a missing folder whose parent is writable by
+// its group is still refused.
+func TestCheckTrustedPathsWithRuntimeDirMadeAtStart(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"tls", "blobs", "run"} {
+		if err := os.Mkdir(filepath.Join(base, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(base, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"tls/server.pem", "tls/server-key.pem", "tls/client-ca.pem", "blobs/index.json"} {
+		path := filepath.Join(base, name)
+		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := validTestConfig()
+	cfg.TLS = TLSConfig{
+		CertFile:     filepath.Join(base, "tls/server.pem"),
+		KeyFile:      filepath.Join(base, "tls/server-key.pem"),
+		ClientCAFile: filepath.Join(base, "tls/client-ca.pem"),
+	}
+	cfg.Storage = StorageConfig{
+		RootDir:    filepath.Join(base, "blobs"),
+		IndexFile:  filepath.Join(base, "blobs/index.json"),
+		RuntimeDir: filepath.Join(base, "run/ars"),
+	}
+	if err := cfg.CheckTrustedPaths(); err == nil || !strings.Contains(err.Error(), "storage.runtime_dir") {
+		t.Fatalf("CheckTrustedPaths with a missing runtime directory = %v, want a refusal naming it", err)
+	}
+	if err := cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart(); err != nil {
+		t.Fatalf("CheckTrustedPathsWithRuntimeDirMadeAtStart with a missing runtime directory = %v, want nil", err)
+	}
+	run := filepath.Join(base, "run")
+	if err := os.Chmod(run, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart(); err == nil || !strings.Contains(err.Error(), run) ||
+		!strings.Contains(err.Error(), "has mode 0775") {
+		t.Fatalf("CheckTrustedPathsWithRuntimeDirMadeAtStart below a group-writable folder = %v, want a refusal naming %s", err, run)
+	}
+	if err := os.Chmod(run, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := cfg.Storage.RuntimeDir
+	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runtimeDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart(); err == nil || !strings.Contains(err.Error(), runtimeDir) ||
+		!strings.Contains(err.Error(), "has mode 0775") {
+		t.Fatalf("CheckTrustedPathsWithRuntimeDirMadeAtStart with a group-writable runtime directory = %v, want a refusal naming %s", err, runtimeDir)
+	}
+	if err := os.Chmod(runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.CheckTrustedPaths(); err != nil {
+		t.Fatalf("CheckTrustedPaths with the runtime directory present = %v, want nil", err)
+	}
+	if err := cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart(); err != nil {
+		t.Fatalf("CheckTrustedPathsWithRuntimeDirMadeAtStart with the runtime directory present = %v, want nil", err)
+	}
+}
