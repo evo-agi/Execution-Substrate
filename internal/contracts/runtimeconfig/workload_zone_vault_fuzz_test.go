@@ -21,6 +21,7 @@ package runtimeconfig
 import (
 	"encoding/json"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -56,6 +57,18 @@ func fuzzRuntimeConfigRoundTrip[T any](t *testing.T, document []byte, label stri
 		t.Fatalf("the reader accepted %s %q, written out and read again gave another value:\n before %+v\n after  %+v", label, document, first, second)
 	}
 	return first, true
+}
+
+func fuzzVaultAllocatedBytes() uint64 {
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats.TotalAlloc
+}
+
+func fuzzVaultAllocationLimit(inputLen int) uint64 {
+	// Vault settings of 21,554 bytes with one certificate repeated allocate
+	// 2,501,784 bytes (116 per byte); the evidence record needs the most, at 165.
+	return uint64(1<<20) + uint64(inputLen)*256
 }
 
 func FuzzWorkloadZoneVaultConfigReader(f *testing.F) {
@@ -111,6 +124,7 @@ func FuzzWorkloadZoneVaultConfigReader(f *testing.F) {
 		f.Add([]byte(`{}`), []byte(bundle))
 	}
 	f.Fuzz(func(t *testing.T, document []byte, bundle []byte) {
+		before := fuzzVaultAllocatedBytes()
 		text := string(bundle)
 		_ = validatePEMCertificateBundle(text)
 		_ = WorkloadZoneVaultConfig{
@@ -146,6 +160,11 @@ func FuzzWorkloadZoneVaultConfigReader(f *testing.F) {
 			_ = config.Validate()
 			_ = config.Normalized()
 			_ = config.Normalized().Validate()
+		}
+		allocated := fuzzVaultAllocatedBytes() - before
+		if allowed := fuzzVaultAllocationLimit(len(document) + len(bundle)); allocated > allowed {
+			t.Fatalf("reading a vault input of %d bytes allocated %d bytes, more than %d",
+				len(document)+len(bundle), allocated, allowed)
 		}
 	})
 }

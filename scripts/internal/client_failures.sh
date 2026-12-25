@@ -10,6 +10,37 @@ CLIENT_MAX_TIME_SECONDS=300
 # trap knows whether the caller still has to be told.
 CLIENT_FAILURE_REPORTED="false"
 
+# client_default_signals SIGNAL... lets these signals end the script, as they do
+# without a trap.
+#
+# Without a trap, bash only notes the signal at first. If a child ends next, as
+# the one in "$(...)" does, bash runs the EXIT trap inside its handler for ended
+# children, perhaps in the middle of its own memory allocation. macOS then kills
+# its bash 3.2, and the EXIT trap leaves no report. With a trap for the signal,
+# that bash ends the script between two commands.
+#
+# Bash 5.2 can crash the same way, but far less often than a trap fails there:
+# one that runs during "$(...)" can end the script with a syntax error.
+client_default_signals() {
+  local name
+
+  for name in "$@"; do
+    if (( BASH_VERSINFO[0] < 4 )); then
+      trap "trap - ${name}; kill -${name} \"\$\$\"" "${name}"
+    else
+      trap - "${name}"
+    fi
+  done
+}
+
+if (( BASH_VERSINFO[0] < 4 )); then
+  # "trap - SIGNAL" goes back to what the signal did before its first trap. Only
+  # if there was an EXIT trap by then does the signal still run one, and the
+  # scripts set theirs later.
+  trap : EXIT
+  client_default_signals INT TERM HUP
+fi
+
 CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
@@ -148,8 +179,9 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service code logs_unavailable, or the curl certificate-verify
-  # causes curl_certificate_verify and curl_certificate_verify_60.
+  # the HTTP service codes logs_unavailable and result_unavailable, or the
+  # curl certificate-verify causes curl_certificate_verify and
+  # curl_certificate_verify_60.
   local cause=${3:-}
   local certificate_verify_note=""
   local reference
@@ -170,7 +202,9 @@ client_next_step_for_category() {
       ;;
     "$(client_category_readiness)")
       if [[ "${cause}" == "logs_unavailable" ]]; then
-        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs. ${diagnostics} ${reference}"
+        printf '%s\n' "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended. ${diagnostics} ${reference}"
+      elif [[ "${cause}" == "result_unavailable" ]]; then
+        printf '%s\n' "ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying ${phase}. ${diagnostics} ${reference}"
       fi
@@ -215,6 +249,10 @@ client_next_step_for_submit_ambiguity() {
   client_submit_ambiguity_next_step "$1" "ES may have started this run, because it could not confirm whether Nomad took the job."
 }
 
+client_next_step_for_missing_run_id() {
+  client_submit_ambiguity_next_step "$1" "ES accepted the submit, but its answer names no run_id that can be read, so ES may have started this run."
+}
+
 # client_interrupted_submit_message STATUS and client_interrupted_submit_next_step
 # CATEGORY STATUS are for a script that ends after it sent submit and before it
 # has said what the outcome was. STATUS is the HTTP status of ES's answer, or
@@ -257,6 +295,9 @@ import json
 import pathlib
 import sys
 
+def printable(value):
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
 path = pathlib.Path(sys.argv[1])
 if not path.exists():
     print("")
@@ -270,7 +311,7 @@ except Exception:
     raise SystemExit(0)
 
 code = payload.get("code") if isinstance(payload, dict) else None
-print("" if code is None else str(code).strip())
+print(printable("" if code is None else str(code).strip()))
 PY
 }
 
@@ -280,6 +321,9 @@ client_response_error_message() {
 import json
 import pathlib
 import sys
+
+def printable(value):
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
 
 path = pathlib.Path(sys.argv[1])
 if not path.exists():
@@ -296,7 +340,178 @@ if not isinstance(payload, dict):
     raise SystemExit(0)
 
 message = payload.get("message") or payload.get("error") or ""
-print(str(message).strip())
+print(printable(str(message).strip()))
+PY
+}
+
+# client_artifact_digest_is_valid VALUE is true when VALUE has the one
+# labeled SHA-256 form ES accepts: sha256: and 64 lower-case hex characters.
+# It matches in the C locale, where [0-9a-f] is ASCII only, as in ES: under
+# a locale such as en_US.UTF-8 the C library's ranges follow collation order
+# and also match letters such as "á" and digits such as "٣".
+client_artifact_digest_is_valid() {
+  local digest=$1
+
+  (LC_ALL=C; [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]])
+}
+
+# client_run_id_is_valid VALUE is true when VALUE has the one form ES makes
+# and accepts: run- and 16 lower-case hex characters. It matches in the C
+# locale for the same reason as client_artifact_digest_is_valid.
+client_run_id_is_valid() {
+  local run_id=$1
+
+  (LC_ALL=C; [[ "${run_id}" =~ ^run-[0-9a-f]{16}$ ]])
+}
+
+# client_publish_response_artifact_digest PATH prints the artifact_digest of
+# a publish answer when it is a string in the form ES accepts, and returns 0.
+# It returns 1 when the answer has no non-empty artifact_digest, and 2 when
+# the field has another form; for 2 it prints a display of the value with at
+# most 100 characters and no control characters, so the caller can say what
+# it refused without copying control bytes into its report. It returns 3
+# when the publish answer is not a JSON object and 4 when Python could not
+# read it at all.
+client_publish_response_artifact_digest() {
+  local path=$1
+  local extracted=""
+  local status=0
+  local display
+  local value
+
+  if extracted="$(python3 -I - <<'PY' "$path"
+import json
+import pathlib
+import sys
+
+def display(value):
+    if isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    parts = []
+    for ch in text:
+        code = ord(ch)
+        control = code < 0x20 or 0x7f <= code <= 0x9f
+        separator = code in (0x2028, 0x2029)
+        surrogate = 0xd800 <= code <= 0xdfff
+        if control or separator or surrogate:
+            parts.append(ch.encode("unicode_escape").decode("ascii"))
+        else:
+            parts.append(ch)
+    return "".join(parts)[:100]
+
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(12)
+if not isinstance(payload, dict):
+    raise SystemExit(12)
+value = payload.get("artifact_digest")
+if value is None or value == "":
+    raise SystemExit(10)
+if isinstance(value, str) and "\x00" not in value:
+    try:
+        value.encode("utf-8", "strict")
+    except UnicodeEncodeError:
+        pass
+    else:
+        sys.stdout.buffer.write((display(value) + "\n").encode("utf-8"))
+        sys.stdout.buffer.write((value + "__END__\n").encode("utf-8"))
+        raise SystemExit(0)
+sys.stdout.buffer.write((display(value) + "\n").encode("utf-8"))
+raise SystemExit(11)
+PY
+)"; then
+    status=0
+  else
+    status=$?
+  fi
+
+  display=${extracted%%$'\n'*}
+  case "${status}" in
+    0)
+      value=${extracted#*$'\n'}
+      value=${value%__END__}
+      if client_artifact_digest_is_valid "${value}"; then
+        printf '%s\n' "${value}"
+        return 0
+      fi
+      printf '%s\n' "${display}"
+      return 2
+      ;;
+    11)
+      printf '%s\n' "${display}"
+      return 2
+      ;;
+    10)
+      return 1
+      ;;
+    12)
+      return 3
+      ;;
+    *)
+      return 4
+      ;;
+  esac
+}
+
+client_submit_response_run_id() {
+  local path=$1
+  local extracted
+  local run_id
+
+  if ! extracted="$(python3 -I - <<'PY' "$path"
+import json
+import pathlib
+import sys
+
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(payload, dict):
+    raise SystemExit(1)
+run_id = payload.get("run_id")
+if not isinstance(run_id, str) or run_id == "":
+    raise SystemExit(1)
+if "\x00" in run_id:
+    raise SystemExit(1)
+try:
+    run_id.encode("utf-8", "strict")
+except UnicodeEncodeError:
+    raise SystemExit(1)
+sys.stdout.buffer.write((run_id + "__END__\n").encode("utf-8"))
+PY
+)"; then
+    return 1
+  fi
+  run_id=${extracted%__END__}
+  if ! client_run_id_is_valid "${run_id}"; then
+    return 1
+  fi
+  printf '%s\n' "${run_id}"
+}
+
+client_submit_response_status() {
+  local path=$1
+  python3 -I - <<'PY' "$path"
+import json
+import pathlib
+import sys
+
+def printable(value):
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+if not isinstance(payload, dict):
+    raise SystemExit(0)
+status = payload.get("status", "")
+if status:
+    print(printable(str(status)))
 PY
 }
 
@@ -375,14 +590,14 @@ client_run_request() {
   local curl_exit=0
   trap 'client_request_hup="true"' HUP
   if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
-    trap - HUP
+    client_default_signals HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
     fi
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
     return 7
   fi
-  trap - HUP
+  client_default_signals HUP
   if [[ "${client_request_hup}" == "true" ]]; then
     kill -HUP "$$"
   fi
@@ -390,6 +605,9 @@ client_run_request() {
   exec 4<"${client_request_status_path}"
   rm -f "${client_request_status_path}"
   trap 'trap - INT; kill -INT "$$"' INT
+  # No trap for these two while curl runs: bash would wait for curl to end
+  # before it runs one.
+  trap - TERM HUP
   set +e
   curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
@@ -397,7 +615,7 @@ client_run_request() {
   exec 3>&-
   exec 4<&-
   set -e
-  trap - INT
+  client_default_signals INT TERM HUP
 
   if (( curl_exit != 0 )); then
     return "${curl_exit}"
@@ -496,7 +714,7 @@ client_category_for_http_failure() {
     execution_runtime_unavailable|submission_failed)
       client_category_substrate
       ;;
-    logs_unavailable|artifact_registry_unavailable|secret_store_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
+    logs_unavailable|result_unavailable|artifact_registry_unavailable|secret_store_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
       client_category_readiness
       ;;
     *)
@@ -515,6 +733,15 @@ client_category_for_http_failure() {
   esac
 }
 
+client_submit_5xx_code_is_before_nomad() {
+  case "$1" in
+    execution_runtime_unavailable|trust_model_unavailable|artifact_evidence_unavailable|workload_zone_vault_unavailable|payload_unavailable|submission_failed)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 client_http_failure_may_have_started_submit() {
   local phase=$1
   local status=$2
@@ -523,16 +750,25 @@ client_http_failure_may_have_started_submit() {
   if [[ "${phase}" != "submit" ]]; then
     return 1
   fi
-  if [[ "${status}" == "503" && "${code}" == "submission_failed" ]]; then
-    return 0
-  fi
-  if [[ -z "${code}" ]]; then
-    case "${status}" in
-      5[0-9][0-9])
+  case "${status}" in
+    202)
+      return 1
+      ;;
+    2[0-9][0-9])
+      return 0
+      ;;
+  esac
+  case "${status}" in
+    5[0-9][0-9])
+      if [[ "${code}" == "submission_failed" && "${status}" != "500" ]]; then
         return 0
-        ;;
-    esac
-  fi
+      fi
+      if client_submit_5xx_code_is_before_nomad "${code}"; then
+        return 1
+      fi
+      return 0
+      ;;
+  esac
   return 1
 }
 
@@ -595,20 +831,41 @@ client_next_step_for_transport_failure() {
   local curl_exit=$2
   local detail=$3
   local category=$4
+  local advice
+  local suffix=""
 
+  case "${curl_exit}" in
+    52|55|56)
+      suffix=" If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts."
+      ;;
+  esac
+
+  if [[ "${phase}" == "submit" ]]; then
+    case "${curl_exit}" in
+      18|23)
+        local partial_answer="The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
+        advice="$(client_submit_ambiguity_next_step "${category}" "${partial_answer}")"
+        printf '%s%s\n' "${advice}" "${suffix}"
+        return 0
+        ;;
+    esac
+  fi
   if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
-    client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run."
+    advice="$(client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
+    printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
     if [[ "${curl_exit}" == "60" ]]; then
-      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60"
+      advice="$(client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60")"
     else
-      client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify"
+      advice="$(client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify")"
     fi
+    printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
-  client_next_step_for_category "${category}" "${phase}"
+  advice="$(client_next_step_for_category "${category}" "${phase}")"
+  printf '%s%s\n' "${advice}" "${suffix}"
 }
 
 client_print_failure_report() {
@@ -735,10 +992,7 @@ client_validate_run_id_or_die() {
   local phase=$1
   local run_id=$2
 
-  # In the C locale, where [0-9a-f] is ASCII only, as in ES: under a locale
-  # such as en_US.UTF-8 the C library's ranges follow collation order and
-  # also match letters such as "á" and digits such as "٣".
-  if ! (LC_ALL=C; [[ "${run_id}" =~ ^run-[0-9a-f]{16}$ ]]); then
+  if ! client_run_id_is_valid "${run_id}"; then
     client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi
@@ -798,4 +1052,20 @@ PY
     exit 1
   fi
   mktemp -d "${checked}${name}-XXXXXX"
+}
+
+client_validate_integer_setting() {
+  local phase=$1
+  local name=$2
+  local value=$3
+  local min=$4
+  local max=$5
+  local message
+
+  if (LC_ALL=C; [[ "${value}" =~ ^(0|[1-9][0-9]{0,9})$ ]]) && (( 10#${value} >= min && 10#${value} <= max )); then
+    return 0
+  fi
+  message="${name} must be a whole number from ${min} to ${max}: ${value}"
+  client_report_local_failure "${phase}" "$(client_category_input)" "${message}"
+  exit 1
 }

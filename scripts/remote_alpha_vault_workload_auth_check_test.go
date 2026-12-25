@@ -1560,6 +1560,30 @@ func TestRemoteAlphaVaultWorkloadAuthCheckValidateConfigRefusals(t *testing.T) {
 		{"missing vault_config", func(t *testing.T, p string) { workloadAuthWriteTestFile(t, p, "{}") }, base, "missing vault_config"},
 		{"missing address", valid("", "jwt", "service_execution", "vault", ""), base, "vault_config.address is required"},
 		{"http address", valid("http://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"http://127.0.0.1:8200", "jwt", "service_execution", "vault"}, "must be a valid absolute https URL"},
+		{
+			"address without host",
+			valid("https:///x", "jwt", "service_execution", "vault", ""),
+			[]string{"https:///x", "jwt", "service_execution", "vault"},
+			"vault_config.address must be a valid absolute https URL",
+		},
+		{
+			"missing auth mount",
+			valid("https://127.0.0.1:8200", "", "service_execution", "vault", ""),
+			base,
+			"vault_config.auth_mount is required",
+		},
+		{
+			"missing auth role",
+			valid("https://127.0.0.1:8200", "jwt", "", "vault", ""),
+			base,
+			"vault_config.auth_role is required",
+		},
+		{
+			"missing jwt audience",
+			valid("https://127.0.0.1:8200", "jwt", "service_execution", "", ""),
+			base,
+			"vault_config.jwt_audience is required",
+		},
 		{"bad ca bundle", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", "not-a-cert"), base, "ca_bundle_pem is invalid"},
 		{"mismatched address", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"https://127.0.0.1:9999", "jwt", "service_execution", "vault"}, "vault_config.address="},
 		{"mismatched mount", valid("https://127.0.0.1:8200", "jwt", "service_execution", "vault", ""), []string{"https://127.0.0.1:8200", "k8s", "service_execution", "vault"}, "vault_config.auth_mount="},
@@ -1626,6 +1650,13 @@ func TestRemoteAlphaVaultWorkloadAuthCheckJWTMetadataRules(t *testing.T) {
 	workloadAuthRequire(t, malformed["status"] == "fail" && strings.Contains(fmt.Sprint(malformed["error"]), "at least two segments"), "undecodable jwt passed: %v", malformed)
 	otherAudience := call(jwtWith("spiffe://execution.internal/workload", []string{"other"}))
 	workloadAuthRequire(t, otherAudience["status"] == "fail" && otherAudience["audience_matches_expected"] == false && strings.Contains(fmt.Sprint(otherAudience["error"]), "jwt claims did not match expected subject/audience"), "wrong audience passed: %v", otherAudience)
+	besideOthers := call(jwtWith("spiffe://execution.internal/workload", []string{"other", "vault"}))
+	workloadAuthRequire(
+		t,
+		besideOthers["status"] == "pass" && besideOthers["audience_matches_expected"] == true,
+		"audience beside others failed: %v",
+		besideOthers,
+	)
 }
 func TestRemoteAlphaVaultWorkloadAuthCheckLookupProofSecretAndRevokeRules(t *testing.T) {
 	t.Parallel()
@@ -1677,7 +1708,7 @@ systemctl() { case "$1:$3" in is-active:vault|is-active:spire-agent|is-active:sp
 spire-agent() { if [ "$1" = "healthcheck" ]; then [ "${STUB_AGENT_HEALTHCHECK:-pass}" = pass ]; return; fi; if [ "$1" = "api" ] && [ "$2" = "fetch" ] && [ "$3" = "jwt" ]; then printf 'token: %s\n' "${STUB_JWT}"; return 0; fi; return 1; }
 spire-server() { if [ "$1" = "healthcheck" ]; then [ "${STUB_SERVER_HEALTHCHECK:-pass}" = pass ]; return; fi; if [ "$1" = "bundle" ] && [ "$2" = "show" ]; then printf '%s\n' "${STUB_BUNDLE_OUTPUT:-spiffe://execution.internal}"; return 0; fi; if [ "$1" = "entry" ] && [ "$2" = "show" ]; then if [ -n "${STUB_ENTRY_FAIL:-}" ]; then return 1; fi; if [ -n "${STUB_SELECTORS:-}" ]; then printf '%s\n' "${STUB_SELECTORS}"; else printf 'Selector         : unix:uid:0\nSelector         : unix:gid:0\n'; fi; return 0; fi; return 1; }
 ss() { printf 'LISTEN 0 128 %s 0.0.0.0:*\n' "${STUB_LISTENER:-172.17.0.1:8200}"; [ -z "${STUB_EXTRA_LISTENER:-}" ] || printf 'LISTEN 0 128 %s 0.0.0.0:*\n' "$STUB_EXTRA_LISTENER"; }
-docker() { if [ "$1" = "image" ]; then return 0; fi; [ "${STUB_DOCKER_RUN:-pass}" = pass ]; }`
+docker() { if [ "$1" = "image" ]; then [ "${STUB_DOCKER_IMAGE:-present}" = present ]; return; fi; [ "${STUB_DOCKER_RUN:-pass}" = pass ]; }`
 
 func workloadAuthRunStubbed(t *testing.T, jwt, serverURL, ca, preamble string, wantSummary bool, extra ...string) (map[string]any, string, []byte) {
 	t.Helper()
@@ -1782,6 +1813,17 @@ func TestRemoteAlphaVaultWorkloadAuthCheckStubbedVerdicts(t *testing.T) {
 		{"revoke fail", false, func(s *fakeVaultServer) { s.revokeFail = true }, nil, false, 1, []string{"auth_smoke", "token_revoked"}, "fail", "fail"},
 		{"container fail", false, nil, []string{"REMOTE_ALPHA_CONTAINER_PROBE_IMAGE=probe-image", "STUB_DOCKER_RUN=fail"}, false, 1, []string{"reachability", "docker_bridge_vault_health"}, "fail", ""},
 		{"container pass", false, nil, []string{"REMOTE_ALPHA_CONTAINER_PROBE_IMAGE=probe-image", "STUB_DOCKER_RUN=pass"}, false, 0, []string{"reachability", "docker_bridge_vault_health"}, "pass", ""},
+		{
+			"container image absent",
+			false,
+			nil,
+			[]string{"REMOTE_ALPHA_CONTAINER_PROBE_IMAGE=missing-probe-image", "STUB_DOCKER_IMAGE=absent"},
+			false,
+			0,
+			[]string{"reachability", "docker_bridge_vault_health"},
+			"not_exercised",
+			"",
+		},
 		{"docker group", false, nil, []string{"STUB_GROUPS=ds adm docker"}, false, 1, []string{"security", "ds_not_in_docker_group"}, false, ""},
 		{"passwordless sudo", false, nil, []string{"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=true"}, false, 1, []string{"security", "passwordless_sudo_for_ds"}, true, ""},
 		{"raw socket ds", false, nil, []string{"REMOTE_ALPHA_TEST_RAW_SPIRE_SOCKET_ACCESS_DS=true"}, false, 1, []string{"security", "raw_spire_socket_access_ds"}, true, ""},
@@ -1848,6 +1890,56 @@ func TestRemoteAlphaVaultWorkloadAuthCheckLoginRawFailures(t *testing.T) {
 			s.loginFail, s.loginStatus = true, http.StatusBadRequest
 			s.loginResponse = map[string]any{"errors": []string{"invalid jwt token: malformed"}}
 		}, false, "invalid_jwt", ""},
+		{
+			"invalid jwt word",
+			func(s *fakeVaultServer) {
+				s.loginFail, s.loginStatus = true, http.StatusBadRequest
+				s.loginResponse = map[string]any{"errors": []string{"jwt invalid"}}
+			},
+			false,
+			"invalid_jwt",
+			"",
+		},
+		{
+			"malformed jwt word",
+			func(s *fakeVaultServer) {
+				s.loginFail, s.loginStatus = true, http.StatusBadRequest
+				s.loginResponse = map[string]any{"errors": []string{"jwt malformed"}}
+			},
+			false,
+			"invalid_jwt",
+			"",
+		},
+		{
+			"expired jwt word",
+			func(s *fakeVaultServer) {
+				s.loginFail, s.loginStatus = true, http.StatusBadRequest
+				s.loginResponse = map[string]any{"errors": []string{"jwt expired"}}
+			},
+			false,
+			"invalid_jwt",
+			"",
+		},
+		{
+			"parse jwt word",
+			func(s *fakeVaultServer) {
+				s.loginFail, s.loginStatus = true, http.StatusBadRequest
+				s.loginResponse = map[string]any{"errors": []string{"jwt parse"}}
+			},
+			false,
+			"invalid_jwt",
+			"",
+		},
+		{
+			"not valid jwt word",
+			func(s *fakeVaultServer) {
+				s.loginFail, s.loginStatus = true, http.StatusBadRequest
+				s.loginResponse = map[string]any{"errors": []string{"jwt not valid"}}
+			},
+			false,
+			"invalid_jwt",
+			"",
+		},
 		{"no answer", nil, true, "tls_or_connectivity_error", ""},
 	}
 	for _, tc := range cases {
@@ -1868,6 +1960,14 @@ func TestRemoteAlphaVaultWorkloadAuthCheckLoginRawFailures(t *testing.T) {
 			workloadAuthRequire(t, summary["vault_workload_auth_smoke"] == "fail", "%s smoke=%v output=%q", tc.name, summary["vault_workload_auth_smoke"], combined)
 			auth := jsonMap(t, summary["auth_smoke"])
 			workloadAuthRequire(t, auth["vault_login"] == "fail" && auth["vault_login_failure_class"] == tc.wantClass, "%s auth=%v output=%q", tc.name, auth, combined)
+			workloadAuthRequire(
+				t,
+				strings.Contains(summaryText, fmt.Sprintf(`"vault_login_failure_class": "%s"`, tc.wantClass)),
+				"%s raw summary missing failure class %q: %s",
+				tc.name,
+				tc.wantClass,
+				summaryText,
+			)
 			for _, secret := range []string{jwt, tc.tokenValue, state.clientToken} {
 				workloadAuthRequire(t, secret == "" || (!strings.Contains(combined, secret) && !strings.Contains(summaryText, secret)), "%s leaked %q stdout/stderr=%q summary=%s", tc.name, secret, combined, summaryText)
 			}
@@ -1912,6 +2012,19 @@ func TestRemoteAlphaVaultWorkloadAuthCheckTrustDomainRules(t *testing.T) {
 	workloadAuthRequire(t, err == nil && out == "bundle.example", "bundle trust_domains value err=%v out=%q", err, out)
 	out, err = run(t, `{"trust_domains":{"bundle.example":{"keys":[]},"second.example":{"keys":[]}}}`, false, "spiffe://workload.example/workload")
 	workloadAuthRequire(t, err == nil && out == "workload.example", "mismatched bundle trust_domains err=%v out=%q", err, out)
+	out, err = run(t, "", true, "spiffe:///x")
+	workloadAuthRequire(t, err != nil && out == "", "empty trust domain should refuse, err=%v out=%q", err, out)
+	runBundleOnly := func(t *testing.T, bundleOutput, spiffeID string) (string, error) {
+		t.Helper()
+		body := "remote_alpha_vault_workload_auth_defaults\n" +
+			"remote_alpha_vault_trust_domain_from_spiffe_id() { return 1; }\n" +
+			fmt.Sprintf("spire-server() { if [ \"$1\" = bundle ] && [ \"$2\" = show ]; then printf '%%s\\n' %q; return 0; fi; return 1; }\n", bundleOutput) +
+			fmt.Sprintf("export REMOTE_ALPHA_WORKLOAD_SPIFFE_ID=%q\nremote_alpha_vault_spire_trust_domain", spiffeID)
+		out, err := runSourcedHelper(t, os.Environ(), body)
+		return strings.TrimSpace(string(out)), err
+	}
+	out, err = runBundleOnly(t, `{"trust_domains":{"first.example":{"keys":[]},"workload.example":{"keys":[]}}}`, "spiffe://workload.example/workload")
+	workloadAuthRequire(t, err == nil && out == "workload.example", "bundle workload trust domain second err=%v out=%q", err, out)
 }
 func TestRemoteAlphaVaultWorkloadAuthCheckRegistrationEntryFailure(t *testing.T) {
 	t.Parallel()

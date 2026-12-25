@@ -227,7 +227,9 @@ func TestIdentityAndBindingRefsAreOpaqueAndFailClosed(t *testing.T) {
 	requireModelTrue(t, !zeroCaller.Valid() && !zeroKey.Valid() && !zeroBinding.Valid() && !zeroRun.Valid() && !zeroReceipt.Valid() && !zeroClaim.Valid(), "zero reference value reported valid")
 	requireModelTrue(t, !zeroCaller.Equal(zeroCaller) && !zeroKey.Equal(zeroKey) && !zeroBinding.Equal(zeroBinding) && !zeroRun.Equal(zeroRun) && !zeroReceipt.Equal(zeroReceipt) && !zeroClaim.Equal(zeroClaim), "zero reference value reported equal to itself")
 	var zeroPlan rs.BoundPlan
-	requireModelTrue(t, !zeroPlan.Valid() && !zeroPlan.Binding().Valid() && !zeroPlan.Witness().Valid() && !zeroPlan.EqualBinding(zeroBinding), "zero bound plan failed closed")
+	requireModelTrue(t, !zeroPlan.Valid() && !zeroPlan.Binding().Valid() && !zeroPlan.Witness().Valid() && !zeroPlan.EqualBinding(zeroBinding),
+		"zero bound plan: valid=%t binding.Valid=%t witness.Valid=%t EqualBinding=%t",
+		zeroPlan.Valid(), zeroPlan.Binding().Valid(), zeroPlan.Witness().Valid(), zeroPlan.EqualBinding(zeroBinding))
 	callerInput := []byte("caller-private-original")
 	submitKeyInput := []byte("submit-key-private-original")
 	bindingInput := []byte("plan-binding-private-original")
@@ -1007,7 +1009,11 @@ func TestPhaseZeroValuesFailClosed(t *testing.T) {
 	_, recoveredClaim := zeroRecovered.ClaimID()
 	_, recoveredRun := zeroRecovered.AssignedRunRef()
 	_, recoveredReceipt := zeroRecovered.ReceiptRef()
-	requireModelTrue(t, !zeroRecovered.HasAssignedRunRef() && !zeroRecovered.AcceptedSubmissionReferenceAvailable() && zeroRecovered.SameCallerRunRefDisclosure() == rs.RunRefDisclosureForbidden && !recoveredClaim && !recoveredRun && !recoveredReceipt, "zero recovered accepted decision failed closed")
+	requireModelTrue(t, !zeroRecovered.HasAssignedRunRef() && !zeroRecovered.AcceptedSubmissionReferenceAvailable() &&
+		zeroRecovered.SameCallerRunRefDisclosure() == rs.RunRefDisclosureForbidden && !recoveredClaim && !recoveredRun && !recoveredReceipt,
+		"zero recovered accepted decision: hasAssignedRunRef=%t acceptedSubmissionReference=%t disclosure=%v claim=%t run=%t receipt=%t",
+		zeroRecovered.HasAssignedRunRef(), zeroRecovered.AcceptedSubmissionReferenceAvailable(), zeroRecovered.SameCallerRunRefDisclosure(),
+		recoveredClaim, recoveredRun, recoveredReceipt)
 }
 
 func TestAssignmentRunIdentityAndLocalSnapshotLimitation(t *testing.T) {

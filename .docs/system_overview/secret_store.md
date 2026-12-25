@@ -247,8 +247,8 @@ operator are in the runbook
   dumps or for swap space, or a variable for Vault, for Go or for the program
   loader. Another kind of setting that Vault was started with, from a file that
   is gone since, the script does not see. A restart takes it away. On a host
-  without cgroups of version 2, the script does not see the limit for swap
-  space either.
+  without the memory controller of cgroups version 2, the script does not see
+  the limit for swap space either.
 - **Nothing else changes the unit.** Another drop-in for `vault.service` could
   open Vault to the network or start another program. `check` names it, and the
   other actions refuse before they ask for anything. A drop-in that says only
