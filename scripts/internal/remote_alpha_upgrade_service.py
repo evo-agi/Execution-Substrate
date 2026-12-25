@@ -1723,7 +1723,13 @@ def left_behind(path, empty="unknown"):
         boot = ""
     try:
         os.lstat(host(path))
-        data, st = read_regular_file(host(path), shown=path)
+        try:
+            data, st = read_regular_file(host(path), shown=path)
+        except Refusal:
+            # ARS may remove the file after the look above; one gone at open
+            # is none, like one lstat does not find.
+            os.lstat(host(path))
+            raise
         if st.st_uid not in (root_uid(), account_uid(ARS)) or stat.S_IMODE(st.st_mode) & 0o022:
             return "unknown", {}
         if not data:

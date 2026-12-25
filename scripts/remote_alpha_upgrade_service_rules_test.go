@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -156,6 +157,68 @@ def fake(*args, **kwargs):
 upgrade.read_regular_file = fake
 state, data, file = upgrade.runtime_record()
 print(json.dumps({"state": state, "calls": calls["count"]}))
+`
+
+const serviceUpgradeRulesLeftBehindScript = `
+import errno
+import importlib.util
+import json
+import os
+import sys
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+scenario = sys.argv[3]
+target = "/var/lib/execution-substrate/ars/blobs/.ars-running"
+boot_id_path = os.path.join(sys.argv[2], "proc", "sys", "kernel", "random", "boot_id")
+os.makedirs(os.path.dirname(boot_id_path), exist_ok=True)
+with open(boot_id_path, "w", encoding="ascii") as handle:
+    handle.write("0b1c2d3e-4f50-4a61-8b72-9c83ad94be05\\n")
+path = upgrade.host(target)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+real_lstat = os.lstat
+real_open = os.open
+removed = [False]
+
+def write_mark():
+    content = '{"boot_id":"0b1c2d3e-4f50-4a61-8b72-9c83ad94be05","runtime_record":"/run/ars/ars-sync-state"}'
+    with open(path, "w", encoding="ascii") as handle:
+        handle.write(content)
+    os.chmod(path, 0o600)
+
+def unlink_after_lstat(file_path, *args, **kwargs):
+    st = real_lstat(file_path, *args, **kwargs)
+    if removed[0] is False and os.path.abspath(os.fspath(file_path)) == os.path.abspath(path):
+        removed[0] = True
+        os.unlink(file_path)
+    return st
+
+def refuse_open(file_path, *args, **kwargs):
+    if os.path.abspath(os.fspath(file_path)) == os.path.abspath(path):
+        raise PermissionError(errno.EACCES, "Permission denied", file_path)
+    return real_open(file_path, *args, **kwargs)
+
+if scenario == "removed":
+    write_mark()
+    os.lstat = unlink_after_lstat
+elif scenario == "missing":
+    pass
+elif scenario == "link":
+    os.symlink("/nowhere", path)
+elif scenario == "folder":
+    os.mkdir(path)
+elif scenario == "unreadable":
+    write_mark()
+    os.open = refuse_open
+else:
+    raise ValueError(scenario)
+when, content = upgrade.left_behind(target)
+print(json.dumps({"when": when, "content": content, "removed": removed[0]}))
 `
 
 const serviceUpgradeRulesCleanupScript = `
@@ -1126,6 +1189,48 @@ func TestServiceUpgradeRulesRuntimeRecordReadsTwiceOnly(t *testing.T) {
 	}
 	if got.State != "blank" || got.Calls != 2 {
 		t.Fatalf("runtime_record read %d times and returned %q, want 2 and blank", got.Calls, got.State)
+	}
+}
+
+func TestServiceUpgradeRulesRunMarkRemovedWhileReadIsNone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		scenario string
+		want     string
+		removed  bool
+	}{
+		{"removed after lstat", "removed", "none", true},
+		{"missing", "missing", "none", false},
+		{"symbolic link", "link", "unknown", false},
+		{"folder", "folder", "unknown", false},
+		{"unreadable", "unreadable", "unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmdArgs := []string{"-I", "-B", "-c", serviceUpgradeRulesLeftBehindScript, repoPath(upgradeServicePython),
+				t.TempDir(), tc.scenario}
+			cmd := exec.CommandContext(ctx, "python3", cmdArgs...)
+			cmd.Dir = t.TempDir()
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("left_behind: %v\n%s", err, out)
+			}
+			var got struct {
+				When    string
+				Content map[string]any
+				Removed bool
+			}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("left_behind output %q: %v", out, err)
+			}
+			if got.When != tc.want || len(got.Content) != 0 || got.Removed != tc.removed {
+				t.Fatalf("left_behind: when %q, content %v, removed %v; want when %q, empty content, removed %v",
+					got.When, got.Content, got.Removed, tc.want, tc.removed)
+			}
+		})
 	}
 }
 
