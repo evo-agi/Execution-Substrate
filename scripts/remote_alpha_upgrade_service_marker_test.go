@@ -665,7 +665,7 @@ const (
 // is there.
 func TestServiceUpgradeRunMarkReadRules(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	blank := strings.Repeat(" ", 4096)
 	const (
 		record     = "/" + arsRuntimeRecord
