@@ -301,7 +301,9 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"The operator routes pass neither `--vault-cacert` nor `--vault-addr`: when the helper refuses there, run it directly on the host with the option that its message names",
 	)
 
-	help, err := exec.Command("/bin/bash", filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"), "--help").Output()
+	cmd := exec.Command("/bin/bash", filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"), "--help")
+	cmd.Dir = executionSubstrateRepoRoot
+	help, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
