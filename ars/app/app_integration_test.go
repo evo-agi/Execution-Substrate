@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -296,6 +297,90 @@ func TestBlobUploadIsIdempotentForSameContent(t *testing.T) {
 	}
 	if second.Header.Get("Content-Digest") != digest {
 		t.Fatalf("unexpected digest header: %q", second.Header.Get("Content-Digest"))
+	}
+}
+
+// Uploading the right bytes again repairs a stored blob whose bytes no longer
+// match its digest: ARS answers 200 for the existing blob, logs one
+// damaged_blob_replaced event after the new file is in place, and serves the
+// repaired bytes afterwards. A read before the upload still answers 500.
+func TestBlobUploadReplacesADamagedBlob(t *testing.T) {
+	fixture := newTLSFixture(t)
+	state := seedStorageFixture(t)
+	damaged := []byte("damaged bytes in the stored blob file")
+	damagedDigest := store.DigestBytes(damaged)
+	blobPath, err := store.ResolvePath(state.RootDir, state.BlobDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobPath, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service, seeded := startTestApp(t, fixture, state)
+
+	var logged bytes.Buffer
+	previousWriter := log.Writer()
+	previousFlags := log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	})
+
+	reader := fixture.clientTLSConfig(t, "service/execution")
+	damagedRead := doRequest(t, service.Addr(), http.MethodGet, "/v1/blobs/"+seeded.BlobDigest+":bytes", reader)
+	damagedBody := mustReadBody(t, damagedRead.Body)
+	damagedRead.Body.Close()
+	wantDamagedBody := `{"error":"stored blob digest mismatch","digest":"` + seeded.BlobDigest + "\"}\n"
+	if damagedRead.StatusCode != http.StatusInternalServerError || string(damagedBody) != wantDamagedBody {
+		t.Fatalf("read of the damaged blob = %d %q, want 500 %q", damagedRead.StatusCode, string(damagedBody), wantDamagedBody)
+	}
+
+	writer := fixture.clientTLSConfig(t, "service/artifact-governance")
+	upload := doRequestWithBody(t, service.Addr(), http.MethodPut, "/v1/blobs/"+seeded.BlobDigest, seeded.BlobContent, writer)
+	uploadBody := mustReadBody(t, upload.Body)
+	upload.Body.Close()
+	if upload.StatusCode != http.StatusOK || len(uploadBody) != 0 {
+		t.Fatalf("upload onto the damaged blob = %d %q, want 200 with an empty body", upload.StatusCode, string(uploadBody))
+	}
+	if got := upload.Header.Get("Content-Digest"); got != seeded.BlobDigest {
+		t.Fatalf("upload onto the damaged blob Content-Digest = %q, want %q", got, seeded.BlobDigest)
+	}
+
+	var events []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logged.String()), "\n") {
+		if !strings.Contains(line, `"damaged_blob_replaced"`) {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("log line %q is not one JSON object: %v", line, err)
+		}
+		events = append(events, event)
+	}
+	if len(events) != 1 {
+		t.Fatalf("logged %d damaged_blob_replaced events, want 1: %q", len(events), logged.String())
+	}
+	event := events[0]
+	if len(event) != 4 ||
+		event["event"] != "damaged_blob_replaced" ||
+		event["service"] != "artifact-registry" ||
+		event["digest"] != seeded.BlobDigest ||
+		event["actual_digest"] != damagedDigest {
+		t.Fatalf("logged damaged blob replacement event %v, want event, service, digest %q and actual_digest %q", event, seeded.BlobDigest, damagedDigest)
+	}
+	for _, marker := range []string{string(seeded.BlobContent), string(damaged), "127.0.0.1", "service/artifact-governance"} {
+		if strings.Contains(logged.String(), marker) {
+			t.Fatalf("log carries %q: %q", marker, logged.String())
+		}
+	}
+
+	read := doRequest(t, service.Addr(), http.MethodGet, "/v1/blobs/"+seeded.BlobDigest+":bytes", reader)
+	readBody := mustReadBody(t, read.Body)
+	read.Body.Close()
+	if read.StatusCode != http.StatusOK || !bytes.Equal(readBody, seeded.BlobContent) {
+		t.Fatalf("read after replacement = %d %q, want 200 %q", read.StatusCode, string(readBody), string(seeded.BlobContent))
 	}
 }
 
