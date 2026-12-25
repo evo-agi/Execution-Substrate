@@ -1697,3 +1697,88 @@ func TestServiceUpgradeRulesRollbackRefusesEmptyBackupName(t *testing.T) {
 		t.Fatalf("cmd_rollback with empty backup name refused with %q, want %q", got.Error, want)
 	}
 }
+
+const serviceUpgradeConfigCheckEnvironmentsScript = `
+import importlib.util, json, os, subprocess, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.set_host_root(sys.argv[2])
+uid, gid = sys.argv[3], sys.argv[4]
+results = {}
+for name in ("ars", "ags", "egs"):
+    upgrade.choose_service(name)
+    upper = name.upper()
+    os.environ["SERVICE_UPGRADE_TEST_UID_" + upper] = uid
+    os.environ["SERVICE_UPGRADE_TEST_GID_" + upper] = gid
+    starts = []
+
+    def fake_run(args, timeout=60, env=None, **kwargs):
+        started = dict(upgrade.CHILD_ENV if env is None else env)
+        starts.append({"args": [str(a) for a in args], "env": started})
+        return subprocess.CompletedProcess(args, 0, b"checked", b"")
+
+    upgrade.run = fake_run
+    upgrade.config_checks(b"#!/bin/sh\n", b"{}\n", "etc/execution-substrate/" + name + ".json")
+    results[name] = starts
+print(json.dumps(results, sort_keys=True))
+`
+
+func TestServiceUpgradeConfigCheckEnvironments(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, dir := range []string{"run", "usr/local/lib/execution-substrate"} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	uid := os.Getuid() + 1111
+	gid := os.Getgid() + 2222
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeConfigCheckEnvironmentsScript,
+		root, fmt.Sprint(uid), fmt.Sprint(gid))
+	var got map[string][]struct {
+		Args []string          `json:"args"`
+		Env  map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("config_checks output %q: %v", out, err)
+	}
+	for _, service := range []string{"ars", "ags", "egs"} {
+		starts := got[service]
+		if len(starts) != 2 {
+			t.Fatalf("%s config checks started %d programs, want candidate and live: %+v", service, len(starts), starts)
+		}
+		for i, start := range starts {
+			label := "live"
+			if i == 0 {
+				label = "candidate"
+			}
+			wantMarker := service == "ars" && i == 0
+			value, present := start.Env["ARS_CONFIG_CHECK_RUNTIME_DIR_MADE"]
+			if present != wantMarker {
+				t.Fatalf("%s %s config check environment %v has the runtime-dir marker %v, want %v",
+					service, label, start.Env, present, wantMarker)
+			}
+			if wantMarker && value != "1" {
+				t.Fatalf("%s %s config check environment %v has marker %q, want \"1\"",
+					service, label, start.Env, value)
+			}
+			wantKeys := 2
+			if wantMarker {
+				wantKeys = 3
+			}
+			if start.Env["PATH"] != "/usr/bin:/bin" || start.Env["LC_ALL"] != "C" || len(start.Env) != wantKeys {
+				t.Fatalf("%s %s config check environment %v, want only PATH, LC_ALL and the marker when made",
+					service, label, start.Env)
+			}
+			if i == 0 && !strings.Contains(start.Args[1], "execution-substrate-"+service+"-upgrade-check.") {
+				t.Fatalf("%s candidate config check judged %q, want a copied config", service, start.Args[1])
+			}
+			if i == 1 && start.Args[1] != filepath.Join(root, "etc", "execution-substrate", service+".json") {
+				t.Fatalf("%s live config check judged %q, want the live config", service, start.Args[1])
+			}
+		}
+	}
+}

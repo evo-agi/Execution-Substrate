@@ -3300,3 +3300,127 @@ with open(sys.argv[5], "w") as handle:
 	}
 	esRulesWaitForProcessGone(t, pid)
 }
+
+const esConfigCheckAccountScript = `
+import json, os, subprocess, sys, types
+root = sys.argv[2]
+m.HOST_ROOT = root
+starts = []
+
+class FakeProc:
+    pid = 424242
+    returncode = 0
+
+    def __init__(self, args, **kwargs):
+        self.args = args
+        starts.append({
+            "args": [str(a) for a in args],
+            "user": kwargs.get("user"),
+            "group": kwargs.get("group"),
+            "extra_groups": kwargs.get("extra_groups"),
+            "has_extra_groups": "extra_groups" in kwargs,
+        })
+
+    def communicate(self, timeout=None):
+        return ("es config accepted\n", "")
+
+    def poll(self):
+        return 0
+
+m.subprocess = types.SimpleNamespace(Popen=FakeProc, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                     TimeoutExpired=subprocess.TimeoutExpired)
+m.group_alive = lambda pid: False
+helper = os.path.join(root, "esconfigcheck")
+results = {}
+
+def run_case(name, uid):
+    if uid is None:
+        os.environ.pop("ES_UPGRADE_TEST_UID_ES", None)
+    else:
+        os.environ["ES_UPGRADE_TEST_UID_ES"] = uid
+    starts.clear()
+    entry = {"ok": False, "text": "", "error": "", "error_type": ""}
+    try:
+        ok, text = m.esconfigcheck(helper, {})
+        entry["ok"] = ok
+        entry["text"] = text
+    except Exception as exc:
+        entry["error"] = str(exc)
+        entry["error_type"] = type(exc).__name__
+    entry["starts"] = list(starts)
+    results[name] = entry
+
+run_case("ok", os.environ.get("ES_UPGRADE_TEST_UID_ES"))
+run_case("missing_account", "missing")
+run_case("root_account", "0")
+print(json.dumps(results, sort_keys=True))
+`
+
+func TestRemoteAlphaUpgradeESConfigCheckRunsAsTheESAccount(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, dir := range []string{"run", "usr/local/lib/execution-substrate"} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	helper := filepath.Join(root, "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uid := os.Getuid() + 1111
+	gid := os.Getgid() + 2222
+	type checkStart struct {
+		Args           []string `json:"args"`
+		User           *int     `json:"user"`
+		Group          *int     `json:"group"`
+		ExtraGroups    []any    `json:"extra_groups"`
+		HasExtraGroups bool     `json:"has_extra_groups"`
+	}
+	type checkCase struct {
+		OK        bool         `json:"ok"`
+		Text      string       `json:"text"`
+		Error     string       `json:"error"`
+		ErrorType string       `json:"error_type"`
+		Starts    []checkStart `json:"starts"`
+	}
+	var got map[string]checkCase
+	env := []string{
+		"ES_UPGRADE_TEST_UID_ES=" + fmt.Sprint(uid),
+		"ES_UPGRADE_TEST_GID_ES=" + fmt.Sprint(gid),
+	}
+	upgradeProbe(t, upgradeESPython, esConfigCheckAccountScript, &got, env, root)
+	ok := got["ok"]
+	if !ok.OK || ok.Text != "es config accepted" || ok.Error != "" || len(ok.Starts) != 1 {
+		t.Fatalf("the ES config check with ES's account: %+v", ok)
+	}
+	first := ok.Starts[0]
+	if first.User == nil || *first.User != uid {
+		t.Fatalf("the ES config check started as user %v, want %d", first.User, uid)
+	}
+	if first.Group == nil || *first.Group != gid {
+		t.Fatalf("the ES config check started in group %v, want %d", first.Group, gid)
+	}
+	if !first.HasExtraGroups || first.ExtraGroups == nil || len(first.ExtraGroups) != 0 {
+		t.Fatalf("the ES config check started with extra_groups %v (present %v), want []",
+			first.ExtraGroups, first.HasExtraGroups)
+	}
+	if filepath.Base(first.Args[0]) != "esconfigcheck" ||
+		!strings.Contains(first.Args[0], "execution-substrate-es-upgrade-check.") ||
+		filepath.Base(first.Args[1]) != "es.json" {
+		t.Fatalf("the ES config check arguments: %v", first.Args)
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"missing_account", "the account es does not exist"},
+		{"root_account", "the account es is root"},
+	} {
+		entry := got[tc.name]
+		if entry.Error != tc.want || entry.ErrorType != "Refusal" || len(entry.Starts) != 0 {
+			t.Fatalf("%s: %+v, want refusal %q and no start", tc.name, entry, tc.want)
+		}
+		t.Logf("%s refusal: %s", tc.name, entry.Error)
+	}
+}

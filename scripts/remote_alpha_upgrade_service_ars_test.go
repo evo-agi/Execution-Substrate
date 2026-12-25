@@ -1774,3 +1774,43 @@ func TestARSUpgradeWritesTheDropInTheContractShows(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceUpgradeConfigCheckReportForALiveARSConfigMissingItsRuntimeFolder
+// edits the box's ars.json to name /run/ars as its runtime folder without
+// making the folder, and runs check with the real checker. The candidate
+// check accepts the folder apply's drop-in makes; the live verdict refuses
+// the missing folder, as ARS itself would.
+func TestServiceUpgradeConfigCheckReportForALiveARSConfigMissingItsRuntimeFolder(t *testing.T) {
+	t.Parallel()
+	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	doc := agsConfigDoc(t, h.read(h.config()))
+	doc["authorization"] = map[string]any{
+		"allowed_spiffe_path_prefixes": []any{"service/execution", "service/artifact-governance", "operator/local"},
+	}
+	storage := doc["storage"].(map[string]any)
+	storage["runtime_dir"] = "/run/ars"
+	doc = localPathsIn(t, doc, h.root)
+	storage = doc["storage"].(map[string]any)
+	storage["runtime_dir"] = "/run/ars"
+	if err := os.RemoveAll(filepath.Join(h.root, "storage.runtime_dir")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(h.config(), append(data, '\n'), 0o640)
+	report := h.requireCheck("ready")
+	verdicts := report["arsconfigcheck"].(map[string]any)
+	candidate := verdicts["candidate"].(map[string]any)
+	if candidate["accepted"] != true || candidate["output"] != "ars config accepted" {
+		t.Fatalf("candidate config check verdict %v, want accepted", candidate)
+	}
+	live := verdicts["live"].(map[string]any)
+	output := fmt.Sprint(live["output"])
+	if live["accepted"] != false || !strings.Contains(output, "storage.runtime_dir") ||
+		!strings.Contains(output, "no such file or directory") {
+		t.Fatalf("live config check verdict %v, want refusal naming the missing storage.runtime_dir", live)
+	}
+	t.Logf("live verdict: %s", output)
+}
