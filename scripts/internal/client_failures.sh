@@ -780,10 +780,6 @@ client_run_request_run() {
   fi
   local client_request_status_file="${CLIENT_TEMPORARY_FOLDER}/status-path"
   local client_request_status_template="${CLIENT_TEMPORARY_FOLDER}/client-run-request-status.$$.XXXXXXXXXX"
-  local client_curl_is_function="false"
-  if [[ "$(client_subshell_prepare; type -t curl 2>/dev/null)" == "function" ]]; then
-    client_curl_is_function="true"
-  fi
   # The status path comes back through a file, not "$(...)": bash 5.2 can end
   # a script with a syntax error and exit code 2 when a signal trap runs while
   # a command substitution is parsed. No command substitution runs while this
@@ -817,12 +813,8 @@ client_run_request_run() {
   set +e
   rm -f "${client_request_pid_file}" 2>/dev/null || true
   CLIENT_REQUEST_PID_FILE="${client_request_pid_file}"
-  if [[ "${client_curl_is_function}" == "true" ]]; then
-    curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
-  else
-    /bin/sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; shift; exec curl "$@"' \
-      client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
-  fi
+  /bin/sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; shift; exec curl "$@"' \
+    client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
   rm -f "${client_request_pid_file}" 2>/dev/null || true
   CLIENT_REQUEST_PID_FILE=""
