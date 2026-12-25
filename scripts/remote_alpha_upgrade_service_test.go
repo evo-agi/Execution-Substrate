@@ -2244,3 +2244,22 @@ func isELF(t *testing.T, path string) bool {
 	}
 	return bytes.HasPrefix(data, []byte("\x7fELF\x02\x01"))
 }
+
+func TestAGSUpgradeRefusesABuildInfoVersionThatIsNotUTF8(t *testing.T) {
+	t.Parallel()
+
+	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	badVersion := string([]byte("go1.26.12\xff"))
+	modinfo := "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n" + agsPayloadSettings
+	h.payloadFile("ags", goBinaryWithBuildInfo(badVersion, modinfo))
+	before := h.tree()
+	for _, command := range []string{"check", "apply"} {
+		stdout, stderr, code := h.run(command, "--payload", h.payload, "--commit", agsUpgradeCommit)
+		report := h.report(stdout, stderr, code)
+		if code != 1 || strings.Contains(stdout+stderr, "Traceback") {
+			t.Fatalf("%s: exit %d, want a refusal without a traceback\nstdout %s\nstderr %s", command, code, stdout, stderr)
+		}
+		requireProblem(t, report, "the payload file ags: the Go build info is not readable")
+		requireSameTree(t, command+" with a build info version that is not UTF-8", before, h.tree())
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -1465,6 +1466,9 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	backupDir, summary := readSummary(t, h)
 	if summary["result"] != "applied" || summary["shape"] != "locked-http" {
 		t.Fatalf("summary result %v, shape %v", summary["result"], summary["shape"])
+	}
+	if problem, ok := summary["after_problem"]; ok || !reflect.DeepEqual(summary["after"], wantHostState("active", "active")) {
+		t.Fatalf("after a good apply the summary has the state %v and the problem %v", summary["after"], problem)
 	}
 	for _, name := range []string{"manifest.json", "created.json", "payload/es", "payload/es-runtime-support", "payload/esconfigcheck"} {
 		if _, err := os.Lstat(filepath.Join(backupDir, name)); err != nil {

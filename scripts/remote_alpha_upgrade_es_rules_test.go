@@ -660,20 +660,52 @@ func TestRemoteAlphaUpgradeESRulesBackupAndRestore(t *testing.T) {
 			}
 			entry[tc.field] = value + 4242
 			writeManifest(t, path, manifest)
-			stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
-			if code != 0 {
-				t.Fatalf("restore exited %d: %s", code, stderr)
-			}
-			var report struct {
-				Restored []struct {
-					Changed bool `json:"changed"`
-				} `json:"restored"`
-			}
-			if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+			beforeInfo, err := os.Stat(target)
+			if err != nil {
 				t.Fatal(err)
 			}
-			if len(report.Restored) != 1 || !report.Restored[0].Changed {
-				t.Fatalf("restore report %s, want one changed file", stdout)
+			stdout, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backupDir)
+			afterInfo, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if os.SameFile(beforeInfo, afterInfo) {
+				t.Fatalf("restore did not try to write %s: it is the same file afterwards", target)
+			}
+			if os.Geteuid() == 0 {
+				if code != 0 {
+					t.Fatalf("restore exited %d: %s", code, stderr)
+				}
+				var report struct {
+					Restored []struct {
+						Changed bool `json:"changed"`
+					} `json:"restored"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+					t.Fatal(err)
+				}
+				if len(report.Restored) != 1 || !report.Restored[0].Changed {
+					t.Fatalf("restore report %s, want one changed file", stdout)
+				}
+			} else {
+				t.Logf("refusal: %s", strings.TrimSpace(stderr))
+				if code != 1 {
+					t.Fatalf("restore exited %d, want 1: %s", code, stderr)
+				}
+				var report struct {
+					Restored []any `json:"restored"`
+					Failed   []struct {
+						Path  string `json:"path"`
+						Error string `json:"error"`
+					} `json:"failed"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+					t.Fatal(err)
+				}
+				if len(report.Restored) != 0 || len(report.Failed) != 1 || report.Failed[0].Path != target ||
+					!strings.Contains(report.Failed[0].Error, "does not match its backup after the restore") {
+					t.Fatalf("restore report %s, want the file failed after the write", stdout)
+				}
 			}
 			if got := mustRead(t, target); got != "same\n" {
 				t.Fatalf("restored file holds %q", got)
@@ -929,6 +961,122 @@ except m.Refusal as exc:
 	if errText != "healthcheck.env has no CA_CERT" {
 		t.Fatalf("refusal %q, want %q", errText, "healthcheck.env has no CA_CERT")
 	}
+}
+
+func TestRemoteAlphaUpgradeESRulesHostStateKeepsWhatItCouldRead(t *testing.T) {
+	t.Run("each read is reported when the other fails", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			WithoutServices map[string]any `json:"without_services"`
+			WithoutHealth   map[string]any `json:"without_health"`
+			WithoutBoth     map[string]any `json:"without_both"`
+		}](t, `
+def no_services():
+    raise m.Refusal("systemctl is-active did not finish")
+def no_health():
+    raise m.Refusal("healthcheck.env is missing")
+m.services_answer = no_services
+m.service_health = lambda: {"https://es/health": "ready"}
+without_services = m.host_state()
+m.services_answer = lambda: ({"es": "active"}, None)
+m.service_health = no_health
+without_health = m.host_state()
+m.services_answer = no_services
+m.service_health = no_health
+without_both = m.host_state()
+print(json.dumps({"without_services": without_services, "without_health": without_health, "without_both": without_both}))
+`)
+		withoutServices := got.WithoutServices
+		if len(withoutServices) != 2 || withoutServices["error"] != "services: systemctl is-active did not finish" {
+			t.Fatalf("host_state without services %v, want the health answers and the services error", withoutServices)
+		}
+		if _, ok := withoutServices["health"].(map[string]any); !ok {
+			t.Fatalf("host_state without services %v lost the health answers", withoutServices)
+		}
+		withoutHealth := got.WithoutHealth
+		if len(withoutHealth) != 2 || withoutHealth["error"] != "health: healthcheck.env is missing" {
+			t.Fatalf("host_state without health %v, want the services and the health error", withoutHealth)
+		}
+		if fmt.Sprint(withoutHealth["services"]) != "map[es:active]" {
+			t.Fatalf("host_state without health %v lost the services", withoutHealth)
+		}
+		withoutBoth := got.WithoutBoth
+		want := "services: systemctl is-active did not finish; health: healthcheck.env is missing"
+		if len(withoutBoth) != 1 || withoutBoth["error"] != want {
+			t.Fatalf("host_state without either %v, want only the error %q", withoutBoth, want)
+		}
+	})
+
+	t.Run("only an active Nomad is asked for its leader", func(t *testing.T) {
+		got := esRulesProbe[map[string]map[string]any](t, `
+def leader(addr):
+    raise m.Refusal("curl did not finish")
+m.nomad_leader_named = leader
+m.service_health = lambda: {}
+answer = {}
+for word in ("inactive", "active"):
+    m.services_answer = lambda: ({"nomad": word}, None)
+    answer[word] = m.host_state()
+print(json.dumps(answer))
+`)
+		if state := got["inactive"]; len(state) != 2 {
+			t.Fatalf("host_state with a stopped Nomad %v, want only the services and the health answers", state)
+		}
+		if state := got["active"]; len(state) != 3 || state["error"] != "nomad: curl did not finish" {
+			t.Fatalf("host_state with a Nomad that can't be asked %v, want that error beside the rest", state)
+		}
+	})
+
+	t.Run("a failed wait keeps readable state and its error", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			OK    bool           `json:"ok"`
+			State map[string]any `json:"state"`
+			Calls int            `json:"calls"`
+		}](t, `
+calls = []
+def health():
+    calls.append(1)
+    if len(calls) == 1:
+        raise m.Refusal("health read failed")
+    return {"https://es/health": "ready"}
+m.service_health = health
+m.services_answer = lambda: ({"es": "active"}, None)
+m.wait_for = lambda predicate, seconds, step=2: predicate()
+ok, state = m.health_after_restore()
+print(json.dumps({"ok": ok, "state": state, "calls": len(calls)}))
+`)
+		if got.OK || got.Calls != 2 {
+			t.Fatalf("health_after_restore after a failed wait returned %v", got)
+		}
+		state := got.State
+		if fmt.Sprint(state["services"]) != "map[es:active]" {
+			t.Fatalf("health_after_restore state %v lost the services", state)
+		}
+		if _, ok := state["health"].(map[string]any); !ok {
+			t.Fatalf("health_after_restore state %v lost the health answers", state)
+		}
+		if state["error"] != "health: health read failed" {
+			t.Fatalf("health_after_restore error %v, want the wait error", state["error"])
+		}
+	})
+
+	t.Run("a failed wait does not hide what the last look could not read", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			OK    bool           `json:"ok"`
+			State map[string]any `json:"state"`
+		}](t, `
+def health():
+    raise m.Refusal("healthcheck.env is missing")
+m.service_health = health
+m.services_answer = lambda: ({"es": "active"}, "systemctl is-active answered for 1 of 9 services")
+m.wait_for = lambda predicate, seconds, step=2: predicate()
+ok, state = m.health_after_restore()
+print(json.dumps({"ok": ok, "state": state}))
+`)
+		want := "services: systemctl is-active answered for 1 of 9 services; health: healthcheck.env is missing"
+		if got.OK || got.State["error"] != want {
+			t.Fatalf("health_after_restore after a failed wait returned %v, want the last look's error %q", got, want)
+		}
+	})
 }
 
 func TestRemoteAlphaUpgradeESRulesPayloadMustBeRootsAndUntampered(t *testing.T) {
@@ -1314,8 +1462,8 @@ except m.Refusal as exc:
     manifest_error = str(exc)
 os.mkdir("host")
 m.HOST_ROOT = os.path.abspath("host")
-removed = m.remove_created([m.NOMAD_TLS_DIR])
-print(json.dumps({"manifest_error": manifest_error, "removed": removed}))
+answer = m.remove_created([m.NOMAD_TLS_DIR])
+print(json.dumps({"manifest_error": manifest_error, "removed": answer["removed"], "failed": answer["failed"]}))
 `)
 	errText := fmt.Sprint(got["manifest_error"])
 	t.Logf("refusal: %s", errText)
@@ -1324,6 +1472,9 @@ print(json.dumps({"manifest_error": manifest_error, "removed": removed}))
 	}
 	if fmt.Sprint(got["removed"]) != "[]" {
 		t.Fatalf("remove_created of an absent path returned %v", got["removed"])
+	}
+	if fmt.Sprint(got["failed"]) != "[]" {
+		t.Fatalf("remove_created of an absent path failed %v", got["failed"])
 	}
 }
 
@@ -1783,7 +1934,7 @@ m.take_user_identity_lock = lambda: None
 m.load_backup = lambda d: {"files": []}
 m.refuse_split_trust = lambda manifest, d: None
 m.restore_host = lambda d, log: {"restored": [], "absent_at_backup": []}
-m.health_after_restore = lambda: (False, {"services": {}, "health": {}})
+m.health_after_restore = lambda: (False, {"services": {name: "active" for name in m.SERVICES}, "health": {}})
 m.say = lambda *a, **k: messages.append(str(a[0]))
 code = m.main(["--host-root", sys.argv[2], "rollback", "--backup-dir", sys.argv[3]])
 print(json.dumps({"code": code, "messages": messages}))
@@ -2864,11 +3015,14 @@ os.makedirs(os.path.dirname(path))
 with open(path, "w") as handle:
     handle.write("x")
 m.HOST_ROOT = root
-removed = m.remove_created([m.NOMAD_TLS_DIR])
-print(json.dumps({"removed": removed, "exists": os.path.exists(path)}))
+answer = m.remove_created([m.NOMAD_TLS_DIR])
+print(json.dumps({"removed": answer["removed"], "failed": answer["failed"], "exists": os.path.exists(path)}))
 `)
 		if fmt.Sprint(got["removed"]) != "[/etc/nomad.d/tls]" {
 			t.Fatalf("remove_created returned %v", got["removed"])
+		}
+		if fmt.Sprint(got["failed"]) != "[]" {
+			t.Fatalf("remove_created failed %v", got["failed"])
 		}
 		if exists, ok := got["exists"].(bool); !ok || exists {
 			t.Fatalf("remove_created left the file: %v", got["exists"])
