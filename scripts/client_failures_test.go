@@ -1382,7 +1382,9 @@ func wantNoLeftoverTempFiles(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "tmp.") || strings.HasPrefix(entry.Name(), "client-run-request-status.") {
+		if strings.HasPrefix(entry.Name(), "tmp.") ||
+			strings.HasPrefix(entry.Name(), "client-run-request-status.") ||
+			strings.HasPrefix(entry.Name(), "execution-substrate-client.") {
 			t.Errorf("left temporary file %s", entry.Name())
 		}
 	}

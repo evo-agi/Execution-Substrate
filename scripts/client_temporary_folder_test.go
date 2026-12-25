@@ -1,10 +1,12 @@
 package scripts_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -331,6 +333,141 @@ func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
 				t.Fatalf("%s requests\n  %s\nwant\n  %s\n%s", tc.script, got, tc.wantCalls, readTestFile(t, outputPath))
 			}
 			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+// The cleanup only removes this run's own temporary folder, not a folder
+// another program or an earlier process left under a similar name.
+func TestClientScriptsKeepForeignTemporaryFolders(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{name: "normal_end"},
+		{name: "SIGTERM", signal: syscall.SIGTERM},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			wrapper := "mkdir \"$TMPDIR/tmp.$$.other\"\n" +
+				"mkdir \"$TMPDIR/execution-substrate-client.$(( $$ + 1 )).other\"\n" +
+				"printf 'keep\\n' > \"$TMPDIR/tmp.$$.other/file\"\n" +
+				"printf 'keep\\n' > \"$TMPDIR/execution-substrate-client.$(( $$ + 1 )).other/file\"\n" +
+				"exec bash \"$1\"\n"
+			extra := map[string]string{
+				"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			}
+			waitMarker := filepath.Join(ws.dir, "submit-waiting")
+			if tc.signal != 0 {
+				extra["STUB_SUBMIT_WAIT_MARKER"] = waitMarker
+			}
+			outputPath := filepath.Join(ws.dir, "helper-output.txt")
+			outputFile, err := os.Create(outputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outputFile.Close()
+			const limit = 60 * time.Second
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "-c", wrapper, "foreign-folders", repoPath("scripts/40_submit.sh"))
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(extra)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error {
+				return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			cmd.WaitDelay = limit
+			cmd.Stdout = outputFile
+			cmd.Stderr = outputFile
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pgid := cmd.Process.Pid
+			defer func() {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}()
+			done := make(chan error, 1)
+			go func() {
+				done <- cmd.Wait()
+			}()
+			var waitErr error
+			if tc.signal != 0 {
+				deadline := time.Now().Add(limit)
+				for {
+					if _, err := os.Stat(waitMarker); err == nil {
+						break
+					} else if !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("submit ended before its request waited: %v\n%s", err, readTestFile(t, outputPath))
+					default:
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("submit did not reach its request within %s", limit)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if err := syscall.Kill(cmd.Process.Pid, tc.signal); err != nil {
+					t.Fatal(err)
+				}
+				timer := time.NewTimer(limit)
+				select {
+				case waitErr = <-done:
+					timer.Stop()
+				case <-timer.C:
+					t.Fatalf("submit did not end within %s after %s", limit, tc.signal)
+				}
+				exitErr, ok := waitErr.(*exec.ExitError)
+				if !ok {
+					t.Fatalf("submit ended without a signal: %v", waitErr)
+				}
+				status, ok := exitErr.Sys().(syscall.WaitStatus)
+				if !ok || !status.Signaled() || status.Signal() != tc.signal {
+					t.Fatalf("submit ended with %v, want signal %s", status, tc.signal)
+				}
+			} else {
+				timer := time.NewTimer(limit)
+				select {
+				case waitErr = <-done:
+					timer.Stop()
+				case <-timer.C:
+					t.Fatalf("submit did not end within %s", limit)
+				}
+				if waitErr != nil {
+					t.Fatalf("submit ended with %v:\n%s", waitErr, readTestFile(t, outputPath))
+				}
+			}
+			pid := cmd.Process.Pid
+			foreign := []string{
+				filepath.Join(ws.dir, "tmp."+strconv.Itoa(pid)+".other"),
+				filepath.Join(ws.dir, "execution-substrate-client."+strconv.Itoa(pid+1)+".other"),
+			}
+			for _, folder := range foreign {
+				body, err := os.ReadFile(filepath.Join(folder, "file"))
+				if err != nil {
+					t.Fatalf("foreign folder is gone: %v", err)
+				}
+				if string(body) != "keep\n" {
+					t.Errorf("foreign folder file %s holds %q, want keep", folder, body)
+				}
+			}
+			entries, err := os.ReadDir(ws.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ownPrefix := "execution-substrate-client." + strconv.Itoa(pid) + "."
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ownPrefix) {
+					t.Errorf("left this run's temporary folder %s", entry.Name())
+				}
+			}
 		})
 	}
 }

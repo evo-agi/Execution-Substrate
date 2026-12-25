@@ -890,7 +890,7 @@ client_ensure_temporary_folder() {
   if [[ -n "${CLIENT_TEMPORARY_FOLDER:-}" ]]; then
     return 0
   fi
-  if ! created="$(client_subshell_prepare; mktemp -d "${TMPDIR:-/tmp}/tmp.$$.XXXXXXXXXX" 2>/dev/null)"; then
+  if ! created="$(client_subshell_prepare; mktemp -d "${TMPDIR:-/tmp}/execution-substrate-client.$$.XXXXXXXXXX" 2>/dev/null)"; then
     return 1
   fi
   CLIENT_TEMPORARY_FOLDER="${created}"
@@ -905,7 +905,7 @@ client_remove_temporary_folder() {
     rm -rf -- "${CLIENT_TEMPORARY_FOLDER}" 2>/dev/null || true
     CLIENT_TEMPORARY_FOLDER=""
   fi
-  rm -rf -- "${TMPDIR:-/tmp}/tmp.$$".* 2>/dev/null || true
+  rm -rf -- "${TMPDIR:-/tmp}/execution-substrate-client.$$".* 2>/dev/null || true
   return 0
 }
 
