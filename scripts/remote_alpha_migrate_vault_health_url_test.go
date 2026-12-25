@@ -229,7 +229,7 @@ func TestRemoteAlphaVaultServiceUserMigrationRefusesAVaultAddressThatIsNotAPlain
 				t.Fatalf("apply passed: %+v", summary)
 			}
 			if result := nestedMap(t, summary, "result"); result["status"] != "preflight_blocked" || result["ok"] != false ||
-				result["summary"] != "preflight checks were rerun and are not ready for apply" {
+				result["summary"] != "preflight checks were rerun and are not ready for apply; do what the blockers in "+run.preflightPath+" say, then run check-only again" {
 				t.Fatalf("apply without a preflight: result %+v", result)
 			}
 			run.requireNothingChanged(t, summary)
