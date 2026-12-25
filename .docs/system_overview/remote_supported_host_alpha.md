@@ -8584,6 +8584,17 @@ binaries of the three services have to be in place, without a restart, before
 `rolled_back_unhealthy`, because the new binaries refuse the configs that it
 puts back: put the old binaries back and restart the services.
 
+After a lost or stolen unseal key, `scripts/vault_setup.sh init` makes a new
+store with new keys. AGS and EGS then name keys that it does not have. They
+cannot sign, and once they are restarted, they do not start, and neither does
+ES. For such a host `check` and `apply` have the option `--new-store`: they
+then take a key in use that is not among the keys of the store, and services
+that do not run or do not answer as ready. All else is as without it. ES no
+longer accepts what the earlier keys sign, also when somebody has a copy of
+them. A rollback puts back configs that work only with the earlier store, and
+`check` says so. When neither service signs with a key of another store,
+`--new-store` is refused.
+
 Scripts:
 
 - public: `scripts/remote_alpha_rotate_signing_keys.sh`, which checks the
@@ -8610,7 +8621,7 @@ does it run the helper by that physical path. The helper checks the whole
 These checks are the ES upgrade wrapper's word for word (ES PR #63), and a
 test holds the two together once that wrapper carries them:
 
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh check` reads only. It
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only. It
   prints a JSON report (schema
   `execution-substrate.remote-alpha.signing-key-rotation.v1`) with each
   config's SHA-256, owner and mode, the current AGS and EGS keys and the
@@ -8618,7 +8629,7 @@ test holds the two together once that wrapper carries them:
   index and how many records it holds, the state of the `ars`, `egs`, `ags`
   and `es` units and their answers, every change `apply` would make, and the
   problems, and exits 1 with nothing changed when there is one.
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply` runs the same
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply [--new-store]` runs the same
   checks, then the steps below.
 - `sudo scripts/remote_alpha_rotate_signing_keys.sh rollback --backup-dir <dir>`
   puts a backup back.
@@ -8662,16 +8673,20 @@ not do.
   `TemporaryFileSystem=` and the like) can show its service another file
   under the same name, and that service would keep the retired key while
   the rotation said `rotated`. Mounts that show the same file, as
-  `ProtectSystem=` or `ReadOnlyPaths=` make, pass;
+  `ProtectSystem=` or `ReadOnlyPaths=` make, pass. With `--new-store` this is
+  asked only of the units that run;
 - AGS's or EGS's `signer` is not exactly an Ed25519 key with its four
   fields, or AGS and EGS share a key;
 - `/etc/execution-substrate/secret-store/ags.json` or `egs.json`, where
   `configure` writes the way to the store and the service's signing keys, is
-  not such a file of root's that nobody else can write, names a key that is
-  not finished, or has another `secret_store` than the service's config;
-- AGS or EGS signs with a key that is not in that file, or with the last one
-  there: there is no newer key to move to, and `check` names the command that
-  makes one. After a rotation `check` says so for both services;
+  not such a file of root's that nobody else can write, or names a key that is
+  not finished;
+- AGS or EGS signs with a key that is not in that file, and `--new-store` is
+  not given;
+- AGS or EGS signs with a key that is in that file, and the file has another
+  name for it or another `secret_store` than the service's config, or it is the
+  last key there: there is no newer key to move to, and `check` names the
+  command that makes one. After a rotation `check` says so for both services;
 - EGS revokes the key ID that AGS would get;
 - ES's `verification` does not have exactly its four entries,
   `verification.trust_model` is not exactly EGS's algorithm, key ID and
@@ -8694,7 +8709,7 @@ not do.
   a rollback started in a backup folder and recorded no end, the last result
   recorded in a backup folder is `rollback_failed`, or a temporary file of
   the rotation is left next to a config or the index (see below);
-- the four units are not active, ARS and EGS do not accept connections on
+- without `--new-store`, the four units are not active, ARS and EGS do not accept connections on
   the address their configs name, or, with the operator certificate of
   `/etc/execution-substrate/healthcheck.env`, ES's `/health` and AGS's
   `/health` do not both answer as ready (HTTP 200 with `"status":
@@ -8733,7 +8748,9 @@ records again after the restarts (step 8).
    again only into an index without its old record. The blobs stay where
    they are;
 6. restarts `ars` and waits for it to accept connections, restarts `egs`
-   and waits for it the same way, then restarts `ags` and `es`. Each is a
+   and waits for it the same way, then restarts `ags` and `es`. A
+   `systemctl reset-failed` before each lets systemd start a unit that failed
+   too often before. Each is a
    restart, not a start: a start does nothing to a unit that something else
    started after step 4, and such a process may have read its files before
    they were written; ARS would then keep the retired records in memory and
@@ -8864,7 +8881,8 @@ section 8, "Trust floor"), so the old lists go back under a revision ES has
 not seen. A config that holds what a rollback wrote counts as the one the
 rotation replaced.
 
-The old keys stay in the store, so a rollback can sign with them.
+The old keys stay in the store, so a rollback can sign with them. After
+`--new-store` they are only in the earlier store.
 
 After the rotation ES refuses evidence sealed with the old AGS key. The
 rotation does not re-sign it: anyone could seal evidence with a known key,

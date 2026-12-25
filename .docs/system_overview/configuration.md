@@ -331,6 +331,7 @@ until then this section describes current behavior.
 - AGS validates each allowed SPIFFE path prefix at startup with the same rule as ARS and ES (see the ES section below and `contracts.md` section 3A)
 - `signer.public_key_hex` must be the public key ES verifies with, and `signer.key_id` the signer key ID EGS allows
 - AGS starts only once the store has signed with the key and the signature verifies under `signer.public_key_hex`
+- AGS waits for a signature at most `secret_store.timeout_seconds`, or four fifths of what `http.write_timeout_seconds` leaves for the request if that is shorter, so its caller gets an answer also when the store says nothing
 - the signer key must be this host's own: AGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - the caller allowlist is deployment-configured rather than hard-coded in AGS; section "Callers the repository's configs allow" below lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
@@ -375,6 +376,7 @@ AGS no longer exposes a legacy-signing compatibility control. The current publis
 
 - `signer.algorithm` must be `ed25519`
 - EGS starts only once the store has signed with the key and the signature verifies under `signer.public_key_hex`
+- EGS waits for a signature at most `secret_store.timeout_seconds`, or four fifths of what `http.write_timeout_seconds` leaves for the request if that is shorter, so its caller gets an answer also when the store says nothing
 - the signer key must be this host's own: EGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - `publication.update_revision` must be greater than `0` and at most
   2^53-1 (9007199254740991). EGS signs it as the `sequence` of its v2 trust
@@ -492,7 +494,8 @@ only while nobody else can use those keys.
   Remote Alpha box to their newest keys in the store and points EGS and ES at
   them, with a backup and a rollback (`remote_supported_host_alpha.md`,
   "Remote Signing Key Rotation"). It also moves a host whose private keys are
-  still in `ags.json` and `egs.json` to the store.
+  still in `ags.json` and `egs.json` to the store, and with `--new-store` a
+  host whose store is a new one with other keys.
 - Changing a host's keys makes ES refuse evidence sealed with the old AGS key,
   so artifacts published before the change must be published again from
   their sources through AGS, into an ARS index that does not hold their old

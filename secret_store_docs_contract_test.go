@@ -153,6 +153,8 @@ var secretStoreRules = []string{
 	"- There is no other source. A service never falls back to a file, an environment variable or a built-in key. That is why this contract has no setting that turns the store off.",
 	"- A service keeps what it read in memory and does not read it again. A changed secret needs a restart of the service.",
 	"- Each signature asks the store. While the store is unavailable, what needs a signature fails, and what does not goes on.",
+	"- A caller gets that answer also when the store says nothing. A service waits for a signature only as long as it can still answer: four fifths of the time that `http.write_timeout_seconds` leaves for the request, also when `timeout_seconds` is longer.",
+	"- `GET /health` of AGS and EGS has the signer check its key, but not for each request. All requests share one check at a time, and what it found is given out until a second after it ended. So health requests cannot fill the store with work, and an answer can be that much behind the store.",
 	"- The service logs each request to the store like every other outgoing request ([observability](observability.md)), with the name of the secret or key and without any value.",
 	"| auth method `cert/` | one role for each service, named after `role`. It trusts the CA of that service's login certificate |",
 	"| the tokens of each role | batch tokens that live 60 seconds at most, without Vault's policy `default`, and taken only from the host of the service |",
@@ -179,7 +181,7 @@ var secretStoreRules = []string{
 	"| a private key: root and that service's group. The rest: everyone |",
 	"- **`check` tries, and `configure` compares.** `check` has no root token. It sees what a service can do of the things that it tries, and not every right that the service has. Only `configure` compares all roles, policies and engines with what the script makes.",
 	"- **One unseal key.** `init` shows it once, at the operator's terminal, and goes on only when it has been typed back. If the operator stops before that, or the terminal is lost, the host gets back the Vault it had. The key is not printed to the output, logged, written to a file or put on a command line, and it is asked for at a terminal only.",
-	"Without it, everything in that Vault is lost: the services then need new signing keys from a new `init`.",
+	"Without it, everything in that Vault is lost: the services then need new signing keys from a new `init`, and the key rotation moves them there with `--new-store`.",
 	"- **No root token is kept.** `configure` has Vault make one from the unseal key. At its end it revokes that token, and at its start every other token that Vault has stored. When new ones have come since then, it says so and fails.",
 	"- **What the script does not know is a fault.** When Vault holds a login method, an engine, a role, a policy, a signing key or an audit log that the script does not make, `configure` names it, leaves it alone and fails. It also fails when it cannot read one of Vault's lists to the end.",
 	"- **Vault's own policies give nothing.** Vault makes `default` and `default-ceiling` itself, and no service has them. `configure` takes all rights from them, because a token that somebody left behind can have one, and Vault does not list every token.",
@@ -203,8 +205,8 @@ var secretStoreRules = []string{
 	"- **Old settings take no key away.** When Vault lets a service sign with a key that its settings do not name, the settings are an old copy or those of another Vault, or somebody changed Vault. `configure` says so and stops, also when Vault no longer has that key, and the service goes on signing. When somebody has also changed the service's policy so that it does not name the key, `configure` fails because it does not know the key, and the service may sign only with the keys of the old settings then. The key stays, with one exception: old settings that note this key as unfinished, and a policy that is exactly the one for them, look like a run that was cut off.",
 	"- **Settings.** `<service>.json` in the second folder holds the group `secret_store` for the service's configuration, and the names and public keys of its signing keys. It holds nothing secret, and no service reads it.",
 	"- **The settings are the record of the signing keys.** `configure` stops when Vault no longer has a key that they name, or has another one under its name, and it does not take over a key that they do not name. When the file is missing or damaged, it takes the keys that Vault has, and says that somebody has to compare their public keys.",
-	"- **After a stolen unseal key only a new Vault helps.** Whoever had the key may have a copy of the signing keys. They may also have a batch token that they made for themselves: Vault stores no such token, so `configure` cannot list or revoke it. `init` makes a new Vault with new signing keys. A secret that ES reads has to be replaced where it was made.",
-	"- **An earlier Vault** on the host is stopped, and neither its data nor its configuration is deleted.",
+	"- **After a stolen unseal key only a new Vault helps.** Whoever had the key may have a copy of the signing keys. They may also have a batch token that they made for themselves: Vault stores no such token, so `configure` cannot list or revoke it. `init` makes a new Vault with new signing keys. AGS and EGS still name the old ones then, and cannot sign. `apply --new-store` of the key rotation ([Remote Signing Key Rotation](remote_supported_host_alpha.md#remote-signing-key-rotation)) moves them to the new keys, and ES no longer accepts what the old ones sign. A secret that ES reads has to be replaced where it was made.",
+	"- **An earlier Vault** on the host is stopped, and neither its data nor its configuration is deleted. A service that signs through it cannot sign any more, and does not start.",
 	"- **Runs lose their Vault.** An ES whose `es.json` has the setting `workload_vault_auth` gives its runs a login for the earlier Vault. The new one has no login method, role or secret for runs, and no run can reach `127.0.0.1` of the host. So a run of such an ES that reads a secret from Vault fails. This is also true for an older ES that the rollback of an upgrade brings back later: it starts and answers as ready, and only those runs fail.",
 	"- **Two Vaults, two sets of scripts.** The older scripts for the Vault of Remote Alpha",
 	"are for that Vault and must not be used on this one.",
@@ -239,8 +241,21 @@ func TestSecretStoreDocsMatchTheCode(t *testing.T) {
 	assertContainsAll(t, ".docs/system_overview/contracts.md", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
 		"## 3C. Secret Store Contract `Bounded slice rule` The services reach the secrets that they do not keep themselves through one interface, `internal/secretstore`: read a secret by its name, and have a message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that.",
 		"The contract is on its own page, [secret store](secret_store.md)",
-		"The secret store contract (section 3C) replaces that: the keys move into a store that signs. AGS and EGS do not use it yet.",
+		"- The signing keys of AGS and EGS are in the secret store (section 3C), which signs with them. A configuration file names a key and has its public half.",
+		"- AGS has the evidence signed before it uploads anything, so a publish without a signature leaves nothing in ARS. When the secret store (section 3C) is not available or does not answer in time, AGS answers `503` with code `secret_store_unavailable`, and the same request can work once the store is available. When the store refuses, or its signature does not verify under the public key in AGS's configuration, AGS answers `500` with code `publish_failed`, and another try works only after the operator has put that right. Neither message says anything else about the store. For the operator, AGS logs one JSON event `signing_failure` with the reason",
+		"- On both routes EGS answers without a trust model when it gets no signature: `503` when the secret store (section 3C) is not available or does not answer in time, and `500` when the store refuses or its signature does not verify under the public key in EGS's configuration. The JSON body has one field, `error`, which says whether another try can work and nothing else about the store. EGS logs the reason as one JSON event `signing_failure`",
+		"ES takes neither for a trust model.",
 	)
+	for _, page := range []string{secretStoreDoc, ".docs/system_overview/contracts.md", ".docs/system_overview/configuration.md",
+		".runbooks/system/Governed Execution ES Secret Store Setup.md"} {
+		assertContainsNone(t, page, compactText(mustRead(t, page)),
+			"Private signer keys are held inline", "AGS and EGS do not use it yet", "No service uses this Vault yet",
+			"AGS and EGS still sign with the keys in their configuration files")
+	}
+	for _, service := range []string{"AGS", "EGS"} {
+		assertContainsAll(t, ".docs/system_overview/configuration.md", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
+			"- "+service+" waits for a signature at most `secret_store.timeout_seconds`, or four fifths of what `http.write_timeout_seconds` leaves for the request if that is shorter, so its caller gets an answer also when the store says nothing")
+	}
 	assertContainsAll(t, secretStoreDoc, text,
 		"A secret is text of 1 byte to 64 KiB. A message to sign is 1 byte to 4 KiB.",
 	)
@@ -304,6 +319,7 @@ func TestSecretStoreDocsMatchTheCode(t *testing.T) {
 const (
 	vaultSetupScript  = "scripts/internal/vault_setup.py"
 	vaultSetupRunbook = ".runbooks/system/Governed Execution ES Secret Store Setup.md"
+	rotationWrapper   = "scripts/remote_alpha_rotate_signing_keys.sh"
 )
 
 // The contract and the runbook name the actions, places and limits that the
@@ -434,11 +450,41 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"The reset helper and the workload-auth bootstrap must not be used on it.",
 		"a run of that ES that reads a secret from Vault fails, while the ES answers as ready. The runbook [Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md), \"Rolling ES back\", says how to find out before a rollback and what the ways out are.")
 	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
-		"It does what step 8 does, and then makes one more key for each service that you name. `/etc/execution-substrate/secret-store/ags.json` and `egs.json` name the new keys last, with their public keys. Nothing else is different yet: AGS and EGS sign with the keys that their configurations name. Repeat it only if you want yet another key. A new key locks nobody out: whoever can log in as AGS or EGS, or has the unseal key, can sign with the new key too. Do step 10 or 11 for that. After a run that failed, was stopped or was cut off, look at `ags.json` and `egs.json` first, because the new key may be there already. Step 8 puts right what such a run left behind.",
+		"It does what step 8 does, and then makes one more key for each service that you name. `/etc/execution-substrate/secret-store/ags.json` and `egs.json` name the new keys last, with their public keys. Nothing else is different yet: AGS and EGS sign with the keys that their configurations name. Step 13 is the second half. Repeat it only if you want yet another key. A new key locks nobody out: whoever can log in as AGS or EGS, or has the unseal key, can sign with the new key too. Do step 10 or 11 for that. After a run that failed, was stopped or was cut off, look at `ags.json` and `egs.json` first, because the new key may be there already. Step 8 puts right what such a run left behind.",
 		"If it is a signing key, the settings file of its service can also be an old copy: see the line `<file> does not name <key>, …`.",
 		"| the next lines name what Vault holds that this script did not make. Find out who made it. When it is gone, do step 12 again |",
 		"| find out who made it, as in the lines above. Then do step 8, which deletes the key, and step 12 again |",
-		"| the service goes on signing. Put the newest file of this Vault back, for example from a backup, and do step 8. If you do not have it, remove the file with `sudo rm <file>` and do step 8: it writes the file again with every key that Vault has for the service. A key that Vault no longer has is lost, and a service that signs with it needs the next one: step 12. Compare their public keys with those that the readers of its signatures trust, as the script says. If nobody put an old file there, somebody changed Vault: look in the audit log (Notes) |")
+		"| the service goes on signing. Put the newest file of this Vault back, for example from a backup, and do step 8. If you do not have it, remove the file with `sudo rm <file>` and do step 8: it writes the file again with every key that Vault has for the service. A key that Vault no longer has is lost, and a service that signs with it needs the next one: step 12, and step 13 with `--new-store`. Compare their public keys with those that the readers of its signatures trust, as the script says. If nobody put an old file there, somebody changed Vault: look in the audit log (Notes) |")
+	// What a new, an earlier or a sealed Vault means for services that sign
+	// through it, and the way out.
+	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
+		"- **AGS and EGS sign through this Vault, once step 13 has moved them to its keys.** While it is sealed or stopped, they cannot sign: AGS publishes nothing, ES admits no run, and AGS, EGS and ES do not start.",
+		"If AGS and EGS sign through it, they cannot sign from step 4 until step 13 has moved them to the new Vault.",
+		"If AGS and EGS signed through the Vault from before, their configurations name keys that the new one does not have. Do not restart them, because they would not start. Do steps 5 and 6, and then step 13 with `--new-store`.",
+		"AGS and EGS that sign through this Vault did not start while it was sealed, and ES does not start without EGS. Start them now:",
+		"sudo systemctl restart egs ags && sleep 5 && sudo systemctl restart es && sleep 5 && systemctl is-active egs ags es",
+		"When only Vault was restarted, as in step 5, leave this out: a service that runs signs again as soon as Vault is open.",
+		"When step 13 with `--new-store` is still to be done, do that instead: it restarts them.",
+		"If AGS and EGS already sign through the new Vault, only a Vault that this script made can take its place, and they need step 13 afterwards.",
+		"If AGS and EGS had moved to the keys of the Vault that you leave, do step 12 and then step 13 with `--new-store`. EGS has the earlier AGS key on its list of revoked ones, so it takes a new key.",
+		"So make a new Vault: step 4. It makes new signing keys. Then do steps 5 and 6, and step 13 with `--new-store`. From then on ES accepts nothing that the old keys sign, and what AGS signed before has to be published again.",
+		"This writes the newest keys of `ags.json` and `egs.json` into the configurations of AGS, EGS and ES, revokes the AGS key that was in use, empties ARS's index and restarts the four services. What AGS signed before has to be published again.",
+		"ROTATE='<path of that checkout on the host>/"+rotationWrapper+"'",
+		"\"sudo '$ROTATE' check $NEW_STORE\"", "'$ROTATE' apply $NEW_STORE\"", "The rotation goes on when the connection is lost.",
+		"**When to use `--new-store`.** After a new Vault (step 4), or after going back to an earlier one (step 9), AGS and EGS name keys that the Vault does not have.",
+		"Then `check` says that a service `signs with <key>, which is not among the keys in <file>`. If you made or changed the Vault yourself, set `NEW_STORE='--new-store'` and run both commands again. The services may be down by then.",
+		"If you did not, somebody else changed the file or Vault: look in the audit log (Notes) first.",
+		"It also says what else a host needs whose AGS and EGS still have their keys in their configuration files.",
+		"It runs from an Execution-Substrate checkout of the merged commit on the host, which only root can change:",
+		"The entries under `changes` say what will happen. An agent can run both commands of this step, because no key is shown or asked for.",
+		"Then wait a minute and run the last command again: it shows what the rotation said. Expect `\"result\": \"rotated\"`. With any other result it has put the configurations back, or says what it could not put back.",
+		"| `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, \"When to use `--new-store`\" |",
+		"After step 13 this way is closed, because they could not sign any more.",
+		"The services then need new signing keys from a new `init` (step 4), and step 13 with `--new-store` moves them there. Do both before that restart, at a time that suits you: until then the services work.",
+	)
+	rotation := mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py")
+	assertContainsAll(t, "scripts/internal/remote_alpha_rotate_signing_keys.py", rotation, `add_argument("--new-store"`, "with --new-store\"", ", which is not among the keys in {path}. ")
+	assertContainsAll(t, vaultSetupScript, script, "`"+rotationWrapper+" apply --new-store`")
 	// The commands between these two are run by the script's own tests.
 	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
 		"### If others could write to Vault's files Whoever could write to one of these files may have it open still, and nothing shows that. So Vault gets new files with the same content, and the old ones stay beside them. The line that `check` printed names the data folder, `data-<time>`. Put this time in here, five times. Keep the `chmod 700`: without it others can open the new files too, while they are made.",
@@ -451,7 +497,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"- **Runs that read secrets from that Vault fail from then on.** Find out in step 3 whether the host has such runs. An older ES can bring them back later: read \"Rolling ES back\" below before you roll an ES upgrade back.",
 		"So after step 4 every run that reads a secret from Vault fails, and all others work as before. If you need runs that read secrets, stop here.",
 		"## Rolling ES back The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that its runs can no longer read a secret from Vault.",
-		"- As long as no service uses the new Vault, bring the Vault from before back too: step 9, then open it with its own unseal key.",
+		"- As long as AGS and EGS do not sign through the new Vault, bring the Vault from before back too: step 9, then open it with its own unseal key.",
 		"ssh \"$BOX_SSH\" \"sudo rm "+field("services_dir")+"/<service>.pem\"",
 	)
 	assertContainsAll(t, ".docs/system_overview/boundaries.md", mustRead(t, ".docs/system_overview/boundaries.md"),

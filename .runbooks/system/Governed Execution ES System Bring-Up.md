@@ -83,7 +83,7 @@ The current bounded system still assumes:
 
 - ES startup config includes `runtime_config.workload_zone_vault_config_ref.digest`
 - ARS already contains the workload-zone Vault JSON blob referenced by that digest
-- AGS and EGS sign with this host's own keys, which are in its Vault and made there by `scripts/vault_setup.sh`; both refuse to start while Vault is sealed or cannot be reached. AGS, EGS and ES refuse the keys of the example templates
+- AGS and EGS sign with this host's own keys, which are in a Vault and made there (step 1); both refuse to start while that Vault is sealed or cannot be reached. AGS, EGS and ES refuse the keys of the example templates
 - EGS TrustModel `allowed_signers` includes the AGS signer key ID
 - ES verification keys match EGS and AGS signing keys
 - ES `workload_vault_auth.default_mode` is `vault_identity_jwt`
@@ -111,11 +111,21 @@ export ES_CONFIG="/abs/path/es.json"
 export NOMAD_CONFIG="/abs/path/nomad.hcl"
 ```
 
-Build these from the current validators and the configuration matrix in [configuration.md](../../.docs/system_overview/configuration.md). Example templates live under [.examples/config](../../.examples/config), but they are templates only: their signing keys are keys the services refuse. Give this host its own AGS and EGS keys: set up its secret store as [Governed Execution ES Secret Store Setup](<Governed Execution ES Secret Store Setup.md>) says, with the users that will run AGS and EGS in its step 3. The launchers of step 4 run both as you. That makes the keys inside Vault, where they stay. Then print the `signer` and `secret_store` objects of `ags.json` and `egs.json`, and put them there:
+Build these from the current validators and the configuration matrix in [configuration.md](../../.docs/system_overview/configuration.md). Example templates live under [.examples/config](../../.examples/config), but they are templates only: their signing keys are keys the services refuse. Give this host its own AGS and EGS keys, which a Vault makes and keeps. The launchers of step 4 run all services as you, so start the small Vault that the supported-local proof uses. It needs `vault` on your `PATH` and a free port, and listens on `127.0.0.1` only:
+
+```bash
+export STORE_DIR="/abs/path/store"
+mkdir -m 0700 "$STORE_DIR"
+python3 -I scripts/internal/supported_local_secret_store.py "$STORE_DIR" 8206
+```
+
+Expect lines that say what was made, and exit status 0. This Vault keeps its keys in memory only. When it stops, for example at a restart of the host, they are gone. Then stop the stack, delete `$STORE_DIR`, do this step again, start ARS with an empty index (`{}`), and publish again what you need. A host that is to keep its keys needs a user of its own for each service, and the Vault of [Governed Execution ES Secret Store Setup](<Governed Execution ES Secret Store Setup.md>), whose files are in `/etc/execution-substrate/secret-store/`.
+
+Then print the `signer` and `secret_store` objects of `ags.json` and `egs.json`, and put them there:
 
 ```bash
 for service in ags egs; do
-  python3 -I - "$service" "/etc/execution-substrate/secret-store/$service.json" <<'PY'
+  python3 -I - "$service" "$STORE_DIR/secret-store/$service.json" <<'PY'
 import hashlib, json, sys
 
 service, path = sys.argv[1:]
@@ -628,4 +638,4 @@ failed executions retain staging.
 - **2026-12-24:** "What do the failures mean?" says that `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` also warn that ES may have started the run when they are stopped after they sent the submit and before they reported what became of it. In a short window after `curl` ended, the second used to say invalid input there, and the first nothing. Tested with stand-ins for `curl` under bash 5.2 and 3.2.57; not run against a real ES. No step's commands changed (PR #379).
 - **2026-12-24:** "What do the failures mean?" says that `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`, which is only the script's own output not being writable and no category of a service. When the client helpers cannot write their own output after ES accepted a submit, they now say that the run goes on and how to follow it. They record an execution failure when the loop stops after submit without seeing how the run ended, report logs that are gone after earlier logs, and treat every 5xx `submission_failed` except `500` as possibly having started the run. Tested with stand-ins for `curl` under bash 5.2 and 3.2.57; not run against a real ES. No step's commands changed (PR #348).
 - **2026-12-24:** "What do the failures mean?" names new client refusals: a publish answer that is not a JSON object, or whose `artifact_digest` is missing or is not `sha256:` and 64 lower-case hex characters, and a submit `202` whose body cannot be read or whose `run_id` is not `run-` and 16 lower-case hex characters, which both submit scripts treat like a missing `run_id`. It also says that a refused caller certificate over TLS 1.3 can end curl with `52`, `55` or `56`, and gives the caller-certificate check for those exits. No step's commands changed.
-- **2026-12-24:** step 1 has AGS and EGS sign with keys in the host's Vault: the Secret Store Setup runbook makes them, and a new block prints what goes into `ags.json` and `egs.json`. The block is tested (`TestBringUpRunbookPrintsWhatAGSAndEGSNeed`); the step has not run end to end.
+- **2026-12-24:** step 1 has AGS and EGS sign with keys that a Vault makes and keeps, and a new block prints what goes into `ags.json` and `egs.json`. The commands for both are tested (`TestBringUpRunbookGivesAGSAndEGSTheirKeys`). Run by hand once with one user for all: AGS and EGS started with what the block printed, as plain programs. The step has not run end to end, with the containers of step 4.
