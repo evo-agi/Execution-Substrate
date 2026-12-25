@@ -1096,7 +1096,7 @@ func TestResetVaultRulesValidateRaftPath(t *testing.T) {
 	fakeBin := setupResetVaultRulesFakeBin(t)
 	base := mustResetVaultRulesTempDir(t)
 	env := buildResetVaultRulesEnv(t, fakeBin, "HOME="+filepath.Join(base, "home"), "RESET_RULES_CALLS="+filepath.Join(base, "calls"))
-	accepted := []string{"/opt/vault/raft", "/var/lib/vault/data/raft", "/srv/vault/raft", "/home/vault/raft"}
+	accepted := []string{"/opt/vault/raft", "/var/lib/vault/data/raft", "/srv/vault/raft", "/home/alice/raft"}
 	for _, path := range accepted {
 		path := path
 		t.Run("accepts "+path, func(t *testing.T) {

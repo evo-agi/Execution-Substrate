@@ -190,14 +190,12 @@ then
   printf 'date stand-in: refused\n' >&2
   exit 1
 fi
-case "$2" in
-  *Z)
-    printf '20261224T000000Z\n'
-    ;;
-  *)
-    printf '20261224T000000\n'
-    ;;
-esac
+if [ "$1" != "-u" ] || [ "$2" != "+%Y%m%dT%H%M%SZ" ]
+then
+  printf 'date stand-in: unexpected arguments: %s\n' "$*" >&2
+  exit 2
+fi
+printf '20261224T000000Z\n'
 `
 	if err := os.WriteFile(filepath.Join(bin, "date"), []byte(dateScript), 0o700); err != nil {
 		t.Fatal(err)
@@ -1210,7 +1208,7 @@ func TestDiagnosticsRulesOutputDirectoryDefaultsAndOverrides(t *testing.T) {
 		if bundleOne == bundleTwo {
 			t.Errorf("two runs wrote the same bundle directory %q", bundleOne)
 		}
-		pattern := regexp.MustCompile(`^input-\d{8}T\d{6}Z-\d+$`)
+		pattern := regexp.MustCompile(`^input-\d{8}T\d{6}Z-[A-Za-z0-9]{6}$`)
 		for _, bundleDir := range []string{bundleOne, bundleTwo} {
 			if !pattern.MatchString(filepath.Base(bundleDir)) {
 				t.Errorf("bundle directory name %q does not match %s", filepath.Base(bundleDir), pattern)
@@ -1249,6 +1247,59 @@ func TestDiagnosticsRulesOutputDirectoryDefaultsAndOverrides(t *testing.T) {
 			t.Errorf("reported a ready bundle over a file:\n%s", run.output)
 		}
 	})
+}
+
+func TestDiagnosticsRulesOutputFolderTrustsSudoUserOwner(t *testing.T) {
+	const python = `#!/bin/sh
+PATH=${PATH#*:}
+exec python3 -I -c '
+import os, sys
+code, folder, look = sys.stdin.read(), os.environ["FOLDER"], os.lstat
+def with_owner(path, *rest, **more):
+    info = look(path, *rest, **more)
+    if os.fspath(path) == folder:
+        values = list(info)
+        values[4] = int(os.environ["OWNER"])
+        return os.stat_result(tuple(values))
+    return info
+os.lstat = with_owner
+exec(compile(code, "check", "exec"))
+' "$3"
+`
+	dir := clientPrivateTempDir(t)
+	bin := filepath.Join(dir, "bin")
+	base := filepath.Join(dir, "base")
+	if err := errors.Join(os.Mkdir(bin, 0o700), os.Mkdir(base, 0o700),
+		os.WriteFile(filepath.Join(bin, "python3"), []byte(python), 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("FOLDER", base)
+	t.Setenv("OWNER", "65534")
+	for _, tc := range []struct {
+		name    string
+		sudoUID string
+		refused bool
+	}{
+		{name: "no SUDO_UID", refused: true},
+		{name: "matching SUDO_UID", sudoUID: "65534"},
+		{name: "non-numeric SUDO_UID", sudoUID: "not-a-number", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SUDO_UID", tc.sudoUID)
+			output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", base, "run")
+			if tc.refused {
+				want := "is refused: " + base + " belongs to another account (uid 65534)"
+				if err == nil || !strings.Contains(output, want) {
+					t.Fatalf("output folder owner was accepted: %v\n%s", err, output)
+				}
+				return
+			}
+			if err != nil || filepath.Dir(output) != base {
+				t.Fatalf("output folder was refused: %v\n%s", err, output)
+			}
+		})
+	}
 }
 
 func TestDiagnosticsRulesSummaryRejectsBadUsageAndBrokenBundles(t *testing.T) {

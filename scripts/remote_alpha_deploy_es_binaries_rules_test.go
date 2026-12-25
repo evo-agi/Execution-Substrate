@@ -545,7 +545,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesServicePostureChecksUnitIdent
 			lines: func(f esBinaryDeploymentFixture) []string {
 				return []string{execStart(f), "User=es", "Group=es", "ActiveState=active", "SubState=running", "FragmentPath=" + f.ServiceUnitPath, "DropInPaths="}
 			},
-			wantUnit: "show es.service --property=ExecStart,User,Group,ActiveState,SubState,FragmentPath,DropInPaths --no-pager",
+			wantUnit: "show es.service --property=ExecStart,User,Group,ActiveState,SubState,MainPID,FragmentPath,DropInPaths --no-pager",
 		},
 		{
 			name: "fragment, user and active state alone",
@@ -1083,14 +1083,25 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWithoutDeploymentNeededC
 		t.Fatalf("apply without a needed deployment made a backup: %v", backup)
 	}
 	post := nestedMap(t, run.summary, "post_apply_validation")
-	if nestedMap(t, post, "health")["classification"] != "not_observed" {
-		t.Fatalf("health was probed without a needed deployment: %v", post)
+	health := nestedMap(t, post, "health")
+	if health["classification"] != "pass" || health["response"] != `{"status":"healthy","ready":true}` ||
+		health["url"] != "https://127.0.0.1:8445/health" || health["tries"] != float64(1) ||
+		health["wait_limit_seconds"] != float64(5) {
+		t.Fatalf("health of an already installed ES is %v", health)
 	}
-	if nestedMap(t, post, "contract")["classification"] != "not_observed" {
-		t.Fatalf("contract was probed without a needed deployment: %v", post)
+	contract := nestedMap(t, post, "contract")
+	if contract["classification"] != "pass" ||
+		contract["summary"] != "curl probe passed for https://127.0.0.1:8445/v1/executions:contract" ||
+		contract["response"] != `{"schema_version":"execution-substrate.producer-contract/v1"}` ||
+		contract["url"] != "https://127.0.0.1:8445/v1/executions:contract" {
+		t.Fatalf("contract of an already installed ES is %v", contract)
 	}
-	if got := strings.Join(run.calls, "\n"); got != "systemctl show" {
-		t.Fatalf("apply without a needed deployment called %q", run.calls)
+	wantCalls := "systemctl show\n" +
+		"curl https://127.0.0.1:8445/health\n" +
+		"curl https://127.0.0.1:8445/v1/executions:contract\n" +
+		"systemctl show"
+	if got := strings.Join(run.calls, "\n"); got != wantCalls {
+		t.Fatalf("apply without a needed deployment called %q, want %q", got, wantCalls)
 	}
 	if _, err := os.Stat(run.fixture.MutationLogPath); !os.IsNotExist(err) {
 		t.Fatalf("apply without a needed deployment restarted the service: %v", err)
@@ -1814,15 +1825,16 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesStageApplyExitAndCheckBlocker
 			t.Fatalf("stage apply without a needed deployment failed: %v\n%s", err, output)
 		}
 		record := DeployESRulesReadJSONMap(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
-		if record["checker_ran"] != true || record["apply_ran"] != false || record["apply_exit_code"] != nil ||
+		if record["checker_ran"] != true || record["apply_ran"] != true || record["apply_exit_code"] != float64(0) ||
+			record["checker_exit_code"] != float64(0) || record["failure_classification"] != nil ||
 			record["wrapper_tooling_error"] != false || record["transient_staging_removed"] != true {
 			t.Fatalf("not-needed apply record is %v", record)
 		}
-		if helperLog := readIfExists(h.helperLogPath); strings.Contains(helperLog, "apply\t") || !strings.Contains(helperLog, "check_only\t") {
+		if helperLog := readIfExists(h.helperLogPath); !strings.Contains(helperLog, "check_only\t") || !strings.Contains(helperLog, "apply\t") {
 			t.Fatalf("not-needed apply helper calls are %q", helperLog)
 		}
-		if _, statErr := os.Stat(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)); !os.IsNotExist(statErr) {
-			t.Fatalf("not-needed apply fetched an apply summary: %v", statErr)
+		if got, want := readIfExists(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)), readIfExists(summaryPath); got != want {
+			t.Fatalf("not-needed apply summary is %q, want %q", got, want)
 		}
 		uploadRoot, artifactRoot, stagingRoot := DeployESRulesStageRoots(runID)
 		for _, root := range []string{uploadRoot, artifactRoot, stagingRoot} {
@@ -2207,6 +2219,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesStagePrepareRemoteRootsFreshA
 	body := fmt.Sprintf(`
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE=noninteractive
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT=%s
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=%s
 remote_alpha_deploy_es_binaries_stage_remote_prepare_upload_root

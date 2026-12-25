@@ -1957,7 +1957,52 @@ func TestBringupChecksRulesNomadReadySummaryNodeRules(t *testing.T) {
 		},
 		{"missing NodeResources is no host network", `{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":{"docker":{"Healthy":true}}}`, "fixture=no-host-network"},
 		{"bridge network only is refused", BringupChecksRulesNodeDetail(`"4000"`, `{"Healthy":true}`, `{"Networks":[{"Mode":"bridge"}]}`), "fixture=no-host-network"},
-		{"string network entry is refused", BringupChecksRulesNodeDetail(`"4000"`, `{"Healthy":true}`, `{"Networks":["host"]}`), "fixture=no-host-network"},
+		{
+			"string network entry is refused",
+			BringupChecksRulesNodeDetail(`"4000"`, `{"Healthy":true}`, `{"Networks":["host"]}`),
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{"detail that is no object is refused", `[]`, "fixture=detail-unavailable:not a JSON object"},
+		{
+			"attributes that are no object are refused",
+			`{"Attributes":[],"Drivers":{"docker":{"Healthy":true}},"NodeResources":{"Networks":[{"Mode":"host"}]}}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"drivers that are no object are refused",
+			`{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":[],"NodeResources":{"Networks":[{"Mode":"host"}]}}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"docker that is no object is refused",
+			`{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":{"docker":"healthy"},"NodeResources":{"Networks":[{"Mode":"host"}]}}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"node resources that are no object are refused",
+			`{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":{"docker":{"Healthy":true}},"NodeResources":[]}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"networks that are no list are refused",
+			`{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":{"docker":{"Healthy":true}},"NodeResources":{"Networks":"host"}}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"empty networks string is refused",
+			`{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":{"docker":{"Healthy":true}},"NodeResources":{"Networks":""}}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"empty networks object is refused",
+			`{"Attributes":{"cpu.totalcompute":"4000"},"Drivers":{"docker":{"Healthy":true}},"NodeResources":{"Networks":{}}}`,
+			"fixture=detail-unavailable:not a JSON object",
+		},
+		{
+			"missing Attributes is cpu zero",
+			`{"Drivers":{"docker":{"Healthy":true}},"NodeResources":{"Networks":[{"Mode":"host"}]}}`,
+			"fixture=cpu.totalcompute:0",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int64
@@ -1979,6 +2024,16 @@ func TestBringupChecksRulesNomadReadySummaryNodeRules(t *testing.T) {
 				}
 				if !strings.Contains(run.stderr, `pin network_interface = "lo"`) {
 					t.Fatalf("no-host-network refusal lacks the network_interface advice:\n%s", run.stderr)
+				}
+			}
+			if tc.want == "fixture=detail-unavailable:not a JSON object" {
+				generic := "nomad: no ready client nodes with positive cpu.totalcompute, " +
+					"healthy docker driver and a host-mode network"
+				if !strings.Contains(run.stderr, generic) {
+					t.Fatalf("malformed detail refusal lacks the full summary:\n%s", run.stderr)
+				}
+				if strings.Contains(run.stderr, `pin network_interface = "lo"`) {
+					t.Fatalf("malformed detail refusal gives host-network advice:\n%s", run.stderr)
 				}
 			}
 		})
@@ -2035,6 +2090,15 @@ func TestBringupChecksRulesNomadReadySummaryNodeRules(t *testing.T) {
 		serverURL := BringupChecksRulesSummaryDetailServer(t, material, BringupChecksRulesNomadNodeDetailDefault, &requests)
 		run := BringupChecksRulesRunSummary(t, serverURL, material, leader, nodes, agent)
 		BringupChecksRulesRequireSuccess(t, run)
+	})
+	t.Run("detail failure reason is one collapsed line", func(t *testing.T) {
+		rawMaterial := NomadCheckTimeLimitTLSMaterial{Certificate: material.cert, CAFile: material.caFile}
+		serverURL := NomadCheckTimeLimitRawTLSServer(t, rawMaterial, "garbage   line\n\n")
+		run := BringupChecksRulesRunSummary(t, serverURL, material, leader, nodes, agent)
+		BringupChecksRulesRequireRefusal(t, run, "nomad: fixture=detail-unavailable:garbage line\n")
+		if strings.Contains(run.stderr, "garbage   line") || strings.Contains(run.stderr, "Traceback") {
+			t.Fatalf("detail failure reason is not one collapsed line:\n%s", run.stderr)
+		}
 	})
 }
 
