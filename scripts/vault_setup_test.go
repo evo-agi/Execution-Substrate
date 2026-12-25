@@ -1591,8 +1591,10 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 	if err := os.Link(database, h.path("run/name")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(raft, 0o777); err != nil {
-		t.Fatal(err)
+	for _, folder := range []string{raft, data} {
+		if err := os.Chmod(folder, 0o777); err != nil {
+			t.Fatal(err)
+		}
 	}
 	h.giveNewCopy(t)
 	h.configure(t).requireGood(t)
@@ -2028,8 +2030,12 @@ func TestVaultSetupGivesTheKeyToNoOtherProgram(t *testing.T) {
 }
 
 // giveNewCopy runs the runbook's commands for data that others could change.
+// Nobody else may get to the new files while cp makes them, and cp gives the
+// new folder the rights of the old one before it ends.
 func (h *vaultHost) giveNewCopy(t *testing.T) {
 	t.Helper()
+	const copied = "cp -a --no-preserve=links data-<time> copy && "
+	rights := h.path("run/rights")
 	runbook := repoPath(".runbooks/system/Governed Execution ES Secret Store Setup.md")
 	text, err := os.ReadFile(runbook)
 	if err != nil {
@@ -2042,6 +2048,7 @@ func (h *vaultHost) giveNewCopy(t *testing.T) {
 		t.Fatalf("%s no longer has the commands", runbook)
 	}
 	for _, there := range [][2]string{
+		{copied, "stat -c %a data-<time> >" + rights + " && " + copied + "stat -c %a copy >>" + rights + " && "},
 		{"/var/lib/execution-substrate-vault", h.path("var/vault")},
 		{"systemctl stop vault", h.path("systemd/systemctl.py") + " stop vault.service"},
 		{"data-<time>", filepath.Base(h.dataFolder(t))},
@@ -2056,6 +2063,9 @@ func (h *vaultHost) giveNewCopy(t *testing.T) {
 	command.Dir = h.folder
 	if out, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("%s: %v\n%s", commands, err, out)
+	}
+	if seen, err := os.ReadFile(rights); err != nil || string(seen) != "700\n700\n" {
+		t.Errorf("the rights on the old folder when cp starts, and on the new one when it ends, are %q, not 700 (%v)", seen, err)
 	}
 }
 
