@@ -227,13 +227,20 @@ curl_tls_get_to_file() {
   local output_path=$1
   local url=$2
   local resolve="${3:-}"
+  local max_time_seconds="${READY_TIMEOUT_SECONDS:-30}"
   shift 3
+  if (($# > 0)) && [[ "$1" != -* ]]; then
+    max_time_seconds=$1
+    shift
+  fi
 
   local -a args
   args=(
+    -q
     --fail-with-body
     --silent
     --show-error
+    --max-time "${max_time_seconds}"
     --write-out $'\n%{http_code}'
     --cacert "${CA_CERT}"
   )
@@ -339,11 +346,13 @@ check_service_ready_once() {
   local fallback_service=$1
   local url=$2
   local resolve="${3:-}"
+  local max_time_seconds="${4:-${READY_TIMEOUT_SECONDS:-30}}"
   local cert_key
   local cert
   local key
   local response_path
   local summary
+  local curl_status=0
   local status=0
   local http_status=""
 
@@ -353,20 +362,29 @@ check_service_ready_once() {
 
   response_path="$(mktemp)"
 
-  if ! curl_tls_get_to_file "${response_path}" "${url}/health" "${resolve}" --cert "${cert}" --key "${key}"; then
+  if curl_tls_get_to_file "${response_path}" "${url}/health" "${resolve}" "${max_time_seconds}" --cert "${cert}" --key "${key}"; then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+  if (( curl_status != 0 )); then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
-    case "${http_status}" in
-      [1-9][0-9][0-9])
-        if curl_failure_names_http_status "${http_status}"; then
-          echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
-        else
+    if (( curl_status == 28 )); then
+      echo "${fallback_service}: did not answer in time within ${max_time_seconds}s" >&2
+    else
+      case "${http_status}" in
+        [1-9][0-9][0-9])
+          if curl_failure_names_http_status "${http_status}"; then
+            echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
+          else
+            echo "${fallback_service}: health request failed for ${url}/health" >&2
+          fi
+          ;;
+        *)
           echo "${fallback_service}: health request failed for ${url}/health" >&2
-        fi
-        ;;
-      *)
-        echo "${fallback_service}: health request failed for ${url}/health" >&2
-        ;;
-    esac
+          ;;
+      esac
+    fi
     status=1
   elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
@@ -394,9 +412,14 @@ wait_for_service_ready() {
   local timeout_seconds=${4:-30}
   local deadline=$((SECONDS + timeout_seconds))
   local last_error=""
+  local remaining_seconds
 
   while ((SECONDS < deadline)); do
-    if last_error="$(check_service_ready_once "${fallback_service}" "${url}" "${resolve}" 2>&1)"; then
+    remaining_seconds=$((deadline - SECONDS))
+    if (( remaining_seconds < 1 )); then
+      remaining_seconds=1
+    fi
+    if last_error="$(check_service_ready_once "${fallback_service}" "${url}" "${resolve}" "${remaining_seconds}" 2>&1)"; then
       echo "${last_error}"
       return 0
     fi
@@ -1471,6 +1494,9 @@ check_workload_zone_vault_blob() {
   local digest
   local response_path
   local summary
+  # ARS stores blobs up to 32 MiB, and a slow disk can take minutes to serve one, so allow five minutes.
+  local blob_timeout_seconds=300
+  local curl_status=0
   local status=0
   local http_status=""
 
@@ -1482,20 +1508,29 @@ check_workload_zone_vault_blob() {
 
   response_path="$(mktemp)"
 
-  if ! curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" --cert "${cert}" --key "${key}"; then
+  if curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" "${blob_timeout_seconds}" --cert "${cert}" --key "${key}"; then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+  if (( curl_status != 0 )); then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
-    case "${http_status}" in
-      [1-9][0-9][0-9])
-        if curl_failure_names_http_status "${http_status}"; then
-          echo "workload-zone vault blob read failed for digest ${digest}: HTTP ${http_status}" >&2
-        else
+    if (( curl_status == 28 )); then
+      echo "workload-zone vault blob read failed for digest ${digest}: artifact-registry did not answer in time within ${blob_timeout_seconds}s" >&2
+    else
+      case "${http_status}" in
+        [1-9][0-9][0-9])
+          if curl_failure_names_http_status "${http_status}"; then
+            echo "workload-zone vault blob read failed for digest ${digest}: HTTP ${http_status}" >&2
+          else
+            echo "workload-zone vault blob read failed for digest ${digest}" >&2
+          fi
+          ;;
+        *)
           echo "workload-zone vault blob read failed for digest ${digest}" >&2
-        fi
-        ;;
-      *)
-        echo "workload-zone vault blob read failed for digest ${digest}" >&2
-        ;;
-    esac
+          ;;
+      esac
+    fi
     status=1
   elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
