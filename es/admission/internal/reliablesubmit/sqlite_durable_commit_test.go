@@ -10,11 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+	"modernc.org/sqlite"
 )
 
 // claimInDatabaseFile reads the one claim from a copy of the database file
@@ -819,4 +823,434 @@ func TestOperationalCustodyCloseLeavesNoConnection(t *testing.T) {
 	if open := db.Stats().OpenConnections; open != 0 {
 		t.Fatalf("%d connections are still open after the custody closed", open)
 	}
+}
+
+// testSQLiteConnector reaches SQLite through a connection wrapper so a test
+// can observe, fail or end the process at a chosen statement boundary.
+type testSQLiteConnector struct {
+	dsn        string
+	connectErr error
+	exec       func(*testSQLiteConn, context.Context, string, []driver.NamedValue,
+		func(context.Context, string, []driver.NamedValue) (driver.Result, error)) (driver.Result, error)
+}
+
+func (c testSQLiteConnector) Connect(context.Context) (driver.Conn, error) {
+	if c.connectErr != nil {
+		return nil, c.connectErr
+	}
+	conn, err := (&sqlite.Driver{}).Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &testSQLiteConn{Conn: conn, connector: c}, nil
+}
+
+func (c testSQLiteConnector) Driver() driver.Driver { return &sqlite.Driver{} }
+
+type testSQLiteConn struct {
+	driver.Conn
+	connector testSQLiteConnector
+	modified  bool
+}
+
+func (c *testSQLiteConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	next := func(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+		execer, ok := c.Conn.(driver.ExecerContext)
+		if !ok {
+			return nil, errors.New("wrapped SQLite connection cannot execute statements")
+		}
+		return execer.ExecContext(ctx, query, args)
+	}
+	if c.connector.exec != nil {
+		return c.connector.exec(c, ctx, query, args, next)
+	}
+	return next(ctx, query, args)
+}
+
+func (c *testSQLiteConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	queryer, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, errors.New("wrapped SQLite connection cannot query")
+	}
+	return queryer.QueryContext(ctx, query, args)
+}
+
+func (c *testSQLiteConn) BeginTx(ctx context.Context, options driver.TxOptions) (driver.Tx, error) {
+	if begin, ok := c.Conn.(driver.ConnBeginTx); ok {
+		return begin.BeginTx(ctx, options)
+	}
+	return c.Conn.Begin()
+}
+
+func (c *testSQLiteConn) Ping(ctx context.Context) error {
+	if pinger, ok := c.Conn.(driver.Pinger); ok {
+		return pinger.Ping(ctx)
+	}
+	return nil
+}
+
+func (c *testSQLiteConn) ResetSession(ctx context.Context) error {
+	if resetter, ok := c.Conn.(driver.SessionResetter); ok {
+		return resetter.ResetSession(ctx)
+	}
+	return nil
+}
+
+func (c *testSQLiteConn) IsValid() bool {
+	if validator, ok := c.Conn.(driver.Validator); ok {
+		return validator.IsValid()
+	}
+	return true
+}
+
+func useTestSQLiteConnector(t *testing.T, store *sqliteClaimStore, connector testSQLiteConnector) {
+	t.Helper()
+	old := store.db
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(sqliteDefaultMaxOpenConns)
+	db.SetMaxIdleConns(sqliteDefaultMaxOpenConns)
+	store.db = db
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close wrapped SQLite pool: %v", err)
+		}
+		store.db = old
+	})
+}
+
+func sqliteOperationalWriteStatement(query string) string {
+	upper := strings.ToUpper(strings.Join(strings.Fields(query), " "))
+	for _, prefix := range []string{"INSERT ", "UPDATE ", "DELETE ", "REPLACE "} {
+		if strings.HasPrefix(upper, prefix) {
+			return "change"
+		}
+	}
+	switch {
+	case strings.HasPrefix(upper, "BEGIN IMMEDIATE"):
+		return "begin-write"
+	case upper == "COMMIT" || strings.HasPrefix(upper, "COMMIT "):
+		return "commit"
+	case strings.HasPrefix(upper, "ROLLBACK"):
+		return "rollback"
+	}
+	return ""
+}
+
+func killTestProcess() {
+	_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	select {}
+}
+
+// A step that was applied and whose rollback is not confirmed must be Unknown,
+// not DefinitelyNotApplied, which would let a later start dispatch again.
+func TestOperationalTurnUnconfirmedRollbackAfterAppliedStepIsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{"canceled context", true},
+		{"configured rollback", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			if f.establish(f.base) != OperationalApplied {
+				t.Fatal("establish")
+			}
+			store := f.c.base.sqliteStore()
+			before, err := store.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := conformanceOperationalAssigned(t, before, 2)
+			injected := errors.New("injected ROLLBACK failure")
+			var rollbacks atomic.Int32
+			connector := testSQLiteConnector{dsn: store.dsn, exec: func(c *testSQLiteConn, ctx context.Context, query string,
+				args []driver.NamedValue, nextExec func(context.Context, string, []driver.NamedValue) (driver.Result, error)) (driver.Result, error) {
+				if !strings.EqualFold(strings.TrimSpace(query), "ROLLBACK") {
+					return nextExec(ctx, query, args)
+				}
+				result, err := nextExec(ctx, query, args)
+				rollbacks.Add(1)
+				if err != nil {
+					return result, err
+				}
+				return result, injected
+			}}
+			useTestSQLiteConnector(t, store, connector)
+			turnCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			fault := operationalCommitFault{}
+			if !tc.cancel {
+				fault = operationalCommitFault{op: OperationalAssign, rollback: true}
+			}
+			result := store.runOperationalTurn(turnCtx, operationalTurnSpec{
+				op:      OperationalAssign,
+				qualify: func() error { return nil },
+				step: func(writer claimWriter) operationalTurnResult {
+					written, err := writer.updateOperationalRow(turnCtx, before, next)
+					if err != nil {
+						return operationalTurnResult{kind: OperationalRefused}
+					}
+					if tc.cancel {
+						cancel()
+					}
+					return operationalTurnResult{kind: OperationalApplied, record: written}
+				},
+				fault: fault,
+			})
+			if tc.cancel && turnCtx.Err() == nil {
+				t.Fatal("the test did not cancel the turn context")
+			}
+			if result.kind != OperationalUnknown {
+				t.Fatalf("unconfirmed rollback answer = %d, want OperationalUnknown", result.kind)
+			}
+			if rollbacks.Load() != 1 {
+				t.Fatalf("ROLLBACK calls = %d, want 1", rollbacks.Load())
+			}
+			loaded, err := store.loadClaim(ctx, loadClaimQuery{claim: before.claim})
+			if err != nil || !loaded.equal(before) {
+				t.Fatalf("unconfirmed rollback changed the row: err=%v equal=%t", err, loaded.equal(before))
+			}
+		})
+	}
+}
+
+// A turn that cannot acquire its checked connection is refused before it runs
+// the step, rather than reported as a no-op or an applied write.
+func TestOperationalTurnConnectionFailureIsRefused(t *testing.T) {
+	connector := testSQLiteConnector{connectErr: errors.New("injected connection failure")}
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close failed SQLite pool: %v", err)
+		}
+	})
+	store := &sqliteClaimStore{db: db}
+	qualifyCalls, stepCalls := 0, 0
+	result := store.runOperationalTurn(context.Background(), operationalTurnSpec{
+		op: OperationalAssign,
+		qualify: func() error {
+			qualifyCalls++
+			return nil
+		},
+		step: func(claimWriter) operationalTurnResult {
+			stepCalls++
+			return operationalTurnResult{kind: OperationalNoChange}
+		},
+	})
+	if result.kind != OperationalRefused || qualifyCalls != 1 || stepCalls != 0 {
+		t.Fatalf("connection failure turn: kind=%d qualify=%d step=%d", result.kind, qualifyCalls, stepCalls)
+	}
+}
+
+const (
+	operationalEstablishKillRoot  = "RELIABLE_SUBMIT_OPERATIONAL_ESTABLISH_KILL_ROOT"
+	operationalEstablishKillEvent = "RELIABLE_SUBMIT_OPERATIONAL_ESTABLISH_KILL_EVENT"
+	operationalEstablishKillPhase = "RELIABLE_SUBMIT_OPERATIONAL_ESTABLISH_KILL_PHASE"
+)
+
+type operationalEstablishCounts struct {
+	objects, claims, grants int
+	revision                int64
+}
+
+func operationalEstablishCountsAt(t *testing.T, db *sql.DB, root string) operationalEstablishCounts {
+	t.Helper()
+	ctx := context.Background()
+	var out operationalEstablishCounts
+	entries, err := os.ReadDir(filepath.Join(root, "objects", "v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.objects = len(entries)
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM reliable_submit_claims`).Scan(&out.claims); err != nil {
+		t.Fatal(err)
+	}
+	if out.claims == 1 {
+		if err := db.QueryRowContext(ctx, `SELECT revision FROM reliable_submit_claims`).Scan(&out.revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.QueryRowContext(ctx, `SELECT coalesce(sum(granted_count),0) FROM reliable_submit_seal_use`).Scan(&out.grants); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func operationalEstablishBorrowsOriginal(t *testing.T, c *OperationalCustody, base durableClaimRecord,
+	keys PrivateReplayKeys, root string, wantRevision int64) {
+	t.Helper()
+	f := &operationalStoreFixture{t: t, root: root, c: c, base: base, keys: keys}
+	var projection OperationalProjection
+	status := f.borrow(c, base, func(_ *OperationalAccess, p OperationalProjection) { projection = p })
+	if status != OperationalCurrent || projection.Revision() != wantRevision {
+		t.Fatalf("recovered claim borrow: disposition=%d revision=%d, want %d", status, projection.Revision(), wantRevision)
+	}
+}
+
+func operationalEstablishKillChild(t *testing.T, root string) {
+	t.Helper()
+	event, err := strconv.Atoi(os.Getenv(operationalEstablishKillEvent))
+	if err != nil || event <= 0 {
+		t.Fatalf("kill event = %q: %v", os.Getenv(operationalEstablishKillEvent), err)
+	}
+	phase := os.Getenv(operationalEstablishKillPhase)
+	if phase != "before" && phase != "after" {
+		t.Fatalf("kill phase = %q", phase)
+	}
+	ctx := context.Background()
+	c, err := OpenProvisionedOperationalCustody(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := c.base.sqliteStore()
+	token, ok := store.operationalAdmissionHint(ctx)
+	if !ok || !token.Valid() {
+		t.Fatal("child admission token is not enabled")
+	}
+	base, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 231)
+	raw := operationalFixturePayload(t, base, keys, root)
+	var writes atomic.Int32
+	connector := testSQLiteConnector{dsn: store.dsn, exec: func(conn *testSQLiteConn, ctx context.Context, query string,
+		args []driver.NamedValue, next func(context.Context, string, []driver.NamedValue) (driver.Result, error)) (driver.Result, error) {
+		kind := sqliteOperationalWriteStatement(query)
+		isWrite := kind == "begin-write" || kind == "change" || kind == "commit" && conn.modified
+		var index int32
+		if isWrite {
+			index = writes.Add(1)
+		}
+		if isWrite && int(index) == event && phase == "before" {
+			killTestProcess()
+		}
+		result, err := next(ctx, query, args)
+		if err == nil {
+			switch kind {
+			case "begin-write":
+				conn.modified = false
+			case "change":
+				conn.modified = true
+			case "commit", "rollback":
+				conn.modified = false
+			}
+		}
+		if isWrite && int(index) == event && phase == "after" && err == nil {
+			killTestProcess()
+		}
+		return result, err
+	}}
+	oldDB := store.db
+	wrapped := sql.OpenDB(connector)
+	wrapped.SetMaxOpenConns(sqliteDefaultMaxOpenConns)
+	wrapped.SetMaxIdleConns(sqliteDefaultMaxOpenConns)
+	store.db = wrapped
+	check := c.EstablishOperational(ctx, base.claim, base.plan, keys, raw, token)
+	if check.Disposition() != OperationalApplied {
+		t.Fatalf("child establish disposition=%d reason=%d", check.Disposition(), check.Reason())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := oldDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A kill at each write of the establishment that falls between the sealed
+// original and the first claim commit must recover: the store reopens whole,
+// a retry makes the single claim, and a claim already committed stays one.
+func TestOperationalEstablishKilledAtEachWriteRecovers(t *testing.T) {
+	if root := os.Getenv(operationalEstablishKillRoot); root != "" {
+		operationalEstablishKillChild(t, root)
+		return
+	}
+	ctx := context.Background()
+	between := 0
+	for event := 1; event <= 64; event++ {
+		for _, phase := range []string{"before", "after"} {
+			root := fixtureReplayRoot(t)
+			f := newOperationalStoreFixture(t, root)
+			base, keys, token := f.base, f.keys, f.token
+			if err := f.c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOperationalEstablishKilledAtEachWriteRecovers$", "-test.v")
+			cmd.Env = append(os.Environ(), operationalEstablishKillRoot+"="+root,
+				operationalEstablishKillEvent+"="+strconv.Itoa(event), operationalEstablishKillPhase+"="+phase)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				if !bytes.Contains(out, []byte("--- PASS: TestOperationalEstablishKilledAtEachWriteRecovers")) {
+					t.Fatalf("child for write %d %s passed without its result line:\n%s", event, phase, out)
+				}
+				if phase == "before" {
+					if between == 0 {
+						t.Fatal("no kill fell between the sealing of the original request and the first commit of the claim")
+					}
+					t.Logf("%d kills fell between the sealing of the original request and the first commit of the claim", between)
+					return
+				}
+				t.Fatalf("child was not killed at write %d after:\n%s", event, out)
+			}
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("child was not killed at write %d %s: %v\n%s", event, phase, err, out)
+			}
+			c, err := OpenProvisionedOperationalCustody(ctx, root)
+			if err != nil {
+				t.Fatalf("after kill at write %d %s: open custody: %v", event, phase, err)
+			}
+			var integrity string
+			if err := c.base.sqliteStore().db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+				_ = c.Close()
+				t.Fatalf("after kill at write %d %s: integrity=%q err=%v", event, phase, integrity, err)
+			}
+			db := c.base.sqliteStore().db
+			before := operationalEstablishCountsAt(t, db, root)
+			fellBetween := before.objects > 0 && before.claims == 0
+			t.Logf("kill at write %d %s: objects=%d claims=%d revision=%d grants=%d between=%t",
+				event, phase, before.objects, before.claims, before.revision, before.grants, fellBetween)
+			if before.claims == 0 {
+				raw := operationalFixturePayload(t, base, keys, root)
+				check := c.EstablishOperational(ctx, base.claim, base.plan, keys, raw, token)
+				if check.Disposition() != OperationalApplied {
+					_ = c.Close()
+					t.Fatalf("after kill at write %d %s: retry establish disposition=%d reason=%d", event, phase, check.Disposition(), check.Reason())
+				}
+				after := operationalEstablishCountsAt(t, db, root)
+				if after.claims != 1 || after.revision != 1 || after.objects != before.objects+1 || after.grants != before.grants+1 {
+					_ = c.Close()
+					t.Fatalf("after kill at write %d %s: retry state=%+v before=%+v", event, phase, after, before)
+				}
+				operationalEstablishBorrowsOriginal(t, c, base, keys, root, 1)
+			} else if before.claims == 1 {
+				if before.revision != 1 || before.objects != 1 || before.grants != 1 {
+					_ = c.Close()
+					t.Fatalf("after commit kill at write %d %s: state=%+v", event, phase, before)
+				}
+				raw := operationalFixturePayload(t, base, keys, root)
+				check := c.EstablishOperational(ctx, base.claim, base.plan, keys, raw, token)
+				if check.Disposition() != OperationalOccupied {
+					_ = c.Close()
+					t.Fatalf("after kill at write %d %s: retry establish disposition=%d reason=%d", event, phase, check.Disposition(), check.Reason())
+				}
+				after := operationalEstablishCountsAt(t, db, root)
+				if after != before {
+					_ = c.Close()
+					t.Fatalf("after kill at write %d %s: occupied retry changed state: before=%+v after=%+v", event, phase, before, after)
+				}
+				operationalEstablishBorrowsOriginal(t, c, base, keys, root, 1)
+			} else {
+				_ = c.Close()
+				t.Fatalf("after kill at write %d %s: claim count %d", event, phase, before.claims)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("after kill at write %d %s: close custody: %v", event, phase, err)
+			}
+			if fellBetween {
+				between++
+			}
+		}
+	}
+	t.Fatal("establishment did not reach its end within 64 writes")
 }
