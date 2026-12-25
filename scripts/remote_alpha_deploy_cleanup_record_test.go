@@ -1356,34 +1356,46 @@ remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
 // the staging folder. An artifact folder that was made again under the same
 // name while root's helper ran gets nothing.
 func TestRemoteAlphaDeployESBinariesCleanupRecordBatchAnswersOnlyInTheFileItOpened(t *testing.T) {
-	for _, operation := range []string{"--check-only", "--apply"} {
-		t.Run(operation, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, operation string
+		rmFailsAfter    string // the run's removal of the staging folder that fails first; empty: none
+	}{
+		{"check, folder gone", "--check-only", ""},
+		{"check, folder left", "--check-only", "2"},
+		{"apply, folder gone", "--apply", ""},
+		{"apply, folder left", "--apply", "4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tmpDir := t.TempDir()
-			runID := "cleanup-answer-remade" + strings.ReplaceAll(operation, "--", "-")
+			runID := "answer-remade-" + strings.NewReplacer(",", "", " ", "-").Replace(tc.name)
 			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
 			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
 			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
 			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
 			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			writeCleanupRecordFakeRM(t, h.remoteBin, filepath.Join(tmpDir, "rm.log"))
 			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
-			env := h.env(
-				"FAKE_REMOTE_WRAPPER_REMOVES_DIR="+artifactRoot,
-				"FAKE_REMOTE_WRAPPER_REMOVES_DIR_ON="+operation,
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			settings := []string{
+				"FAKE_REMOTE_WRAPPER_REMOVES_DIR=" + artifactRoot,
+				"FAKE_REMOTE_WRAPPER_REMOVES_DIR_ON=" + tc.operation,
 				"FAKE_REMOTE_WRAPPER_MAKES_FILE=staging-answer",
-			)
+			}
+			if tc.rmFailsAfter != "" {
+				settings = append(settings, "FAKE_REMOTE_RM_FAIL_ON="+stagingRoot, "FAKE_REMOTE_RM_FAIL_ON_AFTER="+tc.rmFailsAfter)
+			}
 			keepFolders := "remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() { return 0; }\n"
-			shellBody := cleanupRecordStageShellBody(keepFolders, " "+operation, runID, " --interactive-sudo", filepath.Join(tmpDir, "output"))
-			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			shellBody := cleanupRecordStageShellBody(keepFolders, " "+tc.operation, runID, " --interactive-sudo", filepath.Join(tmpDir, "output"))
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(settings...), shellBody)
 			if got := cleanupRecordExitCode(t, err); got != 1 {
 				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
 			}
 			if got := readIfExists(fakeRemotePath(h.remoteRoot, artifactRoot+"/staging-answer")); got != "made later\n" {
 				t.Fatalf("the file in the folder that was made later holds %q, want it untouched\nstderr=%s", got, stderr)
 			}
-			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
-			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); !os.IsNotExist(err) {
-				t.Fatalf("the batch did not reach its end, its staging folder is still there: %v", err)
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); (err == nil) != (tc.rmFailsAfter != "") {
+				t.Fatalf("the staging folder is there %v (stat: %v), want %v", err == nil, err, tc.rmFailsAfter != "")
 			}
 		})
 	}
