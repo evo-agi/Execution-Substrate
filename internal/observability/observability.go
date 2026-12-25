@@ -54,7 +54,8 @@ type loggingRoundTripper struct {
 
 type statusCapturingResponseWriter struct {
 	http.ResponseWriter
-	statusCode int
+	statusCode  int
+	wroteHeader bool
 }
 
 func WithTraceContext(ctx context.Context, trace TraceContext) context.Context {
@@ -127,8 +128,20 @@ func (t *loggingRoundTripper) Unwrap() http.RoundTripper {
 }
 
 func (w *statusCapturingResponseWriter) WriteHeader(statusCode int) {
-	w.statusCode = statusCode
+	isInformational := statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols
+	if !w.wroteHeader && !isInformational {
+		w.wroteHeader = true
+		w.statusCode = statusCode
+	}
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *statusCapturingResponseWriter) Write(body []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.statusCode = http.StatusOK
+	}
+	return w.ResponseWriter.Write(body)
 }
 
 func (t *loggingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -190,16 +203,32 @@ func traceIDFromTraceParent(value string) (string, bool) {
 	if len(parts[1]) != 32 || len(parts[2]) != 16 || len(parts[3]) != 2 {
 		return "", false
 	}
-	if _, err := hex.DecodeString(parts[1]); err != nil {
+	if !isLowerHex(parts[1]) || !isLowerHex(parts[2]) || !isLowerHex(parts[3]) {
 		return "", false
 	}
-	if _, err := hex.DecodeString(parts[2]); err != nil {
-		return "", false
-	}
-	if _, err := hex.DecodeString(parts[3]); err != nil {
+	if isAllZeroHex(parts[1]) || isAllZeroHex(parts[2]) {
 		return "", false
 	}
 	return parts[1], true
+}
+
+func isLowerHex(value string) bool {
+	for _, character := range value {
+		if (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isAllZeroHex(value string) bool {
+	for _, character := range value {
+		if character != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 func formatTraceParent(traceID string, requestID string) string {
