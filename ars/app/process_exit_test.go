@@ -230,17 +230,12 @@ var arsRunIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // order: neither a mark in its runtime record nor its run mark.
 func (l arsProcessLayout) requireOrderlyEnd(t *testing.T) {
 	t.Helper()
-	var record struct {
-		ID           string `json:"id"`
-		Error        string `json:"error"`
-		SyncUnderWay string `json:"sync_under_way"`
+	raw, err := os.ReadFile(l.recordPath)
+	if err != nil {
+		t.Fatalf("runtime record after an orderly end: %v", err)
 	}
-	raw := l.record(t)
-	if err := json.Unmarshal([]byte(raw), &record); err != nil {
-		t.Fatalf("runtime record after an orderly end = %q: %v", raw, err)
-	}
-	if !arsRunIDPattern.MatchString(record.ID) || record.Error != "" || record.SyncUnderWay != "" {
-		t.Fatalf("runtime record after an orderly end = %q, want a clean record with a run ID", raw)
+	if len(raw) != 4096 || len(bytes.TrimRight(raw, " ")) != 0 {
+		t.Fatalf("runtime record after an orderly end = %q, want 4096 spaces", raw)
 	}
 	if _, err := os.Lstat(l.runMarkPath); !os.IsNotExist(err) {
 		t.Fatalf("the run mark is still there after an orderly end (%v)", err)
@@ -561,6 +556,25 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 			l.requireOrderlyEnd(t)
 		})
 	}
+
+	t.Run("a runtime record it cannot empty at an orderly end", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 1)
+		process := l.start(t)
+		process.address(t)
+		if err := os.Remove(l.recordPath); err != nil {
+			t.Fatal(err)
+		}
+		process.signal(t, syscall.SIGTERM)
+		process.requireExit(t, 0)
+		wantPrefix := "ARS could not empty its runtime record ("
+		wantSuffix := "); an earlier version of ARS keeps its writes stopped until the host reboots\n"
+		if got := process.log.String(); !strings.Contains(got, wantPrefix) || !strings.Contains(got, wantSuffix) {
+			t.Fatalf("log = %q, want %q ... %q", got, wantPrefix, wantSuffix)
+		}
+		if _, err := os.Lstat(l.runMarkPath); !os.IsNotExist(err) {
+			t.Fatalf("the run mark is still there after the record could not be emptied (%v)", err)
+		}
+	})
 
 	t.Run("SIGKILL while no sync is under way", func(t *testing.T) {
 		if hostBootID() == "" {

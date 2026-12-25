@@ -9672,11 +9672,17 @@ file changes, so that systemd, which starts a service again when it ends by
 itself, starts no older build. Only then does it read ARS's record of a failed
 sync and look for its markers and its run mark (above), since a sync can fail
 as late as ARS's own stop, or that stop can kill ARS in one, and an older
-build does not read the record. When the record was there before the stop, and
-after it is gone, empty or another file, that counts as a failed sync too,
-because one may have failed unseen: when another drop-in sets
-`RuntimeDirectoryPreserve=no`, which `check`, `apply` and `rollback` refuse
-when they begin, systemd removes `/run/ars` with ARS.
+build does not read the record. A new ARS that is killed leaves a runtime
+record with its run ID, which an earlier version of ARS takes for a failed sync
+of this boot and keeps its writes stopped until the host reboots; that is safe
+and stays so. When a rollback finds a clean runtime record with its run ID
+after stopping ARS, it keeps ARS stopped until the host reboots before
+restoring a file, since the build it goes back to may be one without run IDs.
+When the record was there before the stop, and after it is gone, empty or
+another file, that counts as a failed sync too, because one may have failed
+unseen: when another drop-in sets `RuntimeDirectoryPreserve=no`, which `check`,
+`apply` and `rollback` refuse when they begin, systemd removes `/run/ars` with
+ARS.
 
 Someone can start ARS again after that stop, while the newer binary is still
 there, and a sync can fail in it. So once the binary is back, and before
@@ -9729,7 +9735,7 @@ The result, in the report and in the last line, is one of:
 | `upgraded` | the service runs the payload's build and is ready, and so is each service that asks it and was ready before |
 | `rolled_back` | the files are back, the service is ready, and so is each service that asks it and was ready before; each other one that ran before runs |
 | `rolled_back_unhealthy` | the files are back, but the restart failed, or the service, or one that asks it, is not as it must be for `rolled_back`; or an ARS that keeps the record of a failed sync has recorded one |
-| `rolled_back_reboot` | ARS only: the files are back and systemd starts neither ARS nor ES before the host reboots, because a sync of ARS failed or may have; reboot the host, and start or roll back nothing before |
+| `rolled_back_reboot` | ARS only: the files are back and systemd starts neither ARS nor ES before the host reboots, because a sync of ARS failed or may have, or because the build it goes back to may be one without run IDs and ARS left a clean record with its run ID; reboot the host, and start or roll back nothing before |
 | `rollback_failed` | a file could not be put back, systemd could not read the unit's files or stop ARS, the service sees other files, or a file no longer holds its copy; the service, and those that ask it, may be down |
 
 `apply` exits 1 on any but the first, and `rollback` on any but `rolled_back`.

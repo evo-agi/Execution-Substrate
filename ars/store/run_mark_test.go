@@ -349,8 +349,13 @@ func TestARunMarkThatCannotBeRemovedIsLogged(t *testing.T) {
 	clearSyncFailure(t)
 	for _, inItsWay := range []bool{true, false} {
 		storageRoot := t.TempDir()
+		runtimeDir := t.TempDir()
 		path := filepath.Join(storageRoot, runMarkName)
-		must(t, restartARS(t, t.TempDir(), storageRoot))
+		must(t, restartARS(t, runtimeDir, storageRoot))
+		recordBefore, err := os.ReadFile(filepath.Join(runtimeDir, runtimeRecordName))
+		if err != nil {
+			t.Fatal(err)
+		}
 		must(t, os.Remove(path))
 		if inItsWay {
 			must(t, os.MkdirAll(filepath.Join(path, "x"), 0o700))
@@ -363,6 +368,14 @@ func TestARunMarkThatCannotBeRemovedIsLogged(t *testing.T) {
 		}
 		if logged.String() != want {
 			t.Fatalf("log = %q, want %q", logged, want)
+		}
+		recordAfter, err := os.ReadFile(filepath.Join(runtimeDir, runtimeRecordName))
+		wantRecord := blankRuntimeRecord()
+		if inItsWay {
+			wantRecord = recordBefore
+		}
+		if err != nil || !bytes.Equal(recordAfter, wantRecord) {
+			t.Fatalf("runtime record = %q, %v, want %q", recordAfter, err, wantRecord)
 		}
 	}
 }
@@ -972,4 +985,177 @@ func TestAFailureRecordKeepsItsRunIDWhenNoMarkerCanBeWritten(t *testing.T) {
 		t.Fatalf("SyncFailure() = %v, want %q", err, want)
 	}
 	finishARS()
+}
+
+// An orderly end leaves the runtime record exactly as an earlier version left
+// it, 4096 spaces, and removes the run mark. The next start writes again with
+// a new run ID.
+func TestAnOrderlyEndLeavesTheRuntimeRecordSpacesAndTheNextStartWrites(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	runMarkPath := filepath.Join(storageRoot, runMarkName)
+	first := parseRunMark(t, runMarkPath)
+	finishARS()
+	raw, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, blankRuntimeRecord()) {
+		t.Fatalf("runtime record after an orderly end = %q, want 4096 spaces", raw)
+	}
+	if _, err := os.Lstat(runMarkPath); !os.IsNotExist(err) {
+		t.Fatalf("the run mark is still there after an orderly end (%v)", err)
+	}
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	if err := SyncFailure(); err != nil {
+		t.Fatalf("SyncFailure() at the next start = %v, want none", err)
+	}
+	next := parseRunMark(t, runMarkPath)
+	if next.ID == first.ID {
+		t.Fatalf("the next start kept run ID %s, want a new one", next.ID)
+	}
+	record, found := readRuntimeRecord(t, runtimeDir)
+	if found || record.ID != next.ID {
+		t.Fatalf("runtime record = %+v, %v, want a clean record with the new run ID %s", record, found, next.ID)
+	}
+	finishARS()
+}
+
+// FinishSyncs removes the run mark before it empties the runtime record. A
+// kill between those two steps leaves no run mark and a clean record with its
+// run ID, and the next start writes again.
+func TestAKillBetweenTheOrderlyEndStepsStillLetsTheNextStartWrite(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	runMarkPath := filepath.Join(storageRoot, runMarkName)
+	first := parseRunMark(t, runMarkPath)
+	before, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overwrite := overwriteRuntimeRecord
+	t.Cleanup(func() { overwriteRuntimeRecord = overwrite })
+	checked := false
+	overwriteRuntimeRecord = func(record *os.File, page []byte) (int, error) {
+		if bytes.Equal(page, blankRuntimeRecord()) {
+			checked = true
+			if _, err := os.Lstat(runMarkPath); !os.IsNotExist(err) {
+				t.Errorf("the run mark is there when the record is being emptied (%v)", err)
+			}
+			if got, err := os.ReadFile(recordPath); err != nil || !bytes.Equal(got, before) {
+				t.Errorf("the record is %q, %v when the run mark went, want the clean record with run ID %s", got, err, first.ID)
+			}
+			return 0, nil
+		}
+		return overwrite(record, page)
+	}
+	finishARS()
+	overwriteRuntimeRecord = overwrite
+	if !checked {
+		t.Fatal("FinishSyncs did not empty the runtime record")
+	}
+	if _, err := os.Lstat(runMarkPath); !os.IsNotExist(err) {
+		t.Fatalf("the run mark is still there after the kill between the steps (%v)", err)
+	}
+	if got, err := os.ReadFile(recordPath); err != nil || !bytes.Equal(got, before) {
+		t.Fatalf("the record after the kill between the steps is %q, %v, want the clean record with its run ID", got, err)
+	}
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	if err := SyncFailure(); err != nil {
+		t.Fatalf("SyncFailure() at the next start = %v, want none", err)
+	}
+	next := parseRunMark(t, runMarkPath)
+	if next.ID == first.ID {
+		t.Fatalf("the next start kept run ID %s, want a new one", next.ID)
+	}
+	record, found := readRuntimeRecord(t, runtimeDir)
+	if found || record.ID != next.ID {
+		t.Fatalf("runtime record = %+v, %v, want a clean record with run ID %s", record, found, next.ID)
+	}
+	finishARS()
+}
+
+// When its writes are stopped, an orderly end changes neither the runtime
+// record nor the run mark.
+func TestAnOrderlyEndWithStoppedWritesLeavesBothFilesAsTheyAre(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	failOneSync(t, runtimeDir, storageRoot)
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	runMarkPath := filepath.Join(storageRoot, runMarkName)
+	recordBefore, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markBefore, err := os.ReadFile(runMarkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := captureLog(t)
+	finishARS()
+	if logged.String() != "" {
+		t.Fatalf("log at an orderly end with stopped writes = %q, want nothing", logged.String())
+	}
+	recordAfter, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markAfter, err := os.ReadFile(runMarkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(recordAfter, recordBefore) || !bytes.Equal(markAfter, markBefore) {
+		t.Fatalf("an orderly end with stopped writes changed the record or run mark")
+	}
+}
+
+// A runtime record that cannot be emptied after the run mark went is logged,
+// and ARS still ends normally. The clean record keeps its run ID, so an
+// earlier version of ARS keeps its writes stopped until the host reboots.
+func TestAnOrderlyEndWithARuntimeRecordThatCannotBeEmptiedIsLogged(t *testing.T) {
+	useBootID(t, bootA)
+	clearSyncFailure(t)
+	runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+	must(t, restartARS(t, runtimeDir, storageRoot))
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	runMarkPath := filepath.Join(storageRoot, runMarkName)
+	before, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := captureLog(t)
+	overwrite := overwriteRuntimeRecord
+	t.Cleanup(func() { overwriteRuntimeRecord = overwrite })
+	overwriteRuntimeRecord = func(record *os.File, page []byte) (int, error) {
+		if bytes.Equal(page, blankRuntimeRecord()) {
+			return 0, errors.New("synthetic record failure")
+		}
+		return overwrite(record, page)
+	}
+	finishARS()
+	overwriteRuntimeRecord = overwrite
+	want := "ARS could not empty its runtime record (synthetic record failure); an earlier version of ARS keeps its writes stopped until the host reboots\n"
+	if logged.String() != want {
+		t.Fatalf("log = %q, want %q", logged.String(), want)
+	}
+	if err := SyncFailure(); err != nil {
+		t.Fatalf("SyncFailure() after the end = %v, want none", err)
+	}
+	if _, err := os.Lstat(runMarkPath); !os.IsNotExist(err) {
+		t.Fatalf("the run mark is still there after the record could not be emptied (%v)", err)
+	}
+	after, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Fatalf("runtime record = %q, want the clean record %q unchanged", after, before)
+	}
 }

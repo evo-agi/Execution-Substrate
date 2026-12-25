@@ -54,7 +54,8 @@ import (
 // The runtime record can be gone when the next process looks for it, for
 // example because systemd removed the runtime directory with the killed one.
 // The run mark in the storage root shows that: ARS puts it there before its
-// first sync and takes it away when it ends in order (runMark).
+// first sync, and when it ends in order it removes the run mark and then
+// empties the runtime record (FinishSyncs, runMark).
 //
 // WriteFileAtomically and the record code below are the only ARS code that
 // creates, writes or renames a file; durable_guard_test.go in this package
@@ -241,8 +242,8 @@ func markSync(path string) error {
 	return nil
 }
 
-// clearSyncMark empties the runtime record after the sync of path succeeded,
-// with syncLock held.
+// clearSyncMark writes the clean runtime record, holding the run ID, after
+// the sync of path succeeded, with syncLock held.
 func clearSyncMark(path string) error {
 	if runtimeRecord == nil {
 		return nil
@@ -263,11 +264,20 @@ func clearSyncMark(path string) error {
 // process then ends only when it is killed, and the mark stays, as it should.
 //
 // Every sync this process started has then ended, so it takes away its run
-// mark, unless its writes are stopped: then the next process has to stop too,
-// also when the runtime record is lost. A process that wrote no run mark, such
-// as one that another ARS kept from starting, leaves the one it found. One
-// that wrote its own removes what is at that path now. That is another ARS's
-// only when two started on one storage at the same moment.
+// mark and then empties the runtime record to runtimeRecordSize spaces, unless
+// its writes are stopped: then both files stay as they are, because the next
+// process has to stop too. It removes the run mark first: a kill between the
+// two leaves no run mark and a clean record, which the next start takes as
+// today; the other order would leave a run mark with a run ID beside a blank
+// record, which counts as lost. A process that wrote no run mark, such as one
+// that another ARS kept from starting, leaves the record and the run mark it
+// found. One that wrote its own removes what is at the run mark's path now,
+// and empties the runtime record. That is another ARS's only when two started
+// on one storage at the same moment. When the run mark cannot be removed, ARS
+// logs it and leaves the record as it is. When the record cannot be emptied
+// after the run mark went, it logs that too; the clean record still holds its
+// run ID, which an earlier version of ARS takes for a failed sync of this boot
+// and keeps its writes stopped until the host reboots.
 func FinishSyncs() {
 	finishingSyncs.Store(true)
 	syncLock.Lock()
@@ -276,6 +286,10 @@ func FinishSyncs() {
 	}
 	if err := os.Remove(runMarkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("ARS could not remove its run mark (%v); an ARS that starts without this one's runtime record keeps its writes stopped until the host reboots", err)
+		return
+	}
+	if err := writeRuntimeRecord(runtimeRecord, runtimeRecordPath, blankRuntimeRecord()); err != nil {
+		log.Printf("ARS could not empty its runtime record (%v); an earlier version of ARS keeps its writes stopped until the host reboots", err)
 	}
 }
 
@@ -294,10 +308,11 @@ func setPendingRegistration(artifactDigest string) {
 // where ARS marks the sync under way and records a failed sync first. The
 // directory is meant to be on a memory file system that only a reboot clears,
 // such as /run on Linux, so the record does not depend on the storage whose
-// sync failed. ARS fills the record with runtimeRecordSize spaces when it
-// starts, keeps it open, and overwrites it in place with a mark or a failure
-// padded to the same size: that write needs no new directory entry and no
-// permission on the directory, and on a memory file system no new block. ARS
+// sync failed. ARS writes its run ID and boot ID into the record when it
+// starts, keeps it open, overwrites it in place with a mark or a failure
+// padded to runtimeRecordSize bytes, and at an orderly end empties it to that
+// many spaces: that write needs no new directory entry and no permission on
+// the directory, and on a memory file system no new block. ARS
 // holds an exclusive lock on the record while it runs, because a second ARS
 // would overwrite the first one's marks. The record must be a
 // regular file that ARS opens without following a symbolic link: a link, to
@@ -338,9 +353,9 @@ const runMarkName = ".ars-running"
 
 // runMark says that an ARS process of the boot BootID keeps its marks in
 // RuntimeRecord. ARS writes it at startup, once its runtime record is filled,
-// and removes it when it ends in order (FinishSyncs), so it is there after a
-// kill. A later process that has the record it names learns all it needs from
-// the record. One that does not, because the record is missing, empty or
+// and removes it when it ends in order before emptying the runtime record
+// (FinishSyncs), so it is there after a kill. A later process that has the
+// record it names learns all it needs from the record. One that does not, because the record is missing, empty or
 // another one, cannot learn whether the killed process was in a sync, and
 // starts with its writes stopped unless the host rebooted since.
 type runMark struct {
@@ -520,7 +535,8 @@ func runtimeRecordPage(marker syncFailureMarker) []byte {
 }
 
 // blankRuntimeRecord returns the runtime record that holds neither a failure
-// nor a mark, as an earlier version of ARS left it: spaces only.
+// nor a mark, as an orderly end leaves it and as an earlier version left it:
+// spaces only.
 func blankRuntimeRecord() []byte {
 	return bytes.Repeat([]byte{' '}, runtimeRecordSize)
 }
@@ -664,8 +680,8 @@ func decodeRuntimeRecord(path string, data []byte) syncFailureMarker {
 // the disk holds, since what a failed sync did not write is unknown.
 //
 // A run mark in the first of storageDirs, the storage root, that names this
-// boot and a runtime record which is not the one opened, or which was missing
-// or empty, stops writes too (runMark). A start whose writes are stopped
+// boot and a runtime record which is not the one opened, or which was missing,
+// empty or did not carry the mark's run ID, stops writes too (runMark). A start whose writes are stopped
 // leaves the runtime record and the run mark as they are, so that each later
 // start in this boot finds the same. A process that may write leaves
 // its own run mark there. It does so twice: first without a sync, as a marker

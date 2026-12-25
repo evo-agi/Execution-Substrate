@@ -1924,6 +1924,25 @@ def failed_sync_problems():
     return [found + ": reboot the host first"] if found else []
 
 
+def clean_record_with_run_id():
+    """Whether ARS's runtime record is a clean record carrying its run ID."""
+    state, data, _ = runtime_record()
+    return state == "blank" and valid_run_id(record_run_id(data))
+
+
+def clean_run_id_problem():
+    """What is wrong when a rollback stops ARS and leaves this clean record
+    with a run ID, and the build it goes back to may be one without run IDs,
+    or None. The script cannot tell from a backup build's bytes or revision
+    which build has run IDs, so every rollback treats the build it goes back
+    to as one that may be without them."""
+    if not clean_record_with_run_id():
+        return None
+    return (f"{SERVICE.label} left a clean record with its run ID in {SERVICE.runtime_dir}/{RUNTIME_RECORD}, which a "
+            f"build without run IDs takes for a failed sync, so {SERVICE.label} must not write again before the host "
+            "reboots")
+
+
 def runtime_dir_problems(running=False):
     """Why the service's runtime folder is not one systemd made for it:
     before the restart it may be missing, or left by an earlier run; once
@@ -2774,6 +2793,10 @@ def hold_after_failed_sync(report, steps, kept=None):
     if "failed_sync" in report:
         return True
     note_failed_sync(report, kept)
+    if "failed_sync" not in report:
+        problem = clean_run_id_problem()
+        if problem:
+            report["failed_sync"] = problem
     return "failed_sync" not in report or take_step(steps, f"keep {SERVICE.name} stopped until the host reboots",
                                                     hold_until_reboot, True)
 

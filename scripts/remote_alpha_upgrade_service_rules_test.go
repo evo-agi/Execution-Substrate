@@ -1110,7 +1110,7 @@ func TestServiceUpgradeRulesHoldFailureNamesDropIn(t *testing.T) {
 }
 
 const serviceUpgradeRulesLostRecordOddScript = `
-import importlib.util, json, sys
+import importlib.util, json, os, sys
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 upgrade = importlib.util.module_from_spec(spec)
@@ -1122,9 +1122,28 @@ path = "/var/lib/execution-substrate/ars/blobs/.ars-running"
 record = "/run/ars/ars-sync-state"
 mark = (path, "this boot", {"id": "0123456789abcdef0123456789abcdef",
                             "boot_id": "0b1c2d3e-4f50-4a61-8b72-9c83ad94be05", "runtime_record": record})
+record_file = os.path.join(sys.argv[2], "run", "ars", "ars-sync-state")
+os.makedirs(os.path.dirname(record_file), 0o700)
+def clean_check(raw):
+    with open(record_file, "wb") as handle:
+        handle.write(raw)
+    return upgrade.clean_record_with_run_id(), upgrade.clean_run_id_problem()
+clean = ("{\"id\":\"0123456789abcdef0123456789abcdef\",\"boot_id\":\"0b1c2d3e-4f50-4a61-8b72-9c83ad94be05\"}").encode().ljust(4096)
+failed = ("{\"id\":\"0123456789abcdef0123456789abcdef\",\"boot_id\":\"0b1c2d3e-4f50-4a61-8b72-9c83ad94be05\",\"error\":\"x\"}").encode().ljust(4096)
+with open(record_file, "wb") as handle:
+    handle.write(clean)
+upgrade.failed_sync = lambda kept=None: "earlier"
+upgrade.hold_until_reboot = lambda: None
+kept = {}
+kept_steps = []
+kept["result"] = upgrade.hold_after_failed_sync(kept, kept_steps)
 print(json.dumps({"no_data": upgrade.lost_record(mark, "none"),
                   "list_content": upgrade.lost_record((path, "this boot", []), "blank"),
-                  "list_mark_id": upgrade.run_mark_id((path, "this boot", []))}))
+                  "list_mark_id": upgrade.run_mark_id((path, "this boot", [])),
+                  "clean_clean": clean_check(clean), "clean_blank": clean_check(b" " * 4096),
+                  "clean_failed": clean_check(failed),
+                  "kept_result": kept["result"], "kept_message": kept.get("failed_sync"),
+                  "kept_steps": len(kept_steps)}))
 `
 
 func TestServiceUpgradeRulesRunIDRecordChecksForOddInput(t *testing.T) {
@@ -1142,14 +1161,32 @@ func TestServiceUpgradeRulesRunIDRecordChecksForOddInput(t *testing.T) {
 		NoData      string `json:"no_data"`
 		ListContent string `json:"list_content"`
 		ListMarkID  string `json:"list_mark_id"`
+		CleanClean  []any  `json:"clean_clean"`
+		CleanBlank  []any  `json:"clean_blank"`
+		CleanFailed []any  `json:"clean_failed"`
+		KeptResult  bool   `json:"kept_result"`
+		KeptMessage string `json:"kept_message"`
+		KeptSteps   int    `json:"kept_steps"`
 	}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("lost_record output %q: %v", out, err)
 	}
 	wantNoData := "ARS did not end in order (/var/lib/execution-substrate/ars/blobs/.ars-running is there), and /run/ars/ars-sync-state is gone, "
 	wantList := "ARS may not have ended in order, and /var/lib/execution-substrate/ars/blobs/.ars-running, which it leaves then, "
+	wantClean := "ARS left a clean record with its run ID in /run/ars/ars-sync-state, which a build without run IDs takes for a failed sync, "
 	if !strings.HasPrefix(got.NoData, wantNoData) || !strings.HasPrefix(got.ListContent, wantList) || got.ListMarkID != "" {
 		t.Fatalf("lost_record output %+v, want %q, %q and no run ID", got, wantNoData, wantList)
+	}
+	if len(got.CleanClean) != 2 || got.CleanClean[0] != true || !strings.HasPrefix(fmt.Sprint(got.CleanClean[1]), wantClean) {
+		t.Fatalf("clean_check on a clean run ID record = %v, want true and %q", got.CleanClean, wantClean)
+	}
+	for name, got := range map[string][]any{"blank": got.CleanBlank, "failed": got.CleanFailed} {
+		if len(got) != 2 || got[0] != false || got[1] != nil {
+			t.Fatalf("clean_check on a %s record = %v, want false and nil", name, got)
+		}
+	}
+	if !got.KeptResult || got.KeptMessage != "earlier" || got.KeptSteps != 1 {
+		t.Fatalf("hold_after_failed_sync with an earlier finding = %+v, want true, earlier and one hold step", got)
 	}
 }
 
