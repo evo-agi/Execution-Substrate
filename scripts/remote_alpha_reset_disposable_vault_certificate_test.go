@@ -177,8 +177,9 @@ case "$*" in
     if [ -e "$CALLS.stopping" ]; then echo deactivating
     elif [ -e "$CALLS.up" ] || [ "${ACTIVE_STATE-active}" = active ]; then state up
     else echo "$ACTIVE_STATE"; fi ;;
-  # systemd says the name once in a run. Later it gives no answer.
-  *--property=Id*) [ ! -e "$CALLS.id" ] || exit 1; : >"$CALLS.id"; echo "${UNIT_ID-vault.service}" ;;
+  # systemd says the name once in a run. Later, or without a name, it gives no
+  # answer, as while it re-executes itself: systemctl fails.
+  *--property=Id*) [ ! -e "$CALLS.id" ] && [ -n "${UNIT_ID-vault}" ] || exit 1; : >"$CALLS.id"; echo "${UNIT_ID-vault.service}" ;;
   *--property=MainPID*) echo 4711 ;;
   # An enabled unit that has stopped keeps the name of its last start.
   *--property=InvocationID*) [ -n "${NO_INVOCATION-}" ] || echo "start$(cat "$CALLS.up" 2>/dev/null)" ;;
