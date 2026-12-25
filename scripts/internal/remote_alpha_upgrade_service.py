@@ -1225,8 +1225,9 @@ def unasked_problems(seen):
     ready. One that is not is not required after the restart, so apply could
     leave a ready one down and not say so."""
     found = [(name, cannot_be_asked(name, state)) for name, state in seen.items()]
-    return [f"{problem}, so this upgrade could leave it down without saying so: mend that, or stop it first with "
-            f"`systemctl stop {name}`" for name, problem in found if problem]
+    return [f"{problem}, so this upgrade could leave it down without saying so: mend that, or, if it has only just "
+            f"started, run this again in a minute, or stop it first with `systemctl stop {name}`"
+            for name, problem in found if problem]
 
 
 def ready_dependents(seen):
@@ -3055,7 +3056,7 @@ def cmd_rollback(args):
         raise Refusal("; ".join(problems) + "; a rollback puts a backup back only over the files its apply "
                       "replaced or wrote, so this one is not put back: it is not the latest upgrade's backup, or "
                       "a file was changed after that upgrade (the user identity helper's allow, the signing key "
-                      "rotation or a hand edit)")
+                      "rotation or a hand edit); " + by_hand(backup_dir))
     result, unfinished = last_outcome(backup_dir, backup_dir)
     if result in ("rolled_back", "rolled_back_unhealthy", "rolled_back_reboot") and not unfinished:
         hint = ""

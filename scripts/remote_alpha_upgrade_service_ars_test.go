@@ -838,11 +838,13 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 			}
 			before := h.tree()
 			want := label + " runs, but whether it is ready cannot be read (" + tc.url + ": " + strings.TrimPrefix(tc.health, "error: ")
+			advice := "), so this upgrade could leave it down without saying so: mend that, or, if it has only just started, "
+			advice += "run this again in a minute, or stop it first with `systemctl stop " + tc.service + "`"
 			for _, run := range []func() (map[string]any, string, int){func() (map[string]any, string, int) { return h.check() }, h.apply} {
-				report, _, code := run()
+				report, stderr, code := run()
 				if problems := problemsOf(report); code != 1 || len(problems) != 1 || !strings.HasPrefix(problems[0], want) ||
-					!strings.HasSuffix(problems[0], "or stop it first with `systemctl stop "+tc.service+"`") {
-					t.Fatalf("exit %d problems %q, want one with %q", code, problems, want)
+					!strings.HasSuffix(problems[0], advice) {
+					t.Fatalf("exit %d problems %q stderr %q, want one with %q and %q", code, problems, stderr, want, advice)
 				}
 			}
 			requireSameTree(t, "a refused upgrade", before, h.tree())

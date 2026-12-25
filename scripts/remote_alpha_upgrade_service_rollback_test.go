@@ -698,6 +698,30 @@ func TestServiceUpgradeRollbackRefusesWhileAnotherBackupIsUnfinished(t *testing.
 	}
 }
 
+// A rollback of a finished upgrade whose file was changed since says why and
+// what to do next, as a rollback of an upgrade that did not finish does.
+func TestServiceUpgradeRollbackOfAFinishedUpgradeSaysWhatToDo(t *testing.T) {
+	t.Parallel()
+	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h.upgrade()
+	dir := h.onlyBackup()
+	changed := bytes.Replace(h.read(h.config()), []byte(`"service/control-plane"`), []byte(`"service/control-plane",
+      "user/claude"`), 1)
+	h.write(h.config(), changed, 0o640)
+	before := h.tree()
+	_, stderr, code := h.rollback(dir)
+	byHand := "note what changed in each such file since, put the backup's copy (in " + dir + ") back by hand, or remove the file where " +
+		"the backup has none, roll back again, and then make that change again"
+	want := "remote alpha AGS upgrade refused: /etc/execution-substrate/ags.json is neither what this backup's apply wrote nor what it replaced; " +
+		"a rollback puts a backup back only over the files its apply replaced or wrote, so this one is not put back: " +
+		"it is not the latest upgrade's backup, or a file was changed after that upgrade (the user identity helper's allow, " +
+		"the signing key rotation or a hand edit); " + byHand + "\n"
+	if code != 1 || stderr != want {
+		t.Fatalf("rollback over a file changed after a finished upgrade: exit %d\nstderr %q\nwant %q", code, stderr, want)
+	}
+	requireSameTree(t, "a refused rollback", before, h.tree())
+}
+
 // The config check's folder holds a copy of egs.json or ags.json, with the
 // private key. A signal ends check and apply only once it is removed, and one
 // that stayed is named until someone removes it.
