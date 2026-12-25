@@ -232,14 +232,15 @@ control_plane_operator_user() {
 #      follow one. It removes the files it created in batches, the files of
 #      every 256 walked directories and the rest when the walk is done, and
 #      refuses the first directory where one could not be removed;
-#   5. last, only when everything above passed, writes the index the way ARS
-#      does: a new 0600 file with the index's current content, renamed over
-#      it. The index then belongs to ARS's identity, as after ARS's first
-#      write. The copy is not synced, because ARS writes the index again and
-#      syncs it when it starts. An ARS whose writes are stopped does not, so
-#      the check leaves the index alone when the runtime record holds
+#   5. last, only when everything above passed, writes a new 0600 file with
+#      the index's current content, syncs that copy, and renames it over the
+#      index. The index then belongs to ARS's identity, as after ARS's first
+#      write. A failed sync of the copy is refused and leaves the old index in
+#      place, because the copy has not taken its place yet; the copy is then
+#      removed. It leaves the index alone when the runtime record holds
 #      anything but spaces, or when a marker of a failed sync or the run mark
-#      of an ARS that did not end in order is there.
+#      of an ARS that did not end in order is there: an ARS whose writes are
+#      stopped writes no index, so the index it will serve stays as it is.
 # Each step is one ARS takes, so a refusal names a step ARS would fail.
 # The walk starts no process per directory (the shell's own cd, redirections
 # and pattern matching do the work), because ARS's sha256/xx/yy layout grows to
@@ -254,8 +255,9 @@ control_plane_operator_user() {
 # Storage that an earlier bring-up wrote as root, or that is shared through
 # another group, fails with the exact sudo chown that hands it back; the check
 # does not repair ownership itself. The
-# image must provide /bin/sh with mktemp, flock, xargs, rm, wc, tr, cat, chmod
-# and mv, as the generated control-plane image does through Alpine's BusyBox.
+# image must provide /bin/sh with mktemp, flock, xargs, rm, wc, tr, cat, chmod,
+# mv and sync, as the generated control-plane image does through Alpine's
+# BusyBox.
 verify_ars_storage_for_operator() {
   local config_path=$1
   local container_user=$2
@@ -576,8 +578,8 @@ list=
 # A runtime record that is neither empty nor the 4096 spaces ARS fills it with,
 # or a marker of a failed sync, starts ARS with its writes stopped, unless the
 # host rebooted since. So can the run mark of an ARS that did not end in order.
-# Such an ARS never writes the index, so nothing would sync a copy put in its
-# place here. Otherwise ARS writes it itself.
+# Such an ARS never writes the index and serves the one it finds, so the check
+# leaves the index alone. Otherwise ARS writes it again when it starts.
 record_size=$(wc -c < "$runtime/ars-sync-state") && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c) || exit 1
 case $record_size:$record_text in
   0:0 | 4096:0) ;;
@@ -592,6 +594,11 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX 2>/dev/null) || {
 }
 cat -- "$index" 2>/dev/null > "$current_tmp" || refuse index "$index" "ARS cannot read the index file"
 chmod 600 "$current_tmp" 2>/dev/null || refuse "index directory" "$dir" "ARS cannot set the mode of its own file in this directory"
+sync_error=$(sync -- "$current_tmp" 2>&1) || {
+  status=$?
+  [ -n "$sync_error" ] || sync_error="exit status $status"
+  refuse "index sync" "$index" "ARS cannot sync the new index file before it replaces the old one ($sync_error)"
+}
 mv -f -- "$current_tmp" "$index" 2>/dev/null || refuse "index replace" "$index" "ARS cannot rename a new file over the index file"
 current_tmp=
 '''
@@ -694,6 +701,11 @@ if result.returncode == 42 and record.startswith("REFUSE\t"):
             refuse(
                 message, path + ". ARS writes the index that way, and an immutable or append-only attribute on the"
                 " index or its directory prevents it for everyone"
+            )
+        if kind == "index sync":
+            refuse(
+                message, path + ". ARS syncs a new copy of the index before it renames that copy over the index,"
+                " so the old index is still in place; the storage device or file system refused the sync"
             )
         if kind == "above":
             refuse(

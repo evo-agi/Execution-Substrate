@@ -425,6 +425,271 @@ func TestSubmitStopsOnceItsRequestEnds(t *testing.T) {
 	})
 }
 
+// requestEndingRoundTripper waits at path until the request's context ends
+// after start, then answers with the context's error.
+type requestEndingRoundTripper struct {
+	next  http.RoundTripper
+	path  string
+	from  int32
+	seen  atomic.Int32
+	start func()
+}
+
+func (r *requestEndingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.URL.Path != r.path || r.seen.Add(1) < r.from {
+		return r.next.RoundTrip(request)
+	}
+	r.start()
+	select {
+	case <-request.Context().Done():
+		return nil, request.Context().Err()
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("the request had no end")
+	}
+}
+
+// A caller that leaves or sends more gets the same answer during resolution
+// and during Nomad's access-control check, and no run starts. For the time
+// limit see TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff.
+func TestSubmitAnswersRequestEndedDuringResolveAndAccessControl(t *testing.T) {
+	for _, cause := range []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{name: "caller leaves", cause: context.Canceled, want: "the request ended before ES sent the run to Nomad, so no run was started: submit again"},
+		{
+			name:  "more data",
+			cause: callerauth.ErrMoreData,
+			want: "more data arrived on the connection before ES answered, so no run was started: " +
+				"submit again, and send nothing more until the answer arrives",
+		},
+	} {
+		for _, step := range []struct {
+			name string
+			path string
+		}{
+			{name: "resolve", path: egscontract.NoncedTrustModelPath},
+			{name: "access control", path: "/v1/acl/token/self"},
+		} {
+			t.Run(cause.name+" during "+step.name, func(t *testing.T) {
+				f := newTrustRecheckFixture(t)
+				ctx, end := context.WithCancelCause(testCallerContext())
+				defer end(nil)
+				var started atomic.Bool
+				start := func() {
+					started.Store(true)
+					end(cause.cause)
+				}
+				var nomadRequests atomic.Int32
+				egsBase := f.service.egsClient.client.Transport
+				nomadBase := f.service.nomadClient.client.Transport
+				nomadTransport := http.RoundTripper(nomadBase)
+				if step.name == "resolve" {
+					f.service.egsClient.client.Transport = &requestEndingRoundTripper{next: egsBase, path: step.path, from: 1, start: start}
+				} else {
+					nomadTransport = &requestEndingRoundTripper{next: nomadBase, path: step.path, from: 1, start: start}
+				}
+				f.service.nomadClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+					nomadRequests.Add(1)
+					return nomadTransport.RoundTrip(request)
+				})
+				result, err := f.service.Submit(ctx, f.request)
+				assertSubmitEndedError(t, err, cause.want)
+				if !started.Load() || ctx.Err() == nil {
+					t.Fatalf("started=%t ctxErr=%v", started.Load(), ctx.Err())
+				}
+				if result != (SubmitResult{}) || f.nomad.count() != 0 {
+					t.Fatalf("result=%+v nomad=%d", result, f.nomad.count())
+				}
+				if step.name == "resolve" && nomadRequests.Load() != 0 {
+					t.Fatalf("Nomad received %d requests before the answer", nomadRequests.Load())
+				}
+				if step.name == "access control" && nomadRequests.Load() != 1 {
+					t.Fatalf("Nomad received %d requests during the access-control check, want 1", nomadRequests.Load())
+				}
+				entries, readErr := os.ReadDir(f.stagingRoot)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("the ended Submit claimed a staging root: %v", entries)
+				}
+			})
+		}
+	}
+}
+
+// A refusal that arrives while the request is still live keeps its own answer;
+// only a later end does not replace it.
+func TestSubmitKeepsARefusalThatCameBeforeTheRequestEnds(t *testing.T) {
+	t.Run("resolve", func(t *testing.T) {
+		f := newTrustRecheckFixture(t)
+		f.egs.failing(true)
+		ctx, end := context.WithCancelCause(testCallerContext())
+		defer end(nil)
+		result, err := f.service.Submit(ctx, f.request)
+		assertAdmissionError(t, err, http.StatusServiceUnavailable, "trust_model_unavailable")
+		if err.Message != "trust model is unavailable" {
+			t.Fatalf("message %q, want the trust-model refusal", err.Message)
+		}
+		if result != (SubmitResult{}) || f.nomad.count() != 0 {
+			t.Fatalf("result=%+v nomad=%d", result, f.nomad.count())
+		}
+		end(nil)
+		if ctx.Err() == nil {
+			t.Fatal("control: the request did not end after the refusal")
+		}
+	})
+	t.Run("access control", func(t *testing.T) {
+		f := newTrustRecheckFixture(t)
+		base := f.service.nomadClient.client.Transport
+		f.service.nomadClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/v1/acl/token/self" {
+				body := []byte("private-nomad-body")
+				return fakeNomadResponse(http.StatusForbidden, body, int64(len(body))), nil
+			}
+			return base.RoundTrip(request)
+		})
+		ctx, end := context.WithCancelCause(testCallerContext())
+		defer end(nil)
+		result, err := f.service.Submit(ctx, f.request)
+		assertAdmissionError(t, err, http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable)
+		if err.Message != nomadAccessControlCheckFailedMessage {
+			t.Fatalf("message %q, want the access-control refusal", err.Message)
+		}
+		if strings.Contains(err.Message, "private-nomad-body") {
+			t.Fatal("the stand-in's body escaped into the refusal")
+		}
+		if result != (SubmitResult{}) || f.nomad.count() != 0 {
+			t.Fatalf("result=%+v nomad=%d", result, f.nomad.count())
+		}
+		end(nil)
+		if ctx.Err() == nil {
+			t.Fatal("control: the request did not end after the refusal")
+		}
+	})
+}
+
+// If the request ends before a step returns its refusal, the answer is the
+// request-ended answer and not the step's refusal.
+func TestSubmitAnswersRequestEndedWhenTheRequestEndsBeforeTheRefusal(t *testing.T) {
+	t.Run("resolve", func(t *testing.T) {
+		f := newTrustRecheckFixture(t)
+		f.egs.failing(true)
+		ctx, end := context.WithCancelCause(testCallerContext())
+		defer end(nil)
+		f.egs.observe(func() { end(context.Canceled) })
+		var nomadRequests atomic.Int32
+		base := f.service.nomadClient.client.Transport
+		f.service.nomadClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			nomadRequests.Add(1)
+			return base.RoundTrip(request)
+		})
+		result, err := f.service.Submit(ctx, f.request)
+		assertRequestEndedError(t, err)
+		if ctx.Err() == nil || result != (SubmitResult{}) || f.nomad.count() != 0 {
+			t.Fatalf("ctxErr=%v result=%+v nomad=%d", ctx.Err(), result, f.nomad.count())
+		}
+		if nomadRequests.Load() != 0 {
+			t.Fatalf("Nomad received %d requests before the answer", nomadRequests.Load())
+		}
+	})
+	t.Run("access control", func(t *testing.T) {
+		f := newTrustRecheckFixture(t)
+		ctx, end := context.WithCancelCause(testCallerContext())
+		defer end(nil)
+		var reached atomic.Bool
+		base := f.service.nomadClient.client.Transport
+		f.service.nomadClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/v1/acl/token/self" {
+				reached.Store(true)
+				end(context.Canceled)
+				body := []byte("private-nomad-body")
+				return fakeNomadResponse(http.StatusForbidden, body, int64(len(body))), nil
+			}
+			return base.RoundTrip(request)
+		})
+		result, err := f.service.Submit(ctx, f.request)
+		assertRequestEndedError(t, err)
+		if !reached.Load() || ctx.Err() == nil || result != (SubmitResult{}) || f.nomad.count() != 0 {
+			t.Fatalf("reached=%t ctxErr=%v result=%+v nomad=%d", reached.Load(), ctx.Err(), result, f.nomad.count())
+		}
+	})
+}
+
+// A step that completes successfully after the request ends still answers
+// requestEndedSubmissionError instead of going on to the next effect.
+func TestSubmitAnswersRequestEndedWhenAStepCompletesAfterTheRequestEnds(t *testing.T) {
+	t.Run("resolve", func(t *testing.T) {
+		f := newTrustRecheckFixture(t)
+		ctx, end := context.WithCancelCause(testCallerContext())
+		defer end(nil)
+		egsBase := f.service.egsClient.client.Transport
+		f.service.egsClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			response, roundTripErr := egsBase.RoundTrip(request)
+			if roundTripErr != nil {
+				return response, roundTripErr
+			}
+			if request.URL.Path == egscontract.NoncedTrustModelPath {
+				end(context.Canceled)
+			}
+			return response, nil
+		})
+		var nomadRequests atomic.Int32
+		nomadBase := f.service.nomadClient.client.Transport
+		f.service.nomadClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			nomadRequests.Add(1)
+			return nomadBase.RoundTrip(request)
+		})
+		result, err := f.service.Submit(ctx, f.request)
+		assertRequestEndedError(t, err)
+		if result != (SubmitResult{}) || f.nomad.count() != 0 {
+			t.Fatalf("result=%+v nomad=%d", result, f.nomad.count())
+		}
+		if nomadRequests.Load() != 0 {
+			t.Fatalf("Nomad received %d requests before the answer", nomadRequests.Load())
+		}
+		entries, readErr := os.ReadDir(f.stagingRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("the ended Submit claimed a staging root: %v", entries)
+		}
+	})
+	t.Run("access control", func(t *testing.T) {
+		f := newTrustRecheckFixture(t)
+		ctx, end := context.WithCancelCause(testCallerContext())
+		defer end(nil)
+		var reached atomic.Bool
+		nomadBase := f.service.nomadClient.client.Transport
+		f.service.nomadClient.client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			response, roundTripErr := nomadBase.RoundTrip(request)
+			if roundTripErr != nil {
+				return response, roundTripErr
+			}
+			if request.URL.Path == "/v1/acl/policy/anonymous" {
+				reached.Store(true)
+				end(context.Canceled)
+			}
+			return response, nil
+		})
+		result, err := f.service.Submit(ctx, f.request)
+		assertRequestEndedError(t, err)
+		if !reached.Load() || result != (SubmitResult{}) || f.nomad.count() != 0 {
+			t.Fatalf("reached=%t result=%+v nomad=%d", reached.Load(), result, f.nomad.count())
+		}
+		entries, readErr := os.ReadDir(f.stagingRoot)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("the ended Submit claimed a staging root: %v", entries)
+		}
+	})
+}
+
 // waitingRoundTripper answers no request to path, from the given one on, until
 // the request's own context ends, or 10 s have passed.
 type waitingRoundTripper struct {

@@ -61,6 +61,56 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Copy of remote_alpha_write_service_file from
+# scripts/internal/remote_alpha_service_file.sh, which explains it;
+# TestRemoteAlphaServiceFileCopiesMatch keeps the two identical.
+remote_alpha_write_service_file() {
+  local group_id
+  group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
+  # The program below takes standard input, so the content moves to
+  # descriptor 3 first.
+  python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import contextlib
+import os
+import sys
+
+path, group_id = sys.argv[1:3]
+if not group_id.isdigit():
+    sys.exit(f"remote alpha service file: the group for {path} does not exist or has no numeric ID; the file was not changed")
+try:
+    with open(3, "rb") as source:
+        content = source.read()
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot read what to write to {path}: {exc.strerror}; the file was not changed")
+if not content:
+    sys.exit(f"remote alpha service file: there is nothing to write to {path}; the file was not changed")
+folder, name = os.path.split(path)
+new_name = f".{name}.{os.urandom(8).hex()}.tmp"
+try:
+    folder_fd = os.open(folder, os.O_RDONLY)
+    new_fd = os.open(new_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
+    try:
+        with os.fdopen(new_fd, "wb") as new_file:
+            os.fchown(new_fd, -1, int(group_id))
+            os.fchmod(new_fd, 0o640)
+            new_file.write(content)
+            new_file.flush()
+            os.fsync(new_fd)
+        os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except BaseException:
+        # A signal can arrive just after the new file took FILE's name.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new_name, dir_fd=folder_fd)
+        raise
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}; the file was not changed")
+try:
+    os.fsync(folder_fd)
+except OSError as exc:
+    sys.exit(f"remote alpha service file: {path} was replaced, but its folder cannot be synced to disk: {exc.strerror}; a power cut may bring the old file back, so check the disk and run this again")
+REMOTE_ALPHA_SERVICE_FILE_PY
+}
+
 remote_alpha_ags_hardening_init_expected_slice_inputs() {
   remote_alpha_ags_hardening_expected_service_name="${remote_alpha_ags_hardening_expected_service_name:-ags}"
   remote_alpha_ags_hardening_expected_service_user="${remote_alpha_ags_hardening_expected_service_user:-ags}"
@@ -553,15 +603,71 @@ remote_alpha_ags_hardening_apply_permissions() {
   done
 }
 
-remote_alpha_ags_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}"
+# systemd runs what a drop-in says as root, and reads more than one folder for
+# them. While the folder of each drop-in and each entry in it are root's alone,
+# nobody else can change them later in the run.
+remote_alpha_ags_hardening_refuse_foreign_dropins() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" shown="" folders="" folder="" foreign="" advice=""
 
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF
-[Service]
+  # systemctl shows the paths as words of a shell.
+  if ! shown="$(systemctl show "${unit}" -p DropInPaths --value)" ||
+    ! folders="$(python3 -I -c 'import os, shlex, sys; print("\n".join(dict.fromkeys(map(os.path.dirname, [sys.argv[1], *shlex.split(sys.argv[2])]))))' \
+      "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}/" "${shown}")"; then
+    echo "cannot ask systemd for the drop-ins of ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  while IFS= read -r folder; do
+    [[ -e "${folder}" || -L "${folder}" ]] || continue
+    # EUID is root in production, and the test user in tests.
+    if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
+      echo "cannot look through the systemd drop-in folder ${folder}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    foreign="${foreign%%$'\n'*}"
+    case "${foreign}" in
+      "") continue ;;
+      "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
+      *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
+    esac
+    printf '%q is a link, belongs to another account than root, or can be written by others, and systemd runs what %s, and run this tool again; %s was not restarted\n' \
+      "${foreign}" "${advice}" "${unit}" >&2
+    return 1
+  done <<<"${folders}"
+}
+
+# systemd takes the service's account from this file, so the file gets its name
+# only when it is whole and on disk. It holds no secret, and every account may
+# read it.
+remote_alpha_ags_hardening_write_dropin() {
+  local dropin_group="root"
+  local dropin="[Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
-Group=${REMOTE_ALPHA_SERVICE_GROUP}
-EOF
-  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+Group=${REMOTE_ALPHA_SERVICE_GROUP}"
+
+  install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
+  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
+}
+
+# systemd can take a setting from another file too, so this compares what it
+# would use for the service with the drop-in's line of each named setting.
+remote_alpha_ags_hardening_dropin_gives() {
+  local shown="" name="" setting=""
+
+  shown="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p User -p Group -p UMask)" || return 1
+  for name in "$@"; do
+    setting="$(grep "^${name}=" "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}")" || return 1
+    grep -Fqx -- "${setting}" <<<"${shown}" || return 1
+  done
+}
+
+# The account of the service's main process, as user:group. The unit says only
+# which account systemd would use.
+remote_alpha_ags_hardening_process_account() {
+  local pid=""
+
+  pid="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p MainPID --value)" || return 1
+  stat -c '%U:%G' "/proc/${pid:-0}" 2>/dev/null
 }
 
 remote_alpha_ags_hardening_service_meta() {
@@ -845,6 +951,7 @@ remote_alpha_ags_hardening_write_summary() {
   local publish_meta_path=$8
   local ds_not_in_docker_group=$9
   local passwordless_sudo_for_ds=${10}
+  local process_account=${11}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -860,7 +967,8 @@ remote_alpha_ags_hardening_write_summary() {
     "${REMOTE_ALPHA_SERVICE_GROUP}" \
     "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
     "${REMOTE_ALPHA_CONFIG_PATH}" \
-    "${remote_alpha_ags_hardening_summary_schema_version}" <<'PY'
+    "${remote_alpha_ags_hardening_summary_schema_version}" \
+    "${process_account}" <<'PY'
 import json
 import pathlib
 import sys
@@ -881,6 +989,7 @@ service_group = sys.argv[12]
 dropin_path = sys.argv[13]
 config_path = sys.argv[14]
 schema_version = sys.argv[15]
+process_user, _, process_group = sys.argv[16].partition(":")
 
 tls_files = [
     runtime["tls"]["cert_file"],
@@ -901,8 +1010,8 @@ summary = {
     },
     "service": {
         "name": "ags",
-        "user": service_user,
-        "group": service_group,
+        "user": process_user,
+        "group": process_group,
         "binary_path": runtime["binary_path"],
         "config_path": runtime["config_path"],
         "health_url": runtime["health_url"],
@@ -990,8 +1099,10 @@ remote_alpha_ags_hardening_main() {
   local runtime_meta_path health_env_meta_path ags_meta_path ars_meta_path egs_meta_path es_meta_path
   local health_result_path health_error_path publish_result_path publish_error_path publish_request_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
+  local process_account=""
   local overall_ok=true
 
   remote_alpha_ags_hardening_require_pinned_slice_inputs || return 1
@@ -1004,6 +1115,8 @@ remote_alpha_ags_hardening_main() {
 
   remote_alpha_ags_hardening_require_command python3 || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
+  # A run that stops early leaves no summary of an earlier run behind.
+  rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
   remote_alpha_ags_hardening_require_command curl || return 1
   remote_alpha_ags_hardening_require_command systemctl || return 1
   remote_alpha_ags_hardening_require_command getent || return 1
@@ -1011,10 +1124,13 @@ remote_alpha_ags_hardening_main() {
   remote_alpha_ags_hardening_require_command useradd || return 1
   remote_alpha_ags_hardening_require_command chown || return 1
   remote_alpha_ags_hardening_require_command chmod || return 1
-  remote_alpha_ags_hardening_require_command mkdir || return 1
+  remote_alpha_ags_hardening_require_command install || return 1
+  remote_alpha_ags_hardening_require_command stat || return 1
+  remote_alpha_ags_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  printf -v tmpdir_literal '%q' "${tmpdir}"
+  trap "rm -rf -- ${tmpdir_literal}" EXIT
 
   runtime_meta_path="${tmpdir}/runtime.json"
   health_env_meta_path="${tmpdir}/health-env.json"
@@ -1043,12 +1159,27 @@ remote_alpha_ags_hardening_main() {
   remote_alpha_ags_hardening_verify_runtime_paths "${runtime_meta_path}" "${health_env_meta_path}" || return 1
   remote_alpha_ags_hardening_assert_unit_execstart || return 1
 
+  # Before the first change.
+  remote_alpha_ags_hardening_refuse_foreign_dropins || return 1
+
   remote_alpha_ags_hardening_ensure_group || return 1
   remote_alpha_ags_hardening_ensure_user || return 1
   remote_alpha_ags_hardening_apply_permissions "${runtime_meta_path}" || return 1
-  remote_alpha_ags_hardening_write_dropin || return 1
+  if ! remote_alpha_ags_hardening_write_dropin; then
+    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
 
-  systemctl daemon-reload
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  if ! remote_alpha_ags_hardening_dropin_gives User Group; then
+    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ags_hardening_refuse_foreign_dropins || return 1
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 
@@ -1099,6 +1230,13 @@ remote_alpha_ags_hardening_main() {
     overall_ok=false
   fi
 
+  # After the probes, because a service that answers has its final account.
+  process_account="$(remote_alpha_ags_hardening_process_account)" || true
+  if [[ "${process_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
+    echo "the main process of ${REMOTE_ALPHA_SERVICE_NAME}.service runs as ${process_account:-no account}, not as ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; read its unit with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
+    overall_ok=false
+  fi
+
   ds_not_in_docker_group="$(remote_alpha_ags_hardening_ds_not_in_docker_group)"
   passwordless_sudo_for_ds="$(remote_alpha_ags_hardening_passwordless_sudo_for_ds)"
 
@@ -1120,7 +1258,8 @@ remote_alpha_ags_hardening_main() {
     "${tmpdir}/health-meta.json" \
     "${tmpdir}/publish-meta.json" \
     "${ds_not_in_docker_group}" \
-    "${passwordless_sudo_for_ds}"
+    "${passwordless_sudo_for_ds}" \
+    "${process_account}"
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 

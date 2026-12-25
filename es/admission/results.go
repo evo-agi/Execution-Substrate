@@ -65,9 +65,6 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 
 	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
 	if err != nil {
-		if err.Status == http.StatusConflict {
-			return ExecutionResultBundle{}, resultUnavailableError("execution result is not available yet")
-		}
 		return ExecutionResultBundle{}, err
 	}
 
@@ -377,31 +374,6 @@ func (s *Service) retainedResultRunDir(locator executionLocator) string {
 
 func (s *Service) retainedNormalizationEvidencePath(locator executionLocator) string {
 	return filepath.Join(s.retainedResultRunDir(locator), ownershipNormalizationMarkerName)
-}
-
-func (s *Service) reconcileRetainedResultArtifacts(
-	locator executionLocator,
-	targetOwner executionPlatformStateOwner,
-	stageMarker *ownershipNormalizationMarker,
-	stageMarkerBytes []byte,
-) error {
-	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
-	if err != nil {
-		return err
-	}
-	defer roots.close()
-	if !roots.results.observed() {
-		return fmt.Errorf("execution results root is absent")
-	}
-	resultDirectory, _, err := openOrCreateRetainedResultDirectory(roots, locator.RunID, targetOwner)
-	if err != nil {
-		return err
-	}
-	defer resultDirectory.close()
-	if _, err := resultDirectory.regularFileExists(resultBundleFileName, retainedResultBundleFileMode); err != nil {
-		return err
-	}
-	return resultDirectory.ensureNormalizationEvidence(stageMarker, stageMarkerBytes, ownershipExpectationsForRun(locator.RunID, targetOwner, false))
 }
 
 type retainedResultDirectory struct {
