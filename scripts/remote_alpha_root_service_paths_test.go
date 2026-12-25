@@ -560,18 +560,18 @@ func newVaultMigrationFixture(t *testing.T) vaultMigrationFixture {
 	return f
 }
 
-func (f vaultMigrationFixture) run(t *testing.T, args string) (string, error) {
+func (f vaultMigrationFixture) run(t *testing.T, args string, env ...string) (string, error) {
 	t.Helper()
-	output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(f.fakeBin, "REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+f.mutations),
+	output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(f.fakeBin, append(env, "REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+f.mutations)...),
 		"remote_alpha_migrate_vault_service_user_main "+args)
 	return string(output), err
 }
 
 // checkOnly writes the preflight the apply step reuses and returns it.
-func (f vaultMigrationFixture) checkOnly(t *testing.T) map[string]any {
+func (f vaultMigrationFixture) checkOnly(t *testing.T, env ...string) map[string]any {
 	t.Helper()
 	// A blocked plan exits 1 and still writes its summary, which callers read.
-	output, _ := f.run(t, fmt.Sprintf("--summary-path %q --es-config-path %q --healthcheck-env-path %q", f.preflight, f.ESConfigPath, f.HealthEnvPath))
+	output, _ := f.run(t, fmt.Sprintf("--summary-path %q --es-config-path %q --healthcheck-env-path %q", f.preflight, f.ESConfigPath, f.HealthEnvPath), env...)
 	summary := readJSONFile(t, f.preflight)
 	if summary == nil {
 		t.Fatalf("check-only wrote no summary\n%s", output)
@@ -579,10 +579,10 @@ func (f vaultMigrationFixture) checkOnly(t *testing.T) map[string]any {
 	return summary
 }
 
-func (f vaultMigrationFixture) apply(t *testing.T) (map[string]any, string, error) {
+func (f vaultMigrationFixture) apply(t *testing.T, env ...string) (map[string]any, string, error) {
 	t.Helper()
 	output, err := f.run(t, fmt.Sprintf("--apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
-		f.summary, f.preflight, f.BackupRootDir, f.ESConfigPath, f.HealthEnvPath))
+		f.summary, f.preflight, f.BackupRootDir, f.ESConfigPath, f.HealthEnvPath), env...)
 	return readJSONFile(t, f.summary), output, err
 }
 
@@ -922,6 +922,12 @@ func byPathOwnershipChangeLines(source string) []string {
 // client_failures.sh's line is the text of a refusal too: it tells the caller
 // to run chmod go-w on their own folder.
 //
+// The ARS, EGS and AGS hardening helpers each have one install -d, which gives
+// the service's systemd drop-in folder mode 0755. The folder's path is fixed,
+// and it is in /etc/systemd/system, which only root can change. One of the three
+// lines of remote_alpha_migrate_vault_service_user.sh is the text of a refusal,
+// which tells the caller what to run.
+//
 // remote_alpha_runtime_security_boundary_check.sh's line came with #347: it
 // sets the mode of the temporary file that the same shell has just created
 // with mktemp in the summary's folder. remote_alpha_prepare_output_dir has
@@ -938,11 +944,11 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             6,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
-	"scripts/internal/remote_alpha_harden_ags_service.sh":             10,
-	"scripts/internal/remote_alpha_harden_ars_service.sh":             6,
-	"scripts/internal/remote_alpha_harden_egs_service.sh":             6,
+	"scripts/internal/remote_alpha_harden_ags_service.sh":             11,
+	"scripts/internal/remote_alpha_harden_ars_service.sh":             7,
+	"scripts/internal/remote_alpha_harden_egs_service.sh":             7,
 	"scripts/internal/remote_alpha_host_firewall.sh":                  7,
-	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     2,
+	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     3,
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          5,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":       3,
@@ -1028,7 +1034,9 @@ func TestServiceFolderStepsChangeOwnersOnlyThroughDescriptors(t *testing.T) {
 	if lines := byPathOwnershipChangeLines(applyStep); len(lines) > 0 {
 		t.Errorf("the Vault migration's apply step changes owners or modes by name: %q", lines)
 	}
-	assertContainsAll(t, "Vault migration apply step", applyStep, "DIR_OPEN_FLAGS", "os.fchown(", "os.fchmod(", "for apply in (False, True):")
+	assertContainsAll(t, "Vault migration apply step", applyStep, "DIR_OPEN_FLAGS", "os.fchown(", "os.fchmod(")
+	assertContainsAll(t, "Vault migration switch", docSection(t, migrate, "def switch_vault_account(", "\n\n\n"),
+		"change_paths(targets, account, keep_existing, apply=False)\n", "for apply in (False, True):\n                change_paths(targets, account, keep_existing, apply)\n")
 	assertContainsNone(t, "Vault migration helper", migrate, `["chown"`, `["chmod"`, `"-R"`)
 
 	// #35, converted at the #49 sync: the bootstrap's temporary-config step
