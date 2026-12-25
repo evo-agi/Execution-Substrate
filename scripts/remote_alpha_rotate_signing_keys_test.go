@@ -1239,6 +1239,9 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 	if code != 0 || result["result"] != "rolled_back" {
 		t.Fatalf("rollback exit %d result %v steps %v\nstderr %s", code, result["result"], result["rollback_steps"], stderr)
 	}
+	if fault, asked := result["store_fault"]; asked {
+		t.Errorf("the services answer, and the rollback asked the store: %q", fault)
+	}
 	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("rollback did not put the configs and the index back")
 	}

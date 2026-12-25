@@ -493,7 +493,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 	)
 	rotation := mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py")
 	assertContainsAll(t, "scripts/internal/remote_alpha_rotate_signing_keys.py", rotation, `add_argument("--new-store"`, "with --new-store\"", ", which is not among the keys in {path}. ",
-		`"AGS and EGS could not sign with their new keys, so they would not start: {fault}"`, `"; the secret store does not sign for AGS and EGS: {fault}"`, " again, the key that the rotation with the ",
+		`"AGS and EGS could not sign with their new keys, so they would not start: {fault}"`, `"; the secret store does not sign for AGS and EGS: {fault}"`, `f"apply failed: {failure}; {result_text(report)}`, " again, the key that the rotation with the ",
 		`os.path.join(SCRIPTS_DIR, "vault_setup.sh")`)
 	assertContainsAll(t, vaultSetupScript, script, "`"+rotationWrapper+" apply --new-store`")
 	// The commands between these two are run by the script's own tests.

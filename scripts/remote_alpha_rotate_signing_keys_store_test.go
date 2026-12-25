@@ -154,7 +154,7 @@ func TestSigningKeyRotationNamesACopyThatDoesNotSayWhichKeyItHolds(t *testing.T)
 		file := backup + "/" + role + ".json"
 		whole := mustRead(t, h.path(file))
 		for content, why := range map[string]string{
-			whole[:len(whole)/2]:                  file + " ",
+			whole[:len(whole)/2]:                  file + " is not JSON that every service reads the same way: ",
 			"{}":                                  file + " names no signing key; ",
 			`{"signer": null}`:                    file + " names no signing key; ",
 			`{"signer": {"key_id": "ags-local"}}`: file + " names no signing key; ",
