@@ -128,7 +128,7 @@ execution-substrate/scripts TestRemoteAlphaUpgradeESFailedRestoreNeverSaysRestor
 execution-substrate/scripts TestRemoteAlphaUpgradeESReportSurvivesAnUnwritableSummary
 execution-substrate/scripts TestRemoteAlphaUpgradeESLastLookDecides
 execution-substrate/scripts TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState
-execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreWaitsForNomadsLeader
+execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreAsksAgain
 
 
 # Tests that skip themselves on the runner.

@@ -398,38 +398,47 @@ func TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState(t *testing.T) {
 	}
 }
 
-// TestRemoteAlphaUpgradeESRestoreWaitsForNomadsLeader holds that the restore
-// asks Nomad again for its leader instead of failing at the first answer.
-func TestRemoteAlphaUpgradeESRestoreWaitsForNomadsLeader(t *testing.T) {
-	h := esRulesHost(t)
-	if _, stderr, code := h.apply(); code != 0 {
-		t.Fatalf("apply exited %d: %s", code, stderr)
-	}
-	backupDir, _ := readSummary(t, h)
-	if err := os.Rename(filepath.Join(h.bin, "curl"), filepath.Join(h.bin, "curl-original")); err != nil {
-		t.Fatal(err)
-	}
-	body := `#!/usr/bin/env bash
+// TestRemoteAlphaUpgradeESRestoreAsksAgain holds the two waits of a restore:
+// Nomad may name its leader, and ES may answer as ready, only after a while.
+func TestRemoteAlphaUpgradeESRestoreAsksAgain(t *testing.T) {
+	for _, tc := range []struct{ name, url, marker, content string }{
+		{"Nomad has no leader at first", "http://127.0.0.1:4646/v1/status/leader", "no-leader", ""},
+		{"ES is not ready at first", "https://127.0.0.1:8445/health", "es-health-body", `{"status":"unhealthy","ready":false}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := esRulesHost(t)
+			if _, stderr, code := h.apply(); code != 0 {
+				t.Fatalf("apply exited %d: %s", code, stderr)
+			}
+			backupDir, _ := readSummary(t, h)
+			if err := os.Rename(filepath.Join(h.bin, "curl"), filepath.Join(h.bin, "curl-original")); err != nil {
+				t.Fatal(err)
+			}
+			h.mark("first-answer", tc.content)
+			// The marker is there for the first question about this address only.
+			body := fmt.Sprintf(`#!/usr/bin/env bash
 set -u
-if [[ "${@: -1}" == http://127.0.0.1:4646/v1/status/leader && ! -e "$FAKE_STATE/leader-asked" ]]; then
-  touch "$FAKE_STATE/leader-asked" "$FAKE_STATE/no-leader"
+if [[ "${@: -1}" == %q && -e "$FAKE_STATE/first-answer" ]]; then
+  mv "$FAKE_STATE/first-answer" "$FAKE_STATE/%s"
   "$(dirname "$0")/curl-original" "$@"; code=$?
-  rm "$FAKE_STATE/no-leader"
+  mv "$FAKE_STATE/%s" "$FAKE_STATE/was-asked"
   exit "$code"
 fi
 exec "$(dirname "$0")/curl-original" "$@"
-`
-	if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
-	if code != 0 {
-		t.Fatalf("rollback exited %d, want 0: Nomad named its leader at the second question\nstdout %s\nstderr %s", code, stdout, stderr)
-	}
-	if !h.marked("leader-asked") {
-		t.Fatal("nobody asked for the leader, so this row shows nothing")
-	}
-	if want := wantHostState("active", "active"); !reflect.DeepEqual(rollbackJSON(t, stdout)["after"], any(want)) {
-		t.Fatalf("after %v, want %v", rollbackJSON(t, stdout)["after"], want)
+`, tc.url, tc.marker, tc.marker)
+			if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+			if code != 0 {
+				t.Fatalf("rollback exited %d, want 0: the second answer was good\nstdout %s\nstderr %s", code, stdout, stderr)
+			}
+			if !h.marked("was-asked") {
+				t.Fatal("the address was not asked, so this row shows nothing")
+			}
+			if after, want := rollbackJSON(t, stdout)["after"], wantHostState("active", "active"); !reflect.DeepEqual(after, any(want)) {
+				t.Fatalf("after %v, want %v", after, want)
+			}
+		})
 	}
 }
