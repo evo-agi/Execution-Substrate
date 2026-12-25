@@ -32,6 +32,9 @@ VAULT_GUARD_SECONDS=180
 VAULT_RUN_LOCK=/run/systemd/system
 # Set by wait_for_vault_status, for the certificate check of vault_cli.
 VAULT_SERVER_NAME=""
+# Set by wait_for_vault_status, for require_checked_vault: systemd's name of this
+# start of the Vault unit.
+VAULT_INVOCATION=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -864,7 +867,7 @@ dry_run() {
 wait_for_vault_status() {
   local deadline=$((SECONDS + 60))
   local checked
-  while [[ -z "$(vault_status_json || true)" ]]; do
+  while VAULT_INVOCATION="$(systemctl_property InvocationID)"; [[ -z "$(vault_status_json || true)" ]]; do
     ((SECONDS < deadline)) || die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
     sleep 2
   done
@@ -876,6 +879,24 @@ wait_for_vault_status() {
   # gets the one that was looked at, and the name only to check the certificate.
   VAULT_ADDR="${checked% *}"
   VAULT_SERVER_NAME="${checked#* }"
+}
+
+# Go on only when the Vault that wait_for_vault_status has looked at has run ever
+# since: while its process runs, no other process can listen at the address.
+require_checked_vault() {
+  [[ -n "${VAULT_INVOCATION}" && "$(systemctl_property ActiveState) $(systemctl_property InvocationID)" == "active ${VAULT_INVOCATION}" ]] || die "$(unit_name) has stopped or was started again $1"
+}
+
+# Unseal Vault with the key that the CLI asks for. The operator may have waited
+# for long before that, and may wait again before typing the key.
+unseal_vault() {
+  local status=0
+  require_checked_vault "since it was checked, so the key was not asked for; run --unseal-only"
+  {
+    vault_cli operator unseal
+  } || status=$?
+  require_checked_vault "while the key was asked for, so another process may have the key; look at: systemctl status $(unit_name)"
+  return "${status}"
 }
 
 # Whether the process of the Vault unit answers at VAULT_ADDR. A Vault
@@ -969,7 +990,8 @@ PY
 # stops Vault again. A helper that was killed or suspended cannot do that, nor
 # one that lost its terminal where sudo wants a password. Then systemd does it,
 # with a service that is there before the start, the guard. It is no timer,
-# because systemd counts the time of a timer from zero again when it reloads.
+# because systemd counts the time of a timer from zero again when it reloads. It
+# asks again when the stop fails, as it does while systemd re-executes itself.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -982,7 +1004,7 @@ start_vault() {
     trap "" HUP INT QUIT TERM TSTP
     systemctl stop "${guard}" 2>/dev/null
     systemd-run --quiet --collect --unit="${guard}" \
-      sh -c "sleep \"\$1\"; exec systemctl stop \"\$2\"" sh "${seconds}" "${unit}" || exit
+      sh -c "sleep \"\$1\"; until systemctl stop \"\$2\"; do sleep 1; done" sh "${seconds}" "${unit}" || exit
     trap - HUP INT QUIT TERM
     systemctl start "${unit}" || exit
     systemctl is-active --quiet "${guard}" && exit
@@ -1082,7 +1104,7 @@ run_unseal_only() {
     warn "Do not pass the unseal key as a command-line argument, paste it into chat, or store it in shell history."
     printf 'Press Enter to run vault operator unseal interactively, or Ctrl-C to stop. ' >&2
     IFS= read -r _
-    vault_cli operator unseal
+    unseal_vault
   fi
 
   status_json="$(vault_status_json || true)"
@@ -1165,7 +1187,7 @@ run_execute_reset() {
   warn "The next command prompts for the unseal key interactively. Do not pass the key as a command-line argument."
   printf 'Press Enter to run vault operator unseal interactively. ' >&2
   IFS= read -r _
-  vault_cli operator unseal
+  unseal_vault
 
   status_json="$(vault_status_json || true)"
   [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"

@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -48,11 +49,15 @@ type vaultResetHost struct {
 const (
 	vaultResetStop       = "systemctl stop vault.service\n"
 	vaultResetGuardOff   = "systemctl stop remote-alpha-vault-reset-guard-vault.service\n"
-	vaultResetGuard      = "systemd-run --quiet --collect --unit=remote-alpha-vault-reset-guard-vault.service sh -c sleep \"$1\"; exec systemctl stop \"$2\" sh 180 vault.service\n"
+	vaultResetGuard      = "systemd-run --quiet --collect --unit=remote-alpha-vault-reset-guard-vault.service sh -c " + vaultResetGuardProgram + " sh 180 vault.service\n"
 	vaultResetGuardAndUp = vaultResetGuardOff + vaultResetGuard + "systemctl start vault.service\n"
 	vaultResetStart      = vaultResetGuardAndUp + "systemctl is-active --quiet remote-alpha-vault-reset-guard-vault.service\n"
 	vaultResetWhose      = "whose " + vaultResetAddr + " 4711\n"
 )
+
+// vaultResetGuardProgram is the program of the guard. Its arguments are the
+// seconds and the unit.
+const vaultResetGuardProgram = `sleep "$1"; until systemctl stop "$2"; do sleep 1; done`
 
 // vaultResetEnds is a shell function for the stand-ins. "ends <step>" reads
 // the file .ends, "<step> failure" or "<step> <signal>": at that step the
@@ -60,12 +65,17 @@ const (
 // command that the helper runs gets it too, as from a terminal. With "<step>
 // once" the command fails the first time only. The guard's time is over at that
 // step with "<step> late", where Vault has stopped, and "<step> stopping", where
-// Vault is about to.
+// Vault is about to. Vault stops at that step with "<step> down", and was started
+// again with "<step> again" and, where the command fails too, with "<step> again
+// and failure".
 const vaultResetEnds = `ends() {
   case "$(cat "$CALLS.ends" 2>/dev/null)" in
     "$1 failure") exit 1 ;;
     "$1 once") [ -e "$CALLS.once" ] || { : >"$CALLS.once"; exit 1; } ;;
     "$1 late") rm "$CALLS.guard" "$CALLS.up" ;;
+    "$1 down") rm "$CALLS.up" ;;
+    "$1 again") echo 2 >"$CALLS.up" ;;
+    "$1 again and failure") echo 2 >"$CALLS.up"; exit 1 ;;
     "$1 stopping") rm "$CALLS.guard"; : >"$CALLS.stopping" ;;
     "$1 all "*)
       trap - EXIT
@@ -120,7 +130,7 @@ func newVaultResetHost(t *testing.T) vaultResetHost {
 	// As on a host where sudo asks for a password: "sudo -n" fails. The
 	// python3 programs that the helper runs with sudo have their own tests: the
 	// move, and the question whose Vault answers at an address.
-	writeExecutable(t, h.bin, "sudo", `#!/bin/sh
+	writeExecutable(t, h.bin, "sudo", "#!/bin/sh\n"+vaultResetEnds+`
 case "$1" in
   -n) exit 1 ;;
   cat) exec cat "$CONFIG.as-root" ;;
@@ -130,6 +140,7 @@ case "$1" in
         echo "whose $4 $5" >>"$CALLS"
         [ ! -e "$CALLS.other" ] || exit 1
         [ ! -e "$CALLS.stops" ] || { rm "$CALLS.up"; exit 1; }
+        ends whose
         name=${4#https://}
         echo "`+vaultResetChecked+` ${name%:*}"
         exit 0 ;;
@@ -168,6 +179,7 @@ case "$*" in
     else echo "$ACTIVE_STATE"; fi ;;
   *--property=Id*) echo "${UNIT_ID-vault.service}" ;;
   *--property=MainPID*) echo 4711 ;;
+  *--property=InvocationID*) [ ! -e "$CALLS.up" ] || echo "start$(cat "$CALLS.up")" ;;
   show*) ;;
   *)
     [ -n "${SUDO_UID-}" ] || { echo "systemctl $* needs sudo"; exit 1; }
@@ -204,7 +216,7 @@ initialized=true
 [ ! -e "$CALLS.moved" ] || [ -e "$CALLS.initialized" ] || initialized=false
 case "$*" in
   "operator init "*) ends init; : >"$CALLS.initialized" ;;
-  "operator unseal") : >"$CALLS.unsealed" ;;
+  "operator unseal") : >"$CALLS.unsealed"; ends unseal ;;
   "status -format=json")
     if [ -e "$CALLS.mute" ]; then echo '{"sealed":true}'; exit 2; fi
     if [ -e "$CALLS.unsealed" ]; then echo '{"initialized":true,"sealed":false}'; else echo '{"initialized":'"$initialized"',"sealed":true}'; exit 2; fi ;;
@@ -740,6 +752,70 @@ func TestRemoteAlphaResetDisposableVaultEndsWellOnlyWhenVaultStaysUp(t *testing.
 	}
 }
 
+// While the helper waits for the operator, its Vault may end, and another process
+// may listen at the address. So the helper asks for the key only when the Vault
+// that it has looked at has run ever since, and does not end well when that Vault
+// ends while the CLI asks for the key.
+func TestRemoteAlphaResetDisposableVaultGivesTheKeyOnlyToTheVaultThatItChecked(t *testing.T) {
+	t.Parallel()
+
+	const (
+		before = "[ERROR] vault.service has stopped or was started again since it was checked, so the key was not asked for; run --unseal-only\n"
+		during = "[ERROR] vault.service has stopped or was started again while the key was asked for, so another process may have the key; look at: systemctl status vault.service\n"
+	)
+	for mode, question := range map[string]int{"--unseal-only": 1, "--execute-reset": 4} {
+		for _, tc := range []struct{ name, atQuestion, ends, want string }{
+			{"started again once it was looked at", "", "whose again", before},
+			{"stops before", "ends question", "question down", before},
+			{"started again before", "ends question", "question again", before},
+			{"stops during", "", "unseal down", during},
+			{"started again during", "", "unseal again", during},
+			{"started again during an unseal that fails", "", "unseal again and failure", during},
+			{"runs and the unseal fails", "", "unseal failure", ""},
+			{"runs", "", "", "[INFO] Vault sealed=false verified.\n"},
+		} {
+			t.Run(mode+"/"+strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+				t.Parallel()
+				h := newVaultResetHost(t)
+				h.mark(t, ".ends", tc.ends)
+				h.atQuestion[question-1] = tc.atQuestion
+				output, ok, calls := h.run(t, []string{"ACTIVE_STATE=active"}, mode, "--vault-cacert", h.ca)
+				wantOK, wantAsks := tc.ends == "", tc.want != before
+				if asks := strings.Contains(calls, h.checked("operator unseal")); ok != wantOK || asks != wantAsks {
+					t.Fatalf("got ok=%v, asked for the key=%v; want %v, %v\n%s\n%s", ok, asks, wantOK, wantAsks, calls, output)
+				}
+				if said := strings.HasSuffix(output, tc.want) || ok && strings.Contains(output, tc.want); !said || !ok && strings.Contains(output, "sealed=false verified") {
+					t.Fatalf("got\n%s\nwant %q", output, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// "systemctl stop" fails while systemd re-executes itself. The guard asks again
+// until Vault is stopped: nothing else would stop it.
+func TestRemoteAlphaResetDisposableVaultGuardAsksUntilVaultIsStopped(t *testing.T) {
+	t.Parallel()
+
+	for failures, want := range []string{"sleep 180\nstop vault.service\n", "sleep 180\nstop vault.service\nsleep 1\nstop vault.service\n", "sleep 180\nstop vault.service\nsleep 1\nstop vault.service\nsleep 1\nstop vault.service\n"} {
+		t.Run(fmt.Sprint(failures), func(t *testing.T) {
+			t.Parallel()
+			bin, said := t.TempDir(), filepath.Join(t.TempDir(), "said")
+			writeExecutable(t, bin, "sleep", "#!/bin/sh\necho \"sleep $*\" >>\"$SAID\"\n")
+			writeExecutable(t, bin, "systemctl", "#!/bin/sh\necho \"$*\" >>\"$SAID\"\n[ \"$(grep -c stop \"$SAID\")\" -gt "+fmt.Sprint(failures)+" ]\n")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", vaultResetGuardProgram, "sh", "180", "vault.service")
+			cmd.Dir = bin
+			cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "SAID=" + said}
+			output, err := cmd.CombinedOutput()
+			if got, _ := os.ReadFile(said); err != nil || string(got) != want {
+				t.Fatalf("got %q (%v, %s), want %q", got, err, output, want)
+			}
+		})
+	}
+}
+
 // A run that has not ended may stop Vault later, or take back the guard of
 // another run. So nothing begins before it has ended, not even a question of
 // sudo, where a run can wait as well.
@@ -1157,11 +1233,11 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"when Vault runs, ask it for its status before the confirmation of `--execute-reset`, and refuse when no answer comes with that address and CA file.",
 		"When another Vault still answers there once the service has stopped, move nothing and leave the service stopped",
 		"Ask the operator to be ready for the new key and token before the stop, and ask nothing between the start and the init, because anyone who reaches a Vault that is not initialized can initialize it. Only `sudo` may still ask for a password there, on a host where it does so every time",
-		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of a timer from zero again when it reloads. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault",
+		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of a timer from zero again when it reloads. It asks again when the stop fails, as it does while systemd re-executes itself. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault",
 		"do the same when `--unseal-only` starts Vault, until Vault has said that it is initialized. Then take back that service also when an earlier run has left it",
 		"let one `--execute-reset` or `--unseal-only` at a time run on the host, and refuse while another one has not ended, also when that one waits for the operator, is suspended or has lost its connection: it could stop Vault later, or take back what stops the new Vault of the other. A run locks the folder `/run/systemd/system` from its beginning to its end. Every account on the host can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system` shows the process",
 		"never end well while systemd still stops Vault, or has stopped it: say so after the init, before the operator stores the key, and again as the last thing, before asking for the key",
-		"run the init and ask for the unseal key only when the process of this host's Vault unit holds the other end of a connection to the address, because another Vault's certificate can come from the same CA - pause so the operator",
+		"run the init and ask for the unseal key only when the process of this host's Vault unit holds the other end of a connection to the address, because another Vault's certificate can come from the same CA. Look right before the unseal and right after it whether that Vault has run ever since. Do not ask for the key when it has not, and when it ends while the Vault CLI asks for the key, say that another process may have the key - pause so the operator",
 		"After an `--execute-reset` that ended before the init, run it again without delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The stopped Vault starts again with the host when its service is enabled, and with another unit that wants it.",
 		"After an `--unseal-only` that ended early, systemd may stop Vault within 180 seconds. Run `--unseal-only` again, which prevents that. The `sudo vault operator unseal` below does not.",
 		"The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the helper refuses there, the operator runs it on the host with the option that its message names:",

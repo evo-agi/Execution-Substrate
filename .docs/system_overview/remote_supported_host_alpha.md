@@ -7526,7 +7526,8 @@ Required behavior for this helper:
   start, in the same `sudo`, the helper gives systemd a small service that waits
   180 seconds and then stops Vault, and takes it back after the init. It is no
   timer, because systemd counts the time of a timer from zero again when it
-  reloads. Each Vault unit has its own service, for example
+  reloads. It asks again when the stop fails, as it does while systemd
+  re-executes itself. Each Vault unit has its own service, for example
   `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
   start Vault
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
@@ -7543,7 +7544,10 @@ Required behavior for this helper:
   thing, before asking for the key
 - run the init and ask for the unseal key only when the process of this host's
   Vault unit holds the other end of a connection to the address, because another
-  Vault's certificate can come from the same CA
+  Vault's certificate can come from the same CA. Look right before the unseal and
+  right after it whether that Vault has run ever since. Do not ask for the key
+  when it has not, and when it ends while the Vault CLI asks for the key, say
+  that another process may have the key
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
