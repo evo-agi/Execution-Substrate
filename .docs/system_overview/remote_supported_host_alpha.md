@@ -4393,6 +4393,9 @@ Renew behavior:
   `scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh`.
 - The remote command invokes only `--status` or `--execute-renew` through
   `ssh -tt`; it passes no helper override flags.
+- Before `sudo` may ask for a password, the remote command enters the stage
+  folder that this run made and starts the helper by its name inside it. When
+  that folder is gone or replaced by then, nothing runs.
 - Current renewal is design-blocked because no authoritative Remote Alpha CA
   custody/signing topology exists for this host-local operator client
   identity.
