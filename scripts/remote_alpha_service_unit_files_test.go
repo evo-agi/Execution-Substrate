@@ -186,6 +186,7 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		{name: "a folder above a drop-in, with an equals sign in its name", files: []string{unit, "far=x/x.service.d/50.conf 644", "far=x/ 775"}, says: []string{"DropInPaths=ROOT/far=x/x.service.d/50.conf"}, place: "far=x"},
 		{name: "a folder above the tool's own drop-in", files: []string{unit, "own/ 775"}, place: "own"},
 		{name: "an empty folder for the unit's drop-ins", files: []string{unit, "units/a-b.service.d/ 775"}, folder: "units/a-b.service.d"},
+		{name: "a folder for the unit's drop-ins that is a link to one of root's", files: []string{unit, "far/ 755", "units/a-b.service.d -> ../far"}, folder: "units/a-b.service.d"},
 		{name: "an empty folder for drop-ins by the beginning of the name", files: []string{unit, "units/a-.service.d/ 775"}, folder: "units/a-.service.d"},
 		{name: "an empty folder for drop-ins by the beginning of a name with two dashes", files: []string{unit, "units/a-.service.d/ 775"}, says: []string{"Names=a-b-c.service"}, folder: "units/a-.service.d"},
 		{name: "an empty folder for drop-ins by the longer beginning of a name with two dashes", files: []string{unit, "units/a-b-.service.d/ 775"}, says: []string{"Names=a-b-c.service"}, folder: "units/a-b-.service.d"},
