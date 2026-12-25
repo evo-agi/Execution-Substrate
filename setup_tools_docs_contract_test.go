@@ -127,7 +127,7 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 	assertContainsAll(t, "the lock on the service configs", runbook,
 		"requires this helper, the ES upgrade, the service upgrade, the signing key rotation, the ES config/TLS preparation and the ARS and EGS hardening each to refuse a lock file another account owns.",
 		"so that neither the helper, the ES upgrade, the ES config/TLS preparation, the recovery reissue nor the signing key rotation changes `es.json` meanwhile:",
-		"is the one lock between this helper, the ES upgrade, the service upgrade (of ARS, AGS or EGS), the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue, the hand edit in step 6 and the removal of a publisher in step 8 of",
+		"is the one lock between this helper, the ES upgrade, the service upgrade (of ARS, AGS or EGS), the signing key rotation, the host updates (`scripts/remote_alpha_host_updates.sh`, each command but `check`), the ES config/TLS preparation, the ARS and EGS hardening, the recovery reissue, the hand edit in step 6 and the removal of a publisher in step 8 of",
 		"So each of these tools refuses a lock file that is not a regular file root owns, or that gives its group or other accounts any access (an ACL entry for another account counts: it shows in the group bits), and changes nothing.",
 		"- **2026-12-23:** the ES config/TLS preparation (`scripts/remote_alpha_prepare_es_config_tls.sh`) and the ARS and EGS hardening (`scripts/remote_alpha_harden_ars_service.sh`, `scripts/remote_alpha_harden_egs_service.sh`) hold this helper's lock too, and each tool names them when it finds the lock held. Not run on the box yet.",
 	)

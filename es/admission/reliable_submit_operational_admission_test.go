@@ -30,6 +30,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 // These fixtures explicitly commission local proof Services. There is no
@@ -460,8 +461,7 @@ func TestOperationalRetainedAdmissionEvidenceV2(t *testing.T) {
 		if err != nil {
 			t.Fatalf("synthetic contradiction claims: %v", err)
 		}
-		record.Seal = evidence.NewSeal(canonical, verifier.KeyID, verifier.Algorithm,
-			base64.StdEncoding.EncodeToString(ed25519.Sign(ed25519.PrivateKey(f.signerPrivateKey), canonical)))
+		record.Seal = evidencetest.Seal(t, canonical, verifier.KeyID, ed25519.PrivateKey(f.signerPrivateKey))
 		if err := record.Validate(); err != nil {
 			t.Fatalf("synthetic contradiction is not a valid record: %v", err)
 		}
@@ -4731,7 +4731,7 @@ func TestOperationalAdmissionPolicyContent(t *testing.T) {
 // The v2 trust model fetch accepts one shape: an answer to the nonce it sent,
 // in the v2 format, with a sequence and lists inside their rules, signed under
 // the key, key ID and algorithm the Service verifies trust with. Each refused
-// answer is signed over its own fields in the canonical layout, so a fetch
+// answer is signed about its own fields in the canonical layout, so a fetch
 // that skipped the rule under test would accept it.
 func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 	ctx := context.Background()
@@ -4749,8 +4749,8 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 	}
 	const sequence = 7
 	otherNonce := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, egscontract.NoncedTrustModelNonceBytes))
-	// layout is the canonical layout of model without its rules: the bytes a
-	// fetch that skipped them would verify.
+	// layout is the canonical layout of model without its rules: the document a
+	// fetch that skipped them would take the signature to be about.
 	layout := func(t *testing.T, model egscontract.NoncedTrustModel) []byte {
 		t.Helper()
 		lists, err := model.RuntimeTrust.CanonicalBytes()
@@ -4778,7 +4778,8 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 	type answer struct {
 		model                egscontract.NoncedTrustModel
 		key                  ed25519.PrivateKey
-		signed               []byte
+		document             []byte // what the signed statement is about
+		message              []byte // what is signed
 		keyID, algorithm     string
 		before, inModel, end string
 		status               int
@@ -4794,12 +4795,14 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 		if a.raw != nil {
 			return http.StatusOK, a.raw
 		}
-		signed := a.signed
-		if signed == nil {
-			signed = layout(t, a.model)
+		if a.document == nil {
+			a.document = layout(t, a.model)
+		}
+		if a.message == nil {
+			a.message = statementAbout("trust-model", a.document)
 		}
 		body, err := json.Marshal(signedNoncedTrustModelResponse{TrustModel: a.model, Algorithm: a.algorithm, KeyID: a.keyID,
-			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(a.key, signed))})
+			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(a.key, a.message))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4870,17 +4873,23 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 		"signed by another key":            func(a *answer, _ string) { a.key = otherKey },
 		"another key ID":                   func(a *answer, _ string) { a.keyID = "other-egs" },
 		"another algorithm":                func(a *answer, _ string) { a.algorithm = "ed448" },
-		"signature over the bytes without a nonce": func(a *answer, _ string) {
-			signed, err := egscontract.SequencedTrustBytes(trust, sequence)
+		"signature about the answer without its nonce": func(a *answer, _ string) {
+			document, err := egscontract.SequencedTrustBytes(trust, sequence)
 			if err != nil {
 				t.Fatal(err)
 			}
-			a.signed = signed
+			a.document = document
+		},
+		"signature over the answer itself, as EGS no longer signs": func(a *answer, _ string) {
+			a.message = layout(t, a.model)
+		},
+		"signature over a statement about a document of another kind": func(a *answer, _ string) {
+			a.message = statementAbout("runtime-trust", layout(t, a.model))
 		},
 		"signature for another nonce": func(a *answer, _ string) {
 			other := a.model
 			other.Nonce = otherNonce
-			a.signed = layout(t, other)
+			a.document = layout(t, other)
 		},
 		"v1 answer": func(a *answer, _ string) {
 			canonical, err := trust.CanonicalBytes()
@@ -4889,7 +4898,7 @@ func TestOperationalNoncedTrustModelFetch(t *testing.T) {
 			}
 			// The shape of EGS's v1 answer, which ES no longer reads.
 			a.raw, err = json.Marshal(map[string]any{"runtime_trust": trust, "algorithm": "ed25519", "key_id": "fixture-egs",
-				"payload_digest": digestBytes(canonical), "signature": base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical))})
+				"payload_digest": digestBytes(canonical), "signature": base64.StdEncoding.EncodeToString(ed25519.Sign(private, statementAbout("runtime-trust", canonical)))})
 			if err != nil {
 				t.Fatal(err)
 			}

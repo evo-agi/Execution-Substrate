@@ -2118,7 +2118,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply or rollback of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
-                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the ES "
+                      f"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the host updates "
+                      f"(scripts/remote_alpha_host_updates.sh), of the ES "
                       f"config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS "
                       f"hardening (scripts/remote_alpha_harden_ars_service.sh, "
                       f"scripts/remote_alpha_harden_egs_service.sh) or of the recovery "

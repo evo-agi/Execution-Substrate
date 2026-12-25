@@ -81,9 +81,9 @@ These stay outside, because nothing could be read from the store without them:
 **A service signs a short statement, not a document.** The statement says what
 kind of document it is about and holds the document's SHA-256. So the message
 stays short however long the document is, and a store whose keys sign only short
-messages will do, such as AWS KMS with at most 4,096 bytes. The statements of
-AGS and EGS are defined in the change that moves their keys into the store.
-Until then both sign whole documents with the keys in their configuration files.
+messages will do, such as AWS KMS with at most 4,096 bytes. AGS and EGS sign
+the statements of the [contracts](contracts.md), section 3, "Signed
+statements", still with the keys in their configuration files.
 
 **Signatures are checked.** A service does not call `Sign` itself. It uses the
 interface's signer, which is made for one key name and one public key. The
