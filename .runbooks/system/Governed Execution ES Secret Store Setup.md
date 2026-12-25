@@ -195,7 +195,9 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `[fail] …: run unseal` | step 7 |
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
-| `[fail] Vault holds something that this script did not make: …` | find out who made it. The script leaves it alone |
+| `[fail] Vault holds something that this script did not make: …` | find out who made it. The script leaves it alone. When the line says `1 new token` or more, somebody else has all rights in Vault and made them while the script revoked the old ones: do step 11 |
+| `Vault's answer to GET … cannot be read or is too long: …` | somebody with all rights in Vault has put more into it than the script reads. It cannot say what is in there, so do step 11 |
+| `[fail] Vault runs as this script set it up: it was started with the variable …`<br>`vault.service no longer runs at … as this script starts it, …` | step 8. If the first line stays, systemd gives the variable to every service: look for it in `systemctl show-environment` and in `/etc/systemd/system.conf`, and take it out there |
 | `[fail] the audit log is written, without tokens: …` | step 8. If it stays, look at `journalctl -u vault` |
 | `… What the journal holds from before can have tokens and secrets as plain text` | someone changed Vault so that its log shows them, and the script has taken that back. The tokens have ended. Replace the secrets that ES has read since, where they were made. The unseal key is not in the log |
 | `the key <name> in Vault is not the one that <file> names. …`<br>`Vault does not have the key <name>, which <file> names. …`<br>`the key <name> in Vault is not one that this script made: …` | someone changed Vault or the file, and to change a key in Vault takes the unseal key or a root token. Find out who and when in the audit log (Notes). If you cannot, do step 11 |
@@ -212,6 +214,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `<folder> must be a folder that belongs to root and that only root can change` | find out who could change it. Then give it back to root, as in the line above, and do step 8. If it is `/var/lib/execution-substrate-vault`, somebody could have put other data in the place of Vault's. Step 8 names each signing key that is not the same any more |
 | `<folder> must be the folder with Vault's data, and no link. Put it back. …` | somebody moved or deleted what Vault stores. Find it, move it back to this path with `sudo mv`, and do step 7. If it has to lie on another disk, mount that disk at `/var/lib/execution-substrate-vault`. If it is lost, do step 4 |
 | `<file> was not made by Vault, so somebody else could write there. …` | do not restart Vault yet. `sudo sh -c 'ls -l /proc/$(systemctl show -p MainPID --value vault)/fd'` shows which files it has open. If Vault was not restarted since somebody could write there, these are its own, also when they have other names now. Then stop it, with `sudo systemctl stop vault`. Its data is `vault.db`, `raft/raft.db` and `raft/snapshots`: remove the file that the line names, and if it has one of these names, move Vault's own there with `sudo mv`. Then do step 8. It names the next such file, or each signing key that is not the same any more. If you cannot find Vault's own files, do step 4 |
+| `<path> can be changed by others, so somebody may still have it open. …`<br>`<file> has another name too, and others may change it there. …` | it is not enough to close the file. Do what "If others could write to Vault's files" says, below this table |
 | `vault.service does not start as … says: this systemd has other values for …`<br>`systemd does not say which files it has read for vault.service` | this systemd does not know these settings. It was tried with systemd 255 |
 | `what ended the run: …` | the first thing that went wrong. Put that right, then do step 8, which also revokes the root token that is left |
 | `Vault has a <kind> <name> of another kind: …` | someone made a part of Vault with the name that this script uses. Find out who needs it before you remove it, then step 8 |
@@ -226,6 +229,16 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 
 One more line comes from another script. `scripts/remote_alpha_host_firewall.sh --probe` still expects that a container can reach Vault, so it prints `FAIL vault` and `FAIL host to Vault source: unknown` once the new Vault runs. That is as it should be: containers cannot reach the new Vault. Every other line of the probe has to say `PASS`.
 
+### If others could write to Vault's files
+
+Whoever could write to one of these files may have it open still, and nothing shows that. So Vault gets new files with the same content, and the old ones stay beside them. The line that `check` printed names the data folder, `data-<time>`. Put its name in here, three times:
+
+```bash
+ssh "$BOX_SSH" "sudo sh -c 'cd /var/lib/execution-substrate-vault && systemctl stop vault && rm -rf copy && cp -a --no-preserve=links data-<time> copy && chmod -R go= copy && mv data-<time> open-<time> && mv copy data-<time>'"
+```
+
+Then do step 8, which starts Vault and asks for the unseal key. If it names a signing key that is not the same any more, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES reads again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.
+
 ## Notes
 
 - **A lost unseal key cannot be replaced.** As long as Vault is open, the services go on. After the next restart nobody can open it, and what it holds is lost. The services then need new signing keys from a new `init` (step 4).
@@ -236,7 +249,7 @@ One more line comes from another script. `scripts/remote_alpha_host_firewall.sh 
 
 ## Test Evidence
 
-- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, signals and a lost terminal at every question, wrong keys, a program that answers in Vault's place, `configure` when nothing has changed, the kinds of damage that `check` has to name and `configure` has to repair, signing keys that somebody replaced, things in Vault that the script did not make, a program that disturbs Vault, the renewal of certificates, and the refusals.
+- **Automated, in CI on every pull request:** the workflow `go.yml` runs the tests in `scripts/vault_setup_test.go` with a real Vault 2.2.2 and OpenSSL 3, at a terminal that the test controls, and with stand-ins for `systemctl` and `journalctl`. They cover `init` from nothing and over an earlier Vault, stopping it at the unseal key, `unseal` after a restart, signals and a lost terminal at every question, wrong keys, a program that answers in Vault's place, `configure` when nothing has changed, the kinds of damage that `check` has to name and `configure` has to repair, signing keys that somebody replaced, things in Vault that the script did not make, data of Vault's that others can change with the commands for it from here, a Vault that was started with settings that are gone, a program that disturbs Vault, the renewal of certificates, and the refusals.
 - **By hand, 2026-12-24:** steps 2 to 10 as they are written here, and the look into the backup folder, over SSH as a user with `sudo`, on a real systemd 255 with HashiCorp's unit file and an earlier Vault, in a container of a cloud session. AGS and EGS had users of their own there, and ES ran as root. Step 9 ran in both ways. In step 4 the SSH connection was cut at each question, and the script and Vault were killed at once, as in a loss of power.
 - **Not run:** on a host of its own. Step 11 is step 4 over a Vault that this script made, which ran.
 

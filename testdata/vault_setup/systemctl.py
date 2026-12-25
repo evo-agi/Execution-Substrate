@@ -11,12 +11,14 @@
 # In unit.json, unknown_settings are names in a drop-in that this systemd does
 # not know, and silent are names that it shows without a value. With notify, a
 # start waits until the program says that it is ready, and fails when it ends
-# before, as systemd does with Type=notify.
+# before, as systemd does with Type=notify. The folder cgroups stands in for
+# /sys/fs/cgroup.
 import datetime
 import json
 import os
 import pwd
 import re
+import resource
 import signal
 import socket
 import subprocess
@@ -94,6 +96,7 @@ def main(action, unit):
             with open(path, encoding="ascii") as handle:
                 text += handle.read()
         unit["exec"] = (re.findall(r"^ExecStart=(.+)$", text, re.MULTILINE) or [unit["package_exec"]])[-1]
+        unit["variables"] = dict(re.findall(r"^Environment=(\w+)=(.*)$", text, re.MULTILINE))
         unit["settings"] = {name.replace("Sec", "USec"): value for name, value in re.findall(r"^(\w+)=(\w+)$", text, re.MULTILINE)
                             if name not in unit["unknown_settings"]}
     elif action == "show":
@@ -138,12 +141,20 @@ def main(action, unit):
             ready.bind("")  # the kernel gives it a name
             ready.settimeout(0.1)
             unit["started"] = now()
+            values = {"infinity": resource.RLIM_INFINITY}
+            core = unit["settings"].get("LimitCORE", "infinity")
+            resource.setrlimit(resource.RLIMIT_CORE, [values.get(core) or int(core)] * 2)
+            with open("/proc/self/cgroup", encoding="ascii") as handle:
+                group = FOLDER + "/cgroups" + "".join(re.findall(r"^0::(.*)$", handle.read(), re.MULTILINE))
+            os.makedirs(group, exist_ok=True)
+            with open(group + "/memory.swap.max", "w", encoding="ascii") as handle:
+                print(unit["settings"].get("MemorySwapMax", "infinity").replace("infinity", "max"), file=handle)
             with open(os.path.join(FOLDER, "journal"), "ab") as journal:
                 # At its end Vault writes a list of its threads to TMPDIR. The
                 # package's unit gives it a /tmp of its own.
                 unit["pid"] = subprocess.Popen(unit["exec"].split(), stdin=subprocess.DEVNULL, stdout=journal, stderr=journal,
                                                cwd="/", start_new_session=True, **rights, env={
-                                                   "PATH": "/usr/bin:/bin", "TMPDIR": "/nonexistent",
+                                                   **unit["variables"], "PATH": "/usr/bin:/bin", "TMPDIR": "/nonexistent",
                                                    "NOTIFY_SOCKET": "@" + ready.getsockname()[1:].decode("ascii")}).pid
             while unit["notify"]:
                 if not running(unit["pid"]):

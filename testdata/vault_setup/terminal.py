@@ -69,6 +69,21 @@ def add_group_member(module):
     module.grp.getgrgid = changed
 
 
+def stranger(module):
+    """STRANGER=[FUNCTION, METHOD, PATH, BODY] sends this request to Vault when
+    this function of the tool is called with it, as somebody else with all
+    rights could at that moment."""
+    name, *request = json.loads(os.environ.get("STRANGER", "[null]"))
+    if name:
+        work = getattr(module, name)
+
+        def with_stranger(vault, *arguments):
+            vault.call(*request)
+            return work(vault, *arguments)
+
+        setattr(module, name, with_stranger)
+
+
 def vanishing(module):
     """VANISHING=FILE removes this file when the tool has its name from the
     folder and has not looked at it yet. Vault does that with files of its own."""
@@ -92,6 +107,7 @@ def tool():
     spec.loader.exec_module(module)
     watch_memory(module)
     add_group_member(module)
+    stranger(module)
     vanishing(module)
     return module.main(ARGUMENTS, module.Layout(**json.loads(LAYOUT)))
 

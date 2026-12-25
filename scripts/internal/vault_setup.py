@@ -101,9 +101,11 @@ class Layout:
     systemctl: str = "/usr/bin/systemctl"
     journalctl: str = "/usr/bin/journalctl"
     openssl: str = "/usr/bin/openssl"
+    cgroups: str = "/sys/fs/cgroup"
     # The user that runs the tool and owns what it writes.
     uid: int = 0
     wait_seconds: int = 60
+    longest_answer: int = 64 << 20  # room for the names of two million tokens
 
     @property
     def config(self) -> str:
@@ -473,17 +475,23 @@ class Vault:
                 headers["X-Vault-Token"] = token or self.token
             connection.request(method, f"/v1/{path}", None if body is None else json.dumps(body), headers)
             response = connection.getresponse()
-            data = response.read(1 << 20)
+            data = response.read(self.L.longest_answer + 1)
         except (OSError, http.client.HTTPException) as exc:
             raise Failure(f"Vault does not answer at {self.L.address}: {getattr(exc, 'strerror', None) or type(exc).__name__}. "
                           f"See: journalctl -u {self.L.unit}") from None
         finally:
             connection.close()
         try:
-            document = json.loads(data) if data else {}
+            # A question gets an answer, and other requests can end without one.
+            document = json.loads(data) if data or method == "GET" else {}
         except ValueError:
-            document = {}
-        return response.status, document if isinstance(document, dict) else {}
+            document = None
+        if isinstance(document, dict):
+            return response.status, document
+        if response.status // 100 == 2:
+            # Never "there is nothing": somebody can have made a list too long.
+            raise Failure(f"Vault's answer to {method} {path.partition('?')[0]} cannot be read or is too long: see the runbook")
+        return response.status, {}
 
     def call(self, method: str, path: str, body: dict | None = None, missing_ok: bool = False) -> dict:
         status, document = self.request(method, path, body)
@@ -495,7 +503,8 @@ class Vault:
 
     def names(self, path: str) -> list[str]:
         """The names below path. Vault answers 404 when there are none."""
-        return self.call("GET", f"{path}?list=true", missing_ok=True).get("data", {}).get("keys", [])
+        document = self.call("GET", f"{path}?list=true", missing_ok=True)
+        return document["data"]["keys"] if document else []
 
     def wait_for(self, path: str, wanted: int, what: str) -> None:
         deadline = time.monotonic() + self.L.wait_seconds
@@ -523,12 +532,13 @@ class Vault:
         unit says now. Whoever has ever had Vault's private key could answer
         there instead, while the unit does not run or has another address."""
         unit = read_unit(self.L)
-        return started_as_now(self.L, unit) and listens(self.L, unit.pid)
+        return not start_difference(self.L, unit) and listens(self.L, unit.pid)
 
     def send_unseal_key(self, path: str, body: dict) -> tuple[int, dict]:
         """The only way in which the unseal key leaves this tool."""
         if not self.is_the_units_own():
-            raise Failure(f"{self.L.unit} no longer runs at {self.L.address}, so another program could take the unseal key. It was not sent: run this again")
+            raise Failure(f"{self.L.unit} no longer runs at {self.L.address} as this script starts it, so somebody else could get the unseal key. "
+                          "It was not sent: run this again")
         status, document = self.request("PUT", path, body)
         if status == 400 and "invalid key" in str(document.get("errors")):
             raise WrongKey("Vault does not accept this unseal key")
@@ -822,6 +832,7 @@ ConditionFileNotEmpty=
 ConditionFileNotEmpty={L.config}
 
 [Service]
+Environment=
 EnvironmentFile=
 ExecStart=
 ExecStart={wanted_command(L, unit)}
@@ -858,16 +869,24 @@ def data_problem(L: Layout, unit: Unit, data: str) -> str:
     return rights_problem(L, data, 0o700, unit.account.pw_gid, unit.account.pw_uid)
 
 
+NEW_COPY = "Give Vault a new copy of its data, as the runbook says"
+
+
 def foreign_data_problem(unit: Unit, data: str) -> str:
-    """What in the folder data Vault did not make, or ''. Somebody who could
-    write there may have left a link. It can lead to Vault's own files now,
-    and to those of another Vault at the next start."""
+    """What in the folder data Vault did not make, or somebody else can
+    change, or ''. Somebody who could write there may have left a link. It can
+    lead to Vault's own files now, and to those of another Vault at the next
+    start. Who only has one of the files open still is nowhere to be seen."""
     for folder, folders, files in os.walk(data):
         for path in sorted(os.path.join(folder, name) for name in (*folders, *files)):
             with contextlib.suppress(FileNotFoundError):  # Vault removes files while it runs
                 info = os.lstat(path)
                 if stat.S_ISLNK(info.st_mode) or info.st_uid != unit.account.pw_uid:
                     return f"{path} was not made by Vault, so somebody else could write there. Look where Vault's own file is"
+                if info.st_mode & 0o022:
+                    return f"{path} can be changed by others, so somebody may still have it open. {NEW_COPY}"
+                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                    return f"{path} has another name too, and others may change it there. {NEW_COPY}"
     return ""
 
 
@@ -1003,15 +1022,40 @@ def other_settings(L: Layout, unit: Unit) -> list[str]:
     return [*(["ExecStart"] if unit.command != wanted_command(L, unit) else []), *unit.other_settings]
 
 
-def started_as_now(L: Layout, unit: Unit) -> bool:
-    """Whether Vault's process has the program and the command that this script
-    gives the unit. What systemctl shows is only what the next start takes."""
-    with contextlib.suppress(OSError):  # the process has ended
-        with open(f"/proc/{unit.pid}/cmdline", "rb") as handle:
-            command = handle.read().split(b"\0")
+# The starts of the names of variables that Vault itself, Go and the program
+# loader read. The unit gives Vault none of them.
+VARIABLES = ("VAULT_", "GO", "LD_")
+
+
+def start_difference(L: Layout, unit: Unit) -> str:
+    """What Vault's process has that this script does not give the unit, or ''.
+    What systemctl shows is only what the next start takes: a file can be gone
+    since Vault was started with it."""
+    def shown(name: str) -> str:
+        with open(f"/proc/{unit.pid}/{name}", encoding="utf-8", errors="surrogateescape") as handle:
+            return handle.read()
+
+    try:
+        if shown("cmdline").split("\0") != [*wanted_command(L, unit).split(), ""]:
+            return "was started with another command"
         # Not the path of exe: the unit can see the files at other paths.
-        return command == [*map(os.fsencode, wanted_command(L, unit).split()), b""] and os.path.samefile(f"/proc/{unit.pid}/exe", unit.binary)
-    return False
+        if not os.path.samefile(f"/proc/{unit.pid}/exe", unit.binary):
+            return "was started with another program"
+        if set(re.findall(r"^Uid:\t(.*)$", shown("status"), re.MULTILINE)[0].split()) != {str(unit.account.pw_uid)}:
+            return "was started as another user"
+        # Both would let the unseal key get to the disk.
+        if not re.search(r"^Max core file size +0 +0 ", shown("limits"), re.MULTILINE):
+            return "was started with another limit for core dumps"
+        # Without cgroups of version 2, the kernel has no such file.
+        group = "".join(re.findall(r"^0::(.*)$", shown("cgroup"), re.MULTILINE))
+        if (read_file(f"{L.cgroups}{group}/memory.swap.max") or b"0\n") != b"0\n":
+            return "was started with another limit for swap space"
+        variables = sorted(line.partition("=")[0] for line in shown("environ").split("\0") if line.startswith(VARIABLES))
+        if variables:
+            return f"was started with the variable {variables[0]}"
+    except OSError:
+        return "has ended"
+    return ""
 
 
 def start_problem(L: Layout, unit: Unit) -> str:
@@ -1029,9 +1073,8 @@ def start_problem(L: Layout, unit: Unit) -> str:
         with contextlib.suppress(FileNotFoundError):
             if last_change(path) >= unit.started:
                 return f"it was started before {path} was changed: run configure"
-    if not started_as_now(L, unit):
-        return "it was started with another command: run configure"
-    return ""
+    difference = start_difference(L, unit)
+    return difference and f"it {difference}: run configure"
 
 
 def listens(L: Layout, pid: int) -> bool:
@@ -1307,13 +1350,18 @@ def settings_text(L: Layout, service: Service, keys: list[dict]) -> bytes:
 
 def revoke_other_tokens(vault: Vault) -> None:
     """The services' tokens are not stored, so every other token that Vault
-    knows is left from an earlier run or was made by someone else."""
-    own = vault.call("GET", "auth/token/lookup-self")["data"]["accessor"]
-    others = [accessor for accessor in vault.names("auth/token/accessors") if accessor != own]
+    knows is left from an earlier run or was made by someone else. Whoever has
+    one with all rights can make more of them meanwhile: strangers looks again."""
+    others = other_tokens(vault)
     for accessor in others:
         vault.call("POST", "auth/token/revoke-accessor", {"accessor": accessor})
     if others:
         say(f"old tokens revoked: {len(others)}")
+
+
+def other_tokens(vault: Vault) -> list[str]:
+    own = vault.call("GET", "auth/token/lookup-self")["data"]["accessor"]
+    return [accessor for accessor in vault.names("auth/token/accessors") if accessor != own]
 
 
 def strangers(vault: Vault, keys: set[str]) -> list[str]:
@@ -1328,7 +1376,9 @@ def strangers(vault: Vault, keys: set[str]) -> list[str]:
         ("policy", vault.names("sys/policies/acl"), {*VAULTS_POLICIES, "root"} | roles),
         ("signing key", vault.names("transit/keys"), keys),
     ]
-    return [f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known]
+    tokens = len(other_tokens(vault))  # all of them were revoked
+    return [*([f"{tokens} new token{'s' if tokens > 1 else ''}"] if tokens else []),
+            *(f"{kind} {name.rstrip('/')}" for kind, names, known in found for name in sorted(names) if name not in known)]
 
 
 # --- check ------------------------------------------------------------------
