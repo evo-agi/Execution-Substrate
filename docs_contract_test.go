@@ -13001,6 +13001,7 @@ func TestRemoteSupportedHostAlphaESConfigTLSPrepSliceIsDocumented(t *testing.T) 
 		"At minimum, that check must confirm primary group `es` and no supplementary groups",
 		"must not accept `REMOTE_ALPHA_SERVICE_NAME`, `REMOTE_ALPHA_PREP_USER`, `REMOTE_ALPHA_PREP_GROUP`, `REMOTE_ALPHA_BINARY_PATH`, `REMOTE_ALPHA_CONFIG_PATH`, `REMOTE_ALPHA_HEALTHCHECK_ENV_PATH`, `REMOTE_ALPHA_SERVICE_UNIT_PATH`, `--service-name`, `--prep-user`, `--prep-group`, `--binary-path`, `--config-path`, `--healthcheck-env-path`, or `--service-unit-path` as mutable inputs",
 		"Only `--summary-path` and `REMOTE_ALPHA_SUMMARY_PATH` may vary for output placement",
+		"The repo-side staging wrapper must refuse the same seven `REMOTE_ALPHA_*` variables before it stages anything, with the same message and exit status.",
 		"`/usr/local/lib/execution-substrate/bin/es`",
 		"`/etc/execution-substrate/es.json`",
 		"`/etc/execution-substrate/healthcheck.env`",
@@ -13185,6 +13186,8 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"When the wrapper stages through `--ssh-target`, root writes the summary instead to `es-binary-deployment-summary.json` in the run's artifact folder, `/tmp/execution-substrate-es-binary-deployment-artifacts-<run-id>/`, unless `--remote-summary-path` names another file.",
 		"The SSH user makes that folder `0700`, and root writes the summary as mode `0644` whatever its umask, so the SSH user can fetch it (section \"Remote ES Binary Deployment Surface\" of `.docs/system_overview/remote_supported_host_alpha.md`).",
 		"After the restart it probes `/health` until ES answers it as ready (HTTP 200 with `\"status\": \"healthy\"` and `\"ready\": true`), with no try starting more than 60 seconds after the first, before it probes the contract; an ES not ready in time, or one it can no longer probe, is a blocker.",
+		"The repo-side ES binary deployment wrapper must refuse the same six `REMOTE_ALPHA_*` " +
+			"variables as the host helper refuses, before anything is built or sent, with the same message and exit status.",
 	} {
 		if !strings.Contains(configuration, required) {
 			t.Fatalf("configuration.md is missing %q", required)

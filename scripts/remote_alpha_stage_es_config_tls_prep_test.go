@@ -816,6 +816,53 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 	}
 }
 
+// The staging batch copies only from the upload folder of its run, also when
+// the folder is removed while the batch runs and another one stands under its
+// name later.
+func TestRemoteAlphaStageESConfigTLSPrepCopiesOnlyFromTheFolderOfItsRun(t *testing.T) {
+	for _, tc := range []struct{ name, when string }{
+		{"before root copies", "/bin/bash -s -- "},
+		{"while root copies the helper", "/scripts/remote_alpha_prepare_es_config_tls.sh"},
+		{"while root copies its internal part", "/scripts/internal/remote_alpha_prepare_es_config_tls.sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			writeStageCheckOnlyReport(t, checkOnlyReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+			h := setupFakeRemoteStageHarness(t, checkOnlyReportPath, filepath.Join(tmpDir, "no-summary.json"))
+			runID := "replaced-" + strings.ReplaceAll(tc.name, " ", "-")
+			upload := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+			copied := filepath.Join(tmpDir, "copied")
+			wrapFakeRemoteAlphaCommand(t, h.remoteBin, "sudo", fmt.Sprintf(`
+if [[ "$*" == *%[1]q* && ! -e %[2]q ]]; then
+  cp -R -- %[3]q %[2]q
+  rm -rf -- %[3]q
+  ln -s -- %[2]q %[3]q
+  "${fake}" "$@" && status=0 || status=$?
+  printf 'REPLACED\n' >> %[4]q
+  exit "${status}"
+fi
+exec "${fake}" "$@"
+`, tc.when, copied, upload, h.sudoLogPath))
+			output, err := runRemoteAlphaStageWrapper(t, h.env(), "--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", filepath.Join(tmpDir, "output"))
+			if err == nil {
+				t.Errorf("staging went on after its upload folder was replaced:\n%s", output)
+			}
+			_, later, replaced := strings.Cut(readIfExists(h.sudoLogPath), "REPLACED\n")
+			if !replaced {
+				t.Fatalf("no sudo call held %q\n%s", tc.when, output)
+			}
+			if strings.Contains(later, "install ") {
+				t.Errorf("after that, root still copied:\n%s", later)
+			}
+			if _, err := os.Stat(h.helperLogPath); !os.IsNotExist(err) {
+				t.Errorf("root's helper ran: %s", readIfExists(h.helperLogPath))
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaStageESConfigTLSPrepVerifiesRootOwnedStagingBeforeHelperExecution(t *testing.T) {
 	t.Parallel()
 
@@ -949,6 +996,99 @@ func TestRemoteAlphaStageESConfigTLSPrepRejectsPinnedOverrideEnv(t *testing.T) {
 			}
 			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
 				t.Fatalf("the output folder was made for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepHelpWithWrongRepoRoot(t *testing.T) {
+	t.Parallel()
+	wrongRepoRoot := t.TempDir()
+	for _, flag := range []string{"--help", "-h"} {
+		flag := flag
+		t.Run(flag, func(t *testing.T) {
+			t.Parallel()
+			h := setupFakeRemoteStageHarness(t, filepath.Join(t.TempDir(), "unused-check.json"), filepath.Join(t.TempDir(), "unused-summary.json"))
+			tmpDir := t.TempDir()
+			outputDir := filepath.Join(t.TempDir(), "output")
+			output, err := runRemoteAlphaStageWrapper(t, h.env("REPO_ROOT="+wrongRepoRoot, "TMPDIR="+tmpDir),
+				"--ssh-target", "ds@m75q-test", "--apply", "--output-dir", outputDir, flag)
+			if err != nil {
+				t.Fatalf("help failed with a wrong REPO_ROOT: %v\n%s", err, output)
+			}
+			if !strings.HasPrefix(string(output), "Usage:") {
+				t.Fatalf("help with a wrong REPO_ROOT did not print its usage: %q", output)
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("help with a wrong REPO_ROOT made the output folder: %v", err)
+			}
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatalf("read TMPDIR: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("help with a wrong REPO_ROOT left entries in TMPDIR: %v", entries)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaStageESConfigTLSPrepRefusesWrongRepoRootBeforeStaging(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		present []string
+	}{
+		{"no helper scripts", nil},
+		{"public helper only", []string{"scripts/remote_alpha_prepare_es_config_tls.sh"}},
+		{"internal helper only", []string{"scripts/internal/remote_alpha_prepare_es_config_tls.sh"}},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wrongRepoRoot := filepath.Join(t.TempDir(), "wrong-repo-root")
+			if err := os.MkdirAll(wrongRepoRoot, 0o755); err != nil {
+				t.Fatalf("mkdir wrong repo root: %v", err)
+			}
+			for _, rel := range tc.present {
+				path := filepath.Join(wrongRepoRoot, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+				}
+				if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o644); err != nil {
+					t.Fatalf("write %s: %v", path, err)
+				}
+			}
+			h := setupFakeRemoteStageHarness(t, filepath.Join(t.TempDir(), "unused-check.json"), filepath.Join(t.TempDir(), "unused-summary.json"))
+			tmpDir := t.TempDir()
+			outputDir := filepath.Join(t.TempDir(), "output")
+			output, err := runRemoteAlphaStageWrapper(t, h.env("REPO_ROOT="+wrongRepoRoot, "TMPDIR="+tmpDir),
+				"--ssh-target", "ds@m75q-test", "--run-id", "wrong-repo-root", "--output-dir", outputDir)
+			if err == nil {
+				t.Fatalf("a real run with a wrong REPO_ROOT succeeded:\n%s", output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("expected exit status 1 with a wrong REPO_ROOT, got %v\n%s", err, output)
+			}
+			want := "remote alpha ES config/TLS prep refused: " + wrongRepoRoot + " does not hold the helper scripts\n"
+			if got := string(output); got != want {
+				t.Fatalf("wrong REPO_ROOT refusal = %q, want %q", got, want)
+			}
+			for _, path := range []string{h.sshLogPath, h.scpLogPath} {
+				if got := readIfExists(path); got != "<missing>" {
+					t.Fatalf("%s ran with a wrong REPO_ROOT: %q", filepath.Base(path), got)
+				}
+			}
+			if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+				t.Fatalf("the output folder was made with a wrong REPO_ROOT: %v", err)
+			}
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatalf("read TMPDIR: %v", err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("a failed run with a wrong REPO_ROOT left entries in TMPDIR: %v", entries)
 			}
 		})
 	}
