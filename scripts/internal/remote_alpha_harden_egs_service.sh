@@ -1920,44 +1920,6 @@ remote_alpha_egs_hardening_main() {
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 
-  remote_alpha_egs_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${egs_meta_path}"
-  remote_alpha_egs_hardening_service_meta "ags" >"${ags_meta_path}"
-  remote_alpha_egs_hardening_service_meta "ars" >"${ars_meta_path}"
-  remote_alpha_egs_hardening_service_meta "es" >"${es_meta_path}"
-
-  service_account="$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_user"):$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_group")" || service_account=":"
-  if [[ "${service_account}" == ":" ]]; then
-    echo "cannot read from systemd which account ${REMOTE_ALPHA_SERVICE_NAME}.service has" >&2
-    overall_ok=false
-  elif [[ "${service_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
-    echo "systemd gives ${REMOTE_ALPHA_SERVICE_NAME}.service the account ${service_account} instead of ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; find the file that says so with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "active" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "enabled" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${ags_meta_path}" "effective_user" 2>/dev/null || true)" != "ags" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${ags_meta_path}" "effective_group" 2>/dev/null || true)" != "ags" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${ars_meta_path}" "effective_user" 2>/dev/null || true)" != "ars" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${ars_meta_path}" "effective_group" 2>/dev/null || true)" != "ars" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${es_meta_path}" "effective_user" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${es_meta_path}" "effective_group" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
-
   remote_alpha_egs_hardening_health_probe_meta \
     "$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "health_probe_url" 2>/dev/null || true)" \
     "$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "health_probe_resolve" 2>/dev/null || true)" \
@@ -2022,6 +1984,50 @@ remote_alpha_egs_hardening_main() {
     overall_ok=false
   fi
   if [[ "${passwordless_sudo_for_ds}" != "false" ]]; then
+    overall_ok=false
+  fi
+
+  # After the probes, so that little time is left for a later change: systemd
+  # answers from the unit files it has loaded, not from those on disk.
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load its unit files again, so the account that ${REMOTE_ALPHA_SERVICE_NAME}.service gets at its next start is not known; remove the cause and run this tool again" >&2
+    overall_ok=false
+  fi
+  remote_alpha_egs_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${egs_meta_path}"
+  remote_alpha_egs_hardening_service_meta "ags" >"${ags_meta_path}"
+  remote_alpha_egs_hardening_service_meta "ars" >"${ars_meta_path}"
+  remote_alpha_egs_hardening_service_meta "es" >"${es_meta_path}"
+
+  service_account="$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_user"):$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_group")" || service_account=":"
+  if [[ "${service_account}" == ":" ]]; then
+    echo "cannot read from systemd which account ${REMOTE_ALPHA_SERVICE_NAME}.service has" >&2
+    overall_ok=false
+  elif [[ "${service_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
+    echo "systemd gives ${REMOTE_ALPHA_SERVICE_NAME}.service the account ${service_account} instead of ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; find the file that says so with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "active" 2>/dev/null || true)" != "true" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "enabled" 2>/dev/null || true)" != "true" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${ags_meta_path}" "effective_user" 2>/dev/null || true)" != "ags" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${ags_meta_path}" "effective_group" 2>/dev/null || true)" != "ags" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${ars_meta_path}" "effective_user" 2>/dev/null || true)" != "ars" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${ars_meta_path}" "effective_group" 2>/dev/null || true)" != "ars" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${es_meta_path}" "effective_user" 2>/dev/null || true)" != "es" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_egs_hardening_json_field "${es_meta_path}" "effective_group" 2>/dev/null || true)" != "es" ]]; then
     overall_ok=false
   fi
 

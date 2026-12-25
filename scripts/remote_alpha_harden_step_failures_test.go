@@ -20,7 +20,8 @@ import (
 
 // hardeningToolSteps holds, in order, every command in the functions named in
 // hardeningToolFunctions, and what main does with systemd. After the restart
-// the tool only reads. DIR is the folder of the test's host.
+// the tool only reads, for which systemd loads its unit files again. DIR is the
+// folder of the test's host.
 var hardeningToolSteps = map[string][]string{
 	"ags": {
 		"verify_runtime_paths: read runtime.json binary_path",
@@ -65,6 +66,7 @@ var hardeningToolSteps = map[string][]string{
 		"main: systemctl daemon-reload",
 		"main: systemctl enable ags.service",
 		"main: systemctl restart ags.service",
+		"main: systemctl daemon-reload again",
 		"dropin_content: cat",
 	},
 	"ars": {
@@ -103,6 +105,7 @@ var hardeningToolSteps = map[string][]string{
 		"main: systemctl daemon-reload",
 		"main: systemctl enable ars.service",
 		"main: systemctl restart ars.service",
+		"main: systemctl daemon-reload again",
 		"dropin_content: cat",
 	},
 	"egs": {
@@ -135,6 +138,7 @@ var hardeningToolSteps = map[string][]string{
 		"main: systemctl daemon-reload",
 		"main: systemctl enable egs.service",
 		"main: systemctl restart egs.service",
+		"main: systemctl daemon-reload again",
 		"dropin_content: cat",
 	},
 	"es": {
@@ -286,19 +290,28 @@ sync() {
   command sync "$@"
 }
 systemctl() {
+  local step="main: systemctl $*"
+  if [[ "$1" == "daemon-reload" && -n "${hardening_test_restarted:-}" ]]; then
+    step+=" again"
+  fi
   case "$1" in
     daemon-reload|enable|restart)
-      printf 'main: systemctl %s\n' "$*" >>"${HARDENING_TEST_STEPS}"
+      printf '%s\n' "${step}" >>"${HARDENING_TEST_STEPS}"
       ;;
   esac
   if [[ "$1" == "restart" ]]; then
+    hardening_test_restarted=yes
     eval "${HARDENING_TEST_AT_RESTART:-}"
   fi
-  if [[ "main: systemctl $*" == "${HARDENING_TEST_FAIL:-}" ]]; then
+  if [[ "${step}" == "${HARDENING_TEST_FAIL:-}" ]]; then
     return 1
   fi
-  # What the restart changes about the service, as a sed program.
-  if [[ "$1 ${2:-}" == "show ${REMOTE_ALPHA_SERVICE_NAME}.service" ]]; then
+  # A change on disk counts once systemd has loaded it.
+  if [[ "$1" == "daemon-reload" && -e "${HARDENING_TEST_STEPS}.unit" ]]; then
+    HARDENING_TEST_UNIT_CHANGE="$(<"${HARDENING_TEST_STEPS}.unit")"
+  fi
+  # What has changed about the service, as a sed program.
+  if [[ "$1 ${2:-}" == "show ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" ]]; then
     command systemctl "$@" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
     [[ -z "${HARDENING_TEST_UNIT_UNREADABLE:-}" ]]
     return
@@ -307,6 +320,9 @@ systemctl() {
 }
 curl() {
   # The address comes last.
+  if [[ -n "${HARDENING_TEST_UNIT_CHANGE_ON_DISK:-}" && "${!#}" == *"${HARDENING_TEST_UNIT_CHANGE_AT}" ]]; then
+    printf '%s' "${HARDENING_TEST_UNIT_CHANGE_ON_DISK}" >"${HARDENING_TEST_STEPS}.unit"
+  fi
   if [[ -n "${HARDENING_TEST_ANSWER_AT:-}" && "${!#}" == *"${HARDENING_TEST_ANSWER_AT}" ]]; then
     printf '%b' "${HARDENING_TEST_ANSWER}"
     return 0
@@ -1009,6 +1025,15 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 		}
 		check("the service is not active", "es.service is not active",
 			"HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^ActiveState=.*/ActiveState=failed/'")
+		if service != "es" {
+			t.Run("systemd cannot load its files again", func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, "HARDENING_TEST_FAIL=main: systemctl daemon-reload again")
+				host.requireFailedChecks(t, output, err)
+				assertContainsAll(t, "output", output, "systemd cannot load its unit files again, so the account that "+service+".service gets at its next start is not known; remove the cause and run this tool again\n")
+			})
+		}
 		// The account that systemd gives the service in this test.
 		own := service
 		if service == "es" {
@@ -1083,6 +1108,40 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 				t.Errorf("the tool ended with %v, want a failure that names no summary; output:\n%s", err, output)
 			}
 		})
+	})
+}
+
+// systemd shows the accounts that it has loaded. A unit file that changes while
+// the tool probes the services decides their next start, so the tool has to see
+// it. The ES preparation writes no unit file and has none loaded.
+func TestRemoteAlphaHardeningSeesAUnitFileThatChangedOnDisk(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		if service == "es" {
+			return
+		}
+		probes := hardeningToolProbes[service]
+		lastProbe := probes[len(probes)-1].address
+		for _, unit := range []string{"ags", "ars", "egs", "es"} {
+			t.Run(unit, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t,
+					"HARDENING_TEST_UNIT="+unit,
+					"HARDENING_TEST_UNIT_CHANGE_AT="+lastProbe,
+					"HARDENING_TEST_UNIT_CHANGE_ON_DISK=s/^User=.*/User=root/; s/^Group=.*/Group=root/")
+				host.requireFailedChecks(t, output, err)
+				if unit == service {
+					host.requireAccount(t, "root", "root")
+					assertContainsAll(t, "output", output, fmt.Sprintf("systemd gives %[1]s.service the account root:root instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n", service))
+					return
+				}
+				posture := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), unit+"_service_posture")
+				if posture["user"] != "root" || posture["group"] != "root" {
+					t.Errorf("validation.%s_service_posture is %v, want the account root:root", unit, posture)
+				}
+			})
+		}
 	})
 }
 

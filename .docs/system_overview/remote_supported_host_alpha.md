@@ -5721,6 +5721,11 @@ the files themselves:
   preparation: `ownership_model.live_service_posture`) hold the account that
   systemd gives the service after the restart. They are empty when that cannot
   be read, and another account than the right one is a failed check.
+- Before the AGS, ARS and EGS helpers read an account, they have systemd load
+  its unit files again, so that a unit file that changed during the restart or
+  the health checks counts too. When systemd cannot load them, that is a failed
+  check. The ES preparation writes no unit file and does not have them loaded:
+  it shows the account from the unit files that systemd has loaded already.
 - `ownership_model.systemd_dropin` holds the account, and for ARS and EGS the
   umask, that the drop-in file gives. `validation.systemd_dropin` passes only
   when the file is byte for byte what the helper wrote. The ES preparation

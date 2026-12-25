@@ -1191,6 +1191,37 @@ remote_alpha_ags_hardening_main() {
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 
+  remote_alpha_ags_hardening_health_probe_meta "${runtime_meta_path}" "${health_env_meta_path}" "${health_result_path}" "${health_error_path}" >"${tmpdir}/health-meta.json" || overall_ok=false
+  remote_alpha_ags_hardening_publish_probe_meta "${runtime_meta_path}" "${health_env_meta_path}" "${publish_result_path}" "${publish_error_path}" "${publish_request_path}" >"${tmpdir}/publish-meta.json" || overall_ok=false
+
+  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/health-meta.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    overall_ok=false
+  fi
+  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/publish-meta.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    overall_ok=false
+  fi
+
+  ds_not_in_docker_group="$(remote_alpha_ags_hardening_ds_not_in_docker_group)"
+  passwordless_sudo_for_ds="$(remote_alpha_ags_hardening_passwordless_sudo_for_ds)"
+
+  if [[ "${ds_not_in_docker_group}" != "true" ]]; then
+    overall_ok=false
+  fi
+  if [[ "${passwordless_sudo_for_ds}" != "false" ]]; then
+    overall_ok=false
+  fi
+
+  remote_alpha_ags_hardening_ownership_meta "${runtime_meta_path}" >"${tmpdir}/ownership.json"
+  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/ownership.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    overall_ok=false
+  fi
+
+  # After the probes, so that little time is left for a later change: systemd
+  # answers from the unit files it has loaded, not from those on disk.
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load its unit files again, so the account that ${REMOTE_ALPHA_SERVICE_NAME}.service gets at its next start is not known; remove the cause and run this tool again" >&2
+    overall_ok=false
+  fi
   remote_alpha_ags_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ags_meta_path}"
   remote_alpha_ags_hardening_service_meta "ars" >"${ars_meta_path}"
   remote_alpha_ags_hardening_service_meta "egs" >"${egs_meta_path}"
@@ -1227,31 +1258,6 @@ remote_alpha_ags_hardening_main() {
     overall_ok=false
   fi
   if [[ "$(remote_alpha_ags_hardening_json_field "${es_meta_path}" "effective_group" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
-
-  remote_alpha_ags_hardening_health_probe_meta "${runtime_meta_path}" "${health_env_meta_path}" "${health_result_path}" "${health_error_path}" >"${tmpdir}/health-meta.json" || overall_ok=false
-  remote_alpha_ags_hardening_publish_probe_meta "${runtime_meta_path}" "${health_env_meta_path}" "${publish_result_path}" "${publish_error_path}" "${publish_request_path}" >"${tmpdir}/publish-meta.json" || overall_ok=false
-
-  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/health-meta.json" "status" 2>/dev/null || true)" != "pass" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/publish-meta.json" "status" 2>/dev/null || true)" != "pass" ]]; then
-    overall_ok=false
-  fi
-
-  ds_not_in_docker_group="$(remote_alpha_ags_hardening_ds_not_in_docker_group)"
-  passwordless_sudo_for_ds="$(remote_alpha_ags_hardening_passwordless_sudo_for_ds)"
-
-  if [[ "${ds_not_in_docker_group}" != "true" ]]; then
-    overall_ok=false
-  fi
-  if [[ "${passwordless_sudo_for_ds}" != "false" ]]; then
-    overall_ok=false
-  fi
-
-  remote_alpha_ags_hardening_ownership_meta "${runtime_meta_path}" >"${tmpdir}/ownership.json"
-  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/ownership.json" "status" 2>/dev/null || true)" != "pass" ]]; then
     overall_ok=false
   fi
 
