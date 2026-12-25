@@ -1530,7 +1530,7 @@ func (r sqliteClaimRow) record() (durableClaimRecord, error) {
 	if err != nil {
 		return durableClaimRecord{}, err
 	}
-	witness, err := witnessFromSQLiteMasks(r.witnessResolvedMask, r.witnessInapplicableMask)
+	witness, err := witnessFromMasks(r.witnessResolvedMask, r.witnessInapplicableMask)
 	if err != nil {
 		return durableClaimRecord{}, err
 	}
@@ -1729,7 +1729,7 @@ func sqliteRecordArgs(record durableClaimRecord) ([]any, error) {
 	if err := record.validate(); err != nil {
 		return nil, err
 	}
-	resolvedMask, inapplicableMask, err := sqliteWitnessMasks(record.plan.Witness())
+	resolvedMask, inapplicableMask, err := witnessMasks(record.plan.Witness())
 	if err != nil {
 		return nil, err
 	}
@@ -1812,62 +1812,6 @@ func optionalTimeSQL(value optionalClaimTime) any {
 		return nil
 	}
 	return value.unixNano()
-}
-
-func sqliteWitnessMasks(witness EffectivePlanWitness) (int64, int64, error) {
-	if !witness.Valid() {
-		return 0, 0, errInvalidDurableRecord
-	}
-	var resolved int64
-	var inapplicable int64
-	for _, category := range allEffectivePlanCategories {
-		resolution, err := witness.Resolution(category)
-		if err != nil {
-			return 0, 0, err
-		}
-		bit := int64(1 << (int(category) - 1))
-		switch resolution {
-		case EffectivePlanResolved:
-			resolved |= bit
-		case EffectivePlanExplicitlyInapplicable:
-			inapplicable |= bit
-		default:
-			return 0, 0, errInvalidDurableRecord
-		}
-	}
-	return resolved, inapplicable, nil
-}
-
-func witnessFromSQLiteMasks(resolved int64, inapplicable int64) (EffectivePlanWitness, error) {
-	if resolved < 0 || inapplicable < 0 ||
-		(resolved&inapplicable) != 0 ||
-		(resolved|inapplicable) != 16383 ||
-		(inapplicable&7935) != 0 {
-		return EffectivePlanWitness{}, errInvalidDurableRecord
-	}
-	entries := make([]EffectivePlanCategoryCompleteness, 0, len(allEffectivePlanCategories))
-	for _, category := range allEffectivePlanCategories {
-		bit := int64(1 << (int(category) - 1))
-		switch {
-		case resolved&bit != 0:
-			entry, err := ResolvedCategory(category)
-			if err != nil {
-				return EffectivePlanWitness{}, err
-			}
-			entries = append(entries, entry)
-		case inapplicable&bit != 0 && category == EffectivePlanCategoryOutputIdentity:
-			entries = append(entries, OutputIdentityExplicitlyInapplicableForPermittedExecutionKind())
-		case inapplicable&bit != 0:
-			entry, err := ExplicitlyInapplicableCategory(category)
-			if err != nil {
-				return EffectivePlanWitness{}, err
-			}
-			entries = append(entries, entry)
-		default:
-			return EffectivePlanWitness{}, errInvalidDurableRecord
-		}
-	}
-	return NewEffectivePlanWitness(entries...)
 }
 
 func (s *sqliteClaimStore) progressWrite(ctx context.Context,

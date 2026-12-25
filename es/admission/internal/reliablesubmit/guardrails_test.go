@@ -869,7 +869,6 @@ var allowedSQLitePortNames = map[string]bool{
 	"newReplayDurableClaimRecord":   true,
 	"replayObjectRefValid":          true,
 	"rejectSymlinkPath":             true,
-	"sqliteWitnessMasks":            true,
 	"fmtHex":                        true,
 	"openReplayClaimStore":          true,
 	"openOperationalDatabaseAnchor": true,
@@ -957,10 +956,12 @@ func looksLikeSQLText(text string) bool {
 }
 
 // reliableSubmitPortViolations lists what breaks the backend-port boundary:
-// only sqlite-named production files may import database/sql or SQLite; the
-// six port files may use only the allowlisted package-level names declared in
-// sqlite files and OperationalCustody.qualify; no type they name may reach
-// *sql.Conn through an alias or struct field; and they may carry no SQL text.
+// only sqlite-named production files may import database/sql or SQLite; a
+// shared file may use only the allowlisted package-level names declared in
+// sqlite files and OperationalCustody.qualify; no type it names may reach a
+// database/sql handle through an alias or struct field; it may not assert to
+// an interface outside the pure model, use any or an empty interface, declare
+// a package-level function variable, or carry SQLite or SQL text.
 func reliableSubmitPortViolations(sources map[string]string) []string {
 	var violations []string
 	add := func(format string, args ...any) {
@@ -992,7 +993,8 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				continue
 			}
 			lower := strings.ToLower(importPath)
-			if (importPath == "database/sql" || strings.Contains(lower, "sqlite")) && !isSQLiteNamedFile(name) {
+			if (importPath == "database/sql" || strings.Contains(lower, "sqlite")) &&
+				!isSQLiteNamedFile(name) && !portBackendFiles[name] {
 				add("%s: only sqlite-named files may import %s", name, importPath)
 			}
 			if portBackendFiles[name] && (importPath == "database/sql" || strings.Contains(lower, "sqlite")) {
@@ -1003,12 +1005,18 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 
 	typeExprs := map[string]ast.Expr{}
 	typeDeclFile := map[string]string{}
+	interfaceTypes := map[string]bool{}
+	pureModelTypes := map[string]bool{}
+	packageFuncNames := map[string]bool{}
 	for _, name := range names {
 		file := parsed[name]
 		if file == nil {
 			continue
 		}
 		for _, decl := range file.Decls {
+			if function, ok := decl.(*ast.FuncDecl); ok && (function.Recv == nil || len(function.Recv.List) == 0) {
+				packageFuncNames[function.Name.Name] = true
+			}
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok || gen.Tok != token.TYPE {
 				continue
@@ -1018,13 +1026,20 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				if !ok {
 					continue
 				}
-				typeExprs[typeSpec.Name.Name] = typeSpec.Type
-				typeDeclFile[typeSpec.Name.Name] = name
+				typeName := typeSpec.Name.Name
+				typeExprs[typeName] = typeSpec.Type
+				typeDeclFile[typeName] = name
+				if _, ok := typeSpec.Type.(*ast.InterfaceType); ok {
+					interfaceTypes[typeName] = true
+				}
+				if name == "model.go" {
+					pureModelTypes[typeName] = true
+				}
 			}
 		}
 	}
 	sqlitePackageNames := map[string]bool{}
-	nonSQLiteReceiverMethods := map[string]string{}
+	nonSQLiteReceiverMethods := map[string]map[string]bool{}
 	for _, name := range names {
 		if !isSQLiteNamedFile(name) {
 			continue
@@ -1043,7 +1058,10 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				receiver := receiverBaseName(typed.Recv.List[0].Type)
 				if receiver != "" {
 					if declared, ok := typeDeclFile[receiver]; ok && !isSQLiteNamedFile(declared) {
-						nonSQLiteReceiverMethods[typed.Name.Name] = receiver
+						if nonSQLiteReceiverMethods[typed.Name.Name] == nil {
+							nonSQLiteReceiverMethods[typed.Name.Name] = map[string]bool{}
+						}
+						nonSQLiteReceiverMethods[typed.Name.Name][receiver] = true
 					}
 				}
 			case *ast.GenDecl:
@@ -1064,35 +1082,96 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		}
 	}
 
-	var leadsToConn func(ast.Expr, map[string]bool) bool
-	leadsToConn = func(expr ast.Expr, stack map[string]bool) bool {
+	var sqlHandleReached func(ast.Expr, map[string]bool) string
+	sqlHandleReached = func(expr ast.Expr, stack map[string]bool) string {
 		switch typed := expr.(type) {
 		case *ast.ParenExpr:
-			return leadsToConn(typed.X, stack)
+			return sqlHandleReached(typed.X, stack)
 		case *ast.StarExpr:
-			return leadsToConn(typed.X, stack)
+			return sqlHandleReached(typed.X, stack)
 		case *ast.ArrayType:
-			return leadsToConn(typed.Elt, stack)
+			return sqlHandleReached(typed.Elt, stack)
 		case *ast.MapType:
-			return leadsToConn(typed.Key, stack) || leadsToConn(typed.Value, stack)
+			if handle := sqlHandleReached(typed.Key, stack); handle != "" {
+				return handle
+			}
+			return sqlHandleReached(typed.Value, stack)
 		case *ast.ChanType:
-			return leadsToConn(typed.Value, stack)
+			return sqlHandleReached(typed.Value, stack)
 		case *ast.Ellipsis:
-			return leadsToConn(typed.Elt, stack)
+			return sqlHandleReached(typed.Elt, stack)
 		case *ast.IndexExpr:
-			return leadsToConn(typed.X, stack) || leadsToConn(typed.Index, stack)
+			if handle := sqlHandleReached(typed.X, stack); handle != "" {
+				return handle
+			}
+			return sqlHandleReached(typed.Index, stack)
 		case *ast.IndexListExpr:
-			if leadsToConn(typed.X, stack) {
-				return true
+			if handle := sqlHandleReached(typed.X, stack); handle != "" {
+				return handle
 			}
 			for _, index := range typed.Indices {
-				if leadsToConn(index, stack) {
-					return true
+				if handle := sqlHandleReached(index, stack); handle != "" {
+					return handle
 				}
 			}
 		case *ast.SelectorExpr:
 			pkg, ok := typed.X.(*ast.Ident)
-			return ok && pkg.Name == "sql" && typed.Sel.Name == "Conn"
+			if ok && pkg.Name == "sql" {
+				return typed.Sel.Name
+			}
+		case *ast.Ident:
+			target, ok := typeExprs[typed.Name]
+			if !ok || stack[typed.Name] {
+				return ""
+			}
+			stack[typed.Name] = true
+			defer delete(stack, typed.Name)
+			return sqlHandleReached(target, stack)
+		case *ast.FuncType:
+			checkFields := func(fields *ast.FieldList) string {
+				if fields == nil {
+					return ""
+				}
+				for _, field := range fields.List {
+					if handle := sqlHandleReached(field.Type, stack); handle != "" {
+						return handle
+					}
+				}
+				return ""
+			}
+			if handle := checkFields(typed.Params); handle != "" {
+				return handle
+			}
+			return checkFields(typed.Results)
+		case *ast.StructType:
+			if typed.Fields == nil {
+				return ""
+			}
+			for _, field := range typed.Fields.List {
+				if handle := sqlHandleReached(field.Type, stack); handle != "" {
+					return handle
+				}
+			}
+		case *ast.InterfaceType:
+			if typed.Methods == nil {
+				return ""
+			}
+			for _, method := range typed.Methods.List {
+				if handle := sqlHandleReached(method.Type, stack); handle != "" {
+					return handle
+				}
+			}
+		}
+		return ""
+	}
+
+	var functionType func(ast.Expr, map[string]bool) bool
+	functionType = func(expr ast.Expr, stack map[string]bool) bool {
+		switch typed := expr.(type) {
+		case *ast.FuncType:
+			return true
+		case *ast.ParenExpr:
+			return functionType(typed.X, stack)
 		case *ast.Ident:
 			target, ok := typeExprs[typed.Name]
 			if !ok || stack[typed.Name] {
@@ -1100,36 +1179,34 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 			}
 			stack[typed.Name] = true
 			defer delete(stack, typed.Name)
-			return leadsToConn(target, stack)
-		case *ast.FuncType:
-			checkFields := func(fields *ast.FieldList) bool {
-				if fields == nil {
-					return false
-				}
-				for _, field := range fields.List {
-					if leadsToConn(field.Type, stack) {
-						return true
+			return functionType(target, stack)
+		}
+		return false
+	}
+
+	var functionValue func(ast.Expr) bool
+	functionValue = func(expr ast.Expr) bool {
+		switch typed := expr.(type) {
+		case *ast.FuncLit:
+			return true
+		case *ast.ParenExpr:
+			return functionValue(typed.X)
+		case *ast.Ident:
+			return packageFuncNames[typed.Name]
+		case *ast.SelectorExpr:
+			base := typed.X
+			for {
+				switch inner := base.(type) {
+				case *ast.ParenExpr:
+					base = inner.X
+				case *ast.StarExpr:
+					base = inner.X
+				default:
+					if identifier, ok := base.(*ast.Ident); ok {
+						_, isType := typeExprs[identifier.Name]
+						return isType
 					}
-				}
-				return false
-			}
-			return checkFields(typed.Params) || checkFields(typed.Results)
-		case *ast.StructType:
-			if typed.Fields == nil {
-				return false
-			}
-			for _, field := range typed.Fields.List {
-				if leadsToConn(field.Type, stack) {
-					return true
-				}
-			}
-		case *ast.InterfaceType:
-			if typed.Methods == nil {
-				return false
-			}
-			for _, method := range typed.Methods.List {
-				if leadsToConn(method.Type, stack) {
-					return true
+					return false
 				}
 			}
 		}
@@ -1144,31 +1221,93 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		if file == nil {
 			continue
 		}
-		portFile := portBackendFiles[name]
+		for _, declaration := range file.Decls {
+			general, ok := declaration.(*ast.GenDecl)
+			if !ok || general.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range general.Specs {
+				valueSpec, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				holdsFunction := valueSpec.Type != nil && functionType(valueSpec.Type, map[string]bool{})
+				if !holdsFunction {
+					for _, value := range valueSpec.Values {
+						if functionValue(value) {
+							holdsFunction = true
+							break
+						}
+					}
+				}
+				if !holdsFunction {
+					continue
+				}
+				for _, identifier := range valueSpec.Names {
+					add("%s: must not declare package-level function variable %s", name, identifier.Name)
+				}
+			}
+		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch typed := node.(type) {
+			case *ast.TypeAssertExpr:
+				if typed.Type == nil {
+					return true
+				}
+				assertedType := typed.Type
+				for {
+					paren, ok := assertedType.(*ast.ParenExpr)
+					if !ok {
+						break
+					}
+					assertedType = paren.X
+				}
+				switch asserted := assertedType.(type) {
+				case *ast.InterfaceType:
+					add("%s: must not use a type assertion to an unnamed interface", name)
+				case *ast.Ident:
+					if pureModelTypes[asserted.Name] {
+						break
+					}
+					if interfaceTypes[asserted.Name] {
+						add("%s: must not use a type assertion to interface %s", name, asserted.Name)
+					}
+				case *ast.SelectorExpr:
+					add("%s: must not use a type assertion to a qualified type", name)
+				}
+			case *ast.InterfaceType:
+				if typed.Methods == nil || len(typed.Methods.List) == 0 {
+					add("%s: must not use an empty interface type", name)
+				}
 			case *ast.SelectorExpr:
 				if pkg, ok := typed.X.(*ast.Ident); ok && pkg.Name == "sql" {
 					add("%s: must not name sql.%s", name, typed.Sel.Name)
 				}
-				if portFile {
-					if receiver, ok := nonSQLiteReceiverMethods[typed.Sel.Name]; ok {
-						if receiver != "OperationalCustody" || typed.Sel.Name != "qualify" {
-							add("%s: must not use method %s declared in a sqlite file", name, typed.Sel.Name)
+				if receivers := nonSQLiteReceiverMethods[typed.Sel.Name]; len(receivers) != 0 {
+					exempt := typed.Sel.Name == "qualify"
+					for receiver := range receivers {
+						if receiver != "OperationalCustody" {
+							exempt = false
 						}
+					}
+					if !exempt {
+						add("%s: must not use method %s declared in a sqlite file", name, typed.Sel.Name)
 					}
 				}
 			case *ast.Ident:
-				if portFile && sqlitePackageNames[typed.Name] && !allowedSQLitePortNames[typed.Name] {
+				if typed.Name == "any" {
+					add("%s: must not use any", name)
+				}
+				if sqlitePackageNames[typed.Name] && !allowedSQLitePortNames[typed.Name] {
 					add("%s: must not use %s declared in a sqlite-named file", name, typed.Name)
 				}
-				if target, ok := typeExprs[typed.Name]; ok && !allowedSQLitePortNames[typed.Name] {
-					if leadsToConn(target, map[string]bool{typed.Name: true}) {
-						add("%s: type %s reaches *sql.Conn", name, typed.Name)
+				if target, ok := typeExprs[typed.Name]; ok {
+					if handle := sqlHandleReached(target, map[string]bool{typed.Name: true}); handle != "" {
+						add("%s: type %s reaches *sql.%s", name, typed.Name, handle)
 					}
 				}
 			case *ast.BasicLit:
-				if typed.Kind != token.STRING || !portFile {
+				if typed.Kind != token.STRING {
 					return true
 				}
 				text, err := strconv.Unquote(typed.Value)
@@ -1211,47 +1350,137 @@ func TestReliableSubmitPortBackendGuardRejectsSQLiteShapes(t *testing.T) {
 	rows := []struct {
 		name string
 		edit func(map[string]string)
+		want string
 	}{
 		{"sqlite_writer_conn_vacuum", func(sources map[string]string) {
 			sources["operational_handoff.go"] += "\nfunc zzSqliteWriterLeak(ctx context.Context, w claimWriter) {\n\t_, _ = w.(*sqliteClaimWriter).conn.ExecContext(ctx, \"VACUUM\")\n}\n"
-		}},
+		}, "operational_handoff.go: must not use sqliteClaimWriter declared in a sqlite-named file"},
 		{"alias_port_method_result", func(sources map[string]string) {
 			sources["sqlite_store.go"] += "\ntype backendHandle = *sql.Conn\n"
 			sources["store.go"] = strings.Replace(sources["store.go"], "type claimStore interface {\n", "type claimStore interface {\n\trawHandle() backendHandle\n", 1)
 			sources["operational_handoff.go"] += "\nfunc zzAliasLeak(s claimStore) { _ = s.rawHandle() }\n"
-		}},
+		}, "store.go: type backendHandle reaches *sql.Conn"},
 		{"raw_exec_var_call", func(sources map[string]string) {
 			sources["sqlite_store.go"] += "\nvar rawExec = func(ctx context.Context, conn *sql.Conn) error { return nil }\n"
 			sources["operational_handoff.go"] += "\nfunc zzRawExecLeak(ctx context.Context) { _ = rawExec(ctx, nil) }\n"
-		}},
+		}, "operational_handoff.go: must not use rawExec declared in a sqlite-named file"},
 		{"replace_into_text", func(sources map[string]string) {
 			sources["operational_handoff.go"] += "\nvar _ = \"REPLACE INTO reliable_submit_claims VALUES (1)\"\n"
-		}},
+		}, "operational_handoff.go: must not carry SQL text \"REPLACE INTO reliable_submit_claims VALUES (1)\""},
 		{"drop_table_text", func(sources map[string]string) {
 			sources["operational_handoff.go"] += "\nvar _ = \"DROP TABLE reliable_submit_claims\"\n"
-		}},
+		}, "operational_handoff.go: must not carry SQL text \"DROP TABLE reliable_submit_claims\""},
 		{"with_update_text", func(sources map[string]string) {
 			sources["operational_handoff.go"] += "\nvar _ = \"WITH x AS (SELECT 1) UPDATE reliable_submit_claims SET state=1\"\n"
-		}},
+		}, "operational_handoff.go: must not carry SQL text \"WITH x AS (SELECT 1) UPDATE reliable_submit_claims SET state=1\""},
 		{"vacuum_text", func(sources map[string]string) {
 			sources["operational_handoff.go"] += "\nvar _ = \"VACUUM\"\n"
-		}},
+		}, "operational_handoff.go: must not carry SQL text \"VACUUM\""},
 		{"sqlite_text", func(sources map[string]string) {
 			sources["replay_custody_file.go"] += "\nvar _ = \"reliable-submit.sqlite3\"\n"
-		}},
+		}, "replay_custody_file.go: must not carry SQLite text \"reliable-submit.sqlite3\""},
 		{"other_file_database_sql_import", func(sources map[string]string) {
 			sources["durable_record.go"] = strings.Replace(sources["durable_record.go"], "import (\n", "import (\n\t_ \"database/sql\"\n", 1)
-		}},
+		}, "durable_record.go: only sqlite-named files may import database/sql"},
+		{"other_file_sqlite_import", func(sources map[string]string) {
+			sources["durable_record.go"] = strings.Replace(sources["durable_record.go"], "import (\n",
+				"import (\n\t_ \"modernc.org/sqlite\"\n", 1)
+		}, "durable_record.go: only sqlite-named files may import modernc.org/sqlite"},
 		{"port_file_database_sql_import", func(sources map[string]string) {
 			sources["operational_handoff.go"] = strings.Replace(sources["operational_handoff.go"], "import (\n", "import (\n\t_ \"database/sql\"\n", 1)
-		}},
+		}, "operational_handoff.go: backend-port file must not import database/sql"},
+		{"port_file_sqlite_import", func(sources map[string]string) {
+			sources["operational_handoff.go"] = strings.Replace(sources["operational_handoff.go"], "import (\n",
+				"import (\n\t_ \"modernc.org/sqlite\"\n", 1)
+		}, "operational_handoff.go: backend-port file must not import modernc.org/sqlite"},
+		{"sql_package_selector", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nvar _ = sql.ErrNoRows\n"
+		}, "durable_record.go: must not name sql.ErrNoRows"},
+		{"sqlite_method_on_shared_type", func(sources map[string]string) {
+			sources["sqlite_operational_turn.go"] += "\nfunc (c *OperationalCustody) zzSqliteMethod() error { return nil }\n"
+			sources["operational_handoff.go"] += "\nfunc zzUseSqliteMethod(c *OperationalCustody) error { return c.zzSqliteMethod() }\n"
+		}, "operational_handoff.go: must not use method zzSqliteMethod declared in a sqlite file"},
+		{"sqlite_qualify_on_other_type", func(sources map[string]string) {
+			sources["sqlite_operational_turn.go"] += "\nfunc (c *PrivateReplayCustody) qualify() error { return nil }\n"
+			sources["durable_record.go"] += "\nfunc zzUseQualify(c *PrivateReplayCustody) error { return c.qualify() }\n"
+		}, "durable_record.go: must not use method qualify declared in a sqlite file"},
+		{"sqlite_helper_in_unlisted_shared_file", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nfunc zzSqliteHelper() {\n\t_ = sqliteSchemaDigest\n}\n"
+		}, "durable_record.go: must not use sqliteSchemaDigest declared in a sqlite-named file"},
+		{"sqlite_type_in_shared_file", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nvar _ sqliteMigration\n"
+		}, "durable_record.go: must not use sqliteMigration declared in a sqlite-named file"},
+		{"listed_type_sql_conn_field", func(sources map[string]string) {
+			sources["replay_key_use_sqlite.go"] = strings.Replace(sources["replay_key_use_sqlite.go"],
+				"type PrivateReplayKeys struct {\n",
+				"type PrivateReplayKeys struct {\n\tleakedConn *sql.Conn\n", 1)
+		}, "operational_handoff.go: type PrivateReplayKeys reaches *sql.Conn"},
+		{"listed_type_sql_db_field", func(sources map[string]string) {
+			sources["replay_key_use_sqlite.go"] = strings.Replace(sources["replay_key_use_sqlite.go"],
+				"type PrivateReplayKeys struct {\n",
+				"type PrivateReplayKeys struct {\n\tleakedDB *sql.DB\n", 1)
+		}, "operational_handoff.go: type PrivateReplayKeys reaches *sql.DB"},
+		{"store_type_assertion_unnamed_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeAssertionLeak(s claimStore) {\n\t_, _ = s.(interface{ zzRaw() })\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to an unnamed interface"},
+		{"store_type_assertion_named_interface", func(sources map[string]string) {
+			sources["durable_record.go"] += "\ntype zzLeakInterface interface{ zzRaw() }\n\nfunc zzTypeAssertionNamed(s claimStore) {\n\t_, _ = s.(zzLeakInterface)\n}\n"
+		}, "durable_record.go: must not use a type assertion to interface zzLeakInterface"},
+		{"store_type_assertion_qualified_type", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nfunc zzTypeAssertionQualified(s claimStore) {\n\t_, _ = s.(pkg.zzType)\n}\n"
+		}, "durable_record.go: must not use a type assertion to a qualified type"},
+		{"store_type_assertion_parenthesized_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeAssertionParen(s claimStore) {\n\t_, _ = s.((interface{ zzRaw() }))\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to an unnamed interface"},
+		{"port_operation_returns_any", func(sources map[string]string) {
+			sources["store.go"] = strings.Replace(sources["store.go"], "type claimStore interface {\n",
+				"type claimStore interface {\n\tzzRaw() any\n", 1)
+		}, "store.go: must not use any"},
+		{"port_operation_returns_empty_interface", func(sources map[string]string) {
+			sources["store.go"] = strings.Replace(sources["store.go"], "type claimStore interface {\n",
+				"type claimStore interface {\n\tzzRaw() interface{}\n", 1)
+		}, "store.go: must not use an empty interface type"},
+		{"admission_operation_func_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\nvar zzAdmissionOperation = func() {}\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_typed_func_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\nvar zzAdmissionOperation func()\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_named_func_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\ntype zzFuncType func()\n\nvar zzAdmissionOperation zzFuncType\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_func_alias_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\nvar zzAdmissionOperation = operationalAdmissionCommissionStep\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_method_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\nvar zzAdmissionOperation = (*OperationalCustody).Close\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_unlisted_func_variable", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nvar zzAdmissionOperation = func() {}\n"
+		}, "durable_record.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_parenthesized_func_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\nvar zzAdmissionOperation = (func() {})\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"admission_operation_parenthesized_type_variable", func(sources map[string]string) {
+			sources["operational_admission.go"] += "\nvar zzAdmissionOperation (func())\n"
+		}, "operational_admission.go: must not declare package-level function variable zzAdmissionOperation"},
+		{"sql_text_in_unlisted_shared_file", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nvar _ = \"SELECT * FROM reliable_submit_claims\"\n"
+		}, "durable_record.go: must not carry SQL text \"SELECT * FROM reliable_submit_claims\""},
+		{"sqlite_text_in_unlisted_shared_file", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nvar _ = \"test.sqlite\"\n"
+		}, "durable_record.go: must not carry SQLite text \"test.sqlite\""},
+		{"malformed_source", func(sources map[string]string) {
+			sources["durable_record.go"] += "\nfunc zzBroken("
+		}, "durable_record.go: parse source:"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			sources := copySources()
 			row.edit(sources)
-			if violations := reliableSubmitPortViolations(sources); len(violations) == 0 {
-				t.Fatal("guard accepted SQLite shape")
+			violations := reliableSubmitPortViolations(sources)
+			if !strings.Contains(strings.Join(violations, "\n"), row.want) {
+				t.Fatalf("violations = %q, want %q", violations, row.want)
 			}
 		})
 	}

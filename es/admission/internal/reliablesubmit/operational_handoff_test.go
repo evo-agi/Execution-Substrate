@@ -2040,7 +2040,7 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 func TestOperationalIdentityIntentAndRefusalPreimages(t *testing.T) {
 	f := operationalTestEstablished(t)
 	operationalTestBorrowed(t, f, func(a *OperationalAccess, p OperationalProjection) {
-		resolved, inapplicable, err := sqliteWitnessMasks(a.record.plan.Witness())
+		resolved, inapplicable, err := witnessMasks(a.record.plan.Witness())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3107,7 +3107,7 @@ func TestOperationalNewRecordNormalizationAndWireDomain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+		resolved, inapplicable, err := witnessMasks(record.plan.Witness())
 		if err != nil {
 			t.Fatal(err)
 		}
