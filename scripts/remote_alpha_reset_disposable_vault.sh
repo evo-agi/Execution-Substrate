@@ -993,6 +993,8 @@ run_execute_reset() {
   replace_raft_directory "${vault_user}" "${vault_group}" "${backup_path}"
   RAFT_BACKUP_PATH="${backup_path}"
   trap stop_new_vault EXIT
+  # Without these, bash ignores some of the signals, and now and then dies of
+  # one before it has run the EXIT trap.
   trap 'exit 1' HUP INT QUIT TERM
   info "Starting $(unit_name)"
   sudo systemctl start "$(unit_name)"

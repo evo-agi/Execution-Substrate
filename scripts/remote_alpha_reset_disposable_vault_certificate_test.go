@@ -81,19 +81,20 @@ esac
 exec "$@"
 `)
 	writeExecutable(t, h.bin, "pgrep", "#!/bin/sh\nexit 1\n")
-	// After the move, the operator presses Ctrl-C at every stop.
+	// After the move, the operator presses Ctrl-C at every stop. A command is in
+	// calls once it has ended, so a stop that overtakes the start shows there.
 	writeExecutable(t, h.bin, "systemctl", "#!/bin/sh\n"+vaultResetEnds+`
 case "$*" in
   *--property=ExecStart*) echo "{ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=$CONFIG ; }" ;;
   *--property=ActiveState*) echo "${ACTIVE_STATE-inactive}" ;;
   show*) ;;
   *)
+    call="systemctl $*"
+    trap 'echo "$call" >>"$CALLS"' EXIT
     if [ -e "$CALLS.moved" ]; then
       [ "$1" != stop ] || kill -s INT "$PPID" "$$"
-      echo "systemctl $*" >>"$CALLS"
       ends "$1" "$PPID"
-    else
-      echo "systemctl $*" >>"$CALLS"
+      [ "$1" != start ] || [ ! -e "$CALLS.ends" ] || sleep 0.3
     fi
     case "$1" in start) : >"$CALLS.up" ;; stop) rm -f "$CALLS.up" ;; esac ;;
 esac
