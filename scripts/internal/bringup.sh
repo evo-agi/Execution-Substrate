@@ -739,6 +739,11 @@ check_nomad_ready_once() {
   local summary
   local status=0
 
+  if [[ -z "${NOMAD_ADDR:-}" ]]; then
+    echo "nomad: NOMAD_ADDR is not set" >&2
+    return 1
+  fi
+
   leader_path="$(mktemp)"
   nodes_path="$(mktemp)"
   agent_path="$(mktemp)"

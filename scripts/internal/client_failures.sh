@@ -631,7 +631,43 @@ client_print_request_line() {
   printf '%q\n' "${url}"
 }
 
+# client_run_request_status_name_is_valid NAME prints why NAME cannot hold
+# the HTTP status and returns 1 when it cannot.
+client_run_request_status_name_is_valid() {
+  local name=$1
+  local declaration
+  local flags
+
+  if ! (LC_ALL=C; [[ "${name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]); then
+    printf 'client_run_request: status variable name is invalid: %s\n' "${name:-<empty>}" >&2
+    return 1
+  fi
+  if declaration="$(declare -p "${name}" 2>/dev/null)"; then
+    flags="${declaration#declare -}"
+    flags="${flags%% *}"
+    case "${flags}" in
+      *r*)
+        printf 'client_run_request: status variable name is read-only: %s\n' "${name}" >&2
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+# client_run_request fills the caller's variable named by $9 with the HTTP
+# status. The wrapper declares no variable of its own, so any name the caller
+# uses, including a local of the calling function such as http_status, is
+# filled in the caller's scope.
 client_run_request() {
+  if ! client_run_request_status_name_is_valid "${9:-}"; then
+    return 2
+  fi
+  client_run_request_run "$@" || return $?
+  printf -v "$9" '%s' "${CLIENT_RUN_REQUEST_HTTP_STATUS}"
+}
+
+client_run_request_run() {
   local method=$1
   local url=$2
   local body_path=$3
@@ -640,7 +676,6 @@ client_run_request() {
   local cert=$6
   local key=$7
   local stderr_path=$8
-  local status_var=$9
 
   local -a args
   args=(
@@ -665,8 +700,14 @@ client_run_request() {
 
   local client_request_status_path
   local client_request_hup="false"
+  local client_request_errexit_was_on="false"
   local http_status=""
   local curl_exit=0
+  case "$-" in
+    *e*)
+      client_request_errexit_was_on="true"
+      ;;
+  esac
   trap 'client_request_hup="true"' HUP
   if ! client_request_status_path="$(client_subshell_prepare; mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
     trap - HUP
@@ -690,7 +731,11 @@ client_run_request() {
   IFS= read -r -u 4 http_status
   exec 3>&-
   exec 4<&-
-  set -e
+  if [[ "${client_request_errexit_was_on}" == "true" ]]; then
+    set -e
+  else
+    set +e
+  fi
   trap - INT
 
   if (( curl_exit != 0 )); then
@@ -700,7 +745,7 @@ client_run_request() {
     return 23
   fi
 
-  printf -v "${status_var}" '%s' "${http_status}"
+  CLIENT_RUN_REQUEST_HTTP_STATUS="${http_status}"
 }
 
 client_cleanup_request_status_files() {

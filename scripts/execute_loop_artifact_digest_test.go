@@ -120,6 +120,23 @@ if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
         time.sleep(1)
     raise SystemExit(28)
 
+if path.endswith("/status") and os.environ.get("STUB_STATUS_CURL_EXIT"):
+    if output is not None:
+        with open(output, "wb"):
+            pass
+    detail = os.environ.get("STUB_STATUS_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_STATUS_CURL_EXIT"]))
+if path.endswith("/logs") and os.environ.get("STUB_LOGS_CURL_EXIT"):
+    if output is not None:
+        with open(output, "wb"):
+            pass
+    detail = os.environ.get("STUB_LOGS_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_LOGS_CURL_EXIT"]))
+
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
     if detail:
