@@ -401,9 +401,14 @@ func TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState(t *testing.T) {
 // TestRemoteAlphaUpgradeESRestoreAsksAgain holds the two waits of a restore:
 // Nomad may name its leader, and ES may answer as ready, only after a while.
 func TestRemoteAlphaUpgradeESRestoreAsksAgain(t *testing.T) {
-	for _, tc := range []struct{ name, url, marker, content string }{
-		{"Nomad has no leader at first", "http://127.0.0.1:4646/v1/status/leader", "no-leader", ""},
-		{"ES is not ready at first", "https://127.0.0.1:8445/health", "es-health-body", `{"status":"unhealthy","ready":false}`},
+	for _, tc := range []struct {
+		name, url, marker, content string
+		// The wait asks twice in the second that the tests give it. ES is asked
+		// once more for the report, so there two bad answers show the wait.
+		badAnswers int
+	}{
+		{"Nomad has no leader at first", "http://127.0.0.1:4646/v1/status/leader", "no-leader", "", 1},
+		{"ES is not ready at first", "https://127.0.0.1:8445/health", "es-health-body", `{"status":"unhealthy","ready":false}`, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := esRulesHost(t)
@@ -414,14 +419,17 @@ func TestRemoteAlphaUpgradeESRestoreAsksAgain(t *testing.T) {
 			if err := os.Rename(filepath.Join(h.bin, "curl"), filepath.Join(h.bin, "curl-original")); err != nil {
 				t.Fatal(err)
 			}
-			h.mark("first-answer", tc.content)
-			// The marker is there for the first question about this address only.
+			h.mark("bad-answer", tc.content)
+			h.mark("bad-answers-left", fmt.Sprint(tc.badAnswers))
+			// The marker is there for the first questions about this address only.
 			body := fmt.Sprintf(`#!/usr/bin/env bash
 set -u
-if [[ "${@: -1}" == %q && -e "$FAKE_STATE/first-answer" ]]; then
-  mv "$FAKE_STATE/first-answer" "$FAKE_STATE/%s"
+left="$(cat "$FAKE_STATE/bad-answers-left")"
+if [[ "${@: -1}" == %q ]] && (( left > 0 )); then
+  cp "$FAKE_STATE/bad-answer" "$FAKE_STATE/%s"
   "$(dirname "$0")/curl-original" "$@"; code=$?
-  mv "$FAKE_STATE/%s" "$FAKE_STATE/was-asked"
+  rm "$FAKE_STATE/%s"
+  echo $((left - 1)) > "$FAKE_STATE/bad-answers-left"
   exit "$code"
 fi
 exec "$(dirname "$0")/curl-original" "$@"
@@ -431,10 +439,10 @@ exec "$(dirname "$0")/curl-original" "$@"
 			}
 			stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
 			if code != 0 {
-				t.Fatalf("rollback exited %d, want 0: the second answer was good\nstdout %s\nstderr %s", code, stdout, stderr)
+				t.Fatalf("rollback exited %d, want 0: a later answer was good\nstdout %s\nstderr %s", code, stdout, stderr)
 			}
-			if !h.marked("was-asked") {
-				t.Fatal("the address was not asked, so this row shows nothing")
+			if left, err := os.ReadFile(filepath.Join(h.state, "bad-answers-left")); err != nil || strings.TrimSpace(string(left)) != "0" {
+				t.Fatalf("%s bad answers are left (%v), so this row shows nothing", left, err)
 			}
 			if after, want := rollbackJSON(t, stdout)["after"], wantHostState("active", "active"); !reflect.DeepEqual(after, any(want)) {
 				t.Fatalf("after %v, want %v", after, want)
