@@ -245,6 +245,10 @@ preflight_supported_local_setup_execution_roots() {
     echo "supported-local service Dockerfile is incompatible" >&2
     return 1
   fi
+  if [[ -e "${PROOF_DIR}" || -L "${PROOF_DIR}" ]]; then
+    echo "supported-local proof folder ${PROOF_DIR} is left from an earlier proof: remove it, or choose another SUPPORTED_LOCAL_PROOF_DIR" >&2
+    return 1
+  fi
   if ! python3 -I "${ES_ROOTS_HELPER}" preflight "${PROOF_DIR}" "${PROOF_ID}" >/dev/null 2>&1; then
     echo "supported-local execution-root scope is invalid" >&2
     return 1

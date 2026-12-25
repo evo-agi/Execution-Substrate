@@ -316,6 +316,15 @@ write_spire_configs "$SUPPORTED_LOCAL_PROOF_DIR"`)
 	})
 }
 
+func TestSupportedLocalSetupRefusesAnExistingProofFolder(t *testing.T) {
+	s := newSigningKeyRenderSetup(t)
+	output, err := s.bash(`preflight_supported_local_setup_execution_roots`)
+	want := "is left from an earlier proof: remove it, or choose another SUPPORTED_LOCAL_PROOF_DIR"
+	if err == nil || !strings.Contains(output, want) {
+		t.Fatalf("preflight_supported_local_setup_execution_roots: %v, output %q; want a refusal saying %q", err, output, want)
+	}
+}
+
 func TestSupportedLocalVaultDevFolderIsNarrowed(t *testing.T) {
 	s, run := supportedLocalSecretHost(t)
 	output, err := run(`start_vault_dev_server "$P/logs/vault-dev.log" "$P/vault-dev.pid" secret-root-token host.example`)
