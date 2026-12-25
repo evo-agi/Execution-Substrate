@@ -7328,6 +7328,16 @@ Required behavior for this helper:
   it
 - recreate the raft path for the Vault service user and group with restrictive
   permissions
+- run the Vault CLI only against an `https://` address and with a CA file that
+  the operator can read, so that Vault's certificate is always checked before
+  the CLI sends anything. The CA file is the one named by `--vault-cacert`,
+  else by `VAULT_CACERT`, else by `tls_client_ca_file` or `tls_ca_file` in
+  Vault's config. Without such an address or file, `--execute-reset` and
+  `--unseal-only` refuse before they change anything, and `--dry-run` says so
+  and does not ask Vault for its status. The helper drops `VAULT_SKIP_VERIFY`
+  and `VAULT_AGENT_ADDR` from its environment. The operator routes pass
+  neither `--vault-cacert` nor `--vault-addr`: when the helper refuses there,
+  run it directly on the host with the option that its message names
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output

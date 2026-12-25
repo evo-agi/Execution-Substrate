@@ -118,8 +118,12 @@ Options:
       Vault raft storage path. Overrides config parsing.
   --vault-addr <url>
       Vault CLI address. Defaults to VAULT_ADDR, config api_addr, or listener.
+      Must start with https://.
   --vault-cacert <path>
       Vault CLI CA path. Defaults to VAULT_CACERT or config listener CA.
+      Vault's certificate is always checked with it: without a CA file you can
+      read, --execute-reset and --unseal-only refuse, and --dry-run does not
+      ask Vault for its status.
   --workload-auth-checker <path>
       Repo-supported workload-auth checker path for --post-unseal-check.
       Defaults to the one in the checkout that holds this helper. Refused
@@ -684,17 +688,36 @@ else:
 PY
 }
 
+# Print why the Vault CLI could not check Vault's certificate with this address
+# and this CA file, and what to do about it, and exit 1; print nothing and exit
+# 0 when it can.
+vault_certificate_check_problem() {
+  local addr=$1
+  local cacert=$2
+  if [[ "${addr}" != https://* ]]; then
+    printf '%s' "the Vault address ${addr} does not start with https://, so Vault's certificate cannot be checked and nothing was sent to it; run remote_alpha_reset_disposable_vault.sh on the host with --vault-addr https://<host>:<port>"
+  elif [[ -z "${cacert}" ]]; then
+    printf '%s' "found no CA file to check Vault's certificate with, so nothing was sent to Vault; run remote_alpha_reset_disposable_vault.sh on the host with --vault-cacert <file>"
+  elif [[ ! -f "${cacert}" || ! -r "${cacert}" ]]; then
+    printf '%s' "$(id -un) cannot read a CA file at ${cacert} to check Vault's certificate with, so nothing was sent to Vault; run remote_alpha_reset_disposable_vault.sh on the host with --vault-cacert <file>"
+  else
+    return 0
+  fi
+  return 1
+}
+
+# Point the Vault CLI at Vault, or stop. Everything the CLI sends (the unseal
+# key, and the token in the operator's ~/.vault-token even with "vault status")
+# goes only to a server whose certificate it checked with the CA file.
 vault_env_prefix() {
   local addr=$1
   local cacert=$2
+  local problem
+  problem="$(vault_certificate_check_problem "${addr}" "${cacert}")" || die "${problem}"
   export VAULT_ADDR="${addr}"
-  if [[ -n "${cacert}" && -r "${cacert}" ]]; then
-    export VAULT_CACERT="${cacert}"
-    unset VAULT_SKIP_VERIFY
-  elif [[ -z "${VAULT_SKIP_VERIFY:-}" ]]; then
-    export VAULT_SKIP_VERIFY="true"
-  fi
-  unset VAULT_TOKEN || true
+  export VAULT_CACERT="${cacert}"
+  # The CLI takes VAULT_AGENT_ADDR over VAULT_ADDR, http:// included.
+  unset VAULT_SKIP_VERIFY VAULT_AGENT_ADDR VAULT_TOKEN
 }
 
 vault_status_json() {
@@ -729,18 +752,23 @@ else:
 PY
 }
 
+print_last_summary_status() {
+  local checked_at summary_initialized summary_sealed summary_status
+  checked_at="$(summary_field checked_at || true)"
+  summary_initialized="$(summary_field vault.initialized || true)"
+  summary_sealed="$(summary_field vault.sealed || true)"
+  summary_status="$(summary_field vault.health_http_status || true)"
+  if [[ -n "${checked_at}${summary_initialized}${summary_sealed}${summary_status}" ]]; then
+    warn "Latest workload-auth summary observed checked_at=${checked_at:-unknown} initialized=${summary_initialized:-unknown} sealed=${summary_sealed:-unknown} health_http_status=${summary_status:-unknown}; this is evidence only and may be stale"
+  fi
+}
+
 print_vault_status() {
-  local status_json initialized sealed checked_at summary_initialized summary_sealed summary_status
+  local status_json initialized sealed
   status_json="$(vault_status_json || true)"
   if [[ -z "${status_json}" ]]; then
     warn "Vault status is unavailable from the CLI at ${VAULT_ADDR}"
-    checked_at="$(summary_field checked_at || true)"
-    summary_initialized="$(summary_field vault.initialized || true)"
-    summary_sealed="$(summary_field vault.sealed || true)"
-    summary_status="$(summary_field vault.health_http_status || true)"
-    if [[ -n "${checked_at}${summary_initialized}${summary_sealed}${summary_status}" ]]; then
-      warn "Latest workload-auth summary observed checked_at=${checked_at:-unknown} initialized=${summary_initialized:-unknown} sealed=${summary_sealed:-unknown} health_http_status=${summary_status:-unknown}; this is evidence only and may be stale"
-    fi
+    print_last_summary_status
     return 1
   fi
   initialized="$(printf '%s' "${status_json}" | vault_status_field initialized || true)"
@@ -749,7 +777,7 @@ print_vault_status() {
 }
 
 dry_run() {
-  local active fragment dropins identity raft_path addr cacert
+  local active fragment dropins identity raft_path addr cacert problem
   ensure_config_path
   active="$(systemctl_property ActiveState)"
   fragment="$(systemctl_property FragmentPath)"
@@ -778,11 +806,14 @@ dry_run() {
   info "Vault CLI address: ${addr}"
   if [[ -n "${cacert}" ]]; then
     info "Vault CLI CA path: ${cacert}"
-  else
-    warn "Vault CLI CA path not detected; Vault CLI commands may use VAULT_SKIP_VERIFY=true for this local Alpha helper"
   fi
-  vault_env_prefix "${addr}" "${cacert}"
-  print_vault_status || true
+  if problem="$(vault_certificate_check_problem "${addr}" "${cacert}")"; then
+    vault_env_prefix "${addr}" "${cacert}"
+    print_vault_status || true
+  else
+    warn "Vault status not checked: ${problem}"
+    print_last_summary_status
+  fi
   report_workload_auth_checker
   if [[ -e "${REMOTE_HEALTH_CHECK_PATH}" ]]; then
     info "Health-check path present: ${REMOTE_HEALTH_CHECK_PATH}"
@@ -804,7 +835,7 @@ wait_for_vault_status() {
     fi
     sleep "${sleep_seconds}"
   done
-  die "Vault CLI did not become reachable at ${VAULT_ADDR}"
+  die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
 }
 
 run_post_unseal_check_if_requested() {
