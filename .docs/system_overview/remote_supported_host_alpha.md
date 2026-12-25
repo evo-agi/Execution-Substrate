@@ -5935,12 +5935,14 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
 
-The shared TLS paths above are read only while a host is hardened:
+ARS reads the shared paths above only until the host is hardened:
 `scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
 pre-hardening `ars.json` still names the shared TLS directory, copies them into
 `/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
 paths. After that step, and on any later run, ARS reads only the dedicated
-paths under `/etc/execution-substrate/ars-tls`.
+paths under `/etc/execution-substrate/ars-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
@@ -6154,12 +6156,14 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
 
-The shared TLS paths above are read only while a host is hardened:
+EGS reads the shared paths above only until the host is hardened:
 `scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
 pre-hardening `egs.json` still names the shared TLS directory, copies them into
 `/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
 paths. After that step, and on any later run, EGS reads only the dedicated
-paths under `/etc/execution-substrate/egs-tls`.
+paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 ## Remote ES Config/TLS Ownership Prep Slice
 

@@ -194,7 +194,8 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 
 // The host path check follows a bind mount to its source, whose folders the
 // service's user must be able to enter, and the bring-up runbook names the
-// oldest kernel that reports the mount IDs the check reads.
+// oldest kernel whose statx tells a path's mount ID, which the check compares
+// with /proc/self/mountinfo.
 func TestPathsAServiceTrustsBindMountSourcesAndLinux58AreDocumented(t *testing.T) {
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
 	assertContainsAll(t, "configuration bind mount source folders", configuration,
@@ -204,7 +205,7 @@ func TestPathsAServiceTrustsBindMountSourcesAndLinux58AreDocumented(t *testing.T
 	)
 	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	assertContainsAll(t, "bring-up runbook oldest kernel", runbook,
-		"- Linux 5.8 or later as the host kernel (the oldest kernel with the mount IDs",
-		"the trusted-path check reads from `/proc/self/mountinfo`)",
+		"- Linux 5.8 or later as the host kernel (the oldest kernel whose `statx` tells a path's mount ID,",
+		"which the trusted-path check compares with `/proc/self/mountinfo`)",
 	)
 }

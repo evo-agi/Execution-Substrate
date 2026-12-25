@@ -680,7 +680,7 @@ turns into `operator/local`.
   - A list of allowed hosts and ports limits where a run connects, not what
     it sends: a program that may talk to a site where anyone can store
     something, such as a code host, can send data there. Allow such a host
-    only for runs that hold nothing secret.
+    only for runs that hold nothing secret. ES has no such list yet (WI-4).
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
     must be `static-script/default` or `control-plane-normal-shell/v1`.
@@ -1348,12 +1348,13 @@ Known limits of this lock:
 - The lock governs Nomad's API, not Docker. Root and members of the `docker`
   group can start containers directly and are outside it.
 - ES's submit token still controls job shape within the Docker limits. The
-  supported Nomad refuses only privileged containers, capabilities beyond the
-  seven above, and drivers other than Docker. Nomad accepts the job: if it
+  supported Nomad refuses privileged containers, capabilities beyond the
+  seven above, drivers other than Docker and, from Nomad 2.0.4 on, the four
+  modes in the last point below. Nomad accepts the job: if it
   refuses a container option, the task fails when it starts, and a job for a
   driver the node does not offer is placed on no node. Checked on Nomad 2.1.1
-  and 2.0.0, these options still run for any holder of ES's token (audit
-  INF-02):
+  and 2.0.0, these options, among others, still run for any holder of ES's
+  token (audit INF-02):
   - bind mounts of host paths, `/` included, with the task user `0:0`;
   - `network_mode = "host"` (the container shares the host's network,
     including loopback services such as Nomad's API), and
@@ -1365,8 +1366,9 @@ Known limits of this lock:
   - `logging` (the container's logging driver and its options);
   - an image from any registry (`image`);
   - on Nomad versions before 2.0.4, `pid_mode = "host"`, `ipc_mode = "host"`
-    (the container joins the host IPC namespace) and `userns_mode = "host"`.
-    Nomad 2.0.4 is the first version that refuses these three: it accepts the
+    (the container joins the host IPC namespace), `userns_mode = "host"` and
+    `uts_mode = "host"` (the container shares the host's name).
+    Nomad 2.0.4 is the first version that refuses these four: it accepts the
     job, and the task fails when it starts.
 
   No caller can set any of these fields: ES makes the job itself in
@@ -1566,12 +1568,14 @@ repo-derived ARS runtime inputs remain:
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
 
-The shared TLS paths above are read only while a host is hardened:
+ARS reads the shared paths above only until the host is hardened:
 `scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
 pre-hardening `ars.json` still names the shared TLS directory, copies them into
 `/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
 paths. After that step, and on any later run, ARS reads only the dedicated
-paths under `/etc/execution-substrate/ars-tls`.
+paths under `/etc/execution-substrate/ars-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 An ARS built from the current tree also needs `storage.runtime_dir` (see the
 ARS section above), which this landed step neither sets in `ars.json` nor
@@ -1690,12 +1694,14 @@ repo-derived EGS runtime inputs remain:
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
 
-The shared TLS paths above are read only while a host is hardened:
+EGS reads the shared paths above only until the host is hardened:
 `scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
 pre-hardening `egs.json` still names the shared TLS directory, copies them into
 `/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
 paths. After that step, and on any later run, EGS reads only the dedicated
-paths under `/etc/execution-substrate/egs-tls`.
+paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 The repo-owned host-local hardening command for that EGS de-root step is
 `scripts/remote_alpha_harden_egs_service.sh`. It must be run as root,

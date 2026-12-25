@@ -1127,7 +1127,7 @@ Rules for these policies:
 - A list of allowed hosts and ports limits where a run connects, not what it
   sends: a program that may talk to a site where anyone can store something,
   such as a code host, can send data there. Allow such a host only for runs
-  that hold nothing secret.
+  that hold nothing secret. ES has no such list yet (WI-4).
 
 ## 6. Submit contract
 
@@ -2072,9 +2072,12 @@ in, some of which name programs it starts, such as `core.fsmonitor` and `diff.ex
 a person, script or editor running `git status` or `git diff` there can run a program the workload
 chose outside the sandbox; the same holds for an editor or build tool started in the folder. To
 take commits out, clone with
-`git clone --no-local --no-checkout /path/to/result /path/to/clean` and work in the clone;
-`git-upload-pack` does not honor the result's hooks or dangerous settings, and `--no-local` is
-needed for another user's folder. To read files without Git, run
+`git clone --no-local --no-checkout /path/to/result /path/to/clean` and work in the clone.
+Git tries to ignore the hooks and dangerous settings of a repository it clones from, and
+`--no-local` makes it do so for a folder of your own too. Unpack the bundle as yourself;
+don't add the folder to `safe.directory`. The files in the clone are still the workload's:
+don't build them or open them in an editor that runs project tasks outside a sandbox.
+To read files without Git, run
 `tar -xOzf /path/to/result.tar.gz path/to/file`. Any review step built later must follow this rule,
 with a test that uses a result with such a setting.
 

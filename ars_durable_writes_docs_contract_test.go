@@ -116,7 +116,18 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"Until then an ARS from the current tree does not start on the box. Those three lines go in a drop-in of their own, such as `/etc/systemd/system/ars.service.d/20-runtime-directory.conf`, not in `10-account.conf`, because a later run of this step writes `10-account.conf` again with only `User`, `Group` and `UMask`. One upgrade step changes the binary, the `ars.json` field and that drop-in together: `scripts/remote_alpha_upgrade_service.sh` with `--service ars` (`.docs/system_overview/remote_supported_host_alpha.md`, section \"Remote Service Upgrade\").",
 	)
 	assertContainsAll(t, "remote_supported_host_alpha.md ARS step runtime directory", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"- systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf` The shared TLS paths above are read only while a host is hardened: `scripts/remote_alpha_harden_ars_service.sh` reads them when a host's pre-hardening `ars.json` still names the shared TLS directory, copies them into `/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths. After that step, and on any later run, ARS reads only the dedicated paths under `/etc/execution-substrate/ars-tls`. An ARS built from the current tree also needs `storage.runtime_dir`, which this step neither sets nor gives a directory for; the box's ARS upgrade adds it to `ars.json`, and the directory in its own drop-in, as `.docs/system_overview/configuration.md` describes at the end of its list of this step's inputs. That upgrade is `scripts/remote_alpha_upgrade_service.sh` with `--service ars` (section \"Remote Service Upgrade\"). `Current invariant`:",
+		"- systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf` "+
+			"ARS reads the shared paths above only until the host is hardened: "+
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's pre-hardening `ars.json` "+
+			"still names the shared TLS directory, copies them into `/etc/execution-substrate/ars-tls`, "+
+			"and rewrites `ars.json` to the dedicated paths. After that step, and on any later run, "+
+			"ARS reads only the dedicated paths under `/etc/execution-substrate/ars-tls`. "+
+			"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it. "+
+			"An ARS built from the current tree also needs `storage.runtime_dir`, which this step neither sets nor gives a directory for; "+
+			"the box's ARS upgrade adds it to `ars.json`, and the directory in its own drop-in, as "+
+			"`.docs/system_overview/configuration.md` describes at the end of its list of this step's inputs. "+
+			"That upgrade is `scripts/remote_alpha_upgrade_service.sh` with `--service ars` "+
+			"(section \"Remote Service Upgrade\"). `Current invariant`:",
 	)
 	assertContainsAll(t, standingHostRuntimePath+" ARS runtime directory", compactText(mustRead(t, standingHostRuntimePath)),
 		"so Docker refuses the check while an ARS container still exists (`02_start_ars.sh` first stops the container it replaces with `docker stop`, which gives a running ARS 10 s to end by itself, because an ARS killed in a sync leaves the next one with its writes stopped (`.docs/system_overview/contracts.md` section 6), and then removes it; `scripts/01_bringup.sh` does the same for a container whose launcher is gone).",

@@ -46,8 +46,8 @@ When an operator-facing script fails, it points at this runbook. Its section [Wh
 ### Required environment
 
 - one Linux host/VM for the actual slice-0 topology proof
-- Linux 5.8 or later as the host kernel (the oldest kernel with the mount IDs
-  the trusted-path check reads from `/proc/self/mountinfo`)
+- Linux 5.8 or later as the host kernel (the oldest kernel whose `statx` tells
+  a path's mount ID, which the trusted-path check compares with `/proc/self/mountinfo`)
 - Docker daemon running
 - runtime CA, service certificates, and client certificates already provisioned
 - service config files prepared as JSON

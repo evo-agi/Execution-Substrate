@@ -533,6 +533,7 @@ func TestAllowedHostListsLimitConnectionsNotWhatARunSends(t *testing.T) {
 		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
 		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
 		"Allow such a host only for runs that hold nothing secret.",
+		"ES has no such list yet (WI-4).",
 	)
 	lifecycle := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	grants := compactDocSection(t, lifecycle, "## 5B. Workload grants contract", "## 6. Submit contract")
@@ -540,5 +541,6 @@ func TestAllowedHostListsLimitConnectionsNotWhatARunSends(t *testing.T) {
 		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
 		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
 		"Allow such a host only for runs that hold nothing secret.",
+		"ES has no such list yet (WI-4).",
 	)
 }
