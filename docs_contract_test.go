@@ -10574,7 +10574,7 @@ func TestRemoteAlphaOperatorP0uDocsOperatorHealthcheckTLSRenewRoute(t *testing.T
 		`scp "${REMOTE_ALPHA_OPERATOR_HEALTHCHECK_TLS_RENEW_INTERNAL_HELPER}" "${ssh_target}:${remote_internal_helper_path}"`,
 		`ssh -tt "${ssh_target}" "${remote_shell_command}"`,
 		`"${helper_path}" %q`,
-		`sudo "${helper_path}" %q`,
+		`sudo /bin/bash "${helper_path}" %q`,
 		"--status|--execute-renew",
 		"recovery-session operator-healthcheck-tls-renew requires --execute-renew",
 		"recovery-session operator-healthcheck-tls-status forbids --execute-renew",
