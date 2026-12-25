@@ -153,6 +153,35 @@ func TestRegistryRefusalsNameTheStepAndStatusButNotTheAnswer(t *testing.T) {
 	}
 }
 
+// A digest field with a blank before or after it is not a digest: AGS leaves
+// registry_digest out of the log line, while still logging the status, the
+// registry's error text and the number of answer bytes.
+func TestRegistryFailureLeavesOutADigestPaddedWithABlank(t *testing.T) {
+	for name, digest := range map[string]string{
+		"blank before": " " + registryAnswerDigest,
+		"blank after":  registryAnswerDigest + " ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			buffer := captureLog(t)
+			answer := `{"error":"` + registryInternalDetail + `","digest":"` + digest + `"}`
+			publishErr, _ := publishAgainstRegistry(t, http.StatusCreated, http.StatusBadGateway, answer)
+			requireRegistryRefusalMessage(t, publishErr.Message, http.StatusBadGateway, "the registration of discovery record sha256:", answer)
+			events := registryFailureEvents(t, buffer)
+			if len(events) != 1 {
+				t.Fatalf("logged %d artifact_registry_failure events, want 1: %q", len(events), buffer.String())
+			}
+			event := events[0]
+			if event["status"] != float64(http.StatusBadGateway) || event["registry_error"] != registryInternalDetail ||
+				event["answer_bytes"] != float64(len(answer)) || event["answer_truncated"] != nil || event["registry_digest"] != nil {
+				t.Fatalf("logged %v, want status %d, error %q, %d bytes and no registry_digest", event, http.StatusBadGateway, registryInternalDetail, len(answer))
+			}
+			if strings.Contains(buffer.String(), registryAnswerDigest) {
+				t.Fatalf("the log carries the digest %q: %q", registryAnswerDigest, buffer.String())
+			}
+		})
+	}
+}
+
 // A registry that does not answer: the message says so and names the step,
 // but not the registry's address or the transport error, which go to AGS's
 // log.
@@ -456,6 +485,8 @@ func TestAGSReadsNoFieldOfALongerRegistryAnswer(t *testing.T) {
 		"healthy document, padding, then text past bound":   {healthy + strings.Repeat(" ", 70<<10) + "not json", false},
 		"healthy document, padding, then text within bound": {healthy + strings.Repeat(" ", 1<<10) + "not json", false},
 		"healthy fields, then a ready of the wrong type":    {`{"status":"healthy","ready":true,"ready":"yes"}`, false},
+		"healthy status, not ready":                         {`{"status":"healthy","ready":false}`, false},
+		"not healthy status, ready":                         {`{"status":"degraded","ready":true}`, false},
 	} {
 		client := &dependencyClient{
 			baseURL: mustParseURL(t, "https://registry.invalid"),

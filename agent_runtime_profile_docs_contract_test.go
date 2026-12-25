@@ -60,7 +60,7 @@ func TestAgentRuntimeProfileContractIsDocumented(t *testing.T) {
 		"Tranche B2 now completes fixed public operational messages, prepared-admission ordinary redaction, bounded result-retention logs, selected structured Nomad response bounds, an explicit unbounded job-summary compatibility policy, a second source-distinct control-plane-profile golden, and dedicated finite assurance.",
 		"No universal provider-response limit is selected; the logs limit is in section 8.",
 		"| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `403` | `resource_limit_exceeded` |",
-		"| Allocation or logs not ready, or the stdout record not readable | `409` | `logs_unavailable` |",
+		"| Allocation or logs not ready, logs gone after the run ended, or the stdout record not readable | `409` | `logs_unavailable` |",
 		"| Successful logs | `logs` | `200` | `text/plain` | stdout only; `Execution-Substrate-Logs-Complete` says whether it is complete |",
 		"| `timeout_seconds` or `resources` above the owner's maximum for the runtime profile | `:prepare`, `:submit` | `403` | JSON | `resource_limit_exceeded` |",
 		"| Logs of a run that has ended not complete, or not known to be | `logs` | `409` | JSON | `logs_incomplete` |",
@@ -104,7 +104,7 @@ func TestOutputLimitsAreDocumented(t *testing.T) {
 func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
 	assertContainsAll(t, "complete and incomplete logs", compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "## 8. Logs contract", "## 9."),
 		"### Complete and incomplete logs",
-		"The query parameter `allow_incomplete=true` asks for what there is of a log that ES otherwise refuses as incomplete or too large. `true` is its only value: ES refuses any other, and the parameter given twice, with `400 invalid_request`.",
+		"The query parameter `allow_incomplete=true` asks for what there is of a log that ES otherwise refuses as incomplete or too large. `true` is its only value: ES refuses any other, and the parameter given twice, with `400 invalid_request`. ES refuses a query that it cannot read whole in the same way, for example one with a broken percent escape or a semicolon, because the part it cannot read may be this parameter.",
 		"- Successful Logs bytes are opaque authenticated workload output of at most 64 MiB (67,108,864 bytes), on every runtime profile. They are the bytes Nomad holds, including empty bodies: ES normalizes nothing, and cuts a log at 64 MiB only for a request with `allow_incomplete=true`.",
 		"The output of a run reaches ES through Docker's log and Nomad's copy of it, and both can lose parts. Docker drops its older log file when the run prints faster than Nomad copies. Nomad stops copying within milliseconds of the container's end, and keeps at most 10 files of 10 MB of a run's stdout, of which it drops the oldest. ES therefore compares each log with what the run printed. These rules hold on every runtime profile:",
 		"- `Execution-Substrate-Logs-Complete: true` says that the run has ended and that nothing it printed is missing. `false` says that the run still goes on, or that parts of its log are missing or may be.",
@@ -124,12 +124,12 @@ func TestCompleteAndIncompleteLogsAreDocumented(t *testing.T) {
 		"- A run has no record when its supervisor was killed before it could write one, for example by Nomad after its wait (section 9), or when an ES from before this rule started it. ES then answers `409 logs_incomplete`. A record about another start of the run, or one whose content is not exactly as above, counts as none.",
 		"- When ES cannot read the record, or its size, owner or mode is not as above, ES tries again up to four times, because the host's mounts can change at that moment. When that does not help, ES answers `409 logs_unavailable`.",
 		"- The record is evidence about the log and nothing else: it holds none of the output, and ES reads no lifecycle state from it.",
-		"| `allow_incomplete` given twice, or with a value other than `true` | `400` | `invalid_request` |",
+		"| `allow_incomplete` given twice, or with a value other than `true`, or a query that ES cannot read whole | `400` | `invalid_request` |",
 		"| Logs longer than 64 MiB, without `allow_incomplete=true` | `409` | `logs_too_large` |",
 		"| Logs of a run that has ended with parts missing, or that ES cannot tell to be complete, without `allow_incomplete=true` | `409` | `logs_incomplete` |",
 	)
 	assertContainsAll(t, "complete and incomplete logs outside their own section", compactText(mustRead(t, ".docs/execution_lifecycle/contracts.md")),
-		"| `allow_incomplete` given twice, or with a value other than `true` | `logs`, `result` | `400` | JSON | `invalid_request` |",
+		"| `allow_incomplete` given twice, or with a value other than `true`, or a query that ES cannot read whole | `logs`, `result` | `400` | JSON | `invalid_request` |",
 	)
 }
 
@@ -214,7 +214,7 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 			"- **2026-12-23:** the agent runtime profile, `agent/v1`: `submit-ready` also requires its image when it is enabled, and \"What do the failures mean?\" files `403 resource_limit_exceeded` under invalid input, `409 logs_too_large`, `409 logs_incomplete` and `409 result_too_large` under the execution outcome, and says that no grant gives such a run the network yet. The helpers' categories and next steps match. No step's commands changed; the image check is tested (`TestRuntimeProfileImageReadinessCoversTheAgentProfile`), not run end to end.",
 		}},
 		{"PLANS.md", []string{
-			"- ES now also supports an opt-in agent runtime profile, `agent/v1`: one `static-script` run in a container pinned by image digest, with a read-only root and the owner's limits on time, CPU, memory and processes, and without an identity, workload-zone Vault settings, a SPIRE socket or, until WI-4, a network. Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault. For every profile, ES refuses logs over 64 MiB and retains no result over its result limits. The contract is `.docs/execution_lifecycle/contracts.md`, sections 5B, 6, 8 and 9.",
+			"- ES supports an opt-in agent runtime profile, `agent/v1`, with the owner's limits and without an identity (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault.",
 		}},
 	} {
 		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.text...)

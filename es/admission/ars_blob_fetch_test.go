@@ -10,6 +10,8 @@ import (
 	"go/token"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -251,9 +253,37 @@ func TestFetchVerifiedARSBlobClassifiesTransportFailuresWithoutBytes(t *testing.
 	}
 }
 
-// TestARSBlobDigestMismatchPublicMappings drives each covered read with bytes
-// that ARS answers with 200 but that do not hash to the requested digest, and
-// checks the public error each call site returns.
+type closeTrackedBody struct {
+	*bytes.Reader
+	closed bool
+}
+
+func (body *closeTrackedBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+func TestFetchVerifiedARSBlobClosesTheResponseBody(t *testing.T) {
+	payload := []byte("{}")
+	body := &closeTrackedBody{Reader: bytes.NewReader(payload)}
+	client := &dependencyClient{dependencyName: "artifact-registry", baseURL: mustParseURL(t, "http://artifact-registry.test"), client: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(payload)), Header: make(http.Header), Body: body, Request: request}, nil
+	})}}
+	got, fetchErr := (&Service{arsClient: client}).fetchVerifiedARSBlob(context.Background(), digestBytes(payload), arsBlobViewBytes, 64)
+	if fetchErr != nil || !bytes.Equal(got, payload) || !body.closed {
+		t.Fatalf("verified blob read = %q, %+v, closed %t", got, fetchErr, body.closed)
+	}
+}
+
+func TestFetchVerifiedARSBlobClassifiesRequestFailureWithoutBytes(t *testing.T) {
+	log := newARSRequestLog()
+	service := newARSBlobTestService(t, log, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	got, fetchErr := service.fetchVerifiedARSBlob(context.Background(), digestBytes([]byte("{}")), arsBlobViewBytes, 64)
+	if log.requests() != 1 || got != nil || fetchErr == nil || fetchErr.failure != arsBlobRequestFailed || fetchErr.cause == nil || fetchErr.status != 0 {
+		t.Fatalf("aborted ARS request result = %q, %+v requests=%d; want request failure with cause and no status", got, fetchErr, log.requests())
+	}
+}
+
 func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	signed := []byte("signed payload bytes")
 	signedDigest := digestBytes(signed)
@@ -266,14 +296,14 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	t.Run("primary payload", func(t *testing.T) {
 		got, publicErr := service.fetchPayloadBytes(context.Background(), signedDigest)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-		if got != nil || publicErr.Message != artifactPayloadDigestMismatchMessage {
+		if got != nil || publicErr.Message != "artifact payload bytes do not match the signed payload digest" {
 			t.Fatalf("unexpected primary payload mismatch result: %+v", publicErr)
 		}
 	})
 	t.Run("mount payload", func(t *testing.T) {
 		got, acquisitionErr, publicErr := service.fetchPayloadBytesWithin(context.Background(), signedDigest, maxRuntimeMountBytes)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-		if got != nil || publicErr.Message != artifactPayloadDigestMismatchMessage || acquisitionErr != errARSBlobDigestMismatch || boundedResponseTooLarge(acquisitionErr) {
+		if got != nil || publicErr.Message != "artifact payload bytes do not match the signed payload digest" || acquisitionErr != errARSBlobDigestMismatch || boundedResponseTooLarge(acquisitionErr) {
 			t.Fatalf("unexpected mount payload mismatch result: %+v cause=%v", publicErr, acquisitionErr)
 		}
 	})
@@ -286,14 +316,14 @@ func TestARSBlobDigestMismatchPublicMappings(t *testing.T) {
 	t.Run("artifact evidence", func(t *testing.T) {
 		_, publicErr := service.fetchArtifactEvidenceBlob(context.Background(), labeledDigest("aa"), signedDigest)
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
-		if publicErr.Message != artifactEvidenceDigestMismatchMessage {
+		if publicErr.Message != "artifact evidence blob does not match its discovery digest" {
 			t.Fatalf("unexpected evidence mismatch message %q", publicErr.Message)
 		}
 	})
 	t.Run("workload-zone vault blob", func(t *testing.T) {
 		_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), runtimeconfig.WorkloadZoneVaultConfigRef{Digest: signedDigest})
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable)
-		if publicErr.Message != workloadZoneVaultBlobDigestMismatchMessage {
+		if publicErr.Message != "artifact registry workload-zone vault blob does not match its configured digest" {
 			t.Fatalf("unexpected vault blob mismatch message %q", publicErr.Message)
 		}
 	})
@@ -414,6 +444,45 @@ func TestARSBlobCallSitesMapNotFound(t *testing.T) {
 	if log.requests() != 5 {
 		t.Fatalf("expected one ARS read per covered call site, got %d", log.requests())
 	}
+}
+
+func TestFetchPayloadBytesWithinMapsARSTransportAndStatusFailures(t *testing.T) {
+	blob := []byte("payload bytes")
+	digest := digestBytes(blob)
+	for _, test := range []struct {
+		name, wantMessage string
+		serve             func(http.ResponseWriter)
+		limit             int64
+		wantCause         bool
+	}{
+		{"unexpected status", "artifact payload read returned status 502", func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) }, 64, false},
+		{"read limit exceeded", "artifact payload read failed", func(w http.ResponseWriter) { _, _ = w.Write(blob) }, int64(len(blob) - 1), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := newARSBlobTestService(t, newARSRequestLog(), func(w http.ResponseWriter, _ *http.Request) { test.serve(w) })
+			got, cause, publicErr := service.fetchPayloadBytesWithin(context.Background(), digest, test.limit)
+			if got != nil || publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codePayloadUnavailable || publicErr.Message != test.wantMessage || (cause != nil) != test.wantCause {
+				t.Fatalf("payload failure mapping = bytes=%q cause=%v err=%+v", got, cause, publicErr)
+			}
+		})
+	}
+	t.Run("request failure", func(t *testing.T) {
+		server := httptest.NewServer(http.NotFoundHandler())
+		baseURL, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		service := &Service{arsClient: &dependencyClient{baseURL: baseURL, client: &http.Client{}}}
+		got, publicErr := service.fetchPayloadBytes(context.Background(), digest)
+		if got != nil || publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codePayloadUnavailable || publicErr.Message != "artifact payload read failed" {
+			t.Fatalf("payload request failure = bytes=%q err=%+v", got, publicErr)
+		}
+		got, cause, publicErr := service.fetchPayloadBytesWithin(context.Background(), digest, 64)
+		if got != nil || cause == nil || publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codePayloadUnavailable || publicErr.Message != "artifact payload read failed" {
+			t.Fatalf("mount payload request failure = bytes=%q cause=%v err=%+v", got, cause, publicErr)
+		}
+	})
 }
 
 // TestWorkloadZoneVaultBlobIsDecodedStrictlyFromVerifiedBytes names each body
@@ -584,7 +653,7 @@ func TestSubmitStagesOnlyThePayloadBytesThatHashToTheSignedDigest(t *testing.T) 
 				return
 			}
 			assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
-			if publicErr.Message != artifactPayloadDigestMismatchMessage || result.Submitted || result.RunID != "" {
+			if publicErr.Message != "artifact payload bytes do not match the signed payload digest" || result.Submitted || result.RunID != "" {
 				t.Fatalf("substituted payload was not refused with the integrity message: result=%+v err=%+v", result, publicErr)
 			}
 			assertNoRunEffects(t, nomad, stagingRoot, resultsRoot)
@@ -1030,14 +1099,19 @@ func TestFetchVerifiedARSBlobIsTheOnlyARSBlobReadInES(t *testing.T) {
 		t.Fatalf("the ARS client is declared, built or stored outside its one field and NewService: %+v", clientIdentifiers)
 	}
 	// The ARS dependency config may build only the one ARS client; a second
-	// client would read ARS without going through arsClient.
+	// client would read ARS without going through arsClient. TrustedPaths
+	// names the client's three files for the parent-folder rule and builds
+	// nothing.
 	wantRegistryConfigUses := []site{
 		{file: "admission/service.go", fn: "NewService"},
+		{file: "config/config.go", fn: "TrustedPaths"},
+		{file: "config/config.go", fn: "TrustedPaths"},
+		{file: "config/config.go", fn: "TrustedPaths"},
 		{file: "config/config.go", fn: "Validate"},
 	}
 	slices.SortFunc(registryConfigUses, func(a, b site) int { return strings.Compare(a.file+" "+a.fn, b.file+" "+b.fn) })
 	if !slices.Equal(registryConfigUses, wantRegistryConfigUses) {
-		t.Fatalf("the ARS dependency config is read outside NewService and its validation: %+v", registryConfigUses)
+		t.Fatalf("the ARS dependency config is read outside NewService, its validation and the list of trusted paths: %+v", registryConfigUses)
 	}
 	// The discovery record is not verified, so every caller of the discovery
 	// read must refuse a record that names another artifact than the one it
@@ -1247,6 +1321,13 @@ func TestARSBlobReadsKeepTheirOwnReadLimits(t *testing.T) {
 		assertAdmissionError(t, publicErr, http.StatusServiceUnavailable, codePayloadUnavailable)
 		if publicErr.Message != "artifact payload read failed" {
 			t.Fatalf("primary payload read was not stopped at its limit: %q", publicErr.Message)
+		}
+	})
+	t.Run("primary payload accepts a body at its limit", func(t *testing.T) {
+		body := bytes.Repeat([]byte{'a'}, int(maxPrimaryPayloadBytes))
+		got, publicErr := serve(t, body).fetchPayloadBytes(context.Background(), digestBytes(body))
+		if publicErr != nil || !bytes.Equal(got, body) {
+			t.Fatalf("primary payload at its limit was refused: bytes=%d err=%+v", len(got), publicErr)
 		}
 	})
 }

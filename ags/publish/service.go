@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -446,7 +447,11 @@ func (s *Service) buildArtifactEvidence(
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
-	signature, err := s.signer.SignDetached(canonical)
+	signed, err := evidence.SignedBytes(canonical)
+	if err != nil {
+		return evidence.ArtifactEvidence{}, err
+	}
+	signature, err := s.signer.SignDetached(signed)
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
@@ -510,6 +515,10 @@ func expectedInvokerForCaller(caller CallerIdentity) (InvokerInfo, *Error) {
 	}, nil
 }
 
+// idleConnectionTimeout is how long AGS keeps a connection that no request
+// uses, the same time as Go's default transport.
+const idleConnectionTimeout = 90 * time.Second
+
 func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error) {
 	certificate, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
 	if err != nil {
@@ -530,9 +539,16 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 		return nil, fmt.Errorf("parse dependency url: %w", err)
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. The transport's two
+	// limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	client := &http.Client{
-		Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
+		Timeout: timeout,
 		Transport: observability.WrapRoundTripper(builderServiceName, "artifact-registry", true, &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+			TLSHandshakeTimeout: timeout,
+			IdleConnTimeout:     idleConnectionTimeout,
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{certificate},
@@ -540,6 +556,11 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 				ServerName:   cfg.ServerName,
 			},
 		}),
+		// A redirect is the registry's answer, never an instruction: AGS
+		// sends requests to the configured address only.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	return &dependencyClient{
@@ -695,19 +716,6 @@ func (c *dependencyClient) get(ctx context.Context, path string) (*http.Response
 		return nil, err
 	}
 	return c.client.Do(request)
-}
-
-func decodeJSON(reader io.Reader, target any) error {
-	decoder := json.NewDecoder(reader)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("trailing data after first JSON document")
-	}
-	return nil
 }
 
 func normalizePolicyDecisions(decisions []PolicyDecision) []PolicyDecision {

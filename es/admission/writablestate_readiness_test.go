@@ -44,6 +44,11 @@ func TestStageExecutionInputsSucceedsWithOwnerOnlyStagingRoot(t *testing.T) {
 
 	requirePathExists(t, stage.layout.stageRootDir)
 	requirePathExists(t, stage.layout.payloadArchivePath)
+	if info, err := os.Stat(stage.layout.payloadArchivePath); err != nil {
+		t.Fatalf("stat payload archive: %v", err)
+	} else if info.Mode().Perm() != retainedResultBundleFileMode {
+		t.Fatalf("expected payload archive mode %o, got %o", retainedResultBundleFileMode, info.Mode().Perm())
+	}
 	requirePathExists(t, stage.layout.runStageDir)
 	requirePathExists(t, stage.layout.platformStageDir)
 	requirePathExists(t, stage.layout.resultStageDir)
@@ -109,7 +114,7 @@ func TestRuntimeMountExtractionSucceedsWithOwnerOnlyMountStageRoot(t *testing.T)
 	if err := custody.ensureDirectory("contents", governedMountDirMode); err != nil {
 		t.Fatalf("create mount contents directory: %v", err)
 	}
-	if err := materializeValidatedMountEntries(custody, "contents", archive.entries); err != nil {
+	if err := materializeValidatedMountEntries(context.Background(), custody, "contents", archive.entries); err != nil {
 		t.Fatalf("materialize runtime mount archive: %v", err)
 	}
 	contentsDir := filepath.Join(layout.stageRootDir, "contents")
@@ -617,6 +622,132 @@ func TestPreflightOptionalOwnershipNormalizationMarkerRejectsWorldWritableMarker
 		RunID: "run-0123456789abcdef",
 	}); err == nil {
 		t.Fatal("expected workload-writable marker authority path to fail closed")
+	}
+}
+
+func TestOwnershipNormalizationPreflightEnforcesAuthorityAndMarkerRules(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	expectations := ownershipNormalizationMarkerExpectations{RunID: runID}
+	prepare := func(t *testing.T, markerMode os.FileMode) string {
+		platformDir := filepath.Join(t.TempDir(), "run", "platform")
+		mkdirWithMode(t, platformDir, 0o700)
+		if markerMode != 0 {
+			writeOwnershipNormalizationMarker(t, platformDir, validOwnershipNormalizationMarker(runID), markerMode)
+		}
+		return platformDir
+	}
+	refused := func(name, platformDir string, opts ownershipNormalizationMarkerExpectations) {
+		if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, opts); err == nil || present {
+			t.Fatalf("%s: preflight = %v, %v; want refusal", name, present, err)
+		}
+	}
+	platformDir := prepare(t, 0)
+	if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, expectations); err != nil || present {
+		t.Fatalf("missing optional marker = %v, %v; want false, nil", present, err)
+	}
+	writeOwnershipNormalizationMarker(t, platformDir, validOwnershipNormalizationMarker(runID), 0o600)
+	if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, expectations); err != nil || !present {
+		t.Fatalf("present valid marker = %v, %v; want true, nil", present, err)
+	}
+	for _, test := range []struct {
+		name string
+		mode os.FileMode
+	}{{"group-writable authority directory", 0o720}, {"world-writable authority directory", 0o702}} {
+		dir := prepare(t, 0o600)
+		if err := os.Chmod(dir, test.mode); err != nil {
+			t.Fatal(err)
+		}
+		refused(test.name, dir, expectations)
+	}
+	for _, test := range []struct {
+		name string
+		mode os.FileMode
+	}{{"group-writable marker", 0o620}, {"world-writable marker", 0o602}} {
+		refused(test.name, prepare(t, test.mode), expectations)
+	}
+	for _, test := range []struct {
+		name     string
+		uid, gid int
+	}{{"directory expected uid mismatch", os.Getuid() + 1, os.Getgid()}, {"directory expected gid mismatch", os.Getuid(), os.Getgid() + 1}} {
+		uid, gid := test.uid, test.gid
+		refused(test.name, prepare(t, 0), ownershipNormalizationMarkerExpectations{RunID: runID, ExpectedUID: &uid, ExpectedGID: &gid})
+	}
+	dirMarker := prepare(t, 0)
+	mkdirWithMode(t, filepath.Join(dirMarker, ownershipNormalizationMarkerName), 0o700)
+	refused("marker that is not a regular file", dirMarker, expectations)
+	missingDir := filepath.Join(t.TempDir(), "absent", "platform")
+	refused("missing required authority", missingDir, ownershipNormalizationMarkerExpectations{RunID: runID, RequireMarker: true})
+	if marker, payload, err := loadValidatedOwnershipNormalizationMarkerAt(-1, ownershipNormalizationMarkerExpectations{}); err == nil || marker != nil || payload != nil {
+		t.Fatalf("invalid authority directory fd = %v, %q, %v; want refusal", marker, payload, err)
+	}
+	platformDir = prepare(t, 0o600)
+	uncleanMarkerPath := platformDir + "/./" + ownershipNormalizationMarkerName
+	if _, _, _, err := loadValidatedOwnershipNormalizationMarker(uncleanMarkerPath, t.TempDir(), expectations); err == nil {
+		t.Fatal("marker authority directory mismatch was accepted")
+	}
+	marker, payloadBytes, markerPath, err := loadValidatedOwnershipNormalizationMarker(uncleanMarkerPath, platformDir, expectations)
+	if err != nil || marker == nil || len(payloadBytes) == 0 || markerPath != uncleanMarkerPath {
+		t.Fatalf("valid marker load = %#v, %d bytes, %q, %v; want marker, bytes, given path", marker, len(payloadBytes), markerPath, err)
+	}
+}
+
+func TestOwnershipNormalizationMarkerIsBoundedBySize(t *testing.T) {
+	const runID, markerSize = "run-0123456789abcdef", 256 << 10
+	platformDir := filepath.Join(t.TempDir(), "run", "platform")
+	mkdirWithMode(t, platformDir, 0o700)
+	markerBytes, err := json.Marshal(validOwnershipNormalizationMarker(runID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(platformDir, ownershipNormalizationMarkerName)
+	exact := append(append([]byte(nil), markerBytes...), bytes.Repeat([]byte{' '}, markerSize-len(markerBytes))...)
+	writeFileWithMode(t, markerPath, exact, 0o600)
+	if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, ownershipNormalizationMarkerExpectations{RunID: runID}); err != nil || !present {
+		t.Fatalf("marker at exact size limit = %v, %v; want present, nil", present, err)
+	}
+	if err := os.WriteFile(markerPath, append(append([]byte(nil), exact...), ' '), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, ownershipNormalizationMarkerExpectations{RunID: runID}); err == nil || present {
+		t.Fatalf("marker over size limit = %v, %v; want refusal", present, err)
+	}
+}
+
+func TestOwnershipNormalizationMarkerOwnedByAnotherUserOrGroupFailsClosed(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	platformDir := filepath.Join(t.TempDir(), "run", "platform")
+	mkdirWithMode(t, platformDir, 0o700)
+	writeOwnershipNormalizationMarker(t, platformDir, validOwnershipNormalizationMarker(runID), 0o600)
+	markerPath := filepath.Join(platformDir, ownershipNormalizationMarkerName)
+	uid, gid := os.Getuid(), os.Getgid()
+	if os.Geteuid() == 0 {
+		if err := os.Chown(markerPath, uid+1, gid+1); err != nil {
+			t.Fatalf("give marker another owner as root: %v", err)
+		}
+	} else {
+		foreignGID := -1
+		groups, err := os.Getgroups()
+		if err != nil {
+			t.Skipf("cannot read supplementary groups: %v", err)
+		}
+		for _, candidate := range groups {
+			if candidate != gid {
+				foreignGID = candidate
+				break
+			}
+		}
+		if foreignGID < 0 {
+			t.Skip("needs root or a supplementary group to give the marker another owner")
+		}
+		if err := os.Chown(markerPath, -1, foreignGID); err != nil {
+			t.Skipf("cannot give marker another group without root: %v", err)
+		}
+	}
+	expectedUID, expectedGID := uid, gid
+	if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, ownershipNormalizationMarkerExpectations{
+		RunID: runID, ExpectedUID: &expectedUID, ExpectedGID: &expectedGID,
+	}); err == nil || present {
+		t.Fatalf("marker owned by another user/group = %v, %v; want refusal", present, err)
 	}
 }
 

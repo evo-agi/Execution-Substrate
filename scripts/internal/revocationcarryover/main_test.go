@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	arsstore "execution-substrate/ars/store"
@@ -569,6 +572,18 @@ func TestReportsARevokedDigestNoRegistryHolds(t *testing.T) {
 		`not carried over: resolve each "not found" and "refused" line (see the Revoke runbook), add each "to add" digest, and run this again`,
 	)
 
+	// A digest to add beside a refused one asks for both.
+	f.revoke(operatorV1Digest)
+	code, out, _ = f.run("-allow-lapse", notRevoked)
+	if code != 1 {
+		t.Fatalf("a digest to add beside a refusal: exit %d, want 1:\n%s", code, out)
+	}
+	requireLines(t, out,
+		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)",
+		"refused: -allow-lapse "+notRevoked+": not a revoked artifact digest that no registry holds",
+		`not carried over: resolve each "not found" and "refused" line (see the Revoke runbook), add each "to add" digest, and run this again`,
+	)
+
 	if code, _, errOut := f.run("-allow-lapse", "sha256:ABC"); code != 2 || !strings.Contains(errOut, "is not sha256: and 64 lower-case hex characters") {
 		t.Fatalf("a malformed -allow-lapse: exit %d, stderr %q, want 2", code, errOut)
 	}
@@ -635,6 +650,73 @@ func TestFindsARecordAKeyRotationRetired(t *testing.T) {
 	writeFile(t, filepath.Join(f.backups, "notes.txt"), []byte("x"))
 	if code, _, errOut = f.run(); code != 2 || !strings.Contains(errOut, "is not a folder") {
 		t.Fatalf("a file among the backups: exit %d, stderr %q, want 2", code, errOut)
+	}
+}
+
+// The command prints and changes no file (Revoke runbook, step 7). It runs as
+// root beside the ARS and the AGS whose files it reads, so each index, the
+// current one and a backup's, stays the same file, with its owner, mode,
+// times and bytes, and nothing is left in a folder.
+func TestChangesNoFileOnTheHost(t *testing.T) {
+	f := newFixture(t)
+	f.revoke(operatorV1Digest)
+	backup := filepath.Join(f.backups, "20261120T120000Z-ags-new")
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeJSON(t, filepath.Join(backup, backupIndexName), f.index())
+	f.writeESConfig(filepath.Join(backup, backupESConfigName), f.keyID, f.keyHex)
+
+	hostFiles := func() map[string]string {
+		t.Helper()
+		files := map[string]string{}
+		for _, root := range []string{filepath.Dir(f.indexPath), f.backups, f.egsPath, f.arsPath, f.esPath} {
+			if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				info, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				var data []byte
+				if info.Mode().IsRegular() {
+					if data, err = os.ReadFile(path); err != nil {
+						return err
+					}
+				}
+				stat := info.Sys().(*syscall.Stat_t)
+				files[path] = fmt.Sprintf("inode %d, owner %d:%d, mode %v, changed %v, sha256 %x", stat.Ino, stat.Uid, stat.Gid, info.Mode(), info.ModTime(), sha256.Sum256(data))
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return files
+	}
+	before := hostFiles()
+	if len(before) < 10 {
+		t.Fatalf("host files = %v, want ARS's storage, a backup and the three configs", before)
+	}
+	for _, extra := range [][]string{nil, {"-rollback"}} {
+		code, out, errOut := f.run(extra...)
+		if code == 2 {
+			t.Fatalf("run %v: exit 2, stderr %q, want both indexes read", extra, errOut)
+		}
+		requireLines(t, out,
+			"registry current: "+f.indexPath+", 2 records, AGS key "+f.keyID,
+			"registry 20261120T120000Z-ags-new: "+filepath.Join(backup, backupIndexName)+", 2 records, AGS key "+f.keyID,
+		)
+		after := hostFiles()
+		for path, was := range before {
+			if after[path] != was {
+				t.Errorf("run %v changed %s:\n was %s\n now %s", extra, path, was, after[path])
+			}
+			delete(after, path)
+		}
+		for path := range after {
+			t.Errorf("run %v left %s", extra, path)
+		}
 	}
 }
 
@@ -770,7 +852,14 @@ func TestUsageNamesTheDefaultHostPaths(t *testing.T) {
 // main exits with run's status.
 func TestMainPassesItsArgumentsToRun(t *testing.T) {
 	if os.Getenv("REVOCATIONCARRYOVER_MAIN_CHILD") != "" {
-		os.Args = append([]string{"revocationcarryover"}, strings.Split(os.Getenv("REVOCATIONCARRYOVER_MAIN_ARGS"), "\x00")...)
+		if systemctl := os.Getenv("REVOCATIONCARRYOVER_SYSTEMCTL"); systemctl != "" {
+			systemctlPath = systemctl
+		}
+		var args []string
+		if err := json.Unmarshal([]byte(os.Getenv("REVOCATIONCARRYOVER_MAIN_ARGS")), &args); err != nil {
+			t.Fatal(err)
+		}
+		os.Args = append([]string{"revocationcarryover"}, args...)
 		main()
 		return
 	}
@@ -778,21 +867,42 @@ func TestMainPassesItsArgumentsToRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command(executable, "-test.run=^TestMainPassesItsArgumentsToRun$")
-	command.Dir = t.TempDir()
-	command.Env = append(os.Environ(),
-		"REVOCATIONCARRYOVER_MAIN_CHILD=1",
-		"REVOCATIONCARRYOVER_MAIN_ARGS=-h")
-	var stdout, stderr bytes.Buffer
-	command.Stdout, command.Stderr = &stdout, &stderr
-	err = command.Run()
-	exit, ok := err.(*exec.ExitError)
-	if !ok || exit.ExitCode() != 2 {
-		t.Fatalf("main -h: %v, want exit status 2; stderr: %s", err, stderr.String())
+	runMain := func(args []string, env ...string) (int, string, string) {
+		t.Helper()
+		encoded, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.Command(executable, "-test.run=^TestMainPassesItsArgumentsToRun$")
+		command.Dir = t.TempDir()
+		command.Env = append(os.Environ(),
+			"REVOCATIONCARRYOVER_MAIN_CHILD=1",
+			"REVOCATIONCARRYOVER_MAIN_ARGS="+string(encoded))
+		command.Env = append(command.Env, env...)
+		var stdout, stderr bytes.Buffer
+		command.Stdout, command.Stderr = &stdout, &stderr
+		err = command.Run()
+		exit, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("main %v: %v, want an exit status; stderr: %s", args, err, stderr.String())
+		}
+		return exit.ExitCode(), stdout.String(), stderr.String()
 	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "Usage of revocationcarryover") || !strings.Contains(stderr.String(), "-egs-config") {
-		t.Fatalf("main -h: stdout %q, stderr %q; want the command's usage on stderr", stdout.String(), stderr.String())
+	code, stdout, stderr := runMain([]string{"-h"})
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "Usage of revocationcarryover") || !strings.Contains(stderr, "-egs-config") {
+		t.Fatalf("main -h: exit %d, stdout %q, stderr %q; want exit 2 and the command's usage on stderr", code, stdout, stderr)
 	}
+
+	f := newFixture(t)
+	f.revoke(operatorV1Digest, unknownDigest)
+	code, stdout, stderr = runMain(f.args(), "REVOCATIONCARRYOVER_SYSTEMCTL="+systemctlPath)
+	if code != 1 || stderr != "" {
+		t.Fatalf("main on a host with work left: exit %d, stderr %q, want 1 and nothing on stderr", code, stderr)
+	}
+	requireLines(t, stdout,
+		"to add: "+operatorV2Digest+" (carries over "+operatorV1Digest+", publisher "+operatorPrincipal+", registry current)",
+		"not found: "+unknownDigest+" is in no registry index read, so no claims schema v2 digest can be derived for it",
+	)
 }
 
 func mustRead(t *testing.T, path string) []byte {

@@ -762,15 +762,14 @@ result reference.
 - the CP-owned runner did not produce the expected artifact set
 - an operator removed the run's staging folder before ES had kept a result
 
-`result_unavailable` means that ES has no result yet, or cannot tell whether one
-still comes. For a run that never started, that answer does not change: read the
-run's status before waiting longer.
 `result_incomplete` means that the run was stopped before it ended by itself, for
 example at its time limit or by a cancel, so its result may be incomplete. The
 message says how it ended, and
 `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns what is there.
 `result_lost` means that the run is over and never handed its files back: no
 result can come, so submit the run again.
+
+`result_unavailable` means ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. For a run that never started, the answer does not change, because ES cannot tell whether a result still comes: read the run's status before asking for longer.
 
 ES does not fabricate a result bundle from stdout, status, staging metadata, or CP expectations. Logs remain the `GET /v1/executions/{run_id}/logs` surface. Retained results are opaque tar.gz output material, not CP checkpoints, review decisions, or finalization records.
 ES-retained result bundles remain opaque output artifacts owned by ES; CP may
@@ -830,6 +829,6 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 5. For `control-plane-normal-shell/v1`, confirm the request sets `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"` and the published artifact has `network_access=true`. A `403 network_access_not_granted` means ES configuration has no workload grant for that publisher, ES caller, signer key, artifact type and profile (`.docs/execution_lifecycle/contracts.md`, section 5B).
 6. Confirm the configured profile image exists in the Docker daemon used by Nomad and Nomad's Docker plugin reports `gc.image = false`.
 7. If the workload starts, inspect logs for endpoint/Vault/trust-material failures before treating the issue as submit readiness.
-8. If retained result fetch fails, distinguish `result_unavailable` (not yet, or ES cannot tell), `result_incomplete`, `result_lost` and `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.
+8. If retained result fetch returns `result_unavailable`, ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. If it returns `result_not_found`, the run is terminal and ES has no retained result bundle: check whether the workload wrote result files under `/execution/run/result`. For `result_incomplete` and `result_lost`, see section 8.
 
 Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection. This runbook is the ES-side CP consumer overlay for that same accepted supported-local surface.

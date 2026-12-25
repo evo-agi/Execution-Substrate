@@ -2,13 +2,15 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"execution-substrate/internal/pathtrust"
 )
 
 const (
@@ -168,10 +170,6 @@ func (l executionPackageLayout) mountStageDir(index int) string {
 	return filepath.Join(l.mountsStageRootDir, fmt.Sprintf("%02d", index))
 }
 
-func (l executionPackageLayout) mountArchivePath(index int) string {
-	return filepath.Join(l.mountStageDir(index), executionPayloadArchiveName)
-}
-
 func (l executionPackageLayout) mountContentsDir(index int) string {
 	return filepath.Join(l.mountStageDir(index), "contents")
 }
@@ -186,10 +184,6 @@ func (l executionPackageLayout) workloadTLSBundleStagePath() string {
 
 func (l executionPackageLayout) workloadVaultCACertRuntimePath() string {
 	return pathJoin(l.runtimePlatformDir, executionWorkloadVaultCAName)
-}
-
-func (l executionPackageLayout) workloadTLSBundleRuntimePath() string {
-	return pathJoin(l.runtimePlatformDir, executionWorkloadTLSBundleName)
 }
 
 func (l executionPackageLayout) stageWorkloadVaultTrustMaterial(custody *stagingCustody, material resolvedTrustMaterial) (stagedWorkloadTrustMaterial, error) {
@@ -247,11 +241,14 @@ func appendNormalizedPEMBundle(base []byte, extra []byte) []byte {
 	return combined
 }
 
-func readSystemCABundle() ([]byte, error) {
-	if configured := strings.TrimSpace(os.Getenv("SSL_CERT_FILE")); configured != "" {
-		content, err := captureStableRegularFile(configured, maxSystemCABundleBytes)
+// readSystemCABundle reads the system's CAs from configured, the file that
+// SSL_CERT_FILE named when ES started (esconfig.Config.SystemCABundleFile),
+// or, when that is empty, from the first usable one of the usual files.
+func readSystemCABundle(configured string) ([]byte, error) {
+	if configured != "" {
+		content, err := captureTrustedFile(pathtrust.Path{Name: "environment variable SSL_CERT_FILE", Value: configured}, maxSystemCABundleBytes)
 		if err != nil {
-			return nil, fmt.Errorf("configured system CA bundle is not a stable bounded regular file: %w", err)
+			return nil, fmt.Errorf("configured system CA bundle: %w", err)
 		}
 		normalized := normalizePEMBytesForRuntimeFile(content)
 		if len(normalized) == 0 || int64(len(normalized)) > maxSystemCABundleBytes {
@@ -330,7 +327,7 @@ func (l executionPackageLayout) runtimeMountSpecs(inputs resolvedRuntimeMountInp
 	return mounts
 }
 
-func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
+func materializeExecutionInputs(ctx context.Context, custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
 	stage := stagedExecutionInputs{layout: run.layout}
 	if err := stage.layout.stagePayload(custody, material.payloadBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
@@ -338,7 +335,7 @@ func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjecti
 	if err := stage.layout.stageCapturedRuntimeSupportBinary(custody, material.runtimeSupportBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
 	}
-	mounts, mountErr := materializeValidatedRuntimeMounts(custody, stage.layout, run.mounts, material.mounts)
+	mounts, mountErr := materializeValidatedRuntimeMounts(ctx, custody, stage.layout, run.mounts, material.mounts)
 	if mountErr != nil {
 		return stagedExecutionInputs{}, mountErr
 	}

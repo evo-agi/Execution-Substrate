@@ -1545,7 +1545,7 @@ func TestOperationalAdmissionStateSurfaceIsAClosedList(t *testing.T) {
 func (pkg *typedProductionPackage) localVariable(site string, name string) (*types.Var, error) {
 	var found []*types.Var
 	for fileName, file := range pkg.files {
-		parents := astParentMap(file)
+		parents := pkg.guardParents(fileName, file)
 		ast.Inspect(file, func(node ast.Node) bool {
 			identifier, ok := node.(*ast.Ident)
 			if !ok || identifier.Name != name {
@@ -2027,11 +2027,22 @@ func TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller(t *testing.T) 
 // every loaded package, together with the places that reach a method without
 // naming it.
 func operationalMemberReferences(packages []*typedProductionPackage, member types.Object) []typedReference {
+	identity := planObjectIdentity(member)
 	var references []typedReference
 	for _, pkg := range packages {
-		references = append(references, pkg.referencesMatching(func(candidate types.Object) bool {
-			return planObjectIdentity(candidate) == planObjectIdentity(member)
-		})...)
+		if analysis := pkg.guardAnalysis(); analysis != nil {
+			if _, ok := member.(*types.Func); ok {
+				references = append(references, analysis.referencesForFunctionIdentity(identity)...)
+			} else {
+				references = append(references, pkg.referencesMatching(func(candidate types.Object) bool {
+					return planObjectIdentity(candidate) == identity
+				})...)
+			}
+		} else {
+			references = append(references, pkg.referencesMatching(func(candidate types.Object) bool {
+				return planObjectIdentity(candidate) == identity
+			})...)
+		}
 		if method, ok := member.(*types.Func); ok {
 			references = append(references, pkg.dynamicMethodReferences(method)...)
 		}

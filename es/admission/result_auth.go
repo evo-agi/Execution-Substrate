@@ -71,7 +71,7 @@ type retainedResultRecord struct {
 }
 
 func loadRetainedResultAuthenticator(cfg esconfig.ExecutionConfig) (*retainedResultAuthenticator, error) {
-	if err := cfg.RetainedResultAuth.Validate("execution.retained_result_auth", cfg.StagingRootDir, cfg.ResultsRootDir); err != nil {
+	if err := cfg.RetainedResultAuth.Validate("execution.retained_result_auth"); err != nil {
 		return nil, err
 	}
 	keyPath := cfg.RetainedResultAuth.KeyFile

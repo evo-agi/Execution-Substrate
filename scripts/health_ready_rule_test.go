@@ -83,6 +83,8 @@ var healthRecords = func() []struct{ name, code, body, record string } {
 // The ES upgrade's check passes ES's ready answer laid out over several lines, and
 // refuses, naming what ES answered, every 200 that is not ready.
 func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
+	t.Parallel()
+
 	helper := buildESConfigCheck(t)
 	const url = "https://127.0.0.1:8445/health"
 
@@ -94,7 +96,9 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	}
 
 	for _, answer := range healthNotReadyAnswers {
+		answer := answer
 		t.Run(answer.name, func(t *testing.T) {
+			t.Parallel()
 			h := newUpgradeHost(t, helper)
 			h.mark("es-health-body", answer.body)
 			report, stderr, code := h.check()
@@ -118,7 +122,9 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 		})
 	}
 	for _, answer := range healthRecords {
+		answer := answer
 		t.Run("records/"+answer.name, func(t *testing.T) {
+			t.Parallel()
 			h := newUpgradeHost(t, helper)
 			h.mark("es-health-code", answer.code)
 			h.mark("es-health-body", answer.body)
@@ -134,6 +140,7 @@ func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 // The signing key rotation's check passes ES's ready answer laid out over several lines,
 // and refuses every 200 from ES's or AGS's /health that is not ready.
 func TestSigningKeyRotationCheckRequiresAReadyHealthAnswer(t *testing.T) {
+	// Not parallel: newRotationHost picks loopback ports by opening and closing a listener and starts stand-in listeners.
 	h := newRotationHost(t)
 	h.markWith("health-body-8445", indentedJSON(t, esHealthBody(true)))
 	stdout, stderr, code := h.run("check")
@@ -187,9 +194,13 @@ const esContractURL = "https://127.0.0.1:8445/v1/executions:contract"
 // The ES upgrade's check refuses when ES's contract alone does not answer
 // 200, and records what it answered.
 func TestRemoteAlphaUpgradeESCheckRequiresTheContractToAnswer200(t *testing.T) {
+	t.Parallel()
+
 	helper := buildESConfigCheck(t)
 	for _, answer := range contractCodes {
+		answer := answer
 		t.Run(answer, func(t *testing.T) {
+			t.Parallel()
 			h := newUpgradeHost(t, helper)
 			h.mark("es-contract-code", answer)
 			report, stderr, code := h.check()
@@ -212,6 +223,7 @@ func TestRemoteAlphaUpgradeESCheckRequiresTheContractToAnswer200(t *testing.T) {
 // The signing key rotation's check refuses when ES's contract alone does
 // not answer 200, and records what it answered.
 func TestSigningKeyRotationCheckRequiresTheContractToAnswer200(t *testing.T) {
+	// Not parallel: newRotationHost picks loopback ports by opening and closing a listener and starts stand-in listeners.
 	for _, answer := range contractCodes {
 		t.Run(answer, func(t *testing.T) {
 			h := newRotationHost(t)
@@ -228,9 +240,11 @@ func TestSigningKeyRotationCheckRequiresTheContractToAnswer200(t *testing.T) {
 	}
 }
 
-// The AGS upgrade's check passes a ready answer with AGS's fields, and
+// The service upgrade's check passes a ready answer with AGS's fields, and
 // refuses every 200 that is not ready.
 func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
+	t.Parallel()
+
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
 	h.mark("health-body", indentedJSON(t, `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"initialized"}},"ready":true,"service":"artifact-governance","status":"healthy"}`))
@@ -240,7 +254,9 @@ func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	}
 
 	for _, answer := range healthNotReadyAnswers {
+		answer := answer
 		t.Run(answer.name, func(t *testing.T) {
+			t.Parallel()
 			h := newAGSHost(t, checker)
 			h.mark("health-body", answer.body)
 			report, _, code := h.check()
@@ -261,7 +277,9 @@ func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 		})
 	}
 	for _, answer := range healthRecords {
+		answer := answer
 		t.Run("records/"+answer.name, func(t *testing.T) {
+			t.Parallel()
 			h := newAGSHost(t, checker)
 			h.mark("health-code", answer.code)
 			h.mark("health-body", answer.body)
@@ -356,6 +374,8 @@ fi
 // contract with the operator certificate. Its /health probe passes only a
 // ready answer; ES's answer itself is not recorded.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresAReadyHealthAnswer(t *testing.T) {
+	t.Parallel()
+
 	passed := operatorHealthcheckTLSProbe{"pass", ""}
 	for name, body := range map[string]string{
 		"as ES writes it":             esHealthBody(true),
@@ -367,7 +387,9 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresAReadyHealthAnswer(
 		}
 	}
 	for _, answer := range healthNotReadyAnswers {
+		answer := answer
 		t.Run(answer.name, func(t *testing.T) {
+			t.Parallel()
 			overall, items := runOperatorHealthcheckTLSStatusProbes(t, answer.body, 200, 200)
 			want := operatorHealthcheckTLSProbe{"fail", `answered 200 but not as ready: /health needs "status": "healthy" and "ready": true`}
 			if overall != "fail" || items["health"] != want || items["contract"] != passed {
@@ -382,10 +404,14 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresAReadyHealthAnswer(
 // 2xx other than 200 or a redirect fails /health even with a ready answer,
 // and fails the contract.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testing.T) {
+	t.Parallel()
+
 	passed := operatorHealthcheckTLSProbe{"pass", ""}
 	ready := esHealthBody(true)
 	for _, code := range []int{201, 204, 206, 301, 302, 308} {
+		code := code
 		t.Run(fmt.Sprintf("health %d", code), func(t *testing.T) {
+			t.Parallel()
 			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, code, 200)
 			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("answered HTTP %d, not 200", code)}
 			if overall != "fail" || items["health"] != want || items["contract"] != passed {
@@ -393,6 +419,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 			}
 		})
 		t.Run(fmt.Sprintf("contract %d", code), func(t *testing.T) {
+			t.Parallel()
 			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, 200, code)
 			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("answered HTTP %d, not 200", code)}
 			if overall != "fail" || items["health"] != passed || items["contract"] != want {
@@ -401,7 +428,9 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 		})
 	}
 	for _, code := range []int{404, 503} {
+		code := code
 		t.Run(fmt.Sprintf("health %d", code), func(t *testing.T) {
+			t.Parallel()
 			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, code, 200)
 			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("curl: (22) The requested URL returned error: %d ", code)}
 			if overall != "fail" || items["health"] != want || items["contract"] != passed {
@@ -409,6 +438,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 			}
 		})
 		t.Run(fmt.Sprintf("contract %d", code), func(t *testing.T) {
+			t.Parallel()
 			overall, items := runOperatorHealthcheckTLSStatusProbes(t, ready, 200, code)
 			want := operatorHealthcheckTLSProbe{"fail", fmt.Sprintf("curl: (22) The requested URL returned error: %d ", code)}
 			if overall != "fail" || items["health"] != passed || items["contract"] != want {
@@ -426,9 +456,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusProbeRequiresStatus200(t *testin
 // alone passes a service that is not ready.
 //
 // The pinned text judges the answer's body. How a file judges the HTTP
-// status is not pinned here: the ES upgrade, the rotation, the AGS upgrade
+// status is not pinned here: the ES upgrade, the rotation, the service upgrade
 // and the operator healthcheck status require exactly 200, and their tests
-// above pin that, as the ES deploy tool's own tests do for it. The
+// above pin that, as the own tests of the ES deploy tool and of the host
+// updates do for those two. The
 // hardening tools, the ES config TLS preparation, the Vault service-user
 // migration and bringup also require exactly 200, and the tests beside each
 // of those tools pin that.
@@ -446,9 +477,13 @@ var healthProbeRule = map[string]struct {
 		`result[url] = ready_answer(body, code.strip())`,
 		`and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in answers.items())`,
 	}},
-	"internal/remote_alpha_upgrade_ags.py": {9, []string{
+	"internal/remote_alpha_upgrade_service.py": {11, []string{
 		`    if answer.get("status") == "healthy" and answer.get("ready") is True:` + "\n        return url, \"ready\"",
 		`return state == "active" and answer == "ready", {"unit": state, "health": {url: answer}}`,
+		`seen[name] = {"ready": state == "active" and answer == "ready", "unit": state, "health": {url: answer}}`,
+	}},
+	"internal/remote_alpha_host_updates.py": {2, []string{
+		`        if result.returncode == 0 and code == "200" and answer["status"] == "healthy" and answer["ready"] is True:` + "\n            return None",
 	}},
 	"internal/remote_alpha_operator_healthcheck_tls_renew.sh": {7, []string{
 		`sys.exit(0 if isinstance(answer, dict) and answer.get("status") == "healthy" and answer.get("ready") is True else 1)`,
@@ -493,6 +528,8 @@ var healthProbeRule = map[string]struct {
 var healthURLReference = regexp.MustCompile(`(?m)/health(?:[^\w.-]|$)`)
 
 func TestEveryHealthProbeInScriptsAppliesTheReadyRule(t *testing.T) {
+	t.Parallel()
+
 	root := filepath.Join(executionSubstrateRepoRoot, "scripts")
 	found := map[string]int{}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {

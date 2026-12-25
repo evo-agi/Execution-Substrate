@@ -111,6 +111,9 @@ func TestLifecycleRoutesAnswerOnlyTheRunSubmitter(t *testing.T) {
 			if !reflect.DeepEqual(unknownErr, executionNotFoundError()) || !reflect.DeepEqual(unknownAnswer, zeroValueOf(unknownAnswer)) {
 				t.Fatalf("unknown run answered %+v, %+v; want execution_not_found", unknownAnswer, unknownErr)
 			}
+			if unknownErr.Status != http.StatusNotFound || unknownErr.Code != "execution_not_found" || unknownErr.Message != "execution was not found" {
+				t.Fatalf("unknown run error = %+v, want 404 execution_not_found with its fixed message", unknownErr)
+			}
 
 			// The submitter gets the run's own answer, which reads Nomad past
 			// the job lookup.
