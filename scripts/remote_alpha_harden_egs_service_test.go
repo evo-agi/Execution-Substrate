@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,6 +47,10 @@ fi
 exec /usr/bin/id "$@"
 `, egsGroups))
 	writeExecutable(t, dir, "getent", `#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "root" ]; then
+  echo "root:x:$(/usr/bin/id -g):"
+  exit 0
+fi
 if [ "$1" = "group" ] && [ "$2" = "egs" ]; then
   echo `+fmt.Sprintf("%q", egsGroupEntry)+`
   exit 0
@@ -66,53 +71,66 @@ exit 2
   daemon-reload|restart|enable)
     exit 0
     ;;
-  is-active)
-    exit 0
-    ;;
   is-enabled)
+    echo enabled
     exit 0
     ;;
   show)
     service="$2"
+    if [ "$4" = DropInPaths ]; then
+      exit 0
+    fi
     case "$service" in
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
+UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       ags.service)
         cat <<'EOF'
 User=ags
 Group=ags
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ags.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       es.service)
         cat <<'EOF'
 User=es
 Group=es
+UMask=0022
 ExecStart={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/es.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       *)
@@ -224,6 +242,13 @@ func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 // the service at that URL accepts the call and never answers: then it checks
 // only that the tool ends and lets go of the lock.
 func runEGSHardening(t *testing.T, silentURL string) {
+	t.Helper()
+	runEGSHardeningWithProcess(t, silentURL, "egs:egs")
+}
+
+// runEGSHardeningWithProcess gives the account of EGS's process after the
+// restart. With another account than EGS's, it checks only how the tool fails.
+func runEGSHardeningWithProcess(t *testing.T, silentURL, account string) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
@@ -371,6 +396,7 @@ ExecStart=%s -config %s
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
 	}
 
+	maps.Copy(ownerships, fakeServiceProcesses(t, fakeBin, "egs", account, egsBinaryPath, egsConfigPath))
 	setupFakeEGSHardeningCommands(
 		t,
 		fakeBin,
@@ -396,6 +422,10 @@ ExecStart=%s -config %s
 	)...), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
 	if silentURL != "" {
 		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(egsConfigPath), summaryPath, output, err)
+		return
+	}
+	if account != "egs:egs" {
+		requireServiceProcessFailure(t, "egs", account, summaryPath, string(output), err)
 		return
 	}
 	if err != nil {

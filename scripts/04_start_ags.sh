@@ -11,7 +11,7 @@ if [[ -z "${AGS_CONFIG:-}" ]]; then
   echo "AGS_CONFIG is required" >&2
   exit 1
 fi
-if [[ ! -r "${AGS_CONFIG}" ]]; then
+if [[ ! -r "${AGS_CONFIG}" || -d "${AGS_CONFIG}" ]]; then
   echo "AGS_CONFIG must point to a readable file: ${AGS_CONFIG}" >&2
   exit 1
 fi

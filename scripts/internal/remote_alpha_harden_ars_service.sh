@@ -344,22 +344,6 @@ else:
 PY
 }
 
-remote_alpha_ars_hardening_systemctl_state() {
-  local mode=$1
-  local service_name=$2
-  local unit_name="${service_name}"
-
-  if [[ "${unit_name}" != *.service ]]; then
-    unit_name="${unit_name}.service"
-  fi
-
-  if command -v systemctl >/dev/null 2>&1 && systemctl "${mode}" --quiet "${unit_name}" >/dev/null 2>&1; then
-    printf 'true'
-  else
-    printf 'false'
-  fi
-}
-
 remote_alpha_ars_hardening_passwordless_sudo_for_ds() {
   local override_value="${REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS:-}"
 
@@ -717,19 +701,26 @@ remote_alpha_ars_hardening_verify_runtime_paths() {
 }
 
 remote_alpha_ars_hardening_assert_unit_execstart() {
-  local exec_start=""
+  local exec_start="" words=""
 
-  exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart 2>/dev/null || true)"
+  exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart -p ExecStartEx 2>/dev/null || true)"
   if [[ -z "${exec_start}" ]]; then
     echo "failed to read ExecStart for ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     return 1
   fi
-  if [[ "${exec_start}" != *"${REMOTE_ALPHA_BINARY_PATH}"* ]]; then
+  # As words, so that ars-old is not taken for ars.
+  words=" ${exec_start//[=[:space:]]/ } "
+  if [[ "${words}" != *" ${REMOTE_ALPHA_BINARY_PATH} "* ]]; then
     echo "ars.service ExecStart does not contain expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
     return 1
   fi
-  if [[ "${exec_start}" != *"${REMOTE_ALPHA_CONFIG_PATH}"* ]]; then
+  if [[ "${words}" != *" ${REMOTE_ALPHA_CONFIG_PATH} "* ]]; then
     echo "ars.service ExecStart does not contain expected config path ${REMOTE_ALPHA_CONFIG_PATH}" >&2
+    return 1
+  fi
+  # Only ExecStartEx shows "+" and "!".
+  if grep -Eq 'flags=[^;]*(privileged|no-setuid)' <<<"${exec_start}"; then
+    echo "ars.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit" >&2
     return 1
   fi
 }
@@ -962,13 +953,139 @@ UMask=0027
 EOF
 }
 
-remote_alpha_ars_hardening_write_dropin() {
-  local content=""
+# systemd runs what a drop-in says as root, and reads more than one folder for
+# them. While the folder of each drop-in and each entry in it are root's alone,
+# nobody else can change them later in the run.
+remote_alpha_ars_hardening_refuse_foreign_dropins() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" shown="" folders="" folder="" foreign="" advice=""
 
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
-  content="$(remote_alpha_ars_hardening_dropin_content)" || return 1
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<<"${content}" || return 1
+  # systemctl shows the paths as words of a shell.
+  if ! shown="$(systemctl show "${unit}" -p DropInPaths --value)" ||
+    ! folders="$(python3 -I -c 'import os, shlex, sys; print("\n".join(dict.fromkeys(map(os.path.dirname, [sys.argv[1], *shlex.split(sys.argv[2])]))))' \
+      "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}/" "${shown}")"; then
+    echo "cannot ask systemd for the drop-ins of ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  while IFS= read -r folder; do
+    [[ -e "${folder}" || -L "${folder}" ]] || continue
+    # EUID is root in production, and the test user in tests.
+    if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
+      echo "cannot look through the systemd drop-in folder ${folder}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    foreign="${foreign%%$'\n'*}"
+    case "${foreign}" in
+      "") continue ;;
+      "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
+      *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
+    esac
+    printf '%q is a link, belongs to another account than root, or can be written by others, and systemd runs what %s, and run this tool again; %s was not restarted\n' \
+      "${foreign}" "${advice}" "${unit}" >&2
+    return 1
+  done <<<"${folders}"
+}
+
+# systemd takes the service's account from this file, so the file gets its name
+# only when it is whole and on disk. It holds no secret, and every account may
+# read it.
+remote_alpha_ars_hardening_write_dropin() {
+  local dropin_group="root" dropin=""
+
+  dropin="$(remote_alpha_ars_hardening_dropin_content)" || return 1
+  install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
+}
+
+# systemd can take a setting from another file too, so this compares what it
+# would use for the service with the drop-in's line of each named setting.
+remote_alpha_ars_hardening_dropin_gives() {
+  local shown="" name="" setting=""
+
+  shown="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p User -p Group -p UMask)" || return 1
+  for name in "$@"; do
+    setting="$(grep "^${name}=" "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}")" || return 1
+    grep -Fqx -- "${setting}" <<<"${shown}" || return 1
+  done
+}
+
+# While ARS alone is stopped, systemd stops these units too, and each unit that
+# needs one of them, and starts none of them again with ARS.
+remote_alpha_ars_hardening_refuse_bound_units() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" bound="" name="" running="" command="systemctl stop"
+
+  if ! bound="$(systemctl show "${unit}" -p BoundBy -p PropagatesStopTo --value)"; then
+    echo "cannot ask systemd which units stop with ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  for name in ${bound}; do
+    # systemctl shows a name with a backslash in quotes, with the backslash
+    # doubled.
+    if [[ "${name}" == \"*\" ]]; then
+      name="${name:1:${#name}-2}"
+      name="${name//\\\\/\\}"
+    fi
+    case "$(systemctl show "${name}" -p ActiveState --value)" in
+      inactive | failed) ;;
+      *)
+        running="${running} ${name}"
+        command="${command} $(printf '%q' "${name}")"
+        ;;
+    esac
+  done
+  [[ -n "${running}" ]] || return 0
+  echo "systemd stops these units with ${unit} and does not start them again with it:${running}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
+  return 1
+}
+
+# A unit that needs ARS can end when ARS does. When systemd starts it again at
+# once, it starts ARS with it, and that cancels the stop of ARS.
+remote_alpha_ars_hardening_refuse_restarting_units() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" delay="" quick="" command="systemctl stop"
+
+  # Without --full, systemctl cuts a long name.
+  if ! needing="$(systemctl list-dependencies --reverse --all --plain --full "${unit}")"; then
+    echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  # The first line is ARS itself.
+  while read -r name; do
+    if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
+      echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
+      continue
+    fi
+    # Less than a second.
+    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
+    quick="${quick} ${name} (RestartSec=${delay#*=})"
+    command="${command} $(printf '%q' "${name}")"
+  done < <(tail -n +2 <<<"${needing}")
+  [[ -n "${quick}" ]] || return 0
+  echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
+  return 1
+}
+
+# ARS writes files as its old account until it ends, so its state changes
+# hands while it is stopped. A plain stop would stop every unit that needs ARS;
+# this one leaves them to the restart, which restarts them. A signal must not
+# end this helper meanwhile, since it would leave ARS stopped.
+remote_alpha_ars_hardening_restart_with_own_state() {
+  local runtime_meta_path=$1
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" status=0
+
+  trap '' HUP INT TERM
+  if ! systemctl stop --job-mode=ignore-dependencies "${unit}"; then
+    echo "cannot stop ${unit}; if a unit that needs it started it again, stop that unit and run this tool again" >&2
+    status=1
+  fi
+  remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || status=1
+  # systemd refuses a start soon after a few others. This forgets the others.
+  systemctl reset-failed "${unit}" || true
+  systemctl restart "${unit}" || status=1
+  trap - HUP INT TERM
+  return "${status}"
 }
 
 # The settings that the drop-in file has now. Only the file that write_dropin
@@ -1001,63 +1118,96 @@ print(json.dumps({
 PY
 }
 
+# How a service starts the next time, which its unit files decide, and how it
+# runs now, which its last start decided. Each fault in either is one line on
+# standard error. Another service than ARS passes while it is stopped. The AGS,
+# ARS and EGS hardening carry the same program;
+# TestRemoteAlphaHardeningProgramCopiesMatch keeps the three identical.
 remote_alpha_ars_hardening_service_meta() {
-  local service_name=$1
-  local unit_name="${service_name}"
-  if [[ "${unit_name}" != *.service ]]; then
-    unit_name="${unit_name}.service"
+  local service=$1
+  local unit="${service}.service"
+  local binary_path="" config_path="" umask=""
+  local shown="" enabled="" pid="" process_account="" process=""
+
+  if [[ "${service}" == "${REMOTE_ALPHA_SERVICE_NAME}" ]]; then
+    binary_path="${REMOTE_ALPHA_BINARY_PATH}"
+    config_path="${REMOTE_ALPHA_CONFIG_PATH}"
+    umask="0027"
   fi
 
-  # A read that fails gives no account, so that it never looks like a service
-  # that runs as root by default.
-  local shown=""
-  shown="$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null)" || shown=""
+  # A read that fails gives nothing, so that it never looks like a service that
+  # runs as root by default.
+  shown="$(systemctl show "${unit}" -p User -p Group -p UMask -p ExecStart -p FragmentPath -p LoadState -p ActiveState -p SubState -p MainPID 2>/dev/null)" || shown=""
+  enabled="$(systemctl is-enabled "${unit}" 2>/dev/null)" || true
+  pid="$(sed -n 's/^MainPID=//p' <<<"${shown}")"
+  if [[ "${pid:-0}" != "0" ]]; then
+    process_account="$(stat -c '%U:%G' "/proc/${pid}" 2>/dev/null)" || true
+    process="$(cat "/proc/${pid}/status" "/proc/${pid}/cmdline" 2>/dev/null | tr '\0' ' ')" || true
+  fi
 
-  python3 -I - "${service_name}" \
-    "${shown}" \
-    "$(remote_alpha_ars_hardening_systemctl_state is-enabled "${unit_name}")" <<'PY'
+  python3 -I - "${service}" "${umask}" "${binary_path}" "${config_path}" \
+    "${shown}" "${enabled}" "${process_account}" "${process}" <<'PY'
 import json
 import sys
 
-service_name = sys.argv[1]
-show_output = sys.argv[2]
-enabled = sys.argv[3].strip() == "true"
+service, umask, binary_path, config_path, shown, enabled, process_account, process = sys.argv[1:]
+name = f"{service}.service"
+account = f"{service}:{service}"
+own = bool(binary_path)
+unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+user, group = (unit[key] or "root(default)" if key in unit else "" for key in ("User", "Group"))
+active = unit.get("ActiveState") == "active"
+process_umask = next((line[6:].strip() for line in process.splitlines() if line.startswith("Umask:")), "")
 
-values = {
-    "service": service_name,
-    "user": "",
-    "group": "",
-    "exec_start": "",
-    "fragment_path": "",
-    "active": False,
-    "enabled": enabled,
-    "sub_state": "",
-    "effective_user": "",
-    "effective_group": "",
-}
+faults = []
+if not user or not group:
+    faults.append(f"cannot read from systemd which account {name} has")
+else:
+    says = f"find the file that says so with: systemctl cat {name}"
+    if unit.get("LoadState") != "loaded":
+        faults.append(f"systemd refuses the unit files of {name}, so its next start fails; read why with: systemctl status {name}")
+    if f"{user}:{group}" != account:
+        faults.append(f"systemd gives {name} the account {user}:{group} instead of {account}; {says}")
+    if umask and unit.get("UMask") != umask:
+        faults.append(f"systemd gives {name} the umask {unit.get('UMask')} instead of {umask}; {says}")
+    if own and not active:
+        faults.append(f"{name} is not active; read why with: systemctl status {name}")
+    if own and enabled != "enabled":
+        faults.append(f"systemctl is-enabled {name} says {enabled or 'nothing'} instead of enabled, so the service does not start with the host; read its unit with: systemctl cat {name}")
 
-for raw in show_output.splitlines():
-    if "=" not in raw:
-        continue
-    key, value = raw.split("=", 1)
-    key = key.strip()
-    value = value.strip()
-    if key == "User":
-        values["user"] = value
-        values["effective_user"] = value or "root(default)"
-    elif key == "Group":
-        values["group"] = value
-        values["effective_group"] = value or "root(default)"
-    elif key == "ExecStart":
-        values["exec_start"] = value
-    elif key == "FragmentPath":
-        values["fragment_path"] = value
-    elif key == "ActiveState":
-        values["active"] = value == "active"
-    elif key == "SubState":
-        values["sub_state"] = value
+    again = f"read its unit with: systemctl cat {name}, then run this tool again"
+    if not own:
+        again = f"run the tool that sets up {name}, then this one again"
+    if process_account != account:
+        if own or active or unit.get("MainPID") != "0":
+            faults.append(f"the main process of {name} runs as {process_account or 'no account'}, not as {account}; {again}")
+    elif own:
+        if umask and process_umask != umask:
+            faults.append(f"the main process of {name} has the umask {process_umask or 'that cannot be read'}, not {umask}; {again}")
+        words = process.replace("=", " ").split()
+        if binary_path not in words or config_path not in words:
+            faults.append(f"the main process of {name} does not run {binary_path} with {config_path}; {again}")
+for fault in faults:
+    print(fault, file=sys.stderr)
 
-print(json.dumps(values, sort_keys=True))
+process_user, _, process_group = process_account.partition(":")
+print(json.dumps({
+    "service": service,
+    "status": "fail" if faults else "pass",
+    "faults": faults,
+    "user": unit.get("User", ""),
+    "group": unit.get("Group", ""),
+    "effective_user": user,
+    "effective_group": group,
+    "process_user": process_user,
+    "process_group": process_group,
+    "exec_start": unit.get("ExecStart", ""),
+    "fragment_path": unit.get("FragmentPath", ""),
+    "load_state": unit.get("LoadState", ""),
+    "active": active,
+    "sub_state": unit.get("SubState", ""),
+    "enabled": enabled == "enabled",
+}, sort_keys=True))
 PY
 }
 
@@ -1453,9 +1603,6 @@ config_file, tls_directory, *tls_files, state_root, blob_root, index_file = [
     {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
     for item in state_ownership["items"]
 ]
-# The account that systemd gives the service, which another unit file can set too.
-service_user = ars_meta["effective_user"]
-service_group = ars_meta["effective_group"]
 
 summary = {
     "schema_version": schema_version,
@@ -1467,8 +1614,8 @@ summary = {
     },
     "service": {
         "name": "ars",
-        "user": service_user,
-        "group": service_group,
+        "user": ars_meta["process_user"],
+        "group": ars_meta["process_group"],
         "binary_path": runtime["binary_path"],
         "config_path": runtime["config_path"],
         "health_url": runtime["health_url"],
@@ -1490,8 +1637,8 @@ summary = {
     },
     "ownership_model": {
         "account": {
-            "user": service_user,
-            "group": service_group,
+            "user": ars_meta["effective_user"],
+            "group": ars_meta["effective_group"],
         },
         "config_file": config_file,
         "tls_directory": tls_directory,
@@ -1525,7 +1672,7 @@ summary = {
         "no_shared_filesystem": True,
         "ags_health_path": ags_health.get("url", ""),
         "ags_publish_path": ags_publish.get("url", ""),
-        "ags_posture_preserved": ags_meta.get("effective_user") == "ags" and ags_meta.get("effective_group") == "ags",
+        "ags_posture_preserved": ags_meta["status"] == "pass",
     },
     "security": {
         "ds_not_in_docker_group": ds_not_in_docker_group,
@@ -1558,7 +1705,7 @@ remote_alpha_ars_hardening_main() {
   local tmpdir=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
-  local service_account=""
+  local service=""
   local overall_ok=true
 
   remote_alpha_ars_hardening_require_pinned_slice_inputs || return 1
@@ -1575,6 +1722,8 @@ remote_alpha_ars_hardening_main() {
   # keep the other tools out.
   remote_alpha_take_user_identity_lock "${remote_alpha_ars_hardening_expected_user_identity_lock_path}" || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
+  # A run that stops early leaves no summary of an earlier run behind.
+  rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
   remote_alpha_ars_hardening_require_command curl || return 1
   remote_alpha_ars_hardening_require_command systemctl || return 1
   remote_alpha_ars_hardening_require_command getent || return 1
@@ -1583,7 +1732,9 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_require_command chown || return 1
   remote_alpha_ars_hardening_require_command chmod || return 1
   remote_alpha_ars_hardening_require_command mkdir || return 1
+  remote_alpha_ars_hardening_require_command install || return 1
   remote_alpha_ars_hardening_require_command stat || return 1
+  remote_alpha_ars_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
   # The exit status tells how the run went, not whether this cleanup worked.
@@ -1629,6 +1780,11 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_verify_runtime_paths "${source_runtime_meta_path}" "${health_env_meta_path}" "${ags_runtime_meta_path}" || return 1
   remote_alpha_ars_hardening_assert_unit_execstart || return 1
 
+  # Before the first change.
+  remote_alpha_ars_hardening_refuse_foreign_dropins || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
+
   remote_alpha_ars_hardening_ensure_group || return 1
   remote_alpha_ars_hardening_ensure_user || return 1
   remote_alpha_ars_hardening_prepare_tls_material "${source_runtime_meta_path}" || return 1
@@ -1655,13 +1811,28 @@ remote_alpha_ars_hardening_main() {
 
   remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || return 1
   if ! remote_alpha_ars_hardening_write_dropin; then
-    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted, but the file may be incomplete, and systemd may then start the service as root: remove the cause and run this tool again before the service or the host restarts" >&2
+    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
 
-  systemctl daemon-reload
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  if ! remote_alpha_ars_hardening_dropin_gives User Group; then
+    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ars_hardening_refuse_foreign_dropins || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
+  if ! remote_alpha_ars_hardening_assert_unit_execstart; then
+    echo "${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
-  systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
+  remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 
   remote_alpha_ars_hardening_health_probe_meta \
     "$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "health_probe_url" 2>/dev/null || true)" \
@@ -1718,43 +1889,13 @@ remote_alpha_ars_hardening_main() {
     echo "systemd cannot load its unit files again, so the account that ${REMOTE_ALPHA_SERVICE_NAME}.service gets at its next start is not known; remove the cause and run this tool again" >&2
     overall_ok=false
   fi
-  remote_alpha_ars_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ars_meta_path}"
-  remote_alpha_ars_hardening_service_meta "ags" >"${ags_meta_path}"
-  remote_alpha_ars_hardening_service_meta "egs" >"${egs_meta_path}"
-  remote_alpha_ars_hardening_service_meta "es" >"${es_meta_path}"
-
-  service_account="$(remote_alpha_ars_hardening_json_field "${ars_meta_path}" "effective_user"):$(remote_alpha_ars_hardening_json_field "${ars_meta_path}" "effective_group")" || service_account=":"
-  if [[ "${service_account}" == ":" ]]; then
-    echo "cannot read from systemd which account ${REMOTE_ALPHA_SERVICE_NAME}.service has" >&2
-    overall_ok=false
-  elif [[ "${service_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
-    echo "systemd gives ${REMOTE_ALPHA_SERVICE_NAME}.service the account ${service_account} instead of ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; find the file that says so with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${ars_meta_path}" "active" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${ars_meta_path}" "enabled" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${ags_meta_path}" "effective_user" 2>/dev/null || true)" != "ags" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${ags_meta_path}" "effective_group" 2>/dev/null || true)" != "ags" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${egs_meta_path}" "effective_user" 2>/dev/null || true)" != "egs" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${egs_meta_path}" "effective_group" 2>/dev/null || true)" != "egs" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${es_meta_path}" "effective_user" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ars_hardening_json_field "${es_meta_path}" "effective_group" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
+  for service in ags ars egs es; do
+    remote_alpha_ars_hardening_service_meta "${service}" >"${tmpdir}/${service}-service.json"
+    if [[ "$(remote_alpha_ars_hardening_json_field "${tmpdir}/${service}-service.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+      overall_ok=false
+    fi
+  done
+  remote_alpha_ars_hardening_assert_unit_execstart || overall_ok=false
 
   remote_alpha_ars_hardening_dropin_meta >"${tmpdir}/dropin.json"
   if [[ "$(remote_alpha_ars_hardening_json_field "${tmpdir}/dropin.json" "status" 2>/dev/null || true)" != "pass" ]]; then

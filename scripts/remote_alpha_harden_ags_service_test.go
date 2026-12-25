@@ -42,6 +42,10 @@ fi
 exec /usr/bin/id "$@"
 `))
 	writeExecutable(t, dir, "getent", `#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "root" ]; then
+  echo "root:x:$(/usr/bin/id -g):"
+  exit 0
+fi
 if [ "$1" = "group" ] && [ "$2" = "ags" ]; then
   echo "ags:x:991:"
   exit 0
@@ -56,53 +60,66 @@ case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
-  is-active)
-    exit 0
-    ;;
   is-enabled)
+    echo enabled
     exit 0
     ;;
   show)
     service="$2"
+    if [ "$4" = DropInPaths ]; then
+      exit 0
+    fi
     case "$service" in
       ags.service)
         cat <<'EOF'
 User=ags
 Group=ags
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
+UMask=0022
 ExecStart={ path=/tmp/fake-ars ; argv[]=/tmp/fake-ars ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
+UMask=0022
 ExecStart={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/egs.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       es.service)
         cat <<'EOF'
 User=es
 Group=es
+UMask=0022
 ExecStart={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/es.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       *)
@@ -169,7 +186,14 @@ remote_alpha_ags_hardening_expected_service_dropin_path=%q
 
 func TestRemoteAlphaAGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runAGSHardeningWithProcess(t, "", "ags:ags")
+}
 
+// runAGSHardeningWithProcess runs the whole tool and checks what it writes,
+// with the account of AGS's process after the restart. With another account
+// than AGS's, it checks only how the tool fails.
+func runAGSHardeningWithProcess(t *testing.T, _, account string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -257,19 +281,28 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ags-service-hardening-summary.json")
 
 	setupFakeAGSHardeningCommands(t, fakeBin, unitPath, configPath, binaryPath)
+	processes := fakeServiceProcesses(t, fakeBin, "ags", account, binaryPath, configPath)
 	// The chown stand-in changes nothing, so stat gives the owners that the tool
 	// asked for. remote_alpha_harden_step_failures_test.go covers other answers.
 	writeExecutable(t, fakeBin, "stat", fmt.Sprintf(`#!/bin/sh
+case "$3" in
+%s
+esac
 case "$4" in
+  "") ;;
   %q) echo "root:ags 710 $4" ;;
   *) echo "root:ags 640 $4" ;;
 esac
-`, tlsDir))
+`, formatFakeStatCases(processes), tlsDir))
 
 	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
 	), agsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath)+"remote_alpha_ags_hardening_main")
+	if account != "ags:ags" {
+		requireServiceProcessFailure(t, "ags", account, summaryPath, string(output), err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("AGS hardening helper failed: %v\n%s", err, output)
 	}

@@ -587,6 +587,12 @@ func linuxSetupQualifyProgram(t *testing.T) string {
 	return program[:end+1]
 }
 
+// linuxSetupQualifyAgent returns an /v1/agent/self answer for the setup's
+// qualify program, with its config.Server thresholds as serverJSON.
+func linuxSetupQualifyAgent(serverJSON string) string {
+	return `{"config":{"DevMode":false,"Server":` + serverJSON + `},"stats":{"serf":{"encrypted":"true"}}}`
+}
+
 // runLinuxSetupQualifyProgram runs the setup script's qualify program
 // against a TLS Nomad stand-in. detailRequests counts the node detail
 // requests it receives.
@@ -635,7 +641,8 @@ func runLinuxSetupQualifyProgram(t *testing.T, program string, agentText string,
 func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 	program := linuxSetupQualifyProgram(t)
 
-	const encryptedAgent = `{"config":{"DevMode":false},"stats":{"serf":{"encrypted":"true"}}}`
+	const encryptedAgent = `{"config":{"DevMode":false,"Server":{"JobGCThreshold":"24h","EvalGCThreshold":""}},"stats":{"serf":{"encrypted":"true"}}}`
+	const acceptedSummary = "mode=non-dev gossip=encrypted ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000"
 	for _, test := range []struct {
 		name     string
 		agent    string
@@ -643,7 +650,7 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 		want     string
 		refused  bool
 	}{
-		{"loopback host network", encryptedAgent, fakeNomadLoopbackHostNetworks, "mode=non-dev gossip=encrypted ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000", false},
+		{"loopback host network", encryptedAgent, fakeNomadLoopbackHostNetworks, acceptedSummary, false},
 		{"bridge network only", encryptedAgent, []map[string]any{{"Mode": "bridge", "Device": "nomad"}},
 			"nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network; fixture=no-host-network", true},
 		{"no networks reported", encryptedAgent, nil,
@@ -658,6 +665,64 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 			"nomad: the agent does not encrypt its gossip", true},
 		{"serf stats not an object", `{"config":{"DevMode":false},"stats":{"serf":"true"}}`, fakeNomadLoopbackHostNetworks,
 			"nomad: the agent does not encrypt its gossip", true},
+		{"retention in other units", linuxSetupQualifyAgent(`{"JobGCThreshold":"1440m","EvalGCThreshold":"60m"}`), fakeNomadLoopbackHostNetworks,
+			acceptedSummary, false},
+		{"retention with a leading plus", linuxSetupQualifyAgent(`{"JobGCThreshold":"+24h","EvalGCThreshold":"+1h"}`), fakeNomadLoopbackHostNetworks,
+			acceptedSummary, false},
+		{"evaluation retention at the floor", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"1h"}`), fakeNomadLoopbackHostNetworks,
+			acceptedSummary, false},
+		{"job retention not 24 hours", linuxSetupQualifyAgent(`{"JobGCThreshold":"48h","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's job retention (config.Server.JobGCThreshold) is "48h", not the documented 24h (24 hours); ` +
+				`check /etc/nomad.d`, true},
+		{"job retention below 24 hours", linuxSetupQualifyAgent(`{"JobGCThreshold":"23h","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's job retention (config.Server.JobGCThreshold) is "23h", not the documented 24h (24 hours); ` +
+				`check /etc/nomad.d`, true},
+		{"job retention unset", linuxSetupQualifyAgent(`{"JobGCThreshold":"","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's job retention (config.Server.JobGCThreshold) is "" (unset; Nomad's default is 4h), ` +
+				`not the documented 24h (24 hours); check /etc/nomad.d`, true},
+		{"job retention not a duration", linuxSetupQualifyAgent(`{"JobGCThreshold":"soon","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent reports config.Server.JobGCThreshold="soon", which is not a duration; check /etc/nomad.d`, true},
+		{"job retention misses the unit", linuxSetupQualifyAgent(`{"JobGCThreshold":"24","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent reports config.Server.JobGCThreshold="24", which is not a duration; check /etc/nomad.d`, true},
+		{"job retention unknown unit", linuxSetupQualifyAgent(`{"JobGCThreshold":"24d","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent reports config.Server.JobGCThreshold="24d", which is not a duration; check /etc/nomad.d`, true},
+		{"job retention sign only", linuxSetupQualifyAgent(`{"JobGCThreshold":"-","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent reports config.Server.JobGCThreshold="-", which is not a duration; check /etc/nomad.d`, true},
+		{"job retention zero", linuxSetupQualifyAgent(`{"JobGCThreshold":"0","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's job retention (config.Server.JobGCThreshold) is "0", not the documented 24h (24 hours); ` +
+				`check /etc/nomad.d`, true},
+		{"job retention negative", linuxSetupQualifyAgent(`{"JobGCThreshold":"-24h","EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's job retention (config.Server.JobGCThreshold) is "-24h", not the documented 24h (24 hours); ` +
+				`check /etc/nomad.d`, true},
+		{"evaluation retention below the floor", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"30m"}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's evaluation retention (config.Server.EvalGCThreshold) is "30m", below the documented floor ` +
+				`of 1h (1 hour, Nomad's default when unset); check /etc/nomad.d`, true},
+		{"evaluation retention zero", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"0"}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's evaluation retention (config.Server.EvalGCThreshold) is "0", below the documented floor ` +
+				`of 1h (1 hour, Nomad's default when unset); check /etc/nomad.d`, true},
+		{"evaluation retention negative", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"-1h"}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent's evaluation retention (config.Server.EvalGCThreshold) is "-1h", below the documented floor ` +
+				`of 1h (1 hour, Nomad's default when unset); check /etc/nomad.d`, true},
+		{"evaluation retention not a duration", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"forever"}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the running agent reports config.Server.EvalGCThreshold="forever", which is not a duration; check /etc/nomad.d`, true},
+		{"job retention missing", linuxSetupQualifyAgent(`{"EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer is missing config.Server.JobGCThreshold; check /etc/nomad.d`, true},
+		{"evaluation retention missing", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h"}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer is missing config.Server.EvalGCThreshold; check /etc/nomad.d`, true},
+		{"job retention wrong type", linuxSetupQualifyAgent(`{"JobGCThreshold":24,"EvalGCThreshold":""}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer reports config.Server.JobGCThreshold as number 24, not a string duration; check /etc/nomad.d`, true},
+		{"evaluation retention wrong type", linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":1}`), fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer reports config.Server.EvalGCThreshold as number 1, not a string duration; check /etc/nomad.d`, true},
+		{"agent answer not an object", `[]`, fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer is not a JSON object`, true},
+		{"config missing", `{"stats":{"serf":{"encrypted":"true"}}}`, fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer is missing config; check /etc/nomad.d`, true},
+		{"config not an object", `{"config":[],"stats":{"serf":{"encrypted":"true"}}}`, fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer reports config as array [], not an object; check /etc/nomad.d`, true},
+		{"server config missing", `{"config":{"DevMode":false},"stats":{"serf":{"encrypted":"true"}}}`, fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer is missing config.Server; check /etc/nomad.d`, true},
+		{"server config not an object", `{"config":{"DevMode":false,"Server":[]},"stats":{"serf":{"encrypted":"true"}}}`, fakeNomadLoopbackHostNetworks,
+			`nomad: the /v1/agent/self answer reports config.Server as array [], not an object; check /etc/nomad.d`, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			output, err := runLinuxSetupQualifyProgram(t, program, test.agent, test.networks,
@@ -675,7 +740,7 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 // before it inspects any node detail, and ignores nodes that are not ready.
 func TestLinuxSetupQualifyRefusesMoreThanOneReadyNode(t *testing.T) {
 	program := linuxSetupQualifyProgram(t)
-	const encryptedAgent = `{"config":{"DevMode":false},"stats":{"serf":{"encrypted":"true"}}}`
+	const encryptedAgent = `{"config":{"DevMode":false,"Server":{"JobGCThreshold":"24h","EvalGCThreshold":""}},"stats":{"serf":{"encrypted":"true"}}}`
 	const oneReadySummary = "mode=non-dev gossip=encrypted ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000"
 	for _, test := range []struct {
 		name           string

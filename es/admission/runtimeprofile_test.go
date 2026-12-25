@@ -30,6 +30,40 @@ func TestResolveExecutionRuntimeProfileKeepsDefaultWhenAnnotationAbsent(t *testi
 	}
 }
 
+func TestResolveExecutionRuntimeProfileTrimsConfiguredValues(t *testing.T) {
+	cfg := controlPlaneNormalShellProfileExecutionConfig()
+	cfg.BaseImage = "  alpine:3.20\n"
+	cfg.RuntimeProfiles.ControlPlaneNormalShell.Image = "  execution-substrate/control-plane-normal-shell:test "
+	cfg.RuntimeProfiles.ControlPlaneNormalShell.CodexCLIPath = " /usr/local/bin/codex "
+	cfg.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretPath = " proof-secrets/data/codex-runtime-profile "
+	cfg.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretField = " api_key "
+	artifact := preparedArtifact{
+		manifest:      Manifest{ArtifactType: "static-script"},
+		networkAccess: true,
+	}
+	profile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{
+		Invocation: ArtifactInvocation{
+			Annotations: map[string]string{
+				runtimeProfileAnnotationKey: " " + runtimeProfileControlPlaneNormalShell + "\t",
+			},
+		},
+	}, artifact)
+	if err != nil {
+		t.Fatalf("expected padded control-plane profile to resolve, got %+v", err)
+	}
+	if profile.name != runtimeProfileControlPlaneNormalShell || profile.image != "execution-substrate/control-plane-normal-shell:test" ||
+		profile.env["EXEC_CODEX_CLI_PATH"] != "/usr/local/bin/codex" ||
+		profile.env["EXEC_CODEX_CREDENTIAL_SOURCE"] != "workload_vault" ||
+		profile.env["EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH"] != "proof-secrets/data/codex-runtime-profile" ||
+		profile.env["EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD"] != "api_key" || len(profile.env) != 4 {
+		t.Fatalf("expected trimmed control-plane profile metadata, got %+v", profile)
+	}
+	defaultProfile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{}, artifact)
+	if err != nil || defaultProfile.name != runtimeProfileDefaultStaticScript || defaultProfile.image != "alpine:3.20" {
+		t.Fatalf("expected trimmed default profile image, got %+v, %+v", defaultProfile, err)
+	}
+}
+
 func TestRuntimeProfileCompatibilityMatrixKeepsDefaultImplicitAndRejectsNonSelectors(t *testing.T) {
 	artifact := preparedArtifact{
 		manifest: Manifest{

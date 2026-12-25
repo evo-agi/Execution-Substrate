@@ -175,3 +175,258 @@ func TestLoadMapsEveryJSONField(t *testing.T) {
 		t.Fatalf("Load() = %+v, want %+v", cfg, want)
 	}
 }
+
+// Load reports the error of os.Open when the config path does not exist.
+func TestLoadReportsAFailedOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing file", filepath.Join(t.TempDir(), "missing.json")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(tc.path)
+			if err == nil || !strings.HasPrefix(err.Error(), "open config:") {
+				t.Fatalf("Load(%q) = %v, want an error starting with open config:", tc.path, err)
+			}
+			t.Logf("Load refused a missing config: %v", err)
+		})
+	}
+}
+
+// Load reports the error of the first JSON decode: an unknown field, a
+// value of the wrong type, and a document cut off in the middle.
+func TestLoadReportsAFirstDecodeError(t *testing.T) {
+	complete, err := json.Marshal(validJSONConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := validJSONConfig()
+	unknown["extra"] = true
+	unknownJSON, err := json.Marshal(unknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongType := validJSONConfig()
+	wrongType["http"].(map[string]any)["port"] = "8443"
+	wrongTypeJSON, err := json.Marshal(wrongType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		payload   []byte
+		wantPiece string
+	}{
+		{"unknown field", unknownJSON, `unknown field "extra"`},
+		{"wrong type", wrongTypeJSON, "cannot unmarshal string"},
+		{"cut off in the middle", complete[:len(complete)/2], "unexpected EOF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "egs.json")
+			if err := os.WriteFile(path, tc.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.HasPrefix(err.Error(), "decode config:") || !strings.Contains(err.Error(), tc.wantPiece) {
+				t.Fatalf("Load() = %v, want a decode config error naming %q", err, tc.wantPiece)
+			}
+			t.Logf("Load refused the JSON input: %v", err)
+		})
+	}
+}
+
+// Load refuses a second document and a single closing brace after the first
+// document, while white space after it loads the config.
+func TestLoadChecksForDataAfterTheDocument(t *testing.T) {
+	complete, err := json.Marshal(validJSONConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := validTestConfig()
+	want.HTTP.ReadTimeoutSeconds, want.HTTP.WriteTimeoutSeconds, want.HTTP.ShutdownTimeoutSeconds = 11, 22, 33
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr string
+	}{
+		{
+			name:    "second document",
+			payload: append(append([]byte{}, complete...), []byte("{}")...),
+			wantErr: "decode config: trailing data after first JSON document",
+		},
+		{
+			name:    "single closing brace",
+			payload: append(append([]byte{}, complete...), '}'),
+			wantErr: "decode config: trailing data after first JSON document",
+		},
+		{
+			name:    "white space only",
+			payload: append(append([]byte{}, complete...), []byte(" \t\n\r")...),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "egs.json")
+			if err := os.WriteFile(path, tc.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Load(path)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("Load() = %v, want %q", err, tc.wantErr)
+				}
+				t.Logf("Load refused data after the document: %v", err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() with trailing white space = %v, want nil", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Load() with trailing white space = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Load returns the refusal of Validate for a config that decodes and has one
+// invalid setting.
+func TestLoadReturnsTheValidationRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]any)
+		want string
+	}{
+		{
+			name: "empty publication version",
+			edit: func(doc map[string]any) {
+				doc["publication"].(map[string]any)["version"] = ""
+			},
+			want: "publication.version is required",
+		},
+		{
+			name: "zero publication update revision",
+			edit: func(doc map[string]any) {
+				doc["publication"].(map[string]any)["update_revision"] = 0
+			},
+			want: "publication.update_revision must be greater than 0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := validJSONConfig()
+			tc.edit(doc)
+			_, err := Load(writeJSONConfig(t, doc))
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("Load() = %v, want %q", err, tc.want)
+			}
+			t.Logf("Load returned the validation refusal: %v", err)
+		})
+	}
+}
+
+// Validate reports a runtime trust policy with one wrong setting while all
+// its other settings are right.
+func TestValidateRejectsAnInvalidRuntimeTrustSetting(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name string
+		edit func(*contract.RuntimeTrustPolicy)
+		want string
+	}{
+		{
+			name: "empty allowed signer",
+			edit: func(policy *contract.RuntimeTrustPolicy) {
+				policy.SignerPolicy.AllowedSigners = []string{"ags-key-1", " "}
+			},
+			want: "runtime_trust.signer_policy.allowed_signers cannot contain empty values",
+		},
+		{
+			name: "duplicate allowed signer",
+			edit: func(policy *contract.RuntimeTrustPolicy) {
+				policy.SignerPolicy.AllowedSigners = []string{"ags-key-1", "ags-key-1"}
+			},
+			want: "runtime_trust.signer_policy.allowed_signers cannot contain duplicate values",
+		},
+		{
+			name: "duplicate revoked signer",
+			edit: func(policy *contract.RuntimeTrustPolicy) {
+				policy.SignerPolicy.RevokedSigners = []string{"old-key", "old-key"}
+			},
+			want: "runtime_trust.signer_policy.revoked_signers cannot contain duplicate values",
+		},
+		{
+			name: "duplicate revoked artifact",
+			edit: func(policy *contract.RuntimeTrustPolicy) {
+				policy.ArtifactPolicy.RevokedArtifacts = []string{digest, digest}
+			},
+			want: "runtime_trust.artifact_policy.revoked_artifacts cannot contain duplicate values",
+		},
+		{
+			name: "upper-case revoked artifact digest",
+			edit: func(policy *contract.RuntimeTrustPolicy) {
+				policy.ArtifactPolicy.RevokedArtifacts = []string{"sha256:" + strings.Repeat("A", 64)}
+			},
+			want: "runtime_trust.artifact_policy.revoked_artifacts must contain labeled sha256 digests in lower-case hex",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			tc.edit(&cfg.RuntimeTrust)
+			err := cfg.Validate()
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
+			}
+			t.Logf("Validate refused the runtime trust setting: %v", err)
+		})
+	}
+}
+
+// A private key whose seed repeats one byte is refused beside a new public
+// key, which the public key check accepts. A new pair is accepted as control.
+func TestValidateRefusesAKnownPrivateKeyBesideANewPublicKey(t *testing.T) {
+	freshPrivate, freshPublic := testSignerKey()
+	control := validTestConfig()
+	control.Signer.PrivateKeyHex = freshPrivate
+	control.Signer.PublicKeyHex = freshPublic
+	if err := control.Validate(); err != nil {
+		t.Fatalf("control new key pair refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		seedByte string
+		want     string
+	}{
+		{
+			name:     "repeated 0x11 seed",
+			seedByte: "11",
+			want:     "signer.private_key_hex is a known key: its private seed is the byte 0x11 repeated",
+		},
+		{
+			name:     "repeated 0x33 seed",
+			seedByte: "33",
+			want:     "signer.private_key_hex is a known key: its private seed is the byte 0x33 repeated",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Signer.PrivateKeyHex = strings.Repeat(tc.seedByte, ed25519.SeedSize)
+			cfg.Signer.PublicKeyHex = freshPublic
+			err := cfg.Validate()
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
+			}
+			t.Logf("Validate refused the known private key: %v", err)
+		})
+	}
+}
+
+// The refusal of an out-of-range http.port carries the whole bound message.
+func TestValidatePortRefusalMessageIsExact(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.HTTP.Port = 65536
+	err := cfg.Validate()
+	const want = "http.port must be between 0 and 65535"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Validate() = %v, want %q", err, want)
+	}
+	t.Logf("Validate refused port 65536: %v", err)
+}

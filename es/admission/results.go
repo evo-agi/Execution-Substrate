@@ -379,31 +379,6 @@ func (s *Service) retainedNormalizationEvidencePath(locator executionLocator) st
 	return filepath.Join(s.retainedResultRunDir(locator), ownershipNormalizationMarkerName)
 }
 
-func (s *Service) reconcileRetainedResultArtifacts(
-	locator executionLocator,
-	targetOwner executionPlatformStateOwner,
-	stageMarker *ownershipNormalizationMarker,
-	stageMarkerBytes []byte,
-) error {
-	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
-	if err != nil {
-		return err
-	}
-	defer roots.close()
-	if !roots.results.observed() {
-		return fmt.Errorf("execution results root is absent")
-	}
-	resultDirectory, _, err := openOrCreateRetainedResultDirectory(roots, locator.RunID, targetOwner)
-	if err != nil {
-		return err
-	}
-	defer resultDirectory.close()
-	if _, err := resultDirectory.regularFileExists(resultBundleFileName, retainedResultBundleFileMode); err != nil {
-		return err
-	}
-	return resultDirectory.ensureNormalizationEvidence(stageMarker, stageMarkerBytes, ownershipExpectationsForRun(locator.RunID, targetOwner, false))
-}
-
 type retainedResultDirectory struct {
 	root         *qualifiedDirectory
 	rootFD       int

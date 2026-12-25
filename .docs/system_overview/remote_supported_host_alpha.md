@@ -5663,11 +5663,11 @@ The active repo-derived AGS service inputs for that landed step remain:
 `Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS
 preparation write a service's config and the files of its TLS folder only with
 `remote_alpha_write_service_file`
-(`scripts/internal/remote_alpha_service_file.sh`; each of the three carries an
-identical copy, because a helper is staged on its own, and a test keeps the
-copies identical). It writes a new file in the same folder, gives it the
-service's group and mode `0640` before the first byte, and renames it over the
-old one when it is complete and on disk. So:
+(`scripts/internal/remote_alpha_service_file.sh`; each helper that uses it
+carries an identical copy, because a helper is staged on its own, and a test
+keeps the copies identical). It writes a new file in the same folder, gives it
+the service's group and mode `0640` before the first byte, and renames it over
+the old one when it is complete and on disk. So:
 
 - no account but root and the service's group can open the new content at any
   time
@@ -5693,9 +5693,96 @@ it, and a helper stops at the first file that it cannot write. On a later run
 the source of each TLS file is the file itself, which is then written again
 with the same content.
 
-The helpers do not set a umask of their own: the summary folder and the
-systemd drop-in folder that they create must stay readable for the accounts
-that read them.
+The ARS, EGS and AGS hardening helpers write the service's systemd drop-in
+with the same function, for the group `root`, and then give it mode `0644`: it
+holds no secret. systemd takes the service's account from it. So a helper
+restarts the service only when the complete drop-in is in place and on disk
+and systemd has loaded it: after the reload, `systemctl show` must give the
+drop-in's user and group for the service. Another drop-in can override them,
+and `systemctl cat <service>` shows which. When one of these steps fails, the
+helper says that it did not restart the service, and stops; once the cause is
+gone, run it again. A umask that another drop-in gives does not stop it: by
+then the service's files belong to the new account, so the helper restarts the
+service and reports that umask as a failure afterwards.
+
+The Vault service-user migration writes Vault's drop-in in the same way, as a
+new file with mode `0644` that it syncs and renames over the old one, and
+makes the same checks. When it fails before it has restarted Vault, it puts
+the old drop-in back, or leaves none when there was none. So Vault keeps its
+account then, also when something else restarts it.
+
+systemd runs what a drop-in says as root, and it reads several folders for
+them. So all four look at the folder of their own drop-in and at each folder
+from which systemd has loaded one for the service (`systemctl show <service> -p
+DropInPaths`), and at each entry in these folders. They look before they change
+anything of the service, and once more after systemd has loaded the new
+drop-in. When a folder or an entry is a link, belongs to another account than
+root, or can be written by others than root, the tool names it and stops; the
+plan of the Vault migration has it as the blocker `service_dropin`. Read the
+file, and then replace it with a new file of root's, or remove it. A new owner
+and mode for the old file are not enough, because whoever had it open can still
+write to it. For Vault, replace the file and do not remove it: by a drop-in
+that names the Vault user, the migration knows a Vault that ran as that user
+before. The folder of the tool's own drop-in gets mode `0755`, whether it is
+new or not and whatever the caller's umask is.
+
+The helpers do not set a umask of their own: the summary folder that they
+create must stay readable for the accounts that read it. Each of the four
+removes the summary of an earlier run when it starts, so a run that stops early
+leaves none that says it passed.
+
+A service writes files as the account that it runs under, up to the moment it
+ends. So the ARS hardening and the Vault migration hand its files over while it
+is stopped. They start it afterwards, also when they refuse a file or get
+`SIGHUP`, `SIGINT` (Ctrl-C) or `SIGTERM` meanwhile. They do that with
+`systemctl restart`, because systemd passes a restart on to the units that need
+the service, such as one that unseals Vault, and a start not. Before it, they
+let systemd forget the service's earlier starts (`systemctl reset-failed`), so
+its start limit does not keep it stopped. What else ends the tool in that
+moment can leave the service stopped: `SIGKILL`, Ctrl-\, or a host that goes
+down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
+hangs, in any script, when a Ctrl-C comes in the instant in which it starts to
+wait for a command. That is rare; when a tool does not go on after a Ctrl-C,
+end its `bash` process, not `sudo`, with `SIGKILL`, and wait until none of its
+`python3` processes is left. Run the tool again then, and do what it says. The
+ARS hardening finishes the work in that run. The Vault migration can refuse
+first, more than once: with its drop-in in place it takes no file for Vault's
+by itself, and says for each file, or for the storage, how to hand it over.
+Vault stays stopped until an apply passes.
+
+While such a tool has the service stopped, systemd also stops each unit that is
+bound to it (`BindsTo=`, or `StopPropagatedFrom=`) and what needs that unit, and
+starts none of them again. So both tools refuse while a bound unit runs, before
+they change anything and once more after systemd has loaded the drop-in. They
+name the units; the plan of the Vault migration has them as the blocker
+`bound_units`. Stop them, run the tool, and then start them and what stopped
+with them. Any other unit that needs the service sees one restart, as with
+`systemctl restart`, unless it ends by itself when the service does.
+
+A unit that needs the service can end by itself when the service does. Without
+`Restart=` it then stays down: start it after the run. When systemd restarts it
+(`Restart=`), it starts the service with it, and that cancels a stop that still
+runs. So both tools also refuse, at the same two moments, while a unit runs that
+needs the service, itself or through other units, and that systemd restarts less
+than a second after its end (`RestartSec=`; without one, 100 ms). They name the
+units and their delays; the plan of the Vault migration has them as the blocker
+`restarting_units`. Stop them, run the tool, and start them again, or give them
+a longer `RestartSec=`. When the service needs longer to end than such a unit's
+delay, its stop can still be canceled. The tool then restarts the service and
+fails; stop the unit that started it, and run the tool again.
+
+The checks at the end of a run fail for a service that you stopped for it, such
+as ES. Start that service then, and look at its health yourself.
+
+The unit says only which account systemd would use. So after the restart and
+the health checks, each of the four also reads the account of the service's
+main process, and fails when it is not the service's own. `service.user` and
+`service.group` in the summaries of the three helpers are that process's
+account, and the apply summary of the Vault migration has it as
+`post_apply_checks.vault_process`. It is the process's effective user and
+group. A process that keeps root as its real user, or an older one that a unit
+with `KillMode=process` leaves behind, is not seen; no unit in this repository
+does either.
 
 ### How The Hardening Helpers Stop And What They Record
 
@@ -5708,9 +5795,15 @@ then ends with an exit status other than 0, before it restarts the service and
 without writing a summary. What the earlier steps changed stays changed. Every
 step can be repeated, so remove the cause and run the helper again.
 
-A write of the drop-in that fails can leave that file incomplete, and systemd
-may then start the service as root. The helper says so and names the file: run
-the helper again before the service or the host restarts.
+The ARS helper stops ARS for a moment while ARS's state changes hands. A step
+that fails in that time does not keep ARS stopped: the helper starts it again,
+goes on to the checks, and fails at the end.
+
+The unit on disk can be another one than systemd knew before. So once systemd
+has loaded the drop-in, the AGS, ARS and EGS helpers look again for the
+service's program and config in the unit's `ExecStart=`. When one of them is not
+there, or the program has a `+` or `!` before it, the helper does not restart
+the service.
 
 An apply of the ES preparation removes the summary of an earlier run when it
 starts, so that none is left behind when it stops later. The summary stays when
@@ -5726,15 +5819,34 @@ the files themselves:
 - Each owner and mode in `ownership_model` is what was read, never what the
   helper meant to set. A file that could not be read, or that is not there yet
   when the ES preparation only checks, has an empty owner and mode there.
-- `service.user`, `service.group` and `ownership_model.account` (ES
-  preparation: `ownership_model.live_service_posture`) hold the account that
-  systemd gives the service after the restart. They are empty when that cannot
-  be read, and another account than the right one is a failed check.
-- Before the AGS, ARS and EGS helpers read an account, they have systemd load
-  its unit files again, so that a unit file that changed during the restart or
-  the health checks counts too. When systemd cannot load them, that is a failed
-  check. The ES preparation writes no unit file and does not have them loaded:
-  it shows the account from the unit files that systemd has loaded already.
+- `service.user` and `service.group` hold the account of the service's main
+  process, and `ownership_model.account` the account that systemd gives the
+  service at its next start. Each is empty when it cannot be read, and another
+  account than the right one is a failed check.
+- The two can differ: a process keeps what its unit files said when it started,
+  and the next start gets what they say then. So the AGS, ARS and EGS helpers
+  have systemd load its unit files again, and then look at both. A unit file
+  that changed during the restart or the health checks counts, and one that was
+  wrong at the restart and is right again still shows in the process. When
+  systemd cannot load the unit files, or refuses those of a service, that is a
+  failed check.
+- Both must name the service's program and config and, for ARS and EGS, have the
+  umask `0027`. A `+` or `!` before the program in `ExecStart=` is a failed check
+  too, because systemd then starts it as root whatever `User=` says. The service
+  must be active, and `systemctl is-enabled` must say `enabled`, so that it
+  starts with the host.
+- The three helpers check the account of the other services among AGS, ARS, EGS
+  and ES in the same way. One of them that is stopped has no process, and its
+  next start decides. `validation.<service>_service_posture` has the result as
+  `status`, and `faults` names what is wrong.
+- The three helpers do not check other settings of a unit, such as
+  `ExecStartPre=`, and do not see a change to a unit file that comes after this
+  look.
+- The ES preparation writes no unit file and does not have them loaded. It does
+  not look at the process either: `ownership_model.live_service_posture` holds
+  the account from the unit files that systemd has loaded already. It is empty
+  when it cannot be read, and another account than the right one is a failed
+  check.
 - `ownership_model.systemd_dropin` holds the account, and for ARS and EGS the
   umask, that the drop-in file gives. `validation.systemd_dropin` passes only
   when the file is byte for byte what the helper wrote. The ES preparation
@@ -7567,7 +7679,9 @@ Default behavior must stay `check_only` and non-mutating. That preflight must:
 
 - validate the target dedicated Vault service account, typically `vault:vault`
   or a configured equivalent
-- inspect the current Vault service identity without mutating it
+- inspect the current Vault service identity without mutating it: the unit's
+  account and the account of the main process, which stays the old one until
+  Vault restarts
 - inspect the planned Vault systemd drop-in or equivalent unit changes
 - validate the Vault config read path, any local storage path, any log path,
   any audit-device path, and TLS read paths needed by Vault
@@ -7618,22 +7732,37 @@ such as `/etc` or `/var/log`), a log, audit or storage directory that vault can
 only read now and the apply would make writable by it, a storage directory that
 is not Vault's own or inside one, and a directory the plan would give two
 owners. Apply opens every
-path without following links, checks all of them before changing any, changes
-the path owners before it installs the drop-in, takes a config or TLS file's
-directory to `root:<vault group>` before the file, changes only regular files
-with one link, and refuses anything else with a summary that says whether a
-path had already changed. Once the unit already runs as the Vault user, a
-process of that account may have moved or renamed entries in the directories
-it owns, so the plan and the apply also refuse a config or TLS file that vault
-cannot read now, and the apply refuses a storage entry vault does not own,
-instead of opening either up to vault (red-team re-check 06 of PR #49, RC-1).
-While the unit still runs as root, those files are root's by design and the
-apply hands them over.
+path without following links, checks all of them before changing any, takes a
+config or TLS file's directory to `root:<vault group>` before the file, changes
+only regular files with one link, and refuses anything else with a summary
+that says whether a path had already changed. It installs the drop-in, lets
+systemd load it and stops Vault. Then it checks all paths again, changes them,
+and restarts Vault. Once the unit runs as the Vault user, or the drop-in of an
+earlier apply is there, a process of that account may have moved or renamed
+entries in the directories it owns, so the plan and the apply also refuse a
+config or TLS file that vault cannot read now, and the apply refuses a storage
+entry vault does not own, instead of opening either up to vault (red-team
+re-check 06 of PR #49, RC-1). Before that, those files are root's by design
+and the apply hands them over.
+
+`Current invariant`: Vault as the Vault user cannot use a storage file that
+belongs to another account. Such a file can be Vault's own, from a time when it
+ran as root again, or one that somebody put there, and only the operator can
+tell. So when the storage directory has the owner and mode that an apply gives
+it (`0750`), the plan has the blocker `storage_access` for such files, and the
+apply changes nothing. After the restart the apply looks once more, and fails
+when there is one. The messages give the number of the files, the command that
+lists them, and the commands that stop Vault and hand them over; the summary is
+open to every account, and the names of files in the storage can be the names of
+secrets. `scripts/remote_alpha_vault_storage_owner_test.go` holds this.
 
 The apply summary must record changed paths, backups, rollback path,
 post-apply checks, skipped checks, redaction status, and explicit non-claims.
 Required post-apply checks are Vault `/v1/sys/health` or an equivalent local
-health check, ES `/health`, and ES `GET /v1/executions:contract`. Lowest-cost
+health check, ES `/health`, ES `GET /v1/executions:contract`, that Vault's
+main process runs as the dedicated account with umask `0027`
+(`vault_process`), and that every file in a local storage path belongs to that
+account (`vault_storage`). Lowest-cost
 governed execution smoke must run only when the operator supplies the
 documented smoke profile plus command; otherwise the summary must record that
 smoke as `skipped`, not passed.

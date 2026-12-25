@@ -648,7 +648,7 @@ func TestFilesystemAndResourceCustodyDocsContract(t *testing.T) {
 		"reads at most effective-limit-plus-one",
 		"There is no claim marker, cleanup eligibility state, mutation/adoption reopening path",
 		"bounded pre-handoff enumeration above is operation-local completeness validation only",
-		"`openStagingTree` to reopen a retained root read-only",
+		"`openStagingTreeFromQualifiedRoot` to reopen a retained root read-only",
 		"Regular expected children require link count exactly one",
 		"Expected directories require a positive link count",
 		"A post-claim failure preserves its existing primary public error",
@@ -10604,6 +10604,7 @@ func TestRemoteAlphaOperatorP0vDocsOperatorHealthcheckTLSNoninteractiveStatusDes
 	privilege := compactDocSection(t, designRaw, "## 9. Remote Privilege Posture", "## 10. Final Route Schema")
 	finalSchema := compactDocSection(t, designRaw, "## 10. Final Route Schema", "## 11. Failure Mapping")
 	failures := compactDocSection(t, designRaw, "## 11. Failure Mapping", "## 12. Exit Semantics")
+	exitSemantics := compactDocSection(t, designRaw, "## 12. Exit Semantics", "## 13. Consumer And Authority Boundaries")
 	boundaries := compactDocSection(t, designRaw, "## 13. Consumer And Authority Boundaries", "## 14. Validation And Later Gates")
 	remoteRaw := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	p0vSection := compactDocSection(t, remoteRaw, "### P0v Operator Healthcheck TLS Noninteractive Status Implementation", "### Remote Alpha Maintenance Monitor Boundary")
@@ -10694,6 +10695,7 @@ func TestRemoteAlphaOperatorP0vDocsOperatorHealthcheckTLSNoninteractiveStatusDes
 		"JSON constants such as NaN and Infinity rejection",
 		"fixed failure-class vocabulary",
 		"closed enum vocabularies",
+		"that an `ok` answer is taken only when its parts pass and agree with each other",
 		"The runtime distinguishes a valid remote protocol document from a transport failure by the protocol marker and collector digest",
 		"SSH process exit code must agree with `helper_exit_code`",
 	)
@@ -10757,8 +10759,20 @@ func TestRemoteAlphaOperatorP0vDocsOperatorHealthcheckTLSNoninteractiveStatusDes
 		"`identity_mismatch`",
 		"`key_pair_mismatch`",
 		"`local_runtime_failed`",
+		"`result.summary_label` is not `remote_status_passed`",
+		"`not_before` and `not_after` not null with `not_after` not before `not_before`",
+		"`public_fingerprint_sha256`, `file_sha256`, and `public_key_sha256` not null",
+		"`cert_public_key_sha256` not null, equal to `key_public_key_sha256`, and equal to certificate `public_key_sha256`",
+		"`issuer_digest_sha256` equal to certificate `issuer_digest_sha256` (both may be null)",
 		"Unexpected local selector, pipe, spawn, or process-management failure",
 		"Failure classes do not authorize retries, mutation, renewal, profile acceptance, scheduling, or run-control.",
+	)
+	assertContainsAll(t, "Remote Alpha operator P0v exit semantics", exitSemantics,
+		"`certificate.not_before` and `certificate.not_after` are not null",
+		"`certificate.public_fingerprint_sha256`, `certificate.file_sha256`, and `certificate.public_key_sha256` are not null",
+		"`key_pair.cert_public_key_sha256` is not null, equals `key_pair.key_public_key_sha256`, and equals certificate `public_key_sha256`",
+		"`trust_chain.issuer_digest_sha256` equals certificate `issuer_digest_sha256` (both may be null)",
+		"output whose parts contradict its result",
 	)
 	assertContainsAll(t, "Remote Alpha operator P0v boundaries", boundaries,
 		"CP consumes nothing in this tranche.",
@@ -12670,14 +12684,18 @@ func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *
 	assertContainsAll(t, heading, compactDocSection(t, remote, heading, "### Landed ARS De-root Step"),
 		"the AGS, ARS and EGS hardening helpers and the [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at the first step that fails, whether that step reads a setting, reads how ES runs before the ES preparation changes anything, makes the ES preparation's backup, sets an owner or a mode, or writes a file or the systemd drop-in.",
 		"The helper then ends with an exit status other than 0, before it restarts the service and without writing a summary. What the earlier steps changed stays changed. Every step can be repeated, so remove the cause and run the helper again.",
-		"A write of the drop-in that fails can leave that file incomplete, and systemd may then start the service as root. The helper says so and names the file: run the helper again before the service or the host restarts.",
+		"The ARS helper stops ARS for a moment while ARS's state changes hands. A step that fails in that time does not keep ARS stopped: the helper starts it again, goes on to the checks, and fails at the end.",
+		"The unit on disk can be another one than systemd knew before. So once systemd has loaded the drop-in, the AGS, ARS and EGS helpers look again for the service's program and config in the unit's `ExecStart=`. When one of them is not there, or the program has a `+` or `!` before it, the helper does not restart the service.",
 		"An apply of the ES preparation removes the summary of an earlier run when it starts, so that none is left behind when it stops later. The summary stays when the helper stops even earlier, for example because another tool holds the lock or because it refuses the summary folder or the backup folder.",
 		"A file at the summary's path that is not a summary of this helper stays too, and the helper stops there, before it has read or changed ES's config.",
 		"After the restart and the health checks, each helper reads the owner and mode of the service's config, TLS folder and TLS files, and of ARS's state, from the files themselves",
 		"Each owner and mode in `ownership_model` is what was read, never what the helper meant to set. A file that could not be read, or that is not there yet when the ES preparation only checks, has an empty owner and mode there.",
-		"`service.user`, `service.group` and `ownership_model.account` (ES preparation: `ownership_model.live_service_posture`) hold the account that systemd gives the service after the restart. They are empty when that cannot be read, and another account than the right one is a failed check.",
-		"Before the AGS, ARS and EGS helpers read an account, they have systemd load its unit files again, so that a unit file that changed during the restart or the health checks counts too. When systemd cannot load them, that is a failed check.",
-		"The ES preparation writes no unit file and does not have them loaded: it shows the account from the unit files that systemd has loaded already.",
+		"`service.user` and `service.group` hold the account of the service's main process, and `ownership_model.account` the account that systemd gives the service at its next start. Each is empty when it cannot be read, and another account than the right one is a failed check.",
+		"The two can differ: a process keeps what its unit files said when it started, and the next start gets what they say then. So the AGS, ARS and EGS helpers have systemd load its unit files again, and then look at both. A unit file that changed during the restart or the health checks counts, and one that was wrong at the restart and is right again still shows in the process. When systemd cannot load the unit files, or refuses those of a service, that is a failed check.",
+		"Both must name the service's program and config and, for ARS and EGS, have the umask `0027`. A `+` or `!` before the program in `ExecStart=` is a failed check too, because systemd then starts it as root whatever `User=` says. The service must be active, and `systemctl is-enabled` must say `enabled`, so that it starts with the host.",
+		"The three helpers check the account of the other services among AGS, ARS, EGS and ES in the same way. One of them that is stopped has no process, and its next start decides. `validation.<service>_service_posture` has the result as `status`, and `faults` names what is wrong.",
+		"The three helpers do not check other settings of a unit, such as `ExecStartPre=`, and do not see a change to a unit file that comes after this look.",
+		"The ES preparation writes no unit file and does not have them loaded. It does not look at the process either: `ownership_model.live_service_posture` holds the account from the unit files that systemd has loaded already. It is empty when it cannot be read, and another account than the right one is a failed check.",
 		"`ownership_model.systemd_dropin` holds the account, and for ARS and EGS the umask, that the drop-in file gives. `validation.systemd_dropin` passes only when the file is byte for byte what the helper wrote. The ES preparation writes no drop-in.",
 		"`validation.ownership` (ARS: `validation.state_ownership`) compares each file with the owner and mode that it must have.",
 		"`result.ok` is `true`, and `result.status` is not `fail`, only when every check passed, the restart of the service included. A helper whose `result.ok` is `false` exits with status 1. The ES preparation names each failed check in `plan.blockers`.",
@@ -16202,7 +16220,8 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 			"`storage.root_dir` and `storage.index_file` must be absolute and written in normal form, as Python's `os.path.normpath` writes it",
 			"because ARS opens both exactly as written while the mounts it gets use the normal form",
 			"creates a file in every directory under the storage root and finds it again by listing that directory",
-			"The check needs `/bin/sh` with `mktemp`, `flock`, `xargs`, `rm`, `wc`, `tr`, `cat`, `chmod` and `mv` in the image, which the generated image's Alpine BusyBox provides.",
+			"The check needs `/bin/sh` with `mktemp`, `flock`, `xargs`, `rm`, `wc`, `tr`, `cat`, `chmod`, `mv` and `sync` " +
+				"in the image, which the generated image's Alpine BusyBox provides.",
 			"starts no process per directory, because ARS's blob layout `sha256/xx/yy/<digest>` grows to 65,794 directories with the root",
 			"`TestARSStorageCheckScalesToARSFullFanOut` pins that cost by structure, not by time: it counts the processes the check starts at that size",
 			"and requires fewer than one per 32 directories",
