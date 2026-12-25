@@ -190,9 +190,17 @@ func TestStagingCustodyRulesRevalidationRefusesReplacedEqualFileAndHardLink(t *t
 			rulesMust(t, custody.writeFile("payload/file", []byte("held"), stableStageFileMode))
 			leaf := filepath.Join(layout.payloadStageDir, "file")
 			if kind == "same-metadata" {
-				rulesMust(t, os.Remove(leaf))
-				rulesMust(t, os.WriteFile(leaf, []byte("held"), stableStageFileMode))
-				rulesMust(t, os.Chmod(leaf, stableStageFileMode))
+				before, err := os.Lstat(leaf)
+				rulesMust(t, err)
+				replacement := leaf + "-replacement"
+				rulesMust(t, os.WriteFile(replacement, []byte("held"), stableStageFileMode))
+				rulesMust(t, os.Chmod(replacement, stableStageFileMode))
+				rulesMust(t, os.Rename(replacement, leaf))
+				after, err := os.Lstat(leaf)
+				rulesMust(t, err)
+				if os.SameFile(before, after) {
+					t.Fatal("same-metadata replacement is the same file")
+				}
 			} else {
 				rulesMust(t, os.Link(leaf, filepath.Join(filepath.Dir(layout.stageRootDir), "outside-link")))
 			}
@@ -575,6 +583,10 @@ func TestStagingCustodyRulesOperationalParentIdentity(t *testing.T) {
 	groupWrite.Mode = unix.S_IFDIR | 0o770
 	otherWrite := anchor
 	otherWrite.Mode = unix.S_IFDIR | 0o702
+	otherOwner := anchor
+	otherOwner.UID = owner.UID + 1
+	otherGroup := anchor
+	otherGroup.GID = owner.GID + 1
 	for _, test := range []struct {
 		name     string
 		identity custodyIdentity
@@ -584,6 +596,8 @@ func TestStagingCustodyRulesOperationalParentIdentity(t *testing.T) {
 		{"group write", groupWrite, groupWrite, owner},
 		{"other write", otherWrite, otherWrite, owner},
 		{"file type", fileAnchor, fileAnchor, owner},
+		{"other owner", otherOwner, anchor, owner},
+		{"other group", otherGroup, anchor, owner},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if operationalStageParentIdentityMatches(test.identity, test.anchor, test.owner) {
@@ -665,6 +679,67 @@ func TestStagingCustodyRulesOperationalStageMeasurement(t *testing.T) {
 			_, err := measureOperationalStage(custody, material, [32]byte{1}, "run-ffffffffffffffff", [32]byte{2}, [32]byte{3}, true)
 			if !errors.Is(err, errPrivateReplayUnavailable) {
 				t.Fatalf("wrong run measurement = %v, want %v", err, errPrivateReplayUnavailable)
+			}
+		}},
+		{"shared parent change before first qualification refused", func(t *testing.T) {
+			custody, material, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
+			stagingParent := filepath.Dir(stageRoot)
+			info, err := os.Stat(stagingParent)
+			rulesMust(t, err)
+			originalMode := info.Mode().Perm()
+			changedMode := (originalMode &^ 0o022) ^ 0o040
+			calls := 0
+			beforeStagingHandoffValidationForTest = func(*stagingCustody) {
+				calls++
+				if calls == 1 {
+					if chmodErr := os.Chmod(stagingParent, changedMode); chmodErr != nil {
+						t.Error(chmodErr)
+					}
+				}
+				if calls == 2 {
+					if chmodErr := os.Chmod(stagingParent, originalMode); chmodErr != nil {
+						t.Error(chmodErr)
+					}
+				}
+			}
+			t.Cleanup(func() {
+				beforeStagingHandoffValidationForTest = nil
+				if chmodErr := os.Chmod(stagingParent, originalMode); chmodErr != nil {
+					t.Errorf("restore staging parent mode: %v", chmodErr)
+				}
+			})
+			_, err = measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
+			t.Logf("shared parent change before first qualification refusal: %v", err)
+			if !errors.Is(err, errPrivateReplayUnavailable) {
+				t.Fatalf("shared parent change before first qualification = %v, want %v", err, errPrivateReplayUnavailable)
+			}
+		}},
+		{"shared parent change before final qualification refused", func(t *testing.T) {
+			custody, material, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
+			stagingParent := filepath.Dir(stageRoot)
+			info, err := os.Stat(stagingParent)
+			rulesMust(t, err)
+			originalMode := info.Mode().Perm()
+			changedMode := (originalMode &^ 0o022) ^ 0o040
+			calls := 0
+			beforeStagingHandoffValidationForTest = func(*stagingCustody) {
+				calls++
+				if calls == 2 {
+					if chmodErr := os.Chmod(stagingParent, changedMode); chmodErr != nil {
+						t.Error(chmodErr)
+					}
+				}
+			}
+			t.Cleanup(func() {
+				beforeStagingHandoffValidationForTest = nil
+				if chmodErr := os.Chmod(stagingParent, originalMode); chmodErr != nil {
+					t.Errorf("restore staging parent mode: %v", chmodErr)
+				}
+			})
+			_, err = measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
+			t.Logf("shared parent change before final qualification refusal: %v", err)
+			if !errors.Is(err, errPrivateReplayUnavailable) {
+				t.Fatalf("shared parent change before final qualification = %v, want %v", err, errPrivateReplayUnavailable)
 			}
 		}},
 		{"shared parent group write refused", func(t *testing.T) {

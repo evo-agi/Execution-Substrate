@@ -761,7 +761,7 @@ func TestResolvedPlanRulesSubmitPlanAndMaterialCaptureWorkloadTrust(t *testing.T
 	service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef.Digest = vaultDigest
 	service.workloadZoneVaultConfigRef = service.cfg.RuntimeConfig.WorkloadZoneVaultConfigRef
 	systemPath := filepath.Join(physicalTestTempDir(t), "system-ca.pem")
-	systemContent := []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n")
+	systemContent := []byte("-----BEGIN CERTIFICATE-----\nsubmit-plan-unique-system-ca\n-----END CERTIFICATE-----\n")
 	if err := os.WriteFile(systemPath, systemContent, 0o600); err != nil {
 		t.Fatalf("write system CA fixture: %v", err)
 	}
@@ -795,6 +795,9 @@ func TestResolvedPlanRulesSubmitPlanAndMaterialCaptureWorkloadTrust(t *testing.T
 	if len(resolved.material.trust.vaultCACertBytes) == 0 ||
 		len(resolved.material.trust.workloadTLSBundleBytes) == 0 {
 		t.Fatal("resolved material did not capture workload trust bytes")
+	}
+	if !strings.Contains(string(resolved.material.trust.workloadTLSBundleBytes), string(systemContent)) {
+		t.Fatalf("resolved material workload TLS bundle lacks the configured system CA: %q", resolved.material.trust.workloadTLSBundleBytes)
 	}
 }
 
