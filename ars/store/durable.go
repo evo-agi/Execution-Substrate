@@ -647,10 +647,12 @@ var earlierCutShortRecordPattern = regexp.MustCompile(`^\{"boot_id":"([0-9a-f-]{
 // then starts as the new one does and ends as the old one did. When the new
 // one was a mark or a failure, its start names the boot it was written in,
 // and a sync of that boot may have failed. That holds for a failure cut short
-// over the mark of its sync too, since both start alike. A record cut short
-// before its boot ID, or while a mark was being cleared, is not one ARS can
-// date; like any other record it does not know, it stops writes until the
-// operator removes it.
+// over the mark of its sync too, since both start alike. Every record that one
+// ARS process writes starts with the same run ID and boot ID, so one cut short
+// while its mark was being cleared names its boot too. A record cut short
+// before its boot ID, or one of an earlier version cut short while a mark was
+// being cleared, is not one ARS can date; like any other record it does not
+// know, it stops writes until the operator removes it.
 func decodeRuntimeRecord(path string, data []byte) syncFailureMarker {
 	if !json.Valid(data) {
 		if start := cutShortRecordPattern.FindSubmatch(data); start != nil {
