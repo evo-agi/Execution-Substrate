@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,6 +71,36 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 	if _, err := wrongKey.verifyRecord(encoded); err == nil {
 		t.Fatal("different key authenticated an existing record")
 	}
+	var absent *retainedResultAuthenticator
+	if _, err := absent.verifyRecord(encoded); err == nil {
+		t.Fatal("nil verifier authenticated a record")
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*retainedResultRecord)
+	}{
+		{"invalid run identifier", func(record *retainedResultRecord) { record.runID = "not-a-run-id" }},
+		{"length beyond readable size", func(record *retainedResultRecord) { record.length = ^uint64(0) }},
+	} {
+		invalid := record
+		test.change(&invalid)
+		if _, err := auth.verifyRecord(auth.encodeRecord(invalid)); err == nil {
+			t.Fatalf("signed record with %s authenticated", test.name)
+		}
+	}
+	uppercaseMAC := bytes.Clone(encoded)
+	macStart := bytes.LastIndex(uppercaseMAC, []byte("mac=")) + len("mac=")
+	for i := macStart; i < len(uppercaseMAC)-1; i++ {
+		if uppercaseMAC[i] >= 'a' && uppercaseMAC[i] <= 'f' {
+			uppercaseMAC[i] -= 'a' - 'A'
+		}
+	}
+	if bytes.Equal(uppercaseMAC, encoded) {
+		t.Fatal("fixture MAC had no lowercase hex letters")
+	}
+	if _, err := auth.verifyRecord(uppercaseMAC); err == nil {
+		t.Fatal("noncanonical uppercase MAC authenticated a record")
+	}
 	signedPayload := encoded[:bytes.LastIndex(encoded, []byte("mac="))]
 	for _, test := range []struct {
 		name    string
@@ -117,9 +148,34 @@ func TestRetainedResultAuthKeyLoadRejectsUnsafeFiles(t *testing.T) {
 			StoreID: "test_store", KeyID: "test_key", KeyFile: keyPath,
 		},
 	}
+	invalidConfig := cfg
+	invalidConfig.RetainedResultAuth.StoreID = ""
+	if auth, err := loadRetainedResultAuthenticator(invalidConfig); err == nil || auth != nil {
+		t.Fatalf("invalid retained result auth config loaded: auth=%v err=%v", auth != nil, err)
+	}
 	auth, err := loadRetainedResultAuthenticator(cfg)
-	if err != nil || auth == nil || !bytes.Equal(auth.key[:], key) {
-		t.Fatalf("safe synthetic key did not load: auth=%v err=%v", auth != nil, err)
+	if err != nil || auth == nil || !bytes.Equal(auth.key[:], key) || auth.storeID != "test_store" || auth.keyID != "test_key" {
+		t.Fatalf("safe synthetic key did not load or names wrong store/key: auth=%v err=%v", auth != nil, err)
+	}
+	if err := os.Chmod(keyDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	badAuth, err := loadRetainedResultAuthenticator(cfg)
+	if err := os.Chmod(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err == nil || badAuth != nil {
+		t.Fatalf("group-writable key parent directory was accepted: auth=%v err=%v", badAuth != nil, err)
+	}
+	if err := os.Chmod(keyDir, 0o702); err != nil {
+		t.Fatal(err)
+	}
+	badAuth, err = loadRetainedResultAuthenticator(cfg)
+	if err := os.Chmod(keyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err == nil || badAuth != nil {
+		t.Fatalf("world-writable key parent directory was accepted: auth=%v err=%v", badAuth != nil, err)
 	}
 	if err := os.WriteFile(keyPath, bytes.Repeat([]byte{0x44}, 32), 0o600); err != nil {
 		t.Fatal(err)
@@ -150,6 +206,34 @@ func TestRetainedResultAuthKeyLoadRejectsUnsafeFiles(t *testing.T) {
 	}
 	if _, err := loadRetainedResultAuthenticator(cfg); err == nil {
 		t.Fatal("symlinked key was accepted")
+	}
+}
+
+func TestRetainedResultKeyStatRejectsEachUnsafeIdentityAccessAndLength(t *testing.T) {
+	good := unix.Stat_t{Mode: unix.S_IFREG | 0o600, Nlink: 1, Uid: uint32(os.Geteuid()), Gid: uint32(os.Getegid()), Size: sha256.Size}
+	if err := validateRetainedResultKeyStat(good); err != nil {
+		t.Fatalf("safe key stat was rejected: %v", err)
+	}
+	for _, test := range []struct {
+		name    string
+		change  func(*unix.Stat_t)
+		wantErr bool
+	}{
+		{"0400", func(s *unix.Stat_t) { s.Mode = unix.S_IFREG | 0o400 }, false},
+		{"directory", func(s *unix.Stat_t) { s.Mode = unix.S_IFDIR | 0o600 }, true},
+		{"symlink", func(s *unix.Stat_t) { s.Mode = unix.S_IFLNK | 0o600 }, true},
+		{"hard link", func(s *unix.Stat_t) { s.Nlink = 2 }, true},
+		{"owner", func(s *unix.Stat_t) { s.Uid++ }, true},
+		{"short", func(s *unix.Stat_t) { s.Size = sha256.Size - 1 }, true},
+		{"long", func(s *unix.Stat_t) { s.Size = sha256.Size + 1 }, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stat := good
+			test.change(&stat)
+			if err := validateRetainedResultKeyStat(stat); (err != nil) != test.wantErr {
+				t.Fatalf("validateRetainedResultKeyStat = %v, wantErr=%t", err, test.wantErr)
+			}
+		})
 	}
 }
 
@@ -490,4 +574,142 @@ func TestRetainedResultAuthRecordHasNoSecretOrKeyPath(t *testing.T) {
 	if bytes.Contains(data, service.resultAuth.key[:]) || strings.Contains(string(data), service.cfg.Execution.RetainedResultAuth.KeyFile) {
 		t.Fatal("private record contains key material or key path")
 	}
+}
+
+func TestRetainedResultRecordIsBoundToRunIDAndDirectoryIdentities(t *testing.T) {
+	service, locator, _ := newResultTestService(t)
+	writeRetainedResultBundleBytes(t, service, locator, []byte("bound result"))
+	recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+	original, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := service.resultAuth.verifyRecord(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name                string
+		runID               string
+		rootInode, runInode uint64
+	}{
+		{"run id", "run-fedcba9876543210", 0, 0},
+		{"root identity", "", 1, 0},
+		{"run directory identity", "", 0, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			altered := record
+			if test.runID != "" {
+				altered.runID = test.runID
+			}
+			altered.root.Inode += test.rootInode
+			altered.run.Inode += test.runInode
+			if err := os.WriteFile(recordPath, service.resultAuth.encodeRecord(altered), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			withSubmitterJob(t, service)
+			bundle, publicErr := service.Result(testCallerContext(), locator.RunID)
+			if publicErr == nil || publicErr.Status != http.StatusConflict || publicErr.Code != codeResultUnavailable || publicErr.Message == "" || len(bundle.Payload) != 0 {
+				t.Fatalf("altered record served: bundle=%q err=%+v", bundle.Payload, publicErr)
+			}
+		})
+	}
+}
+
+func TestRetainedResultRecordPublicationChecksBoundsAndExistingRecord(t *testing.T) {
+	directory, runPath := newRetainedResultDirectoryFixture(t)
+	recordPath := filepath.Join(runPath, retainedResultRecordFileName)
+	for _, data := range [][]byte{nil, bytes.Repeat([]byte{'x'}, retainedResultRecordMaxBytes+1)} {
+		if err := directory.publishRetainedResultRecord(data); err == nil {
+			t.Fatal("invalid record data was published")
+		}
+		if entries, err := os.ReadDir(runPath); err != nil || len(entries) != 0 {
+			t.Fatalf("invalid record changed result directory: entries=%v err=%v", entries, err)
+		}
+	}
+	data := []byte("existing record bytes\n")
+	if err := os.WriteFile(recordPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := directory.publishRetainedResultRecord(data); err != nil {
+		t.Fatalf("identical existing record rejected: %v", err)
+	}
+	other := []byte("another record bytes\n")
+	if err := os.WriteFile(recordPath, other, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := directory.publishRetainedResultRecord(data); err == nil {
+		t.Fatal("conflicting existing record accepted")
+	}
+	if got, err := os.ReadFile(recordPath); err != nil || !bytes.Equal(got, other) {
+		t.Fatalf("conflicting record changed: %q err=%v", got, err)
+	}
+}
+
+func TestRetainedResultRecordPublicationRevalidatesBeforeEachEffect(t *testing.T) {
+	injected := errors.New("injected revalidation failure")
+	for _, test := range []struct {
+		name        string
+		failAt      int
+		wrongOwner  bool
+		wantTemp    bool
+		emptyAtFail bool
+	}{
+		{"before temporary file", 1, false, false, false},
+		{"after temporary open", 2, true, true, false},
+		{"before write", 3, false, true, true},
+		{"before commit rename", 4, false, true, false},
+		{"chown failure", 0, true, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.failAt == 0 && os.Geteuid() == 0 {
+				t.Skip("chown failure needs an unprivileged owner")
+			}
+			directory, runPath := newRetainedResultDirectoryFixture(t)
+			if test.wrongOwner {
+				directory.owner.UID++
+			}
+			calls := 0
+			var tempContent []byte
+			directory.verifyEffect = func() error {
+				calls++
+				if calls != test.failAt {
+					return nil
+				}
+				if test.emptyAtFail {
+					matches, _ := filepath.Glob(filepath.Join(runPath, ".commit-*"))
+					if len(matches) == 1 {
+						tempContent, _ = os.ReadFile(matches[0])
+					}
+				}
+				return injected
+			}
+			err := directory.publishRetainedResultRecord([]byte("record bytes\n"))
+			if test.failAt == 0 {
+				if err == nil || errors.Is(err, injected) {
+					t.Fatalf("chown failure = %v, want another error", err)
+				}
+			} else if !errors.Is(err, injected) {
+				t.Fatalf("revalidation failure = %v, want injected", err)
+			}
+			matches, _ := filepath.Glob(filepath.Join(runPath, ".commit-*"))
+			_, recordErr := os.Lstat(filepath.Join(runPath, retainedResultRecordFileName))
+			if recordErr == nil || (len(matches) > 0) != test.wantTemp || (test.emptyAtFail && len(tempContent) != 0) {
+				t.Fatalf("failed publication left record=%v temporaries=%d content=%q", recordErr, len(matches), tempContent)
+			}
+		})
+	}
+}
+
+func newRetainedResultDirectoryFixture(t *testing.T) (*retainedResultDirectory, string) {
+	t.Helper()
+	root := physicalTestTempDir(t)
+	owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
+	runID := "run-0123456789abcdef"
+	directory, exists, err := openRetainedResultDirectory(root, runID, owner, true)
+	if err != nil || !exists {
+		t.Fatalf("open retained result directory: exists=%t err=%v", exists, err)
+	}
+	t.Cleanup(func() { _ = directory.close() })
+	return directory, filepath.Join(root, runID)
 }
