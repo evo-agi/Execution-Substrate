@@ -550,6 +550,13 @@ func validatePublishRequest(caller CallerIdentity, req *PublishRequest) (publish
 	if strings.TrimSpace(req.Admission.Derivation.OutputID) == "" {
 		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "admission.derivation.output_id is required"}
 	}
+	if len(req.Admission.Derivation.OutputID) > evidence.MaxOutputIDBytes {
+		message := fmt.Sprintf(
+			"admission.derivation.output_id is longer than %d bytes: publish the artifact with a shorter output_id",
+			evidence.MaxOutputIDBytes,
+		)
+		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: message}
+	}
 	if targetPlatform := strings.TrimSpace(req.Admission.Workload.TargetPlatform); targetPlatform != "" && targetPlatform != "docker" {
 		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "admission.workload.target_platform must be empty or docker"}
 	}
