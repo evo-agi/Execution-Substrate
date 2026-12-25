@@ -1,7 +1,6 @@
 package reliablesubmit
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -348,10 +347,6 @@ func (f durableEffectFacts) clone() durableEffectFacts {
 		provider:       f.provider.clone(),
 		reconciliation: f.reconciliation.clone(),
 	}
-}
-
-func (f durableEffectFacts) validForPhase(tag durablePhaseTag) bool {
-	return f.validForCodecPhase(tag, false)
 }
 
 func (f durableEffectFacts) validForCodecPhase(tag durablePhaseTag, progress bool) bool {
@@ -757,10 +752,6 @@ func bytesToOptionalFactRef(value []byte) (durableFactRef, error) {
 		return durableFactRef{}, nil
 	}
 	return newDurableFactRef(value)
-}
-
-func bytesEqual(left []byte, right []byte) bool {
-	return bytes.Equal(left, right)
 }
 
 func optionalRunRefEqual(left RunRef, right RunRef) bool {

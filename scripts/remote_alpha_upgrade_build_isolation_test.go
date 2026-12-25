@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -405,6 +407,158 @@ func TestAGSAndESUpgradesCheckTheBuildInputsAlike(t *testing.T) {
 		carriers := slices.Sorted(slices.Values(sharedBuildBlockCarriers))
 		if !slices.Equal(named, carriers) {
 			t.Errorf("the block %q names %v as its carriers, want %v", strings.TrimSpace(start), named, carriers)
+		}
+	}
+}
+
+// The service upgrade, the ES upgrade and the ES binary deployment's build
+// read a binary's Go version and build settings. Bad bytes in the version
+// must get the same refusal as bad bytes in the settings, not a traceback.
+func TestAGSAndESUpgradesGoBuildInfoRefusesANonUTF8Version(t *testing.T) {
+	t.Parallel()
+
+	blob := goBinaryWithBuildInfo(string([]byte{0xff})+"go1.26.12",
+		"path\texecution-substrate/cmd/es\nmod\texecution-substrate\t(devel)\t\n")
+	binaryPath := filepath.Join(t.TempDir(), "es")
+	if err := os.WriteFile(binaryPath, blob, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const probe = `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+try:
+    version, main, settings = tool.go_build_info(open(sys.argv[2], "rb").read())
+except tool.Refusal as exc:
+    print(json.dumps({"refusal": str(exc)}))
+except BaseException as exc:
+    print(json.dumps({"error": type(exc).__name__ + ": " + str(exc)}))
+else:
+    print(json.dumps({"accepted": {"version": version, "main": main, "settings": settings}}))
+`
+	for _, program := range sharedBuildBlockCarriers {
+		program := program
+		t.Run(filepath.Base(program), func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command("python3", "-I", "-B", "-c", probe, repoPath(program), binaryPath)
+			cmd.Dir = t.TempDir()
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s: %v\n%s", program, err, output)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(output, &got); err != nil {
+				t.Fatalf("%s printed %q: %v", program, output, err)
+			}
+			refusal, ok := got["refusal"].(string)
+			if !ok || refusal != "the Go build info is not readable" {
+				t.Fatalf("%s answered %v, want the refusal %q", program, got, "the Go build info is not readable")
+			}
+		})
+	}
+}
+
+// blob_problem promises to open nothing but a regular file and to answer
+// "differs from the commit" for anything else, also where the platform
+// refuses to wrap a folder in a file object. No descriptor may stay open.
+func TestScriptsBuildsBlobProblemRefusesNonRegularFilesAndLeavesNoDescriptor(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "folder")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	socketDir, err := os.MkdirTemp("", "blob-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(socketDir); err != nil {
+			t.Errorf("remove socket folder: %v", err)
+		}
+	})
+	socket := filepath.Join(socketDir, "s")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("target\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	const probe = `import errno, importlib.util, json, os, stat, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+real_open = os.open
+opened = []
+def tracked_open(*args, **kwargs):
+    fd = real_open(*args, **kwargs)
+    opened.append(fd)
+    return fd
+os.open = tracked_open
+real_fdopen = os.fdopen
+def tracked_fdopen(fd, *args, **kwargs):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise IsADirectoryError(errno.EISDIR, "Is a directory")
+    return real_fdopen(fd, *args, **kwargs)
+os.fdopen = tracked_fdopen
+result = tool.blob_problem(sys.argv[2], b"100644", "0" * 40)
+left_open = []
+for fd in opened:
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        if exc.errno == errno.EBADF:
+            continue
+    left_open.append(fd)
+print(json.dumps({"result": result, "left_open": left_open}))
+`
+	for _, program := range sharedBuildBlockCarriers {
+		program := program
+		for _, entry := range []struct {
+			name string
+			path string
+		}{
+			{"folder", folder},
+			{"named pipe", fifo},
+			{"socket", socket},
+			{"link", link},
+		} {
+			entry := entry
+			t.Run(filepath.Base(program)+"/"+entry.name, func(t *testing.T) {
+				t.Parallel()
+				cmd := exec.Command("python3", "-I", "-B", "-c", probe, repoPath(program), entry.path)
+				cmd.Dir = t.TempDir()
+				output, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s %s: %v\n%s", program, entry.name, err, output)
+				}
+				var got struct {
+					Result   string `json:"result"`
+					LeftOpen []int  `json:"left_open"`
+				}
+				if err := json.Unmarshal(output, &got); err != nil {
+					t.Fatalf("%s printed %q: %v", program, output, err)
+				}
+				if got.Result != "differs from the commit" || len(got.LeftOpen) != 0 {
+					t.Fatalf("%s %s answered %q leaving descriptors %v open, want %q and none open",
+						program, entry.name, got.Result, got.LeftOpen, "differs from the commit")
+				}
+			})
 		}
 	}
 }

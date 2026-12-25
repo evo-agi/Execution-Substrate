@@ -11,7 +11,7 @@ if [[ -z "${ES_CONFIG:-}" ]]; then
   echo "ES_CONFIG is required" >&2
   exit 1
 fi
-if [[ ! -r "${ES_CONFIG}" ]]; then
+if [[ ! -r "${ES_CONFIG}" || -d "${ES_CONFIG}" ]]; then
   echo "ES_CONFIG must point to a readable file: ${ES_CONFIG}" >&2
   exit 1
 fi

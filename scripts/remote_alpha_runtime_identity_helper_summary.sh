@@ -572,10 +572,16 @@ def write_json(payload):
         return
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     tmp = OUTPUT.with_name(f".{OUTPUT.name}.tmp.{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, OUTPUT)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OUTPUT)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
     os.chmod(OUTPUT, 0o644)
     print(f"wrote {OUTPUT}")
 
