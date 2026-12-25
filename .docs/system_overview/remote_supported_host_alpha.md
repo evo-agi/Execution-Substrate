@@ -6483,9 +6483,10 @@ service-user migration, and they do not claim full ES/runtime de-root.
 
 ## Remote ES Binary Deployment Surface
 
-Remote Supported-Host Alpha may now carry one bounded repo-side operator
-surface for resolving live ES/runtime-helper binary parity against the current
-repo snapshot before any writable-state or service-user mutation is attempted.
+Remote Supported-Host Alpha may now carry one repo-side operator surface that
+replaces the ES binary and its runtime helper on the host with ones built from
+this repository before any writable-state or service-user mutation is
+attempted.
 
 This surface is intentionally limited to:
 
@@ -6494,8 +6495,8 @@ This surface is intentionally limited to:
 - default non-mutating `--check-only` plus explicit `--apply` for any later
   live operator use
 - preserving the accepted ES config/TLS ownership prep bridge
-- preserving the accepted live `es.service` identity for the current host
-  slice without changing `User=`, `Group=`, or `UMask=`
+- preserving the accepted live `es.service` identity on the host without
+  changing `User=`, `Group=`, or `UMask=`
 - preserving ES public contracts, lifecycle semantics, retained-result
   semantics, `authority_handoff`, staging/results ownership, and all current
   bounded runtime compatibility edges
@@ -6503,16 +6504,16 @@ This surface is intentionally limited to:
 
 Historical note:
 
-- the earlier live-host-evidenced binary-parity apply happened before the
-  later bounded service-user migration, so those earlier apply summaries
-  honestly record `root(default)`
-- current post-migration binary refreshes must instead preserve the accepted
-  long-lived `User=es`, `Group=es`, `UMask=0027` posture and must not treat
-  that accepted service identity as drift
-- current post-migration binary refreshes must block any root-like service
-  identity instead of silently preserving it; if operators ever need to return
-  to a root-era service posture, that is a separate rollback/service-user
-  surface rather than a binary-deployment helper mode
+- the earlier live-host-evidenced binary deployment apply happened before the
+  later service-user migration, so those earlier apply summaries honestly
+  record `root(default)`
+- current binary deployments must instead preserve the accepted long-lived
+  `User=es`, `Group=es`, `UMask=0027` posture and must not treat that
+  accepted service identity as drift
+- current binary deployments must block any root-like service identity
+  instead of silently preserving it; if operators ever need to return to a
+  root-era service posture, that is a separate rollback/service-user surface
+  rather than a binary-deployment helper mode
 
 The preferred public repo-side/operator surface is:
 
@@ -6960,11 +6961,11 @@ artifacts:
 - `es-binary-deployment-apply-summary.json` when `--apply` is used
 
 Those local artifacts are deployment evidence and provenance only. They are
-not governed proof. Historical earlier-slice artifacts may preserve the then
-live `root(default)` service identity, while current post-migration artifacts
-must preserve the accepted `User=es`, `Group=es`, `UMask=0027` service
-identity instead of treating it as drift. Those artifacts still do not by
-themselves authorize writable-state or service-user mutation.
+not governed proof. Historical artifacts from earlier deployments may preserve
+the then live `root(default)` service identity, while current deployment
+artifacts must preserve the accepted `User=es`, `Group=es`, `UMask=0027`
+service identity instead of treating it as drift. Those artifacts still do
+not by themselves authorize writable-state or service-user mutation.
 
 ## Historical Remote ES Writable-State Ownership Surface — Retired
 

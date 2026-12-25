@@ -2135,31 +2135,31 @@ keys, JWT-SVIDs, Vault tokens, API keys, private keys, secret payloads, or raw
 retained-result bundles. Its output is not ES `/health`, not submit
 readiness, not runtime-profile readiness, and not a new happy-path proof.
 
-Remote Supported-Host Alpha may now also extend that current bounded hardening
-work with one separate ES binary-parity deployment slice.
+Remote Supported-Host Alpha may now also extend that current hardening work
+with one separate ES binary deployment tool that replaces the ES binary and
+its runtime helper on the host with ones built from this repository.
 
-`Bounded slice rule`: this earlier slice resolved only live ES/runtime-helper
-binary parity against the repo snapshot before the later writable-state and
-service-user steps.
+`Bounded slice rule`: this tool replaces only the live ES binary and its
+runtime helper on the host with ones built from this repository; it does not
+change writable-state or service-user posture.
 
-`Current invariant`: binary-parity refresh must preserve the accepted live
-`es.service` identity for the current host slice and must not change
-`User=`, `Group=`, or `UMask=` while only the binaries at the accepted live
-paths are updated to a repo-built linux/amd64 snapshot.
+`Current invariant`: the ES binary deployment must preserve the accepted live
+`es.service` identity on the host and must not change `User=`, `Group=`, or
+`UMask=` while only the binaries at the accepted live paths are updated to
+ones built from this repository for linux/amd64.
 
-`Historical bounded evidence`: the earlier live-host-evidenced apply for this
-slice happened before the later bounded service-user migration, so those
-earlier apply summaries honestly record `root(default)` at that step. Current
-post-migration reruns must instead preserve the accepted `User=es`,
-`Group=es`, `UMask=0027` posture and must not treat that accepted service
-identity as drift.
+`Historical evidence`: the earlier live-host-evidenced apply of this
+deployment happened before the later service-user migration, so those earlier
+apply summaries honestly record `root(default)` at that time. Current reruns
+must instead preserve the accepted `User=es`, `Group=es`, `UMask=0027` posture
+and must not treat that accepted service identity as drift.
 
 `Current invariant`: this helper no longer accepts a root-like live
 `es.service` identity. If operators ever need to return to a root-era service
 posture, that must happen through a separate rollback/service-user surface
 rather than through binary deployment.
 
-This slice must:
+This deployment must:
 
 - use only the repo-owned linux/amd64 `es` and `es-runtime-support`
   artifacts that the stage step builds unprivileged from commit `HEAD`, in
@@ -2171,15 +2171,15 @@ This slice must:
 - compare those local artifact hashes and sizes to the live host binaries
 - treat a live hash mismatch as `deployment_needed`, not as a host failure by
   itself
-- preserve the accepted live `es.service` identity for the current host slice
-  through the binary refresh
+- preserve the accepted live `es.service` identity on the host through the
+  binary deployment
 - preserve the current AGS, ARS, and EGS service postures
 - preserve the current direct HTTPS/mTLS ES `/health` plus
   `GET /v1/executions:contract` path
 - preserve the current staging/results ownership and service-user posture
 - avoid broader proof reruns
 
-The active repo-derived inputs for this slice remain:
+The active repo-derived inputs for this deployment remain:
 
 - service name `es`
 - binary path `/usr/local/lib/execution-substrate/bin/es`
@@ -2188,7 +2188,7 @@ The active repo-derived inputs for this slice remain:
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - systemd unit path `/etc/systemd/system/es.service`
 
-The preferred repo-side/operator wrapper for that slice is:
+The preferred repo-side/operator wrapper for that deployment is:
 
 - `scripts/remote_alpha_deploy_es_binaries.sh`
 
@@ -2201,7 +2201,7 @@ The repo-side ES binary deployment wrapper must refuse the same six
 built or sent, with the same message and exit status.
 
 When the wrapper stages through `--ssh-target`, it must upload only the
-minimal helper tree and payload files needed by this bounded slice, and it
+minimal helper tree and payload files needed by this deployment, and it
 must preserve the exact relative paths the root-owned install step later
 consumes:
 
@@ -2228,7 +2228,7 @@ The summary schema for this host-local deployment record is:
 
 - `execution-substrate.remote-alpha.es-binary-deployment-summary.v1`
 
-The current host-local non-secret apply summary for that deployment step is:
+The current host-local non-secret apply summary for that deployment is:
 
 - `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`
 
@@ -2253,7 +2253,7 @@ and a boolean `plan.deployment_needed`. Apply may change only:
 
 Apply must install both binaries atomically as `root:root` mode `0755`, create
 a pre-mutation backup, restart `es.service` at most once, preserve the
-accepted live `es.service` identity for the current host slice, and validate
+accepted live `es.service` identity on the host, and validate
 `/health` plus `GET /v1/executions:contract` afterward. After the restart it
 probes `/health` until ES answers it as ready (HTTP 200 with
 `"status": "healthy"` and `"ready": true`), with no try starting more than
@@ -2262,11 +2262,11 @@ in time, or one it can no longer probe, is a blocker. So is an `es.service`
 whose main process does not run the payload's `es`. When both binaries are
 already the payload's, apply installs nothing, makes no backup and restarts
 nothing, but makes the same checks. Historical earlier apply evidence may
-still show `root(default)` because that slice ran before
-service-user migration; current post-migration apply evidence must preserve
-`User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is
-a bounded binary deployment record only; it is not governed proof, not
-writable-state evidence, and not service-user migration evidence.
+still show `root(default)` because that deployment ran before the
+service-user migration; current apply evidence must preserve `User=es`,
+`Group=es`, `UMask=0027` instead of treating it as drift. This is a bounded
+binary deployment record only; it is not governed proof, not writable-state
+evidence, and not service-user migration evidence.
 
 Check-only and apply summaries for the current helper should expose
 `plan.service_identity_matches_current_supported_posture=true` when the live
