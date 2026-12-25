@@ -66,15 +66,15 @@ const vaultResetGuardProgram = `sleep "$1"; until systemctl stop "$2"; do sleep 
 // once" the command fails the first time only. The guard's time is over at that
 // step with "<step> late", where Vault has stopped, and "<step> stopping", where
 // Vault is about to. Vault stops at that step with "<step> down", and was started
-// again with "<step> again" and, where the command fails too, with "<step> again
-// and failure".
+// again, and answers from then on, with "<step> again" and, where the command
+// fails too, with "<step> again and failure".
 const vaultResetEnds = `ends() {
   case "$(cat "$CALLS.ends" 2>/dev/null)" in
     "$1 failure") exit 1 ;;
     "$1 once") [ -e "$CALLS.once" ] || { : >"$CALLS.once"; exit 1; } ;;
     "$1 late") rm "$CALLS.guard" "$CALLS.up" ;;
     "$1 down") rm "$CALLS.up" ;;
-    "$1 again") echo 2 >"$CALLS.up" ;;
+    "$1 again") echo 2 >"$CALLS.up"; rm -f "$CALLS.down" ;;
     "$1 again and failure") echo 2 >"$CALLS.up"; exit 1 ;;
     "$1 stopping") rm "$CALLS.guard"; : >"$CALLS.stopping" ;;
     "$1 all "*)
@@ -179,7 +179,8 @@ case "$*" in
     else echo "$ACTIVE_STATE"; fi ;;
   *--property=Id*) echo "${UNIT_ID-vault.service}" ;;
   *--property=MainPID*) echo 4711 ;;
-  *--property=InvocationID*) [ ! -e "$CALLS.up" ] || echo "start$(cat "$CALLS.up")" ;;
+  # An enabled unit that has stopped keeps the name of its last start.
+  *--property=InvocationID*) [ -n "${NO_INVOCATION-}" ] || echo "start$(cat "$CALLS.up" 2>/dev/null)" ;;
   show*) ;;
   *)
     [ -n "${SUDO_UID-}" ] || { echo "systemctl $* needs sudo"; exit 1; }
@@ -762,25 +763,32 @@ func TestRemoteAlphaResetDisposableVaultGivesTheKeyOnlyToTheVaultThatItChecked(t
 	const (
 		before = "[ERROR] vault.service has stopped or was started again since it was checked, so the key was not asked for; run --unseal-only\n"
 		during = "[ERROR] vault.service has stopped or was started again while the key was asked for, so another process may have the key; look at: systemctl status vault.service\n"
+
+		verified = "[INFO] Vault sealed=false verified.\n"
 	)
 	for mode, question := range map[string]int{"--unseal-only": 1, "--execute-reset": 4} {
-		for _, tc := range []struct{ name, atQuestion, ends, want string }{
-			{"started again once it was looked at", "", "whose again", before},
-			{"stops before", "ends question", "question down", before},
-			{"started again before", "ends question", "question again", before},
-			{"stops during", "", "unseal down", during},
-			{"started again during", "", "unseal again", during},
-			{"started again during an unseal that fails", "", "unseal again and failure", during},
-			{"runs and the unseal fails", "", "unseal failure", ""},
-			{"runs", "", "", "[INFO] Vault sealed=false verified.\n"},
+		for _, tc := range []struct{ name, env, atQuestion, ends, want string }{
+			{"started again once it was looked at", "ACTIVE_STATE=active", "", "whose again", before},
+			{"stops before", "ACTIVE_STATE=active", "ends question", "question down", before},
+			{"started again before", "ACTIVE_STATE=active", "ends question", "question again", before},
+			{"systemd does not name its start", "NO_INVOCATION=1", "", "", before},
+			{"stops during", "ACTIVE_STATE=active", "", "unseal down", during},
+			{"started again during", "ACTIVE_STATE=active", "", "unseal again", during},
+			{"started again during an unseal that fails", "ACTIVE_STATE=active", "", "unseal again and failure", during},
+			{"runs and the unseal fails", "ACTIVE_STATE=active", "", "unseal failure", ""},
+			{"started again before it was looked at", "ACTIVE_STATE=activating", "", "wait again", verified},
+			{"runs", "ACTIVE_STATE=active", "", "", verified},
 		} {
 			t.Run(mode+"/"+strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 				t.Parallel()
 				h := newVaultResetHost(t)
 				h.mark(t, ".ends", tc.ends)
+				if tc.ends == "wait again" {
+					h.mark(t, ".down", "")
+				}
 				h.atQuestion[question-1] = tc.atQuestion
-				output, ok, calls := h.run(t, []string{"ACTIVE_STATE=active"}, mode, "--vault-cacert", h.ca)
-				wantOK, wantAsks := tc.ends == "", tc.want != before
+				output, ok, calls := h.run(t, []string{tc.env}, mode, "--vault-cacert", h.ca)
+				wantOK, wantAsks := tc.want == verified, tc.want != before
 				if asks := strings.Contains(calls, h.checked("operator unseal")); ok != wantOK || asks != wantAsks {
 					t.Fatalf("got ok=%v, asked for the key=%v; want %v, %v\n%s\n%s", ok, asks, wantOK, wantAsks, calls, output)
 				}
