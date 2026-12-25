@@ -362,8 +362,14 @@ def set_host_root(value):
 
 
 def host(path):
-    """A host path, under --host-root when the tests set one."""
+    """A host path, under --host-root when the tests set one. A path already
+    under the test host root is returned as it is, so a test config may name
+    files there that its config checker, which runs outside this process,
+    reads at the same path."""
     if HOST_ROOT == "/":
+        return path
+    root = HOST_ROOT.rstrip("/")
+    if path == root or path.startswith(root + "/"):
         return path
     return os.path.join(HOST_ROOT, path.lstrip("/"))
 
@@ -1574,6 +1580,35 @@ def left_check_folder_problems():
     return problems
 
 
+def checker_config(candidate):
+    """The config bytes the checker judges. Under a test host root, an
+    absolute path that names no file of its own on this machine is a path of
+    the test host, so the checker sees it under HOST_ROOT as the upgrade
+    does; on the host the bytes are unchanged."""
+    if not test_mode():
+        return candidate
+    try:
+        doc = json.loads(candidate)
+    except ValueError:
+        return candidate
+    changed = [False]
+
+    def mapped(value):
+        if isinstance(value, dict):
+            return {key: mapped(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [mapped(child) for child in value]
+        if isinstance(value, str) and value.startswith("/"):
+            root = HOST_ROOT.rstrip("/")
+            if value != root and not value.startswith(root + "/") and not os.path.lexists(value):
+                changed[0] = True
+                return host(value)
+        return value
+
+    result = mapped(doc)
+    return json.dumps(result, indent=2, ensure_ascii=False).encode() + b"\n" if changed[0] else candidate
+
+
 def config_checks(checker_blob, candidate, live_path):
     """The payload's config checker's verdicts on the config apply would
     write and on the live one: {"candidate": (accepted, text), "live":
@@ -1592,11 +1627,18 @@ def config_checks(checker_blob, candidate, live_path):
         checker = os.path.join(new_check_folder(CHECKER_PARENT, gid, folders), SERVICE.checker)
         write_new_file(checker, checker_blob, 0o750, gid)
         config = os.path.join(new_check_folder(CHECK_PARENT, gid, folders), SERVICE.config_name)
-        write_new_file(config, candidate, 0o640, gid)
+        write_new_file(config, checker_config(candidate), 0o640, gid)
         test_point("config-check-written")
         verdicts = {}
         for key, path in (("candidate", config), ("live", host(live_path))):
-            proc = run([checker, path], timeout=30, account=account)
+            env = None
+            if key == "candidate" and SERVICE.runtime_dir:
+                # systemd makes the runtime folder through this upgrade's
+                # drop-in, so the config apply would write may name it before
+                # it is there; the live config is judged as ARS starts. An
+                # older checker ignores this and calls only config.Load.
+                env = dict(CHILD_ENV, ARS_CONFIG_CHECK_RUNTIME_DIR_MADE="1")
+            proc = run([checker, path], timeout=30, account=account, env=env)
             text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
             for folder in folders:
                 text = text.replace(folder, "<check folder>")

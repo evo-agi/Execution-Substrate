@@ -34,10 +34,19 @@ heading, never by line number.
   check program as the account the service runs as, with no other groups,
   and refuse when that account is missing, root or cannot be used. The
   program calls the same `Config.CheckTrustedPaths` as the service at its
-  start, so a folder above a trusted path that another account can change
-  stops the tool before a service is stopped or a file changes; the program
-  only looks and makes no folder or file, and a build whose check program
-  calls only `config.Load` still works.
+  start (for ARS's config that the service upgrade would write, with
+  `storage.runtime_dir` marked made-at-start by the drop-in; the live config
+  and ARS's own start still require the folder), so a folder above a trusted
+  path that another account can change stops the tool before a service is
+  stopped or a file changes. Each tool copies the check program, and the
+  service and ES upgrades also the config it judges, into new root:<service>
+  `0750` folders under `/usr/local/lib/execution-substrate` and `/run` and
+  removes them at once, also when a check fails, times out or a signal stops
+  the tool; the program only looks and makes no folder or file. The ES
+  upgrade's first check leaves out only the Nomad CA file `apply` creates,
+  keeping the folders above it to the rule, and its check after the files are
+  there judges the whole config. A build whose check program calls only
+  `config.Load` still works.
 
 ## Remote Alpha Hardening History and Current Retirement
 

@@ -120,6 +120,7 @@ func TestRemoteAlphaESBinaryDeploymentStopsOnARevokedDigestTheNewESRefuses(t *te
 					if err := os.WriteFile(checkPath, egsConfigCheck, 0o755); err != nil {
 						t.Fatal(err)
 					}
+					rewriteESBinaryDeploymentProvenance(t, fixture)
 				}
 				egsPath := filepath.Join(filepath.Dir(fixture.ConfigPath), "egs.json")
 				if err := os.WriteFile(egsPath, egsJSON(t, tc.revoked), 0o600); err != nil {
