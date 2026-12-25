@@ -16,8 +16,8 @@ type ExecutionRuntime struct {
 	RequiredCapabilities []string `json:"required_capabilities"`
 	// MountTargets lists the paths at which the artifact accepts a caller
 	// mount. An empty or absent list accepts none. It is omitted from the
-	// canonical bytes when empty, so records signed before the field existed
-	// keep their canonical bytes and their seal.
+	// canonical bytes when empty, so records from before the field existed
+	// keep their canonical bytes.
 	MountTargets []string `json:"mount_targets,omitempty"`
 }
 
