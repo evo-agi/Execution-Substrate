@@ -2146,7 +2146,7 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_capture_config_copy "${REMOTE_ALPHA_CONFIG_PATH}" "${source_config_copy_path}" || return 1
 
   remote_alpha_es_config_tls_prep_service_account_meta >"${pre_service_account_meta_path}"
-  service_account_status="$(remote_alpha_es_config_tls_prep_json_field "${pre_service_account_meta_path}" "status" 2>/dev/null || true)"
+  service_account_status="$(remote_alpha_es_config_tls_prep_json_field "${pre_service_account_meta_path}" "status")" || return 1
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" && "${service_account_status}" == "fail" ]]; then
     cat "${pre_service_account_meta_path}" >&2
     return 1

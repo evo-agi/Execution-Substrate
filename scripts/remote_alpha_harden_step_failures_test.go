@@ -1376,23 +1376,40 @@ func TestRemoteAlphaESConfigTLSPrepStopsWhenItCannotReadTheService(t *testing.T)
 	}
 }
 
+// Whether the account fits decides if the run may go on, so the tool stops when
+// it cannot read that.
+func TestRemoteAlphaESConfigTLSPrepStopsWhenItCannotReadTheAccount(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	output, err := host.runWithUnreadable(t, "*/pre-service-account.json")
+	host.requireStopped(t, output, err, nil)
+}
+
 // The exit status follows result.ok, so a summary that cannot be read back is
 // not a pass.
 func TestRemoteAlphaESConfigTLSPrepFailsWhenItCannotReadItsSummary(t *testing.T) {
 	t.Parallel()
 	host := newHardeningToolHost(t, "es")
-	main := host.prefix + "main\n"
-	host.body = strings.TrimSuffix(host.body, main) + `
-eval "original_$(declare -f remote_alpha_es_config_tls_prep_json_field)"
-remote_alpha_es_config_tls_prep_json_field() {
-  [[ "$1" != "${REMOTE_ALPHA_SUMMARY_PATH}" ]] && original_remote_alpha_es_config_tls_prep_json_field "$@"
-}
-` + main
-	output, err := host.run(t)
+	output, err := host.runWithUnreadable(t, host.summary)
 	if err == nil {
 		t.Errorf("the tool passed; output:\n%s", output)
 	}
 	host.requireResult(t, true)
+}
+
+// runWithUnreadable runs the ES preparation, which cannot read any setting of
+// the files that the bash pattern matches.
+// The reads that work do not show up as steps here.
+func (host *hardeningToolHost) runWithUnreadable(t *testing.T, pattern string) (string, error) {
+	t.Helper()
+	main := host.prefix + "main\n"
+	host.body = strings.TrimSuffix(host.body, main) + `
+eval "original_$(declare -f remote_alpha_es_config_tls_prep_json_field)"
+remote_alpha_es_config_tls_prep_json_field() {
+  [[ "$1" != ` + pattern + ` ]] && original_remote_alpha_es_config_tls_prep_json_field "$@"
+}
+` + main
+	return host.run(t)
 }
 
 // A new config that changes more than the TLS paths is a failure of its own.
