@@ -220,9 +220,11 @@ Workstream F slice F1 land.
   `bridge es_host_firewall`, its files under
   `/etc/execution-substrate/host-firewall`, the unit
   `es-host-firewall.service`, the sshd drop-in
-  `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf` and a
-  transient rollback service. It never touches Docker's, ufw's or other rules,
-  other sshd files, Vault, Nomad or ES, and reads no secrets.
+  `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`, a
+  transient rollback service with its records under
+  `/var/lib/es-host-firewall`, and the lock `/run/es-host-firewall.lock`. It
+  never touches Docker's, ufw's or other rules, other sshd files, Vault, Nomad
+  or ES, and reads no secrets.
 - One chain in its own table keeps the box's own connections to Vault on the
   bridge address as their source (an identity snat ahead of Docker's
   masquerade rule), so the Vault role's bridge-subnet limit sees the box as
