@@ -52,6 +52,7 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file. Whoever writes the config chooses the key.",
 	)
 	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## CGS"),
+		"the launcher `scripts/05_start_es.sh` refuses `execution.staging_root_dir`, `execution.results_root_dir` and `execution.spire_workload_api_socket_path` when they have white space around them or hold a colon, a control character, U+FFFD or a lone surrogate, which ES, Python and `docker run -v` could read as different paths",
 		"`key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach (\"Folders that runs reach\"), to an externally provisioned regular file",
 		"exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way;",
 		"failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair (\"Paths a service trusts\")",

@@ -740,6 +740,11 @@ turns into `operator/local`.
   - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path`
   - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field`
 - `execution.staging_root_dir` is a writable host-local staging root
+  - the launcher `scripts/05_start_es.sh` refuses `execution.staging_root_dir`,
+    `execution.results_root_dir` and `execution.spire_workload_api_socket_path`
+    when they have white space around them or hold a colon, a control character,
+    U+FFFD or a lone surrogate, which ES, Python and `docker run -v` could read
+    as different paths
   - the current slice-0 operator path requires that host path to be mounted into the ES container at the exact same absolute path with no translation
   - that same-path requirement is a current deployment constraint of the bounded Nomad/Docker slice, not a client-facing governed-execution contract
   - submit-enabled startup creates missing directory components without
