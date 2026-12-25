@@ -427,8 +427,9 @@ func TestRemoteAlphaResetDisposableVaultAsksForNoKeyWhenVaultDoesNotAnswer(t *te
 
 // Anyone who reaches a Vault that is not initialized can initialize it. So a
 // reset that ends between the start of the new Vault and the end of its init
-// stops Vault again, whatever ended it, even when the operator presses Ctrl-C
-// during that stop.
+// stops Vault again: after a failure, and after one signal, even when the
+// operator presses Ctrl-C during that stop. A lost connection can bring two
+// signals at once, so the page says not to count on the stop then.
 func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *testing.T) {
 	t.Parallel()
 
@@ -561,8 +562,8 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"when Vault runs, ask it for its status before the confirmation of `--execute-reset`, and refuse when no answer comes with that address and CA file.",
 		"When another Vault still answers there once the service has stopped, move nothing and leave the service stopped",
 		"Ask the operator to be ready for the new key and token before the stop, and wait for nobody between the start and the init, because anyone who reaches a Vault that is not initialized can initialize it",
-		"stop the new Vault again when the reset ends before that init has succeeded: no answer, a failed start or init, Ctrl-C, a lost connection",
-		"The helper cannot stop the new Vault when it is killed outright (`kill -9`), or when `sudo` asks for a password and the connection is gone. A new Vault that was stopped starts again with the host when its service is enabled. In all of these cases, run `--execute-reset` again without delay, or keep Vault stopped with `sudo systemctl disable --now vault`.",
+		"stop the new Vault again when the reset ends before that init has succeeded: no answer, a failed start or init, Ctrl-C - pause so the operator",
+		"After a lost connection, do not count on that stop. The helper can end before it has stopped the new Vault. Where `sudo` needs a password, the helper cannot stop it at all: after a lost connection `sudo` asks for the password again, even when it was given shortly before. The helper also cannot stop it when it is killed outright (`kill -9`). A new Vault that was stopped starts again with the host when its service is enabled. In all of these cases, run `--execute-reset` again without delay, or keep Vault stopped with `sudo systemctl disable --now vault`.",
 		"The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the helper refuses there, the operator runs it on the host with the option that its message names:",
 		"keep the copy in the operator's own home, where nobody else can replace it:",
 		"sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>",
