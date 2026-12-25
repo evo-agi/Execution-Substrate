@@ -1669,20 +1669,21 @@ echo active >%q/timer
 state=%q
 echo "systemctl $*" >>%q
 if [[ "$1" == "${FAKE_SYSTEMCTL_SILENT_FROM:-}" && ! -e "$state/was-silent" ]]; then touch "$state/was-silent"; echo "$FAKE_SYSTEMCTL_SILENT_SECONDS" >"$state/silent"; fi
-if [[ "$(cat "$state/silent" 2>/dev/null)" -gt 0 ]]; then exit 1; fi
+no_answer() { echo "Failed to connect to system scope bus via local transport: Connection refused" >&2; exit 1; }
+if [[ "$(cat "$state/silent" 2>/dev/null)" -gt 0 ]]; then no_answer; fi
 rollback=$(cat "$state/timer" 2>/dev/null || echo inactive)
 case "$1" in
   show)
     case "$*" in
       # An empty second line: systemd has no job for the service.
       "show -p ActiveState,Job --value es-host-firewall-rollback.service") echo "$rollback"; echo ;;
-      "show -p ActiveState --value ssh.service") [[ -z "${FAKE_SYSTEMCTL_SSHD_NO_ANSWER:-}" ]] || exit 1
+      "show -p ActiveState --value ssh.service") [[ -z "${FAKE_SYSTEMCTL_SSHD_NO_ANSWER:-}" ]] || no_answer
         if [[ "${FAKE_SYSTEMCTL_SSHD_STATE:-active}" == activating && -e "$state/slept" ]]; then echo active; else echo "${FAKE_SYSTEMCTL_SSHD_STATE:-active}"; fi ;;
       *) exit 1 ;;
     esac ;;
   stop)
     [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" || "$2" != es-host-firewall-rollback.service ]] && exit 1
-    [[ -e "$state/stopped" ]] || { touch "$state/stopped"; [[ -z "${FAKE_SYSTEMCTL_SILENT_FROM_STOP:-}" ]] || { echo "$FAKE_SYSTEMCTL_SILENT_FROM_STOP" >"$state/silent"; exit 1; }; echo "${FAKE_SYSTEMCTL_SILENT_AFTER_STOP:-0}" >"$state/silent"; }
+    [[ -e "$state/stopped" ]] || { touch "$state/stopped"; [[ -z "${FAKE_SYSTEMCTL_SILENT_FROM_STOP:-}" ]] || { echo "$FAKE_SYSTEMCTL_SILENT_FROM_STOP" >"$state/silent"; no_answer; }; echo "${FAKE_SYSTEMCTL_SILENT_AFTER_STOP:-0}" >"$state/silent"; }
     [[ "$rollback" != inactive ]] || { echo "Failed to stop $2: Unit $2 not loaded." >&2; exit 5; }
     echo inactive >"$state/timer" ;;
   reset-failed) [[ "$rollback" == failed ]] || { echo "Failed to reset failed state of unit $2: Unit $2 not loaded." >&2; exit 1; } ;;
@@ -3088,6 +3089,38 @@ func TestRemoteAlphaHostFirewallApplyConfirmAndRollbackRunOneAtATime(t *testing.
 	}
 	if stdout, stderr, code := runHostFirewall(t, env, "--confirm"); code != 0 {
 		t.Fatalf("confirm after the other run has ended: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+}
+
+// --apply names a command that is missing, and fails before it changes anything.
+func TestRemoteAlphaHostFirewallApplyNeedsItsCommands(t *testing.T) {
+	t.Parallel()
+	needed := []string{"nft", "ip", "ss", "systemctl", "systemd-run", "python3", "sha256sum", "install", "sshd", "sync", "sleep"}
+	dirname, err := exec.LookPath("dirname")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, missing := range needed {
+		t.Run(missing, func(t *testing.T) {
+			t.Parallel()
+			bin, called := t.TempDir(), filepath.Join(t.TempDir(), "called")
+			if err := os.Symlink(dirname, filepath.Join(bin, "dirname")); err != nil {
+				t.Fatal(err)
+			}
+			writeExecutable(t, bin, "id", "#!/bin/sh\necho 0\n")
+			for _, name := range needed {
+				if name != missing {
+					writeExecutable(t, bin, name, fmt.Sprintf("#!/bin/sh\necho %s >>%q\n", name, called))
+				}
+			}
+			stdout, stderr, code := runHostFirewall(t, append(hostFirewallBaseEnv(t, ""), "PATH="+bin), "--apply")
+			if want := "error: " + missing + " is required\n"; code != 1 || stderr != want || stdout != "" {
+				t.Fatalf("apply without %s: exit %d\n%s\n%s\nwant %s", missing, code, stdout, stderr, want)
+			}
+			if _, err := os.Stat(called); !os.IsNotExist(err) {
+				t.Fatalf("apply without %s has run %s", missing, readIfExists(called))
+			}
+		})
 	}
 }
 
