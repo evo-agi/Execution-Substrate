@@ -120,9 +120,12 @@ def wait_for_release(marker_env, release_env):
     with open(marker, "w", encoding="utf-8") as handle:
         handle.write("request waiting\n")
     release = os.environ.get(release_env)
-    deadline = time.time() + 50
-    while (not release or not os.path.exists(release)) and time.time() < deadline:
+    deadline = time.monotonic() + 110
+    while (not release or not os.path.exists(release)) and time.monotonic() < deadline:
         time.sleep(0.02)
+    if not release or not os.path.exists(release):
+        sys.stderr.write("stand-in curl timed out waiting for its release file\n")
+        raise SystemExit(1)
 
 if path == "/v1/artifacts:publish":
     wait_for_release("STUB_PUBLISH_WAIT_MARKER", "STUB_PUBLISH_WAIT_RELEASE")

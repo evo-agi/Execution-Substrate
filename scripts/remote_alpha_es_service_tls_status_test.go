@@ -839,6 +839,16 @@ func TestRemoteAlphaESServiceTLSStatusReaderDocumentAcceptance(t *testing.T) {
 	})
 }
 
+// remoteAlphaESTLSStatusReason is the reason the status reader refused a
+// record, without the exit status that the stand-in prefix adds.
+func remoteAlphaESTLSStatusReason(err error) string {
+	reason := strings.TrimSpace(err.Error())
+	if _, after, ok := strings.Cut(reason, "exit status 1: "); ok {
+		return strings.TrimSpace(after)
+	}
+	return reason
+}
+
 func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 	ars := setupRemoteAlphaESServiceTLSFixture(t, false)
 	egs := setupRemoteAlphaESGovernanceTLSFixture(t, false)
@@ -1125,8 +1135,8 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			record := copyRemoteAlphaESTLSRecord(t, arsPass)
 			tc.mutate(record)
 			err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", ars.root)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("shape refusal = %v, want %s", err, tc.want)
+			if err == nil || remoteAlphaESTLSStatusReason(err) != tc.want {
+				t.Fatalf("shape refusal = %v, want %s", remoteAlphaESTLSStatusReason(err), tc.want)
 			}
 		})
 	}
@@ -1172,7 +1182,9 @@ import os, sys, time
 mode=sys.argv[1]
 if mode in ("timeout", "signal"):
     open(sys.argv[2], "w").write(str(os.getpid()))
-    time.sleep(10)
+    time.sleep(110)
+    print("fake openssl timed out", file=sys.stderr)
+    sys.exit(1)
 elif mode == "stdout": sys.stdout.buffer.write(b"x"*70000)
 elif mode == "stderr": sys.stderr.buffer.write(b"x"*9000)
 elif mode == "stdout_limit": sys.stdout.buffer.write(b"x"*65536)
@@ -2048,7 +2060,7 @@ spec=importlib.util.spec_from_file_location("status_setup",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `root=pathlib.Path(root)
 child=root/"fixture-openssl"
-child.write_text('#!/usr/bin/python3\nimport time\ntime.sleep(10)\n')
+child.write_text('#!/usr/bin/python3\nimport sys,time\ntime.sleep(110)\nsys.stderr.write("fake openssl timed out\\n")\nsys.exit(1)\n')
 child.chmod(0o700)
 module.OPENSSL=str(child);module.CHILD_GRACE=0.5
 canonical=root/"es-service-tls-status-summary.json";canonical.write_bytes(b"old_generation\n")
@@ -4244,8 +4256,8 @@ canonical.write_bytes(b"previous generation\n")
 child.write_text("#!/usr/bin/python3\nimport os,signal,sys,time\n"
                  "def close_std():\n    for fd in (0,1,2):\n        try:os.close(fd)\n        except OSError:pass\n"
                  "if os.fork()==0:\n    pid=os.fork()\n    if pid==0:\n"
-                 "        signal.signal(signal.SIGTERM,signal.SIG_IGN);close_std();time.sleep(3);os._exit(0)\n"
-                 "    os.setpgid(0,0);hold=os.open(sys.argv[1]+'.release',os.O_RDONLY|os.O_NONBLOCK);os.set_blocking(hold,True)\n"
+                 "        signal.signal(signal.SIGTERM,signal.SIG_IGN);close_std();time.sleep(110);os._exit(1)\n"
+                 "    os.setpgid(0,0);signal.signal(signal.SIGALRM,lambda *_args:os._exit(1));signal.alarm(118);hold=os.open(sys.argv[1]+'.release',os.O_RDONLY|os.O_NONBLOCK);os.set_blocking(hold,True)\n"
                  "    open(sys.argv[1],'w').write(str(pid));close_std()\n"
                  "    try:os.read(hold,1)\n    except OSError:pass\n"
                  "    try:os.waitpid(pid,0)\n    except OSError:pass\n"
@@ -4256,7 +4268,7 @@ child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=60.0;module.CH
 module.validate_process_capability=lambda: None
 module.PROCESS_CAPABILITY_READY=True
 real_popen=module.subprocess.Popen;real_killpg=os.killpg;real_listdir=os.listdir
-unrelated=real_popen([sys.executable,"-I","-B","-c","import time;time.sleep(3)"],start_new_session=True)
+unrelated=real_popen([sys.executable,"-I","-B","-c","import sys,time;time.sleep(110);sys.exit(1)"],start_new_session=True)
 spawned=[];signaled=[];pins={};post_reap=[False];gate=threading.Event();transient=[False];identity_reads=[0];poll_faults=[0]
 stage=[0];looks=[0];waiting=[False];early=[False];kept=[None];released=[False];seen=threading.Event();release_lock=threading.Lock()
 release_path=str(pidfile)+".release";os.mkfifo(release_path,0o600)
@@ -4695,7 +4707,7 @@ spec=importlib.util.spec_from_file_location("status_signaling",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `root=pathlib.Path(root);child=root/"sleep-openssl";canonical=root/"canonical.json"
 canonical.write_bytes(b"old generation\n")
-child.write_text('#!/usr/bin/python3\nimport signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(10)\n')
+child.write_text('#!/usr/bin/python3\nimport signal,sys,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(110)\nsys.stderr.write("fake openssl timed out\\n")\nsys.exit(1)\n')
 child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=0.2;module.CHILD_GRACE=0.2
 spawned=[];original_popen=module.subprocess.Popen;original_killpg=module.os.killpg
 post_reap_signal=[False]
@@ -4790,8 +4802,8 @@ if pid==0:
     for fd in (0,1,2):
         try: os.close(fd)
         except OSError: pass
-    time.sleep(2)
-    os._exit(0)
+    time.sleep(110)
+    os._exit(1)
 open(sys.argv[1],"w").write(str(pid))
 ''')
 # The fixed child ends by itself; Python's start alone can exceed a short

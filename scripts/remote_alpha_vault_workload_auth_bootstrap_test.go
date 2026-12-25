@@ -102,7 +102,9 @@ func runRemoteAlphaBootstrapHelperWithPTYInputOnAnyHost(t *testing.T, env []stri
 import os
 import pty
 import select
+import signal
 import sys
+import time
 
 repo_root = os.environ["ES_REPO_ROOT"]
 input_data = os.environ.pop("ES_PTY_INPUT").encode()
@@ -118,33 +120,42 @@ sent = 0
 buffer = b""
 child_done = False
 status = 0
-while True:
-    ready, _, _ = select.select([master_fd], [], [], 0.1)
-    if ready:
-        try:
-            data = os.read(master_fd, 4096)
-        except OSError:
+deadline = time.monotonic() + 110
+try:
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("bounded pty bootstrap fixture timed out")
+        ready, _, _ = select.select([master_fd], [], [], 0.1)
+        if ready:
+            try:
+                data = os.read(master_fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            buffer += data
+        if sent == 0 and (b"Vault bootstrap authority token" in buffer or b"Vault unseal key" in buffer) and len(input_lines) > 0:
+            os.write(master_fd, input_lines[0])
+            sent = 1
+        if sent == 1 and b"Proof secret value" in buffer and len(input_lines) > 1:
+            os.write(master_fd, input_lines[1])
+            sent = 2
+        if not child_done:
+            done_pid, wait_status = os.waitpid(pid, os.WNOHANG)
+            if done_pid == pid:
+                child_done = True
+                status = wait_status
+        if child_done and not ready:
             break
-        if not data:
-            break
-        chunks.append(data)
-        buffer += data
-    if sent == 0 and (b"Vault bootstrap authority token" in buffer or b"Vault unseal key" in buffer) and len(input_lines) > 0:
-        os.write(master_fd, input_lines[0])
-        sent = 1
-    if sent == 1 and b"Proof secret value" in buffer and len(input_lines) > 1:
-        os.write(master_fd, input_lines[1])
-        sent = 2
+finally:
     if not child_done:
-        done_pid, wait_status = os.waitpid(pid, os.WNOHANG)
-        if done_pid == pid:
-            child_done = True
-            status = wait_status
-    if child_done and not ready:
-        break
-os.close(master_fd)
-if not child_done:
-    _, status = os.waitpid(pid, 0)
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        _, status = os.waitpid(pid, 0)
+    os.close(master_fd)
 sys.stdout.buffer.write(b"".join(chunks))
 if os.WIFEXITED(status):
     sys.exit(os.WEXITSTATUS(status))

@@ -201,25 +201,43 @@ func runRemoteAlphaOperatorWithPTYPath(t *testing.T, scriptPath string, env []st
 	python := `
 import os
 import pty
+import select
+import signal
 import subprocess
 import sys
+import time
 
 repo_root = os.environ["ES_REPO_ROOT"]
 cmd = sys.argv[1:]
 master_fd, slave_fd = pty.openpty()
-proc = subprocess.Popen(cmd, cwd=repo_root, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd)
+proc = subprocess.Popen(cmd, cwd=repo_root, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                        start_new_session=True)
 os.close(slave_fd)
 chunks = []
-while True:
-    try:
-        data = os.read(master_fd, 4096)
-    except OSError:
-        break
-    if not data:
-        break
-    chunks.append(data)
-os.close(master_fd)
-status = proc.wait()
+deadline = time.monotonic() + 110
+try:
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("bounded pty fixture timed out")
+        ready, _, _ = select.select([master_fd], [], [], 0.2)
+        if not ready:
+            continue
+        try:
+            data = os.read(master_fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    status = proc.wait(timeout=110)
+finally:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+    os.close(master_fd)
 sys.stdout.buffer.write(b"".join(chunks))
 sys.exit(status)
 `

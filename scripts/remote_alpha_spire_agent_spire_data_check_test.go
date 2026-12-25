@@ -40,7 +40,9 @@ with open(os.path.join(ROOT, "view.log"), "a") as log:
     log.write(json.dumps({"op": op, "args": sys.argv[1:2]}) + "\n")
 canned = os.path.join(ROOT, "view-reply-" + op)
 if os.path.exists(canned + ".sleep"):
-    time.sleep(60)
+    time.sleep(110)
+    sys.stderr.write("stand-in SPIRE data check view timed out\n")
+    sys.exit(1)
 if os.path.exists(canned):
     sys.stdout.buffer.write(open(canned, "rb").read())
     sys.stdout.flush()

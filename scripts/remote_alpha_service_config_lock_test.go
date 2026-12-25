@@ -458,6 +458,8 @@ func serviceConfigLockShell(t *testing.T, body string, args ...string) *exec.Cmd
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-c", "set -euo pipefail\numask 022\nsource " + repoPath(serviceConfigLockDefinitionPath) + "\n" + body, "lock-test"}, args...)...)
 	cmd.Dir = t.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	return cmd
 }

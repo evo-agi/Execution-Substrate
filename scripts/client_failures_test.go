@@ -1344,16 +1344,19 @@ func installWaitingMktemp(t *testing.T, ws clientStubWorkspace) {
 		"        trap 'exit 143' TERM\n" +
 		"        trap 'trap - HUP; kill -HUP 0; exit 129' HUP\n" +
 		"        printf '%s\\n' \"${out}\" > \"${STUB_MKTEMP_WAIT_MARKER}\"\n" +
+		"        deadline=$(( $(date +%s) + 110 ))\n" +
 		"        if [ -n \"${STUB_MKTEMP_RELEASE:-}\" ]; then\n" +
-		"          i=0\n" +
-		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ] && [ \"${i}\" -lt 1000 ]; do sleep 0.05; i=$((i + 1)); done\n" +
+		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
+		"          if [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; then\n" +
+		"            printf 'stand-in mktemp timed out waiting for its release file\\n' >&2\n" +
+		"            exit 1\n" +
+		"          fi\n" +
 		"          printf '%s\\n' \"${out}\"\n" +
 		"          exit 0\n" +
 		"        fi\n" +
-		"        i=0\n" +
-		"        while [ \"${i}\" -lt 50 ]; do sleep 1; i=$((i + 1)); done\n" +
-		"        printf '%s\\n' \"${out}\"\n" +
-		"        exit 0\n" +
+		"        while [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 1; done\n" +
+		"        printf 'stand-in mktemp timed out\\n' >&2\n" +
+		"        exit 1\n" +
 		"      fi\n" +
 		"      ;;\n" +
 		"  esac\n" +
@@ -1377,8 +1380,12 @@ func installWaitingRm(t *testing.T, ws clientStubWorkspace) {
 	script := "#!/bin/sh\n" +
 		"if [ -n \"${STUB_RM_ARMED:-}\" ] && [ -e \"${STUB_RM_ARMED}\" ] && [ -n \"${STUB_RM_WAIT_MARKER:-}\" ] && [ ! -e \"${STUB_RM_WAIT_MARKER}\" ]; then\n" +
 		"  : > \"${STUB_RM_WAIT_MARKER}\"\n" +
-		"  i=0\n" +
-		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ] && [ \"${i}\" -lt 1000 ]; do sleep 0.05; i=$((i + 1)); done\n" +
+		"  deadline=$(( $(date +%s) + 110 ))\n" +
+		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
+		"  if [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ]; then\n" +
+		"    printf 'stand-in rm timed out waiting for its release file\\n' >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
 		"fi\n" +
 		"exec \"" + real + "\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(ws.bin, "rm"), []byte(script), 0o700); err != nil {
@@ -2356,8 +2363,12 @@ func pauseBeforeScriptCommand(t *testing.T, ws clientStubWorkspace, prefix strin
 pause_before_command() {
   if [[ "$1" == "${STUB_PAUSE_BEFORE}"* && ! -e %[1]q ]]; then
     : > %[1]q
-    local start=$SECONDS
-    while [ ! -e %[2]q ] && [ $((SECONDS - start)) -lt 50 ]; do sleep 0.05; done
+    start=$SECONDS
+    while [ ! -e %[2]q ] && (( SECONDS - start < 110 )); do sleep 0.05; done
+    if [ ! -e %[2]q ]; then
+      printf 'stand-in bash pause timed out waiting for its release file\n' >&2
+      exit 1
+    fi
   fi
   return 0
 }

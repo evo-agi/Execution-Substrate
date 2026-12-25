@@ -1237,6 +1237,7 @@ type runtimeSecurityBoundaryFakeHost struct {
 	binDir      string
 	spireSocket string
 	target      string
+	realPython  string
 	pythonPath  string
 	sedPath     string
 	mktempPath  string
@@ -1264,6 +1265,7 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 		binDir:      filepath.Join(root, "bin"),
 		spireSocket: newRuntimeSecuritySpireFixture(t).socketPath,
 		target:      target,
+		realPython:  pythonPath,
 		pythonPath:  target,
 		sedPath:     sedPath,
 		mktempPath:  mktempPath,
@@ -2313,8 +2315,20 @@ const runtimeSecurityBoundaryWaitingUname = `#!/bin/sh
 case "$1" in
   -a)
     printf 'running\n' > "${STANDIN_READY}"
-    read -r _ < "${STANDIN_FIFO}"
-    echo "Linux m75q-test 6.17.0-14-generic x86_64 GNU/Linux"
+    exec "__REAL_PYTHON__" -I -B - "$@" <<'PY'
+import os, signal, sys
+def timed_out(_signum, _frame):
+    sys.stderr.write("stand-in uname timed out waiting for its pipe\n")
+    os._exit(1)
+signal.signal(signal.SIGALRM, timed_out)
+signal.alarm(110)
+fd = os.open(os.environ["STANDIN_FIFO"], os.O_RDONLY)
+try:
+    os.read(fd, 4096)
+finally:
+    os.close(fd)
+print("Linux m75q-test 6.17.0-14-generic x86_64 GNU/Linux")
+PY
     exit 0
     ;;
   -r)
@@ -2329,7 +2343,12 @@ const runtimeSecurityBoundaryBlockingUname = `#!/bin/sh
 case "$1" in
   -a)
     printf 'running\n' > "${STANDIN_READY}"
-    exec sleep 300
+    exec "__REAL_PYTHON__" -I -B -c '
+import sys, time
+time.sleep(110)
+sys.stderr.write("stand-in uname timed out\n")
+sys.exit(1)
+'
     ;;
   -r)
     echo "6.17.0-14-generic"
@@ -2344,7 +2363,7 @@ func installRuntimeSecurityBoundaryStandInUname(t *testing.T, host runtimeSecuri
 	if err := os.Remove(filepath.Join(host.binDir, "uname")); err != nil {
 		t.Fatalf("remove fake uname: %v", err)
 	}
-	writeExecutable(t, host.binDir, "uname", script)
+	writeExecutable(t, host.binDir, "uname", strings.ReplaceAll(script, "__REAL_PYTHON__", host.realPython))
 }
 
 func releaseRuntimeSecurityBoundaryFIFO(t *testing.T, fifoPath string) {
@@ -2814,6 +2833,45 @@ func TestRemoteAlphaRuntimeSecurityBoundarySummaryPathRefusedBeforeWork(t *testi
 			stderr,
 			"remote alpha summary path: ",
 			summaryPath,
+			"is a symbolic link",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, filepath.Join(victim, "keep"), "keep\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, victim, "keep")
+		target, err := os.Readlink(summaryPath)
+		if err != nil || target != victim {
+			t.Fatalf("summary link target = %q err=%v, want %q", target, err, victim)
+		}
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+	})
+	t.Run("path is a link to a folder with a trailing slash", func(t *testing.T) {
+		t.Parallel()
+		base := remoteAlphaOutputDirTempDir(t)
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		victim := filepath.Join(base, "victim-dir")
+		if err := os.Mkdir(victim, 0o755); err != nil {
+			t.Fatalf("mkdir victim: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(victim, "keep"), []byte("keep\n"), 0o600); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.Symlink(victim, summaryPath); err != nil {
+			t.Fatalf("symlink summary path: %v", err)
+		}
+		withSlash := summaryPath + "/"
+		stdout, stderr, code := run(t, withSlash)
+		if code != 1 {
+			t.Fatalf("refusal code=%d stderr=%q, want exit 1", code, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"remote alpha summary path: ",
+			withSlash,
 			"is a symbolic link",
 		)
 		requireRuntimeSecurityBoundaryRegularFile(t, filepath.Join(victim, "keep"), "keep\n", 0o600)

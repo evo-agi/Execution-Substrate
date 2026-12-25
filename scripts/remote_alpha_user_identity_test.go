@@ -504,6 +504,9 @@ func (b *userIdentityBox) runDriverContext(ctx context.Context, python string, l
 		}
 		run.code = exitErr.ExitCode()
 	}
+	if ctx != nil && ctx.Err() != nil {
+		b.t.Fatalf("run %v exceeded %s: %v\n%s", args, limit, ctx.Err(), run)
+	}
 	if strings.Contains(run.stdout+run.stderr, "PRIVATE KEY") {
 		b.t.Fatalf("helper output carries private key text:\n%s", run)
 	}
@@ -2882,7 +2885,8 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 			t.Fatal("the shell the runbook's command opens does not hold the lock")
 		}
 		pidFile := filepath.Join(filepath.Dir(fresh), "background.pid")
-		if _, err := fmt.Fprintf(shell, "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > %s\n", userIdentityShellQuote(pidFile)); err != nil {
+		background := "python3 -I -B -c 'import sys,time; time.sleep(110); sys.stderr.write(\"stand-in background process timed out\\n\"); sys.exit(1)'"
+		if _, err := fmt.Fprintf(shell, "%s </dev/null >/dev/null 2>&1 & echo $! > %s\n", background, userIdentityShellQuote(pidFile)); err != nil {
 			t.Fatal(err)
 		}
 		var pid int

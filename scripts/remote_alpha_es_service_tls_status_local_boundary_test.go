@@ -826,9 +826,9 @@ def run(label,child,want,bound=own_bound):
                   "closeout_unproved":module.WITNESS_DISPOSITION_UNPROVED}
 run("ends_by_itself",fixed_child("plain","import sys\nsys.stdout.write('fixed')\n"),(0,b"fixed",b""))
 run("leaves_a_group_member",fixed_child("leaves",
-    "import os,sys,time\nif os.fork()==0:\n    for fd in (0,1,2):os.close(fd)\n    time.sleep(30);os._exit(0)\nsys.stdout.write('fixed')\n"),
+    "import os,sys,time\nif os.fork()==0:\n    for fd in (0,1,2):os.close(fd)\n    time.sleep(110);os._exit(1)\nsys.stdout.write('fixed')\n"),
     (0,b"fixed",b""))
-run("has_to_be_stopped",fixed_child("stays","import time\ntime.sleep(30)\n"),"Incomplete:child_timeout",1.5)
+run("has_to_be_stopped",fixed_child("stays","import sys,time\ntime.sleep(110)\nsys.exit(1)\n"),"Incomplete:child_timeout",1.5)
 print(json.dumps(cases,sort_keys=True))
 `
 	status, output := runRemoteAlphaESStatusLocalBoundaryProbe(t, probe, t.TempDir())
