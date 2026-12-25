@@ -16357,6 +16357,9 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Step 7's command reads the v2 route, as ES does since SEC-1.
 		"Step 7's command asks EGS for the list on the v2 trust route, with a fresh nonce, as ES has done since SEC-1, which removed ES's reader of the v1 route; an EGS without that route answers 404, and the command says to upgrade EGS.",
 		"for each of 28 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file that cannot be read, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, an answer that ends before its `Content-Length`, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
+	assertContainsAll(t, "revocation runbook never-started unit", runbook,
+		"A unit that was never started (inactive with start time 0) is `not in effect`, not an error.",
+	)
 	assertContainsNone(t, "revocation runbook live trust steps", runbook,
 		"for each of 21 inputs it cannot read",
 		"for each of 26 inputs it cannot read",
@@ -16690,6 +16693,65 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 	} {
 		if got := workflowLineSources(test.line); got != test.sources {
 			t.Errorf("workflowLineSources(%q) = %v, want %v (%s)", test.line, got, test.sources, test.why)
+		}
+	}
+}
+
+// callerSPIFFEWorkloadIdentity matches the wording that called a caller a
+// "SPIFFE workload identity": ES checks the SPIFFE ID of a caller, which is
+// not the identity of a workload. White space, including a line break, may
+// stand between the words.
+var callerSPIFFEWorkloadIdentity = regexp.MustCompile(`(?i)SPIFFE\s+workload\s+identity`)
+
+// TestDocsDoNotCallACallerASPIFFEWorkloadIdentity searches every file under
+// .docs for the old wording, also when a line break stands between its words.
+func TestDocsDoNotCallACallerASPIFFEWorkloadIdentity(t *testing.T) {
+	for _, text := range []string{
+		"the caller has a SPIFFE workload identity",
+		"the caller has a Spiffe\nworkload identity",
+		"the caller has a SPIFFE\nworkload identity",
+		"the caller has a SPIFFE workload\nidentity",
+		"the caller has a SPIFFE\n\n  workload\n  identity",
+	} {
+		if !callerSPIFFEWorkloadIdentity.MatchString(text) {
+			t.Errorf("the search misses %q", text)
+		}
+	}
+	for _, text := range []string{
+		"the caller has a SPIFFE ID",
+		"the workload has a workload identity",
+		"the SPIFFE workload identities are listed",
+	} {
+		if callerSPIFFEWorkloadIdentity.MatchString(text) {
+			t.Errorf("the search refuses %q", text)
+		}
+	}
+
+	var searched []string
+	err := filepath.WalkDir(".docs", func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		path = filepath.ToSlash(path)
+		searched = append(searched, path)
+		if match := callerSPIFFEWorkloadIdentity.FindString(mustRead(t, path)); match != "" {
+			t.Errorf("%s calls a caller a SPIFFE workload identity: %q", path, match)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk .docs: %v", err)
+	}
+	for _, want := range []string{
+		".docs/execution_lifecycle/reliable_submit_operational_handoff.md",
+		".docs/system_overview/boundaries.md",
+		".docs/system_overview/contracts.md",
+	} {
+		if !slices.Contains(searched, want) {
+			t.Errorf("the search did not read %s (it read %d files)", want, len(searched))
 		}
 	}
 }
