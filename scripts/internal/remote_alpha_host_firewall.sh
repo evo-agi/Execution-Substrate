@@ -1099,6 +1099,7 @@ remote_alpha_host_firewall_probe_lan_address() {
 
 remote_alpha_host_firewall_probe() {
   local image lan_address gateway work label a b pid_a ip_b status=0 before after name family host_source
+  local a_literal b_literal work_literal
   remote_alpha_host_firewall_require_root || return 1
   remote_alpha_host_firewall_require_commands nft ip docker nsenter python3 || return 1
   image="${REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE}"
@@ -1125,8 +1126,11 @@ remote_alpha_host_firewall_probe() {
   a="${label}-a"
   b="${label}-b"
   work=$(mktemp -d)
+  printf -v a_literal '%q' "${a}"
+  printf -v b_literal '%q' "${b}"
+  printf -v work_literal '%q' "${work}"
   # shellcheck disable=SC2064
-  trap "docker rm -f '${a}' '${b}' >/dev/null 2>&1 || true; rm -rf '${work}'; trap - RETURN" RETURN
+  trap "docker rm -f ${a_literal} ${b_literal} >/dev/null 2>&1 || true; rm -rf -- ${work_literal}; trap - RETURN" RETURN
 
   for name in "${a}" "${b}"; do
     if ! docker run -d --rm --pull=never --network bridge --name "${name}" \

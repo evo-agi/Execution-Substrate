@@ -2208,6 +2208,10 @@ Its sourced implementation is:
 
 - `scripts/internal/remote_alpha_deploy_es_binaries.sh`
 
+The repo-side ES binary deployment wrapper must refuse the same six
+`REMOTE_ALPHA_*` variables as the host helper refuses, before anything is
+built or sent, with the same message and exit status.
+
 When the wrapper stages through `--ssh-target`, it must upload only the
 minimal helper tree and payload files needed by this bounded slice, and it
 must preserve the exact relative paths the root-owned install step later

@@ -133,14 +133,21 @@ func captureProcessLog(t *testing.T) *logCapture {
 // artifact registry.
 func startAGSAgainst(t *testing.T, fixture *tlsFixture, registryAddr string) *agsapp.App {
 	t.Helper()
+	return startAGSWithTimeLimit(t, fixture, registryAddr, 5)
+}
+
+// startAGSWithTimeLimit is startAGSAgainst with another time limit, for a test
+// whose requests a busy machine doesn't finish in 5 seconds.
+func startAGSWithTimeLimit(t *testing.T, fixture *tlsFixture, registryAddr string, seconds int) *agsapp.App {
+	t.Helper()
 	service, err := agsapp.New(agsconfig.Config{
-		HTTP:          agsconfig.HTTPConfig{BindAddress: "127.0.0.1", Port: 0, ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
+		HTTP:          agsconfig.HTTPConfig{BindAddress: "127.0.0.1", Port: 0, ReadTimeoutSeconds: seconds, WriteTimeoutSeconds: seconds, ShutdownTimeoutSeconds: 5},
 		TLS:           agsconfig.TLSConfig{CertFile: fixture.agsServerCertPath, KeyFile: fixture.agsServerKeyPath, ClientCAFile: fixture.clientCAPath},
 		Security:      agsconfig.SecurityConfig{BootstrapIssuerCommonName: fixture.bootstrapCACN},
 		Authorization: agsconfig.AuthorizationConfig{AllowedSPIFFEPathPrefixes: []string{operatorCallerPath}},
 		Dependencies: agsconfig.DependenciesConfig{ArtifactRegistry: agsconfig.DependencyConfig{
 			BaseURL: "https://" + registryAddr, ServerName: fixture.arsServerName,
-			ClientCertFile: fixture.agsClientCertPath, ClientKeyFile: fixture.agsClientKeyPath, RootCAFile: fixture.runtimeCAPath, TimeoutSeconds: 5,
+			ClientCertFile: fixture.agsClientCertPath, ClientKeyFile: fixture.agsClientKeyPath, RootCAFile: fixture.runtimeCAPath, TimeoutSeconds: seconds,
 		}},
 		Signer:      agsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.agsKeyID, KeyName: "ags-signing-1", PublicKeyHex: fixture.agsPublicKeyHex},
 		SecretStore: fixture.agsStore.Config(),
