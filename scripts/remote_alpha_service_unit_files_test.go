@@ -6,6 +6,7 @@ package scripts_test
 // when another account than root could change one of these.
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"os/exec"
@@ -272,16 +273,16 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 	}
 }
 
-// unitFilesProblem is what the look says about a-b.service with ROOT/units and
+// unitFilesProblem is what the look says about the unit with ROOT/units and
 // ROOT/more as the folders for units. enables says that the tool enables the
 // unit.
-func unitFilesProblem(t *testing.T, root, dropins string, enables bool) string {
+func unitFilesProblem(t *testing.T, root, unit, dropins string, enables bool) string {
 	t.Helper()
 	run := "print(unit_file_problem(*sys.argv[1:]), end='')\n"
 	if enables {
 		run = "print(unit_file_problem(*sys.argv[1:], enables=True), end='')\n"
 	}
-	cmd := exec.Command("python3", "-I", "-", "a-b.service", "Names=a-b.service c.service\nFragmentPath="+filepath.Join(root, "units", "a-b.service")+"\nDropInPaths="+dropins, filepath.Join(root, "units")+" "+filepath.Join(root, "more"), filepath.Join(root, "own", "a-b.service.d"))
+	cmd := exec.Command("python3", "-I", "-", unit, "Names="+unit+" c.service\nFragmentPath="+filepath.Join(root, "units", unit)+"\nDropInPaths="+dropins, filepath.Join(root, "units")+" "+filepath.Join(root, "more"), filepath.Join(root, "own", unit+".d"))
 	cmd.Dir = root
 	cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + "\nimport sys\n" + run)
 	output, err := cmd.CombinedOutput()
@@ -311,6 +312,7 @@ func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
 		{name: "a target that needs it", text: "[Install]\nRequiredBy=a.target\n", line: "RequiredBy=a.target"},
 		{name: "a target that keeps it up", text: "[Install]\nUpheldBy=a.target\n", line: "UpheldBy=a.target"},
 		{name: "another unit with it", text: "[Install]\nAlso=d.service\n", line: "Also=d.service"},
+		{name: "a target with it", text: "[Install]\nAlso=a.target\n", line: "Also=a.target"},
 		{name: "an instance", text: "[Install]\nDefaultInstance=d\n", line: "DefaultInstance=d"},
 		{name: "a setting that systemd does not have", text: "[Install]\nWantedby=a.target\n", line: "Wantedby=a.target"},
 		{name: "a service that starts it", text: "[Install]\nWantedBy=d.service\n", line: "WantedBy=d.service"},
@@ -344,10 +346,10 @@ func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
 			if tc.line != "" {
 				want = serviceInstallRefusal("a-b.service", path, tc.line)
 			}
-			if got := unitFilesProblem(t, root, "", true); got != want {
+			if got := unitFilesProblem(t, root, "a-b.service", "", true); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
-			if got := unitFilesProblem(t, root, "", false); got != "" {
+			if got := unitFilesProblem(t, root, "a-b.service", "", false); got != "" {
 				t.Errorf("the look for a tool that does not enable the unit says %q", got)
 			}
 		})
@@ -389,7 +391,7 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 			if !tc.passes {
 				want = serviceInstallRefusal("a-b.service", path, "Alias=e.service")
 			}
-			if got := unitFilesProblem(t, root, dropins, true); got != want {
+			if got := unitFilesProblem(t, root, "a-b.service", dropins, true); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
 		})
@@ -397,14 +399,14 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 	t.Run("a file where systemd looks for a folder of units", func(t *testing.T) {
 		root := t.TempDir()
 		makeUnitFiles(t, root, []string{"units/a-b.service 644", "more 644"})
-		if got := unitFilesProblem(t, root, "", true); got != "" {
+		if got := unitFilesProblem(t, root, "a-b.service", "", true); got != "" {
 			t.Errorf("the look says %q", got)
 		}
 	})
 	t.Run("a drop-in that cannot be read", func(t *testing.T) {
 		root := t.TempDir()
 		makeUnitFiles(t, root, []string{"units/a-b.service 644", "units/a-b.service.d/50-other.conf/ 755"})
-		if got, want := unitFilesProblem(t, root, "", true), "cannot look at "+filepath.Join(root, "units/a-b.service.d/50-other.conf")+": Is a directory"; got != want {
+		if got, want := unitFilesProblem(t, root, "a-b.service", "", true), "cannot look at "+filepath.Join(root, "units/a-b.service.d/50-other.conf")+": Is a directory"; got != want {
 			t.Errorf("the look says %q, want %q", got, want)
 		}
 	})
@@ -415,7 +417,92 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 		if err := os.WriteFile(path, []byte("[Install]\nAlias=e.service\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := unitFilesProblem(t, root, "", true), path+" belongs to another account than root, or can be written by others, "; !strings.HasPrefix(got, want) {
+		if got, want := unitFilesProblem(t, root, "a-b.service", "", true), path+" belongs to another account than root, or can be written by others, "; !strings.HasPrefix(got, want) {
+			t.Errorf("the look says %q, want %q", got, want)
+		}
+	})
+}
+
+// serviceLinkRefusal is what a tool that enables the unit says about its unit
+// file when that is a link over another name.
+func serviceLinkRefusal(unit, link string) string {
+	return link + " is a link that does not keep the name " + unit + " on the way to its file, and systemctl enable can take it for another unit; put the unit file itself there instead of the link, and run this tool again"
+}
+
+// systemctl enable follows a link to the unit file, also out of the folders for
+// units and back in, and can enable the unit of the name in which a link ends.
+func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
+	const unit = "a-b.service"
+	// Linux takes paths of up to 4,095 characters, and macOS of up to 1,023.
+	dots := strings.Repeat("./", 350)
+	long := []string{"units/d.service 644", "units/a-b.service -> " + dots + "../far/1/a-b.service"}
+	for i := range 6 {
+		long = append(long, fmt.Sprintf("far/%d/ 755", i+1), fmt.Sprintf("far/%d/a-b.service -> %s../%d/a-b.service", i+1, dots, i+2))
+	}
+	long = append(long, "far/7/ 755", "far/7/a-b.service -> ../../units/d.service")
+	for _, tc := range []struct {
+		name string
+		// unit is a-b.service when it is empty.
+		unit  string
+		files []string
+		// link is the unit file when one of the links ends in another name.
+		link string
+	}{
+		{name: "a file elsewhere of the same name", files: []string{"far/a-b.service 644", "units/a-b.service -> ../far/a-b.service"}},
+		{name: "a file elsewhere of the same name, with its full path", files: []string{"far/a-b.service 644", "units/a-b.service -> ROOT/far/a-b.service"}},
+		{name: "a file elsewhere, over a folder that is a link", files: []string{"far/v1/a-b.service 644", "far/now -> v1", "units/a-b.service -> ../far/now/../now/a-b.service"}},
+		{name: "a file of the same name in another folder of units", files: []string{"more/a-b.service 644", "units/a-b.service -> ../more/a-b.service"}},
+		{name: "no file"},
+		{name: "a link to no file", files: []string{"units/a-b.service -> ../far/a-b.service"}},
+		{name: "another name of the unit", files: []string{"units/a-b.service 644", "units/c.service -> a-b.service"}},
+		{name: "another file that a later folder has", files: []string{"units/a-b.service 644", "far/d.service 644", "more/ 755", "more/a-b.service -> ../far/d.service"}},
+
+		{name: "another unit", files: []string{"units/d.service 644", "units/a-b.service -> d.service"}, link: "units/a-b.service"},
+		{name: "another unit in the later folder", files: []string{"more/d.service 644", "more/a-b.service -> d.service"}, link: "more/a-b.service"},
+		{name: "a file elsewhere of another name", files: []string{"far/d.service 644", "units/a-b.service -> ../far/d.service"}, link: "units/a-b.service"},
+		{name: "a file elsewhere with a longer name", files: []string{"far/x-a-b.service 644", "units/a-b.service -> ../far/x-a-b.service"}, link: "units/a-b.service"},
+		{name: "another unit, over a file elsewhere", files: []string{"units/d.service 644", "far/ 755", "far/x.service -> ../units/d.service", "units/a-b.service -> ../far/x.service"}, link: "units/a-b.service"},
+		{name: "another unit, over a link of the same name", files: []string{"more/d.service 644", "far/ 755", "far/a-b.service -> ../more/d.service", "units/a-b.service -> ROOT/far/a-b.service"}, link: "units/a-b.service"},
+		{name: "another unit, over links and a folder that is a link", files: []string{"units/d.service 644", "far/v1/ 755", "far/now -> v1", "far/v1/a-b.service -> ../../units/d.service", "units/a-b.service -> ../far/now/a-b.service"}, link: "units/a-b.service"},
+		{name: "another unit, over links that are too long for one path together", files: long, link: "units/a-b.service"},
+		{name: "another unit that is not there", files: []string{"far/ 755", "far/a-b.service -> ../units/d.service", "units/a-b.service -> ../far/a-b.service"}, link: "units/a-b.service"},
+		{name: "its own file, over another name", files: []string{"far/a-b.service 644", "far/d.service -> a-b.service", "units/a-b.service -> ../far/d.service"}, link: "units/a-b.service"},
+		{name: "a link that ends in a slash", files: []string{"far/a-b.service 644", "units/a-b.service -> ../far/a-b.service/"}, link: "units/a-b.service"},
+		{name: "no unit", files: []string{"units/a-b.service -> /dev/null"}, link: "units/a-b.service"},
+
+		{name: "an instance", unit: "a@b.service", files: []string{"units/a@.service 644"}},
+		{name: "an instance with a file elsewhere", unit: "a@b.service", files: []string{"far/a@.service 644", "far/a@b.service -> a@.service", "units/a@b.service -> ../far/a@b.service"}},
+		{name: "an instance of another unit", unit: "a@b.service", files: []string{"units/d@.service 644", "far/ 755", "far/a@.service -> ../units/d@.service", "units/a@.service -> ../far/a@.service"}, link: "units/a@.service"},
+		{name: "another instance", unit: "a@b.service", files: []string{"units/a@.service 644", "units/a@b.service -> ../far/a@c.service"}, link: "units/a@b.service"},
+		{name: "another instance, in a later folder than the template", unit: "a@b.service", files: []string{"units/a@.service 644", "more/ 755", "more/a@b.service -> ../far/a@c.service"}, link: "more/a@b.service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The $ shows that the look quotes the path.
+			root = filepath.Join(root, "$x")
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			makeUnitFiles(t, root, append([]string{"units/ 755"}, tc.files...))
+			unit, want := cmp.Or(tc.unit, unit), ""
+			if tc.link != "" {
+				want = serviceLinkRefusal(unit, "'"+filepath.Join(root, tc.link)+"'")
+			}
+			if got := unitFilesProblem(t, root, unit, "", true); got != want {
+				t.Errorf("the look says %q, want %q", got, want)
+			}
+			if got := unitFilesProblem(t, root, unit, "", false); got != "" {
+				t.Errorf("the look for a tool that does not enable the unit says %q", got)
+			}
+		})
+	}
+	t.Run("links that never end", func(t *testing.T) {
+		root := t.TempDir()
+		makeUnitFiles(t, root, []string{"units/ 755", "far/ 755", "far/a-b.service -> ../units/a-b.service", "units/a-b.service -> ../far/a-b.service"})
+		if got, want := unitFilesProblem(t, root, unit, "", true), "cannot look at "+filepath.Join(root, "units/a-b.service")+": Too many levels of symbolic links"; got != want {
 			t.Errorf("the look says %q, want %q", got, want)
 		}
 	})

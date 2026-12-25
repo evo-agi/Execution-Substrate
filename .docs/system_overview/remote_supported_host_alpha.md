@@ -5745,6 +5745,13 @@ because a start with a target changes nothing in what the helper has looked at.
 Each time it looks at these files, it also names the first other line that it
 finds there, and stops. Take that line out, and run the helper again.
 
+`systemctl enable` also follows the links to a unit file, out of the folders
+for units and back in. When one of them ends in the name of another unit, it
+can enable that unit instead. So when the unit file is a link, each link on the
+way has to end in the service's own name. Otherwise a helper names the unit
+file whenever it looks at the files above, and stops. Put the file itself there
+instead of the link, and run the helper again.
+
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,
 because whoever had it open can still write to it. In a folder, first look for

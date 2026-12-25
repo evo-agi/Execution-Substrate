@@ -712,7 +712,8 @@ func serviceInstallRefusal(unit, path, line string) string {
 }
 
 // systemctl enable does what the service's files say below [Install]. A helper
-// that would give the service more than a start with a target changes nothing.
+// that would give the service more than a start with a target, or could enable
+// another unit, changes nothing.
 func TestRemoteAlphaServiceIsEnabledOnlyForTargets(t *testing.T) {
 	const alias = "[Install]\nWantedBy=multi-user.target\nAlias=other.service\n"
 	for _, helper := range serviceDropinHelpers {
@@ -723,12 +724,15 @@ func TestRemoteAlphaServiceIsEnabledOnlyForTargets(t *testing.T) {
 			file, text string
 			// line is what the helper refuses.
 			line string
+			// linked makes the unit file a link to the file.
+			linked bool
 			// late says that systemd shows the file only after the reload.
 			late bool
 		}{
 			{name: "the unit asks for a target", file: unit, text: "[Install]\nWantedBy=multi-user.target\n"},
 			{name: "the unit asks for another name", file: unit, text: alias, line: "Alias=other.service"},
 			{name: "the unit asks for a place in a service", file: unit, text: "[Install]\nWantedBy=other.service\n", line: "WantedBy=other.service"},
+			{name: "the unit is a link to a file of another name", file: "far/x.service", text: "[Install]\nWantedBy=multi-user.target\n", linked: true},
 			{name: "a drop-in that systemd has not loaded yet", file: unit + ".d/50-other.conf", text: alias, line: "Alias=other.service"},
 			{name: "a drop-in that systemd knows only after the reload", file: "run/x.service.d/50-other.conf", text: alias, line: "Alias=other.service", late: true},
 		} {
@@ -741,12 +745,23 @@ func TestRemoteAlphaServiceIsEnabledOnlyForTargets(t *testing.T) {
 				if err := os.WriteFile(path, []byte(tc.text), 0o644); err != nil {
 					t.Fatal(err)
 				}
+				unitPath := filepath.Join(filepath.Dir(h.folder), unit)
+				if tc.linked {
+					if err := os.Remove(unitPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(path, unitPath); err != nil {
+						t.Fatal(err)
+					}
+				}
 				before, env := folderTree(t, filepath.Dir(h.folder)), "SERVICE_DROPIN_TEST_DROPINS="
 				if tc.late {
 					env = "SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD=" + path
 				}
 				output, err := h.main(t, env)
 				switch want := serviceInstallRefusal(unit, path, tc.line); {
+				case tc.linked:
+					h.requireRefusal(t, before, output, err, serviceLinkRefusal(unit, unitPath))
 				case tc.late:
 					h.requireLateRefusal(t, output, err, want)
 				case tc.line != "":

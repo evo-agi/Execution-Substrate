@@ -91,6 +91,21 @@ def unit_names(names, searched):
     return names
 
 
+def link_over_another_name(unit, searched):
+    """The unit's file when it is a link that does not keep the unit's name on
+    the way to its end, or "". An instance can have the template's file."""
+    start, sign, _ = unit.partition("@")
+    own = (unit, f"{start}@.service") if sign else (unit,)
+    first = path = next((path for name in own for path in (f"{folder}/{name}" for folder in searched) if os.path.lexists(path)), "")
+    # foreign_on_the_way does not take links that never end.
+    while os.path.islink(path):
+        folder, name = os.path.split(os.readlink(path))
+        if name not in own:
+            return first
+        path = os.path.join(os.path.realpath(os.path.join(os.path.dirname(path), folder)), name)
+    return ""
+
+
 def more_than_wanted_by(path):
     """The first line below [Install] in a unit file or a drop-in that is not
     WantedBy= with names of targets only, or ""."""
@@ -164,6 +179,12 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
             return f"{why}the files in it say as root; read them, then make it a folder of root's that only root can write, and run this tool again"
         return f"{why}it says as root; read it, then replace it with a new file of root's that says only what you want{or_remove_it}, and run this tool again"
     if enables:
+        link = link_over_another_name(unit, searched)
+        if link:
+            return (
+                f"{shell_word(link)} is a link that does not keep the name {unit} on the way to its file, and systemctl enable can take it "
+                "for another unit; put the unit file itself there instead of the link, and run this tool again"
+            )
         entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
         for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
             line = more_than_wanted_by(path)
@@ -189,7 +210,9 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enable
     enables says that the tool enables the unit. systemctl enable does what the
     unit's files say below [Install]. Alias= gives the unit another name there,
     for which systemd takes files too, and RequiredBy= makes another unit need
-    it. A start with a target changes nothing in what the tool has looked at."""
+    it. A start with a target changes nothing in what the tool has looked at.
+    When a link leads to the unit file over another name, systemctl enable can
+    enable the unit of that name instead."""
     try:
         return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables)
     except OSError as exc:
