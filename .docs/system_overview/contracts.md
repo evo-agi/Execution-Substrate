@@ -1376,9 +1376,11 @@ Its signed `trust_model` shape:
   write timeout after its headers
   (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of
   its reads sooner, so its caller gets the 503 also after a late body and in a
-  hung second read; ES has then sent Nomad no job. The keyed handoff's own
-  trust reads, the confirmation of a delivery and the read that creates its
-  admission view, wait for the EGS timeout only; that path has no caller yet.
+  hung second read; ES has then sent Nomad no job. A Submit whose body arrives
+  only after that end asks EGS nothing and answers `500` `submission_failed`.
+  The keyed handoff's own trust reads, the confirmation of a delivery and the
+  read that creates its admission view, wait for the EGS timeout only; that
+  path has no caller yet.
 - Limits of this rule: the floor holds only while the installation database
   holds it. A database restored from a copy holds the floor of that copy,
   and a new one starts from the floor it is given, so after a loss or a

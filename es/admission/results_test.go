@@ -712,7 +712,11 @@ func TestRetainedResultAuthReaderWaitsForCommittedPublication(t *testing.T) {
 		}})
 		publication <- err
 	}()
-	<-installed
+	select {
+	case <-installed:
+	case err := <-publication:
+		t.Fatalf("publication failed before final install: %v", err)
+	}
 	withSubmitterJob(t, service)
 	bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 	if readErr == nil || readErr.Status != http.StatusConflict || readErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
@@ -1964,7 +1968,7 @@ func TestResultAnswersMatchJobAndAllocationState(t *testing.T) {
 			allocation:  func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
 			wantStatus:  http.StatusConflict,
 			wantCode:    codeResultUnavailable,
-			wantMessage: "execution result is not available yet",
+			wantMessage: "execution is not terminal",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
