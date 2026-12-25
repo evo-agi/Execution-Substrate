@@ -145,6 +145,48 @@ except mod.Failure as exc: err = str(exc)
 same = all(open(p, "rb").read() == b for p, b in old.items())
 rec("failed_upgrade_restores_previous_files", err is not None and same, str(err))
 
+# failed installs with no file to write say what was undone
+w = installed()
+os.unlink(os.path.join(w["state"], "enabled"))
+flagfile(w, "fail-enable")
+ti = mod.TimerInstall(w["r"], w["rep"])
+ti.inspect()
+start = len(log(w))
+err = None
+try:
+    ti.apply()
+except mod.Failure as exc:
+    err = str(exc)
+cmds = [c[0] for c in log(w)][start:]
+ok = (
+    err is not None
+    and err.endswith("; " + w["L"].refresh_unit_name + ".timer was disabled again")
+    and "files were put back" not in err
+    and cmds == ["daemon-reload", "enable", "disable", "daemon-reload"]
+    and "disabled " + w["L"].refresh_unit_name + ".timer again" in w["rep"].actions
+)
+rec("failed_install_without_a_file_names_the_disabled_timer", ok, str(err))
+w = installed()
+flagfile(w, "stopped")
+flagfile(w, "fail-enable")
+ti = mod.TimerInstall(w["r"], w["rep"])
+ti.inspect()
+start = len(log(w))
+err = None
+try:
+    ti.apply()
+except mod.Failure as exc:
+    err = str(exc)
+cmds = [c[0] for c in log(w)][start:]
+ok = (
+    err is not None
+    and err.endswith("; systemd was reloaded again")
+    and "files were put back" not in err
+    and cmds == ["daemon-reload", "enable", "daemon-reload"]
+    and "ran systemctl daemon-reload again" in w["rep"].actions
+)
+rec("failed_install_without_a_file_names_the_systemd_reload", ok, str(err))
+
 # refresh takes the helper's lock (last: main() sets umask and signal handlers)
 w = world(); fd = os.open(w["L"].lock_path, os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX)
 buf = io.StringIO()
@@ -189,7 +231,9 @@ func TestRemoteAlphaSPIREAgentTimerInstallChecks(t *testing.T) {
 	sort.Strings(names)
 	want := []string{
 		"copy_dir_group_writable", "copy_dir_is_a_file", "copy_dir_world_writable", "copy_path_not_directly_in_last_dir",
-		"failed_enable_rolls_back_and_reloads", "failed_install_disables_the_timer_it_enabled", "failed_upgrade_restores_previous_files",
+		"failed_enable_rolls_back_and_reloads", "failed_install_disables_the_timer_it_enabled",
+		"failed_install_without_a_file_names_the_disabled_timer", "failed_install_without_a_file_names_the_systemd_reload",
+		"failed_upgrade_restores_previous_files",
 		"foreign_service_unit_refused", "installed_status_ok", "libexec_group_writable", "refresh_refused_while_another_run_holds_the_lock",
 		"status_flags_copy_mode_0666", "status_flags_enabled_but_inactive_timer", "timer_that_does_not_start_is_a_failure",
 		"unit_dir_missing", "usr_local_group_writable",

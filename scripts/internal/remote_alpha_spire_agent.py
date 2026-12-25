@@ -933,10 +933,14 @@ def parse_pem_certificates(text: str) -> list[bytes]:
         raise ValueError("text other than CERTIFICATE blocks")
     out = []
     for body in ders:
+        body = body.replace("\n", "")
         try:
-            out.append(base64.b64decode(body.replace("\n", ""), validate=True))
+            der = base64.b64decode(body, validate=True)
         except binascii.Error:
             raise ValueError("invalid base64 in a CERTIFICATE block") from None
+        if base64.b64encode(der).decode("ascii") != body:
+            raise ValueError("base64 in a CERTIFICATE block is not canonical")
+        out.append(der)
     if not out:
         raise ValueError("no CERTIFICATE block")
     return out
@@ -1973,7 +1977,13 @@ class TimerInstall:
                 raise
             if isinstance(exc, (Failure, CommandError, OSError)):
                 detail = str(exc) if not isinstance(exc, OSError) else f"{exc.strerror}: {exc.filename}"
-                raise Failure(f"the bundle refresh timer was not installed ({detail}); its files were put back as they were") from None
+                if self.writes:
+                    undone = "its files were put back as they were"
+                elif not was_enabled:
+                    undone = f"{timer_unit} was disabled again"
+                else:
+                    undone = "systemd was reloaded again"
+                raise Failure(f"the bundle refresh timer was not installed ({detail}); {undone}") from None
             raise
 
     def rollback(self, before: dict, was_enabled: bool, made: list[str]) -> None:
@@ -1995,7 +2005,12 @@ class TimerInstall:
             except (OSError, CommandError) as exc:
                 detail = str(exc) if not isinstance(exc, OSError) else f"{exc.strerror}: {exc.filename}"
                 raise Failure(f"installing the bundle refresh timer failed and putting its files back failed too ({detail}); the box needs a hand check") from None
-            self.rep.action("put the refresh timer's files back as they were")
+            if self.writes:
+                self.rep.action("put the refresh timer's files back as they were")
+            elif not was_enabled:
+                self.rep.action(f"disabled {timer_unit} again")
+            else:
+                self.rep.action("ran systemctl daemon-reload again")
 
 
 # --------------------------------------------------------------------------
