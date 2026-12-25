@@ -292,14 +292,14 @@ func replaceWithSymlink(t *testing.T, target, link string) {
 
 // vaultResetShell sources the reset helper with sudo, systemctl and pgrep as
 // stand-ins (sudo runs the command as the test user; pgrep reports what the
-// test asks), then runs body.
+// test asks) and with no Vault that answers, then runs body.
 func vaultResetShell(t *testing.T, pgrepFinds bool, body string) (string, error) {
 	t.Helper()
 	pgrep := "pgrep() { return 1; }"
 	if pgrepFinds {
 		pgrep = "pgrep() { return 0; }"
 	}
-	script := fmt.Sprintf("source %q\nsudo() { \"$@\"; }\nsystemctl() { :; }\n%s\nSERVICE_NAME=vault\n%s\n",
+	script := fmt.Sprintf("source %q\nsudo() { \"$@\"; }\nsystemctl() { :; }\nvault_status_json() { return 1; }\n%s\nSERVICE_NAME=vault\n%s\n",
 		filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"), pgrep, body)
 	cmd := exec.Command("/bin/bash", "-c", script)
 	cmd.Dir = executionSubstrateRepoRoot
