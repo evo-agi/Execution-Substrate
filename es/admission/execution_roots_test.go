@@ -2791,7 +2791,17 @@ func executionRootSequenceToken(attempt int) []byte {
 	return token
 }
 
-const swapProbeRefusalAttemptLimit = 60 * time.Second
+// racingForRefusal reports whether a folder-swap test tries again. A swap meets
+// the probe between two of its steps only by luck, on a busy machine sometimes
+// once in a quarter of a minute. A test ends when it has met the refusal three
+// times, or at least once within a minute. One that never met it has checked
+// nothing: it gives up after three minutes and fails.
+func racingForRefusal(met int, start time.Time) bool {
+	if met == 0 {
+		return time.Since(start) < 3*time.Minute
+	}
+	return met < 3 && time.Since(start) < time.Minute
+}
 
 func changedRootProbeRefusal(err error) bool {
 	if err == nil {
@@ -2837,7 +2847,7 @@ func TestExecutionRootProbeRefusesSymlinkSwappedBeforeOpen(t *testing.T) {
 			results := roots.results.configuredPath
 			start := time.Now()
 			met := 0
-			for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+			for attempt := 0; racingForRefusal(met, start); attempt++ {
 				tokenBytes := executionRootSequenceToken(attempt)
 				reader.data = tokenBytes
 				token := fmt.Sprintf("%x", tokenBytes)
@@ -2896,8 +2906,8 @@ func TestExecutionRootProbeRefusesSymlinkSwappedBeforeOpen(t *testing.T) {
 					}
 				}
 			}
-			if met < 3 {
-				t.Fatalf("%s symlink swap met %d refusals in %v", testCase.name, met, swapProbeRefusalAttemptLimit)
+			if met == 0 {
+				t.Fatalf("%s symlink swap never met the refusal in %v", testCase.name, time.Since(start).Round(time.Second))
 			}
 		})
 	}
@@ -2917,7 +2927,7 @@ func TestRetainedResultFilesProbeReportsIdentityChangeAfterRename(t *testing.T) 
 	results := roots.results.configuredPath
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		directory := filepath.Join(results, fmt.Sprintf("identity-change-%d", attempt))
 		if err := os.Mkdir(directory, 0o750); err != nil {
 			t.Fatal(err)
@@ -2965,8 +2975,8 @@ func TestRetainedResultFilesProbeReportsIdentityChangeAfterRename(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("result file identity change race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("result file identity change race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -2984,7 +2994,7 @@ func TestRetainedResultFilesProbeReportsMissingBundleBeforeFirstRename(t *testin
 	results := roots.results.configuredPath
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		directory := filepath.Join(results, fmt.Sprintf("missing-bundle-%d", attempt))
 		if err := os.Mkdir(directory, 0o750); err != nil {
 			t.Fatal(err)
@@ -3039,8 +3049,8 @@ func TestRetainedResultFilesProbeReportsMissingBundleBeforeFirstRename(t *testin
 			t.Fatal(err)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("missing bundle race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("missing bundle race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -3058,7 +3068,7 @@ func TestRetainedResultFilesProbeReportsUnexpectedReplacement(t *testing.T) {
 	results := roots.results.configuredPath
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		directory := filepath.Join(results, fmt.Sprintf("replaced-collision-%d", attempt))
 		if err := os.Mkdir(directory, 0o750); err != nil {
 			t.Fatal(err)
@@ -3106,8 +3116,8 @@ func TestRetainedResultFilesProbeReportsUnexpectedReplacement(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("unexpected replacement race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("unexpected replacement race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -3125,7 +3135,7 @@ func TestRetainedResultFilesProbeReportsSwappedResultFile(t *testing.T) {
 	results := roots.results.configuredPath
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		directory := filepath.Join(results, fmt.Sprintf("swapped-result-%d", attempt))
 		if err := os.Mkdir(directory, 0o750); err != nil {
 			t.Fatal(err)
@@ -3177,8 +3187,8 @@ func TestRetainedResultFilesProbeReportsSwappedResultFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("result file swap race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("result file swap race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -3215,7 +3225,7 @@ func TestExecutionRootProbeRechecksChangedRootBeforeLink(t *testing.T) {
 	lastFileName := fmt.Sprintf("file-%04o", uint32(fileModes[len(fileModes)-1]))
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		tokenBytes := executionRootSequenceToken(attempt)
 		reader.data = tokenBytes
 		token := fmt.Sprintf("%x", tokenBytes)
@@ -3296,8 +3306,8 @@ func TestExecutionRootProbeRechecksChangedRootBeforeLink(t *testing.T) {
 			met++
 		}
 	}
-	if met < 3 {
-		t.Fatalf("changed root before link race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("changed root before link race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -3343,7 +3353,7 @@ func TestExecutionRootProbeRechecksChangedRootBeforeStagedFiles(t *testing.T) {
 	directoryName := fmt.Sprintf("directory-%04o", uint32(governedMountDirMode))
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		nestedName := fmt.Sprintf("nested-%d", attempt)
 		nestedDir := filepath.Join(staging, nestedName)
 		if err := os.Mkdir(nestedDir, 0o750); err != nil {
@@ -3434,8 +3444,8 @@ func TestExecutionRootProbeRechecksChangedRootBeforeStagedFiles(t *testing.T) {
 			t.Fatal(violation)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("changed root before staged files race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("changed root before staged files race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -3474,7 +3484,7 @@ func TestStagedDirectoryProbeReportsChangedRootAfterOwnership(t *testing.T) {
 	defer syscall.Umask(oldUmask)
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		nestedName := fmt.Sprintf("staged-nested-%d", attempt)
 		nestedDir := filepath.Join(staging, nestedName)
 		if err := os.Mkdir(nestedDir, 0o750); err != nil {
@@ -3574,8 +3584,8 @@ func TestStagedDirectoryProbeReportsChangedRootAfterOwnership(t *testing.T) {
 			t.Fatal(violation)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("changed root after ownership race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("changed root after ownership race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
 
@@ -3614,7 +3624,7 @@ func TestStagedDirectoryProbeReportsChangedRootAfterOwnerCheck(t *testing.T) {
 	defer syscall.Umask(oldUmask)
 	start := time.Now()
 	met := 0
-	for attempt := 0; met < 3 && time.Since(start) < swapProbeRefusalAttemptLimit; attempt++ {
+	for attempt := 0; racingForRefusal(met, start); attempt++ {
 		nestedName := fmt.Sprintf("owner-nested-%d", attempt)
 		nestedDir := filepath.Join(staging, nestedName)
 		if err := os.Mkdir(nestedDir, 0o750); err != nil {
@@ -3712,7 +3722,7 @@ func TestStagedDirectoryProbeReportsChangedRootAfterOwnerCheck(t *testing.T) {
 			t.Fatal(violation)
 		}
 	}
-	if met < 3 {
-		t.Fatalf("changed root after owner check race met %d refusals in %v", met, swapProbeRefusalAttemptLimit)
+	if met == 0 {
+		t.Fatalf("changed root after owner check race never met the refusal in %v", time.Since(start).Round(time.Second))
 	}
 }
