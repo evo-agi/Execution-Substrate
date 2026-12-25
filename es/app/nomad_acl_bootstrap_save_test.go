@@ -78,7 +78,7 @@ func startSetupNomadStandIn(t *testing.T) *setupNomadStandIn {
 		case "/v1/acl/token/self":
 			answer(map[string]any{"Type": "management"})
 		case "/v1/agent/self":
-			answer(map[string]any{"config": map[string]any{"DevMode": false}, "stats": map[string]any{"serf": map[string]any{"encrypted": "true"}}})
+			answer(map[string]any{"config": map[string]any{"DevMode": false, "Server": map[string]any{"JobGCThreshold": "24h", "EvalGCThreshold": ""}}, "stats": map[string]any{"serf": map[string]any{"encrypted": "true"}}})
 		case "/v1/nodes":
 			answer([]any{map[string]any{"ID": "n1", "Name": "n1", "Status": "ready"}})
 		case "/v1/node/n1":
