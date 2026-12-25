@@ -189,6 +189,30 @@ skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentRecoverAgainst
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSignalsWithRealVault
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault
 
+# The setup of Vault is for the Linux hosts that run the services. Its tests
+# start a real Vault through a stand-in for systemctl that finds the process
+# in /proc, which macOS does not have, so they skip themselves. go.yml runs
+# them, those whose names end with AsRoot as root.
+skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupFindsAndRepairs
+skips-itself execution-substrate/scripts TestVaultSetupFindsOtherRightsAndSettings
+skips-itself execution-substrate/scripts TestVaultSetupFromEmpty
+skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupGivesTheKeyToNoOtherProgram
+skips-itself execution-substrate/scripts TestVaultSetupInitGoesBack
+skips-itself execution-substrate/scripts TestVaultSetupKeepsToItsSigningKeys
+skips-itself execution-substrate/scripts TestVaultSetupKnowsAVaultThatNoLongerListens
+skips-itself execution-substrate/scripts TestVaultSetupMakesItsRootTokenUndisturbed
+skips-itself execution-substrate/scripts TestVaultSetupMakesTheNextSigningKey
+skips-itself execution-substrate/scripts TestVaultSetupNamesWhatElseStartsVault
+skips-itself execution-substrate/scripts TestVaultSetupNamesWhatIsNotItsOwn
+skips-itself execution-substrate/scripts TestVaultSetupReadsNoHalfAnswer
+skips-itself execution-substrate/scripts TestVaultSetupRefusals
+skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
+skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
+
 # The ES upgrade against a real Nomad, which the test starts on the box's own
 # nomad.hcl. That config's client settings are Linux's, so the test skips
 # itself on any other system before it looks for the nomad binary and
