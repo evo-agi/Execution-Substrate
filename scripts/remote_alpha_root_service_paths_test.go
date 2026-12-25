@@ -344,48 +344,149 @@ func (f vaultRaftFixture) replace(t *testing.T, pgrepFinds bool) (string, error)
 	return vaultResetShell(t, pgrepFinds, fmt.Sprintf("VAULT_RAFT_PATH=%q\nreplace_raft_directory %d %d %q", f.raft, f.owner.uid, f.owner.gid, f.backup))
 }
 
+// replaceWithPlantedLink runs replace_raft_directory with a python3 stand-in
+// that plants a link to victim at the raft path right after the move and
+// before the recreation. The reset's Python step itself still runs.
+func (f vaultRaftFixture) replaceWithPlantedLink(t *testing.T) (string, error) {
+	t.Helper()
+	shim := strings.Join([]string{
+		"import os as _planting_os",
+		"_planting_original_rename = _planting_os.rename",
+		"def _planting_rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):",
+		"    result = _planting_original_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)",
+		"    _planting_os.symlink(_planting_os.environ[\"REMOTE_ALPHA_TEST_LINK_TARGET\"], src, dir_fd=src_dir_fd)",
+		"    return result",
+		"_planting_os.rename = _planting_rename",
+	}, "\n")
+	body := strings.Join([]string{
+		"REMOTE_ALPHA_TEST_LINK_TARGET=" + shellQuote(f.victim),
+		"export REMOTE_ALPHA_TEST_LINK_TARGET",
+		"reset_python3=\"$(command -v python3)\"",
+		"python3() {",
+		"  local program",
+		"  program=\"$(cat)\"",
+		"  printf '%s\\n%s\\n' " + shellQuote(shim) + " \"$program\" | \"$reset_python3\" \"$@\"",
+		"}",
+		fmt.Sprintf("VAULT_RAFT_PATH=%q", f.raft),
+		fmt.Sprintf("replace_raft_directory %d %d %q", f.owner.uid, f.owner.gid, f.backup),
+	}, "\n")
+	return vaultResetShell(t, false, body)
+}
+
 // RT-2: a process still running as the Vault account races root for the raft
 // path between the move and the recreation, 20 times. It must never get the
 // victim directory, whoever wins the name.
 func TestRemoteAlphaResetDisposableVaultNeverHandsOverAPlantedRaftLink(t *testing.T) {
 	t.Parallel()
+	// The stand-in plants a link between the move and the recreation, so the
+	// refusal outcome is reached every run. A clean reset reaches the recreate
+	// outcome. The free race beside them reaches whichever outcome the
+	// scheduler gives it, and checks that one.
+	planted := newVaultRaftFixture(t)
+	plantedVictim := rootPathStat(t, planted.victim)
+	plantedProgram := rootPathStat(t, planted.victimProgram)
+	plantedOutput, plantedErr := planted.replaceWithPlantedLink(t)
+	if plantedErr == nil {
+		t.Fatalf("the reset succeeded with a link planted between the move and the recreation:\n%s", plantedOutput)
+	}
+	if !strings.Contains(plantedOutput, "something created "+planted.raft+" after the move") {
+		t.Fatalf("the reset did not stop at the link planted between the move and the recreation:\n%s", plantedOutput)
+	}
+	plantedReported := strings.Contains(plantedOutput, "was not recreated after the move; the old data is in "+planted.backup)
+	if !plantedReported || strings.Contains(plantedOutput, "nothing was moved") {
+		t.Fatalf("the reset did not report that the old raft directory moved to the backup:\n%s", plantedOutput)
+	}
+	if got := rootPathStat(t, planted.victim); got != plantedVictim {
+		t.Fatalf("the victim directory changed from %+v to %+v\n%s", plantedVictim, got, plantedOutput)
+	}
+	if got := rootPathStat(t, planted.victimProgram); got != plantedProgram {
+		t.Fatalf("the victim program changed from %+v to %+v", plantedProgram, got)
+	}
+	if _, statErr := os.Stat(planted.backup); statErr != nil {
+		t.Fatalf("the old raft directory is not at the backup path: %v\n%s", statErr, plantedOutput)
+	}
+	plantedLink, plantedLinkErr := os.Lstat(planted.raft)
+	if plantedLinkErr != nil {
+		t.Fatalf("lstat %s: %v\n%s", planted.raft, plantedLinkErr, plantedOutput)
+	}
+	if plantedLink.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the stand-in's link is not at the raft path: %v\n%s", plantedLink.Mode(), plantedOutput)
+	}
+
+	clean := newVaultRaftFixture(t)
+	cleanVictim := rootPathStat(t, clean.victim)
+	cleanProgram := rootPathStat(t, clean.victimProgram)
+	cleanOutput, cleanErr := clean.replace(t, false)
+	if cleanErr != nil {
+		t.Fatalf("the reset failed with no racing process: %v\n%s", cleanErr, cleanOutput)
+	}
+	if got := rootPathStat(t, clean.victim); got != cleanVictim {
+		t.Fatalf("the victim directory changed from %+v to %+v\n%s", cleanVictim, got, cleanOutput)
+	}
+	if got := rootPathStat(t, clean.victimProgram); got != cleanProgram {
+		t.Fatalf("the victim program changed from %+v to %+v", cleanProgram, got)
+	}
+	if _, statErr := os.Stat(clean.backup); statErr != nil {
+		t.Fatalf("the old raft directory is not at the backup path: %v\n%s", statErr, cleanOutput)
+	}
+	cleanRaft := rootPathStat(t, clean.raft)
+	if cleanRaft.symlink || cleanRaft.uid != clean.owner.uid || cleanRaft.gid != clean.owner.gid || cleanRaft.mode != 0o700 {
+		t.Fatalf("the new raft directory is %+v\n%s", cleanRaft, cleanOutput)
+	}
+
 	const trials = 20
-	planted := 0
+	freePlanted := 0
+	freeStopped := 0
+	attempts := 0
+	type raceResult struct {
+		succeeded bool
+		attempts  int
+	}
 	for i := 0; i < trials; i++ {
 		f := newVaultRaftFixture(t)
 		victim, program := rootPathStat(t, f.victim), rootPathStat(t, f.victimProgram)
 		stop := make(chan struct{})
-		won := make(chan bool, 1)
+		won := make(chan raceResult, 1)
 		go func() {
+			tried := 0
 			for {
 				select {
 				case <-stop:
-					won <- false
+					won <- raceResult{succeeded: false, attempts: tried}
 					return
 				default:
 				}
+				tried++
 				if os.Symlink(f.victim, f.raft) == nil {
-					won <- true
+					won <- raceResult{succeeded: true, attempts: tried}
 					return
 				}
 			}
 		}()
 		output, err := f.replace(t, false)
 		close(stop)
-		symlinkSucceeded := <-won
-		// What is at the raft path, not os.Symlink's result, says whether the
-		// link was planted. os.Symlink can report an error for a link it made:
-		// Go retries a symlink call that fails with EINTR, and the retry then
-		// fails with EEXIST. A macOS run saw the reset stop at a link that the
-		// racing process had reported as not made. The racing process has
-		// stopped by now, and only it and the reset write the raft path.
+		result := <-won
+		symlinkSucceeded := result.succeeded
+		attempts += result.attempts
+		// The racing process has stopped by now, and only it and the reset
+		// write the raft path. Three things can be at the path: the planted
+		// link; the new directory; or, on macOS, the moved old directory still
+		// returned for the old name by the name cache (its inode is the
+		// backup's, and the parent listing holds only the backup). The reset
+		// stops safely at either raced path with "something created ... after
+		// the move", so a refusal by the reset is accepted without requiring
+		// os.Lstat to still find a link there.
 		info, lstatErr := os.Lstat(f.raft)
 		if lstatErr != nil && !errors.Is(lstatErr, os.ErrNotExist) {
 			t.Fatalf("trial %d: lstat %s: %v\n%s", i, f.raft, lstatErr, output)
 		}
-		attackerWon := lstatErr == nil && info.Mode()&os.ModeSymlink != 0
-		if symlinkSucceeded && !attackerWon {
+		linkAtPath := lstatErr == nil && info.Mode()&os.ModeSymlink != 0
+		stoppedAtPath := err != nil && strings.Contains(output, "something created "+f.raft+" after the move")
+		if symlinkSucceeded && !linkAtPath && !stoppedAtPath {
 			t.Fatalf("trial %d: the racing process planted its link, but %s is no longer that link\n%s", i, f.raft, output)
+		}
+		if symlinkSucceeded && err == nil {
+			t.Fatalf("trial %d: the reset succeeded after the racing process planted its link\n%s", i, output)
 		}
 		if got := rootPathStat(t, f.victim); got != victim {
 			t.Fatalf("trial %d: the victim directory changed from %+v to %+v\n%s", i, victim, got, output)
@@ -396,8 +497,12 @@ func TestRemoteAlphaResetDisposableVaultNeverHandsOverAPlantedRaftLink(t *testin
 		if _, statErr := os.Stat(f.backup); statErr != nil {
 			t.Fatalf("trial %d: the old raft directory is not at the backup path: %v\n%s", i, statErr, output)
 		}
-		if attackerWon {
-			planted++
+		if linkAtPath || stoppedAtPath {
+			if linkAtPath {
+				freePlanted++
+			} else {
+				freeStopped++
+			}
 			if err == nil || !strings.Contains(output, "something created "+f.raft+" after the move") {
 				t.Fatalf("trial %d: the reset did not stop at the planted link: %v\n%s", i, err, output)
 			}
@@ -416,9 +521,10 @@ func TestRemoteAlphaResetDisposableVaultNeverHandsOverAPlantedRaftLink(t *testin
 			t.Fatalf("trial %d: the new raft directory is %+v", i, got)
 		}
 	}
-	t.Logf("the racing process planted its link in %d of %d trials", planted, trials)
-	if planted == 0 {
-		t.Fatalf("the racing process never planted its link in %d trials, so the race was not exercised", trials)
+	t.Logf("the racing process made %d link attempts; its link was at the raft path in %d of %d trials;"+
+		" the reset stopped at a raced path in %d more", attempts, freePlanted, trials, freeStopped)
+	if attempts == 0 {
+		t.Fatalf("the racing process made no link attempt in %d trials, so the race was not exercised", trials)
 	}
 }
 
