@@ -171,14 +171,6 @@ func hasOverlappingRuntimeMountTargets(targets []string) bool {
 	return false
 }
 
-func stagedRuntimeMountTargets(mounts []stagedRuntimeMount) []string {
-	targets := make([]string, 0, len(mounts))
-	for _, mount := range mounts {
-		targets = append(targets, mount.targetPath)
-	}
-	return targets
-}
-
 func resolvedRuntimeMountTargets(mounts []resolvedMountPlan) []string {
 	targets := make([]string, 0, len(mounts))
 	for _, mount := range mounts {

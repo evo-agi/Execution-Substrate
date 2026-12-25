@@ -1079,21 +1079,6 @@ func writeBlobBytes(t *testing.T, rootDir string, data []byte) string {
 	return digest
 }
 
-func overwriteBlobBytes(t *testing.T, rootDir string, digest string, data []byte) {
-	t.Helper()
-
-	blobPath, err := arsstore.ResolvePath(rootDir, digest)
-	if err != nil {
-		t.Fatalf("resolve blob path: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
-		t.Fatalf("mkdir blob dir: %v", err)
-	}
-	if err := os.WriteFile(blobPath, data, 0o600); err != nil {
-		t.Fatalf("overwrite blob: %v", err)
-	}
-}
-
 func readJSONBlob(t *testing.T, rootDir string, digest string, target any) {
 	t.Helper()
 
@@ -1311,19 +1296,6 @@ func (f *tlsFixture) clientTLSConfigForServer(t *testing.T, serverName string, s
 	return cfg
 }
 
-func (f *tlsFixture) serverTLSConfig(t *testing.T, serverName string) *tls.Config {
-	t.Helper()
-
-	rootCAs := x509.NewCertPool()
-	rootCAs.AddCert(f.runtimeCA)
-
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    rootCAs,
-		ServerName: serverName,
-	}
-}
-
 func signedArtifactEvidenceJSON(
 	t *testing.T,
 	fixture *tlsFixture,
@@ -1453,11 +1425,6 @@ func artifactDiscoveryJSON(
 			MediaType: "application/octet-stream",
 		},
 	})
-}
-
-func digestBytes(data []byte) string {
-	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func createCertificateAuthority(t *testing.T, commonName string) (*x509.Certificate, *rsa.PrivateKey, []byte) {
