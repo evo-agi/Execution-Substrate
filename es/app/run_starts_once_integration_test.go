@@ -134,6 +134,23 @@ func TestARunWhoseReplacementNomadHoldsBackIsNotOver(t *testing.T) {
 func TestARunThatNomadStartsTooLateRunsNothing(t *testing.T) {
 	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{})
 	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\necho ran > /execution/run/result/ran\necho "+workloadStartedLine+"\n"))
+	// Of a container that ends right after its start, Nomad now and then keeps
+	// not one line. Then the next run has to say why it was refused.
+	reason := ""
+	for run := 0; run < 3 && reason == ""; run++ {
+		reason = refuseALateStart(t, stack)
+	}
+	if !strings.Contains(reason, "may start only within 1h0m0s: submit it as a new run") {
+		t.Fatalf("the refused start does not say why: %q", reason)
+	}
+}
+
+// refuseALateStart submits a run that Nomad starts two hours after ES admitted
+// it, checks that nothing of it ran, and returns what Nomad kept of the reason
+// that the supervisor gave.
+func refuseALateStart(t *testing.T, stack *submitStack) string {
+	t.Helper()
+
 	setNodeEligibility(t, stack.nomad, "ineligible")
 	submitted := submitExecution(t, stack, 10, 128)
 	jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
@@ -156,15 +173,13 @@ func TestARunThatNomadStartsTooLateRunsNothing(t *testing.T) {
 	if !status.Terminal || status.ExitCode == nil || *status.ExitCode != startedLateExitCode {
 		t.Fatalf("ES does not report the run as refused for its age: %+v", status)
 	}
-	if reason := stack.nomad.allocStderrLogs(t, allocations[0].ID); !strings.Contains(reason, "may start only within 1h0m0s: submit it as a new run") {
-		t.Fatalf("the refused start does not say why: %q", reason)
-	}
 	if logs := fetchExecutionLogs(t, stack, submitted.RunID); logs != "" {
 		t.Fatalf("a run that started too late wrote a log: %q", logs)
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "result", "ran")); !os.IsNotExist(err) {
 		t.Fatalf("a run that started too late did its work: %v", err)
 	}
+	return stack.nomad.allocStderrLogs(t, allocations[0].ID)
 }
 
 // When Nomad or Docker lost sight of the run's container, Nomad says that the
