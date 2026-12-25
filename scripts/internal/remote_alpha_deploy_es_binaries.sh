@@ -1936,12 +1936,6 @@ EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
 
-  if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-    remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty "${script}" \
-      "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
-      "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}"
-    return 0
-  fi
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}"
@@ -2161,15 +2155,33 @@ PY
 
 remote_alpha_deploy_es_binaries_stage_run_remote_check_only() {
   local output_path=$1
-  local script
+  local script stderr_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/check-helper-stderr.txt"
   script="$(cat <<EOF
 set -euo pipefail
 staged_wrapper=\$1
-sudo -n "\${staged_wrapper}" --check-only
+stderr_path=\$2
+sudo -n -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+status=0
+sudo -n "\${staged_wrapper}" --check-only 2>"\${stderr_path}" || status=\$?
+cat -- "\${stderr_path}" >&2 || true
+refused=false
+if [[ "\${status}" == "1" ]]; then
+  while IFS= read -r line || [[ -n "\${line}" ]]; do
+    if [[ "\${line}" == sudo:* ]]; then
+      refused=true
+      break
+    fi
+  done <"\${stderr_path}"
+fi
+unlink "\${stderr_path}" 2>/dev/null || true
+if [[ "\${refused}" == "true" ]]; then
+  exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+fi
+exit "\${status}"
 EOF
 )"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" >"${output_path}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" "${stderr_path}" >"${output_path}"
 }
 
 remote_alpha_deploy_es_binaries_stage_validate_check_report() {
@@ -2236,19 +2248,38 @@ PY
 }
 
 remote_alpha_deploy_es_binaries_stage_run_remote_apply() {
-  local script
+  local script stderr_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/apply-helper-stderr.txt"
   script="$(cat <<EOF
 set -euo pipefail
 staged_wrapper=\$1
 summary_path=\$2
 apply_stdout=\$3
-sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}"
+stderr_path=\$4
+sudo -n -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+status=0
+sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}" 2>"\${stderr_path}" || status=\$?
+cat -- "\${stderr_path}" >&2 || true
+refused=false
+if [[ "\${status}" == "1" ]]; then
+  while IFS= read -r line || [[ -n "\${line}" ]]; do
+    if [[ "\${line}" == sudo:* ]]; then
+      refused=true
+      break
+    fi
+  done <"\${stderr_path}"
+fi
+unlink "\${stderr_path}" 2>/dev/null || true
+if [[ "\${refused}" == "true" ]]; then
+  exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+fi
+exit "\${status}"
 EOF
 )"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}" \
+    "${stderr_path}"
 }
 
 remote_alpha_deploy_es_binaries_stage_run_interactive_apply_sequence() {
@@ -2754,6 +2785,11 @@ done' \
     remote_alpha_deploy_es_binaries_stage_run_remote_check_only "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}"
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=$?
     set -e
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=""
+      remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused for root-owned staged ES binary deployment execution"
+      return 1
+    fi
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
   fi
 
@@ -2777,6 +2813,8 @@ done' \
     return 1
   fi
   if [[ "${overall}" == "blocker" ]]; then
+    printf 'remote alpha ES binary deployment: check-only result is %s; report: %s\n' \
+      "${overall}" "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}" >&2
     return 1
   fi
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "apply" ]]; then
@@ -2816,6 +2854,15 @@ done' \
     remote_alpha_deploy_es_binaries_stage_run_remote_apply
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=$?
     set -e
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
+      local apply_batch_status="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}"
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=""
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN="false"
+      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
+      remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused before ES binary deployment apply started"
+      echo "remote alpha ES binary deployment: the apply batch ended with exit status ${apply_batch_status} before apply started; nothing was deployed" >&2
+      return 1
+    fi
   fi
 
   remote_alpha_deploy_es_binaries_stage_fetch_apply_summary "${tmpdir}/apply-stdout.txt" || {
@@ -2825,6 +2872,20 @@ done' \
   REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
   remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" != "0" ]]; then
+    local apply_result apply_summary_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"
+    apply_result="$(
+      remote_alpha_deploy_es_binaries_json_field "${apply_summary_path}" "overall_classification" 2>/dev/null || true
+    )"
+    if [[ -z "${apply_result}" ]]; then
+      apply_result="$(
+        remote_alpha_deploy_es_binaries_json_field "${apply_summary_path}" "result.status" 2>/dev/null || true
+      )"
+    fi
+    if [[ -z "${apply_result}" && "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" == "1" ]]; then
+      apply_result="blocker"
+    fi
+    printf 'remote alpha ES binary deployment: apply result is %s; report: %s\n' \
+      "${apply_result:-unknown}" "${apply_summary_path}" >&2
     return 1
   fi
 }

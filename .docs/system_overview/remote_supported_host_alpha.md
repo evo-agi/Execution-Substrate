@@ -6802,6 +6802,13 @@ The required operator flow for this binary-deployment surface is:
    works once, and the wrapper takes it away. With or without
    `--interactive-sudo`, a check whose exit status does not fit its report is a
    `wrapper_tooling_error`, and apply does not run.
+   Without `--interactive-sudo`, the check and apply batches also ask `sudo -n`
+   before starting the helper: a refusal is `sudo_unavailable`, the check or
+   apply did not run, and its exit code is `null`.
+   When the check report is a blocker, or a fetched apply summary ends with
+   the apply's exit status not `0`, the wrapper prints one stderr line with
+   the result and the report's path; the report and the helper staging record
+   stay in the output folder.
    `systemctl restart` returns before ES listens, so after the restart apply
    probes `/health` once a second until ES answers it as ready: HTTP 200
    with `"status": "healthy"` and `"ready": true`, the rule ES applies to a
