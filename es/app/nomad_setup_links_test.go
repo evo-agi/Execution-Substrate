@@ -60,7 +60,8 @@ func linuxSetupServiceHarness(t *testing.T) string {
 		harness += linuxSetupFunction(t, text, name)
 	}
 	return harness + "NOMAD_CONFIG_DIR=\"$1/etc\"\n" +
-		linuxSetupDefinitions(t, text, "NOMAD_CONFIG_PATH", "NOMAD_CONFIG_BACKUP_PATH", "NOMAD_TLS_DIR", "NOMAD_MANAGED_MARKER") + `
+		linuxSetupDefinitions(t, text, "NOMAD_CONFIG_PATH", "NOMAD_CONFIG_BACKUP_PATH", "NOMAD_TLS_DIR", "NOMAD_MANAGED_MARKER",
+			"NOMAD_FIRST_START", "NOMAD_OPEN_TO_CLIENTS", "NOMAD_FIRST_START_ONLY") + `
 install() {
   local mode=""
   while [[ $# -gt 1 ]]; do
@@ -121,6 +122,19 @@ func renderedNomadConfig(t *testing.T, dataDir, configDir string) string {
 		}
 		return value
 	})
+}
+
+// firstStartNomadConfig is renderedNomadConfig as the setup writes it for a
+// Nomad whose ACLs it has not bootstrapped yet: HTTPS clients need a
+// certificate.
+func firstStartNomadConfig(t *testing.T, dataDir, configDir string) string {
+	t.Helper()
+	const setting = "\n  verify_https_client    = "
+	config := renderedNomadConfig(t, dataDir, configDir)
+	if strings.Count(config, setting+"false\n") != 1 {
+		t.Fatal("the nomad.hcl template does not say once that HTTPS clients need no certificate")
+	}
+	return strings.Replace(config, setting+"false\n", setting+"true\n", 1)
 }
 
 // requireRegularFile fails unless path is a regular file (not a link) with
@@ -291,7 +305,7 @@ printf '%s' "${NOMAD_CONFIG_CHANGED}"
 	run := func(t *testing.T, p paths) (string, string) {
 		t.Helper()
 		newConfig := filepath.Join(p.outside, "new-config")
-		if err := os.WriteFile(newConfig, []byte(renderedNomadConfig(t, p.data, p.config)+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(newConfig, []byte(firstStartNomadConfig(t, p.data, p.config)+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		command := exec.Command("bash", "-c", linuxSetupServiceHarness(t)+steps, "bash", p.data, newConfig)
@@ -305,7 +319,7 @@ printf '%s' "${NOMAD_CONFIG_CHANGED}"
 	}
 	written := func(t *testing.T, p paths) string {
 		t.Helper()
-		want := renderedNomadConfig(t, p.data, p.config) + "\n"
+		want := firstStartNomadConfig(t, p.data, p.config) + "\n"
 		if strings.HasSuffix(want, "\n\n") || !strings.HasPrefix(want, "# Managed by Execution Substrate") {
 			t.Fatalf("the rendered template is not one block ending in one newline: %q", want)
 		}
@@ -721,7 +735,7 @@ func TestLinuxSetupReadsNomadConfigOnlyWhenItIsARegularFile(t *testing.T) {
 		if output, err := run(t, data); err != nil {
 			t.Fatalf("install_nomad_service_config: %v %s", err, output)
 		}
-		requireRegularFile(t, hcl, renderedNomadConfig(t, data, config)+"\n", 0o640)
+		requireRegularFile(t, hcl, firstStartNomadConfig(t, data, config)+"\n", 0o640)
 		if matches, _ := filepath.Glob(hcl + ".execution-substrate.bak.*"); len(matches) != 0 {
 			t.Fatalf("a FIFO was backed up: %v", matches)
 		}

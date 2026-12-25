@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,12 +23,15 @@ import (
 // setupNomadStandIn is a Nomad that the setup script can bootstrap and
 // qualify. secret is what its ACLs were bootstrapped with, "" for not yet.
 // asked, if set, runs when the script first asks what a token is, after the
-// answer is settled.
+// answer is settled. received, if set, runs before each answer. While
+// leaderless, Nomad elects a leader.
 type setupNomadStandIn struct {
 	*recordingNomadStandIn
-	state  sync.Mutex
-	secret string
-	asked  func(token string)
+	state      sync.Mutex
+	secret     string
+	asked      func(token string)
+	received   func(r *http.Request)
+	leaderless bool
 }
 
 func startSetupNomadStandIn(t *testing.T) *setupNomadStandIn {
@@ -39,8 +43,15 @@ func startSetupNomadStandIn(t *testing.T) *setupNomadStandIn {
 		token := r.Header.Get("X-Nomad-Token")
 		known := token != "" && token == nomad.secret
 		answer := func(value any) { _ = json.NewEncoder(w).Encode(value) }
+		if nomad.received != nil {
+			nomad.received(r)
+		}
 		switch r.URL.Path {
 		case "/v1/status/leader":
+			if nomad.leaderless {
+				answer("")
+				return
+			}
 			answer("127.0.0.1:4647")
 			return
 		case "/v1/acl/bootstrap":
@@ -116,22 +127,9 @@ func runSetupQualify(t *testing.T, nomad *setupNomadStandIn, aclDir string, prog
 		// Only root can give a folder to root.
 		"install": "for folder; do :; done\nexec mkdir -m 0755 -- \"$folder\"",
 	}
-	for name, body := range programs {
-		all[name] = body
-	}
-	for name, body := range all {
-		call += `real="$(command -v ` + name + ` || true)"
-printf '#!/bin/sh\nreal=%s\nsteps=%s\n' "${real}" "${steps}" >"${programs}/` + name + `"
-cat >>"${programs}/` + name + `" <<'PROGRAM'
-` + body + `
-PROGRAM
-chmod 0755 "${programs}/` + name + `"
-`
-	}
-	call += `PATH="${programs}:${PATH}"
-hash -r
-sudo() {
-  if [[ "$1" == sh ]]; then echo "sudo sh" >>"${steps}"; else echo "sudo $*" >>"${steps}"; fi
+	maps.Copy(all, programs)
+	call += setupStandInPrograms(all) + `sudo() {
+  if [[ "$1" == flock ]]; then echo "sudo ${*:1:8}" >>"${steps}"; else echo "sudo $*" >>"${steps}"; fi
   "$@"
 }
 docker_ready_for_operator() { :; }
@@ -148,8 +146,26 @@ echo "ready=${SUPPORTED_SUBSTRATE_READY}"`
 	if err != nil {
 		t.Fatalf("the run gave sudo no command: %v output=%s", err, run.output)
 	}
-	run.steps = strings.Split(strings.TrimSpace(strings.ReplaceAll(string(data), aclDir, "DIR")), "\n")
+	run.steps = strings.Split(strings.TrimSpace(strings.NewReplacer(aclDir, "DIR", filepath.Dir(aclDir), "NOMAD").Replace(string(data))), "\n")
 	return run
+}
+
+// setupStandInPrograms is shell text that puts each of the programs first in
+// the PATH of the shell that runs it, in the folder "$programs".
+func setupStandInPrograms(programs map[string]string) string {
+	text := ""
+	for name, body := range programs {
+		text += `real="$(command -v ` + name + ` || true)"
+printf '#!/bin/sh\nreal=%s\nsteps=%s\n' "${real}" "${steps}" >"${programs}/` + name + `"
+cat >>"${programs}/` + name + `" <<'PROGRAM'
+` + body + `
+PROGRAM
+chmod 0755 "${programs}/` + name + `"
+`
+	}
+	return text + `PATH="${programs}:${PATH}"
+hash -r
+`
 }
 
 // requireNomadNotStarted: the run ended with this one message of its own,
@@ -216,7 +232,7 @@ func TestLinuxSetupStartsNoNomadBeforeItSavedTheToken(t *testing.T) {
 		},
 		{
 			name: "remove what an earlier run left", saved: true, program: "rm", body: unless(`[ "$1" = -f ]`) + fails, kept: true,
-			want: "could not remove FILE.execution-substrate-new",
+			want: "could not save Nomad's management token in FILE",
 		},
 		{
 			// It prints a whole secret first: its failure counts all the same.
@@ -300,6 +316,7 @@ func TestLinuxSetupStartsNoNomadBeforeItSavedTheToken(t *testing.T) {
 		"an empty file":   "",
 		"part of a token": newRandomNomadToken()[:10],
 		"two tokens":      newRandomNomadToken() + "\n" + newRandomNomadToken() + "\n",
+		"capital letters": "ABCDEF01" + newRandomNomadToken()[8:] + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			nomad := startSetupNomadStandIn(t)
@@ -309,7 +326,7 @@ func TestLinuxSetupStartsNoNomadBeforeItSavedTheToken(t *testing.T) {
 				t.Fatal(err)
 			}
 			run := runSetupQualify(t, nomad, aclDir, nil)
-			requireNomadNotStarted(t, nomad, run, "nomad acl: "+path+" does not hold one Nomad token, so this run did not start Nomad")
+			requireNomadNotStarted(t, nomad, run, "nomad acl: "+path+" does not hold one Nomad token, so this run did not start Nomad; put Nomad's management token there (root, 0600), or remove the file if Nomad's ACLs were never bootstrapped, then rerun")
 			if kept, err := os.ReadFile(path); err != nil || string(kept) != content {
 				t.Fatalf("the refused run changed the file: %v", err)
 			}
@@ -345,9 +362,7 @@ exec "$real" "$@"`,
 	saved := requireQualifiedWithSavedToken(t, nomad, aclDir, run, "bootstrapped")
 	if got, want := untilNomadStarts(run), `sudo test -d DIR
 sudo install -d -o root -g root -m 0755 DIR
-sudo rm -f -- DIR/management-token.execution-substrate-new
-sudo test -e DIR/management-token
-sudo sh
+sudo flock -w 60 -E 75 -- NOMAD sh
 sync -- management-token.execution-substrate-new 37
 ln
 sudo cat DIR/management-token
@@ -362,8 +377,7 @@ sudo systemctl enable --now nomad`; got != want {
 		t.Fatal("the rerun did not keep the saved secret")
 	}
 	if got, want := untilNomadStarts(run), `sudo test -d DIR
-sudo rm -f -- DIR/management-token.execution-substrate-new
-sudo test -e DIR/management-token
+sudo flock -w 60 -E 75 -- NOMAD sh
 sudo cat DIR/management-token
 sudo sync -f -- DIR/management-token
 sync -f management-token 37
@@ -458,8 +472,45 @@ exec "$real" "$@"`})
 }
 
 // TestLinuxSetupLosesNoTokenToASecondRun: two setup runs at once share the
-// names in the token folder, so one can meet the other's work at any step.
+// names in the token folder, so they save a secret one after the other, and
+// both use the one that got the name.
 func TestLinuxSetupLosesNoTokenToASecondRun(t *testing.T) {
+	t.Run("both at once", func(t *testing.T) {
+		for range 5 {
+			nomad := startSetupNomadStandIn(t)
+			aclDir := newNomadACLDir(t)
+			var runs [2]setupQualifyRun
+			var both sync.WaitGroup
+			for i := range runs {
+				both.Go(func() { runs[i] = runSetupQualify(t, nomad, aclDir, nil) })
+			}
+			both.Wait()
+			saved := readNomadTokenFile(t, filepath.Join(aclDir, "management-token"))
+			for _, run := range runs {
+				if run.err != nil || !strings.HasSuffix(run.output, "\nready=1\n") {
+					t.Fatalf("a run stopped at the other: %v output=%s", run.err, run.output)
+				}
+			}
+			if nomad.bootstrappedWith() != saved {
+				t.Fatal("Nomad's ACLs do not stand with the saved secret")
+			}
+			requireQualifiedWithSavedToken(t, nomad, aclDir, runSetupQualify(t, nomad, aclDir, nil), "enforced")
+		}
+	})
+	t.Run("the other does not end", func(t *testing.T) {
+		nomad := startSetupNomadStandIn(t)
+		aclDir := newNomadACLDir(t)
+		// The stand-in waits for no time instead of the 60 seconds.
+		run := runSetupQualify(t, nomad, aclDir, map[string]string{"flock": `[ "$1 $2" = "-w 60" ] || exit 1
+shift 2
+exec "$real" "$4" "$real" -n "$@"`})
+		want := "nomad acl: another process has locked " + filepath.Dir(aclDir) + " for 60 seconds\n" +
+			"nomad acl: could not save Nomad's management token in " + filepath.Join(aclDir, "management-token") + ", so this run did not start Nomad; fix the error above, then rerun\n"
+		if run.err == nil || run.output != want || len(nomad.requests()) != 0 {
+			t.Fatalf("the run did not end with %q: %v output=%q", want, run.err, run.output)
+		}
+		requireQualifiedWithSavedToken(t, nomad, aclDir, runSetupQualify(t, nomad, aclDir, nil), "bootstrapped")
+	})
 	t.Run("the other's secret gets the name", func(t *testing.T) {
 		nomad := startSetupNomadStandIn(t)
 		aclDir := newNomadACLDir(t)
@@ -540,9 +591,9 @@ func TestLinuxSetupBootstrapReadsNomadsAnswers(t *testing.T) {
 	long := strings.Repeat("0123456789", 30)
 	for _, test := range []struct {
 		name            string
-		self            int
+		self            int // 0: Nomad closes the connection
 		selfBody        string
-		bootstrap       int // 0: Nomad closes the connection
+		bootstrap       int // 0 as above
 		bootstrapBody   string
 		want            string // the run's last line, with FILE for the token file
 		wantNoBootstrap bool
@@ -558,6 +609,16 @@ func TestLinuxSetupBootstrapReadsNomadsAnswers(t *testing.T) {
 			want: "nomad acl: ACLs were bootstrapped before and FILE does not hold that management token; put it there (root, 0600) or follow Nomad's ACL bootstrap reset procedure, then rerun",
 		},
 		{
+			name: "no answer about the saved secret", self: 0,
+			bootstrap: http.StatusBadRequest, bootstrapBody: "ACL Bootstrap already done (reset index: 7)\n",
+			want: "nomad acl: ACLs were bootstrapped before, but Nomad did not say whether it knows the token in FILE (HTTP 000); rerun this script",
+		},
+		{
+			name: "an error about the saved secret", self: http.StatusInternalServerError, selfBody: "No cluster leader",
+			bootstrap: http.StatusBadRequest, bootstrapBody: "ACL Bootstrap already done (reset index: 7)\n",
+			want: "nomad acl: ACLs were bootstrapped before, but Nomad did not say whether it knows the token in FILE (HTTP 500); rerun this script",
+		},
+		{
 			name: "errors", self: http.StatusInternalServerError, selfBody: `{"Type":"management"}`,
 			bootstrap: http.StatusInternalServerError, bootstrapBody: long + "\n",
 			want: "nomad acl: bootstrap returned HTTP 500: " + long[:200],
@@ -565,6 +626,15 @@ func TestLinuxSetupBootstrapReadsNomadsAnswers(t *testing.T) {
 		{
 			name: "a short error", self: http.StatusForbidden, bootstrap: http.StatusBadGateway, bootstrapBody: "no\nleader\n",
 			want: "nomad acl: bootstrap returned HTTP 502: no\nleader",
+		},
+		{
+			name: "another refusal", self: http.StatusForbidden, bootstrap: http.StatusBadRequest, bootstrapBody: "Invalid acl token\n",
+			want: "nomad acl: bootstrap returned HTTP 400: Invalid acl token",
+		},
+		{
+			name: "that refusal in an error", self: http.StatusForbidden,
+			bootstrap: http.StatusInternalServerError, bootstrapBody: "ACL bootstrap already done (reset index: 7)\n",
+			want: "nomad acl: bootstrap returned HTTP 500: ACL bootstrap already done (reset index: 7)",
 		},
 		{
 			name: "no answer", self: http.StatusForbidden,

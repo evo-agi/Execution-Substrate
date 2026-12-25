@@ -37,7 +37,7 @@ fi`)
 // runSetupNomadACLSnippet runs a snippet with the setup script's
 // nomad_acl_bootstrap functions and its CPU visibility diagnostics defined,
 // expecting Nomad's listener to belong to nomadUID and its certificate to
-// come from caFile's CA.
+// come from caFile's CA. aclDir's parent stands for Nomad's data directory.
 func runSetupNomadACLSnippet(t *testing.T, addr string, caFile string, aclDir string, leaderWaitSeconds int, nomadUID int, call string) (string, error) {
 	t.Helper()
 	setup := filepath.Join(executionPlatformRepoRootPath(), "scripts", "70_linux_setup.sh")
@@ -56,6 +56,8 @@ eval "$(sed -n '/^# BEGIN nomad_cpu_visibility_diagnostics/,/^# END nomad_cpu_vi
 		"NOMAD_ACL_MANAGEMENT_TOKEN_FILE=" + filepath.Join(aclDir, "management-token"),
 		"NOMAD_LEADER_WAIT_SECONDS=" + strconv.Itoa(leaderWaitSeconds),
 		"NOMAD_SERVICE_UID=" + strconv.Itoa(nomadUID),
+		"NOMAD_FIRST_START=0",
+		"NOMAD_DATA_DIR=" + filepath.Dir(aclDir),
 	}
 	output, err := command.CombinedOutput()
 	return string(output), err
@@ -144,7 +146,7 @@ func TestLinuxSetupBootstrapsNomadACLOnlyOnceNomadNamesALeader(t *testing.T) {
 	// happens.
 	aclDir := newNomadACLDir(t)
 	output, err := runSetupNomadACLBootstrap(t, server.URL, material.caFile, aclDir, 2)
-	if err == nil || !strings.Contains(output, "nomad: no leader within 2s, so ACLs cannot be bootstrapped") {
+	if err == nil || !strings.Contains(output, "nomad: no leader within 2s, so this run stops here") {
 		t.Fatalf("bootstrap went on without a named leader: %v output=%s", err, output)
 	}
 	for _, entry := range snapshot() {
@@ -254,13 +256,15 @@ func TestNomadACLToolRetriesABootstrapThatNeverTookEffect(t *testing.T) {
 // recordingNomadStandIn is a TLS 1.3 stand-in on loopback with a certificate
 // from fresh Nomad TLS material, run by the test's own user. answer handles
 // each request after it is logged; the log keeps every request's path, token
-// header and body. hellos counts the TLS handshakes clients began.
+// header and body. hellos counts the TLS handshakes clients began. tlsConfig,
+// if set, chooses the TLS settings for each of them.
 type recordingNomadStandIn struct {
 	*httptest.Server
-	material nomadTLSMaterial
-	mu       sync.Mutex
-	log      []string
-	hellos   atomic.Int32
+	material  nomadTLSMaterial
+	mu        sync.Mutex
+	log       []string
+	hellos    atomic.Int32
+	tlsConfig atomic.Pointer[func() (*tls.Config, error)]
 }
 
 func startRecordingNomadStandIn(t *testing.T, answer func(w http.ResponseWriter, r *http.Request, seen int)) *recordingNomadStandIn {
@@ -288,6 +292,9 @@ func startRecordingNomadStandIn(t *testing.T, answer func(w http.ResponseWriter,
 		Certificates: []tls.Certificate{certificate},
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 			standIn.hellos.Add(1)
+			if choose := standIn.tlsConfig.Load(); choose != nil {
+				return (*choose)()
+			}
 			return nil, nil
 		},
 	}
