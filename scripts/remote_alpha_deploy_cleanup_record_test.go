@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const cleanupRecordLeftPrefix = "remote alpha ES binary deployment: cleanup left "
@@ -826,6 +828,118 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordApplyConnectionBreakKeepsStagin
 	}
 }
 
+// A signal that ends the script while apply runs on the host leaves no exit
+// status of apply. The cleanup on the way out keeps root's staging folder and
+// says so, both fields are false, and apply can still end and write its
+// summary.
+func TestRemoteAlphaDeployESBinariesCleanupRecordScriptStoppedDuringApply(t *testing.T) {
+	for _, stop := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{"terminated", syscall.SIGTERM},
+		{"terminal closed", syscall.SIGHUP},
+	} {
+		t.Run(stop.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := strings.ReplaceAll("stopped-during-apply-"+stop.name, " ", "-")
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			uploadRoot := "/tmp/execution-substrate-es-binary-deployment-upload-" + runID
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			releasePath := filepath.Join(tmpDir, "apply-may-end")
+			helperPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_deploy_es_binaries.sh")
+			shellBody := cleanupRecordStageShellBody("", " --apply", runID, "", outputDir)
+			cmd := exec.Command("/bin/bash", "-c", fmt.Sprintf("set -euo pipefail\nsource %q\n%s\n", helperPath, shellBody))
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = h.env("FAKE_REMOTE_APPLY_WAITS_FOR=" + releasePath)
+			// A file, not a buffer: apply holds stderr open after the script ended.
+			stderrPath := filepath.Join(tmpDir, "stderr")
+			stderrFile, err := os.Create(stderrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stderrFile.Close()
+			cmd.Stderr = stderrFile
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan error, 1)
+			go func() { ended <- cmd.Wait() }()
+			summaryPath := fakeRemotePath(h.remoteRoot, artifactRoot+"/es-binary-deployment-summary.json")
+			applyStarted := func() bool { return strings.Contains(readIfExists(h.helperLogPath), "apply\t") }
+			applyEnded := func() bool { return strings.HasSuffix(readIfExists(summaryPath), "}\n") }
+			defer func() {
+				_ = cmd.Process.Kill()
+				if err := os.WriteFile(releasePath, nil, 0o600); err != nil {
+					t.Error(err)
+				}
+				if applyStarted() && !cleanupRecordWaitFor(applyEnded) {
+					t.Errorf("apply did not end with its summary at %s", summaryPath)
+				}
+			}()
+			if !cleanupRecordWaitFor(applyStarted) {
+				t.Fatalf("apply did not start\nstderr=%s", readIfExists(stderrPath))
+			}
+			if err := cmd.Process.Signal(stop.signal); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-ended:
+				if err == nil {
+					t.Fatalf("the stopped script ended with 0\nstderr=%s", readIfExists(stderrPath))
+				}
+			case <-time.After(cleanupRecordWaitLimit):
+				t.Fatalf("the script did not end after the signal\nstderr=%s", readIfExists(stderrPath))
+			}
+			stderr := readIfExists(stderrPath)
+			if applyEnded() {
+				t.Fatal("apply ended before the script did, so this run shows nothing")
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			for field, want := range map[string]any{
+				"apply_ran":                 true,
+				"apply_exit_code":           nil,
+				"remote_cleanup_completed":  false,
+				"transient_staging_removed": false,
+			} {
+				if got, there := record[field]; !there || got != want {
+					t.Errorf("%s is %v, want %v", field, got, want)
+				}
+			}
+			for _, program := range []string{"es", "es-runtime-support"} {
+				if _, err := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot+"/payload/"+program)); err != nil {
+					t.Errorf("the running apply lost its program: %v", err)
+				}
+			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, uploadRoot)); !os.IsNotExist(err) {
+				t.Errorf("the upload folder %s is still on the host: %v", uploadRoot, err)
+			}
+			wantLine := cleanupRecordLeftPrefix + stagingRoot + " on ds@m75q-test because apply may still run"
+			if left := cleanupRecordLeftLines(stderr); len(left) != 1 || left[0] != wantLine {
+				t.Errorf("cleanup named %q on stderr, want one line %q\nstderr=%s", left, wantLine, stderr)
+			}
+		})
+	}
+}
+
+const cleanupRecordWaitLimit = 90 * time.Second
+
+func cleanupRecordWaitFor(done func() bool) bool {
+	for deadline := time.Now().Add(cleanupRecordWaitLimit); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if done() {
+			return true
+		}
+	}
+	return false
+}
+
 func TestRemoteAlphaDeployESBinariesCleanupRecordApplyMayStillRunRule(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -836,8 +950,11 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordApplyMayStillRunRule(t *testing
 		{"noninteractive apply ends with 255", "noninteractive", "true", "255", 0},
 		{"noninteractive apply ends with 127", "noninteractive", "true", "127", 1},
 		{"check-only connection break", "noninteractive", "false", "255", 1},
-		{"no apply exit code", "noninteractive", "true", "", 1},
-		{"nonnumeric apply exit code", "noninteractive", "true", "abc", 1},
+		{"no apply exit code yet", "noninteractive", "true", "", 0},
+		{"nonnumeric apply exit code", "noninteractive", "true", "abc", 0},
+		{"noninteractive apply ends with 0", "noninteractive", "true", "0", 1},
+		{"check-only without an apply exit code", "noninteractive", "false", "", 1},
+		{"interactive apply without an exit code", "interactive", "true", "", 1},
 		{"interactive apply ends with 255", "interactive", "true", "255", 1},
 	} {
 		tc := tc
@@ -1232,6 +1349,90 @@ remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
 	}
 	if _, statErr := os.Stat(hostArtifactRoot); !os.IsNotExist(statErr) {
 		t.Fatalf("the cut-off batch's trap made the artifact folder again: %v", statErr)
+	}
+}
+
+// An interactive batch writes its answer to the file it opened before it made
+// the staging folder. An artifact folder that was made again under the same
+// name while root's helper ran gets nothing.
+func TestRemoteAlphaDeployESBinariesCleanupRecordBatchAnswersOnlyInTheFileItOpened(t *testing.T) {
+	for _, operation := range []string{"--check-only", "--apply"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "cleanup-answer-remade" + strings.ReplaceAll(operation, "--", "-")
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID
+			env := h.env(
+				"FAKE_REMOTE_WRAPPER_REMOVES_DIR="+artifactRoot,
+				"FAKE_REMOTE_WRAPPER_REMOVES_DIR_ON="+operation,
+				"FAKE_REMOTE_WRAPPER_MAKES_FILE=staging-answer",
+			)
+			keepFolders := "remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() { return 0; }\n"
+			shellBody := cleanupRecordStageShellBody(keepFolders, " "+operation, runID, " --interactive-sudo", filepath.Join(tmpDir, "output"))
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			if got := readIfExists(fakeRemotePath(h.remoteRoot, artifactRoot+"/staging-answer")); got != "made later\n" {
+				t.Fatalf("the file in the folder that was made later holds %q, want it untouched\nstderr=%s", got, stderr)
+			}
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/" + runID
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); !os.IsNotExist(err) {
+				t.Fatalf("the batch did not reach its end, its staging folder is still there: %v", err)
+			}
+		})
+	}
+}
+
+// A batch that cannot open the file of its answer stops before it stages: it
+// could not take the previous answer back.
+func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(t *testing.T) {
+	for _, tc := range []struct {
+		operation, when, wantHelper string
+		wantStaged                  bool
+	}{
+		{"--check-only", "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=", "", false},
+		{"--apply", "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1", "check_only\t\n", true},
+	} {
+		t.Run(tc.operation, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "cleanup-no-answer-file" + strings.ReplaceAll(tc.operation, "--", "-")
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			answerPath := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + runID + "/staging-answer"
+			env := h.env("FAKE_REMOTE_FOLDER_AT="+answerPath, tc.when)
+			shellBody := cleanupRecordStageShellBody("", " "+tc.operation, runID, " --interactive-sudo", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			if !strings.Contains(string(stderr), answerPath+": Is a directory") {
+				t.Fatalf("stderr does not name the file that cannot be opened:\n%s", stderr)
+			}
+			if got := strings.TrimPrefix(readIfExists(h.helperLogPath), "<missing>"); got != tc.wantHelper {
+				t.Fatalf("root's helper ran as %q, want %q\nstderr=%s", got, tc.wantHelper, stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			for field, want := range map[string]any{
+				"apply_ran":                false,
+				"staging_occurred":         tc.wantStaged,
+				"remote_cleanup_completed": true,
+			} {
+				if got, there := record[field]; !there || got != want {
+					t.Errorf("%s is %v, want %v", field, got, want)
+				}
+			}
+		})
 	}
 }
 

@@ -395,6 +395,10 @@ if [[ "${1:-}" == "-n" ]]; then
 fi
 
 if [[ "${1:-}" == "-v" ]]; then
+  if [[ -n "${FAKE_REMOTE_FOLDER_AT:-}" && ( -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" || -s %q ) ]]; then
+    rm -rf -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_FOLDER_AT}"
+    mkdir -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_FOLDER_AT}"
+  fi
   if [[ -n "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" && ! -s %q ]]; then
     exit 0
   fi
@@ -421,8 +425,12 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
         ;;
       esac
   done
-  if [[ -n "${FAKE_REMOTE_WRAPPER_REMOVES_DIR:-}" ]]; then
+  if [[ -n "${FAKE_REMOTE_WRAPPER_REMOVES_DIR:-}" && "$*" == *"${FAKE_REMOTE_WRAPPER_REMOVES_DIR_ON:-}"* ]]; then
     rm -rf -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}"
+    if [[ -n "${FAKE_REMOTE_WRAPPER_MAKES_FILE:-}" ]]; then
+      mkdir -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}"
+      printf 'made later\n' > "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}/${FAKE_REMOTE_WRAPPER_MAKES_FILE}"
+    fi
   fi
 
   if [[ "$check_only" == "true" ]]; then
@@ -436,6 +444,14 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
 
   printf 'apply\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
   printf '%%s' "${FAKE_REMOTE_APPLY_STDERR:-}" >&2
+  if [[ -n "${FAKE_REMOTE_APPLY_WAITS_FOR:-}" ]]; then
+    for ((i = 0; i < 1200; i++)); do
+      if [[ -e "${FAKE_REMOTE_APPLY_WAITS_FOR}" ]]; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
   if [[ -n "${summary_path}" && -f %q ]]; then
     mkdir -p "$(dirname "${summary_path}")"
     cp %q "${summary_path}"
@@ -453,7 +469,7 @@ if [[ "${open_active}" == "true" ]]; then
   exit "${status}"
 fi
 exec "$@"
-`, h.sudoLogPath, h.helperLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
+`, h.sudoLogPath, h.helperLogPath, h.helperLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
 
 	return h
 }

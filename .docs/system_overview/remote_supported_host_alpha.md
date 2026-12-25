@@ -6805,10 +6805,11 @@ The required operator flow for this binary-deployment surface is:
    `remote_staged_path`, keep their values; with `--interactive-sudo` the
    first host step already makes a folder. When the connection broke while
    apply ran without `--interactive-sudo` (apply's exit status is 128 or
-   more), apply may still run and need its programs: the cleanup removes the
-   upload folder and any unkept artifact root, leaves root's staging folder,
-   says in one line `cleanup left <folder> on <host> because apply may still
-   run`, and both fields are `false`. The host batch tries every folder even
+   more), or the wrapper itself was stopped before apply ended, apply may
+   still run and need its programs: the cleanup removes the upload folder and
+   any unkept artifact root, leaves root's staging folder, says in one line
+   `cleanup left <folder> on <host> because apply may still run`, and both
+   fields are `false`. The host batch tries every folder even
    if one removal fails and fails at the
    end if a folder remains. The two user-owned `/tmp` folders are checked
    as the SSH user. Without a password the root-owned staging folder is
@@ -6820,11 +6821,12 @@ The required operator flow for this binary-deployment surface is:
    search is "cannot tell", while a missing parent means the folder is
    gone. Each interactive batch looks with sudo, at its end, at whether the
    staging folder is gone and leaves that answer in the run's artifact folder,
-   where the cleanup reads it before it removes that folder; it takes the
-   previous answer back before it makes the staging folder. Only the exact
-   answer "gone" counts as gone and the exact answer "left" as left; an
-   empty, cut-off or other answer counts as none, and the answer is used only
-   when the walk cannot tell. With no answer at all no interactive batch
+   where the cleanup reads it before it removes that folder; it opens the
+   file of its answer once, before it makes the staging folder, which takes
+   the previous answer back, and a batch that cannot open it stops there.
+   Only the exact answer "gone" counts as gone and the exact answer "left"
+   as left; an empty, cut-off or other answer counts as none, and the answer
+   is used only when the walk cannot tell. With no answer at all no interactive batch
    reached staging, so nothing is said about it, also when sudo refused its
    password. "Cannot tell" counts as not removed, sets the record false and
    prints one stderr line, `cleanup cannot tell whether <folder> is gone on

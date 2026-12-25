@@ -1652,9 +1652,10 @@ remote_alpha_deploy_es_binaries_stage_expect_apply() {
   fi
 }
 
-# Whether apply may still run on the host: without --interactive-sudo ssh
-# ended it with 255 or a signal (128 and up), and apply may still need the
-# programs in root's staging folder.
+# Whether apply may still run on the host, without --interactive-sudo, and
+# need the programs in root's staging folder. Only an exit status below 128
+# shows that it ended: with 255 or a signal (128 and up) ssh ended without it,
+# and there is no status yet when this script is stopped while apply runs.
 remote_alpha_deploy_es_binaries_stage_apply_may_still_run() {
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
     return 1
@@ -1663,10 +1664,10 @@ remote_alpha_deploy_es_binaries_stage_apply_may_still_run() {
     return 1
   fi
   local code="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}"
-  if (LC_ALL=C; [[ "${code}" =~ ^[0-9]{1,3}$ ]]) && (( 10#${code} >= 128 )); then
-    return 0
+  if (LC_ALL=C; [[ "${code}" =~ ^[0-9]{1,3}$ ]]) && (( 10#${code} < 128 )); then
+    return 1
   fi
-  return 1
+  return 0
 }
 
 # Fetches the summary of this run's apply, which apply names last on stdout
@@ -1914,14 +1915,14 @@ cleanup() {
   staging_check='if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20'
   sudo /bin/bash -c "\${staging_check}" remote-alpha-stage-staging-check "\${staging_root}" || staging_check_status=\$?
   if [[ "\${staging_check_status}" == "20" ]]; then
-    { printf 'gone\n' > "\${answer_path}"; } 2>/dev/null || true
+    { printf 'gone\n' >&9; } 2>/dev/null || true
   elif [[ "\${staging_check_status}" == "10" ]]; then
-    { printf 'left\n' > "\${answer_path}"; } 2>/dev/null || true
+    { printf 'left\n' >&9; } 2>/dev/null || true
   fi
   return 0
 }
+exec 9>"\${answer_path}"
 trap cleanup EXIT
-{ : > "\${answer_path}"; } 2>/dev/null || true
 sudo rm -rf -- "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts"
@@ -2227,14 +2228,14 @@ cleanup() {
   staging_check='if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20'
   sudo /bin/bash -c "\${staging_check}" remote-alpha-stage-staging-check "\${staging_root}" || staging_check_status=\$?
   if [[ "\${staging_check_status}" == "20" ]]; then
-    { printf 'gone\n' > "\${answer_path}"; } 2>/dev/null || true
+    { printf 'gone\n' >&9; } 2>/dev/null || true
   elif [[ "\${staging_check_status}" == "10" ]]; then
-    { printf 'left\n' > "\${answer_path}"; } 2>/dev/null || true
+    { printf 'left\n' >&9; } 2>/dev/null || true
   fi
   return 0
 }
+exec 9>"\${answer_path}"
 trap cleanup EXIT
-{ : > "\${answer_path}"; } 2>/dev/null || true
 sudo rm -rf -- "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}"
 sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts"
