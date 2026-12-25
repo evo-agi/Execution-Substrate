@@ -673,7 +673,7 @@ client_run_request_status_name_is_valid() {
     printf 'client_run_request: status variable name is invalid: %s\n' "${name:-<empty>}" >&2
     return 1
   fi
-  if declaration="$(declare -p "${name}" 2>/dev/null)"; then
+  if declaration="$(client_subshell_prepare; declare -p "${name}" 2>/dev/null)"; then
     flags="${declaration#declare -}"
     flags="${flags%% *}"
     case "${flags}" in

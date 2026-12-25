@@ -114,6 +114,48 @@ func (ws clientStubWorkspace) runUntilSignaled(t *testing.T, script string, args
 	return run
 }
 
+// runUntilSignalOrExit runs a client helper as the leader of its own process
+// group and accepts a signal that ends it or a run that reaches a normal
+// nonzero exit.
+func (ws clientStubWorkspace) runUntilSignalOrExit(t *testing.T, script string, args []string, extra map[string]string) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const limit = 60 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(extra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = limit
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("%s did not end within %s (%v):\n%s", script, limit, err, output)
+	}
+	run := clientScriptRun{output: string(output)}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("%s: %v:\n%s", script, err, output)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
 // submitReport is a failure report as client_print_failure_report prints it,
 // and the reason that summary.json holds for the same failure.
 type submitReport struct {
@@ -180,6 +222,8 @@ type submitSignalCase struct {
 	// When it is not empty, the signal came after ES accepted the submit, so
 	// the output must carry this accepted-run follow-up instead of a report.
 	acceptedRunID string
+	// The signal may leave the script to reach its normal nonzero exit.
+	allowExit bool
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -192,6 +236,9 @@ func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script stri
 		extra["BASH_ENV"] = signalBeforeScriptCommand(t, ws, tc.before, tc.signal)
 	} else {
 		installSignalingCommand(t, ws, tc.command, tc.nth, tc.signal)
+	}
+	if tc.allowExit {
+		return ws.runUntilSignalOrExit(t, script, args, extra)
 	}
 	return ws.runUntilSignaled(t, script, args, extra, tc.signal)
 }
@@ -1045,8 +1092,9 @@ func TestExecuteLoopWritesSummaryWhenSignalHitsCommandSubstitution(t *testing.T)
 }
 
 // A signal between the recorded failure's exit 1 and the first line of the
-// exit handler must not lose summary.json: the failure path writes the
-// summary before it exits.
+// exit handler must leave one summary with the recorded failure and end the
+// script with a nonzero status. Bash may end the script by the signal or let
+// the exit handler run to its end and exit 1.
 func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T) {
 	const statusNotFoundBody = `{"success":false,"error":"execution was not found","code":"execution_not_found"}`
 	for _, signal := range []struct {
@@ -1069,8 +1117,9 @@ func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T
 				"STUB_STATUS_BODY":   statusNotFoundBody,
 			}
 			tc := submitSignalCase{
-				before: "local exit_code=$?",
-				signal: signal.sig,
+				before:    "local exit_code=$?",
+				signal:    signal.sig,
+				allowExit: true,
 			}
 			run := tc.run(
 				t,
@@ -1079,8 +1128,17 @@ func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T
 				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
 				extra,
 			)
+			if _, err := os.Stat(filepath.Join(ws.dir, "signaled")); err != nil {
+				t.Fatalf("the signal was not sent before the exit handler: %v\n%s", err, run.output)
+			}
+			if run.exitCode == 0 {
+				t.Fatalf("script ended with exit code 0 after %s:\n%s", signal.sig, run.output)
+			}
 			if !strings.Contains(run.output, "execution: failed\n") {
 				t.Fatalf("output lacks the status failure report:\n%s", run.output)
+			}
+			if got := strings.Count(run.output, "failure category: "); got != 1 {
+				t.Fatalf("output holds %d failure summaries, want 1:\n%s", got, run.output)
 			}
 			summary := readExecuteLoopSummary(t, run)
 			wantNext := outcomeNextStep(endedRunID, false, acceptedRunAdviceInput, "input")
@@ -1088,6 +1146,7 @@ func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T
 				summary.FailedPhase != "execution" ||
 				summary.FailureCategory != inputCategory ||
 				summary.ErrorCode != "execution_not_found" ||
+				summary.Message != "execution was not found" ||
 				summary.NextStep != wantNext {
 				t.Fatalf("summary %+v, want the recorded status failure with next %q:\n%s",
 					summary, wantNext, run.output)

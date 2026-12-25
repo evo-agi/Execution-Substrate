@@ -3381,6 +3381,120 @@ printf '%s\n' "${value}"
 	}
 }
 
+func TestClientRunRequestStatusNameValidationPreparesItsSubshell(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	trapLog := filepath.Join(ws.dir, "status-name-traps.txt")
+	script := "set -euo pipefail\n" +
+		"source scripts/internal/client_failures.sh\n" +
+		"status_name_value=\"untouched\"\n" +
+		"declare() {\n" +
+		"  if [[ \"$1\" == \"-p\" ]]; then\n" +
+		"    trap -p HUP TERM INT >> \"${STATUS_NAME_TRAP_LOG}\"\n" +
+		"  fi\n" +
+		"  builtin declare \"$@\"\n" +
+		"}\n" +
+		"client_run_request_status_name_is_valid status_name_value\n"
+	run := runClientFailuresScript(t, ws, script, map[string]string{"STATUS_NAME_TRAP_LOG": trapLog})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	body, err := os.ReadFile(trapLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"trap -- 'exit 129' SIGHUP",
+		"trap -- 'exit 143' SIGTERM",
+		"trap -- 'exit 130' SIGINT",
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("status name check subshell lacks %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestClientRunRequestStatusNameChecksAndCallerLocal(t *testing.T) {
+	t.Run("refusals", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  string
+			target string
+			want   string
+		}{
+			{
+				name:   "empty",
+				target: "",
+				want:   "client_run_request: status variable name is invalid: <empty>",
+			},
+			{
+				name:   "invalid",
+				target: "status-name",
+				want:   "client_run_request: status variable name is invalid: status-name",
+			},
+			{
+				name:   "read-only",
+				setup:  "readonly status_name_ro=\"held\"\n",
+				target: "status_name_ro",
+				want:   "client_run_request: status variable name is read-only: status_name_ro",
+			},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				script := "set -euo pipefail\n" +
+					"source scripts/internal/client_failures.sh\n" +
+					tc.setup +
+					fmt.Sprintf("if client_run_request_status_name_is_valid %q; then\n", tc.target) +
+					"  rc=0\n" +
+					"else\n" +
+					"  rc=$?\n" +
+					"fi\n" +
+					"printf 'rc=%s\\n' \"${rc}\"\n"
+				run := runClientFailuresScript(t, ws, script, nil)
+				if run.exitCode != 0 {
+					t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+				}
+				if !strings.Contains(run.output, "rc=1\n") {
+					t.Errorf("output lacks rc=1:\n%s", run.output)
+				}
+				var refusals []string
+				for _, line := range strings.Split(run.output, "\n") {
+					if strings.HasPrefix(line, "client_run_request:") {
+						refusals = append(refusals, line)
+					}
+				}
+				if len(refusals) != 1 || refusals[0] != tc.want {
+					t.Fatalf("refusals %q, want one line %q\noutput:\n%s", refusals, tc.want, run.output)
+				}
+			})
+		}
+	})
+
+	t.Run("fills a local variable of the caller", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		script := "set -euo pipefail\n" +
+			"source scripts/internal/client_failures.sh\n" +
+			"fetch_status() {\n" +
+			"  local status_name_value=\"untouched\"\n" +
+			"  client_run_request GET \"${ES_URL}/v1/executions/run-0123456789abcdef/status\" \"\" " +
+			"\"${TMPDIR}/status-response.json\" \"\" \"${CALLER_CERT}\" \"${CALLER_KEY}\" " +
+			"\"${TMPDIR}/status-stderr\" status_name_value\n" +
+			"  printf 'value=%s\\n' \"${status_name_value}\"\n" +
+			"}\n" +
+			"fetch_status\n"
+		run := runClientFailuresScript(t, ws, script, nil)
+		if run.exitCode != 0 {
+			t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+		}
+		if got := strings.TrimSpace(run.output); got != "value=200" {
+			t.Errorf("output %q, want value=200", got)
+		}
+		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "GET /v1/executions/run-0123456789abcdef/status"; got != want {
+			t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+		}
+	})
+}
+
 func TestClientScriptsGuardEveryCommandSubstitution(t *testing.T) {
 	for _, rel := range []string{
 		"scripts/40_submit.sh",
