@@ -57,9 +57,10 @@ func ParseRecord(line string) (Record, error) {
 	if len(fields) != separator+4 {
 		return Record{}, fmt.Errorf("mountinfo record is missing mandatory fields")
 	}
+	// A mount can have an empty source, and no other field is ever empty.
 	source := separator + 2
 	for index, field := range fields {
-		if field == "" && index != source { // A mount can have an empty source.
+		if field == "" && index != source {
 			return Record{}, fmt.Errorf("mountinfo record has an empty field")
 		}
 	}

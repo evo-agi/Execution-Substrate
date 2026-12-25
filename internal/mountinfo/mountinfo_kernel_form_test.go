@@ -50,44 +50,56 @@ func TestParseRecordRefusesWhatTheKernelDoesNotWrite(t *testing.T) {
 		changed[index] = value
 		return strings.Join(changed, " ")
 	}
-	lines := map[string]string{
-		"a space in front":              " " + good,
-		"a space at the end":            good + " ",
-		"no optional field, but space":  with(6, ""),
-		"a missing space":               strings.Replace(good, " ", "", 1),
-		"no separator":                  with(7, "x"),
-		"a separator too early":         "36 35 98:7 /a /mnt/c - ext3 /dev/root rw",
-		"one field too few at the end":  strings.TrimSuffix(good, " rw"),
-		"one field too many at the end": good + " rw",
-		"a second separator":            good + " - ext3 /dev/root rw",
-		"nothing":                       "",
+	const (
+		control   = "mountinfo contains an invalid control byte"
+		mandatory = "mountinfo record is missing mandatory fields"
+		empty     = "mountinfo record has an empty field"
+		unclean   = "mountinfo path is not absolute and component-clean"
+		escape    = "mountinfo path contains an unsupported escape"
+		truncated = "mountinfo path contains a truncated escape"
+	)
+	refused := func(line, want string) {
+		t.Helper()
+		if got, err := ParseRecord(line); err == nil || err.Error() != want || got != (Record{}) {
+			t.Errorf("%q: got %+v, %v\nwant %s", line, got, err, want)
+		}
 	}
+	refused("", "mountinfo contains an empty record")
+	refused(" "+good, empty)
+	refused(good+" ", mandatory)
+	refused(strings.Replace(good, "rw shared", "rw  shared", 1), empty)
+	refused(strings.Replace(good, "- ext3", "-  ext3", 1), mandatory)
+	refused(with(7, "x"), mandatory)                               // no separator
+	refused("36 35 98:7 /a /mnt/c - ext3 /dev/root rw", mandatory) // no mount options
+	refused(strings.TrimSuffix(good, " rw"), mandatory)            // no options of the file system
+	refused(good+" rw", mandatory)                                 // one field too many
+	refused(good+" - ext3 /dev/root rw", mandatory)                // twice
 	for index := range fields {
-		if index != 9 { // The source can be empty.
-			lines[fmt.Sprintf("field %d empty", index)] = with(index, "")
+		switch index {
+		case 7: // the separator
+			refused(with(index, ""), mandatory)
+		case 9: // the source, which can be empty
+		default:
+			refused(with(index, ""), empty)
 		}
-		for name, char := range map[string]string{"a NUL": "\x00", "a tab": "\t", "a line end": "\n"} {
-			lines[fmt.Sprintf("%s in field %d", name, index)] = with(index, fields[index]+char)
-			lines[fmt.Sprintf("%s before field %d", name, index)] = with(index, char+fields[index])
+		for _, char := range []string{"\x00", "\t", "\n"} {
+			refused(with(index, fields[index]+char), control)
+			refused(with(index, char+fields[index]), control)
 		}
 	}
-	for index, numbers := range map[int][]string{
-		0: {"0", "036", "+36", "-36", "3_6", "0x24", "36.", "\u0663", "18446744073709551616"},
-		1: {"0", "035", "+35", "-35", "3_5", "0x23", "35.", "\u0663", "18446744073709551616"},
-		2: {"98", "98:", ":7", ":", "98:7:", "98:7:1", "098:7", "98:07", "+98:7", "98:+7", "-98:7", "4294967296:7", "98:4294967296"},
-	} {
-		for _, number := range numbers {
-			lines[fmt.Sprintf("field %d %s", index, number)] = with(index, number)
-		}
+	for _, number := range []string{"0", "036", "+36", "-36", "3_6", "0x24", "36.", "\u0663", "18446744073709551616"} {
+		refused(with(0, number), "mountinfo record has an invalid mount ID")
+		refused(with(1, number), "mountinfo record has an invalid parent ID")
+	}
+	for _, device := range []string{"98", "98:", ":7", ":", "98:7:", "98:7:1", "098:7", "98:07", "00:7", "+98:7", "98:+7", "-98:7", "4294967296:7", "98:4294967296"} {
+		refused(with(2, device), "mountinfo record has an invalid device")
 	}
 	for _, index := range []int{3, 4} {
-		for _, name := range []string{"a", "./a", "//a", "/a/", "/a//b", "/a/.", "/a/../b", `/a\043`, `/a\40`, `/a\`, `/a\0400\`, `/a\x20`, `\057a`, "/a//deleted"} {
-			lines[fmt.Sprintf("field %d %s", index, name)] = with(index, name)
-		}
-	}
-	for name, line := range lines {
-		if got, err := ParseRecord(line); err == nil || got != (Record{}) {
-			t.Errorf("%s: %q: got %+v, %v, want a refusal", name, line, got, err)
+		for name, want := range map[string]string{
+			"a": unclean, "./a": unclean, "//a": unclean, "/a/": unclean, "/a//b": unclean, "/a/.": unclean, "/a/../b": unclean, "/a//deleted": unclean,
+			`/a\043`: escape, `/a\400`: escape, `/a\x20`: escape, `\057a`: escape, `/a\0400\`: truncated, `/a\04`: truncated, `/a\`: truncated,
+		} {
+			refused(with(index, name), want)
 		}
 	}
 	for index, largest := range map[int]string{0: "18446744073709551615", 1: "18446744073709551615", 2: "4294967295:4294967295"} {
