@@ -37,6 +37,7 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/testports"
 	"execution-substrate/internal/testutil"
@@ -520,7 +521,7 @@ func (h *rotationE2EHost) forge(payload string, keyID string, key ed25519.Privat
 	if err != nil {
 		t.Fatal(err)
 	}
-	record.Seal = evidence.NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical)))
+	record.Seal = evidencetest.Seal(t, canonical, keyID, key)
 	evidenceDigest := writeBlobBytes(t, s.rootDir, mustMarshalJSON(t, record))
 	discovery := arscontract.ArtifactDiscovery{SchemaVersion: arscontract.ArtifactDiscoverySchemaVersion,
 		Artifact: arscontract.ArtifactIdentity{ArtifactDigest: identity.ArtifactDigest, ArtifactType: "static-service", IntentDigest: s.intentDigest},
