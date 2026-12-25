@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"maps"
 	"net/http"
@@ -37,10 +38,18 @@ func newSetupFirstStartHost(t *testing.T) *setupFirstStartHost {
 	if err := os.CopyFS(filepath.Join(host.dir, "etc", "tls"), os.DirFS(host.material.dir)); err != nil {
 		t.Fatal(err)
 	}
+	if err := registerTestNomadCA(host.material.caFile); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(host.material.caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	serve := host.TLS.Clone()
 	serve.GetConfigForClient = nil
 	rootOnly := serve.Clone()
-	rootOnly.ClientAuth, rootOnly.ClientCAs = tls.RequireAndVerifyClientCert, host.material.clientTLSConfig().RootCAs
+	rootOnly.ClientAuth, rootOnly.ClientCAs = tls.RequireAndVerifyClientCert, x509.NewCertPool()
+	rootOnly.ClientCAs.AppendCertsFromPEM(ca)
 	choose := func() (*tls.Config, error) {
 		config, err := os.ReadFile(host.path("running.hcl"))
 		switch {
@@ -84,7 +93,7 @@ func (h *setupFirstStartHost) writeStep(t *testing.T, step string) {
 // refusesOthers: Nomad ends the connection of a client that shows no
 // certificate, and says why.
 func (h *setupFirstStartHost) refusesOthers() bool {
-	connection, err := tls.Dial("tcp", h.Listener.Addr().String(), h.material.clientTLSConfig())
+	connection, err := tls.Dial("tcp", h.Listener.Addr().String(), testNomadRawTransport().TLSClientConfig)
 	if err != nil {
 		return false
 	}
@@ -166,13 +175,9 @@ func (h *setupFirstStartHost) requireFinished(t *testing.T, run setupQualifyRun,
 	if _, err := os.Lstat(h.path("execution-substrate-restart-pending")); !os.IsNotExist(err) {
 		t.Fatalf("a restart is still recorded: %v", err)
 	}
-	client := http.Client{Transport: &http.Transport{TLSClientConfig: h.material.clientTLSConfig()}, Timeout: 10 * time.Second}
-	defer client.CloseIdleConnections()
-	response, err := client.Get(h.URL + "/v1/status/leader")
-	if err != nil {
-		t.Fatalf("Nomad does not answer a client without a certificate: %v", err)
+	if status, body := nomadRawRequest(t, http.MethodGet, h.URL+"/v1/status/leader", "", nil); status != http.StatusOK {
+		t.Fatalf("Nomad does not answer a client without a certificate: %d %s", status, body)
 	}
-	_ = response.Body.Close()
 	return saved
 }
 
@@ -410,10 +415,16 @@ func TestLinuxSetupSummaryNamesAnUnfinishedFirstStart(t *testing.T) {
 // TestLinuxSetupFirstStartOfARealNomad: a real Nomad on the setup's own
 // configuration keeps to the rule that the stand-in above keeps to.
 func TestLinuxSetupFirstStartOfARealNomad(t *testing.T) {
+	if _, err := exec.LookPath("nomad"); err != nil {
+		t.Fatal(err)
+	}
 	dir := newExecutionWorkspaceTempDir(t, "nomad-first-start-")
 	config := filepath.Join(dir, "etc")
 	material, err := issueNomadTLSMaterial(filepath.Join(config, "tls"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registerTestNomadCA(material.caFile); err != nil {
 		t.Fatal(err)
 	}
 	if err := issueNomadGossipKeyring(dir); err != nil {
@@ -461,9 +472,9 @@ systemctl() {
 	}
 	// ask sends Nomad a bootstrap request, with a certificate or without one.
 	ask := func(certificates ...tls.Certificate) (int, error) {
-		settings := material.clientTLSConfig()
-		settings.Certificates = certificates
-		client := http.Client{Transport: &http.Transport{TLSClientConfig: settings, DisableKeepAlives: true}, Timeout: 10 * time.Second}
+		transport := testNomadRawTransport()
+		transport.TLSClientConfig.Certificates = certificates
+		client := http.Client{Transport: transport, Timeout: 10 * time.Second}
 		response, err := client.Post(addr+"/v1/acl/bootstrap", "application/json", nil)
 		if err != nil {
 			return 0, err
