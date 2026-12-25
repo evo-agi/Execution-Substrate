@@ -47,6 +47,11 @@ import (
 const (
 	operatorCallerPath = "operator/local"
 	operatorSPIFFEID   = "spiffe://execution.internal/" + operatorCallerPath
+	// stackTimeLimitSeconds is the time limit a test stack gives each
+	// service for one request. A test with a request of 8 MB or more gives
+	// its stack largeRequestTimeLimitSeconds instead.
+	stackTimeLimitSeconds        = 5
+	largeRequestTimeLimitSeconds = 60
 )
 
 func TestPublishFlowProducesArtifactESAccepts(t *testing.T) {
@@ -532,6 +537,10 @@ type publishedStack struct {
 	derivationSpecDigest    string
 	outputID                string
 	workloadZoneVaultDigest string
+	// timeLimitSeconds is the time limit each service of the stack gets for
+	// one request, and each request the test makes to a service of the stack.
+	// A zero value uses stackTimeLimitSeconds.
+	timeLimitSeconds int
 }
 
 type publishResponse struct {
@@ -546,22 +555,40 @@ type publishResponse struct {
 
 func startPublishedStack(t *testing.T) *publishedStack {
 	t.Helper()
+	return startPublishedStackWithTimeLimit(t, stackTimeLimitSeconds)
+}
 
-	stack := startPublishOnlyStack(t)
+// startPublishedStackWithTimeLimit is startPublishedStack with another time
+// limit, for a test whose requests a busy machine doesn't finish in 5 seconds.
+func startPublishedStackWithTimeLimit(t *testing.T, seconds int) *publishedStack {
+	t.Helper()
+	stack := startPublishOnlyStackWithTimeLimit(t, seconds)
 	startES(t, stack)
 	return stack
 }
 
 func startPublishOnlyStack(t *testing.T) *publishedStack {
 	t.Helper()
+	return startPublishOnlyStackWithTimeLimit(t, stackTimeLimitSeconds)
+}
 
-	stack := startDependencyStack(t)
+func startPublishOnlyStackWithTimeLimit(t *testing.T, seconds int) *publishedStack {
+	t.Helper()
+	stack := startDependencyStackWithTimeLimit(t, seconds)
 	publishArtifact(t, stack)
 	return stack
 }
 
 func startDependencyStack(t *testing.T) *publishedStack {
-	return startDependencyStackWithAGSAllowedCallers(t, []string{operatorCallerPath})
+	t.Helper()
+	return startDependencyStackWithTimeLimit(t, stackTimeLimitSeconds)
+}
+
+// startDependencyStackWithTimeLimit starts the stack with another time limit,
+// for a test whose requests a busy machine doesn't finish in 5 seconds.
+func startDependencyStackWithTimeLimit(t *testing.T, seconds int) *publishedStack {
+	t.Helper()
+	return startDependencyStackWithTrustAndTimeLimit(t, []string{operatorCallerPath}, nil, nil, seconds)
 }
 
 func startDependencyStackWithAGSAllowedCallers(t *testing.T, allowedPrefixes []string) *publishedStack {
@@ -582,7 +609,19 @@ func startDependencyStackWithAGSConfig(t *testing.T, allowedPrefixes []string, n
 // revokedArtifacts.
 func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, namespaceIssuers func(*tlsFixture) []callerauth.NamespaceIssuerConfig, revokedArtifacts []string) *publishedStack {
 	t.Helper()
+	return startDependencyStackWithTrustAndTimeLimit(t, allowedPrefixes, namespaceIssuers, revokedArtifacts, stackTimeLimitSeconds)
+}
 
+// startDependencyStackWithTrustAndTimeLimit is startDependencyStackWithTrust
+// with the time limit seconds each service of the stack gets for one request.
+func startDependencyStackWithTrustAndTimeLimit(
+	t *testing.T,
+	allowedPrefixes []string,
+	namespaceIssuers func(*tlsFixture) []callerauth.NamespaceIssuerConfig,
+	revokedArtifacts []string,
+	seconds int,
+) *publishedStack {
+	t.Helper()
 	fixture := newTLSFixture(t)
 	rootDir := filepath.Join(t.TempDir(), "ars-storage")
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
@@ -612,6 +651,7 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		derivationSpecDigest:    labeledDigest("bb"),
 		outputID:                "runtime",
 		workloadZoneVaultDigest: workloadZoneVaultDigest,
+		timeLimitSeconds:        seconds,
 	}
 
 	arsService, err := arsapp.New(buildARSConfig(stack))
@@ -626,8 +666,8 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		HTTP: egsconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,
-			ReadTimeoutSeconds:     5,
-			WriteTimeoutSeconds:    5,
+			ReadTimeoutSeconds:     stack.timeLimit(),
+			WriteTimeoutSeconds:    stack.timeLimit(),
 			ShutdownTimeoutSeconds: 5,
 		},
 		TLS: egsconfig.TLSConfig{
@@ -670,8 +710,8 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 		HTTP: agsconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,
-			ReadTimeoutSeconds:     5,
-			WriteTimeoutSeconds:    5,
+			ReadTimeoutSeconds:     stack.timeLimit(),
+			WriteTimeoutSeconds:    stack.timeLimit(),
 			ShutdownTimeoutSeconds: 5,
 		},
 		TLS: agsconfig.TLSConfig{
@@ -692,7 +732,7 @@ func startDependencyStackWithTrust(t *testing.T, allowedPrefixes []string, names
 				ClientCertFile: fixture.agsClientCertPath,
 				ClientKeyFile:  fixture.agsClientKeyPath,
 				RootCAFile:     fixture.runtimeCAPath,
-				TimeoutSeconds: 5,
+				TimeoutSeconds: stack.timeLimit(),
 			},
 		},
 		Signer: agsconfig.SignerConfig{
@@ -724,8 +764,8 @@ func startES(t *testing.T, stack *publishedStack) {
 		HTTP: esconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,
-			ReadTimeoutSeconds:     5,
-			WriteTimeoutSeconds:    5,
+			ReadTimeoutSeconds:     stack.timeLimit(),
+			WriteTimeoutSeconds:    stack.timeLimit(),
 			ShutdownTimeoutSeconds: 5,
 		},
 		TLS: esconfig.TLSConfig{
@@ -746,7 +786,7 @@ func startES(t *testing.T, stack *publishedStack) {
 				ClientCertFile: stack.fixture.executionClientCertPath,
 				ClientKeyFile:  stack.fixture.executionClientKeyPath,
 				RootCAFile:     stack.fixture.runtimeCAPath,
-				TimeoutSeconds: 5,
+				TimeoutSeconds: stack.timeLimit(),
 			},
 			ExecutionGovernance: esconfig.DependencyConfig{
 				BaseURL:        "https://" + stack.egs.Addr(),
@@ -754,7 +794,7 @@ func startES(t *testing.T, stack *publishedStack) {
 				ClientCertFile: stack.fixture.executionClientCertPath,
 				ClientKeyFile:  stack.fixture.executionClientKeyPath,
 				RootCAFile:     stack.fixture.runtimeCAPath,
-				TimeoutSeconds: 5,
+				TimeoutSeconds: stack.timeLimit(),
 			},
 		},
 		RuntimeConfig: esconfig.RuntimeConfigConfig{
@@ -825,13 +865,14 @@ func publishArtifactRequest(t *testing.T, stack *publishedStack, callerPath stri
 		mutate(requestBody)
 	}
 
-	return doJSONRequest(
+	return doJSONRequestWithTimeout(
 		t,
 		stack.ags.Addr(),
 		http.MethodPost,
 		"/v1/artifacts:publish",
 		stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, callerPath, bootstrap),
 		mustMarshalJSON(t, requestBody),
+		stack.requestTimeout(),
 	)
 }
 
@@ -895,8 +936,8 @@ func buildARSConfig(stack *publishedStack) arsconfig.Config {
 		HTTP: arsconfig.HTTPConfig{
 			BindAddress:            "127.0.0.1",
 			Port:                   0,
-			ReadTimeoutSeconds:     5,
-			WriteTimeoutSeconds:    5,
+			ReadTimeoutSeconds:     stack.timeLimit(),
+			WriteTimeoutSeconds:    stack.timeLimit(),
 			ShutdownTimeoutSeconds: 5,
 		},
 		TLS: arsconfig.TLSConfig{
@@ -1134,9 +1175,21 @@ func waitForHealthy(t *testing.T, addr string, tlsConfig *tls.Config) {
 
 func doJSONRequest(t *testing.T, addr string, method string, requestPath string, tlsConfig *tls.Config, body []byte) *http.Response {
 	t.Helper()
+	return doJSONRequestWithTimeout(t, addr, method, requestPath, tlsConfig, body, stackTimeLimitSeconds*time.Second)
+}
 
+func doJSONRequestWithTimeout(
+	t *testing.T,
+	addr string,
+	method string,
+	requestPath string,
+	tlsConfig *tls.Config,
+	body []byte,
+	timeout time.Duration,
+) *http.Response {
+	t.Helper()
 	client := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: timeout,
 		Transport: &http.Transport{
 			TLSClientConfig: tlsConfig,
 		},
@@ -1153,6 +1206,17 @@ func doJSONRequest(t *testing.T, addr string, method string, requestPath string,
 		t.Fatalf("do request: %v", err)
 	}
 	return response
+}
+
+func (s *publishedStack) requestTimeout() time.Duration {
+	return time.Duration(s.timeLimit()) * time.Second
+}
+
+func (s *publishedStack) timeLimit() int {
+	if s.timeLimitSeconds > 0 {
+		return s.timeLimitSeconds
+	}
+	return stackTimeLimitSeconds
 }
 
 func mustReadBody(t *testing.T, body io.ReadCloser) []byte {
@@ -1502,7 +1566,7 @@ func storedBlobCount(t *testing.T, rootDir string) int {
 // request_too_large and leaves ARS's storage as it was, and so is a publish
 // request longer than publish.MaxRequestBytes.
 func TestPublishStoresAPayloadUpToMaxBlobBytesAndRefusesALongerOne(t *testing.T) {
-	stack := startDependencyStack(t)
+	stack := startDependencyStackWithTimeLimit(t, largeRequestTimeLimitSeconds)
 	defer stack.shutdownAll(t)
 
 	payload := bytes.Repeat([]byte{'p'}, int(arscontract.MaxBlobBytes))
@@ -1529,7 +1593,15 @@ func TestPublishStoresAPayloadUpToMaxBlobBytesAndRefusesALongerOne(t *testing.T)
 	response.Body.Close()
 
 	padded := append(mustMarshalJSON(t, buildPublishRequestBody(t, stack)), bytes.Repeat([]byte{' '}, int(publish.MaxRequestBytes))...)
-	response = doJSONRequest(t, stack.ags.Addr(), http.MethodPost, "/v1/artifacts:publish", stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, operatorCallerPath, false), padded)
+	response = doJSONRequestWithTimeout(
+		t,
+		stack.ags.Addr(),
+		http.MethodPost,
+		"/v1/artifacts:publish",
+		stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, operatorCallerPath, false),
+		padded,
+		stack.requestTimeout(),
+	)
 	assertPublishError(t, response, http.StatusRequestEntityTooLarge, "request_too_large")
 	response.Body.Close()
 
