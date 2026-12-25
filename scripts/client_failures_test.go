@@ -3015,15 +3015,15 @@ func TestSubmitScriptsReportAnInterruptedSubmit(t *testing.T) {
 	}
 }
 
-// SIGTERM sent to the script's process alone ends it at once while curl still
-// hangs; the SIGINT-alone cases are exercised with delayed answers below.
+// SIGTERM sent to the script's process alone ends curl with the script; the
+// SIGINT-alone cases are exercised with delayed answers below.
 func TestSubmitScriptsReportAnInterruptedSubmitToScriptAlone(t *testing.T) {
 	t.Run("40_submit_SIGTERM", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
 		isolateMktemp(t, ws)
 		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil,
 			map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
-			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, true)
+			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, false)
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
 			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
 		}
@@ -3036,7 +3036,7 @@ func TestSubmitScriptsReportAnInterruptedSubmitToScriptAlone(t *testing.T) {
 		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
 			[]string{"--artifact-digest", stubRunDigest, spec},
 			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
-			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, true)
+			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, false)
 		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
 			t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
 		}

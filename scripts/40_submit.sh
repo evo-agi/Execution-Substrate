@@ -55,6 +55,7 @@ cleanup() {
   if [[ "${BASH_SUBSHELL:-0}" != "0" ]]; then
     exit "${exit_code}"
   fi
+  client_stop_active_request
   client_cleanup_request_status_files
   accepted_run_id="${ACCEPTED_RUN_ID:-}"
   if [[ -z "${accepted_run_id}" && "${submit_status}" == "202" && -n "${run_id:-}" ]]; then

@@ -160,6 +160,7 @@ finalize() {
   # On macOS /bin/bash 3.2.57, trap '' PIPE here is a no-op when PIPE was
   # already ignored before the signal; clear it first so setting it re-installs SIG_IGN.
   trap - PIPE; trap '' PIPE
+  client_stop_active_request
   client_cleanup_request_status_files
 
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
