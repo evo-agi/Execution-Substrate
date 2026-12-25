@@ -712,7 +712,11 @@ func TestRetainedResultAuthReaderWaitsForCommittedPublication(t *testing.T) {
 		}})
 		publication <- err
 	}()
-	<-installed
+	select {
+	case <-installed:
+	case err := <-publication:
+		t.Fatalf("publication failed before final install: %v", err)
+	}
 	withSubmitterJob(t, service)
 	bundle, readErr := service.Result(testCallerContext(), locator.RunID)
 	if readErr == nil || readErr.Status != http.StatusConflict || readErr.Code != codeResultUnavailable || len(bundle.Payload) != 0 {
