@@ -21,6 +21,8 @@ VAULT_CACERT_OVERRIDE="${VAULT_CACERT:-}"
 WORKLOAD_AUTH_CHECKER="${REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER:-}"
 # Set once per run by require_safe_workload_auth_checker, before anything changes.
 RESOLVED_WORKLOAD_AUTH_CHECKER=""
+# Set by run_execute_reset before it starts the new Vault, for stop_new_vault.
+RAFT_BACKUP_PATH=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -442,6 +444,10 @@ replace_raft_directory() {
   if [[ "${vault_user}" != "root" ]] && sudo pgrep -u "${vault_user}" >/dev/null 2>&1; then
     die "processes still run as ${vault_user} after $(unit_name) stopped; nothing was moved and Vault stays stopped. List them with: pgrep -a -u ${vault_user}"
   fi
+  # Whatever answers now is not the Vault of this host, and it would get the init.
+  if [[ -n "$(vault_status_json || true)" ]]; then
+    die "another Vault answers at ${VAULT_ADDR} while $(unit_name) is stopped; nothing was moved and $(unit_name) stays stopped; give the address of this host's Vault with --vault-addr https://<host>:<port>"
+  fi
   info "Moving ${VAULT_RAFT_PATH} to ${backup_path} and recreating it for ${vault_user}:${vault_group}"
   # Every step works through a descriptor of the raft directory's parent,
   # reached from / without following a link, so no name the Vault account
@@ -855,6 +861,15 @@ wait_for_vault_status() {
   die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
 }
 
+# The EXIT trap of run_execute_reset from the start of the new Vault until
+# its init has succeeded: until then anyone who reaches it can initialize it.
+stop_new_vault() {
+  # Another Ctrl-C must not end the stop.
+  trap '' HUP INT QUIT TERM
+  sudo systemctl stop "$(unit_name)" || die "$(unit_name) may still run, and anyone who reaches a new Vault can initialize it; stop it with: sudo systemctl stop $(unit_name)"
+  die "$(unit_name) was stopped again, because anyone who reaches a new Vault can initialize it; the old data is in ${RAFT_BACKUP_PATH}; run --execute-reset again"
+}
+
 run_post_unseal_check_if_requested() {
   local checker
   if [[ "${POST_UNSEAL_CHECK}" == "true" ]]; then
@@ -901,7 +916,7 @@ run_unseal_only() {
   initialized="$(printf '%s' "${status_json}" | vault_status_field initialized || true)"
   sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
   info "Vault initialized=${initialized:-unknown} sealed=${sealed:-unknown}"
-  [[ "${initialized}" != "false" ]] || die "Vault is not initialized; --unseal-only will not run init"
+  [[ "${initialized}" != "false" ]] || die "Vault is not initialized, and anyone who reaches it can initialize it; run --execute-reset, or stop Vault with: sudo systemctl stop $(unit_name)"
 
   if [[ "${sealed}" == "false" ]]; then
     info "Vault already reports sealed=false; no unseal prompt needed."
@@ -947,7 +962,8 @@ run_execute_reset() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
-  # A wrong address or CA file would otherwise show only after the move.
+  # Nothing answers at a wrong address or with a wrong CA file. Say so before
+  # anything changes.
   if [[ "$(systemctl_property ActiveState)" == "active" && -z "$(vault_status_json || true)" ]]; then
     die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
   fi
@@ -962,24 +978,27 @@ run_execute_reset() {
   info "Vault raft path to move: ${VAULT_RAFT_PATH}"
   confirm "Confirm destructive reset for disposable Remote Alpha Vault."
 
+  # From here to the init nothing waits for the operator, so the new Vault is
+  # not left open to others in the meantime.
+  warn "The reset now runs through to vault operator init, which prints the new unseal key and root token to this terminal."
+  warn "Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager."
+  printf 'Press Enter to run the reset and vault operator init, or Ctrl-C to stop with no changes. ' >&2
+  IFS= read -r _
+
   [[ -d "${VAULT_RAFT_PATH}" ]] || die "Vault raft path is not an existing directory: ${VAULT_RAFT_PATH}"
   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
   backup_path="${VAULT_RAFT_PATH}.remote-alpha-reset-backup-${timestamp}"
   [[ ! -e "${backup_path}" ]] || die "backup path already exists: ${backup_path}"
 
   replace_raft_directory "${vault_user}" "${vault_group}" "${backup_path}"
+  RAFT_BACKUP_PATH="${backup_path}"
+  trap stop_new_vault EXIT
+  trap 'exit 1' HUP INT QUIT TERM
   info "Starting $(unit_name)"
   sudo systemctl start "$(unit_name)"
-  if ! (wait_for_vault_status); then
-    sudo systemctl stop "$(unit_name)" || die "$(unit_name) still runs, and anyone who reaches a new Vault can initialize it; stop it with: sudo systemctl stop $(unit_name)"
-    die "$(unit_name) was stopped again, because anyone who reaches a new Vault can initialize it; the old data is in ${backup_path}"
-  fi
-
-  warn "The next command prints the new unseal key and root token to this terminal."
-  warn "Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager."
-  printf 'Press Enter to run vault operator init interactively, or Ctrl-C to stop. ' >&2
-  IFS= read -r _
+  wait_for_vault_status
   vault_cli operator init -key-shares=1 -key-threshold=1
+  trap - EXIT HUP INT QUIT TERM
 
   warn "Store the newly printed unseal key and root token in your private password manager now."
   warn "Do not put either value in repo files, .out, logs, support bundles, retained bundles, shell history, or prompts."

@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -14,11 +15,26 @@ import (
 // Vault config, an empty raft directory and a CA file, and in front of PATH
 // a systemctl, a sudo and a vault. calls lists, in order, every systemctl
 // command that is not "show", every raft move and every vault command with
-// the whole environment that it got, except PATH. Vault answers unless the
-// file calls+".down" is there.
+// the whole environment that it got, except PATH. Vault answers while its unit
+// runs. Files beside calls change that: with ".down" nothing answers, with
+// ".other" another Vault answers at the address all the time, and ".ends"
+// says what goes wrong after the move (see vaultResetEnds).
 type vaultResetHost struct {
 	bin, config, raft, ca, calls, summary string
+	// typed is what the operator types.
+	typed string
 }
+
+// vaultResetEnds is a shell function for the stand-ins. "ends <step> <pid>"
+// reads the file .ends, "<step> failure" or "<step> <signal>": at that step
+// the command fails, or the helper (pid) gets the signal.
+const vaultResetEnds = `ends() {
+  case "$(cat "$CALLS.ends" 2>/dev/null)" in
+    "$1 failure") exit 1 ;;
+    "$1 "*) kill -s "$(cut -d ' ' -f 2 "$CALLS.ends")" "$2" ;;
+  esac
+}
+`
 
 // vaultCLISettings is the end of a line in calls when the Vault CLI got this
 // address, this CA file, an empty home and, besides more, nothing else.
@@ -26,6 +42,9 @@ func vaultCLISettings(addr, ca string, more ...string) string {
 	settings := append([]string{"HOME=/nonexistent", "TERM=dumb", "VAULT_ADDR=" + addr, "VAULT_CACERT=" + ca}, more...)
 	return " [" + strings.Join(settings, " ") + "]\n"
 }
+
+// vaultResetAddr is the address of Vault in the config of a vaultResetHost.
+const vaultResetAddr = "https://127.0.0.1:8200"
 
 func newVaultResetHost(t *testing.T) vaultResetHost {
 	t.Helper()
@@ -37,6 +56,7 @@ func newVaultResetHost(t *testing.T) vaultResetHost {
 		ca:      filepath.Join(dir, "ca.pem"),
 		calls:   filepath.Join(dir, "calls"),
 		summary: filepath.Join(dir, "summary", "vault-workload-auth-summary.json"),
+		typed:   "RESET DISPOSABLE REMOTE ALPHA VAULT\n\n\n\n",
 	}
 	// The helper reads a summary only below folders that nobody else can
 	// change, whatever the umask of the test run.
@@ -49,33 +69,48 @@ func newVaultResetHost(t *testing.T) vaultResetHost {
 	if err := os.WriteFile(h.ca, []byte("a CA certificate\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.writeConfig(t, "https://127.0.0.1:8200", "")
-	// As on a host where sudo asks for a password: "sudo -n" fails.
+	h.writeConfig(t, vaultResetAddr, "")
+	// As on a host where sudo asks for a password: "sudo -n" fails. The only
+	// python3 that the helper runs with sudo is the move, which has its own tests.
 	writeExecutable(t, h.bin, "sudo", `#!/bin/sh
 case "$1" in
   -n) exit 1 ;;
   cat) exec cat "$CONFIG.as-root" ;;
+  python3) : >"$CALLS.moved"; echo "move raft" >>"$CALLS"; exit 0 ;;
 esac
 exec "$@"
 `)
 	writeExecutable(t, h.bin, "pgrep", "#!/bin/sh\nexit 1\n")
-	writeExecutable(t, h.bin, "systemctl", `#!/bin/sh
+	// After the move, the operator presses Ctrl-C at every stop.
+	writeExecutable(t, h.bin, "systemctl", "#!/bin/sh\n"+vaultResetEnds+`
 case "$*" in
   *--property=ExecStart*) echo "{ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=$CONFIG ; }" ;;
   *--property=ActiveState*) echo "${ACTIVE_STATE-inactive}" ;;
   show*) ;;
-  *) echo "systemctl $*" >>"$CALLS"; [ "$1" != "${SYSTEMCTL_FAILS-}" ] ;;
+  *)
+    if [ -e "$CALLS.moved" ]; then
+      [ "$1" != stop ] || kill -s INT "$PPID" "$$"
+      echo "systemctl $*" >>"$CALLS"
+      ends "$1" "$PPID"
+    else
+      echo "systemctl $*" >>"$CALLS"
+    fi
+    case "$1" in start) : >"$CALLS.up" ;; stop) rm -f "$CALLS.up" ;; esac ;;
 esac
 `)
-	writeExecutable(t, h.bin, "vault", `#!/bin/sh
-calls='`+h.calls+`'
+	writeExecutable(t, h.bin, "vault", "#!/bin/sh\n"+vaultResetEnds+`
+CALLS='`+h.calls+`'
 # The shell adds the names that the grep drops.
-echo "vault $* [$(env | grep -Ev '^(PATH|PWD|OLDPWD|SHLVL|_)=' | LC_ALL=C sort | paste -sd ' ' -)]" >>"$calls"
-[ ! -e "$calls.down" ] || exit 1
+echo "vault $* [$(env | grep -Ev '^(PATH|PWD|OLDPWD|SHLVL|_|CALLS)=' | LC_ALL=C sort | paste -sd ' ' -)]" >>"$CALLS"
+[ ! -e "$CALLS.down" ] || exit 1
+[ -e "$CALLS.up" ] || [ -e "$CALLS.other" ] || exit 1
+initialized=true
+[ ! -e "$CALLS.moved" ] || [ -e "$CALLS.initialized" ] || initialized=false
 case "$*" in
-  "operator unseal") : >"$calls.unsealed" ;;
+  "operator init "*) ends init "$PPID"; : >"$CALLS.initialized" ;;
+  "operator unseal") : >"$CALLS.unsealed" ;;
   "status -format=json")
-    if [ -e "$calls.unsealed" ]; then echo '{"initialized":true,"sealed":false}'; else echo '{"initialized":true,"sealed":true}'; exit 2; fi ;;
+    if [ -e "$CALLS.unsealed" ]; then echo '{"initialized":true,"sealed":false}'; else echo '{"initialized":'"$initialized"',"sealed":true}'; exit 2; fi ;;
 esac
 `)
 	return h
@@ -104,20 +139,38 @@ func (h vaultResetHost) writeSummary(t *testing.T) {
 	}
 }
 
-// run runs the helper's main with args, as an operator who types the
-// confirmation phrase and presses Enter at every other prompt. Three things
+// status is the line in calls for one look at Vault with the CA file h.ca.
+func (h vaultResetHost) status() string {
+	return "vault status -format=json" + vaultCLISettings(vaultResetAddr, h.ca)
+}
+
+// noAnswer is what the helper says when Vault never answers.
+func (h vaultResetHost) noAnswer() string {
+	return "[ERROR] Vault CLI did not become reachable at " + vaultResetAddr + "; if Vault runs there, check that its certificate names that address and was signed by the CA in " + h.ca + ", or give the right one with --vault-cacert <file>\n"
+}
+
+// mark writes text to the file beside calls with this ending; see
+// vaultResetHost.
+func (h vaultResetHost) mark(t *testing.T, ending, text string) {
+	t.Helper()
+	if err := os.WriteFile(h.calls+ending, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// run runs the helper's main with args, as an operator who types h.typed:
+// the confirmation phrase, and Enter at every other prompt. Three things
 // differ from a run on the host: standard input is no terminal, the raft
 // directory is neither checked nor moved (its own tests do that), and no
 // time passes between two looks at Vault.
 func (h vaultResetHost) run(t *testing.T, env []string, args ...string) (output string, ok bool, calls string) {
 	t.Helper()
-	program := `set -euo pipefail
+	program := "set -euo pipefail\n" + vaultResetEnds + `
 source "$HELPER"
 VAULT_WORKLOAD_AUTH_SUMMARY_PATH="$SUMMARY"
 require_tty() { :; }
 require_vault_owned_raft_dir() { :; }
-replace_raft_directory() { echo "move raft" >>"$CALLS"; }
-sleep() { :; }
+sleep() { ends wait "$$"; }
 main "$@"
 `
 	cmd := exec.Command("/bin/bash", append([]string{"-c", program, "bash"}, args...)...)
@@ -128,9 +181,11 @@ main "$@"
 		"HELPER=" + filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"),
 		"CONFIG=" + h.config, "CALLS=" + h.calls, "SUMMARY=" + h.summary,
 	}, env...)
-	cmd.Stdin = strings.NewReader("RESET DISPOSABLE REMOTE ALPHA VAULT\n\n\n\n")
-	if len(args) > 0 && args[0] == "--unseal-only" {
-		cmd.Stdin = strings.NewReader("\n")
+	cmd.Stdin = strings.NewReader(h.typed)
+	for _, setting := range env {
+		if setting == "ACTIVE_STATE=active" {
+			h.mark(t, ".up", "")
+		}
 	}
 	combined, err := cmd.CombinedOutput()
 	data, readErr := os.ReadFile(h.calls)
@@ -277,7 +332,7 @@ func TestRemoteAlphaResetDisposableVaultGivesEveryVaultCommandTheCAFile(t *testi
 			return []string{"VAULT_CLIENT_CERT=/me.pem", "VAULT_CLIENT_KEY=/me.key"}, []string{"--vault-cacert", h.ca}
 		}},
 	}
-	reset := []string{"move raft", "systemctl start vault.service", "vault status -format=json",
+	reset := []string{"systemctl stop vault.service", "vault status -format=json", "move raft", "systemctl start vault.service", "vault status -format=json",
 		"vault operator init -key-shares=1 -key-threshold=1", "vault operator unseal", "vault status -format=json"}
 	modes := []struct {
 		mode, activeState string
@@ -300,6 +355,7 @@ func TestRemoteAlphaResetDisposableVaultGivesEveryVaultCommandTheCAFile(t *testi
 				// The Vault CLI must get none of these.
 				env = append(env, "ACTIVE_STATE="+tc.activeState, "VAULT_SKIP_VERIFY=true", "VAULT_AGENT_ADDR=http://127.0.0.1:8100", "VAULT_TOKEN=a-token",
 					"VAULT_TLS_SERVER_NAME=other.test", "VAULT_SRV_LOOKUP=true", "VAULT_CONFIG_PATH=/settings", "VAULT_PROXY_ADDR=http://127.0.0.1:8101",
+					"VAULT_HTTP_PROXY=http://127.0.0.1:8101", "HTTPS_PROXY=http://127.0.0.1:8101", "VAULT_NAMESPACE=other",
 					"HCP_AUTH_URL=https://other.test", "XDG_CONFIG_HOME=/settings", "SSL_CERT_FILE=/other.pem")
 				want := ""
 				for _, command := range tc.commands {
@@ -321,60 +377,36 @@ func TestRemoteAlphaResetDisposableVaultGivesEveryVaultCommandTheCAFile(t *testi
 
 // A certificate that the CA file does not vouch for looks to the helper like
 // a Vault that does not answer. It then asks for no key and says what to
-// check. A reset finds this out before it moves anything when Vault runs;
-// otherwise it stops the new Vault again, which anyone could initialize.
+// check. When Vault runs, a reset finds this out before it changes anything.
 func TestRemoteAlphaResetDisposableVaultAsksForNoKeyWhenVaultDoesNotAnswer(t *testing.T) {
 	t.Parallel()
 
-	const addr = "https://127.0.0.1:8200"
-	const backup = "raft.remote-alpha-reset-backup-"
-	status := func(h vaultResetHost) string { return "vault status -format=json" + vaultCLISettings(addr, h.ca) }
-	noAnswer := func(h vaultResetHost) string {
-		return "[ERROR] Vault CLI did not become reachable at " + addr + "; if Vault runs there, check that its certificate names that address and was signed by the CA in " + h.ca + ", or give the right one with --vault-cacert <file>\n"
-	}
 	for _, tc := range []struct {
-		name, mode string
-		env        []string
-		ok         bool
+		name, mode, activeState string
+		ok                      bool
 		// calls is what the run did, output a part of what it said. After a
 		// refusal without any change it said nothing else.
 		calls, output func(h vaultResetHost) string
 	}{
-		{"unseal", "--unseal-only", nil, false,
+		{"unseal", "--unseal-only", "inactive", false,
 			func(h vaultResetHost) string {
-				return "systemctl start vault.service\n" + strings.Repeat(status(h), 30)
-			}, noAnswer},
-		{"reset while Vault runs", "--execute-reset", []string{"ACTIVE_STATE=active"}, false, status,
+				return "systemctl start vault.service\n" + strings.Repeat(h.status(), 30)
+			}, vaultResetHost.noAnswer},
+		{"reset while Vault runs", "--execute-reset", "active", false, vaultResetHost.status,
 			func(h vaultResetHost) string {
-				return "[ERROR] vault.service runs, but the Vault CLI gets no answer at " + addr + " with the CA in " + h.ca + ", so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop vault.service\n"
+				return "[ERROR] vault.service runs, but the Vault CLI gets no answer at " + vaultResetAddr + " with the CA in " + h.ca + ", so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop vault.service\n"
 			}},
-		{"reset, no answer from the new Vault", "--execute-reset", []string{"ACTIVE_STATE=activating"}, false,
+		{"dry-run", "--dry-run", "inactive", true, vaultResetHost.status,
 			func(h vaultResetHost) string {
-				return "move raft\nsystemctl start vault.service\n" + strings.Repeat(status(h), 30) + "systemctl stop vault.service\n"
-			},
-			func(h vaultResetHost) string {
-				return noAnswer(h) + "[ERROR] vault.service was stopped again, because anyone who reaches a new Vault can initialize it; the old data is in " + filepath.Join(filepath.Dir(h.raft), backup)
-			}},
-		{"reset, no answer and no stop", "--execute-reset", []string{"SYSTEMCTL_FAILS=stop"}, false,
-			func(h vaultResetHost) string {
-				return "move raft\nsystemctl start vault.service\n" + strings.Repeat(status(h), 30) + "systemctl stop vault.service\n"
-			},
-			func(h vaultResetHost) string {
-				return noAnswer(h) + "[ERROR] vault.service still runs, and anyone who reaches a new Vault can initialize it; stop it with: sudo systemctl stop vault.service\n"
-			}},
-		{"dry-run", "--dry-run", nil, true, status,
-			func(h vaultResetHost) string {
-				return "[WARN] Vault status is unavailable from the CLI at " + addr + "\n[WARN] Latest workload-auth summary observed checked_at=then initialized=unknown sealed=true "
+				return "[WARN] Vault status is unavailable from the CLI at " + vaultResetAddr + "\n[WARN] Latest workload-auth summary observed checked_at=then initialized=unknown sealed=true "
 			}},
 	} {
 		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
 			t.Parallel()
 			h := newVaultResetHost(t)
 			h.writeSummary(t)
-			if err := os.WriteFile(h.calls+".down", nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			output, ok, calls := h.run(t, tc.env, tc.mode, "--vault-cacert", h.ca)
+			h.mark(t, ".down", "")
+			output, ok, calls := h.run(t, []string{"ACTIVE_STATE=" + tc.activeState}, tc.mode, "--vault-cacert", h.ca)
 			if want := tc.calls(h); ok != tc.ok || calls != want {
 				t.Fatalf("got ok=%v and the commands\n%s\nwant\n%s\n%s", ok, calls, want, output)
 			}
@@ -382,6 +414,129 @@ func TestRemoteAlphaResetDisposableVaultAsksForNoKeyWhenVaultDoesNotAnswer(t *te
 				t.Fatalf("got\n%s\nwant %q", output, want)
 			}
 		})
+	}
+}
+
+// Anyone who reaches a Vault that is not initialized can initialize it. So a
+// reset that ends between the start of the new Vault and the end of its init
+// stops Vault again, whatever ended it, even when the operator presses Ctrl-C
+// during that stop.
+func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *testing.T) {
+	t.Parallel()
+
+	const stop = "systemctl stop vault.service\n"
+	started := func(h vaultResetHost) string { return stop + h.status() + "move raft\nsystemctl start vault.service\n" }
+	initRan := func(h vaultResetHost) string {
+		return started(h) + h.status() + "vault operator init -key-shares=1 -key-threshold=1" + vaultCLISettings(vaultResetAddr, h.ca)
+	}
+	stopped := func(h vaultResetHost) string {
+		return "[ERROR] vault.service was stopped again, because anyone who reaches a new Vault can initialize it; the old data is in " + h.raft + ".remote-alpha-reset-backup-<time>; run --execute-reset again\n"
+	}
+	type row struct {
+		name, ends string
+		// down says that the new Vault never answers.
+		down bool
+		// calls is what the run did, output the last thing that it said.
+		calls, output func(h vaultResetHost) string
+	}
+	rows := []row{
+		{"no answer", "", true, func(h vaultResetHost) string { return started(h) + strings.Repeat(h.status(), 30) + stop },
+			func(h vaultResetHost) string { return h.noAnswer() + stopped(h) }},
+		{"start fails", "start failure", false, func(h vaultResetHost) string { return started(h) + stop }, stopped},
+		{"init fails", "init failure", false, func(h vaultResetHost) string { return initRan(h) + stop }, stopped},
+		{"no answer and the stop fails", "stop failure", true,
+			func(h vaultResetHost) string { return started(h) + strings.Repeat(h.status(), 30) + stop },
+			func(h vaultResetHost) string {
+				return h.noAnswer() + "[ERROR] vault.service may still run, and anyone who reaches a new Vault can initialize it; stop it with: sudo systemctl stop vault.service\n"
+			}},
+	}
+	for _, signal := range []string{"HUP", "INT", "QUIT", "TERM"} {
+		rows = append(rows,
+			row{signal + " during the start", "start " + signal, false, func(h vaultResetHost) string { return started(h) + stop }, stopped},
+			row{signal + " during the wait", "wait " + signal, true, func(h vaultResetHost) string { return started(h) + h.status() + stop }, stopped},
+			row{signal + " during the init", "init " + signal, false, func(h vaultResetHost) string { return initRan(h) + stop }, stopped})
+	}
+	backupTime := regexp.MustCompile(`(-backup-)[0-9]{8}T[0-9]{6}Z;`)
+	for _, tc := range rows {
+		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			h := newVaultResetHost(t)
+			if tc.down {
+				h.mark(t, ".down", "")
+			}
+			h.mark(t, ".ends", tc.ends)
+			// A Vault that is only starting may not answer yet, so the reset does not ask it first.
+			output, ok, calls := h.run(t, []string{"ACTIVE_STATE=activating"}, "--execute-reset", "--vault-cacert", h.ca)
+			if want := tc.calls(h); ok || calls != want {
+				t.Fatalf("got ok=%v and the commands\n%s\nwant\n%s\n%s", ok, calls, want, output)
+			}
+			if want := tc.output(h); !strings.HasSuffix(backupTime.ReplaceAllString(output, "${1}<time>;"), want) {
+				t.Fatalf("got\n%s\nwant %q at the end", output, want)
+			}
+		})
+	}
+}
+
+// Between the start of the new Vault and its init, a reset waits for nobody:
+// it asks the operator to be ready before it changes anything.
+func TestRemoteAlphaResetDisposableVaultAsksForReadinessBeforeTheReset(t *testing.T) {
+	t.Parallel()
+
+	const phrase = "RESET DISPOSABLE REMOTE ALPHA VAULT\n"
+	for name, tc := range map[string]struct{ typed, lastCall string }{
+		"the operator leaves at the question": {phrase, ""},
+		"the operator leaves after Enter":     {phrase + "\n", "vault operator init -key-shares=1 -key-threshold=1"},
+	} {
+		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			h := newVaultResetHost(t)
+			h.typed = tc.typed
+			output, ok, calls := h.run(t, nil, "--execute-reset", "--vault-cacert", h.ca)
+			lines := strings.Split(strings.TrimSpace(calls), "\n")
+			if last, _, _ := strings.Cut(lines[len(lines)-1], " ["); ok || last != tc.lastCall {
+				t.Fatalf("got ok=%v and the commands\n%s\nwant %q as the last one\n%s", ok, calls, tc.lastCall, output)
+			}
+		})
+	}
+}
+
+// An address where another Vault answers would get the init, and later the
+// unseal key. A reset finds that out while this host's Vault is stopped, and
+// moves nothing.
+func TestRemoteAlphaResetDisposableVaultRefusesTheAddressOfAnotherVault(t *testing.T) {
+	t.Parallel()
+
+	for _, activeState := range []string{"active", "inactive"} {
+		t.Run(activeState, func(t *testing.T) {
+			t.Parallel()
+			h := newVaultResetHost(t)
+			h.mark(t, ".other", "")
+			output, ok, calls := h.run(t, []string{"ACTIVE_STATE=" + activeState}, "--execute-reset", "--vault-cacert", h.ca)
+			want := "systemctl stop vault.service\n" + h.status()
+			if activeState == "active" {
+				want = h.status() + want
+			}
+			if ok || calls != want {
+				t.Fatalf("got ok=%v and the commands\n%s\nwant\n%s\n%s", ok, calls, want, output)
+			}
+			const refusal = "[ERROR] another Vault answers at " + vaultResetAddr + " while vault.service is stopped; nothing was moved and vault.service stays stopped; give the address of this host's Vault with --vault-addr https://<host>:<port>\n"
+			if !strings.HasSuffix(output, refusal) {
+				t.Fatalf("got\n%s\nwant %q at the end", output, refusal)
+			}
+		})
+	}
+}
+
+// --unseal-only does not initialize a Vault, but says that others can.
+func TestRemoteAlphaResetDisposableVaultUnsealOnlyWarnsOfAVaultThatIsNotInitialized(t *testing.T) {
+	t.Parallel()
+
+	h := newVaultResetHost(t)
+	h.mark(t, ".moved", "")
+	output, ok, calls := h.run(t, nil, "--unseal-only", "--vault-cacert", h.ca)
+	const refusal = "[ERROR] Vault is not initialized, and anyone who reaches it can initialize it; run --execute-reset, or stop Vault with: sudo systemctl stop vault.service\n"
+	if ok || strings.Contains(calls, "vault operator") || !strings.HasSuffix(output, refusal) {
+		t.Fatalf("got ok=%v and the commands\n%s\n%s\nwant no vault operator command and %q at the end", ok, calls, output, refusal)
 	}
 }
 
@@ -396,9 +551,13 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"give the Vault CLI only `PATH`, `TERM`, that address, that CA file and the operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder that does not exist.",
 		"No other setting of the operator reaches the CLI: no other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no saved HCP session",
 		"when Vault runs, ask it for its status before the confirmation of `--execute-reset`, and refuse when no answer comes with that address and CA file.",
-		"When the new Vault does not answer after the move, stop it again, because anyone who reaches a Vault that is not initialized can initialize it",
+		"When another Vault still answers there once the service has stopped, move nothing and leave the service stopped",
+		"Ask the operator to be ready for the new key and token before the stop, and wait for nobody between the start and the init, because anyone who reaches a Vault that is not initialized can initialize it",
+		"stop the new Vault again when the reset ends before that init has succeeded: no answer, a failed start or init, Ctrl-C, a lost connection",
+		"The helper cannot stop the new Vault when it is killed outright (`kill -9`), or when `sudo` asks for a password and the connection is gone. A new Vault that was stopped starts again with the host when its service is enabled. In all of these cases, run `--execute-reset` again without delay, or keep Vault stopped with `sudo systemctl disable --now vault`.",
 		"The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the helper refuses there, the operator runs it on the host with the option that its message names:",
 		"keep the copy in the operator's own home, where nobody else can replace it:",
+		"sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>",
 	)
 
 	cmd := exec.Command("/bin/bash", filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"), "--help")

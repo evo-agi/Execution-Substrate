@@ -7342,11 +7342,15 @@ Required behavior for this helper:
   saved HCP session
 - when Vault runs, ask it for its status before the confirmation of
   `--execute-reset`, and refuse when no answer comes with that address and CA
-  file. When the new Vault does not answer after the move, stop it again,
-  because anyone who reaches a Vault that is not initialized can initialize it
+  file. When another Vault still answers there once the service has stopped,
+  move nothing and leave the service stopped
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
-  the output
+  the output. Ask the operator to be ready for the new key and token before the
+  stop, and wait for nobody between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it
+- stop the new Vault again when the reset ends before that init has succeeded:
+  no answer, a failed start or init, Ctrl-C, a lost connection
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7385,6 +7389,12 @@ the repo-supported workload-auth checker after unseal, and print the Mac-side
 Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
+
+The helper cannot stop the new Vault when it is killed outright (`kill -9`),
+or when `sudo` asks for a password and the connection is gone. A new Vault that
+was stopped starts again with the host when its service is enabled. In all of
+these cases, run `--execute-reset` again without delay, or keep Vault stopped
+with `sudo systemctl disable --now vault`.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
