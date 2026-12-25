@@ -27,7 +27,8 @@ RAFT_BACKUP_PATH=""
 # the helper has called that off; see start_vault. Vault gets 90 seconds to
 # start (systemd's default) and 60 to answer.
 VAULT_GUARD_SECONDS=180
-VAULT_GUARD="remote-alpha-vault-reset-guard"
+# Set by wait_for_vault_status, for the certificate check of vault_cli.
+VAULT_SERVER_NAME=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -174,7 +175,18 @@ unit_name() {
 
 systemctl_property() {
   local prop=$1
-  systemctl show "$(unit_name)" --property="${prop}" --value --no-pager 2>/dev/null || true
+  local unit=${2:-$(unit_name)}
+  systemctl show "${unit}" --property="${prop}" --value --no-pager 2>/dev/null || true
+}
+
+# The name of the timer that stops the Vault unit, without its ending. Each unit
+# has its own, whatever alias the operator gave, so that a run for another unit
+# does not take it back.
+vault_guard() {
+  local id
+  id="$(systemctl_property Id)"
+  id="${id:-$(unit_name)}"
+  printf 'remote-alpha-vault-reset-guard-%s' "${id%.service}"
 }
 
 service_user_group() {
@@ -739,6 +751,7 @@ vault_cli() {
   [[ -z "${VAULT_CLIENT_KEY:-}" ]] || settings+=("VAULT_CLIENT_KEY=${VAULT_CLIENT_KEY}")
   # The CLI's own limit is 60 seconds, too long for one look of many.
   [[ "$1" != status ]] || settings+=("VAULT_CLIENT_TIMEOUT=5s")
+  [[ -z "${VAULT_SERVER_NAME}" ]] || settings+=("VAULT_TLS_SERVER_NAME=${VAULT_SERVER_NAME}")
   env -i "${settings[@]}" vault "$@"
 }
 
@@ -848,17 +861,23 @@ dry_run() {
 # Wait until this host's Vault answers, for 60 seconds.
 wait_for_vault_status() {
   local deadline=$((SECONDS + 60))
+  local checked
   while [[ -z "$(vault_status_json || true)" ]]; do
     ((SECONDS < deadline)) || die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
     sleep 2
   done
-  vault_is_this_hosts || die "the Vault that answers at ${VAULT_ADDR} is not $(unit_name) of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>"
+  checked="$(vault_is_this_hosts)" || die "the Vault that answers at ${VAULT_ADDR} is not $(unit_name) of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>"
+  # The name may have a second address, where another Vault answers. So the CLI
+  # gets the one that was looked at, and the name only to check the certificate.
+  VAULT_ADDR="${checked% *}"
+  VAULT_SERVER_NAME="${checked#* }"
 }
 
 # Whether the process of the Vault unit answers at VAULT_ADDR. A Vault
 # elsewhere whose certificate comes from the same CA passes the certificate
 # check. So this connects to the address and looks in the kernel's tables for
-# the other end of the connection: the unit's process must hold it.
+# the other end of the connection: the unit's process must hold it. Print that
+# address with the IP address in place of the name, and then the name.
 vault_is_this_hosts() {
   sudo python3 -I - "${VAULT_ADDR}" "$(systemctl_property MainPID)" <<'PY'
 import ipaddress
@@ -911,6 +930,8 @@ try:
         # The process has the connection only once it has accepted it.
         for _ in range(50):
             if sockets_of_unit().intersection(other_ends(here, there)):
+                shown = f"[{there[0]}]" if there[0].version == 6 else there[0]
+                print(f"https://{shown}:{there[1]} {url.hostname}")
                 sys.exit(0)
             time.sleep(0.1)
 except OSError as err:
@@ -919,29 +940,64 @@ sys.exit(1)
 PY
 }
 
+# Another run of this helper that still waits for Vault, for example behind a
+# connection that hangs, may stop Vault when this run has already ended well. The
+# timer says which process has set it.
+require_no_other_run() {
+  local guard owner
+  guard="$(vault_guard)"
+  [[ "$(systemctl_property ActiveState "${guard}.timer")" != "inactive" ]] || return 0
+  owner="$(systemctl_property Description "${guard}.timer")"
+  owner="${owner##* }"
+  if ps -p "${owner:-none}" >/dev/null 2>&1; then
+    die "another run of this helper, process ${owner}, still works on $(unit_name), so nothing was changed; wait until it has ended, at most ${VAULT_GUARD_SECONDS} seconds"
+  fi
+}
+
 # Start Vault and wait until it answers. Anyone who reaches a Vault that is
-# not initialized can initialize it. So until keep_started_vault says that this
-# one is, it does not outlive this helper: whatever ends the helper,
-# stop_started_vault stops Vault again. A helper that was killed or suspended
-# cannot do that, nor one that lost its terminal where sudo wants a password.
-# Then systemd does it, with a timer that is set before the start.
+# not initialized can initialize it. So until keep_vault says that this one is,
+# it does not outlive this helper: whatever ends the helper, stop_started_vault
+# stops Vault again. A helper that was killed or suspended cannot do that, nor
+# one that lost its terminal where sudo wants a password. Then systemd does it,
+# with a timer that is set before the start.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
-  # An earlier run may have left its timer.
-  sudo systemctl stop "${VAULT_GUARD}.timer" 2>/dev/null || true
-  sudo systemd-run --quiet --collect --unit="${VAULT_GUARD}" --on-active="${VAULT_GUARD_SECONDS}" --timer-property=AccuracySec=1s \
-    systemctl stop "$(unit_name)"
   info "Starting $(unit_name)"
-  sudo systemctl start "$(unit_name)"
-  # A helper that was suspended before the start may come too late for the timer.
-  sudo systemctl is-active --quiet "${VAULT_GUARD}.timer" || die "$(unit_name) took more than ${VAULT_GUARD_SECONDS} seconds to start"
+  # All in one sudo, which may ask for a password each time: nothing comes
+  # between the timer and the start, not even Ctrl-Z, nor between the timer that
+  # an earlier run may have left and this one. If the timer has run out all the
+  # same, Vault is stopped here, whatever has become of the helper.
+  sudo bash -c '
+    guard=$1 seconds=$2 unit=$3 helper=$4
+    trap "" HUP INT QUIT TERM TSTP
+    systemctl stop "${guard}.timer" 2>/dev/null
+    systemd-run --quiet --collect --unit="${guard}" --description="Vault reset helper, process ${helper}" \
+      --on-active="${seconds}" --timer-property=AccuracySec=1s systemctl stop "${unit}" || exit
+    trap - HUP INT QUIT TERM
+    systemctl start "${unit}" || exit
+    systemctl is-active --quiet "${guard}.timer" && exit
+    systemctl stop "${unit}"
+    echo "[ERROR] ${unit} took more than ${seconds} seconds to start" >&2
+    exit 1
+  ' bash "$(vault_guard)" "${VAULT_GUARD_SECONDS}" "$(unit_name)" "$$"
   wait_for_vault_status
 }
 
-# Vault is initialized, so it may outlive this helper.
-keep_started_vault() {
+# Vault is initialized, so it may outlive this helper: take back the timer of
+# this run, or of an earlier one that ended early. Warn, or die, as the argument
+# says, when Vault does not stay up all the same. A timer that has just run out
+# is gone while its service, or systemd, still stops Vault.
+keep_vault() {
+  local report=$1
+  local guard
   trap - EXIT HUP INT QUIT TERM
-  sudo systemctl stop "${VAULT_GUARD}.timer" || warn "systemd may still stop $(unit_name) within ${VAULT_GUARD_SECONDS} seconds; if it does, run --unseal-only"
+  guard="$(vault_guard)"
+  [[ "$(systemctl_property ActiveState "${guard}.timer")" == "inactive" ]] || sudo systemctl stop "${guard}.timer" || true
+  if [[ "$(systemctl_property ActiveState "${guard}.timer")" != "inactive" ]]; then
+    "${report}" "systemd stops $(unit_name) within ${VAULT_GUARD_SECONDS} seconds; call that off with: sudo systemctl stop ${guard}.timer, then run --unseal-only"
+  elif [[ "$(systemctl_property ActiveState "${guard}.service")" != "inactive" || "$(systemctl_property ActiveState)" != "active" ]]; then
+    "${report}" "$(unit_name) does not stay up, probably because ${guard}.timer has run out; run --unseal-only"
+  fi
 }
 
 # The trap of start_vault for the end of this helper and for every signal that
@@ -952,9 +1008,9 @@ stop_started_vault() {
   trap '' HUP INT QUIT TERM PIPE
   trap - EXIT
   # sudo may ask for a password now, so say first what it is for.
-  warn "Stopping $(unit_name) again, because anyone who reaches a Vault that is not initialized can initialize it" || true
+  warn "Stopping $(unit_name) again: it may not be initialized, and then anyone who reaches it can initialize it" || true
   sudo systemctl stop "$(unit_name)" || die "$(unit_name) may still run; stop it with: sudo systemctl stop $(unit_name)"
-  sudo systemctl stop "${VAULT_GUARD}.timer" 2>/dev/null || true
+  sudo systemctl stop "$(vault_guard).timer" 2>/dev/null || true
   die "$(unit_name) was stopped again${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}; run --execute-reset again}"
 }
 
@@ -986,6 +1042,7 @@ run_unseal_only() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
+  require_no_other_run
 
   info "Mode: unseal-only"
   info "Vault unit: $(unit_name)"
@@ -1006,7 +1063,7 @@ run_unseal_only() {
   sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
   info "Vault initialized=${initialized:-unknown} sealed=${sealed:-unknown}"
   [[ "${initialized}" == "true" ]] || die "Vault is not initialized, and anyone who reaches it can initialize it; run --execute-reset, or stop Vault with: sudo systemctl stop $(unit_name)"
-  [[ "${active}" == "active" ]] || keep_started_vault
+  keep_vault die
 
   if [[ "${sealed}" == "false" ]]; then
     info "Vault already reports sealed=false; no unseal prompt needed."
@@ -1053,6 +1110,7 @@ run_execute_reset() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
+  require_no_other_run
   # Nothing answers at a wrong address or with a wrong CA file. Say so before
   # anything changes.
   if [[ "$(systemctl_property ActiveState)" == "active" && -z "$(vault_status_json || true)" ]]; then
@@ -1085,12 +1143,14 @@ run_execute_reset() {
   RAFT_BACKUP_PATH="${backup_path}"
   start_vault
   vault_cli operator init -key-shares=1 -key-threshold=1
-  keep_started_vault
+  # The new key is on the screen now, so the operator stores it first.
+  keep_vault warn
 
   warn "Store the newly printed unseal key and root token in your private password manager now."
   warn "Do not put either value in repo files, .out, logs, support bundles, retained bundles, shell history, or prompts."
   printf 'Press Enter after the secret material has been stored privately. ' >&2
   IFS= read -r _
+  keep_vault die
 
   warn "The next command prompts for the unseal key interactively. Do not pass the key as a command-line argument."
   printf 'Press Enter to run vault operator unseal interactively. ' >&2

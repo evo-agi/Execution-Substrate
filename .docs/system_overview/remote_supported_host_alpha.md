@@ -7348,7 +7348,9 @@ Required behavior for this helper:
   operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
   that does not exist. No other setting of the operator reaches the CLI: no
   other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
-  saved HCP session
+  saved HCP session. Once the helper has found this host's Vault at an IP
+  address, the CLI gets that address, and the name in `VAULT_TLS_SERVER_NAME`
+  to check the certificate with, because a name can have more addresses
 - when Vault runs, ask it for its status before the confirmation of
   `--execute-reset`, and refuse when no answer comes with that address and CA
   file. When another Vault still answers there once the service has stopped,
@@ -7356,16 +7358,23 @@ Required behavior for this helper:
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output. Ask the operator to be ready for the new key and token before the
-  stop, and wait for nobody between the start and the init, because anyone who
-  reaches a Vault that is not initialized can initialize it
+  stop, and ask nothing between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it. Only `sudo` may
+  still ask for a password there, on a host where it does so every time
 - stop the new Vault again when the reset ends before that init has succeeded,
   whatever ends it. A helper that was killed or suspended cannot do that, nor
   one that lost its connection where `sudo` needs a password. So before the
-  start the helper gives systemd a timer, `remote-alpha-vault-reset-guard.timer`,
-  that stops Vault after 180 seconds, and takes it back after the init. Without
-  the timer it does not start Vault
+  start, in the same `sudo`, the helper gives systemd a timer that stops Vault
+  after 180 seconds, and takes it back after the init. Each Vault unit has its
+  own, for example `remote-alpha-vault-reset-guard-vault.timer`. Without the
+  timer the helper does not start Vault
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
-  initialized
+  initialized. Then take back the timer also when an earlier run has left it
+- begin neither `--unseal-only` nor `--execute-reset` while another run of the
+  helper still waits for the same Vault, because that run may stop Vault later
+- never end well while systemd still stops Vault, or has stopped it: say so
+  after the init, before the operator stores the key, and again as the last
+  thing, before asking for the key
 - run the init and ask for the unseal key only when the process of this host's
   Vault unit holds the other end of a connection to the address, because another
   Vault's certificate can come from the same CA
@@ -7412,6 +7421,12 @@ After an `--execute-reset` that ended before the init, run it again without
 delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The
 stopped Vault starts again with the host when its service is enabled, and with
 another unit that wants it.
+
+After an `--unseal-only` that ended early, systemd may stop Vault within 180
+seconds. Run `--unseal-only` again, which takes the timer back. The
+`sudo vault operator unseal` below does not. End a run that you have suspended
+before you begin another one: once its 180 seconds are over, the helper no
+longer notices it, but it may still stop Vault when it ends.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
