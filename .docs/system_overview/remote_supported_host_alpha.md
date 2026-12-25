@@ -10112,7 +10112,9 @@ from a clone that root owns:
   unit against the pinned release, and whether a file in `/etc/nomad.d` that
   Nomad reads (`*.hcl` or `*.json` directly in it), that folder, or the unit or
   one of its drop-ins changed at or after the start of the Nomad that runs (the
-  line names each file); the window's files and timer against this version, and
+  line names each file), or whether systemd does not say when the Nomad that
+  runs started (the line says that it cannot tell whether Nomad has read its
+  configuration); the window's files and timer against this version, and
   whether systemd has read them; when the daily updates and the window last
   succeeded (3 and 8 days are too long ago), and whether apt's daily updates are
   on; services that still run files an update replaced; whether dpkg was cut
@@ -10234,6 +10236,9 @@ this repository, restarts Nomad whenever apt upgrades it, and gives
   it (`--timestamp=unix`) and from each entry's `st_mtime` and `st_ctime`; a
   file whose time falls in the same second as the start counts as newer, and a
   clock set back in between can hide a change until Nomad starts again;
+- systemd does not say when the Nomad that runs started. Then the tool cannot
+  tell whether Nomad has read its configuration, and refuses with the same
+  advice as for a file that changed since Nomad started;
 - the Nomad that runs is another program than the one its next start runs,
   because someone replaced the file. A restart would then give Nomad's state to
   the other program without a backup, so `run-window` refuses too, and `check`
@@ -10243,6 +10248,11 @@ this repository, restarts Nomad whenever apt upgrades it, and gives
 - the Nomad that is there does not pass the proof of step 4, since a failure
   after the upgrade would then say nothing about the upgrade.
 
+Because a file from the same second as the start counts as newer, `upgrade-nomad`
+and `rollback-nomad` wait until the second after the last change to a file Nomad
+reads has begun before they start Nomad: at most about one second, and not at
+all when those files are older.
+
 The observer token may belong to any account that `nomad_acl_setup.sh` gave it
 to. It then
 
@@ -10251,22 +10261,28 @@ to. It then
 2. just before it stops ES, asks ES itself whether it is ready, whatever the
    note of an earlier run that did not end says, and refuses with ES's own
    problem if it is not, because step 4 would then say nothing. A note that
-   says ES was ready or running does not change that answer. A host whose ES
+   says ES was ready or running does not change that answer. It asks once more
+   whether Nomad has read its configuration since it started. A host whose ES
    is stopped and has no such note goes on without ES. It also refuses if
-   Nomad ended or its program was replaced since the start. It then stops ES
-   and Nomad, and copies the program, the unit, `nomad.hcl` and Nomad's
-   `server` and `client` state to
+   Nomad ended or its program was replaced since the start. It then stops ES;
+   if it asked ES and the answer of that stop is not that ES was ready, it
+   refuses and says whether ES was down or not ready. A note that an earlier
+   run left still counts in that answer, so one that says ES was ready counts
+   as ready. It stops Nomad and copies the program, the unit, `nomad.hcl` and
+   Nomad's `server` and `client` state to
    `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`, which
    only root can open, because it holds Nomad's tokens. Once the whole copy is
    on the disk, the upgrade writes the manifest, which has the SHA-256 of each
    file and makes the backup complete;
 3. replaces the program and the unit, and no other file;
-4. starts Nomad, and requires that the program which then runs is the one just
-   installed, with its version and with its state in Nomad's data folder, that
-   ES's job shapes can be placed (`nomad_acl.py placement`), that access control
-   is as designed (`nomad_acl.py check`), if ES ran before, that ES reports
-   itself healthy and ready, that Nomad still runs then, and that the host
-   still has the one layout.
+4. waits until the second after the last change to what Nomad reads has begun,
+   and starts Nomad. It requires that the program which then runs is the one
+   just installed, with its version and with its state in Nomad's data folder,
+   that ES's job shapes can be placed (`nomad_acl.py placement`), that access
+   control is as designed (`nomad_acl.py check`), that Nomad still runs and
+   that the host still has the one layout before it starts ES again, and that
+   Nomad still runs after ES is up; if ES ran before, it requires that ES
+   reports itself healthy and ready.
 
 If a step fails before the backup is complete, or a signal ends the command
 before it stops ES, it removes the unfinished backup and starts what it
@@ -10287,6 +10303,8 @@ one, as it refuses another layout, before it stops anything. It can be repeated
 as often as needed, also after it was cut off. It puts back Nomad's state, the
 program, the unit and `nomad.hcl`, and is complete only when the Nomad that runs
 is that program, with the old version and with its state in Nomad's data folder.
+It waits until the second after its last write to what Nomad reads has begun
+before it starts Nomad, as the upgrade does.
 It restores the state as it was, since an older Nomad cannot read the state of a
 newer one, and makes a data folder that is missing. So it forgets every job
 since the upgrade, and every token: after a rotation (`nomad_acl_setup.sh
@@ -10299,8 +10317,10 @@ containers count. A Docker that does not answer must be restarted first. Backups
 are kept until the operator removes them. Jobs that ran after the upgrade leave
 their allocation folders in `/opt/nomad/data/alloc`, which the older Nomad does
 not know; a rollback names up to ten of those folders and how many more there
-are, and neither unmounts nor deletes them, so their `secrets` folders may stay
-mounted until the next reboot.
+are, also when it fails, before it reports the failure; for a backup that does
+not list the allocation folders, one an older tool made, it says in one line
+that it cannot tell which folders are new. It neither unmounts nor deletes
+them, so their `secrets` folders may stay mounted until the next reboot.
 
 ### The update window
 
@@ -10331,12 +10351,13 @@ answers for the Docker before. It then checks that ES's jobs can be placed, and
 starts ES. A window that finds nothing to do stops nothing, one that has work
 refuses while a run is in progress, and one that finds an upgrade cut off
 refuses and names the rollback. It also refuses, before it stops anything, when
-Nomad has not read a file that changed since it started, but only if this
-window would restart Nomad (Nomad or the container runtime runs files that an
-update replaced, the container runtime started after Nomad, or the window
-installs updates of the container runtime). A window that leaves Nomad alone
-prints the line and goes on: the next start reads the files, and only a restart
-or an upgrade makes a broken file take Nomad down.
+Nomad has not read a file that changed since it started, or when systemd does
+not say when Nomad started, but only if this window would restart Nomad (Nomad
+or the container runtime runs files that an update replaced, the container
+runtime started after Nomad, or the window installs updates of the container
+runtime). A window that leaves Nomad alone prints the line and goes on: the
+next start reads the files, and only a restart or an upgrade makes a broken
+file take Nomad down.
 
 A window succeeds only when, at its end, containerd, Docker and Nomad run,
 ES's jobs can be placed, and, on a host that has ES, ES runs, is ready and has

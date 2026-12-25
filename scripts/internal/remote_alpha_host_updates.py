@@ -41,6 +41,7 @@ import fcntl
 import filecmp
 import hashlib
 import json
+import math
 import os
 import pwd
 import re
@@ -262,6 +263,8 @@ def start(name, how="start"):
     now. systemd counts those starts and soon refuses one more, but this one
     comes after a repair."""
     systemctl("reset-failed", name, check=False)
+    if name == "nomad":
+        wait_for_nomad_start_second()
     systemctl(how, name)
 
 
@@ -914,41 +917,56 @@ def docker_is_new_to_nomad():
     return not stopped("nomad") and latest > started("nomad") and time.monotonic() - latest < LOOKED_AGAIN_SECONDS
 
 
+class UnknownStartTime(Exception):
+    """Nomad runs, and systemd does not say when it started."""
+
+
 def nomad_start_seconds():
     """Unix seconds when the Nomad that runs started, or None if it does not
-    run or systemd gives no time. systemd reports a wall-clock time. If the
-    clock was set back between Nomad's start and a change of its files, that
-    change can carry a time before the start and is missed until Nomad starts
-    again; a clock set forward in between can make a file look newer. A file
-    in the same second as the start counts as newer, because a change just
-    before or just after the start in that second cannot be told apart."""
+    run. Raise UnknownStartTime if it runs and systemd gives no usable time.
+    systemd reports a wall-clock time. If the clock was set back between
+    Nomad's start and a change of its files, that change can carry a time
+    before the start and is missed until Nomad starts again; a clock set
+    forward in between can make a file look newer. A file in the same second
+    as the start counts as newer, because a change just before or just after
+    the start in that second cannot be told apart."""
     if not active("nomad"):
         return None
     stamp = systemctl("show", "nomad.service", "-p", "ExecMainStartTimestamp", "--timestamp=unix", "--value").removeprefix("@")
     try:
         value = float(stamp)
     except ValueError:
-        return None
+        raise UnknownStartTime() from None
+    if not math.isfinite(value):
+        raise UnknownStartTime()
     # The tool already asks systemd for the unix form, in seconds; a value
     # large enough to be microseconds is still the same instant.
     if value > 1e12:
         value /= 1_000_000
-    return int(value) if value > 0 else None
+    if value <= 0:
+        raise UnknownStartTime()
+    return int(value)
 
 
-def nomad_unread_files():
-    """The files that Nomad reads, and its folder, whose content or entry
-    changed at or after the start of the Nomad that runs; empty if Nomad does
-    not run."""
-    if (start := nomad_start_seconds()) is None:
-        return []
+def nomad_config_paths():
+    """The files and folder that Nomad reads its configuration from: its
+    configuration files, its folder, its unit and its drop-ins."""
     paths = [f"{NOMAD_CONFIG_DIR}/{name}" for name in names_in(NOMAD_CONFIG_DIR) if name.endswith((".hcl", ".json"))]
     paths.append(NOMAD_CONFIG_DIR)
     if fragment := unit("nomad", "FragmentPath"):
         paths.append(fragment)
     paths += listed(unit("nomad", "DropInPaths"))
+    return list(dict.fromkeys(paths))
+
+
+def nomad_unread_files():
+    """The files that Nomad reads, and its folder, whose content or entry
+    changed at or after the start of the Nomad that runs; empty if Nomad does
+    not run. Raise UnknownStartTime if it runs and systemd gives no time."""
+    if (start := nomad_start_seconds()) is None:
+        return []
     changed = []
-    for path in dict.fromkeys(paths):
+    for path in nomad_config_paths():
         try:
             st = os.stat(host(path))
         except (FileNotFoundError, NotADirectoryError):
@@ -958,9 +976,41 @@ def nomad_unread_files():
     return changed
 
 
+NOMAD_RESTART_ADVICE = "restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+
+
 def nomad_unread_message(paths):
-    return f"Nomad has not read its configuration since it changed: {', '.join(map(shown, paths))}; " \
-           f"restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+    return f"Nomad has not read its configuration since it changed: {', '.join(map(shown, paths))}; {NOMAD_RESTART_ADVICE}"
+
+
+def nomad_unknown_start_message():
+    return f"cannot tell whether Nomad has read its configuration, because systemd does not say when Nomad started; {NOMAD_RESTART_ADVICE}"
+
+
+def nomad_unread_problem():
+    """What check says about Nomad's configuration, or None: the files that
+    changed after it started, or that systemd does not say when it started."""
+    try:
+        changed = nomad_unread_files()
+    except UnknownStartTime:
+        return nomad_unknown_start_message()
+    return nomad_unread_message(changed) if changed else None
+
+
+def wait_for_nomad_start_second():
+    """Wait until the second after the last change to what Nomad reads has
+    begun, so that a Nomad started now does not count its own files as changed
+    after it started. At most about one second; no wait when they are older."""
+    latest = 0
+    for path in nomad_config_paths():
+        try:
+            st = os.stat(host(path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        latest = max(latest, int(st.st_mtime), int(st.st_ctime))
+    delay = latest + 1 - time.time()
+    if delay > 0:
+        time.sleep(min(delay + 0.005, 1.0))
 
 
 def window_restarts_nomad(updates=()):
@@ -1079,6 +1129,9 @@ def leftover_allocations(manifest):
 
 
 def say_leftover_allocations(manifest):
+    if not isinstance(manifest.get("alloc"), list):
+        say(f"the rollback cannot tell which folders in {NOMAD_DATA_DIR}/alloc are new, because the backup has no list of them")
+        return
     leftovers = leftover_allocations(manifest)
     for path in leftovers[:10]:
         say(f"the rollback left {shown(path)}; only root can open it, and its secrets folder stays mounted until the next reboot")
@@ -1235,8 +1288,8 @@ def cmd_upgrade_nomad(_args):
         raise Refusal("this host has no nomad.service")
     if problem := other_nomad_runs():
         raise Refusal(problem)
-    if unread := nomad_unread_files():
-        raise Refusal(nomad_unread_message(unread))
+    if problem := nomad_unread_problem():
+        raise Refusal(problem)
     now = nomad_version(NOMAD_PROGRAM)
     was, to = dotted(now), dotted(pin["version"])
     if (now, contents_of(NOMAD_UNIT)) == (pin["version"], pin["unit"]):
@@ -1279,7 +1332,11 @@ def cmd_upgrade_nomad(_args):
             asks_es = bool(earlier["es"])
         if asks_es and (problem := es_problem()):
             raise Refusal(problem)
+        if problem := nomad_unread_problem():
+            raise Refusal(problem)
         es = stop_es("upgrade-nomad")
+        if asks_es and es != "ready":
+            raise Refusal(f"ES was {'not ready' if es else 'down'} just before the upgrade, so it could not say whether the new Nomad works")
         prove_nomad(now)
         stop("nomad")
         # Nothing changes any more, so what is copied is what was looked at.
@@ -1297,10 +1354,12 @@ def cmd_upgrade_nomad(_args):
         start_nomad(pin["version"])
         say(prove_placement())
         prove_access_control()
-        start_es(es)
         if not active("nomad"):
             raise Failed("Nomad did not keep running")
         refuse_another_layout()
+        start_es(es)
+        if not active("nomad"):
+            raise Failed("Nomad did not keep running")
     except BaseException as exc:
         if complete:
             say(f"the upgrade failed: {exc}", sys.stderr)
@@ -1337,6 +1396,7 @@ def cmd_rollback_nomad(args):
     problems = put_nomad_back(backup, es)
     finish(backup, "put back by rollback-nomad", problems)
     if problems:
+        say_leftover_allocations(manifest)
         raise Failed("; ".join([f"Nomad {dotted(manifest['from'])} is back", *problems]))
     say("the rollback is complete")
     say_leftover_allocations(manifest)
@@ -1436,10 +1496,10 @@ def cmd_run_window(_args):
             for name in earlier["running"]:
                 start(name)
         updates = held_updates()
-        if unread := nomad_unread_files():
+        if problem := nomad_unread_problem():
             if window_restarts_nomad(updates):
-                raise Refusal(nomad_unread_message(unread))
-            say(nomad_unread_message(unread))
+                raise Refusal(problem)
+            say(problem)
         if updates or docker_is_new_to_nomad() or any(replaced_files(name) for name in (*RESTARTED, "es")):
             es = stop_es("run-window")
             if updates:
@@ -1557,9 +1617,9 @@ def check_nomad():
 
 def check_nomad_config():
     """Whether the Nomad that runs started before its configuration and unit
-    last changed."""
-    if unread := nomad_unread_files():
-        yield False, nomad_unread_message(unread)
+    last changed, and whether systemd says when it started."""
+    if problem := nomad_unread_problem():
+        yield False, problem
 
 
 def check_window():

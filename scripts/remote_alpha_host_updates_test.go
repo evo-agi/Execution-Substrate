@@ -81,10 +81,6 @@ started() {
   [[ ! -e $fake/starts ]] || count=$(($(cat "$fake/starts") + 1))
   echo $count >"$fake/starts"
   echo $((1000000000000000 + count * 1000000)) >"$fake/units/$1/ExecMainStartTimestampMonotonic"
-  if [[ $1 == nomad.service ]]; then
-    local before=$(date +%s)
-    while [[ $(date +%s) == $before ]]; do sleep 0.02; done
-  fi
   echo "@$(date +%s)" >"$fake/units/$1/ExecMainStartTimestamp"
   [[ $1 == nomad.service ]] || return 0
   pid=$((4242 + count))
@@ -306,6 +302,9 @@ func newUpdatesHost(t *testing.T) *updatesHost {
 			t.Fatal(err)
 		}
 	}
+	// Its files are older than the Nomad that already runs, so check does not
+	// call them unread.
+	h.nomadStarted(time.Now().Unix() + 1)
 	return h
 }
 
@@ -609,6 +608,7 @@ var updatesHostRestore = []string{
 func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
+	initialStart := strings.TrimSpace(strings.TrimPrefix(h.read("/fake/units/nomad.service/ExecMainStartTimestamp"), "@"))
 	h.write("/opt/nomad/data/client/state.db", "state 2.0.0\n", 0o600)
 	h.write("/fake/units/es.service/User", "daemon\n", 0o644)
 	before := h.files()
@@ -654,7 +654,7 @@ func TestHostUpdatesUpgradeNomadAndRollback(t *testing.T) {
 	}
 	// The first of each is the old Nomad's, before ES is stopped.
 	placed := nomadACL("placement") + " --es-config /etc/execution-substrate/es.json --fresh-after "
-	if want := placed + "0 --wait-seconds 10\n" + placed + fresh[1] + " --wait-seconds 120\n"; placement != want {
+	if want := placed + initialStart + " --wait-seconds 10\n" + placed + fresh[1] + " --wait-seconds 120\n"; placement != want {
 		t.Fatalf("placement ran as\n%s\nwant\n%s", placement, want)
 	}
 	if check, want := h.read("/fake/nomad_acl-check"), strings.Repeat(nomadACL("check")+" --management-token-file /etc/execution-substrate/nomad-acl/management-token\n", 2); check != want {
@@ -2073,6 +2073,7 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 			t.Parallel()
 			h := newUpdatesHost(t)
 			test.prepare(h)
+			initialStart := strings.TrimSpace(strings.TrimPrefix(h.read("/fake/units/nomad.service/ExecMainStartTimestamp"), "@"))
 			h.write("/fake/on/restart-nomad.service", "#!/bin/bash\nsleep 1.1\ndate +%s >'"+h.path("/fake/nomad-started")+"'\n", 0o755)
 			started := time.Now().Unix()
 			output, code, log := h.runBriefly("run-window")
@@ -2083,8 +2084,15 @@ func TestHostUpdatesRunWindow(t *testing.T) {
 			if strings.Contains(steps, "nomad_acl placement\n") {
 				placement := h.read("/fake/nomad_acl-placement")
 				fresh := regexp.MustCompile(` --fresh-after (\d+) `).FindStringSubmatch(placement)
-				if restarted := strings.Contains(steps, "systemctl restart nomad\n"); fresh == nil || restarted && (fresh[1] < fmt.Sprint(started) || fresh[1] >= strings.TrimSpace(h.read("/fake/nomad-started"))) || !restarted && fresh[1] != "0" {
+				if fresh == nil {
+					t.Fatalf("placement ran as %q", placement)
+				}
+				restarted := strings.Contains(steps, "systemctl restart nomad\n")
+				if restarted && (fresh[1] < fmt.Sprint(started) || fresh[1] >= strings.TrimSpace(h.read("/fake/nomad-started"))) {
 					t.Fatalf("placement ran as %q; Nomad restarted: %v", placement, restarted)
+				}
+				if !restarted && fresh[1] != initialStart {
+					t.Fatalf("placement ran as %q; Nomad restarted: %v, its start was %s", placement, restarted, initialStart)
 				}
 			}
 			// A window that stopped ES and failed is for the next one to finish.
@@ -2322,6 +2330,96 @@ func TestHostUpdatesUpgradeKnowsHowESRan(t *testing.T) {
 	wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
 	h.wantLog(log, "nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop nomad", "systemctl daemon-reload",
 		"systemctl reenable nomad", "systemctl start nomad", "nomad_acl placement", "nomad_acl check")
+}
+
+// ES can go down between the second question and the stop, or answer that it
+// is not ready. The upgrade refuses then, as it did before it asked first.
+func TestHostUpdatesUpgradeRefusesWhenESGoesDownBeforeItsStop(t *testing.T) {
+	t.Parallel()
+	const down = "ES was down just before the upgrade, so it could not say whether the new Nomad works"
+	const notReady = "ES was not ready just before the upgrade, so it could not say whether the new Nomad works"
+	t.Run("ES goes down while Docker is asked", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		flag := h.path("/fake/zzflag")
+		h.write("/fake/on/curl", "#!/bin/bash\ntouch '"+flag+"'\n", 0o755)
+		h.write("/fake/on/containers", "#!/bin/bash\n[[ ! -e '"+flag+"' ]] || echo inactive >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+		before := h.files()
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 1, "the upgrade stops before it changes Nomad: "+down+"\n",
+			"host updates: refused, nothing was changed: "+down+"\n")
+		if strings.Count(output, "host updates: refused") != 1 {
+			t.Fatalf("the refusal was printed more than once: %s", output)
+		}
+		h.wantLog(log, append(append([]string{}, updatesHostProof...), nomadArchive)...)
+		if after := h.files(); after != before {
+			t.Fatalf("the refused upgrade changed the host from\n%s\nto\n%s", before, after)
+		}
+		if h.read(nomadProgram) != updatesHostNomad("2.0.0") || h.read(nomadUnit) != oldNomadUnit {
+			t.Fatal("the refused upgrade changed Nomad's program or unit")
+		}
+		if h.read("/fake/units/nomad.service/ActiveState") != "active\n" {
+			t.Fatal("the old Nomad is not running")
+		}
+		if left, _ := filepath.Glob(h.path(nomadBackups) + "/*"); len(left) != 0 {
+			t.Fatalf("the refused upgrade left %v", left)
+		}
+	})
+	t.Run("ES's next health answer is not ready", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		flag := h.path("/fake/zzflag")
+		h.write("/fake/on/curl", "#!/bin/bash\ntouch '"+flag+"'\n", 0o755)
+		hook := "#!/bin/bash\n[[ ! -e '" + flag + "' ]] || echo '{\"status\": \"healthy\", \"ready\": false}' >'" + h.path("/fake/health") + "'\n"
+		h.write("/fake/on/containers", hook, 0o755)
+		before := h.files()
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 1, "the upgrade stops before it changes Nomad: "+notReady+"\n",
+			"host updates: refused, nothing was changed but the services below: "+notReady+"\n",
+			"host updates: this run stopped es: it runs again, but ES is not ready: {\"status\": \"healthy\", \"ready\": false} 200\n")
+		if strings.Count(output, "host updates: refused") != 1 {
+			t.Fatalf("the refusal was printed more than once: %s", output)
+		}
+		h.wantLog(log, append(append([]string{}, updatesHostProof...), nomadArchive, "systemctl stop es", "systemctl start es")...)
+		if after := h.files(); after != before {
+			t.Fatalf("the refused upgrade changed the host from\n%s\nto\n%s", before, after)
+		}
+		if h.read("/fake/units/nomad.service/ActiveState") != "active\n" || h.read(nomadProgram) != updatesHostNomad("2.0.0") {
+			t.Fatal("the refused upgrade changed Nomad")
+		}
+		if left, _ := filepath.Glob(h.path(nomadBackups) + "/*"); len(left) != 0 {
+			t.Fatalf("the refused upgrade left %v", left)
+		}
+	})
+	t.Run("ES was already down at the start", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
+		h.wantLog(log, append(append(append([]string{}, updatesHostProof...), nomadArchive),
+			"systemctl stop nomad", "systemctl daemon-reload", "systemctl reenable nomad", "systemctl start nomad",
+			"nomad_acl placement", "nomad_acl check")...)
+		if h.read("/fake/units/es.service/ActiveState") != "inactive\n" {
+			t.Fatal("the upgrade started an ES that was down at the start")
+		}
+	})
+	t.Run("a note of an earlier run says ES was ready", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": []}`, 0o600)
+		flag := h.path("/fake/zzflag")
+		h.write("/fake/on/curl", "#!/bin/bash\ntouch '"+flag+"'\n", 0o755)
+		h.write("/fake/on/containers", "#!/bin/bash\n[[ ! -e '"+flag+"' ]] || echo inactive >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 0, "ES is ready", "Nomad 2.1.1 runs")
+		h.wantLog(log, append(append(append([]string{}, updatesHostProof...), nomadArchive),
+			"systemctl stop nomad", "systemctl daemon-reload", "systemctl reenable nomad", "systemctl start nomad",
+			"nomad_acl placement", "nomad_acl check", "systemctl start es")...)
+		if h.exists(unfinishedNote) {
+			t.Fatal("the finished upgrade left the note")
+		}
+	})
 }
 
 // ES may be down for a moment and answer ready again just before it is
@@ -3098,9 +3196,12 @@ os.path.isdir = lambda path: True
 os.path.islink = lambda path: False
 print(tool.leftover_allocations({"alloc": 5}))
 print(tool.leftover_allocations({}))
+tool.say_leftover_allocations({"alloc": 5})
+tool.say_leftover_allocations({})
 `
 	output, code := runHostUpdatesPython(t, t.TempDir(), malformed, repoPath(hostUpdatesTool))
-	if code != 0 || output != "[]\n[]\n" {
+	const cannotTell = "the rollback cannot tell which folders in /opt/nomad/data/alloc are new, because the backup has no list of them\n"
+	if code != 0 || output != "[]\n[]\n"+cannotTell+cannotTell {
 		t.Fatalf("a manifest without a list of allocation folders: exit %d, %s", code, output)
 	}
 	for _, count := range []int{0, 10, 12} {
@@ -3155,6 +3256,65 @@ print(tool.leftover_allocations({}))
 			}
 		})
 	}
+	t.Run("when the rollback fails after it took effect", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		if output, code, _ := h.runWithin(2*time.Minute, "upgrade-nomad"); code != 0 {
+			t.Fatal(output)
+		}
+		h.write("/opt/nomad/data/alloc/new00/secrets/secret", "new\n", 0o600)
+		h.write("/fake/fails/nomad_acl-placement", "no node\n", 0o644)
+		output, code, _ := h.runWithin(2*time.Minute, "rollback-nomad", "--backup-dir", h.backup())
+		const left = "the rollback left /opt/nomad/data/alloc/new00; only root can open it, and its secrets folder stays mounted until the next reboot"
+		wantHostUpdates(t, output, code, 1, left+"\n",
+			"host updates: failed: Nomad 2.0.0 is back; ES's jobs cannot be placed on it: ")
+		if strings.Count(output, left) != 1 {
+			t.Fatalf("the rollback printed the leftover line %d times: %s", strings.Count(output, left), output)
+		}
+		if strings.Index(output, left) > strings.Index(output, "host updates: failed:") {
+			t.Fatalf("the rollback raised before it named the leftover folders: %s", output)
+		}
+		if got := h.read("/opt/nomad/data/alloc/new00/secrets/secret"); got != "new\n" {
+			t.Fatalf("the rollback changed the allocation folder to %q", got)
+		}
+	})
+	t.Run("a backup without the list of allocation folders", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		if output, code, _ := h.runWithin(2*time.Minute, "upgrade-nomad"); code != 0 {
+			t.Fatal(output)
+		}
+		manifestPath := h.path(h.backup() + "/manifest.json")
+		data, err := os.ReadFile(manifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var manifest map[string]any
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		delete(manifest, "alloc")
+		data, err = json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(manifestPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h.write("/opt/nomad/data/alloc/new00/secrets/secret", "new\n", 0o600)
+		output, code, _ := h.runWithin(2*time.Minute, "rollback-nomad", "--backup-dir", h.backup())
+		const unknown = "the rollback cannot tell which folders in /opt/nomad/data/alloc are new, because the backup has no list of them\n"
+		wantHostUpdates(t, output, code, 0, "the rollback is complete", unknown)
+		if strings.Count(output, unknown) != 1 {
+			t.Fatalf("the rollback printed the unknown-list line %d times: %s", strings.Count(output, unknown), output)
+		}
+		if strings.Contains(output, "/opt/nomad/data/alloc/new00") {
+			t.Fatalf("the rollback names a folder from a backup without the list: %s", output)
+		}
+		if got := h.read("/opt/nomad/data/alloc/new00/secrets/secret"); got != "new\n" {
+			t.Fatalf("the rollback changed the allocation folder to %q", got)
+		}
+	})
 }
 
 // Very deep folders are walked without recursion and reported in one line
@@ -3370,6 +3530,104 @@ sys.exit(tool.main(["--host-root", root, "upgrade-nomad"]))
 	}
 }
 
+// The layout and whether Nomad still runs are looked at before ES starts, and
+// whether Nomad runs is looked at again after ES is up. A layout problem
+// after the new Nomad starts therefore refuses before ES was started with it.
+func TestHostUpdatesUpgradeLooksAtTheLayoutBeforeItStartsES(t *testing.T) {
+	t.Parallel()
+	const script = `import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+root, mode = sys.argv[2], sys.argv[3]
+events = []
+real_start_nomad = tool.start_nomad
+def start_nomad(version):
+    real_start_nomad(version)
+    events.append("start_nomad " + ("new" if version == (2, 1, 1) else "old"))
+    if mode == "layout" and version == (2, 1, 1):
+        os.mkdir(os.path.join(root, "opt", "nomad", "data", "next"), 0o700)
+tool.start_nomad = start_nomad
+real_start_es = tool.start_es
+def start_es(was="ready"):
+    program = os.path.join(root, "usr", "local", "bin", "nomad")
+    with open(program, "rb") as handle:
+        version = "new" if b"Nomad v2.1.1" in handle.read() else "old"
+    events.append("start_es " + version)
+    return real_start_es(was)
+tool.start_es = start_es
+real_refuse_layout = tool.refuse_another_layout
+def refuse_another_layout():
+    events.append("check_layout")
+    return real_refuse_layout()
+tool.refuse_another_layout = refuse_another_layout
+real_active = tool.active
+def active(name):
+    result = real_active(name)
+    if name == "nomad":
+        events.append("nomad active " + str(result))
+    return result
+tool.active = active
+real_put_nomad_back = tool.put_nomad_back
+def put_nomad_back(backup, es):
+    events.append("put_nomad_back")
+    return real_put_nomad_back(backup, es)
+tool.put_nomad_back = put_nomad_back
+code = tool.main(["--host-root", root, "upgrade-nomad"])
+with open(os.path.join(root, "fake", "events"), "w") as handle:
+    handle.write("\n".join(events) + "\n")
+sys.exit(code)
+`
+	t.Run("a layout problem after the new Nomad starts", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		output, code := runHostUpdatesPython(t, h.root, script, repoPath(hostUpdatesTool), h.root, "layout")
+		wantHostUpdates(t, output, code, 1, "the upgrade failed: this host does not have the layout",
+			"/opt/nomad/data/next is nothing that the setup or Nomad makes; move it away")
+		events := strings.Split(strings.TrimSpace(h.read("/fake/events")), "\n")
+		start, back := indexOfEvent(t, events, "start_nomad new"), indexOfEvent(t, events, "put_nomad_back")
+		if start < 0 || back < 0 || start >= back {
+			t.Fatalf("the events are %v", events)
+		}
+		if got, want := events[start+1:back], []string{"nomad active True", "check_layout"}; strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("after the new Nomad starts the upgrade did %v, want %v", got, want)
+		}
+		for _, event := range events {
+			if event == "start_es new" {
+				t.Fatalf("ES was started with the new Nomad before its layout was checked: %v", events)
+			}
+		}
+		if indexOfEvent(t, events, "start_es old") <= back {
+			t.Fatalf("the rollback did not start ES with the old Nomad: %v", events)
+		}
+	})
+	t.Run("the order when the upgrade succeeds", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		output, code := runHostUpdatesPython(t, h.root, script, repoPath(hostUpdatesTool), h.root, "ok")
+		wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
+		events := strings.Split(strings.TrimSpace(h.read("/fake/events")), "\n")
+		start := indexOfEvent(t, events, "start_nomad new")
+		if start < 0 {
+			t.Fatalf("the events are %v", events)
+		}
+		want := []string{"nomad active True", "check_layout", "start_es new", "nomad active True"}
+		if got := events[start+1:]; strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("after the new Nomad starts the upgrade did %v, want %v", got, want)
+		}
+	})
+}
+
+func indexOfEvent(t *testing.T, events []string, want string) int {
+	t.Helper()
+	for index, event := range events {
+		if event == want {
+			return index
+		}
+	}
+	return -1
+}
+
 func wantNomadUnread(t *testing.T, output string, paths ...string) {
 	t.Helper()
 	const before = "Nomad has not read its configuration since it changed: "
@@ -3384,6 +3642,16 @@ func wantNomadUnread(t *testing.T, output string, paths ...string) {
 	}
 }
 
+const nomadCannotTell = "cannot tell whether Nomad has read its configuration, because systemd does not say when Nomad started; " +
+	"restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+
+func wantNomadCannotTell(t *testing.T, output string) {
+	t.Helper()
+	if strings.Count(output, nomadCannotTell) != 1 {
+		t.Fatalf("the output does not say once that it cannot tell whether Nomad has read its configuration: %s", output)
+	}
+}
+
 func wantNomadUnreadRefusal(t *testing.T, output string, paths ...string) {
 	t.Helper()
 	const lead = "host updates: refused, nothing was changed: Nomad has not read its configuration since it changed: "
@@ -3393,22 +3661,31 @@ func wantNomadUnreadRefusal(t *testing.T, output string, paths ...string) {
 	wantNomadUnread(t, output, paths...)
 }
 
+func wantNomadCannotTellRefusal(t *testing.T, output string) {
+	t.Helper()
+	const lead = "host updates: refused, nothing was changed: "
+	if strings.Count(output, "host updates: refused") != 1 || !strings.HasPrefix(output, lead+nomadCannotTell) {
+		t.Fatalf("the output is not the refusal for an unknown Nomad start time: %s", output)
+	}
+}
+
 func TestHostUpdatesSaysWhenNomadHasNotReadItsConfiguration(t *testing.T) {
 	t.Parallel()
 	const config = "/etc/nomad.d/nomad.hcl"
 	for _, test := range []struct {
-		name    string
-		prepare func(h *updatesHost)
-		want    []string
-		code    int
+		name       string
+		prepare    func(h *updatesHost)
+		want       []string
+		code       int
+		cannotTell bool
 	}{
-		{"unchanged host", func(h *updatesHost) {}, nil, 0},
+		{"unchanged host", func(h *updatesHost) {}, nil, 0, false},
 		{"a newer configuration file", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
-		}, []string{config, "/etc/nomad.d"}, 1},
+		}, []string{config, "/etc/nomad.d"}, 1, false},
 		{"a newer unit", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit), 0o644)
-		}, []string{nomadUnit}, 1},
+		}, []string{nomadUnit}, 1, false},
 		{"a configuration file in the start's second", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			info, err := os.Stat(h.path(config))
@@ -3416,7 +3693,7 @@ func TestHostUpdatesSaysWhenNomadHasNotReadItsConfiguration(t *testing.T) {
 				h.t.Fatal(err)
 			}
 			h.nomadStarted(info.ModTime().Unix())
-		}, []string{config}, 1},
+		}, []string{config}, 1, false},
 		{"a start in microseconds", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			info, err := os.Stat(h.path(config))
@@ -3425,18 +3702,21 @@ func TestHostUpdatesSaysWhenNomadHasNotReadItsConfiguration(t *testing.T) {
 			}
 			stamp := fmt.Sprintf("@%d\n", info.ModTime().Unix()*1_000_000)
 			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", stamp, 0o644)
-		}, []string{config}, 1},
+		}, []string{config}, 1, false},
 		{"a zero start time", func(h *updatesHost) {
 			h.nomadStarted(0)
-		}, nil, 0},
+		}, nil, 1, true},
 		{"a host that does not say when Nomad started", func(h *updatesHost) {
 			if err := os.Remove(h.path("/fake/units/nomad.service/ExecMainStartTimestamp")); err != nil {
 				h.t.Fatal(err)
 			}
-		}, nil, 0},
+		}, nil, 1, true},
 		{"a start time that is not a time", func(h *updatesHost) {
 			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", "not a time\n", 0o644)
-		}, nil, 0},
+		}, nil, 1, true},
+		{"a start time that is not finite", func(h *updatesHost) {
+			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", "nan\n", 0o644)
+		}, nil, 1, true},
 		{"a configuration file whose content time is old", func(h *updatesHost) {
 			start := time.Now().Unix()
 			old := time.Now().Add(-time.Hour)
@@ -3444,38 +3724,38 @@ func TestHostUpdatesSaysWhenNomadHasNotReadItsConfiguration(t *testing.T) {
 				h.t.Fatal(err)
 			}
 			h.nomadStarted(start)
-		}, []string{config}, 1},
+		}, []string{config}, 1, false},
 		{"a configuration file whose time is ahead", func(h *updatesHost) {
 			future := time.Now().Add(2 * time.Hour)
 			if err := os.Chtimes(h.path(config), future, future); err != nil {
 				h.t.Fatal(err)
 			}
 			h.nomadStarted(time.Now().Unix() + 3600)
-		}, []string{config}, 1},
+		}, []string{config}, 1, false},
 		{"the configuration folder changed", func(h *updatesHost) {
 			if err := os.Remove(h.path(config)); err != nil {
 				h.t.Fatal(err)
 			}
-		}, []string{"/etc/nomad.d"}, 1},
+		}, []string{"/etc/nomad.d"}, 1, false},
 		{"a newer JSON configuration file", func(h *updatesHost) {
 			h.write("/etc/nomad.d/extra.json", "{}\n", 0o640)
-		}, []string{"/etc/nomad.d/extra.json"}, 1},
+		}, []string{"/etc/nomad.d/extra.json"}, 1, false},
 		{"a newer drop-in", func(h *updatesHost) {
 			const dropin = "/run/systemd/system/nomad.service.d/10-local.conf"
 			h.write(dropin, "[Service]\n", 0o644)
 			h.write("/fake/units/nomad.service/DropInPaths", dropin+"\n", 0o644)
-		}, []string{"/run/systemd/system/nomad.service.d/10-local.conf"}, 1},
+		}, []string{"/run/systemd/system/nomad.service.d/10-local.conf"}, 1, false},
 		{"a drop-in that is gone", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			h.write("/fake/units/nomad.service/DropInPaths", "/run/systemd/system/nomad.service.d/gone.conf\n", 0o644)
-		}, []string{config}, 1},
+		}, []string{config}, 1, false},
 		{"a newer file that Nomad does not read", func(h *updatesHost) {
 			const path = "/etc/nomad.d/nomad.env"
 			data := []byte(h.read(path) + "MORE=1\n")
 			if err := os.WriteFile(h.path(path), data, 0o644); err != nil {
 				h.t.Fatal(err)
 			}
-		}, nil, 0},
+		}, nil, 0, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -3484,7 +3764,9 @@ func TestHostUpdatesSaysWhenNomadHasNotReadItsConfiguration(t *testing.T) {
 			before := h.files()
 			output, code, log := h.run("check")
 			wantHostUpdates(t, output, code, test.code)
-			if len(test.want) == 0 {
+			if test.cannotTell {
+				wantNomadCannotTell(t, output)
+			} else if len(test.want) == 0 {
 				if strings.Contains(output, "has not read its configuration") {
 					t.Fatalf("check says Nomad has not read its configuration: %s", output)
 				}
@@ -3515,16 +3797,17 @@ func TestHostUpdatesRefusesUnreadNomadConfiguration(t *testing.T) {
 	t.Parallel()
 	const config = "/etc/nomad.d/nomad.hcl"
 	for _, test := range []struct {
-		name    string
-		prepare func(h *updatesHost)
-		want    []string
+		name       string
+		prepare    func(h *updatesHost)
+		want       []string
+		cannotTell bool
 	}{
 		{"a newer configuration file", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
-		}, []string{config, "/etc/nomad.d"}},
+		}, []string{config, "/etc/nomad.d"}, false},
 		{"a newer unit", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit), 0o644)
-		}, []string{nomadUnit}},
+		}, []string{nomadUnit}, false},
 		{"a configuration file in the start's second", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			info, err := os.Stat(h.path(config))
@@ -3532,7 +3815,7 @@ func TestHostUpdatesRefusesUnreadNomadConfiguration(t *testing.T) {
 				h.t.Fatal(err)
 			}
 			h.nomadStarted(info.ModTime().Unix())
-		}, []string{config}},
+		}, []string{config}, false},
 		{"a configuration file whose content time is old", func(h *updatesHost) {
 			start := time.Now().Unix()
 			old := time.Now().Add(-time.Hour)
@@ -3540,12 +3823,26 @@ func TestHostUpdatesRefusesUnreadNomadConfiguration(t *testing.T) {
 				h.t.Fatal(err)
 			}
 			h.nomadStarted(start)
-		}, []string{config}},
+		}, []string{config}, false},
 		{"the configuration folder changed", func(h *updatesHost) {
 			if err := os.Remove(h.path(config)); err != nil {
 				h.t.Fatal(err)
 			}
-		}, []string{"/etc/nomad.d"}},
+		}, []string{"/etc/nomad.d"}, false},
+		{"a zero start time", func(h *updatesHost) {
+			h.nomadStarted(0)
+		}, nil, true},
+		{"a host that does not say when Nomad started", func(h *updatesHost) {
+			if err := os.Remove(h.path("/fake/units/nomad.service/ExecMainStartTimestamp")); err != nil {
+				h.t.Fatal(err)
+			}
+		}, nil, true},
+		{"a start time that is not a time", func(h *updatesHost) {
+			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", "not a time\n", 0o644)
+		}, nil, true},
+		{"a start time that is infinite", func(h *updatesHost) {
+			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", "inf\n", 0o644)
+		}, nil, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -3554,7 +3851,11 @@ func TestHostUpdatesRefusesUnreadNomadConfiguration(t *testing.T) {
 			before := h.files()
 			output, code, log := h.run("upgrade-nomad")
 			wantHostUpdates(t, output, code, 1)
-			wantNomadUnreadRefusal(t, output, test.want...)
+			if test.cannotTell {
+				wantNomadCannotTellRefusal(t, output)
+			} else {
+				wantNomadUnreadRefusal(t, output, test.want...)
+			}
 			h.wantLog(log)
 			if after := h.files(); after != before {
 				t.Fatalf("a refused upgrade changed the host from\n%s\nto\n%s", before, after)
@@ -3575,48 +3876,106 @@ func TestHostUpdatesRefusesUnreadNomadConfiguration(t *testing.T) {
 	})
 }
 
+// A change of Nomad's configuration during the download is refused too, before
+// ES is stopped, and an unchanged host goes on.
+func TestHostUpdatesAsksAgainWhetherNomadHasReadItsFiles(t *testing.T) {
+	t.Parallel()
+	const config = "/etc/nomad.d/nomad.hcl"
+	const unread = "Nomad has not read its configuration since it changed: " + config +
+		"; restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+	t.Run("a change during the download is refused", func(t *testing.T) {
+		t.Parallel()
+		h := newInstalledHost(t)
+		h.write(nomadProgram, updatesHostNomad("2.1.0"), 0o755)
+		beforeBackups, err := filepath.Glob(h.path(nomadBackups) + "/*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.write("/fake/on/curl", "#!/bin/bash\necho '# changed during the download' >>'"+h.path(config)+"'\n", 0o755)
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 1, "host updates: refused, nothing was changed: "+unread+"\n")
+		if strings.Count(output, "host updates: refused") != 1 {
+			t.Fatalf("the refusal was printed more than once: %s", output)
+		}
+		lines := strings.Split(strings.TrimSpace(output), "\n")
+		if got := lines[len(lines)-1]; got != "host updates: refused, nothing was changed: "+unread {
+			t.Fatalf("the last line is %q, want one refusal line", got)
+		}
+		h.wantLog(log, append(append([]string{}, updatesHostProof...), nomadArchive)...)
+		afterBackups, err := filepath.Glob(h.path(nomadBackups) + "/*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(afterBackups, "\n") != strings.Join(beforeBackups, "\n") {
+			t.Fatalf("the refused upgrade left backups %v, before %v", afterBackups, beforeBackups)
+		}
+		if h.read("/fake/units/nomad.service/ActiveState") != "active\n" || h.read(nomadProgram) != updatesHostNomad("2.1.0") {
+			t.Fatal("the refused upgrade changed Nomad")
+		}
+	})
+	t.Run("no change goes on", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
+		h.wantLog(log, updatesHostUpgrade...)
+	})
+}
+
 func TestHostUpdatesRunWindowWithUnreadNomadConfiguration(t *testing.T) {
 	t.Parallel()
 	const config = "/etc/nomad.d/nomad.hcl"
 	proof := []string{"nomad_acl placement"}
 	restart := func(h *updatesHost) { h.replaced("nomad", "10", replacedLibrary, nomadProgram) }
 	for _, test := range []struct {
-		name    string
-		prepare func(h *updatesHost)
-		code    int
-		want    string
-		paths   []string
-		log     []string
-		record  string
+		name       string
+		prepare    func(h *updatesHost)
+		code       int
+		want       string
+		paths      []string
+		log        []string
+		record     string
+		cannotTell bool
 	}{
-		{"unchanged host", func(h *updatesHost) {}, 0, "nothing to do\n", nil, proof, "nothing to do"},
+		{"unchanged host", func(h *updatesHost) {}, 0, "nothing to do\n", nil, proof, "nothing to do", false},
 		{"a newer file and nothing to do", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
-		}, 0, "nothing to do\n", []string{config, "/etc/nomad.d"}, proof, "nothing to do"},
+		}, 0, "nothing to do\n", []string{config, "/etc/nomad.d"}, proof, "nothing to do", false},
 		{"a newer unit and only ES runs replaced files", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit), 0o644)
 			h.replaced("es", "10", replacedLibrary, "/usr/local/lib/es")
 		}, 0, "restarted es\n", []string{nomadUnit},
-			[]string{"systemctl stop es", "nomad_acl placement", "systemctl start es"}, "restarted es"},
+			[]string{"systemctl stop es", "nomad_acl placement", "systemctl start es"}, "restarted es", false},
 		{"Nomad runs replaced files", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			restart(h)
-		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, ""},
+		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, "", false},
 		{"Docker runs replaced files", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit), 0o644)
 			h.replaced("docker", "11", replacedLibrary, "/usr/bin/dockerd")
-		}, 1, "host updates: refused, nothing was changed: ", []string{nomadUnit}, nil, ""},
+		}, 1, "host updates: refused, nothing was changed: ", []string{nomadUnit}, nil, "", false},
 		{"Docker started after Nomad", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			h.write("/fake/units/nomad.service/ExecMainStartTimestampMonotonic", "800000000000000000\n", 0o644)
 			h.write("/fake/units/docker.service/ExecMainStartTimestampMonotonic", "900000000000000000\n", 0o644)
-		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, ""},
+		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, "", false},
 		{"the window installs held updates", func(h *updatesHost) {
 			h.write(config, h.read(config), 0o640)
 			h.write("/fake/packages/docker.io", "29.1", 0o644)
 			h.write("/fake/apt-simulation", "Inst docker.io [29.1] (29.2 Ubuntu)\n", 0o644)
 			h.write("/fake/dry-run", "Packages that will be upgraded: docker.io\n", 0o644)
-		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, ""},
+		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, "", false},
+		{"a start time that is not known and nothing to do", func(h *updatesHost) {
+			if err := os.Remove(h.path("/fake/units/nomad.service/ExecMainStartTimestamp")); err != nil {
+				h.t.Fatal(err)
+			}
+		}, 0, "nothing to do\n", nil, proof, "nothing to do", true},
+		{"a start time that is not known and Nomad runs replaced files", func(h *updatesHost) {
+			if err := os.Remove(h.path("/fake/units/nomad.service/ExecMainStartTimestamp")); err != nil {
+				h.t.Fatal(err)
+			}
+			restart(h)
+		}, 1, "host updates: refused, nothing was changed: ", nil, nil, "", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -3627,7 +3986,11 @@ func TestHostUpdatesRunWindowWithUnreadNomadConfiguration(t *testing.T) {
 			output, code, log := h.runBriefly("run-window")
 			wantHostUpdates(t, output, code, test.code, test.want)
 			if test.code == 1 {
-				wantNomadUnreadRefusal(t, output, test.paths...)
+				if test.cannotTell {
+					wantNomadCannotTellRefusal(t, output)
+				} else {
+					wantNomadUnreadRefusal(t, output, test.paths...)
+				}
 			}
 			h.wantLog(log, test.log...)
 			if test.record == "" {
@@ -3640,7 +4003,11 @@ func TestHostUpdatesRunWindowWithUnreadNomadConfiguration(t *testing.T) {
 			} else if !strings.HasSuffix(h.read(windowRecord), " "+test.record+"\n") {
 				t.Fatalf("the record is %q, want it to end with %q", h.read(windowRecord), test.record)
 			}
-			if len(test.paths) == 0 {
+			if test.cannotTell {
+				if test.code == 0 {
+					wantNomadCannotTell(t, output)
+				}
+			} else if len(test.paths) == 0 {
 				if strings.Contains(output, "has not read its configuration") {
 					t.Fatalf("the window says Nomad has not read its configuration: %s", output)
 				}
@@ -3648,6 +4015,122 @@ func TestHostUpdatesRunWindowWithUnreadNomadConfiguration(t *testing.T) {
 				wantNomadUnread(t, output, test.paths...)
 			}
 		})
+	}
+}
+
+// The files the upgrade and the rollback write are older than the Nomad they
+// start, so check does not ask for a restart that is not needed.
+func TestHostUpdatesOwnWritesAreNotUnread(t *testing.T) {
+	t.Parallel()
+	notUnread := func(t *testing.T, output string) {
+		t.Helper()
+		for _, phrase := range []string{"Nomad has not read its configuration since it changed", "cannot tell whether Nomad has read its configuration"} {
+			if strings.Contains(output, phrase) {
+				t.Fatalf("check calls the tool's own writes unread: %s", output)
+			}
+		}
+	}
+	t.Run("after an upgrade", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		if output, code, _ := h.run("upgrade-nomad"); code != 0 {
+			t.Fatal(output)
+		}
+		output, _, _ := h.run("check")
+		notUnread(t, output)
+	})
+	t.Run("after a rollback", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		if output, code, _ := h.run("upgrade-nomad"); code != 0 {
+			t.Fatal(output)
+		}
+		if output, code, _ := h.run("rollback-nomad", "--backup-dir", h.backup()); code != 0 {
+			t.Fatal(output)
+		}
+		output, _, _ := h.run("check")
+		notUnread(t, output)
+	})
+}
+
+// The wait before Nomad starts takes at most about a second, and none when
+// what Nomad reads is older.
+func TestHostUpdatesWaitsForTheNextSecondBeforeStartingNomad(t *testing.T) {
+	t.Parallel()
+	const script = `import importlib.util, os, sys, types
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+root = tool.HOST_ROOT = sys.argv[2]
+paths = ["/etc/nomad.d/nomad.hcl", "/etc/nomad.d", "/etc/systemd/system/nomad.service"]
+real_stat = os.stat
+class FakeTime:
+    def __init__(self, now):
+        self.now = now
+        self.sleeps = []
+    def time(self):
+        return self.now
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+def run(stamps, now, extra=()):
+    tool.nomad_config_paths = lambda: paths + list(extra)
+    fake = FakeTime(now)
+    old_time = tool.time
+    def fake_stat(path, *args, **kwargs):
+        relative = path[len(root):] if path.startswith(root) else path
+        if relative in stamps:
+            mtime, ctime = stamps[relative]
+            return types.SimpleNamespace(st_mtime=mtime, st_ctime=ctime)
+        if relative.endswith("/gone.hcl"):
+            raise FileNotFoundError(path)
+        if relative.endswith("/file/child"):
+            raise NotADirectoryError(path)
+        raise AssertionError(path)
+    tool.time = fake
+    os.stat = fake_stat
+    try:
+        tool.wait_for_nomad_start_second()
+    finally:
+        tool.time = old_time
+        os.stat = real_stat
+    return fake
+old = run({path: (100, 100) for path in paths}, 1000.0)
+print("old", len(old.sleeps), old.now == 1000.0)
+fresh = run({path: (1000, 1000) for path in paths}, 1000.5)
+print("fresh", len(fresh.sleeps), 0 < fresh.sleeps[0] <= 1.0, fresh.now >= 1001.0)
+single = run({paths[0]: (100, 100), paths[1]: (100, 100), paths[2]: (1000, 1000)}, 1000.25)
+print("single", len(single.sleeps), 0 < single.sleeps[0] <= 1.0, single.now >= 1001.0)
+mtime = run({paths[0]: (100, 100), paths[1]: (100, 100), paths[2]: (1000, 100)}, 1000.25)
+print("mtime", len(mtime.sleeps), 0 < mtime.sleeps[0] <= 1.0, mtime.now >= 1001.0)
+ctime = run({paths[0]: (100, 100), paths[1]: (100, 100), paths[2]: (100, 1000)}, 1000.25)
+print("ctime", len(ctime.sleeps), 0 < ctime.sleeps[0] <= 1.0, ctime.now >= 1001.0)
+future = run({path: (5000, 5000) for path in paths}, 1000.0)
+print("future", len(future.sleeps), 0 < future.sleeps[0] <= 1.01, future.now <= 1001.01)
+missing = run({path: (100, 100) for path in paths}, 1000.0, ["/etc/nomad.d/gone.hcl", "/etc/nomad.d/file/child"])
+print("missing", len(missing.sleeps), missing.now == 1000.0)
+`
+	output, code := runHostUpdatesPython(t, t.TempDir(), script, repoPath(hostUpdatesTool), t.TempDir())
+	want := "old 0 True\nfresh 1 True True\nsingle 1 True True\nmtime 1 True True\nctime 1 True True\n" +
+		"future 1 True True\nmissing 0 True\n"
+	if code != 0 || output != want {
+		t.Fatalf("the wait behaved as\n%s\nwant\n%s", output, want)
+	}
+	const orderScript = `import importlib.util, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+calls = []
+tool.wait_for_nomad_start_second = lambda: calls.append("wait")
+tool.systemctl = lambda *args, **kwargs: calls.append(" ".join(args))
+tool.start("es")
+tool.start("nomad")
+print("\n".join(calls))
+`
+	output, code = runHostUpdatesPython(t, t.TempDir(), orderScript, repoPath(hostUpdatesTool))
+	wantOrder := "reset-failed es\nstart es\nreset-failed nomad\nwait\nstart nomad\n"
+	if code != 0 || output != wantOrder {
+		t.Fatalf("start did\n%s\nwant\n%s", output, wantOrder)
 	}
 }
 
@@ -3690,13 +4173,15 @@ def log():
 
 tool.datetime = types.SimpleNamespace(datetime=FakeDateTime, timezone=datetime.timezone)
 real_monotonic = time.monotonic
+real_sleep = time.sleep
 
 def sleep(seconds):
     if len(clock.sleeps) >= 20:
         raise RuntimeError("too many waits")
     seen = log()
     if "systemctl stop" in seen or "curl " in seen:
-        raise RuntimeError("the tool stopped or changed the host before it waited")
+        real_sleep(seconds)
+        return
     clock.advance(seconds)
 
 tool.time = types.SimpleNamespace(sleep=sleep, monotonic=real_monotonic, time=time.time)

@@ -16,7 +16,7 @@ import (
 // the tool starts. After each stop it asks check, does once what check says,
 // and wants the host whole again.
 const hostUpdatesStops = `
-import builtins, contextlib, importlib.util, io, os, re, shutil, signal, subprocess, sys
+import builtins, contextlib, importlib.util, io, os, re, shutil, signal, subprocess, sys, time
 path, base, what, mode = sys.argv[1:5]
 spec = importlib.util.spec_from_file_location("tool", path)
 tool = importlib.util.module_from_spec(spec)
@@ -233,6 +233,7 @@ def host_change(args):
                 write("/fake/starts", str(count))
                 write(f"/fake/units/{names[0]}/ExecMainStartTimestampMonotonic", str(10**15 + count * 10**6))
             if args[1] in ("start", "restart") and names[0] == "nomad.service":
+                write(f"/fake/units/{names[0]}/ExecMainStartTimestamp", "@" + str(int(time.time()) + 3600))
                 data = "".join(re.findall(r'^data_dir = "(.*)"$', text("/etc/nomad.d/nomad.hcl"), re.M))
                 write(f"/fake/units/{names[0]}/MainPID", str(4242 + count))
                 write(f"/proc/{4242 + count}/maps", "")
@@ -384,6 +385,9 @@ def down(host_root):
 def copy(name):
     shutil.rmtree(name, ignore_errors=True)
     shutil.copytree(base, name, symlinks=True)
+    # Copying gave the files new ctimes, so say Nomad started long after them.
+    with open(f"{name}/fake/units/nomad.service/ExecMainStartTimestamp", "w") as handle:
+        handle.write(f"@{int(time.time()) + 3600}\n")
     return name
 
 work = base + "-work"
@@ -558,7 +562,7 @@ func hostUpdatesStopDefaultCase(what, mode string) bool {
 		}
 		return true
 	}
-	if what == "upgrade-nomad" && mode == "failed after" {
+	if (what == "upgrade-nomad" || what == "rollback-nomad") && mode == "failed after" {
 		return true
 	}
 	return what == "run-window" && (mode == "SIGTERM" || mode == "SIGHUP" || mode == "SIGINT")
