@@ -891,7 +891,7 @@ following bounded slice rules without beginning the later semantic-plan repair:
   registration, successful registration, every terminal lifecycle state, and
   every result-publication outcome. Descriptor-close errors do not replace a
   primary failure or convert an accepted registration into a public failure.
-- `openStagingTree` may reopen a retained root read-only solely for result
+- `openStagingTreeFromQualifiedRoot` may reopen a retained root read-only solely for result
   packaging. Its handle exposes verification, read-only directory opening, and
   descriptor closure only; it grants no mutation, deletion, adoption, cleanup,
   quarantine, lifecycle, or reclamation authority.

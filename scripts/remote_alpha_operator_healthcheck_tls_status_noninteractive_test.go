@@ -146,6 +146,11 @@ def runner(argv, stdin):
         data = protocol(collector_hash, ok=False, failure="identity_mismatch", helper_exit=1)
         data["identity"].update({"status": "fail", "matches_expected": True, "legacy_operator_uri_present": False, "classification": mode.split(":", 1)[1]})
         return m.ProcessResult("ok", 1, (json.dumps(data, separators=(",", ":")) + "\n").encode(), b"")
+    if mode.startswith("ok_with_failed_part:"):
+        part = mode.split(":", 1)[1]
+        data = protocol(collector_hash)
+        data[part].update({"status": "fail", "failure_class": "identity_mismatch"})
+        return m.ProcessResult("ok", 0, (json.dumps(data, separators=(",", ":")) + "\n").encode(), b"")
     return m.ProcessResult("ok", 0, (json.dumps(protocol(collector_hash), separators=(",", ":")) + "\n").encode(), b"")
 
 if mode == "final_schema_reject":
@@ -158,6 +163,8 @@ if mode == "final_redaction_reject":
     m.scan_forbidden_material = reject_redaction
 if mode == "final_size_reject":
     m.MAX_FINAL_JSON_BYTES = 1
+if mode.startswith("ok_with_failed_part:"):
+    m.SUPPORTED_SSH = sys.executable
 
 raise SystemExit(m.run_route(sys.argv[1:], runner=runner, now_func=lambda: "2026-07-27T00:00:00Z"))
 `, p0vLocalRuntimePath(), h.sshLog)
@@ -369,6 +376,24 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapp
 			if got := strings.Count(strings.TrimSpace(readIfExists(h.sshLog)), "\n") + boolToCount(strings.TrimSpace(readIfExists(h.sshLog)) != ""); got != 1 {
 				t.Fatalf("expected no retry, fake ssh log count=%d log=%s", got, readIfExists(h.sshLog))
 			}
+		})
+	}
+}
+
+func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesOkWithFailedPart(t *testing.T) {
+	t.Parallel()
+	for _, part := range []string{"certificate", "key_pair", "identity", "trust_chain"} {
+		t.Run(part, func(t *testing.T) {
+			t.Parallel()
+			h := setupP0vRuntimeHarness(t, "ok_with_failed_part:"+part)
+			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
+			requireExitCode(t, err, 1, output)
+			assertJSONPathEquals(t, payload, "failure_class", "unexpected_output_shape")
+			assertJSONPathEquals(t, payload, "result.summary", "remote_protocol_shape_invalid")
+			assertJSONPathEquals(t, payload, "result.ok", false)
+			assertJSONPathEquals(t, payload, "result.status", "not_available")
+			assertJSONPathEquals(t, payload, "status_available", false)
+			assertContainsNone(t, "P0v ok with failed part output", output, `"ok":true`, `"ok": true`)
 		})
 	}
 }
@@ -681,11 +706,25 @@ timeout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import
 assert timeout.status == "timeout", timeout
 missing = m.bounded_subprocess_run(["/definitely/not/present"], b"")
 assert missing.status == "spawn_failed" and missing.child_started is False, missing
-stdout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"], b"", stdout_limit=100))
+stdout = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stdout_limit=100,
+))
 assert stdout.status == "stdout_overflow", stdout
-stderr = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"], b"", stderr_limit=100))
+stderr = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stderr_limit=100,
+))
 assert stderr.status == "stderr_overflow", stderr
-normal = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b""))
+normal = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "print('done')"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert normal.status == "ok" and normal.cleanup_failed is False, normal
 
 class RaisingCloseSelector(TrackingSelector):
@@ -697,15 +736,33 @@ class RaisingCloseSelector(TrackingSelector):
             raise RuntimeError("selector close failed")
 
 m.selectors.DefaultSelector = RaisingCloseSelector
-cleanup_success = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b""))
+cleanup_success = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "print('done')"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert cleanup_success.status == "ok" and cleanup_success.cleanup_failed is True and cleanup_success.child_started is True, cleanup_success
-cleanup_transport = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.exit(255)"], b""))
+cleanup_transport = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.exit(255)"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert cleanup_transport.status == "ok" and cleanup_transport.returncode == 255 and cleanup_transport.cleanup_failed is True and cleanup_transport.child_started is True, cleanup_transport
 cleanup_timeout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=0.2))
 assert cleanup_timeout.status == "timeout" and cleanup_timeout.cleanup_failed is True and cleanup_timeout.child_started is True, cleanup_timeout
-cleanup_stdout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"], b"", stdout_limit=100))
+cleanup_stdout = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stdout_limit=100,
+))
 assert cleanup_stdout.status == "stdout_overflow" and cleanup_stdout.cleanup_failed is True and cleanup_stdout.child_started is True, cleanup_stdout
-cleanup_stderr = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"], b"", stderr_limit=100))
+cleanup_stderr = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stderr_limit=100,
+))
 assert cleanup_stderr.status == "stderr_overflow" and cleanup_stderr.cleanup_failed is True and cleanup_stderr.child_started is True, cleanup_stderr
 
 class RaisingSelector(RaisingCloseSelector):
@@ -713,7 +770,7 @@ class RaisingSelector(RaisingCloseSelector):
         raise RuntimeError("selector boom")
 
 m.selectors.DefaultSelector = RaisingSelector
-result = m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=5)
+result = m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=60.0)
 assert result.status == "local_runtime_failed" and result.child_started is True, result
 assert closed, "selector close was not called on exception"
 closed.clear()
@@ -753,7 +810,7 @@ def popen_then_boom(*args, **kwargs):
         m.os.read = boom_read
 m.subprocess.Popen = popen_then_boom
 try:
-    result = m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b"", timeout_seconds=5)
+    result = m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b"", timeout_seconds=60.0)
 finally:
     m.subprocess.Popen = original_popen
     m.os.read = original_read

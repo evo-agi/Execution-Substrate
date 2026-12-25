@@ -948,6 +948,32 @@ func TestRemoteAlphaHostFirewallListenerEdges(t *testing.T) {
 	}
 }
 
+func TestRemoteAlphaHostFirewallListenerFloorComesFromArgument(t *testing.T) {
+	t.Parallel()
+	env := hostFirewallBaseEnv(t, "")
+	cases := []struct {
+		floor   string
+		port    string
+		code    int
+		want    string
+		notWant string
+	}{
+		{floor: "40000", port: "39999", code: 3,
+			want: "not accepted: udp/39999", notWant: "ephemeral range"},
+		{floor: "40000", port: "40000", code: 0,
+			want: "ephemeral range", notWant: "NOT accepted"},
+		{floor: "10000", port: "10000", code: 0,
+			want: "ephemeral range", notWant: "NOT accepted"},
+	}
+	for _, tc := range cases {
+		input := fmt.Sprintf("udp UNCONN 0 0 0.0.0.0:%s 0.0.0.0:* users:((\"svc\",pid=7,fd=3))\n", tc.port)
+		output, code := runHostFirewallPython(t, env, input, "listeners", tc.floor)
+		if code != tc.code || !strings.Contains(output, tc.want) || strings.Contains(output, tc.notWant) {
+			t.Fatalf("floor %s port %s: exit %d (want %d): %s", tc.floor, tc.port, code, tc.code, output)
+		}
+	}
+}
+
 func TestRemoteAlphaHostFirewallSSHPeerChecks(t *testing.T) {
 	t.Parallel()
 	env := hostFirewallBaseEnv(t, "")
@@ -1116,6 +1142,51 @@ func TestRemoteAlphaHostFirewallPythonCommandEdges(t *testing.T) {
 	} {
 		writeFile(t, daemon, []byte(tc.content), 0o644)
 		hostFirewallMustFail(t, auto, "--render", 2, tc.want)
+	}
+}
+
+func TestRemoteAlphaHostFirewallRenderUnitRefusesSpecialCharacterPaths(t *testing.T) {
+	t.Parallel()
+	env := hostFirewallBaseEnv(t, "")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"render-unit", "/etc/a b.nft", "/usr/sbin/nft"},
+			"error: render-unit: '/etc/a b.nft' is not a plain absolute path\n"},
+		{[]string{"render-unit", "/etc/a;b.nft", "/usr/sbin/nft"},
+			"error: render-unit: '/etc/a;b.nft' is not a plain absolute path\n"},
+		{[]string{"render-unit", "/etc/a$b.nft", "/usr/sbin/nft"},
+			"error: render-unit: '/etc/a$b.nft' is not a plain absolute path\n"},
+		{[]string{"render-unit", "/etc/a.nft", "/usr/sbin/nft*"},
+			"error: render-unit: '/usr/sbin/nft*' is not a plain absolute path\n"},
+		{[]string{"render-unit", "/etc/a b.nft", "/usr/sbin/nft$"},
+			"error: render-unit: '/etc/a b.nft' is not a plain absolute path\n"},
+	} {
+		output, code := runHostFirewallPython(t, env, "", tc.args...)
+		if code != 2 || output != tc.want {
+			t.Fatalf("%v: exit %d, output %q, want %q", tc.args, code, output, tc.want)
+		}
+	}
+}
+
+func TestRemoteAlphaHostFirewallDaemonJSONDNSListRejectsNonStringEntries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	daemon := filepath.Join(dir, "daemon.json")
+	env := hostFirewallBaseEnv(t, "",
+		"REMOTE_ALPHA_HOST_FIREWALL_CONTAINER_DNS_SERVERS=auto",
+		"REMOTE_ALPHA_HOST_FIREWALL_DOCKER_DAEMON_JSON="+daemon,
+		"REMOTE_ALPHA_HOST_FIREWALL_RESOLV_CONF="+filepath.Join(dir, "absent-resolv.conf"),
+		"REMOTE_ALPHA_HOST_FIREWALL_SYSTEMD_RESOLV_CONF="+filepath.Join(dir, "absent-systemd-resolv.conf"),
+	)
+	wantErr := "error: " + daemon + ": \"dns\" is not a list of strings\n"
+	for _, entry := range []string{"10", "null", "true", `["10.0.0.1"]`} {
+		writeFile(t, daemon, []byte(`{"dns": ["10.0.0.1", `+entry+`]}`), 0o644)
+		stdout, stderr, code := runHostFirewall(t, env, "--render")
+		if code != 2 || stdout != "" || stderr != wantErr {
+			t.Fatalf("dns entry %s: exit %d stdout=%q stderr=%q", entry, code, stdout, stderr)
+		}
 	}
 }
 
@@ -1437,7 +1508,8 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // command; the fake systemctl keeps the timer and unit state in files.
 // FAKE_NFT_LOAD_FAIL makes nft refuse to load a ruleset of this script,
 // FAKE_SYSTEMD_RUN_FAIL makes systemd-run fail, and FAKE_SYSTEMD_RUN_NO_TIMER
-// makes it succeed without a waiting timer.
+// makes it succeed without a waiting timer. FAKE_SYSTEMCTL_RESTART_DRIFT
+// changes the loaded rules after a successful unit restart.
 func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	t.Helper()
 	fakeBin := t.TempDir()
@@ -1490,7 +1562,11 @@ case "$1" in
   restart)
     [[ -n "${FAKE_SYSTEMCTL_RESTART_FAIL:-}" ]] && exit 1
     nft -f "$(sed -n 's/^ExecStart=[^ ]* -f //p' "$FAKE_UNIT_PATH")" || exit 1
-    while IFS= read -r post; do $post || exit 1; done < <(sed -n 's/^ExecStartPost=//p' "$FAKE_UNIT_PATH") ;;
+    while IFS= read -r post; do $post || exit 1; done < <(sed -n 's/^ExecStartPost=//p' "$FAKE_UNIT_PATH")
+    if [[ -n "${FAKE_SYSTEMCTL_RESTART_DRIFT:-}" ]]; then
+      sed 's/tcp dport 8200 accept/tcp dport 8201 accept/' "$state/loaded" >"$state/loaded.drift" || exit 1
+      mv "$state/loaded.drift" "$state/loaded" || exit 1
+    fi ;;
   *) exit 0 ;;
 esac
 `, state, log))
@@ -2345,6 +2421,106 @@ func TestRemoteAlphaHostFirewallInstallsFilesDurably(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(failState, "loaded")); !os.IsNotExist(err) {
 			t.Fatalf("%s: a failed install must restore the state from before --apply (no tables), stat err=%v", failure, err)
+		}
+	}
+}
+
+func TestRemoteAlphaHostFirewallConfirmComparesTablesAfterUnitRestart(t *testing.T) {
+	t.Parallel()
+	env, state, ruleset, listing := appliedHostFirewallFakes(t)
+	failEnv := append(append([]string{}, env...), "FAKE_SYSTEMCTL_RESTART_DRIFT=1")
+	_, stderr, code := runHostFirewall(t, failEnv, "--confirm")
+	wantErr := "install failed; restoring the previous files and the state from before --apply\n"
+	if code != 1 || stderr != wantErr {
+		t.Fatalf("confirm with tables changed by restart: exit %d stderr=%q", code, stderr)
+	}
+	for _, path := range []string{ruleset, listing} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("a failed confirm must not leave %s, stat err=%v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(state, "loaded")); !os.IsNotExist(err) {
+		t.Fatalf("a failed confirm must restore the state from before --apply, stat err=%v", err)
+	}
+	unitPath := hostFirewallEnvValue(t, env, "REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH")
+	if _, err := os.Stat(unitPath); !os.IsNotExist(err) {
+		t.Fatalf("a failed confirm must remove the unit, stat err=%v", err)
+	}
+	assertContainsAll(t, "confirm restart drift calls", readCalls(t, state),
+		"systemctl restart es-host-firewall.service",
+		"nft -f "+filepath.Join(filepath.Dir(filepath.Dir(ruleset)), "run", "rollback.nft"))
+}
+
+func TestRemoteAlphaHostFirewallRollbackStopsTheRollbackTimer(t *testing.T) {
+	t.Parallel()
+	env, state, _, _ := appliedHostFirewallFakes(t)
+	if got := strings.TrimSpace(readIfExists(filepath.Join(state, "timer"))); got != "waiting" {
+		t.Fatalf("apply must leave the rollback timer waiting, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(state, "calls.log"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runHostFirewall(t, env, "--rollback")
+	if code != 0 || !strings.Contains(stdout, "RESULT: removed") {
+		t.Fatalf("rollback: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+	assertContainsAll(t, "rollback timer calls", readCalls(t, state),
+		"systemctl stop es-host-firewall-rollback.timer")
+	if got := strings.TrimSpace(readIfExists(filepath.Join(state, "timer"))); got != "dead" {
+		t.Fatalf("--rollback must stop the rollback timer, got %q", got)
+	}
+}
+
+func TestRemoteAlphaHostFirewallNFTablesWarningNeedsEnabledUnitAndFlushingFile(t *testing.T) {
+	t.Parallel()
+	env, _, _, _ := confirmedHostFirewallFakes(t)
+	dir := t.TempDir()
+	flushing := filepath.Join(dir, "flushing.conf")
+	writeFile(t, flushing, []byte("flush ruleset\n"), 0o644)
+	other := filepath.Join(dir, "other.conf")
+	writeFile(t, other, []byte("#!/usr/sbin/nft -f\n"), 0o644)
+	const warning = "warning: nftables.service is enabled and flushes the whole ruleset when restarted"
+	const facts = " flushes the whole ruleset: restarting nftables.service would also drop these rules"
+	for _, tc := range []struct {
+		name        string
+		conf        string
+		enabled     bool
+		wantWarning bool
+	}{
+		{name: "enabled and flushing", conf: flushing, enabled: true, wantWarning: true},
+		{name: "enabled without flushing", conf: other, enabled: true, wantWarning: false},
+		{name: "disabled and flushing", conf: flushing, enabled: false, wantWarning: false},
+	} {
+		extra := []string{"REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF=" + tc.conf}
+		if tc.enabled {
+			extra = append(extra, "FAKE_SYSTEMCTL_NFTABLES_ENABLED=1")
+		}
+		statusEnv := hostFirewallEnvWith(env, extra...)
+		statusOut, stderr, code := runHostFirewall(t, statusEnv, "--status")
+		if code != 0 || !strings.Contains(statusOut, "RESULT: installed and unchanged") {
+			t.Fatalf("%s status: exit %d\n%s\n%s", tc.name, code, statusOut, stderr)
+		}
+		planOut, stderr, code := runHostFirewall(t, statusEnv, "--plan")
+		if code != 0 {
+			t.Fatalf("%s plan: exit %d\n%s\n%s", tc.name, code, planOut, stderr)
+		}
+		if strings.Contains(statusOut, warning) != tc.wantWarning {
+			t.Fatalf("%s status warning presence: %v\n%s", tc.name, !tc.wantWarning, statusOut)
+		}
+		if tc.wantWarning {
+			if !strings.Contains(planOut, "nftables.service: enabled and "+tc.conf+facts) {
+				t.Fatalf("%s plan warning missing:\n%s", tc.name, planOut)
+			}
+		} else {
+			if strings.Contains(planOut, "flushes the whole ruleset") {
+				t.Fatalf("%s plan must not warn about flushing:\n%s", tc.name, planOut)
+			}
+			if tc.enabled && !strings.Contains(planOut, "nftables.service: enabled\n") {
+				t.Fatalf("%s plan must say enabled without flushing:\n%s", tc.name, planOut)
+			}
+			if !tc.enabled && !strings.Contains(planOut, "nftables.service: not enabled\n") {
+				t.Fatalf("%s plan must say not enabled:\n%s", tc.name, planOut)
+			}
 		}
 	}
 }

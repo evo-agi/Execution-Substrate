@@ -211,14 +211,6 @@ type stagingTree struct {
 	rootIdentity   custodyIdentity
 }
 
-func openStagingTree(stagingRootPath string, runID string) (*stagingTree, error) {
-	parent, err := openQualifiedDirectory(stagingRootPath, false, 0)
-	if err != nil {
-		return nil, err
-	}
-	return openStagingTreeFromQualifiedRoot(parent, runID)
-}
-
 func openStagingTreeFromQualifiedRoot(parent *qualifiedDirectory, runID string) (*stagingTree, error) {
 	if !validCustodyComponent(runID) {
 		if parent != nil {
