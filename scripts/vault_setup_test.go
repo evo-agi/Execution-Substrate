@@ -2067,20 +2067,23 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 		// Somebody has also changed what ags may do. Nothing shows that the key
 		// is in use, and nothing that it is not, so it stays.
 		all := "path \"transit/*\" {\n  capabilities = [\"update\"]\n}\n"
-		for _, policy := range []string{signWith("*"), signWith("ags-signing-1"), signWith("ags-signing-1", "ags-signing-2") + all, all, "# nothing"} {
+		change := func(policy string) {
+			if policy == "" {
+				h.root(t).call(t, http.MethodDelete, "sys/policies/acl/ags", nil)
+			} else {
+				setPolicy("ags", policy)(t, h.root(t))
+			}
+		}
+		for _, policy := range []string{signWith("*"), signWith("ags-signing-1"), signWith("ags-signing-1", "ags-signing-2") + all, all, "# nothing", ""} {
 			h.write(t, settingsFile, withNote)
-			setPolicy("ags", policy)(t, h.root(t))
+			change(policy)
 			h.configure(t).requireFailure(t, "[fail] Vault holds something that this script did not make: signing key ags-signing-3")
 		}
 		// Settings that name no key, and a policy that fits that.
 		for _, text := range []string{`{"unfinished_signing_key": "ags-signing-3"}`, `{"signing_keys": [], "unfinished_signing_key": "ags-signing-3"}`} {
 			for _, policy := range []string{all, "# nothing", ""} {
 				h.write(t, settingsFile, []byte(text))
-				if policy == "" {
-					h.root(t).call(t, http.MethodDelete, "sys/policies/acl/ags", nil)
-				} else {
-					setPolicy("ags", policy)(t, h.root(t))
-				}
+				change(policy)
 				h.configure(t).requireGood(t)
 				if again := requireKeys(t, "ags", 3); !slices.Equal(again, third) {
 					t.Errorf("ags has the keys %v, and had %v", again, third)
