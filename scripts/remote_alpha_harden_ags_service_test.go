@@ -76,6 +76,7 @@ User=ags
 Group=ags
 UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=%s ; argv[]=%s -config %s ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
@@ -130,7 +131,7 @@ EOF
     ;;
 esac
 exit 1
-`, binaryPath, binaryPath, configPath, unitPath))
+`, binaryPath, binaryPath, configPath, binaryPath, binaryPath, configPath, unitPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
 url=""
 wformat=""

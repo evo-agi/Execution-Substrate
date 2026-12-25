@@ -364,14 +364,21 @@ systemctl() {
     return
   fi
   if [[ "$1 ${2:-}" == "show ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" ]]; then
-    local flags='s/^\(ExecStart\)=\(.*\)ignore_errors=no/\1Ex=\2flags=/p'
+    local not_asked="/^ExecStartEx=/d"
     # Only ExecStartEx shows what stands before the program.
-    [[ "$*" == *" -p ExecStartEx"* ]] || flags=""
-    command systemctl "$@" | sed -n -e p -e "${flags}" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
+    [[ "$*" != *" -p ExecStartEx"* ]] || not_asked=""
+    command systemctl "$@" | sed -e "${not_asked}" -e "${HARDENING_TEST_UNIT_CHANGE:-}"
     [[ -z "${HARDENING_TEST_UNIT_UNREADABLE:-}" ]]
     return
   fi
   command systemctl "$@"
+}
+grep() {
+  # Only once the probes are through: the steps before the restart need it.
+  if [[ -n "${HARDENING_TEST_GREP_KILLED:-}" && -e "${HARDENING_TEST_STEPS}.unit" ]]; then
+    return 137
+  fi
+  env grep "$@"
 }
 curl() {
   # The address comes last.
@@ -1322,6 +1329,15 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 					host.requireAccounts(t, process, service+":"+service)
 				})
 			}
+			if strings.Contains(fault.next, "+ or !") {
+				t.Run(service+"/while the tool probes the services, and grep is killed/"+fault.name, func(t *testing.T) {
+					t.Parallel()
+					host := newHardeningToolHost(t, service)
+					output, err := host.run(t, "HARDENING_TEST_GREP_KILLED=yes", "HARDENING_TEST_UNIT_CHANGE_AT="+lastProbe, "HARDENING_TEST_UNIT_CHANGE_ON_DISK="+fault.change)
+					host.requireFailedChecks(t, output, err)
+					assertContainsAll(t, "output", output, text(host, fault.next))
+				})
+			}
 			if strings.Contains(fault.stops, "ExecStart") {
 				t.Run(service+"/from the start/"+fault.name, func(t *testing.T) {
 					t.Parallel()
@@ -1346,6 +1362,20 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 					assertContainsAll(t, "output", output, text(host, fault.stops), service+".service was not restarted\n")
 				})
 			}
+		}
+
+		for name, unreadable := range map[string]string{
+			"systemctl fails after its answer":         "HARDENING_TEST_UNIT_UNREADABLE=yes",
+			"systemd does not show the signs it knows": "HARDENING_TEST_UNIT_CHANGE=/^ExecStartEx=/d",
+		} {
+			t.Run(service+"/from the start/"+name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, unreadable)
+				checked := slices.Index(hardeningToolSteps[service], "verify_runtime_paths: read health-env.json operator_key")
+				host.requireStopped(t, output, err, hardeningToolSteps[service][:checked+1])
+				assertContainsAll(t, "output", output, "failed to read ExecStart for "+service+".service\n")
+			})
 		}
 
 		for _, other := range []string{"ags", "ars", "egs", "es"} {

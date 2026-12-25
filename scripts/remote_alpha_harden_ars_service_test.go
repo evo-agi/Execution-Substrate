@@ -90,6 +90,7 @@ User=ars
 Group=ars
 UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=%s ; argv[]=%s -config %s ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
@@ -144,7 +145,7 @@ EOF
     ;;
 esac
 exit 1
-`, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
+`, arsBinaryPath, arsBinaryPath, arsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
 `+serviceConfigCurlTimeLimits+`url=""
 wformat=""
