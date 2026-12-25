@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -3566,4 +3567,248 @@ func TestHostUpdatesRunWindowWithUnreadNomadConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Another upgrade can make the backup folder of this second first. Then an
+// upgrade waits for a new second, without touching that folder, and refuses
+// after a few tries.
+func TestHostUpdatesUpgradeTakesANewBackupSecond(t *testing.T) {
+	t.Parallel()
+	const script = `import datetime, importlib.util, json, os, sys, time, types
+
+tool_path, root, start, mode, report = sys.argv[1:6]
+spec = importlib.util.spec_from_file_location("tool", tool_path)
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+
+class Clock:
+    def __init__(self):
+        self.now = datetime.datetime.strptime(start, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+        self.sleeps = []
+
+    def advance(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += datetime.timedelta(seconds=seconds)
+
+clock = Clock()
+
+class FakeDateTime:
+    @staticmethod
+    def now(tz=None):
+        if tz is None:
+            return clock.now.replace(tzinfo=None)
+        return clock.now.astimezone(tz)
+
+def log():
+    try:
+        with open(root + "/fake/log") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+tool.datetime = types.SimpleNamespace(datetime=FakeDateTime, timezone=datetime.timezone)
+real_monotonic = time.monotonic
+
+def sleep(seconds):
+    if len(clock.sleeps) >= 20:
+        raise RuntimeError("too many waits")
+    seen = log()
+    if "systemctl stop" in seen or "curl " in seen:
+        raise RuntimeError("the tool stopped or changed the host before it waited")
+    clock.advance(seconds)
+
+tool.time = types.SimpleNamespace(sleep=sleep, monotonic=real_monotonic, time=time.time)
+real_makedirs = os.makedirs
+if mode in ("error-first", "error-next"):
+    seconds = 0 if mode == "error-first" else 1
+    stamp = (clock.now + datetime.timedelta(seconds=seconds)).strftime("%Y%m%dT%H%M%SZ")
+    blocked = os.path.join(root, tool.BACKUPS.lstrip("/"), stamp + "-2.0.0-to-2.1.1")
+
+    def makedirs(path, *args, **options):
+        if path == blocked:
+            raise PermissionError(13, "Permission denied", path)
+        return real_makedirs(path, *args, **options)
+
+    os.makedirs = makedirs
+
+code = tool.main(["--host-root", root, "upgrade-nomad"])
+with open(report, "w") as handle:
+    handle.write(json.dumps({"code": code, "sleeps": clock.sleeps, "last": clock.now.strftime("%Y%m%dT%H%M%SZ")}) + "\n")
+sys.exit(code)
+`
+	type result struct {
+		Code   int       `json:"code"`
+		Sleeps []float64 `json:"sleeps"`
+		Last   string    `json:"last"`
+	}
+	readResult := func(t *testing.T, report string) result {
+		t.Helper()
+		data, err := os.ReadFile(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got result
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	snapshot := func(t *testing.T, root string) string {
+		t.Helper()
+		var lines []string
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			line := fmt.Sprintf("%s %s", info.Mode(), strings.TrimPrefix(path, root))
+			if info.Mode().IsRegular() {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				line += fmt.Sprintf(" %q", data)
+			}
+			lines = append(lines, line)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(lines)
+		return strings.Join(lines, "\n")
+	}
+	makeBackup := func(t *testing.T, h *updatesHost, name, content string) string {
+		t.Helper()
+		folder := nomadBackups + "/" + name
+		h.write(folder+"/manifest.json", "{\"contents\": {}}\n", 0o600)
+		h.write(folder+"/result", "upgraded\n", 0o600)
+		h.write(folder+"/files/keep", content, 0o600)
+		if err := os.Chmod(h.path(folder), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return folder
+	}
+	hostUpdatesLines := func(output string) []string {
+		var lines []string
+		for _, line := range strings.Split(output, "\n") {
+			if strings.HasPrefix(line, "host updates:") {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+	run := func(t *testing.T, h *updatesHost, mode string) (string, int, result) {
+		t.Helper()
+		report := filepath.Join(t.TempDir(), "result.json")
+		output, code := runHostUpdatesPython(t, h.root, script, h.tool, h.root, "20260101T000000Z", mode, report)
+		if _, err := os.Stat(report); err != nil {
+			t.Fatalf("the tool wrote no report: %s", output)
+		}
+		return output, code, readResult(t, report)
+	}
+
+	t.Run("the first name is taken once", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		inTheWay := makeBackup(t, h, "20260101T000000Z-2.0.0-to-2.1.1", "keep me\n")
+		before := snapshot(t, h.path(inTheWay))
+		output, code, got := run(t, h, "taken-once")
+		if code != 0 || got.Code != 0 {
+			t.Fatalf("exit %d (report %d), want 0: %s", code, got.Code, output)
+		}
+		if after := snapshot(t, h.path(inTheWay)); after != before {
+			t.Fatalf("the folder in the way changed from\n%s\nto\n%s", before, after)
+		}
+		newBackup := nomadBackups + "/20260101T000001Z-2.0.0-to-2.1.1"
+		if !h.exists(newBackup+"/manifest.json") || !h.exists(newBackup+"/result") {
+			t.Fatalf("there is no complete backup in %s:\n%s", newBackup, h.files())
+		}
+		if want := "moving Nomad 2.0.0 to 2.1.1; backup in " + newBackup; !strings.Contains(output, want) {
+			t.Fatalf("the output lacks %q: %s", want, output)
+		}
+		if len(got.Sleeps) != 1 || got.Sleeps[0] != 1 || got.Last != "20260101T000001Z" {
+			t.Fatalf("it slept %v and ended at %s, want [1] and 20260101T000001Z", got.Sleeps, got.Last)
+		}
+	})
+
+	t.Run("the name is taken every time", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		for i := range 10 {
+			name := fmt.Sprintf("20260101T0000%02dZ-2.0.0-to-2.1.1", i)
+			makeBackup(t, h, name, fmt.Sprintf("keep %d\n", i))
+		}
+		before := snapshot(t, h.path(nomadBackups))
+		output, code, got := run(t, h, "taken-every-time")
+		if code != 1 || got.Code != 1 {
+			t.Fatalf("exit %d (report %d), want 1: %s", code, got.Code, output)
+		}
+		lines := hostUpdatesLines(output)
+		last := nomadBackups + "/" + got.Last + "-2.0.0-to-2.1.1"
+		want := "host updates: refused, nothing was changed: " + last + " is in the way; move it away and run the upgrade again"
+		if len(lines) != 1 || lines[0] != want {
+			t.Fatalf("the tool printed %q, want one line %q\n%s", lines, want, output)
+		}
+		if after := snapshot(t, h.path(nomadBackups)); after != before {
+			t.Fatalf("the refused upgrade changed the backups from\n%s\nto\n%s", before, after)
+		}
+		if len(got.Sleeps) == 0 || len(got.Sleeps) >= 10 {
+			t.Fatalf("it slept %v, want more than 0 and fewer than 10 waits", got.Sleeps)
+		}
+	})
+
+	t.Run("another error after a wait keeps its text", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		inTheWay := makeBackup(t, h, "20260101T000000Z-2.0.0-to-2.1.1", "keep me\n")
+		before := snapshot(t, h.path(nomadBackups))
+		output, code, got := run(t, h, "error-next")
+		if code != 1 || got.Code != 1 {
+			t.Fatalf("exit %d (report %d), want 1: %s", code, got.Code, output)
+		}
+		blocked := nomadBackups + "/20260101T000001Z-2.0.0-to-2.1.1"
+		want := "host updates: failed: [Errno 13] Permission denied: '" + h.path(blocked) + "'"
+		lines := hostUpdatesLines(output)
+		if len(lines) != 1 || lines[0] != want {
+			t.Fatalf("the tool printed %q, want one line %q\n%s", lines, want, output)
+		}
+		if after := snapshot(t, h.path(nomadBackups)); after != before {
+			t.Fatalf("the failed upgrade changed the backups from\n%s\nto\n%s", before, after)
+		}
+		if len(got.Sleeps) != 1 || got.Sleeps[0] != 1 {
+			t.Fatalf("it slept %v, want [1]", got.Sleeps)
+		}
+		if !h.exists(inTheWay+"/files/keep") || h.read(inTheWay+"/files/keep") != "keep me\n" {
+			t.Fatalf("the folder in the way changed:\n%s", h.files())
+		}
+	})
+
+	t.Run("another error at the first name keeps its text", func(t *testing.T) {
+		t.Parallel()
+		h := newUpdatesHost(t)
+		if err := os.MkdirAll(h.path(nomadBackups), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		before := h.files()
+		output, code, got := run(t, h, "error-first")
+		if code != 1 || got.Code != 1 {
+			t.Fatalf("exit %d (report %d), want 1: %s", code, got.Code, output)
+		}
+		blocked := nomadBackups + "/20260101T000000Z-2.0.0-to-2.1.1"
+		want := "host updates: failed: [Errno 13] Permission denied: '" + h.path(blocked) + "'"
+		lines := hostUpdatesLines(output)
+		if len(lines) != 1 || lines[0] != want {
+			t.Fatalf("the tool printed %q, want one line %q\n%s", lines, want, output)
+		}
+		if after := h.files(); after != before {
+			t.Fatalf("the failed upgrade changed the host from\n%s\nto\n%s", before, after)
+		}
+		if len(got.Sleeps) != 0 {
+			t.Fatalf("it slept %v, want no wait", got.Sleeps)
+		}
+	})
 }

@@ -88,6 +88,9 @@ LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
 # dpkg's journal. It is empty unless dpkg works, or was cut off.
 DPKG_JOURNAL = "/var/lib/dpkg/updates"
 WAIT_SECONDS = 120
+# Another upgrade in the same second has the backup folder's name. Wait for
+# the next second and try again this many times before refusing.
+BACKUP_TRIES = 3
 # Nomad looks at Docker every 30 seconds. After this time it has looked again.
 LOOKED_AGAIN_SECONDS = 120
 
@@ -1139,6 +1142,27 @@ def finish(backup, result, problems=()):
         remove(UNFINISHED)
 
 
+def new_backup_folder(was, to):
+    """Make a new backup folder for an upgrade, named by the second and the two
+    versions. Another upgrade in the same second can have made the folder
+    first; then wait for a new second and try again a few times. A folder in
+    the way stays as it is."""
+    os.makedirs(host(BACKUPS), mode=0o700, exist_ok=True)
+    for attempt in range(1, BACKUP_TRIES + 1):
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = f"{BACKUPS}/{stamp}-{was}-to-{to}"
+        try:
+            os.makedirs(host(backup), mode=0o700)
+        except FileExistsError:
+            if attempt == BACKUP_TRIES:
+                raise Refusal(f"{shown(backup)} is in the way; move it away and run the upgrade again") from None
+            time.sleep(1)
+            continue
+        for folder in (f"{backup}/new", f"{backup}/files", f"{backup}/state"):
+            os.makedirs(host(folder), mode=0o700)
+        return backup
+
+
 def cmd_upgrade_nomad(_args):
     take_user_identity_lock()
     refuse_another_layout()
@@ -1172,10 +1196,7 @@ def cmd_upgrade_nomad(_args):
     except Failed as exc:
         raise Refusal(f"Nomad {was} does not pass the proof that Nomad {to} must pass after the upgrade: {exc}") from None
 
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = f"{BACKUPS}/{stamp}-{was}-to-{to}"
-    for folder in (BACKUPS, backup, f"{backup}/new", f"{backup}/files", f"{backup}/state"):
-        os.makedirs(host(folder), mode=0o700, exist_ok=folder == BACKUPS)
+    backup = new_backup_folder(was, to)
     es = None
     complete = False
     # Until ES stops, each of these ends the upgrade as Ctrl-C does, which
