@@ -4,12 +4,23 @@ package admission
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
+
+func descriptorInventoryDirectoryForTest() string { return "/proc/self/fd" }
+
+func descriptorPathForTest(fd int) (string, bool) {
+	path, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if err != nil {
+		return "", false
+	}
+	return path, true
+}
 
 func TestLinuxStagingCustodyUsesOpenat2AndRenameat2(t *testing.T) {
 	root := t.TempDir()

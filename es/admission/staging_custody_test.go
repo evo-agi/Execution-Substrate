@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -656,14 +657,14 @@ func TestResolvedPlanCustodyRepairWideTreeBoundedDescriptors(t *testing.T) {
 	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("warm up wide validation: %v", err)
 	}
-	before := openCustodyTestDescriptorCount(t)
+	before := openCustodyTestDescriptorCount(t, custody)
 	for attempt := 0; attempt < 8; attempt++ {
 		if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 			t.Fatalf("wide validation attempt %d: %v", attempt+1, err)
 		}
 	}
-	after := openCustodyTestDescriptorCount(t)
-	if after > before+2 {
+	after := openCustodyTestDescriptorCount(t, custody)
+	if after != before {
 		t.Fatalf("repeated validation accumulated descriptors: before=%d after=%d", before, after)
 	}
 	child := filepath.Join(layout.stageRootDir, "wide", "dir-0000")
@@ -677,8 +678,8 @@ func TestResolvedPlanCustodyRepairWideTreeBoundedDescriptors(t *testing.T) {
 	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 		t.Fatal("replaced child was accepted")
 	}
-	afterFailure := openCustodyTestDescriptorCount(t)
-	if afterFailure > before+2 {
+	afterFailure := openCustodyTestDescriptorCount(t, custody)
+	if afterFailure != before {
 		t.Fatalf("failed validation accumulated descriptors: before=%d after=%d", before, afterFailure)
 	}
 	if _, err := os.Lstat(layout.stageRootDir); err != nil {
@@ -689,9 +690,52 @@ func TestResolvedPlanCustodyRepairWideTreeBoundedDescriptors(t *testing.T) {
 	}
 }
 
-func openCustodyTestDescriptorCount(t *testing.T) int {
+type descriptorObjectKey struct {
+	device uint64
+	inode  uint64
+	kind   uint32
+}
+
+func descriptorObjectKeyFromStat(stat unix.Stat_t) descriptorObjectKey {
+	return descriptorObjectKey{
+		device: uint64(stat.Dev),
+		inode:  uint64(stat.Ino),
+		kind:   uint32(stat.Mode) & unix.S_IFMT,
+	}
+}
+
+func collectExpectedDescriptorObjects(root *custodyExpectedNode, objects map[descriptorObjectKey]struct{}) {
+	if root == nil {
+		return
+	}
+	stack := []*custodyExpectedNode{root}
+	for len(stack) != 0 {
+		last := len(stack) - 1
+		node := stack[last]
+		stack = stack[:last]
+		objects[descriptorObjectKey{
+			device: node.identity.Device,
+			inode:  node.identity.Inode,
+			kind:   node.identity.Mode & unix.S_IFMT,
+		}] = struct{}{}
+		for _, child := range node.children {
+			stack = append(stack, child)
+		}
+	}
+}
+
+func descriptorPathWithinStagingRoot(path string, stagingRoot string) bool {
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	cleanRoot := filepath.Clean(stagingRoot)
+	cleanPath := filepath.Clean(path)
+	return strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator))
+}
+
+func openCustodyTestDescriptorCount(t *testing.T, custody *stagingCustody) int {
 	t.Helper()
-	directory, err := os.Open("/dev/fd")
+	directory, err := os.Open(descriptorInventoryDirectoryForTest())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +744,117 @@ func openCustodyTestDescriptorCount(t *testing.T) int {
 	if readErr != nil || closeErr != nil {
 		t.Fatalf("read descriptor inventory: read=%v close=%v", readErr, closeErr)
 	}
-	return len(names)
+	objects := make(map[descriptorObjectKey]struct{})
+	collectExpectedDescriptorObjects(custody.expectedRoot, objects)
+	if custody.stagingRoot != nil {
+		objects[descriptorObjectKey{
+			device: custody.stagingRoot.identity.Device,
+			inode:  custody.stagingRoot.identity.Inode,
+			kind:   custody.stagingRoot.identity.Mode & unix.S_IFMT,
+		}] = struct{}{}
+	}
+	stagingRoot := filepath.Clean(custody.stagingRootPath)
+	count := 0
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
+		if err != nil {
+			t.Fatalf("descriptor inventory entry %q is not a descriptor number", name)
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstat(fd, &stat); err != nil {
+			if errors.Is(err, unix.EBADF) {
+				continue
+			}
+			t.Fatalf("stat open descriptor %d: %v", fd, err)
+		}
+		if path, ok := descriptorPathForTest(fd); ok && descriptorPathWithinStagingRoot(path, stagingRoot) {
+			count++
+			continue
+		}
+		if _, ok := objects[descriptorObjectKeyFromStat(stat)]; ok {
+			count++
+		}
+	}
+	return count
+}
+
+func TestOpenCustodyTestDescriptorCountCountsOnlyStagingRootDescriptors(t *testing.T) {
+	stagingRoot := physicalTestTempDir(t)
+	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
+	for _, relative := range []string{"held/first", "held/renamed", "held/removed"} {
+		if err := custody.ensureDirectory(relative, stableStageDirMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := openCustodyTestDescriptorCount(t, custody)
+	open := func(path string) *os.File {
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	closeFile := func(file *os.File) {
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantCount := func(want int, label string) {
+		t.Helper()
+		if got := openCustodyTestDescriptorCount(t, custody); got != want {
+			t.Fatalf("%s: count = %d, want %d", label, got, want)
+		}
+	}
+
+	wantCount(base, "baseline")
+	outside := open("/dev/null")
+	wantCount(base, "outside staging root")
+	closeFile(outside)
+	parent := open(filepath.Dir(stagingRoot))
+	wantCount(base, "parent of staging root")
+	closeFile(parent)
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	})
+	wantCount(base, "pipe descriptors outside staging root")
+	closeFile(readEnd)
+	closeFile(writeEnd)
+
+	held := filepath.Join(layout.stageRootDir, "held", "first")
+	first := open(held)
+	wantCount(base+1, "one descriptor on a staging folder")
+	second := open(held)
+	wantCount(base+2, "two descriptors on the same staging folder")
+	closeFile(first)
+	closeFile(second)
+	wantCount(base, "after closing both descriptors")
+
+	renamed := filepath.Join(layout.stageRootDir, "held", "renamed")
+	moved := open(renamed)
+	wantCount(base+1, "descriptor on a staging folder before rename")
+	displacedRoot := physicalTestTempDir(t)
+	if err := os.Rename(renamed, filepath.Join(displacedRoot, "renamed")); err != nil {
+		t.Fatal(err)
+	}
+	wantCount(base+1, "descriptor on a staging folder renamed outside the staging root")
+	closeFile(moved)
+	wantCount(base, "after closing the renamed folder descriptor")
+
+	removed := filepath.Join(layout.stageRootDir, "held", "removed")
+	removedFile := open(removed)
+	wantCount(base+1, "descriptor on a staging folder before removal")
+	if err := os.Remove(removed); err != nil {
+		t.Fatal(err)
+	}
+	wantCount(base+1, "descriptor on a removed staging folder")
+	closeFile(removedFile)
+	wantCount(base, "after closing the removed folder descriptor")
 }
 
 func TestResolvedPlanCustodyRepairCleanupRetainsDisplacedStagingLeaf(t *testing.T) {
