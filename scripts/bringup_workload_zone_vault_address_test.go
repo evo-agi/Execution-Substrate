@@ -209,6 +209,7 @@ func TestBringupWorkloadZoneVaultCheckLeavesNoFileBesideTheScripts(t *testing.T)
 	defer cancel()
 	command := exec.CommandContext(ctx, "bash", "-c", `source "$1/bringup.sh"; workload_zone_vault_blob_summary "$2" sha256:test`,
 		"vault-check", scripts, blob)
+	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "ready=true") {
 		t.Fatalf("the check of a good blob: %v\n%s", err, output)

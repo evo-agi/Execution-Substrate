@@ -142,7 +142,8 @@ func validateWorkloadZoneVaultAddress(address string) error {
 	if strings.Contains(address, "#") {
 		return fmt.Errorf("workload-zone vault address must not include a fragment; write https://vault.example:8200")
 	}
-	if strings.HasSuffix(parsed.Path, "/v1") || strings.HasSuffix(parsed.Path, "/v1/") {
+	segments := strings.Split(strings.TrimSuffix(parsed.Path, "/"), "/")
+	if segments[len(segments)-1] == "v1" {
 		return fmt.Errorf("workload-zone vault address must not end in /v1 or /v1/; leave /v1 out")
 	}
 	return nil
