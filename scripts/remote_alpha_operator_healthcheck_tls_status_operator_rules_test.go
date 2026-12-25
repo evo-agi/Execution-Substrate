@@ -743,7 +743,7 @@ for value in ["a" * 63, "a" * 65, "A" * 64, "g" * 64, "", 1, True, [], {}]:
 assert m.require_sha256("a" * 64) == "a" * 64
 for value in [None, "a" * 63, "A" * 64, "", 1, True, [], {}]:
     refuse("require sha256 " + repr(value), m.ProtocolError, lambda value=value: m.require_sha256(value))
-for value in [None, "2026-01-01T00:00:00Z", "2024-02-29T23:59:59Z"]:
+for value in [None, "2026-01-01T00:00:00Z", "2026-01-01T19:59:59Z", "2024-02-29T23:59:59Z"]:
     assert m.require_optional_timestamp(value) == value
 for value in [
     "2026-13-01T00:00:00Z",
@@ -760,8 +760,10 @@ for value in [
     {},
 ]:
     refuse("require optional timestamp " + repr(value), m.ProtocolError, lambda value=value: m.require_optional_timestamp(value))
+# Python before 3.14 refuses hour 24 by itself, so the pattern is asked too.
+assert m.TIMESTAMP_RE.fullmatch("2026-01-01T24:00:00Z") is None
 assert m.require_timestamp("2026-01-01T00:00:00Z") == "2026-01-01T00:00:00Z"
-for value in [None, "2026-13-01T00:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}]:
+for value in [None, "2026-13-01T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:00:00", 1, True, [], {}]:
     refuse("require timestamp " + repr(value), m.ProtocolError, lambda value=value: m.require_timestamp(value))
 for value in [True, False]:
     assert m.require_bool(value) is value

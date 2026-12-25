@@ -78,7 +78,9 @@ SAFE_MODE_LABELS = {
 }
 SSH_BATCH_LABELS = {"used", "not_attempted"}
 LINEAGE_AUTHORITY_LABELS = {"none"}
-TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+# The hour ends at 23 here, because Python 3.14 and later read 24:00:00 as the
+# next midnight and older versions refuse it.
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}Z$")
 
 FAILURE_CLASSES = {
     "ssh_batch_mode_failed",
