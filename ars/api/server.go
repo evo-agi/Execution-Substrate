@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,12 +21,23 @@ import (
 )
 
 const (
-	serviceName        = "artifact-registry"
-	writerSPIFFEPath   = "service/artifact-governance"
-	registerPath       = "/v1/artifacts:register"
-	blobPathPrefix     = "/v1/blobs/"
-	artifactPathPrefix = "/v1/artifacts/"
+	serviceName         = "artifact-registry"
+	writerSPIFFEPath    = "service/artifact-governance"
+	registerPath        = "/v1/artifacts:register"
+	blobPathPrefix      = "/v1/blobs/"
+	artifactPathPrefix  = "/v1/artifacts/"
+	blobOperationRead   = "read"
+	blobOperationExists = "exists"
+	blobOperationUpload = "upload"
 )
+
+type blobStoreFailureEvent struct {
+	Event     string `json:"event"`
+	Service   string `json:"service"`
+	Operation string `json:"operation"`
+	Digest    string `json:"digest"`
+	Error     string `json:"error"`
+}
 
 type Server struct {
 	blobStore           store.BlobStore
@@ -233,15 +245,12 @@ func (s *Server) handleBlobExists(w http.ResponseWriter, rawDigest string) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		var corrupt store.BlobCorruptError
-		switch {
-		case errors.Is(err, store.ErrBlobNotFound):
+		if errors.Is(err, store.ErrBlobNotFound) {
 			w.WriteHeader(http.StatusNotFound)
-		case errors.As(err, &corrupt):
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
+		logBlobStoreFailure(blobOperationExists, digest, err)
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -291,11 +300,13 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 				Digest: mismatch.Digest,
 			})
 		case errors.As(err, &corrupt):
+			logBlobStoreFailure(blobOperationUpload, digest, err)
 			writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 				Error:  "stored blob digest mismatch",
 				Digest: corrupt.Digest,
 			})
 		default:
+			logBlobStoreFailure(blobOperationUpload, digest, err)
 			writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 				Error:  "internal server error",
 				Digest: digest,
@@ -565,16 +576,38 @@ func (s *Server) writeBlobReadError(w http.ResponseWriter, digest string, err er
 			Digest: digest,
 		})
 	case errors.As(err, &corrupt):
+		logBlobStoreFailure(blobOperationRead, digest, err)
 		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 			Error:  "stored blob digest mismatch",
 			Digest: corrupt.Digest,
 		})
 	default:
+		logBlobStoreFailure(blobOperationRead, digest, err)
 		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 			Error:  "internal server error",
 			Digest: digest,
 		})
 	}
+}
+
+// logBlobStoreFailure writes one JSON line for a blob request that ARS
+// answers 500 because its blob store failed. The line names the operation,
+// the requested digest and the store's error, and carries no blob bytes or
+// request headers.
+func logBlobStoreFailure(operation string, digest string, err error) {
+	event := blobStoreFailureEvent{
+		Event:     "blob_store_failure",
+		Service:   serviceName,
+		Operation: operation,
+		Digest:    digest,
+		Error:     err.Error(),
+	}
+	line, marshalErr := json.Marshal(event)
+	if marshalErr != nil {
+		log.Printf("ARS blob store failure: operation=%q digest=%q error=%q", operation, digest, err.Error())
+		return
+	}
+	log.Print(string(line))
 }
 
 func (s *Server) requireAuthorizedCaller(w http.ResponseWriter, r *http.Request) bool {
