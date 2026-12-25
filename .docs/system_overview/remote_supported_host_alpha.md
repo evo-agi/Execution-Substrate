@@ -10133,7 +10133,10 @@ depends on the difference:
   trust every account that could change it, set the host up again;
 - HashiCorp's package, or a Nomad that someone installed by hand: set the host
   up again. The setup, too, stops on a host with a Nomad elsewhere than at
-  `/usr/local/bin/nomad`.
+  `/usr/local/bin/nomad`. When HashiCorp's package `nomad` came in while an
+  upgrade was cut off, less is enough: remove the package with `dpkg --remove`
+  or `dpkg --purge`, give `/etc/nomad.d` and `/opt/nomad/data` back to root,
+  and run the rollback; both commands were tried.
 
 ### Nomad's release
 
@@ -10182,17 +10185,22 @@ to. It then
    installed, with its version and with its state in Nomad's data folder, that
    ES's job shapes can be placed (`nomad_acl.py placement`), that access control
    is as designed (`nomad_acl.py check`), if ES ran before, that ES reports
-   itself healthy and ready, and that Nomad still runs then.
+   itself healthy and ready, that Nomad still runs then, and that the host
+   still has the one layout.
 
 If a step fails before the backup is complete, or a signal ends the command
 before it stops ES, it removes the unfinished backup and starts what it
-stopped. If anything fails after step 2, it puts the old Nomad back from the
-backup and says so. If that fails too, the output names the `rollback-nomad`
-command that repeats it, and no later upgrade starts before it has succeeded.
-Once the old Nomad runs again, it is back: if ES's jobs still cannot be placed
-on it, ES is not ready, or Nomad ends while ES starts, ES is started all the
-same, the command fails and says what is wrong, and repeating the rollback would
-not help.
+stopped. If anything fails after step 2 and before the new Nomad has passed,
+it puts the old Nomad back from the backup and says so. Once the new Nomad has
+passed, the upgrade writes `passed` in its result before it removes the
+downloaded archive and writes `upgraded`; if either of those last steps fails,
+the new Nomad stays, the command fails and says that it passed, and no rollback
+is advised. If putting the old Nomad back fails too, the output names the
+`rollback-nomad` command that repeats it, and no later upgrade starts before it
+has succeeded. Once the old Nomad runs again, it is back: if ES's jobs still
+cannot be placed on it, ES is not ready, or Nomad ends while ES starts, ES is
+started all the same, the command fails and says what is wrong, and repeating
+the rollback would not help.
 
 A rollback first compares the backup with its manifest, and refuses a damaged
 one, as it refuses another layout, before it stops anything. It can be repeated
@@ -10208,7 +10216,11 @@ stays as it is on the host: `nomad.env`, and the TLS files, because ES is pinned
 to them. A rollback cannot ask a Nomad that hangs whether a run is in progress,
 so it refuses; stop Nomad first (`sudo systemctl stop nomad`), and only Docker's
 containers count. A Docker that does not answer must be restarted first. Backups
-are kept until the operator removes them.
+are kept until the operator removes them. Jobs that ran after the upgrade leave
+their allocation folders in `/opt/nomad/data/alloc`, which the older Nomad does
+not know; a rollback names up to ten of those folders and how many more there
+are, and neither unmounts nor deletes them, so their `secrets` folders may stay
+mounted until the next reboot.
 
 ### The update window
 

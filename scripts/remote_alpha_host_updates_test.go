@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -422,6 +423,18 @@ func (h *updatesHost) run(args ...string) (string, int, []string) {
 	return h.result(h.command(args...))
 }
 
+// runWithin is run with a time limit, so a command that hangs fails the test.
+func (h *updatesHost) runWithin(limit time.Duration, args ...string) (string, int, []string) {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3",
+		append([]string{"-I", "-B", h.tool, "--host-root", h.root}, args...)...)
+	cmd.Dir = h.root
+	cmd.Stdin = strings.NewReader("not for nomad\n")
+	return h.result(cmd)
+}
+
 // runBriefly is run for a tool that waits one second for ES, not two minutes.
 func (h *updatesHost) runBriefly(args ...string) (string, int, []string) {
 	h.t.Helper()
@@ -457,6 +470,25 @@ func (h *updatesHost) log() []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+// runHostUpdatesPython runs a Python script with at least a minute to finish,
+// and returns its output and exit code.
+func runHostUpdatesPython(t *testing.T, dir, script string, args ...string) (string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", append([]string{"-I", "-B", "-c", script}, args...)...)
+	cmd.Dir = dir
+	output, err := cmd.CombinedOutput()
+	code := 0
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		code = exit.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return string(output), code
 }
 
 // files lists the host's own files, with their modes and contents, without
@@ -2973,5 +3005,274 @@ func TestHostUpdatesForgetsUnfinishedBackups(t *testing.T) {
 				t.Fatalf("%s left %s", command, name)
 			}
 		}
+	}
+}
+
+// A failure of the last writes of an upgrade whose new Nomad has passed does
+// not make check call it cut off and advise a rollback.
+func TestHostUpdatesUpgradePassesBeforeItsLastWrites(t *testing.T) {
+	t.Parallel()
+	const script = `import importlib.util, os, shutil, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+mode = sys.argv[2]
+if mode == "cleanup":
+    real_rmtree = shutil.rmtree
+    def rmtree(path, *args, **options):
+        if path.endswith("/new"):
+            raise OSError(28, "No space left on device")
+        return real_rmtree(path, *args, **options)
+    shutil.rmtree = rmtree
+elif mode == "result":
+    real_finish = tool.finish
+    def finish(backup, result, problems=()):
+        if result == "upgraded":
+            raise OSError(28, "No space left on device")
+        return real_finish(backup, result, problems)
+    tool.finish = finish
+else:
+    real_finish = tool.finish
+    def finish(backup, result, problems=()):
+        if result == "passed":
+            raise OSError(28, "No space left on device")
+        return real_finish(backup, result, problems)
+    tool.finish = finish
+sys.exit(tool.main(["--host-root", sys.argv[3], "upgrade-nomad"]))
+`
+	for _, mode := range []string{"cleanup", "result", "mark"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			h := newUpdatesHost(t)
+			output, code := runHostUpdatesPython(t, h.root, script, repoPath(hostUpdatesTool), mode, h.root)
+			wantHostUpdates(t, output, code, 1, "Nomad 2.1.1 passed", "No space left on device")
+			if strings.Contains(output, "did not pass") || strings.Contains(output, "rollback-nomad --backup-dir") {
+				t.Fatalf("a passed upgrade is called failed or cut off: %s", output)
+			}
+			if got := h.read(nomadProgram); got != updatesHostNomad("2.1.1") {
+				t.Fatal("the new Nomad was put back after it had passed")
+			}
+			if got := h.read("/fake/units/nomad.service/ActiveState"); got != "active\n" {
+				t.Fatalf("the new Nomad is %q", got)
+			}
+			if mode == "mark" {
+				if h.exists(h.backup() + "/result") {
+					t.Fatal("a result that could not be written is there")
+				}
+				return
+			}
+			if got := h.read(h.backup() + "/result"); got != "passed\n" {
+				t.Fatalf("the result is %q, want passed", got)
+			}
+			output, _, _ = h.runWithin(2*time.Minute, "check")
+			if strings.Contains(output, "cut off") || strings.Contains(output, "rollback-nomad") {
+				t.Fatalf("check calls the passed upgrade cut off: %s", output)
+			}
+			output, code, _ = h.runWithin(2*time.Minute, "upgrade-nomad")
+			wantHostUpdates(t, output, code, 0, "nothing to do: Nomad 2.1.1 from its pinned release is installed")
+		})
+	}
+}
+
+// A rollback names the allocation folders that jobs made after the upgrade,
+// up to ten and then how many more, and leaves them alone.
+func TestHostUpdatesRollbackNamesLeftoverAllocationFolders(t *testing.T) {
+	t.Parallel()
+	const malformed = `import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.names_in = lambda folder: ["x"]
+os.path.isdir = lambda path: True
+os.path.islink = lambda path: False
+print(tool.leftover_allocations({"alloc": 5}))
+print(tool.leftover_allocations({}))
+`
+	output, code := runHostUpdatesPython(t, t.TempDir(), malformed, repoPath(hostUpdatesTool))
+	if code != 0 || output != "[]\n[]\n" {
+		t.Fatalf("a manifest without a list of allocation folders: exit %d, %s", code, output)
+	}
+	for _, count := range []int{0, 10, 12} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			t.Parallel()
+			h := newUpdatesHost(t)
+			h.write("/opt/nomad/data/alloc/older/secrets/secret", "older\n", 0o600)
+			if output, code, _ := h.runWithin(2*time.Minute, "upgrade-nomad"); code != 0 {
+				t.Fatal(output)
+			}
+			if count == 12 {
+				h.write("/opt/nomad/data/alloc/not-a-folder", "", 0o600)
+				h.link("/opt/nomad/data/alloc/new-link", h.path("/opt/nomad/data/alloc/older"))
+			}
+			for i := range count {
+				name := fmt.Sprintf("new%02d", i)
+				h.write("/opt/nomad/data/alloc/"+name+"/secrets/secret", "new\n", 0o600)
+			}
+			output, code, _ := h.runWithin(2*time.Minute, "rollback-nomad", "--backup-dir", h.backup())
+			wantHostUpdates(t, output, code, 0, "the rollback is complete")
+			if strings.Contains(output, "/opt/nomad/data/alloc/older") || strings.Contains(output, "/opt/nomad/data/alloc/one") {
+				t.Fatalf("the rollback names an allocation folder of before the upgrade: %s", output)
+			}
+			if count == 12 && (strings.Contains(output, "not-a-folder") || strings.Contains(output, "new-link")) {
+				t.Fatalf("the rollback names an entry that is not a folder: %s", output)
+			}
+			lines := strings.Split(strings.TrimSpace(output), "\n")
+			want := []string{"the rollback is complete"}
+			shown := count
+			if shown > 10 {
+				shown = 10
+			}
+			for i := range shown {
+				name := fmt.Sprintf("new%02d", i)
+				want = append(want, "the rollback left /opt/nomad/data/alloc/"+name+
+					"; only root can open it, and its secrets folder stays mounted until the next reboot")
+			}
+			if count > 10 {
+				want = append(want, fmt.Sprintf("and %d more allocation folders that the rollback left in /opt/nomad/data/alloc", count-10))
+			}
+			if len(lines) < len(want) {
+				t.Fatalf("the rollback printed\n%s", output)
+			}
+			if got := strings.Join(lines[len(lines)-len(want):], "\n"); got != strings.Join(want, "\n") {
+				t.Fatalf("the end of the rollback is\n%s\nwant\n%s", got, strings.Join(want, "\n"))
+			}
+			for i := range count {
+				name := fmt.Sprintf("new%02d", i)
+				if got := h.read("/opt/nomad/data/alloc/" + name + "/secrets/secret"); got != "new\n" {
+					t.Fatalf("the rollback changed the allocation folder %s to %q", name, got)
+				}
+			}
+		})
+	}
+}
+
+// Very deep folders are walked without recursion and reported in one line
+// whose path is cut to 200 characters.
+func TestHostUpdatesHandlesVeryDeepFolders(t *testing.T) {
+	t.Parallel()
+	const walk = `import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+base = "/deep"
+def names_in(folder):
+    depth = 0 if folder == base else folder.count("/") - 1
+    return ["a"] if folder.startswith(base) and depth < 1100 else []
+real_isdir = os.path.isdir
+real_islink = os.path.islink
+os.path.isdir = lambda path: True if path == base or path.startswith(base + "/") or path.startswith("/small") else real_isdir(path)
+os.path.islink = lambda path: False if path == base or path.startswith(base + "/") or path.startswith("/small") else real_islink(path)
+tool.names_in = names_in
+found = list(tool.below(base))
+print(len(found))
+print(found[-1].count("/a"))
+tool.names_in = lambda folder: ["a", "b"] if folder == "/small" else []
+print(list(tool.below("/small")) == ["/small", "/small/a", "/small/b"])
+print(len(tool.shown("/x" + "a" * 300)))
+print(tool.shown("/y" + "b" * 300).endswith("b"))
+real_lstat = os.lstat
+def lstat(path, *args, **options):
+    if path.endswith("/denied"):
+        raise PermissionError(13, "Permission denied", path)
+    return real_lstat(path, *args, **options)
+os.lstat = lstat
+try:
+    tool.entry_problem("/denied")
+    print("returned")
+except OSError as exc:
+    print("raised", exc.errno)
+`
+	output, code := runHostUpdatesPython(t, t.TempDir(), walk, repoPath(hostUpdatesTool))
+	if code != 0 || output != "1101\n1100\nTrue\n200\nTrue\nraised 13\n" {
+		t.Fatalf("walking 1100 folders deep: exit %d, %s", code, output)
+	}
+	h := newUpdatesHost(t)
+	const create = `import os, sys
+root = sys.argv[1]
+target = os.path.join(root, "opt", "cni")
+os.makedirs(target, exist_ok=True)
+limit = os.pathconf(root, "PC_PATH_MAX")
+depth = max(50, (limit - len(target) + 20) // 2 + 1)
+fd = os.open(target, os.O_RDONLY)
+try:
+    for _ in range(depth):
+        os.mkdir("a", dir_fd=fd)
+        child = os.open("a", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+finally:
+    os.close(fd)
+`
+	output, code = runHostUpdatesPython(t, h.root, create, h.root)
+	if code != 0 {
+		t.Fatalf("making the deep folders: exit %d, %s", code, output)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		remove := `import shutil, sys
+shutil.rmtree(sys.argv[1])
+`
+		cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", remove, h.path("/opt/cni"))
+		cmd.Dir = h.root
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("removing the deep folders failed: %v %s", err, output)
+		}
+	})
+	for _, args := range [][]string{{"check"}, {"upgrade-nomad"}, {"rollback-nomad", "--backup-dir", nomadBackups + "/x"},
+		{"install-window"}, {"run-window"}} {
+		output, code, _ := h.runWithin(2*time.Minute, args...)
+		if code != 1 {
+			t.Fatalf("%s: exit %d, %s", args[0], code, output)
+		}
+		if strings.Contains(output, "Traceback") {
+			t.Fatalf("%s prints a traceback: %s", args[0], output)
+		}
+		if !strings.Contains(output, "File name too long") {
+			t.Fatalf("%s does not report the deep folder: %s", args[0], output)
+		}
+		for _, line := range strings.Split(output, "\n") {
+			if strings.Contains(line, "File name too long") && (strings.Contains(line, strings.Repeat("/a", 110)) || len(line) >= 300) {
+				t.Fatalf("%s prints an uncut path: %s", args[0], line)
+			}
+		}
+	}
+}
+
+// A new entry that the new Nomad makes in its data folder fails the upgrade at
+// its end and puts the old Nomad back, like any check after the new one starts.
+func TestHostUpdatesUpgradeComparesTheLayoutAtItsEnd(t *testing.T) {
+	t.Parallel()
+	const script = `import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+root = sys.argv[2]
+real_start_nomad = tool.start_nomad
+def start_nomad(version):
+    real_start_nomad(version)
+    if version == (2, 1, 1):
+        os.mkdir(os.path.join(root, "opt", "nomad", "data", "next"), 0o700)
+        os.makedirs(os.path.join(root, "opt", "nomad", "data", "alloc", "job", "secrets"))
+tool.start_nomad = start_nomad
+sys.exit(tool.main(["--host-root", root, "upgrade-nomad"]))
+`
+	h := newUpdatesHost(t)
+	output, code := runHostUpdatesPython(t, h.root, script, repoPath(hostUpdatesTool), h.root)
+	wantHostUpdates(t, output, code, 1, "the upgrade failed: this host does not have the layout",
+		"/opt/nomad/data/next is nothing that the setup or Nomad makes; move it away",
+		"the rollback left /opt/nomad/data/alloc/job",
+		"host updates: failed: Nomad 2.1.1 did not pass, and Nomad 2.0.0 is back")
+	if strings.Contains(output, "Nomad 2.1.1 runs") {
+		t.Fatal("the upgrade calls itself done with a new entry in Nomad's data folder")
+	}
+	if got := h.read(nomadProgram); got != updatesHostNomad("2.0.0") {
+		t.Fatal("the old Nomad was not put back")
+	}
+	if got := h.read(nomadUnit); got != oldNomadUnit {
+		t.Fatalf("the old Nomad's unit is not back: %s", got)
+	}
+	if got := h.read(h.backup() + "/result"); !strings.HasPrefix(got, "put back: ") || !strings.Contains(got, "/opt/nomad/data/next") {
+		t.Fatalf("the result is %q", got)
 	}
 }

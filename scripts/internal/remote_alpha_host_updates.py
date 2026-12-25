@@ -36,6 +36,7 @@ Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 import argparse
 import contextlib
 import datetime
+import errno
 import fcntl
 import filecmp
 import hashlib
@@ -344,7 +345,8 @@ def acls(path):
 def shown(path):
     """A path for the output. Whoever could write in a folder chose the names
     there, and one with a newline, say, could forge a line."""
-    return path if path.isascii() and path.isprintable() else ascii(path)
+    text = path if path.isascii() and path.isprintable() else ascii(path)
+    return text if len(text) <= 200 else text[:200]
 
 
 def roots_alone(path, st):
@@ -355,10 +357,12 @@ def roots_alone(path, st):
 
 def below(path):
     """A path and everything below it."""
-    yield path
-    if os.path.isdir(host(path)) and not os.path.islink(host(path)):
-        for name in names_in(path):
-            yield from below(f"{path}/{name}")
+    pending = [path]
+    while pending:
+        path = pending.pop()
+        yield path
+        if os.path.isdir(host(path)) and not os.path.islink(host(path)):
+            pending.extend(f"{path}/{name}" for name in reversed(names_in(path)))
 
 
 def names_in(folder):
@@ -421,6 +425,10 @@ def entry_problem(path, *kinds, mounts=()):
             return f"{name} is read-only; mount it so that root can write there"
     except (FileNotFoundError, NotADirectoryError):
         pass
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            raise OSError(exc.errno, exc.strerror, shown(path)) from None
+        raise
     return None
 
 
@@ -930,6 +938,29 @@ def cut_off_upgrades():
     return [backup for backup in backups() if "manifest.json" in names_in(backup) and "result" not in names_in(backup)]
 
 
+def leftover_allocations(manifest):
+    """The allocation folders that jobs made after the upgrade, which the
+    older Nomad does not know."""
+    recorded = manifest.get("alloc")
+    if not isinstance(recorded, list):
+        return []
+    folder = NOMAD_DATA_DIR + "/alloc"
+    leftovers = []
+    for name in names_in(folder):
+        path = f"{folder}/{name}"
+        if name not in recorded and os.path.isdir(host(path)) and not os.path.islink(host(path)):
+            leftovers.append(path)
+    return leftovers
+
+
+def say_leftover_allocations(manifest):
+    leftovers = leftover_allocations(manifest)
+    for path in leftovers[:10]:
+        say(f"the rollback left {shown(path)}; only root can open it, and its secrets folder stays mounted until the next reboot")
+    if len(leftovers) > 10:
+        say(f"and {len(leftovers) - 10} more allocation folders that the rollback left in {NOMAD_DATA_DIR}/alloc")
+
+
 def forget_unfinished_backups():
     """Remove what a killed upgrade-nomad left of a backup that it had not
     finished. Without its manifest nothing uses it, and Nomad had not been
@@ -1108,11 +1139,13 @@ def cmd_upgrade_nomad(_args):
         stop("nomad")
         # Nothing changes any more, so what is copied is what was looked at.
         refuse_another_layout()
+        # A rollback names allocation folders that jobs add after this backup.
+        alloc = names_in(NOMAD_DATA_DIR + "/alloc")
         for path in NOMAD_FILES:
             shutil.copy2(host(path), host(f"{backup}/files/"))
         for name in NOMAD_STATE:
             shutil.copytree(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
-        finish_backup(backup, {"from": now, "to": pin["version"], "es": bool(es)})
+        finish_backup(backup, {"from": now, "to": pin["version"], "es": bool(es), "alloc": alloc})
         complete = True
         put(NOMAD_PROGRAM, contents_of(f"{backup}/new/nomad"), 0o755)
         put(NOMAD_UNIT, pin["unit"], 0o644)
@@ -1122,11 +1155,13 @@ def cmd_upgrade_nomad(_args):
         start_es(es)
         if not active("nomad"):
             raise Failed("Nomad did not keep running")
+        refuse_another_layout()
     except BaseException as exc:
         if complete:
             say(f"the upgrade failed: {exc}", sys.stderr)
             problems = put_nomad_back(backup, es)
             finish(backup, f"put back: {exc}", problems)
+            say_leftover_allocations(read_backup(backup))
             raise Failed("; ".join([f"Nomad {to} did not pass, and Nomad {was} is back", *problems])) from None
         shutil.rmtree(host(backup))
         reason = str(exc) or type(exc).__name__
@@ -1134,8 +1169,12 @@ def cmd_upgrade_nomad(_args):
             say(f"the upgrade stops before it changes Nomad: {reason}", sys.stderr)
             bring_back(reason, es, *(name for name in STOPPED if name != "es"))
         raise Refusal(reason) from None
-    shutil.rmtree(host(f"{backup}/new"))
-    finish(backup, "upgraded")
+    try:
+        finish(backup, "passed")
+        shutil.rmtree(host(f"{backup}/new"))
+        finish(backup, "upgraded")
+    except OSError as exc:
+        raise Failed(f"Nomad {to} passed, but the end of the upgrade failed: {exc}") from None
     say(f"Nomad {to} runs. To go back, which forgets every job and token since: rollback-nomad --backup-dir {backup}")
 
 
@@ -1155,6 +1194,7 @@ def cmd_rollback_nomad(args):
     if problems:
         raise Failed("; ".join([f"Nomad {dotted(manifest['from'])} is back", *problems]))
     say("the rollback is complete")
+    say_leftover_allocations(manifest)
 
 
 # The update window.
