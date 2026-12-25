@@ -279,12 +279,6 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# Scripts package: in a user namespace that maps one account, / belongs to an
-# account that the client scripts can't name, and their advice says so
-# (scripts/client_output_folders_namespace_linux_test.go). The runner lets only
-# root make such a namespace, so the test skips itself in the step "Test".
-skips-itself execution-substrate/scripts TestClientOutputFolderRefusalInAUserNamespace
-
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone
 # (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another
