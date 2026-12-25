@@ -36,13 +36,65 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		"So after an apply that was refused, for example because another tool holds the lock, the folder holds no apply summary.",
 		"When the connection breaks during apply, the wrapper cannot see whether apply still runs, and its message names the path to look at on the host.",
 		"It does so only when apply names the summary last on its stdout, which apply does once it has written it: without that line, a file at the path is incomplete or an earlier run's.",
-		"With `--apply` the wrapper first removes an earlier run's file of that name from the output folder, so a run that stops, at whatever step, leaves none there.",
+		"With `--apply` the wrapper removes an earlier run's file of that name from the output folder before it stages anything, "+
+			"so a run that stops, at whatever step, leaves none there.",
 		"`scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.",
 		"When the connection broke while apply ran, an absent summary counts as an answer the host cannot give, because apply may still write it. The same holds when apply's stdout cannot be fetched.",
 	)
 	assertContainsAll(t, "whose apply summary the wrappers save", configuration,
 		"The wrapper saves `es-config-tls-apply-summary.json` only when this run's apply wrote it, and with `--apply` first removes an earlier run's from the output folder.",
 		"The wrapper saves `es-binary-deployment-apply-summary.json` only when this run's apply wrote it, and with `--apply` first removes an earlier run's from the output folder.",
+	)
+	assertContainsAll(t, "ES binary deployment cleanup and record", remote,
+		"The wrapper removes an earlier run's `es-binary-deployment-helper-staging-record.json` from the "+
+			"output folder before it checks commands or stages anything, in both check-only and apply modes; "+
+			"if it cannot remove it, the run stops there and the error names the path.",
+		"The wrapper writes the record to a new file beside its path and renames it into place, "+
+			"with mode `0666` minus the umask, so the record is whole or absent: "+
+			"if the record cannot be made, whether a small JSON file it is built from cannot be read "+
+			"or the write fails, one stderr line names the record's path and the reason, with no traceback, "+
+			"a run that would have ended `0` ends `1`, a run that already failed keeps its exit code, "+
+			"the host cleanup and the removal of the temporary folder still run, "+
+			"and the bytes of a record that is written are unchanged.",
+		"`remote_cleanup_completed` is `true` only when every folder the run had to remove on the host "+
+			"is gone, after the check ran and found it not there, after a success, failed deployment or failed later step; "+
+			"`transient_staging_removed` follows it, with two exceptions where it stays `false`: "+
+			"an artifact root kept on purpose for an unfetched summary, which is not a failed cleanup, "+
+			"and an `--interactive-sudo` run that ends early, because a batch whose connection broke may still run and stage again.",
+		"A run that stops at the noninteractive sudo check before it makes any folder on the host has nothing to clean up: "+
+			"both fields are `true`, no cleanup batch runs and no cleanup line is printed, "+
+			"and the other fields, including `remote_staged_path`, keep their values; "+
+			"with `--interactive-sudo` the first host step already makes a folder.",
+		"When the connection broke while apply ran without `--interactive-sudo` "+
+			"(apply's exit status is 128 or more), or the wrapper itself was stopped before apply ended, "+
+			"apply may still run and need its programs: "+
+			"the cleanup removes the upload folder and any unkept artifact root, leaves root's staging folder, "+
+			"says in one line `cleanup left <folder> on <host> because apply may still run`, "+
+			"and both fields are `false`.",
+		"Without a password the root-owned staging folder is checked with `sudo -n`, as it is removed; "+
+			"only explicit \"there\" and \"not there\" answers count, "+
+			"and any other status, such as sudo refusing, is \"cannot tell\" "+
+			"(sudo's stdout or stderr does not change the answer).",
+		"With `--interactive-sudo` the cleanup batch has no sudo and walks from `/` to the staging folder's parent: "+
+			"an existing parent the user cannot search is \"cannot tell\", while a missing parent means the folder is gone. "+
+			"Each interactive batch looks with sudo, at its end, at whether the staging folder is gone "+
+			"and leaves that answer in the run's artifact folder, where the cleanup reads it before it removes that folder; "+
+			"it opens the file of its answer once, before it makes the staging folder, "+
+			"which takes the previous answer back, and a batch that cannot open it stops there. "+
+			"Only the exact answer \"gone\" counts as gone and the exact answer \"left\" as left; "+
+			"an empty, cut-off or other answer counts as none, and the answer is used only when the walk cannot tell. "+
+			"With no answer at all no interactive batch reached staging, so nothing is said about it, also when sudo refused its password.",
+		"\"Cannot tell\" counts as not removed, sets the record false and prints one stderr line, "+
+			"`cleanup cannot tell whether <folder> is gone on <host>`; "+
+			"a folder left prints `cleanup left <folder> on <host>` once and sets it false too.",
+		"When the cleanup batch cannot run (exit other than 0 and 3), "+
+			"one more stderr line in both modes, on the way out and in the visible interactive cleanup, "+
+			"names the host and the folders that may be left, and the record stays false.",
+		"The exit status stays the one the deployment or failed step gave. "+
+			"When the run stops before it makes any folder on the host, the cleanup counts as complete and no cleanup batch runs.",
+		"In `--interactive-sudo` mode the interactive batch removes the root-owned staging folder itself, "+
+			"its EXIT trap does not make the artifact folder again after the cleanup removed it, "+
+			"and keeps the batch's exit status, and the cleanup checks that folder too.",
 	)
 
 	assertContainsAll(t, "Vault service-user migration, the health URL", remote,

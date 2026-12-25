@@ -111,6 +111,7 @@ set -euo pipefail
 target="$1"
 shift
 printf 'target=%%s args=%%s\n' "$target" "$*" >> %q
+eval "set -- $*"
 export PATH="${FAKE_REMOTE_BIN}:${PATH}"
 if [[ "${1:-}" != "/bin/bash" || "${2:-}" != "-s" ]]; then
   echo "unexpected ssh invocation: $*" >&2
@@ -134,6 +135,9 @@ if [[ -n "${FAKE_SSH_FAIL_ON_SCRIPT:-}" && ( -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_C
   rm -f "${script_path}"
   echo "simulated ssh failure: connection closed" >&2
   exit "${FAKE_SSH_FAIL_STATUS:-255}"
+fi
+if [[ -n "${FAKE_SSH_REFUSE_SUDO_ON_SCRIPT:-}" ]] && grep -qF -- "${FAKE_SSH_REFUSE_SUDO_ON_SCRIPT}" "${script_path}"; then
+  export FAKE_REMOTE_SUDO_REFUSE_ALL=1
 fi
 stdout_path="$(mktemp)"
 stderr_path="$(mktemp)"
@@ -355,11 +359,46 @@ unmap_path() {
   printf '%%s' "${path#"${FAKE_REMOTE_ROOT}"}"
 }
 
+open_dir="${FAKE_REMOTE_SUDO_OPEN_DIR:-}"
+open_path=""
+open_active="false"
+if [[ -n "${open_dir}" ]]; then
+  open_path="${FAKE_REMOTE_ROOT}${open_dir}"
+  if [[ -e "${open_path}" && -d "${open_path}" ]]; then
+    chmod 0700 "${open_path}"
+    open_active="true"
+  fi
+fi
+restore_open_dir() {
+  if [[ "${open_active}" == "true" ]]; then
+    chmod 0000 "${open_path}"
+  fi
+}
+trap restore_open_dir EXIT
+
+if [[ "${FAKE_REMOTE_SUDO_REFUSE_ALL:-}" == "1" ]]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
+if [[ -n "${FAKE_REMOTE_SUDO_REFUSE_ON:-}" && "$*" == *"${FAKE_REMOTE_SUDO_REFUSE_ON}"* ]]; then
+  echo "sudo: a password is required" >&2
+  exit 1
+fi
+if [[ -n "${FAKE_REMOTE_KILL_BATCH_BEFORE_HELPER:-}" && "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]] &&
+  [[ "${FAKE_REMOTE_KILL_BATCH_BEFORE_HELPER}" == "1" || "$*" == *"${FAKE_REMOTE_KILL_BATCH_BEFORE_HELPER}"* ]]; then
+  kill -9 "$PPID"
+  exit 1
+fi
+
 if [[ "${1:-}" == "-n" ]]; then
   shift
 fi
 
 if [[ "${1:-}" == "-v" ]]; then
+  if [[ -n "${FAKE_REMOTE_FOLDER_AT:-}" && ( -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" || -s %q ) ]]; then
+    rm -rf -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_FOLDER_AT}"
+    mkdir -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_FOLDER_AT}"
+  fi
   if [[ -n "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" && ! -s %q ]]; then
     exit 0
   fi
@@ -384,8 +423,15 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
           summary_path="${args[$((i + 1))]}"
         fi
         ;;
-    esac
+      esac
   done
+  if [[ -n "${FAKE_REMOTE_WRAPPER_REMOVES_DIR:-}" && "$*" == *"${FAKE_REMOTE_WRAPPER_REMOVES_DIR_ON:-}"* ]]; then
+    rm -rf -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}"
+    if [[ -n "${FAKE_REMOTE_WRAPPER_MAKES_FILE:-}" ]]; then
+      mkdir -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}"
+      printf 'made later\n' > "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}/${FAKE_REMOTE_WRAPPER_MAKES_FILE}"
+    fi
+  fi
 
   if [[ "$check_only" == "true" ]]; then
     printf 'check_only\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
@@ -398,6 +444,14 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
 
   printf 'apply\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
   printf '%%s' "${FAKE_REMOTE_APPLY_STDERR:-}" >&2
+  if [[ -n "${FAKE_REMOTE_APPLY_WAITS_FOR:-}" ]]; then
+    for ((i = 0; i < 1200; i++)); do
+      if [[ -e "${FAKE_REMOTE_APPLY_WAITS_FOR}" ]]; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
   if [[ -n "${summary_path}" && -f %q ]]; then
     mkdir -p "$(dirname "${summary_path}")"
     cp %q "${summary_path}"
@@ -409,8 +463,13 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   exit "${FAKE_REMOTE_APPLY_EXIT:-0}"
 fi
 
+if [[ "${open_active}" == "true" ]]; then
+  status=0
+  "$@" || status=$?
+  exit "${status}"
+fi
 exec "$@"
-`, h.sudoLogPath, h.helperLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
+`, h.sudoLogPath, h.helperLogPath, h.helperLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
 
 	return h
 }
@@ -810,19 +869,33 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id ap
 					}
 				}
 			}
-			if record["transient_staging_removed"] != !tc.keptArtifact {
-				t.Fatalf("transient_staging_removed is %v with the artifact folder kept=%v", record["transient_staging_removed"], tc.keptArtifact)
+			wantStagingLeft := tc.unfetched == broken
+			wantCleanup := !wantStagingLeft
+			if record["remote_cleanup_completed"] != wantCleanup {
+				t.Fatalf("remote_cleanup_completed is %v with the staging folder left=%v", record["remote_cleanup_completed"], wantStagingLeft)
+			}
+			wantTransient := !tc.keptArtifact && !wantStagingLeft
+			if record["transient_staging_removed"] != wantTransient {
+				t.Fatalf("transient_staging_removed is %v with artifact folder kept=%v staging folder left=%v",
+					record["transient_staging_removed"], tc.keptArtifact, wantStagingLeft)
 			}
 			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, artifactRoot)); (err == nil) != tc.keptArtifact {
 				t.Fatalf("artifact folder kept is %v (stat: %v), want %v", err == nil, err, tc.keptArtifact)
 			}
+			stagingRoot := remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/apply-run"
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, stagingRoot)); (err == nil) != wantStagingLeft {
+				t.Fatalf("the staging folder is present %v (stat: %v), want %v", err == nil, err, wantStagingLeft)
+			}
 			for _, gone := range []string{
 				"/tmp/execution-substrate-es-binary-deployment-upload-apply-run",
-				remoteAlphaESBinaryDeploymentStageDefaultStagingRoot + "/apply-run",
 			} {
 				if _, err := os.Stat(fakeRemotePath(h.remoteRoot, gone)); !os.IsNotExist(err) {
 					t.Fatalf("%s is still on the host: %v", gone, err)
 				}
+			}
+			wantLeftLine := "remote alpha ES binary deployment: cleanup left " + stagingRoot + " on ds@m75q-test because apply may still run\n"
+			if got := strings.Count(string(output), wantLeftLine); (tc.unfetched == broken && got != 1) || (tc.unfetched != broken && got != 0) {
+				t.Fatalf("the cleanup left line was said %d times, want one only after a broken apply:\n%s", got, output)
 			}
 		})
 	}
@@ -881,7 +954,8 @@ printf 'cleanup completed=%%s staging removed=%%s\n' "${REMOTE_ALPHA_DEPLOY_ES_B
 // When an interactive run (--interactive-sudo) ends early, the exit cleanup
 // removes the upload and artifact folders and records that it did, but not
 // that root's staging folder is gone: only the interactive batch can remove
-// that one. When the host does not answer, it records no cleanup.
+// that one. When the host does not answer, it records no cleanup and names
+// the folders that may be left.
 func TestRemoteAlphaESBinaryDeploymentStageInteractiveExitCleanupIsRecorded(t *testing.T) {
 	t.Parallel()
 	const uploadRoot = "/tmp/execution-substrate-es-binary-deployment-upload-exit-run"
@@ -901,7 +975,7 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveExitCleanupIsRecorded(t *t
 			if !reachable {
 				extraEnv = append(extraEnv, `FAKE_SSH_FAIL_ON_SCRIPT=rm -rf -- "${upload_root}" || true`)
 			}
-			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(extraEnv...), fmt.Sprintf(`
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, h.env(extraEnv...), fmt.Sprintf(`
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT=%s
@@ -911,15 +985,24 @@ remote_alpha_deploy_es_binaries_stage_finalize_on_exit
 printf 'cleanup completed=%%s staging removed=%%s\n' "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_REMOTE_CLEANUP_COMPLETED}" "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_TRANSIENT_STAGING_REMOVED}"
 `, uploadRoot, artifactRoot))
 			if err != nil {
-				t.Fatalf("the exit cleanup failed: %v\n%s", err, output)
+				t.Fatalf("the exit cleanup failed: %v\n%s%s", err, stdout, stderr)
 			}
 			for _, root := range []string{uploadRoot, artifactRoot} {
 				if _, err := os.Stat(fakeRemotePath(h.remoteRoot, root)); os.IsNotExist(err) != reachable {
 					t.Fatalf("%s removed is %v (stat: %v), want %v", root, os.IsNotExist(err), err, reachable)
 				}
 			}
-			if want := fmt.Sprintf("cleanup completed=%v staging removed=false\n", reachable); string(output) != want {
-				t.Fatalf("the exit cleanup recorded %q, want %q", output, want)
+			if want := fmt.Sprintf("cleanup completed=%v staging removed=false\n", reachable); string(stdout) != want {
+				t.Fatalf("the exit cleanup recorded %q, want %q", stdout, want)
+			}
+			wantStderr := ""
+			if !reachable {
+				wantStderr = "simulated ssh failure: connection closed\n" +
+					"remote alpha ES binary deployment: cleanup could not run; these folders may be left on ds@m75q-test: " +
+					uploadRoot + ", " + artifactRoot + "\n"
+			}
+			if string(stderr) != wantStderr {
+				t.Fatalf("the exit cleanup said %q, want %q", stderr, wantStderr)
 			}
 		})
 	}

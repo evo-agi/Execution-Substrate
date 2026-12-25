@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${REPO_ROOT:-}" ]]; then
-  REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_ROOT="$(cd "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR}/../.." && pwd)"
 fi
 
 # shellcheck source=scripts/internal/remote_alpha_prepare_es_config_tls.sh
-source "${REPO_ROOT}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+source "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR}/remote_alpha_prepare_es_config_tls.sh"
 
 remote_alpha_stage_es_config_tls_prep_remote_stage_root_default="/var/tmp/execution-substrate-remote-alpha/helper-staging"
 remote_alpha_stage_es_config_tls_prep_remote_summary_path_default="/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json"
@@ -69,6 +69,10 @@ remote_alpha_stage_es_config_tls_prep_parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --ssh-target)
+        if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+          echo "--ssh-target needs a user and host" >&2
+          return 2
+        fi
         REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_TARGET="$2"
         shift 2
         ;;
@@ -161,6 +165,16 @@ remote_alpha_stage_es_config_tls_prep_helper_paths() {
   printf '%s\n' \
     "${REPO_ROOT}/scripts/remote_alpha_prepare_es_config_tls.sh" \
     "${REPO_ROOT}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+}
+
+remote_alpha_stage_es_config_tls_prep_require_helper_scripts() {
+  local wrapper_helper="${REPO_ROOT}/scripts/remote_alpha_prepare_es_config_tls.sh"
+  local internal_helper="${REPO_ROOT}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+
+  if [[ ! -f "${wrapper_helper}" || ! -f "${internal_helper}" ]]; then
+    echo "remote alpha ES config/TLS prep refused: ${REPO_ROOT} does not hold the helper scripts" >&2
+    return 1
+  fi
 }
 
 remote_alpha_stage_es_config_tls_prep_git_commit() {
@@ -554,6 +568,7 @@ remote_alpha_stage_es_config_tls_prep_main() {
   if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SHOW_HELP}" == "true" ]]; then
     return 0
   fi
+  remote_alpha_stage_es_config_tls_prep_require_helper_scripts || return 1
   remote_alpha_stage_es_config_tls_prep_finalize_paths
 
   # An output folder can be used again: an earlier apply's files must not
