@@ -447,12 +447,7 @@ func TestStartRulesAGSAddressStartedAndShutdown(t *testing.T) {
 	if service.Started() {
 		t.Fatal("ags app reports Started after Shutdown")
 	}
-	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			t.Errorf("close post-shutdown connection: %v", closeErr)
-		}
-		t.Fatal("ags listener still accepts after Shutdown")
-	}
+	startRulesAGSRequireStopped(t, addr)
 }
 
 func StartRulesAGSConfigAndNew(t *testing.T, cfg agsconfig.Config) *agsapp.App {
@@ -659,12 +654,7 @@ func TestStartRulesAGSShutdownDrainAndErrors(t *testing.T) {
 		if service.Started() {
 			t.Fatal("ags app reports Started after Shutdown")
 		}
-		if dial, err := net.DialTimeout("tcp", service.Addr(), time.Second); err == nil {
-			if closeErr := dial.Close(); closeErr != nil {
-				t.Error(closeErr)
-			}
-			t.Fatal("ags listener still accepts after Shutdown")
-		}
+		startRulesAGSRequireStopped(t, service.Addr())
 	})
 }
 
@@ -1032,4 +1022,24 @@ func TestStartRulesAGSCommand(t *testing.T) {
 			t.Fatalf("shutdown error after %v, want the configured one-second shutdown timeout", elapsed)
 		}
 	})
+}
+
+// startRulesAGSRequireStopped fails when addr still answers ten seconds
+// after the ags app has closed its listener. A parallel test can fork while the
+// listener is still open; until the new program runs, it keeps a copy of the
+// listening socket, so the port can answer for a moment after Shutdown.
+func startRulesAGSRequireStopped(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			return
+		}
+		_ = conn.Close()
+		if !time.Now().Before(deadline) {
+			t.Fatal("ags listener still accepts after Shutdown")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
