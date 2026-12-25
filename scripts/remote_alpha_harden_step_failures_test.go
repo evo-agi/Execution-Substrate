@@ -725,10 +725,15 @@ func (host *hardeningToolHost) requireOwnershipCheck(t *testing.T, files []harde
 func (host *hardeningToolHost) requireAccount(t *testing.T, user, group string) {
 	t.Helper()
 	summary := readJSONFile(t, host.summary)
-	for name, got := range map[string]map[string]any{
-		"service":                 nestedMap(t, summary, "service"),
-		"ownership_model.account": nestedMap(t, nestedMap(t, summary, "ownership_model"), "account"),
-	} {
+	ownership := nestedMap(t, summary, "ownership_model")
+	shown := map[string]map[string]any{}
+	if host.service == "es" {
+		shown["ownership_model.live_service_posture"] = nestedMap(t, ownership, "live_service_posture")
+	} else {
+		shown["service"] = nestedMap(t, summary, "service")
+		shown["ownership_model.account"] = nestedMap(t, ownership, "account")
+	}
+	for name, got := range shown {
 		if got["user"] != user || got["group"] != group {
 			t.Errorf("%s has the account %v:%v, want %s:%s", name, got["user"], got["group"], user, group)
 		}
@@ -1004,20 +1009,24 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 		}
 		check("the service is not active", "es.service is not active",
 			"HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^ActiveState=.*/ActiveState=failed/'")
+		// The account that systemd gives the service in this test.
+		own := service
+		if service == "es" {
+			own = "root(default)"
+		}
 		for _, account := range []struct {
 			name, change, unreadable string
 			// user and group are what the summary shows, and says is what the tool
 			// prints. The ES preparation names a blocker instead.
 			user, group, says string
 		}{
-			{"the service has another user", "s/^User=.*/User=other/", "", "other", service, "systemd gives %[1]s.service the account other:%[1]s instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
-			{"the service has another group", "s/^Group=.*/Group=other/", "", service, "other", "systemd gives %[1]s.service the account %[1]s:other instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
+			{"the service has another user", "s/^User=.*/User=other/", "", "other", own, "systemd gives %[1]s.service the account other:%[1]s instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
+			{"the service has another group", "s/^Group=.*/Group=other/", "", own, "other", "systemd gives %[1]s.service the account %[1]s:other instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
 			{"the service runs as root", "s/^User=.*/User=/; s/^Group=.*/Group=/", "", "root(default)", "root(default)", "systemd gives %[1]s.service the account root(default):root(default) instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
 			{"the service cannot be read", "", "yes", "", "", "cannot read from systemd which account %s.service has\n"},
 			{"the service's account is not shown", "/^User=/d; /^Group=/d", "", "", "", "cannot read from systemd which account %s.service has\n"},
 		} {
-			// That is how ES runs here.
-			if service == "es" && account.user == "root(default)" {
+			if account.user == own && account.group == own {
 				continue
 			}
 			t.Run(account.name, func(t *testing.T) {
@@ -1030,6 +1039,7 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 						blockers = append([]any{"es.service is not active"}, blockers...)
 					}
 					host.requireFailedChecks(t, output, err, blockers...)
+					host.requireAccount(t, account.user, account.group)
 					return
 				}
 				host.requireFailedChecks(t, output, err)
