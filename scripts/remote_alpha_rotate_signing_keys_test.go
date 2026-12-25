@@ -219,6 +219,8 @@ case "$1" in
       else echo inactive; fi
     done ;;
   show)
+    if [[ "$2" == -p ]]; then echo "$root/etc/systemd/system $root/run/systemd/system"; exit 0; fi
+    if [[ "${4:-}" == Names ]]; then printf 'Names=%%s\nFragmentPath=%%s\nDropInPaths=\n' "$2" "$root/etc/systemd/system/$2"; exit 0; fi
     u=${2%%.service}
     if [[ "${4:-}" == MainPID ]]; then
       if [[ -s "$s/mainpid-seq-$u" ]]; then

@@ -936,7 +936,7 @@ func byPathOwnershipChangeLines(source string) []string {
 // can put a link in the file's place.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
-	"scripts/70_linux_setup.sh":                                       11,
+	"scripts/70_linux_setup.sh":                                       10,
 	"scripts/72_supported_local_setup.sh":                             3,
 	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/client_failures.sh":                             1,

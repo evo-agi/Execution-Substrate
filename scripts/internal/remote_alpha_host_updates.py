@@ -438,20 +438,22 @@ def unit_folders():
     return folders
 
 
-def unit_settings(name, folders):
-    """The folders on the disk that hold settings for a unit. Each has the name
-    of the unit, another name of it (a link), a beginning of one that ends in a
-    dash, or only the kind, and .d at its end. What systemd says of a unit
-    (DropInPaths) is not enough: it leaves out what it has not read yet, and
-    has nothing on a unit that is gone."""
-    links = [(entry, os.path.basename(os.readlink(host(f"{folder}/{entry}")))) for folder in folders for entry in names_in(folder)
+def unit_settings(name, folders, *ends):
+    """The folders on the disk that hold settings for a unit, or with other
+    ends than .d the units that start with it. Each has the name of the unit,
+    another name of it (a link), a beginning of one that ends in a dash, or
+    only the kind, and .d at its end. What systemd says of a unit (DropInPaths)
+    is not enough: it leaves out what it has not read yet, and has nothing on a
+    unit that is gone."""
+    links = [(entry, os.path.basename(os.path.normpath(os.readlink(host(f"{folder}/{entry}"))))) for folder in folders for entry in names_in(folder)
              if os.path.islink(host(f"{folder}/{entry}"))]
     names = [name]
     for known in names:  # it grows: a link can lead to a link
         names += [entry for entry, target in links if target == known and entry not in names]
     kind = name.rpartition(".")[2]
     beginnings = [entry[:dash.end()] + "." + kind for entry in names for dash in re.finditer("-", entry)]
-    return [path for folder in folders for entry in (*names, *beginnings, kind) if os.path.lexists(host(path := f"{folder}/{entry}.d"))]
+    return [path for folder in folders for entry in (*names, *beginnings, kind) for end in ends or ("d",)
+            if os.path.lexists(host(path := f"{folder}/{entry}.{end}"))]
 
 
 def listed(answer):
@@ -498,7 +500,11 @@ def layout_problems():
     systemds = unit_folders()
     yield from unit_problems(systemds)
     files = (*NOMAD_FILES, *window_files(), WINDOW_RECORD, UNFINISHED)
-    within = (NOMAD_DATA_DIR, BACKUPS, *systemds)
+    # An operator can have given the window's units settings of their own.
+    window = (WINDOW + ".service", WINDOW + ".timer")
+    # Each entry in these is another unit, which systemd starts with this one.
+    starts = [folder for name in ("nomad.service", *window) for folder in unit_settings(name, systemds, "wants", "requires", "upholds")]
+    within = (NOMAD_DATA_DIR, BACKUPS, *systemds, *starts)
     folders = dict.fromkeys(folder for path in (*files, NOMAD_CACERT, *(folder + "/." for folder in within)) for folder in above(path))
     for folder in folders:
         if problem := entry_problem(folder, "folder"):
@@ -507,11 +513,15 @@ def layout_problems():
     entries = [*files]
     for folder in (NETWORK_PLUGINS, LIBEXEC):
         entries += below(folder)
-    # An operator can have given the window's units settings of their own.
-    window = (WINDOW + ".service", WINDOW + ".timer")
     for name in window:
         for folder in unit_settings(name, systemds):
             entries += below(folder)
+            # systemctl enable does what this section says. It can give the
+            # unit another name, for which systemd takes settings too, or
+            # enable another unit.
+            for path in below(folder):
+                if os.path.isfile(host(path)) and b"[Install]" in contents_of(path):
+                    yield f"{shown(path)} has the section [Install], and only {name} itself may say how it is enabled; take that section out"
         for path in listed(systemctl("show", name, "-p", "DropInPaths", "--value")):
             if not os.path.lexists(host(path)):
                 yield f"systemd still uses {shown(path)}, which is gone; end that with systemctl daemon-reload"

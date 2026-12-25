@@ -44,10 +44,13 @@ if args[:2] in (["enable", "--now"], ["disable", "--now"]):
     elif flag("enabled"):
         os.unlink(os.path.join(S, "enabled"))
     sys.exit(0)
+if args == ["show", "--property=UnitPath", "--value"]:
+    print(U)
+    sys.exit(0)
 unit = args[1]
 loaded = os.path.exists(os.path.join(U, unit))
 timer = unit.endswith(".timer")
-vals = {"LoadState": "loaded" if loaded else "not-found",
+vals = {"Names": unit, "LoadState": "loaded" if loaded else "not-found",
         "FragmentPath": os.path.join(U, unit) if loaded else "", "DropInPaths": "", "NeedDaemonReload": "no",
         "UnitFileState": "enabled" if (timer and flag("enabled")) else "disabled",
         "ActiveState": "active" if (timer and flag("enabled") and not flag("stopped") and not flag("no-activate")) else "inactive",

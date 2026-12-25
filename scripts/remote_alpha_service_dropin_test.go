@@ -9,6 +9,7 @@ package scripts_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1054,6 +1055,22 @@ func TestRemoteAlphaARSHardeningRefusesWhileAUnitWouldStartARS(t *testing.T) {
 			h.requireRefusal(t, before, output, err, tc.want)
 		})
 	}
+	t.Run("no other program judges what systemd says", func(t *testing.T) {
+		h := newServiceDropinHost(t, helper)
+		for _, name := range []string{"grep", "sed", "tail"} {
+			real, err := exec.LookPath(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\ncase \"$*\" in *Restart*|*ActiveState*|'-n +2') exit 2 ;; esac\nexec " + real + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(h.bin, name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := folderTree(t, filepath.Dir(h.folder))
+		output, err := h.main(t, "SERVICE_DROPIN_TEST_NEEDING=a-active.service always 100ms")
+		h.requireRefusal(t, before, output, err, serviceRestartingRefusal("ars", [][2]string{{"a-active.service", "100ms"}}, func(unit string) string { return unit }))
+	})
 }
 
 // Only ARS keeps files. It writes them as its old account until it ends, so

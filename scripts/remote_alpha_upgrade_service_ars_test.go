@@ -62,7 +62,9 @@ func joined(lists ...[]string) []string {
 //   - daemon-reload reads the drop-ins of ars.service; show gives their
 //     settings as of the last one, and NeedDaemonReload=yes once the drop-ins
 //     on disk differ from those. fail-daemon-reload-once makes one fail.
-//     show leaves out a property that hide-<property> names.
+//     loosen-at-daemon-reload names a path that its group can write then.
+//     show leaves out a property that hide-<property> names. The paths that
+//     show gives are the host root's.
 //   - daemon-reload also reads the drop-ins of ars.service in /run/systemd,
 //     unless ignores-run is there. While the path is there that one says must
 //     not be, ARS is not started, nor is ES, which starts ARS first.
@@ -160,15 +162,17 @@ case "$1" in
     echo "${state:-failed}" ;;
   daemon-reload)
     if [[ -e "$s/fail-daemon-reload-once" ]]; then rm -f "$s/fail-daemon-reload-once"; echo "Failed to reload daemon" >&2; exit 1; fi
+    if [[ -e "$s/loosen-at-daemon-reload" ]]; then chmod g+w "$(cat "$s/loosen-at-daemon-reload")"; fi
     on_disk > "$s/loaded"
     rm -f "$s/loaded-run" "$s/loaded-run-paths"
     for path in "$root/run/systemd/system/ars.service.d/"*.conf; do
       if [[ -e "$path" && ! -e "$s/ignores-run" ]]; then
         cat "$path" >> "$s/loaded-run"
-        printf ' %%s' "${path#"$root"}" >> "$s/loaded-run-paths"
+        printf ' %%s' "$path" >> "$s/loaded-run-paths"
       fi
     done ;;
   show)
+    if [[ "$2" == -p ]]; then echo "$root/etc/systemd/system $root/run/systemd/system"; exit 0; fi
     u=${2%%.service}
     shift 2
     while [[ $# -gt 0 ]]; do
@@ -180,7 +184,9 @@ case "$1" in
         MainPID) echo "MainPID=$(main_pid "$u")" ;;
         ExecStart) echo "ExecStart={ path=/usr/local/lib/execution-substrate/bin/$u ; argv[]=/usr/local/lib/execution-substrate/bin/$u -config /etc/execution-substrate/$u.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
         NeedDaemonReload) if [[ "$(on_disk)" == "$(cat "$s/loaded" 2>/dev/null)" ]]; then echo NeedDaemonReload=no; else echo NeedDaemonReload=yes; fi ;;
-        DropInPaths) echo "DropInPaths=/etc/systemd/system/$u.service.d/10-account.conf$(if [[ "$u" == ars ]]; then cat "$s/loaded-run-paths" 2>/dev/null; fi)" ;;
+        Names) echo "Names=$u.service" ;;
+        FragmentPath) echo "FragmentPath=$root/etc/systemd/system/$u.service" ;;
+        DropInPaths) echo "DropInPaths=$root/etc/systemd/system/$u.service.d/10-account.conf$(if [[ "$u" == ars ]]; then cat "$s/loaded-run-paths" 2>/dev/null; fi)" ;;
         RuntimeDirectory) echo "RuntimeDirectory=$(runtime_dirs)" ;;
         RuntimeDirectoryMode) v=$(setting RuntimeDirectoryMode); echo "RuntimeDirectoryMode=${v:-0755}" ;;
         RuntimeDirectoryPreserve) v=$(setting RuntimeDirectoryPreserve); echo "RuntimeDirectoryPreserve=${v:-no}" ;;
@@ -640,6 +646,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 		"restore /etc/execution-substrate/ars.json: done",
 		"remove /etc/systemd/system/ars.service.d/20-runtime-directory.conf: done",
 		arsReload + ": done",
+		"look at the unit files of ars: done",
 		"restart ars: done",
 	})
 	h.requireCalls(joined(arsApplyCalls, arsRollbackCalls)...)
@@ -1188,6 +1195,7 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 		}
 	}
 	const dropIn, folder = "/" + arsUpgradeDropIn, "/" + arsUpgradeDropInDir
+	const foreign = " is a link, belongs to another account than root, or can be written by others, and systemd runs what "
 	record := func(data string) func(h *agsHost) {
 		return func(h *agsHost) {
 			h.mkdir("run/ars", 0o700)
@@ -1199,7 +1207,7 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		prepare func(h *agsHost)
-		problem string // how the problem starts, or all of it before a $; more than one, each on a line of its own
+		problem string // how the problem starts, or all of it before a $; more than one, each on a line of its own; ROOT is the host's root folder
 	}{
 		{"the drop-in folder is missing", func(h *agsHost) {
 			if err := os.RemoveAll(h.path(arsUpgradeDropInDir)); err != nil {
@@ -1208,20 +1216,20 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 			h.mark("loaded", "")
 		}, folder + ": No such file or directory\ncannot look for files a stopped upgrade left: "},
 		{"the drop-in folder's group can write it", func(h *agsHost) { chmod(h, arsUpgradeDropInDir, 0o775) },
-			"the folder " + folder + " is writable by its group or others (0775)"},
+			"the folder " + folder + " is writable by its group or others (0775)\nROOT" + folder + foreign},
 		{"the drop-in holds something else", func(h *agsHost) { h.dropIn("20-runtime-directory.conf", arsDropInData+"UMask=0022\n") },
 			dropIn + " holds something else than this upgrade writes there: move what it sets to a drop-in of another name"},
 		{"the drop-in's group can write it", func(h *agsHost) {
 			h.dropIn("20-runtime-directory.conf", arsDropInData)
 			chmod(h, arsUpgradeDropIn, 0o664)
-		}, dropIn + " is not a file root:root 0644 with one link"},
+		}, dropIn + " is not a file root:root 0644 with one link\nROOT" + dropIn + foreign},
 		{"the drop-in is a symbolic link", func(h *agsHost) {
 			h.write("etc/elsewhere", []byte(arsDropInData), 0o644)
 			link(h, h.path("etc/elsewhere"), arsUpgradeDropIn)
 			h.loadDropIns()
-		}, dropIn + " is a symbolic link"},
+		}, dropIn + " is a symbolic link\nROOT" + dropIn + foreign},
 		{"the drop-in is a link to nothing", func(h *agsHost) { link(h, "/nowhere", arsUpgradeDropIn) },
-			dropIn + " is a symbolic link\nsystemd has RuntimeDirectory=, RuntimeDirectoryMode=0755, RuntimeDirectoryPreserve=no for ars.service, not "},
+			dropIn + " is a symbolic link\nsystemd has RuntimeDirectory=, RuntimeDirectoryMode=0755, RuntimeDirectoryPreserve=no for ars.service, not \nROOT" + dropIn + foreign},
 		{"systemd has not read the drop-ins on disk", func(h *agsHost) {
 			h.write(arsUpgradeDropInDir+"/30-other.conf", []byte("[Service]\nNice=5\n"), 0o644)
 		}, "ars.service or a drop-in of it changed on disk after systemd loaded it: look at it with `systemctl cat ars.service`, then run systemctl daemon-reload"},
@@ -1298,7 +1306,7 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 			before := h.tree()
 			report, _, code := h.check()
 			problems := problemsOf(report)
-			want := strings.Split(tc.problem, "\n")
+			want := strings.Split(strings.ReplaceAll(tc.problem, "\nROOT/", "\n"+h.path("")+"/"), "\n")
 			same := code == 1 && len(problems) == len(want)
 			for i := range want {
 				whole, isWhole := strings.CutSuffix(want[i], "$")

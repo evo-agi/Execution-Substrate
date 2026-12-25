@@ -1903,7 +1903,7 @@ def foreign_dropin(folder):
     return next((path for path in (os.path.join(folder, name) for name in entries) if foreign(path)), "")
 
 
-def unit_names(names, searched):
+def unit_names(names, searched, kind):
     """The names of the unit, with those that it gets at systemd's next reload,
     and a@.service for a@b.service, whose files it takes too. A link from one
     unit's name to another gives both names to one unit."""
@@ -1918,11 +1918,11 @@ def unit_names(names, searched):
             if os.path.islink(path):
                 links.add((entry, os.path.basename(os.path.normpath(os.readlink(path)))))
     names = list(names)
-    instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
+    instances = {f".{kind}", *(name.partition("@")[2] for name in names if "@" in name)}
     for name in names:
         start, sign, _ = name.partition("@")
         others = {f"{start}@{instance}" for instance in instances if sign}.union(*(pair for pair in links if name in pair))
-        names += sorted(other for other in others.difference(names) if other.endswith(".service"))
+        names += sorted(other for other in others.difference(names) if other.endswith(f".{kind}"))
     return names
 
 
@@ -1930,7 +1930,7 @@ def link_over_another_name(unit, searched):
     """The unit's file when it is a link that does not keep the unit's name on
     the way to its end, or "". An instance can have the template's file."""
     start, sign, _ = unit.partition("@")
-    own = (unit, f"{start}@.service") if sign else (unit,)
+    own = (unit, f"{start}@.{unit.rpartition('.')[2]}") if sign else (unit,)
     first = path = next((path for name in own for path in (f"{folder}/{name}" for folder in searched) if os.path.lexists(path)), "")
     for _ in range(41):
         if not os.path.islink(path):
@@ -1967,7 +1967,7 @@ def more_than_wanted_by(path):
     return ""
 
 
-def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
+def foreign_unit_file(unit, shown, searched, own_folder, own_file, or_remove_it, enables):
     says = dict(line.split("=", 1) for line in shown.split("\n") if "=" in line)
     # systemctl shows a list as words of a shell.
     names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
@@ -1982,23 +1982,25 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
             f"unit instead, and can have done so before; read the file that it leads to, run systemctl disable {unit} while the link is "
             "there, then put the file itself in its place, and run this tool again"
         )
-    names = unit_names(names, searched)
+    kind = unit.rpartition(".")[2]
+    names = unit_names(names, searched, kind)
     # systemd loads a file that is new there with its next reload.
     files = [says["FragmentPath"], *(f"{folder}/{name}" for folder in searched for name in names)]
     # A drop-in for a-.service is one for a-b.service too, and one in service.d
     # for every service; a-b@c.service also has those for a-@c.service.
+    # Timers have the same.
     for name in list(names):
         start, sign, instance = name.partition("@")
         beginnings = [start[: at + 1] for at, letter in enumerate(start) if letter == "-"]
-        names += [f"{beginning}.service" for beginning in beginnings]
+        names += [f"{beginning}.{kind}" for beginning in beginnings]
         names += [f"{beginning}@{instance}" for beginning in beginnings if sign]
-    names.append("service")
+    names.append(kind)
     folders = [own_folder, *map(os.path.dirname, dropins), *(f"{folder}/{name}.d" for folder in searched for name in names)]
     # Each entry in these is another unit, which systemd starts with this one.
-    starts = [f"{folder}/{name}.{kind}" for folder in searched for name in names for kind in ("wants", "requires", "upholds")]
+    starts = [f"{folder}/{name}.{how}" for folder in searched for name in names for how in ("wants", "requires", "upholds")]
     for path in dict.fromkeys((*files, *map(os.path.dirname, folders), *starts)):
         found, link = foreign_on_the_way(path)
-        if not found:
+        if not found or path == own_file:
             continue
         why = f"{shell_word(found)} belongs to another account than root, or can be written by others, and systemd "
         if statmod.S_ISREG(os.lstat(found).st_mode):
@@ -2026,7 +2028,7 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     if enables:
         entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
         for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
-            line = more_than_wanted_by(path)
+            line = "" if path == own_file else more_than_wanted_by(path)
             if line:
                 return (
                     f"{shell_word(path)} says {shell_word(line)} below [Install], and this tool enables {unit} only when nothing but "
@@ -2035,7 +2037,7 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     return ""
 
 
-def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enables=False):
+def unit_file_problem(unit, shown, searched, own_folder="", own_file="", or_remove_it="", enables=False):
     """What is wrong with the files that make up the unit, or "".
 
     systemd runs as root what the unit file and the drop-ins say, and looks for
@@ -2044,7 +2046,8 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enable
 
     shown is what systemctl show prints for Names, FragmentPath and DropInPaths
     of the unit, and searched for the UnitPath of systemd itself. own_folder is
-    where the tool writes its drop-in.
+    where the tool writes its drop-in, and own_file the unit file that it
+    replaces with a new one, so that this one may be anyone's and say anything.
 
     enables says that the tool enables the unit. systemctl enable does what the
     unit's files say below [Install]. Alias= gives the unit another name there,
@@ -2053,7 +2056,7 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enable
     When a link leads to the unit file over another name, systemctl enable can
     enable the unit of that name instead."""
     try:
-        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables)
+        return foreign_unit_file(unit, shown, searched, own_folder, own_file, or_remove_it, enables)
     except OSError as exc:
         return f"cannot look at {shell_word(exc.filename)}: {exc.strerror}"
     except ValueError as exc:
