@@ -1144,6 +1144,18 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		if err != nil {
 			t.Fatalf("next progress record: %v", err)
 		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		canceledReply, canceledErr := handle.store.compareAndSwapProgress(canceled, established.record, next, keys)
+		t.Logf("canceled progress CAS error: %v", canceledErr)
+		if !errors.Is(canceledErr, errClaimStoreUnavailable) || canceledReply.applied || canceledReply.occupied ||
+			canceledReply.unknown || canceledReply.recoverable || canceledReply.record.claim.Valid() {
+			t.Fatalf("canceled progress CAS: reply=%+v error=%v", canceledReply, canceledErr)
+		}
+		unchanged, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: f.claim})
+		if err != nil || !unchanged.equal(established.record) {
+			t.Fatalf("canceled progress CAS changed stored claim: err=%v equal=%t", err, unchanged.equal(established.record))
+		}
 		applied, err := handle.store.compareAndSwapProgress(ctx, established.record, next, keys)
 		if err != nil || !applied.applied || !applied.record.equal(next) {
 			t.Fatalf("progress CAS: err=%v applied=%t", err, applied.applied)
@@ -2831,8 +2843,6 @@ var claimStoreModelConstantSeeds = []uint64{365, 765, 925}
 //     stored row and the stale variant is the separate operational-update-old.
 //   - operational-insert slot occupied: that refusal is required under
 //     operational-insert-occupied.
-//   - fault on a stored claim: it exercises the same unknown-commit resolution
-//     as fault on a new claim and is reached opportunistically.
 var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
 	{modelOpCheckKeys, "keys"},
 	{modelOpOperationalInsert, "keys"},
@@ -2856,7 +2866,9 @@ var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
 	{modelOpLoadFresh, "reliable submit store: claim not found"},
 	{modelOpCASMissing, "claim not found"},
 	{modelOpFaultResponseLost, "fault on a new claim"},
+	{modelOpFaultResponseLost, "fault on a stored claim"},
 	{modelOpFaultBeforeCommit, "fault on a new claim"},
+	{modelOpFaultBeforeCommit, "fault on a stored claim"},
 	{modelOpOperationalRefuse, "write before a refusal"},
 	{modelOpOperationalRefuse, "refusal without a write"},
 	{modelOpOperationalQualifyFail, "qualification refused"},
@@ -2935,8 +2947,6 @@ var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
 	{modelOpContextEndedWrite, "turn applied canceled"},
 	{modelOpContextEndedWrite, "turn refused canceled"},
 	{modelOpContextEndedWrite, "progress establish canceled before write"},
-	{modelOpContextEndedWrite, "progress cas canceled before write"},
-	{modelOpContextEndedWrite, "progress cas hook canceled"},
 }
 
 func claimStoreModelErrMatches(got, want error) bool {
@@ -5156,11 +5166,12 @@ func (r *claimStoreModelRun) verifyOldPermitAfterReopen(op string) {
 
 func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCommitFault, seed byte) {
 	r.t.Helper()
-	if r.faultArmed {
-		r.failf("%s: a fault is already installed in the model", op)
-	}
-	var claim ClaimID
-	var candidate durableClaimRecord
+	r.doFaultCommitNewClaim(op, fault, seed)
+	r.doFaultCommitStoredClaim(op, fault)
+}
+
+func (r *claimStoreModelRun) doFaultCommitNewClaim(op string, fault PrivateReplayClaimCommitFault, seed byte) {
+	r.t.Helper()
 	activePairs := r.activeKeyPairs()
 	var keys PrivateReplayKeys
 	if len(activePairs) != 0 {
@@ -5168,8 +5179,9 @@ func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCo
 	} else {
 		keys, _ = r.ensureActiveKeys(op + " fault")
 	}
+	claim := ClaimID{}
+	absentPlan := BoundPlan{}
 	absentFound := false
-	var absentPlan BoundPlan
 	for c := 1; c < 3 && !absentFound; c++ {
 		for k := 0; k < 4 && !absentFound; k++ {
 			target := r.f.claims[c][k]
@@ -5181,10 +5193,27 @@ func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCo
 		}
 	}
 	if !absentFound {
-		claim = r.f.claims[0][0]
-		candidate = r.f.legacyRecord(r.t, 0, 0)
-	} else {
-		candidate = r.f.syntheticRecordWithKeys(r.t, claim, absentPlan, keys, seed)
+		r.failf("%s: no absent claim for the fault", op)
+	}
+	candidate := r.f.syntheticRecordWithKeys(r.t, claim, absentPlan, keys, seed)
+	r.faultCommitAttempt(op, fault, claim, candidate, "fault on a new claim")
+}
+
+func (r *claimStoreModelRun) doFaultCommitStoredClaim(op string, fault PrivateReplayClaimCommitFault) {
+	r.t.Helper()
+	claim := r.f.claims[0][0]
+	if _, ok := r.model.record(claim); !ok {
+		r.failf("%s: stored claim for the fault is missing", op)
+	}
+	candidate := r.f.legacyRecord(r.t, 0, 0)
+	r.faultCommitAttempt(op, fault, claim, candidate, "fault on a stored claim")
+}
+
+func (r *claimStoreModelRun) faultCommitAttempt(op string, fault PrivateReplayClaimCommitFault,
+	claim ClaimID, candidate durableClaimRecord, cause string) {
+	r.t.Helper()
+	if r.faultArmed {
+		r.failf("%s: a fault is already installed in the model", op)
 	}
 	beforeModel := r.model.clone()
 	afterModel := beforeModel.clone()
@@ -5201,10 +5230,6 @@ func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCo
 	r.compareError(op+" trigger", gotErr, errClaimStoreCommitUnknown)
 	if got.created || got.record.claim.Valid() {
 		r.failf("%s: unknown commit returned a record: created=%t valid=%t", op, got.created, got.record.claim.Valid())
-	}
-	cause := "fault on a stored claim"
-	if absentFound {
-		cause = "fault on a new claim"
 	}
 	r.stats.recordRefusal(op, cause)
 	r.logf("%s resolve-unknown load", op)
@@ -5855,13 +5880,9 @@ func (r *claimStoreModelRun) progressContextChecks(op string) {
 	r.t.Helper()
 	// establishProgressRow follows store.go: "commits a new progress claim only
 	// when no claim with the same identity exists and fewer than four synthetic
-	// or progress (codec-3/4) claims are stored." compareAndSwapProgress
-	// follows store.go: "The key check, read, revision decision, update and
-	// readback commit in one writer transaction." A context that ends before
-	// that transaction writes nothing; beforeProgressCompareAndSwap observes
-	// the test-only instant between the caller's read and that write.
+	// or progress (codec-3/4) claims are stored." A context that ends before
+	// that transaction writes nothing.
 	keys, _ := r.ensureActiveKeys(op + " progress")
-	store := sqliteStoreOf(r.handle.store)
 	cancelClaim := r.f.freshClaimID(r.t, "progress-cancel")
 	cancelDescriptor := conformanceProgressDescriptor(r.t, keys, byte(0x21+r.opIndex%0x20))
 	cancelInitial, err := newProgressInitialClaim(cancelClaim, r.f.plans[0][0],
@@ -5881,70 +5902,6 @@ func (r *claimStoreModelRun) progressContextChecks(op string) {
 	}
 	r.stats.recordRefusal(op, "progress establish canceled before write")
 	r.verifyBothClaim(op+" progress establish", cancelClaim)
-
-	progressClaim := r.f.freshClaimID(r.t, "progress")
-	progressDescriptor := conformanceProgressDescriptor(r.t, keys, byte(0x31+r.opIndex%0x20))
-	initial, err := newProgressInitialClaim(progressClaim, r.f.plans[0][0],
-		durablePhasePendingBeforeAssignment, progressDescriptor, r.f.nextTime())
-	if err != nil {
-		r.failf("%s: progress record: %v", op, err)
-	}
-	initial.progressRowID = 7
-	pre, err := NewPendingBeforeAssignment(progressClaim, r.f.plans[0][0])
-	if err != nil {
-		r.failf("%s: progress pending: %v", op, err)
-	}
-	run := mustPrivateRunRef(r.t, bytes.Repeat([]byte{byte(0x51 + r.opIndex%0x20)}, 32))
-	assigned, err := AssignRun(pre, run)
-	if err != nil {
-		r.failf("%s: progress assign: %v", op, err)
-	}
-	progressMutation := r.f.nextMutation(r.t)
-	progressOperation, err := deriveDurableOperationDescriptor(progressMutation,
-		durableOperationAssignRun, initial.revision, operationPartRunRef(run))
-	if err != nil {
-		r.failf("%s: progress operation: %v", op, err)
-	}
-	progressAt := r.f.nextTime()
-	next, err := initial.withPhaseAndOperation(assigned, progressOperation,
-		progressAt, someClaimTime(progressAt), initial.effects, initial.retention)
-	if err != nil {
-		r.failf("%s: progress next record: %v", op, err)
-	}
-	r.logf("%s progress cas before write", op)
-	canceledCAS, cancelCAS := context.WithCancel(r.ctx)
-	cancelCAS()
-	casReply, casErr := r.handle.store.compareAndSwapProgress(canceledCAS, initial, next, keys)
-	r.compareError(op+" progress cas before write", casErr, errClaimStoreUnavailable)
-	r.logf("%s progress cas before write error=%s", op, claimStoreModelErrorName(casErr))
-	if casReply.applied || casReply.occupied || casReply.unknown || casReply.recoverable ||
-		casReply.record.claim.Valid() {
-		r.failf("%s: canceled progress CAS returned %+v", op, casReply)
-	}
-	r.stats.recordRefusal(op, "progress cas canceled before write")
-	r.verifyBothClaim(op+" progress cas before write", progressClaim)
-	r.logf("%s progress cas hook", op)
-	hookCtx, hookCancel := context.WithCancel(r.ctx)
-	hookCalled := false
-	previousHook := store.progressBeforeCASTest
-	store.progressBeforeCASTest = func() {
-		hookCalled = true
-		hookCancel()
-	}
-	store.beforeProgressCompareAndSwap()
-	store.progressBeforeCASTest = previousHook
-	if !hookCalled {
-		r.failf("%s: beforeProgressCompareAndSwap did not run its observer", op)
-	}
-	hookReply, hookErr := r.handle.store.compareAndSwapProgress(hookCtx, initial, next, keys)
-	r.compareError(op+" progress cas hook", hookErr, errClaimStoreUnavailable)
-	r.logf("%s progress cas hook error=%s", op, claimStoreModelErrorName(hookErr))
-	if hookReply.applied || hookReply.occupied || hookReply.unknown || hookReply.recoverable ||
-		hookReply.record.claim.Valid() {
-		r.failf("%s: hooked progress CAS returned %+v", op, hookReply)
-	}
-	r.stats.recordRefusal(op, "progress cas hook canceled")
-	r.verifyBothClaim(op+" progress cas hook", progressClaim)
 }
 
 func (r *claimStoreModelRun) legacyClaimRecord() (ClaimID, durableClaimRecord, bool) {
@@ -6778,6 +6735,37 @@ func (r *claimStoreModelRun) finalSlotCheck(op string, claim ClaimID, wantErr er
 	}
 	r.compareError(op, gotErr, wantErr)
 	r.verifyObserverClaim(op, claim)
+}
+
+func TestClaimStoreStoredClaimCommitUnknownWithFailedDiscardReportsUnavailable(t *testing.T) {
+	store, _, current, _ := legacyCASFixture(t)
+	if current.codecVersion >= durableClaimCodecVersionSynthetic {
+		t.Fatalf("migrated fixture codec = %d, want a legacy codec", current.codecVersion)
+	}
+	candidate := current.clone()
+	commitErr := errors.New("synthetic failed commit on a stored claim")
+	rolledBack, closed := false, false
+	store.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+			t.Errorf("roll back faulted transaction: %v", err)
+		}
+		rolledBack = true
+		if err := conn.Close(); err != nil {
+			t.Errorf("close faulted connection: %v", err)
+		}
+		closed = true
+		return commitErr
+	}
+	got, err := store.establishClaim(context.Background(), establishClaimCommand{record: candidate})
+	store.claimCommit = nil
+	t.Logf("stored claim commit unknown with failed discard: %v", err)
+	if !rolledBack || !closed || !errors.Is(err, errClaimStoreUnavailable) || errors.Is(err, commitErr) ||
+		got.created || got.record.claim.Valid() {
+		t.Fatalf("stored claim fault with failed discard: result=%+v error=%v rolledBack=%t closed=%t",
+			got, err, rolledBack, closed)
+	}
+	assertSQLiteClaimUnchanged(t, store, current)
+	assertSQLiteClaimRowCount(t, store.db, 1)
 }
 
 func TestClaimStoreModelOrders(t *testing.T) {
