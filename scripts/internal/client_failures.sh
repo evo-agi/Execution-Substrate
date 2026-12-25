@@ -780,13 +780,18 @@ client_run_request_run() {
   fi
   local client_request_status_file="${CLIENT_TEMPORARY_FOLDER}/status-path"
   local client_request_status_template="${CLIENT_TEMPORARY_FOLDER}/client-run-request-status.$$.XXXXXXXXXX"
+  local client_curl_is_function="false"
+  if [[ "$(client_subshell_prepare; type -t curl 2>/dev/null)" == "function" ]]; then
+    client_curl_is_function="true"
+  fi
   # The status path comes back through a file, not "$(...)": bash 5.2 can end
   # a script with a syntax error and exit code 2 when a signal trap runs while
   # a command substitution is parsed. No command substitution runs while this
   # trap is set.
   trap 'client_request_hup="true"' HUP
+  trap 'trap - INT; kill -INT "$$"' INT
   if ! { mktemp "${client_request_status_template}" > "${client_request_status_file}"; } 2>/dev/null; then
-    client_default_signals HUP
+    client_default_signals INT HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
     fi
@@ -797,7 +802,7 @@ client_run_request_run() {
     return "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
   fi
   IFS= read -r client_request_status_path < "${client_request_status_file}" || client_request_status_path=""
-  client_default_signals HUP
+  client_default_signals INT HUP
   if [[ "${client_request_hup}" == "true" ]]; then
     kill -HUP "$$"
   fi
@@ -805,10 +810,6 @@ client_run_request_run() {
   exec 4<"${client_request_status_path}"
   rm -f "${client_request_status_path}" "${client_request_status_file}"
   local client_request_pid_file="${CLIENT_TEMPORARY_FOLDER}/request.pid"
-  local client_curl_is_function="false"
-  if [[ "$(client_subshell_prepare; type -t curl 2>/dev/null)" == "function" ]]; then
-    client_curl_is_function="true"
-  fi
   trap 'trap - INT; kill -INT "$$"' INT
   # No trap for these two while curl runs: bash would wait for curl to end
   # before it runs one.

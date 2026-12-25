@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -24,6 +25,48 @@ if any("client-run-request-status" in arg for arg in sys.argv[1:]):
         time.sleep(0.02)
     if not os.path.exists(release):
         sys.exit(1)
+real = os.environ["STUB_REAL_MKTEMP"]
+os.execv(real, [real] + sys.argv[1:])
+`
+
+const signalIgnoringStatusMktempStandIn = `#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+import time
+
+args = sys.argv[1:]
+if any("client-run-request-status" in arg for arg in args):
+    marker = os.environ["STUB_MKTEMP_WAIT_MARKER"]
+    skip = int(os.environ.get("STUB_MKTEMP_SKIP", "0"))
+    count_path = marker + ".count"
+    seen = 0
+    if os.path.exists(count_path):
+        with open(count_path, encoding="utf-8") as handle:
+            seen = int(handle.read().strip() or "0")
+    if seen < skip:
+        with open(count_path, "w", encoding="utf-8") as handle:
+            handle.write(str(seen + 1))
+    else:
+        real = os.environ["STUB_REAL_MKTEMP"]
+        result = subprocess.run([real] + args, capture_output=True, text=True)
+        if result.returncode != 0:
+            sys.exit(result.returncode)
+        sys.stdout.write(result.stdout)
+        sys.stdout.flush()
+        got_signal = [False]
+        def on_signal(signum, frame):
+            got_signal[0] = True
+        signal.signal(signal.SIGINT, on_signal)
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write("waiting\n")
+        deadline = time.monotonic() + 50
+        while not got_signal[0] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not got_signal[0]:
+            sys.exit(1)
+        sys.exit(0)
 real = os.environ["STUB_REAL_MKTEMP"]
 os.execv(real, [real] + sys.argv[1:])
 `
@@ -157,6 +200,135 @@ func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtMktemp(t *testing.
 			status, ok := exitErr.Sys().(syscall.WaitStatus)
 			if !ok || !status.Signaled() || status.Signal() != syscall.SIGTERM {
 				t.Fatalf("%s ended with %v, want termination by SIGTERM:\n%s", tc.script, status, readTestFile(t, outputPath))
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+// A SIGINT that arrives while the status mktemp runs must end the script by
+// SIGINT even when mktemp ignores the signal and ends with 0, and must not
+// send the submit request or leave a file behind.
+func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		script    string
+		args      func(t *testing.T, ws clientStubWorkspace) []string
+		extra     func(t *testing.T, ws clientStubWorkspace) map[string]string
+		skip      string
+		wantCalls string
+	}{
+		{
+			name:   "submit",
+			script: "scripts/40_submit.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			},
+		},
+		{
+			name:   "execute_loop",
+			script: "scripts/60_execute_loop.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""}
+			},
+			skip:      "1",
+			wantCalls: "POST /v1/executions:prepare",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			realMktemp, err := exec.LookPath("mktemp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(signalIgnoringStatusMktempStandIn), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			marker := filepath.Join(ws.dir, "mktemp-waiting")
+			outputPath := filepath.Join(ws.dir, "helper-output.txt")
+			outputFile, err := os.Create(outputPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer outputFile.Close()
+			extra := map[string]string{
+				"STUB_MKTEMP_WAIT_MARKER": marker,
+				"STUB_REAL_MKTEMP":        realMktemp,
+			}
+			if tc.skip != "" {
+				extra["STUB_MKTEMP_SKIP"] = tc.skip
+			}
+			for name, value := range tc.extra(t, ws) {
+				extra[name] = value
+			}
+			args := []string(nil)
+			if tc.args != nil {
+				args = tc.args(t, ws)
+			}
+			cmd := exec.Command("bash", append([]string{repoPath(tc.script)}, args...)...)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(extra)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Stdout = outputFile
+			cmd.Stderr = outputFile
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pgid := cmd.Process.Pid
+			defer func() {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}()
+			done := make(chan error, 1)
+			go func() {
+				done <- cmd.Wait()
+			}()
+			const limit = 60 * time.Second
+			deadline := time.Now().Add(limit)
+			for {
+				if _, err := os.Stat(marker); err == nil {
+					break
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				select {
+				case err := <-done:
+					t.Fatalf("%s ended before status mktemp waited: %v\n%s", tc.script, err, readTestFile(t, outputPath))
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s did not reach status mktemp within %s", tc.script, limit)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if err := syscall.Kill(-pgid, syscall.SIGINT); err != nil {
+				t.Fatal(err)
+			}
+			var waitErr error
+			timer := time.NewTimer(limit)
+			select {
+			case waitErr = <-done:
+				timer.Stop()
+			case <-timer.C:
+				t.Fatalf("%s did not end within %s after SIGINT", tc.script, limit)
+			}
+			exitErr, ok := waitErr.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("%s ended without a signal: %v", tc.script, waitErr)
+			}
+			status, ok := exitErr.Sys().(syscall.WaitStatus)
+			if !ok || !status.Signaled() || status.Signal() != syscall.SIGINT {
+				t.Fatalf("%s ended with %v, want termination by SIGINT:\n%s", tc.script, status, readTestFile(t, outputPath))
+			}
+			calls := readStubCurlCalls(t, ws.log)
+			if got := strings.Join(stubCallPaths(calls), "\n"); got != tc.wantCalls {
+				t.Fatalf("%s requests\n  %s\nwant\n  %s\n%s", tc.script, got, tc.wantCalls, readTestFile(t, outputPath))
 			}
 			wantNoLeftoverTempFiles(t, ws.dir)
 		})

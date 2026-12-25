@@ -758,7 +758,7 @@ func TestSubmitSignalAfterAcceptedAlwaysEndsWithRunIDAndFollowUp(t *testing.T) {
 		prefix string
 		skip   int
 	}{
-		{"signal_trap", "trap 'trap - INT", 1},
+		{"signal_trap", "trap 'trap - INT", 2},
 		{"accepted_run_id", `ACCEPTED_RUN_ID="${run_id}"`, 0},
 		{"submit_in_flight_false", `SUBMIT_IN_FLIGHT="false"`, 1},
 		{"accepted_line", `write_stdout_line "submit: accepted"`, 0},
