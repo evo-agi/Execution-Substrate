@@ -186,17 +186,29 @@ func look(path string) (fs.FileInfo, uint64, error) {
 	return info, stat.Mnt_id, nil
 }
 
-const mountTable = "/proc/self/mountinfo"
+const (
+	mountTable = "/proc/self/mountinfo"
+	// The most that is read of it, as in es/admission.
+	mountTableLimit = 8 << 20
+)
 
 // These are variables for the tests.
 var (
 	statx         = unix.Statx
 	lstat         = func(path string) (fs.FileInfo, error) { return os.Lstat(path) }
-	readTableFile = func() ([]byte, error) { return os.ReadFile(mountTable) }
+	tablePath     = mountTable
+	readTableFile = func() ([]byte, error) {
+		file, err := os.Open(tablePath)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		return mountinfo.ReadTable(file, mountTableLimit)
+	}
 )
 
-// readMountTable leaves out a record it cannot read, such as that of a mount
-// whose source was removed. recordsOf refuses when it needs that record.
+// readMountTable leaves out the record of a mount whose source was removed, and
+// one that it cannot read. recordsOf refuses when it needs one of them.
 func readMountTable() ([]mountinfo.Record, error) {
 	content, err := readTableFile()
 	if err != nil {
@@ -204,7 +216,7 @@ func readMountTable() ([]mountinfo.Record, error) {
 	}
 	var table []mountinfo.Record
 	for _, line := range strings.Split(string(content), "\n") {
-		if record, err := mountinfo.ParseRecord(line); err == nil {
+		if record, err := mountinfo.ParseRecord(line); err == nil && record.Root != "" {
 			table = append(table, record)
 		}
 	}

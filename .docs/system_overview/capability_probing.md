@@ -299,8 +299,9 @@ namespace-object root of the form `<kind>:[<canonical decimal inode>]`, with
 `time`. The decimal text is envelope validation, not numeric authority, and
 shares the existing record budget rather than receiving an arbitrary integer
 width. The child-view operation names are unsupported as roots because the
-kernel renders their canonical `pid` or `time` namespace operation. Unknown or
-malformed non-path roots reject. Every accepted opaque record remains in
+kernel renders their canonical `pid` or `time` namespace operation. A root that
+begins with `/` but is no clean path, such as that of a removed bind source, is
+opaque too. Unknown or malformed non-path roots reject. Every accepted opaque record remains in
 snapshot count, ID/parent/cycle, stacking, and descendant-mount validation.
 Only canonical pathname roots are proof-eligible: selection of an opaque record
 fails before device shortcuts, path joining/cleaning, or any governed effect.

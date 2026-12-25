@@ -226,7 +226,7 @@ class Table:
         return self
     def __exit__(self, *_):
         pass
-    def read(self):
+    def read(self, size=-1):
         with real_file(check["MOUNT_TABLE"], encoding="utf-8", errors="surrogateescape") as table:
             content = table.read()
         look()

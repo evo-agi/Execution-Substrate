@@ -83,7 +83,7 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 	)
 	assertContainsAll(t, "boundaries.md", compactText(mustRead(t, ".docs/system_overview/boundaries.md")),
 		"| `internal/pathtrust` | Cross-cutting startup check for ARS, AGS, EGS, and ES: refuses a secret, trust anchor, state folder or program that someone other than root or the service's user could replace through a folder above it (`configuration.md`, \"Paths a service trusts\") | The rule only; each service's `config` package lists its own paths, and the launchers apply the same rule on the host with `scripts/internal/service_paths_host_check.py`, which `internal/pathtrust` tests against the services |",
-		"| `internal/mountinfo` | Cross-cutting reader of the records of Linux's table of mounts, for `internal/pathtrust` and for the proof in `es/admission` that ES's execution roots do not overlap | Support layer only; it parses one record and decides nothing |",
+		"| `internal/mountinfo` | Cross-cutting reader of the records of Linux's table of mounts, for `internal/pathtrust` and for the proof in `es/admission` that ES's execution roots do not overlap | Support layer only; it reads the table up to a limit, parses one record, and decides nothing |",
 	)
 	assertContainsAll(t, "implementation.md", compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"The parser of one record, `internal/mountinfo`, accepts unknown bounded optional fields, parents outside the visible root, and one unique `/` top self-parent.",

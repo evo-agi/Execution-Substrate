@@ -1214,6 +1214,7 @@ opaque records retained through limits, ID/parent/cycle integrity, stacking,
 and descendant classification; selection of one refuses before device
 shortcuts, coordinate construction, or effects. Malformed labels, child-view
 aliases, unsupported kinds, and other non-path classes remain negative cases.
+A root that begins with `/` but is no clean path is an opaque record as well.
 No fixture may drop an opaque record or rewrite its label as a path.
 
 The path-taking `claimStagingCustody` wrapper is test-only. Its exact direct

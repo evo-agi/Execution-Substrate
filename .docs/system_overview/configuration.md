@@ -119,6 +119,8 @@ can write.
   shows the owners and modes that the user who runs it chooses, so that user
   must be root or the service's user, also when the FUSE file system lies over
   the source of a bind mount and hides it.
+- A table of mounts of more than 8 MiB is refused. The refusal shows its longest
+  record, so that the operator finds that mount and unmounts it.
 - In a container a service sees only what is bound into it, below folders that
   Docker makes, and neither the host's mounts nor a link in the host's path,
   which Docker follows before the service starts. So `scripts/02_start_ars.sh`
@@ -785,7 +787,9 @@ turns into `operator/local`.
     rejects same-FSID distinct presentations as unprovable
   - Linux keeps complete valid `nsfs` namespace-object records in the bounded
     mount snapshot but classifies their source-grounded `kind:[decimal-inode]`
-    roots as opaque, never as pathname coordinates; only canonical pathname
+    roots as opaque, never as pathname coordinates; a root that begins with `/`
+    but is no clean path, such as that of a removed bind source, is opaque too;
+    only canonical pathname
     roots are coordinate-eligible, and a descriptor-selected opaque root fails
     before effects rather than using its mountpoint or configured spelling
   - supported opaque namespace kinds are exactly `mnt`, `net`, `uts`, `ipc`,

@@ -52,6 +52,7 @@ STATE_GUIDE = '.docs/system_overview/configuration.md, "state"'
 UID = re.compile(r"[0-9]{1,10}\Z", re.ASCII)
 SERVICES = ("ars", "egs", "ags", "es")
 MOUNT_TABLE = "/proc/self/mountinfo"
+MOUNT_TABLE_LIMIT = 8 << 20  # the most that is read of it, as in internal/pathtrust
 FUSE = re.compile(r"fuse|fuseblk|fuse\..*", re.ASCII)
 FUSE_USER = re.compile(r"(?:^|,)user_id=([0-9]{1,10})(?=,|$)", re.ASCII)
 FOLDERS = {
@@ -275,18 +276,40 @@ def unescape(value: str) -> str:
     return re.sub(r"\\(040|011|012|134)", lambda found: chr(int(found[1], 8)), value)
 
 
+def read_mount_table() -> str:
+    """The whole table, as ReadTable of internal/mountinfo returns it.
+
+    A path in it can be of any length, so a table that is longer than the limit
+    is refused. The refusal shows the longest record, so that an operator finds
+    that mount.
+    """
+    # The kernel writes a carriage return in a name as it is. Without newline,
+    # Python would end a line there too.
+    with open(MOUNT_TABLE, encoding="utf-8", errors="surrogateescape", newline="\n") as table:
+        content = table.read(MOUNT_TABLE_LIMIT + 1)
+        if len(content) <= MOUNT_TABLE_LIMIT:
+            return content
+        # The record that the limit cuts can go on for far longer than that.
+        *whole, first = content.split("\n")
+        length, last, part = len(first), first, first
+        while part and not part.endswith("\n"):
+            part = table.readline(1 << 16)
+            length, last = length + len(part.rstrip("\n")), last[-200:] + part.rstrip("\n")
+    longest = max(whole, key=len, default="")
+    if len(longest) >= length:
+        length, first, last = len(longest), longest, longest
+    shown = repr(first) if length <= 200 else f"{first[:200]!r} ... {last[-200:]!r} ({length} characters)"
+    raise OSError(f"the table of mounts is longer than {MOUNT_TABLE_LIMIT} characters: unmount what its longest record names, {shown}")
+
+
 def mount_table() -> list[Mount]:
     """The mounts whose record can be read.
 
     A mount whose source was removed has no path there, only one that ends in
     "//deleted". records_of refuses when it needs a record left out here.
     """
-    # The kernel writes a carriage return in a name as it is. Without newline,
-    # Python would end a line there too.
-    with open(MOUNT_TABLE, encoding="utf-8", errors="surrogateescape", newline="\n") as table:
-        lines = table.read().split("\n")
     mounts = []
-    for line in lines:
+    for line in read_mount_table().split("\n"):
         try:
             mount = Mount(line)
         except (ValueError, IndexError):
