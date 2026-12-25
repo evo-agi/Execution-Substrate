@@ -1086,108 +1086,23 @@ PY
 # The Python of check_workload_zone_vault_blob (see the note at the top of
 # this file).
 workload_zone_vault_blob_summary() {
-  python3 -I - <<'PY' "$@"
+  local address_helper
+  address_helper="$(dirname "${BASH_SOURCE[0]}")/workload_zone_vault_address.py"
+  python3 -I - "${address_helper}" "$@" <<'PY'
+import importlib.util
 import json
 import pathlib
 import ssl
 import sys
-from urllib.parse import unquote
 
+address_helper = pathlib.Path(sys.argv[1])
+address_spec = importlib.util.spec_from_file_location("workload_zone_vault_address", address_helper)
+address_module = importlib.util.module_from_spec(address_spec)
+address_spec.loader.exec_module(address_module)
+validate_address = address_module.validate_workload_zone_vault_address
+trim_go_space = address_module.trim_go_space
 
-def vault_address_has_valid_percent_escapes(path):
-    index = 0
-    hex_digits = "0123456789abcdefABCDEF"
-    while index < len(path):
-        if path[index] != "%":
-            index += 1
-            continue
-        if index + 2 >= len(path):
-            return False
-        if path[index + 1] not in hex_digits or path[index + 2] not in hex_digits:
-            return False
-        index += 3
-    return True
-
-
-def validate_vault_address(address):
-    generic = "workload-zone vault address must be a valid absolute https URL"
-    port_error = "workload-zone vault address port must be a number from 1 to 65535, or leave the port out"
-    if address == "":
-        return "workload-zone vault address is required"
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in address):
-        return generic
-    colon = address.find(":")
-    if colon <= 0:
-        return generic
-    scheme = address[:colon]
-    if scheme.lower() != "https":
-        return generic
-    rest = address[colon + 1:]
-    if not rest.startswith("//"):
-        return generic
-    rest = rest[2:]
-    authority_end = len(rest)
-    for delimiter in "/?#":
-        position = rest.find(delimiter)
-        if position >= 0 and position < authority_end:
-            authority_end = position
-    authority = rest[:authority_end]
-    after_authority = rest[authority_end:]
-    _, at, hostport = authority.rpartition("@")
-    has_user = at != ""
-    if hostport == "":
-        return generic
-    if any(ch.isspace() for ch in hostport):
-        return generic
-    port_present = False
-    port = ""
-    if hostport.startswith("["):
-        close = hostport.find("]")
-        if close <= 1:
-            return generic
-        hostname = hostport[1:close]
-        remainder = hostport[close + 1:]
-        if remainder != "":
-            if not remainder.startswith(":"):
-                return port_error
-            port_present = True
-            port = remainder[1:]
-            if port != "" and not (port.isascii() and port.isdigit()):
-                return port_error
-    elif ":" in hostport:
-        hostname, port = hostport.split(":", 1)
-        port_present = True
-        if port != "" and not (port.isascii() and port.isdigit()):
-            return port_error
-    else:
-        hostname = hostport
-    if hostname == "":
-        return "workload-zone vault address must include a host name, such as https://vault.example:8200"
-    if "<" in hostname or ">" in hostname:
-        return "workload-zone vault address must have the real host name in place of <...>"
-    if has_user:
-        return "workload-zone vault address must not include a user name or password; write https://vault.example:8200"
-    if port_present:
-        if port == "" or (len(port) > 1 and port[0] == "0"):
-            return port_error
-        if len(port) > 5 or (len(port) == 5 and port > "65535") or port == "0":
-            return port_error
-    before_fragment = address.split("#", 1)[0]
-    if "?" in before_fragment:
-        return "workload-zone vault address must not include a query; write https://vault.example:8200"
-    if "#" in address:
-        return "workload-zone vault address must not include a fragment; write https://vault.example:8200"
-    path = ""
-    if after_authority.startswith("/"):
-        path = after_authority
-    if not vault_address_has_valid_percent_escapes(path):
-        return generic
-    decoded_path = unquote(path)
-    if decoded_path.endswith("/v1") or decoded_path.endswith("/v1/"):
-        return "workload-zone vault address must not end in /v1 or /v1/; leave /v1 out"
-    return ""
-
-raw = pathlib.Path(sys.argv[1]).read_bytes()
+raw = pathlib.Path(sys.argv[2]).read_bytes()
 try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
@@ -1207,28 +1122,24 @@ if not isinstance(vault, dict):
     raise SystemExit(1)
 
 raw_address = vault.get("address")
-if raw_address is None:
-    address = ""
-elif isinstance(raw_address, str):
-    address = raw_address.strip()
-else:
+if raw_address is not None and not isinstance(raw_address, str):
     print("workload-zone vault address must be a valid absolute https URL", file=sys.stderr)
     raise SystemExit(1)
-address_error = validate_vault_address(address)
+address_error = validate_address("" if raw_address is None else raw_address)
 if address_error:
     print(address_error, file=sys.stderr)
     raise SystemExit(1)
 
 for field in ("auth_mount", "auth_role", "jwt_audience"):
-    value = (vault.get(field) or "").strip()
-    if not value:
+    field_value = vault.get(field)
+    if not isinstance(field_value, str) or trim_go_space(field_value) == "":
         print(f"workload-zone vault blob is missing vault_config.{field}", file=sys.stderr)
         raise SystemExit(1)
 
 ca_bundle = vault.get("ca_bundle_pem")
 ca_state = "absent"
 if ca_bundle is not None:
-    if not isinstance(ca_bundle, str) or not ca_bundle.strip():
+    if not isinstance(ca_bundle, str) or trim_go_space(ca_bundle) == "":
         print("workload-zone vault blob has invalid vault_config.ca_bundle_pem", file=sys.stderr)
         raise SystemExit(1)
     try:
@@ -1238,7 +1149,7 @@ if ca_bundle is not None:
         raise SystemExit(1)
     ca_state = "present"
 
-print(f"workload-zone vault blob: digest={sys.argv[2]} vault_ca_bundle={ca_state} ready=true")
+print(f"workload-zone vault blob: digest={sys.argv[3]} vault_ca_bundle={ca_state} ready=true")
 PY
 }
 

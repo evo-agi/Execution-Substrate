@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -115,6 +116,18 @@ func validateWorkloadZoneVaultAddress(address string) error {
 	}
 	if strings.ContainsAny(hostname, "<>") {
 		return fmt.Errorf("workload-zone vault address must have the real host name in place of <...>")
+	}
+	if strings.HasPrefix(parsed.Host, "[") {
+		addr, err := netip.ParseAddr(hostname)
+		if err != nil || !addr.Is6() || addr.Zone() != "" || strings.Contains(hostname, "%") {
+			return fmt.Errorf("workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets")
+		}
+	} else {
+		for _, r := range hostname {
+			if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+				return fmt.Errorf("workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets")
+			}
+		}
 	}
 	if parsed.User != nil {
 		return fmt.Errorf("workload-zone vault address must not include a user name or password; write https://vault.example:8200")

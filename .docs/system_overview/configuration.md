@@ -200,11 +200,14 @@ There is no ACS hop in the runtime-config path.
 - `runtime_config.workload_zone_vault_config_ref.digest` must contain the digest of the named workload-zone Vault config blob
 - the current workload-zone Vault blob must satisfy `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`
 - `vault_config.address` in the current workload-zone Vault blob must be an
-  absolute `https://` URL with a real host name in place of any `<...>`
-  placeholder and without a user name, password, query or fragment; a port,
-  when present, must be a number from 1 to 65535. A path prefix stays valid
-  because workload callers keep it before their `/v1/` API path, but the path
-  must not end in `/v1` or `/v1/`, since workloads add their own `/v1/` behind it
+  absolute `https://` URL whose host name is either a name made only of ASCII
+  letters, digits, `.`, `-` and `_`, or an IPv6 address in brackets, without a
+  zone (`%`); a `<...>` placeholder is refused, and the address has no user
+  name, password, query or fragment. A port, when present, must be a number
+  from 1 to 65535. A path prefix stays valid because workload callers keep it
+  before their `/v1/` API path, but the path must not end in `/v1` or `/v1/`,
+  since workloads add their own `/v1/` behind it. This host rule makes ES
+  stricter than `url.Parse`, which is intended
 - the required typed runtime-config reference must be configured and validated
   before ES serves governed execution traffic; this is a reference-availability
   startup guarantee, not a startup blob-fetch guarantee

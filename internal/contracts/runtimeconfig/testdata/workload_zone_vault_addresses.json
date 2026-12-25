@@ -168,35 +168,46 @@
     "address": "https://<vault-host:8200",
     "valid": false,
     "error": "workload-zone vault address must have the real host name in place of <...>",
-    "not_printed": ["<vault-host"]
+    "not_printed": [
+      "<vault-host"
+    ]
   },
   {
     "name": "host name with greater-than placeholder",
     "address": "https://vault-host>:8200",
     "valid": false,
     "error": "workload-zone vault address must have the real host name in place of <...>",
-    "not_printed": ["vault-host>"]
+    "not_printed": [
+      "vault-host>"
+    ]
   },
   {
     "name": "host name with <...> placeholder",
     "address": "https://<vault-host>:8200",
     "valid": false,
     "error": "workload-zone vault address must have the real host name in place of <...>",
-    "not_printed": ["<vault-host>"]
+    "not_printed": [
+      "<vault-host>"
+    ]
   },
   {
     "name": "user name",
     "address": "https://alice@vault.example:8200",
     "valid": false,
     "error": "workload-zone vault address must not include a user name or password; write https://vault.example:8200",
-    "not_printed": ["alice"]
+    "not_printed": [
+      "alice"
+    ]
   },
   {
     "name": "user name and password",
     "address": "https://alice:secret-password@vault.example:8200",
     "valid": false,
     "error": "workload-zone vault address must not include a user name or password; write https://vault.example:8200",
-    "not_printed": ["alice", "secret-password"]
+    "not_printed": [
+      "alice",
+      "secret-password"
+    ]
   },
   {
     "name": "empty user name",
@@ -357,6 +368,314 @@
   {
     "name": "invalid path percent escape",
     "address": "https://vault.example:8200/%zz",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a bad percent escape",
+    "address": "https://v%zz:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a bad percent escape without port",
+    "address": "https://v%zz",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a percent-encoded space",
+    "address": "https://v%20x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a percent-encoded space without port",
+    "address": "https://v%20x",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a percent-encoded letter",
+    "address": "https://v%41x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a percent-encoded letter without port",
+    "address": "https://v%41x",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a percent-encoded placeholder",
+    "address": "https://v%3Cx:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a percent-encoded placeholder without port",
+    "address": "https://v%3Cx",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with an opening bracket inside it",
+    "address": "https://v[x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with an opening bracket inside it without port",
+    "address": "https://v[x",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a closing bracket inside it",
+    "address": "https://v]x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "host with a closing bracket inside it without port",
+    "address": "https://v]x",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "host with braces",
+    "address": "https://v{x}:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with braces without port",
+    "address": "https://v{x}",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a vertical bar",
+    "address": "https://v|x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a vertical bar without port",
+    "address": "https://v|x",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a caret",
+    "address": "https://v^ex:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a caret without port",
+    "address": "https://v^ex",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a backtick",
+    "address": "https://v`x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a backtick without port",
+    "address": "https://v`x",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a backslash",
+    "address": "https://v\\ex:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a backslash without port",
+    "address": "https://v\\ex",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host with a double quote",
+    "address": "https://v\"ex:8200",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "host with a double quote without port",
+    "address": "https://v\"ex",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "bracketed host that is not an IPv6 address",
+    "address": "https://[v1.x]:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "bracketed host that is not an IPv6 address without port",
+    "address": "https://[v1.x]",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "bracketed IPv6 address with a bad zone escape",
+    "address": "https://[::1%eth0]:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "bracketed IPv6 address with a bad zone escape without port",
+    "address": "https://[::1%eth0]",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "bracketed IPv6 address with an empty zone",
+    "address": "https://[fe80::1%25]:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "bracketed IPv6 address with an empty zone without port",
+    "address": "https://[fe80::1%25]",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "host name with no-break space",
+    "address": "https://v x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "host name with no-break space without port",
+    "address": "https://v x",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "host name with line separator",
+    "address": "https://v x:8200",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "host name with line separator without port",
+    "address": "https://v x",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "bracketed IPv6 address with a zone and a closing bracket in the address",
+    "address": "https://[::1%25eth0]:8200]",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "bracketed IPv6 address with a zone",
+    "address": "https://[::1%25eth0]",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "bracketed IPv6 address with a non-empty zone",
+    "address": "https://[::1%25eth0]:8200",
+    "valid": false,
+    "error": "workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets"
+  },
+  {
+    "name": "bracketed IPv4-mapped IPv6 address",
+    "address": "https://[::ffff:192.0.2.1]",
+    "valid": true
+  },
+  {
+    "name": "bracketed IPv6 address with leading zeros in a group",
+    "address": "https://[::0001]",
+    "valid": true
+  },
+  {
+    "name": "bracketed IPv4-mapped IPv6 address with leading zeros in an octet",
+    "address": "https://[::ffff:192.0.02.1]",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "bracketed IPv4-mapped IPv6 address with expanded groups",
+    "address": "https://[0:0:0:0:0:ffff:192.0.2.1]",
+    "valid": true
+  },
+  {
+    "name": "bracketed IPv4 address",
+    "address": "https://[192.0.2.1]",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "trailing U+001C",
+    "address": "https://vault.example:8200\u001c",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "leading U+001C",
+    "address": "\u001chttps://vault.example:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "trailing U+001D",
+    "address": "https://vault.example:8200\u001d",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "leading U+001D",
+    "address": "\u001dhttps://vault.example:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "trailing U+001E",
+    "address": "https://vault.example:8200\u001e",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "leading U+001E",
+    "address": "\u001ehttps://vault.example:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "trailing U+001F",
+    "address": "https://vault.example:8200\u001f",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "leading U+001F",
+    "address": "\u001fhttps://vault.example:8200",
+    "valid": false,
+    "error": "workload-zone vault address must be a valid absolute https URL"
+  },
+  {
+    "name": "surrounding Go TrimSpace characters",
+    "address": "　https://vault.example:8200 ",
+    "valid": true
+  },
+  {
+    "name": "surrounding zero-width space",
+    "address": "​https://vault.example:8200​",
     "valid": false,
     "error": "workload-zone vault address must be a valid absolute https URL"
   }
