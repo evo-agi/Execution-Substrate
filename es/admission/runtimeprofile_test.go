@@ -13,6 +13,15 @@ import (
 // does not know.
 const retiredControlPlaneNormalShellProfile = "control-plane-normal-shell/v1"
 
+// TestResolveExecutionRuntimeProfileTrimsTheConfiguredImage: the image comes
+// from execution.base_image, without white space around it.
+func TestResolveExecutionRuntimeProfileTrimsTheConfiguredImage(t *testing.T) {
+	profile, err := resolveExecutionRuntimeProfile(esconfig.ExecutionConfig{BaseImage: "  alpine:3.20\n"}, PrepareRequest{})
+	if err != nil || profile != (executionRuntimeProfile{name: runtimeProfileDefaultStaticScript, image: "alpine:3.20"}) {
+		t.Fatalf("got %+v, %+v", profile, err)
+	}
+}
+
 func TestResolveExecutionRuntimeProfileKeepsDefaultWhenAnnotationAbsentOrBlank(t *testing.T) {
 	cfg := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
 	for name, annotations := range map[string]map[string]string{

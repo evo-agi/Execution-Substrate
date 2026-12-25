@@ -83,13 +83,6 @@ func ownershipIDsFromInfo(info os.FileInfo) (int, int, error) {
 	return int(stat.Uid), int(stat.Gid), nil
 }
 
-func normalizedStableStageFileMode(mode os.FileMode) os.FileMode {
-	if mode.Perm()&0o111 != 0 {
-		return stableStageExecFileMode
-	}
-	return stableStageFileMode
-}
-
 func intPtr(value int) *int {
 	return &value
 }

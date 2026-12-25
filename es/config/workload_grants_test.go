@@ -170,14 +170,15 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 		"caller above an allowed prefix": {func(g *WorkloadGrantsConfig) {
 			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/al"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
-		"missing signer":    {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "" }, "signer_key_id is required"},
-		"padded signer":     {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "test-key " }, "signer_key_id must not contain leading or trailing whitespace"},
-		"missing type":      {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "" }, "artifact_type is required"},
-		"invisible in type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static​-script" }, "artifact_type must contain only printable non-control text"},
-		"control in type":   {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\x00script" }, "artifact_type must contain only printable non-control text"},
-		"invalid utf8 type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\xffscript" }, "artifact_type must be valid UTF-8 text"},
+		"missing signer":     {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "" }, "signer_key_id is required"},
+		"padded signer":      {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "test-key " }, "signer_key_id must not contain leading or trailing whitespace"},
+		"missing type":       {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "" }, "artifact_type is required"},
+		"invisible in type":  {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static​-script" }, "artifact_type must contain only printable non-control text"},
+		"unassigned in type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\u0378-script" }, "artifact_type must contain only printable non-control text"},
+		"control in type":    {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\x00script" }, "artifact_type must contain only printable non-control text"},
+		"invalid utf8 type":  {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\xffscript" }, "artifact_type must be valid UTF-8 text"},
 		"long type": {func(g *WorkloadGrantsConfig) {
-			g.Rules[0].ArtifactType = strings.Repeat("a", MaxWorkloadGrantMatchValueBytes+1)
+			g.Rules[0].ArtifactType = strings.Repeat("a", maxWorkloadGrantMatchValueBytes+1)
 		}, "artifact_type must not exceed"},
 		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, "runtime_profile must be"},
 		"retired profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "control-plane-normal-shell/v1" }, "runtime_profile must be"},
@@ -188,7 +189,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 		"signer not verified": {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "other-key" }, "rules[0].signer_key_id must be verification.provenance.key_id"},
 		"too many rules": {func(g *WorkloadGrantsConfig) {
 			g.Rules = nil
-			for i := 0; i <= MaxWorkloadGrantRules; i++ {
+			for i := 0; i <= maxWorkloadGrantRules; i++ {
 				g.Rules = append(g.Rules, WorkloadGrantRuleConfig{
 					ID: fmt.Sprintf("rule-%d", i), PublisherPrincipal: fmt.Sprintf("spiffe://execution.internal/operator/p%d", i),
 					CallerPrincipal: "spiffe://execution.internal/operator/local", SignerKeyID: "test-key", ArtifactType: "static-script", RuntimeProfile: WorkloadGrantRuntimeProfileDefault,
@@ -224,7 +225,7 @@ func TestWorkloadGrantSignerKeyIsComparedWithTheTrimmedProvenanceKey(t *testing.
 func TestWorkloadGrantsAtTheRuleLimitValidate(t *testing.T) {
 	grants := validWorkloadGrantsConfig()
 	grants.Rules = nil
-	for i := 0; i < MaxWorkloadGrantRules; i++ {
+	for i := 0; i < maxWorkloadGrantRules; i++ {
 		grants.Rules = append(grants.Rules, WorkloadGrantRuleConfig{
 			ID: fmt.Sprintf("rule-%d", i), PublisherPrincipal: fmt.Sprintf("spiffe://execution.internal/operator/p%d", i),
 			CallerPrincipal: "spiffe://execution.internal/operator/local", SignerKeyID: "test-key", ArtifactType: "static-script", RuntimeProfile: WorkloadGrantRuntimeProfileDefault,
@@ -232,7 +233,33 @@ func TestWorkloadGrantsAtTheRuleLimitValidate(t *testing.T) {
 		})
 	}
 	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
-		t.Fatalf("%d rules: %v", MaxWorkloadGrantRules, err)
+		t.Fatalf("%d rules: %v", maxWorkloadGrantRules, err)
+	}
+}
+
+func TestWorkloadGrantMatchValueLengthLimitIsPinned(t *testing.T) {
+	grants := validWorkloadGrantsConfig()
+	grants.Rules[0].ArtifactType = strings.Repeat("a", 256)
+	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
+		t.Fatalf("256-byte artifact_type refused: %v", err)
+	}
+	grants.Rules[0].ArtifactType = strings.Repeat("a", 257)
+	if err := configWithWorkloadGrants(grants).Validate(); err == nil || !strings.Contains(err.Error(), "must not exceed 256 bytes") {
+		t.Fatalf("257-byte artifact_type: %v, want the 256-byte refusal", err)
+	}
+}
+
+func TestWorkloadGrantMatchKeyKeepsPublisherAndCallerSeparate(t *testing.T) {
+	grants := validWorkloadGrantsConfig()
+	grants.Rules[0].PublisherPrincipal = "spiffe://execution.internal/operator/local/publisher"
+	grants.Rules[0].CallerPrincipal = "spiffe://execution.internal/operator/local/caller"
+	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
+		t.Fatalf("rule with distinct publisher and caller: %v", err)
+	}
+	rule := grants.Rules[0]
+	want := [5]string{rule.PublisherPrincipal, rule.CallerPrincipal, rule.SignerKeyID, rule.ArtifactType, rule.RuntimeProfile}
+	if got := rule.MatchKey(); got != want {
+		t.Fatalf("MatchKey() = %q, want %q", got, want)
 	}
 }
 

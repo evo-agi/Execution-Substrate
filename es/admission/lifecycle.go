@@ -221,13 +221,13 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 		}
 	}
 
-	logs, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
-	if err != nil {
-		return ExecutionLogsResult{}, err
-	}
 	terminalObserved := allocationTerminal(allocation)
 	if terminalObserved {
 		s.maybeRetainTerminalResult(locator, submitter, allocation)
+	}
+	logs, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
+	if err != nil {
+		return ExecutionLogsResult{}, err
 	}
 	return ExecutionLogsResult{
 		OutcomeEvidence: logsOutcomeEvidence(terminalObserved),
@@ -325,10 +325,13 @@ func (c *nomadClient) fetchProjectedAllocation(ctx context.Context, jobID string
 	if errResult != nil {
 		return nil, errResult
 	}
+	if detail == nil {
+		return nil, nil
+	}
 	if selected.ModifyIndex > detail.ModifyIndex {
 		detail.ModifyIndex = selected.ModifyIndex
 	}
-	return &detail, nil
+	return detail, nil
 }
 
 func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
@@ -344,10 +347,10 @@ func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
 	}
 }
 
-func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) (nomadAllocationDetail, *Error) {
+func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) (*nomadAllocationDetail, *Error) {
 	response, err := c.get(ctx, "/v1/allocation/"+allocationID, nil)
 	if err != nil {
-		return nomadAllocationDetail{}, nomadUnavailableError("execution runtime is unavailable")
+		return nil, nomadUnavailableError("execution runtime is unavailable")
 	}
 	defer response.Body.Close()
 
@@ -355,17 +358,13 @@ func (c *nomadClient) fetchAllocation(ctx context.Context, allocationID string) 
 	case http.StatusOK:
 		var payload nomadAllocationDetail
 		if err := decodeBoundedCompatibleJSONDocumentResponse(response, &payload); err != nil {
-			return nomadAllocationDetail{}, nomadUnavailableError("execution runtime returned an invalid allocation response")
+			return nil, nomadUnavailableError("execution runtime returned an invalid allocation response")
 		}
-		return payload, nil
+		return &payload, nil
 	case http.StatusNotFound:
-		return nomadAllocationDetail{}, &Error{
-			Status:  http.StatusConflict,
-			Code:    codeLogsUnavailable,
-			Message: "execution allocation is not ready",
-		}
+		return nil, nil
 	default:
-		return nomadAllocationDetail{}, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
+		return nil, nomadUnavailableError(fmt.Sprintf("execution runtime returned status %d", response.StatusCode))
 	}
 }
 

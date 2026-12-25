@@ -146,6 +146,11 @@ def runner(argv, stdin):
         data = protocol(collector_hash, ok=False, failure="identity_mismatch", helper_exit=1)
         data["identity"].update({"status": "fail", "matches_expected": True, "legacy_operator_uri_present": False, "classification": mode.split(":", 1)[1]})
         return m.ProcessResult("ok", 1, (json.dumps(data, separators=(",", ":")) + "\n").encode(), b"")
+    if mode.startswith("ok_with_failed_part:"):
+        part = mode.split(":", 1)[1]
+        data = protocol(collector_hash)
+        data[part].update({"status": "fail", "failure_class": "identity_mismatch"})
+        return m.ProcessResult("ok", 0, (json.dumps(data, separators=(",", ":")) + "\n").encode(), b"")
     return m.ProcessResult("ok", 0, (json.dumps(protocol(collector_hash), separators=(",", ":")) + "\n").encode(), b"")
 
 if mode == "final_schema_reject":
@@ -158,6 +163,8 @@ if mode == "final_redaction_reject":
     m.scan_forbidden_material = reject_redaction
 if mode == "final_size_reject":
     m.MAX_FINAL_JSON_BYTES = 1
+if mode.startswith("ok_with_failed_part:"):
+    m.SUPPORTED_SSH = sys.executable
 
 raise SystemExit(m.run_route(sys.argv[1:], runner=runner, now_func=lambda: "2026-07-27T00:00:00Z"))
 `, p0vLocalRuntimePath(), h.sshLog)
@@ -206,6 +213,7 @@ func requireExitCode(t *testing.T, err error, want int, output string) {
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeExactSSHArgvAndSuccessSchema(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 	requireExitCode(t, err, 0, output)
@@ -283,8 +291,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeExactSSHArg
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveStructuredTargetPrivacyAllowsVocabularyAliases(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"operator", "status", "remote", "ds@m75q-test"} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, "success")
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", target, "--format", "json")
 			requireExitCode(t, err, 0, output)
@@ -303,6 +313,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveStructuredTargetPr
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDoesNotInvokeGit(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	marker := filepath.Join(t.TempDir(), "fake-git-invoked")
 	fakeGit := filepath.Join(h.binDir, "git")
@@ -318,6 +329,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDoesNotInvokeGit(t
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapping(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		mode      string
 		exit      int
@@ -343,6 +355,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapp
 		{mode: "oversized_stderr", exit: 1, failure: "unexpected_output_shape", status: "not_available", available: false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, tc.mode)
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 			requireExitCode(t, err, tc.exit, output)
@@ -367,12 +380,32 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeFailureMapp
 	}
 }
 
+func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesOkWithFailedPart(t *testing.T) {
+	t.Parallel()
+	for _, part := range []string{"certificate", "key_pair", "identity", "trust_chain"} {
+		t.Run(part, func(t *testing.T) {
+			t.Parallel()
+			h := setupP0vRuntimeHarness(t, "ok_with_failed_part:"+part)
+			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
+			requireExitCode(t, err, 1, output)
+			assertJSONPathEquals(t, payload, "failure_class", "unexpected_output_shape")
+			assertJSONPathEquals(t, payload, "result.summary", "remote_protocol_shape_invalid")
+			assertJSONPathEquals(t, payload, "result.ok", false)
+			assertJSONPathEquals(t, payload, "result.status", "not_available")
+			assertJSONPathEquals(t, payload, "status_available", false)
+			assertContainsNone(t, "P0v ok with failed part output", output, `"ok":true`, `"ok": true`)
+		})
+	}
+}
+
 // Every identity classification the collector reports, the identity checks
 // that fail among them, reaches the final document as the collector sent it,
 // with the failure class identity_mismatch.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeKeepsEachIdentityClassification(t *testing.T) {
+	t.Parallel()
 	for _, classification := range []string{"identity_mismatch", "legacy_operator_identity", "identity_malformed", "identity_not_end_entity", "identity_not_for_client_auth"} {
 		t.Run(classification, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, "identity_refused:"+classification)
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 			requireExitCode(t, err, 1, output)
@@ -387,6 +420,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeKeepsEachId
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimeFailureIsTyped(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		mode                 string
 		liveContactAttempted bool
@@ -397,6 +431,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimeFailur
 		{mode: "cleanup_after_valid_success", liveContactAttempted: true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, tc.mode)
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 			requireExitCode(t, err, 1, output)
@@ -410,8 +445,10 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimeFailur
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveFinalEmitterInvariantFailureNoJSON(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"final_schema_reject", "final_redaction_reject", "final_size_reject"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, mode)
 			stdout, stderr, err := runP0vRuntimeRaw(t, h, "--ssh-target", "operator", "--format", "json")
 			requireExitCode(t, err, 1, stdout+stderr)
@@ -431,6 +468,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveFinalEmitterInvari
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveFinalSchemaValidatorRejectsTampering(t *testing.T) {
+	t.Parallel()
 	code := fmt.Sprintf(`
 import copy
 import importlib.util
@@ -529,6 +567,7 @@ func jsonValueContainsString(value any, needle string) bool {
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeUsageExit2NoJSON(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	cmd := exec.Command("python3", "-I", "-S", "-B", p0vLocalRuntimePath(), "--ssh-target=ds@m75q-test", "--format", "json")
 	cmd.Dir = executionSubstrateRepoRoot
@@ -543,6 +582,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeUsageExit2N
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesUnisolatedDirectInvocation(t *testing.T) {
+	t.Parallel()
 	h := setupP0vRuntimeHarness(t, "success")
 	cmd := exec.Command("python3", "-B", p0vLocalRuntimePath(), "--ssh-target", "ds@m75q-test", "--format", "json")
 	cmd.Dir = executionSubstrateRepoRoot
@@ -557,6 +597,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRefusesUnis
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeSourceMode(t *testing.T) {
+	t.Parallel()
 	info, err := os.Stat(p0vLocalRuntimePath())
 	if err != nil {
 		t.Fatalf("stat local runtime: %v", err)
@@ -570,6 +611,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeSourceMode(
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRejectsSecretLikeTargetsBeforeContact(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{
 		"hvs.abcdefghijklmnopqrstuvwxyz",
 		"hvb.abcdefghijklmnopqrstuvwxyz",
@@ -579,6 +621,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRejectsSecr
 		"s.example-host",
 	} {
 		t.Run(target, func(t *testing.T) {
+			t.Parallel()
 			h := setupP0vRuntimeHarness(t, "success")
 			payload, output, err := runP0vRuntime(t, h, "--ssh-target", target, "--format", "json")
 			if target == "s.example-host" {
@@ -599,6 +642,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeRejectsSecr
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractivePythonIsolationFlagsSuppressAmbientStartup(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	sentinel := filepath.Join(tmp, "sentinel")
 	if err := os.WriteFile(filepath.Join(tmp, "sitecustomize.py"), []byte("import pathlib; pathlib.Path("+fmt.Sprintf("%q", sentinel)+").write_text('site')\n"), 0o644); err != nil {
@@ -628,6 +672,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractivePythonIsolationFla
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRuntimeBoundsAndTermination(t *testing.T) {
+	// Not parallel: it depends on the short child process timeouts it tests.
 	code := fmt.Sprintf(`
 import importlib.util
 import sys
@@ -661,11 +706,25 @@ timeout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import
 assert timeout.status == "timeout", timeout
 missing = m.bounded_subprocess_run(["/definitely/not/present"], b"")
 assert missing.status == "spawn_failed" and missing.child_started is False, missing
-stdout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"], b"", stdout_limit=100))
+stdout = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stdout_limit=100,
+))
 assert stdout.status == "stdout_overflow", stdout
-stderr = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"], b"", stderr_limit=100))
+stderr = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stderr_limit=100,
+))
 assert stderr.status == "stderr_overflow", stderr
-normal = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b""))
+normal = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "print('done')"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert normal.status == "ok" and normal.cleanup_failed is False, normal
 
 class RaisingCloseSelector(TrackingSelector):
@@ -677,15 +736,33 @@ class RaisingCloseSelector(TrackingSelector):
             raise RuntimeError("selector close failed")
 
 m.selectors.DefaultSelector = RaisingCloseSelector
-cleanup_success = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b""))
+cleanup_success = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "print('done')"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert cleanup_success.status == "ok" and cleanup_success.cleanup_failed is True and cleanup_success.child_started is True, cleanup_success
-cleanup_transport = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.exit(255)"], b""))
+cleanup_transport = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.exit(255)"],
+    b"",
+    timeout_seconds=60.0,
+))
 assert cleanup_transport.status == "ok" and cleanup_transport.returncode == 255 and cleanup_transport.cleanup_failed is True and cleanup_transport.child_started is True, cleanup_transport
 cleanup_timeout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=0.2))
 assert cleanup_timeout.status == "timeout" and cleanup_timeout.cleanup_failed is True and cleanup_timeout.child_started is True, cleanup_timeout
-cleanup_stdout = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"], b"", stdout_limit=100))
+cleanup_stdout = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stdout_limit=100,
+))
 assert cleanup_stdout.status == "stdout_overflow" and cleanup_stdout.cleanup_failed is True and cleanup_stdout.child_started is True, cleanup_stdout
-cleanup_stderr = require_closed(m.bounded_subprocess_run([sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"], b"", stderr_limit=100))
+cleanup_stderr = require_closed(m.bounded_subprocess_run(
+    [sys.executable, "-c", "import sys; sys.stderr.write('x'*10000)"],
+    b"",
+    timeout_seconds=60.0,
+    stderr_limit=100,
+))
 assert cleanup_stderr.status == "stderr_overflow" and cleanup_stderr.cleanup_failed is True and cleanup_stderr.child_started is True, cleanup_stderr
 
 class RaisingSelector(RaisingCloseSelector):
@@ -693,7 +770,7 @@ class RaisingSelector(RaisingCloseSelector):
         raise RuntimeError("selector boom")
 
 m.selectors.DefaultSelector = RaisingSelector
-result = m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=5)
+result = m.bounded_subprocess_run([sys.executable, "-c", "import time; time.sleep(5)"], b"", timeout_seconds=60.0)
 assert result.status == "local_runtime_failed" and result.child_started is True, result
 assert closed, "selector close was not called on exception"
 closed.clear()
@@ -733,7 +810,7 @@ def popen_then_boom(*args, **kwargs):
         m.os.read = boom_read
 m.subprocess.Popen = popen_then_boom
 try:
-    result = m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b"", timeout_seconds=5)
+    result = m.bounded_subprocess_run([sys.executable, "-c", "print('done')"], b"", timeout_seconds=60.0)
 finally:
     m.subprocess.Popen = original_popen
     m.os.read = original_read
@@ -745,6 +822,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorPureFunctions(t *testing.T) {
+	// Not parallel: it looks through the whole temporary folder for residue.
 	tmpDir := t.TempDir()
 	// Certificates made by Go's x509 package, so that the collector's DER
 	// decoding is checked against real certificates and not only against the
@@ -1393,6 +1471,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorHardBounds(t *testing.T) {
+	// Not parallel: it depends on the short command timeout it tests.
 	tmpDir := t.TempDir()
 	code := fmt.Sprintf(`
 import hashlib
@@ -1473,6 +1552,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorLifecycleOrdering(t *testing.T) {
+	t.Parallel()
 	code := fmt.Sprintf(`
 import errno
 import importlib.util
@@ -1817,6 +1897,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveLocalRuntimePipeReadSemantics(t *testing.T) {
+	t.Parallel()
 	code := fmt.Sprintf(`
 import errno
 import importlib.util
@@ -2114,6 +2195,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveStaticSourceGuards(t *testing.T) {
+	t.Parallel()
 	bash := mustRead(t, remoteAlphaOperatorScriptPath())
 	runtime := mustRead(t, p0vLocalRuntimePath())
 	collector := mustRead(t, p0vRemoteCollectorPath())
@@ -2248,6 +2330,7 @@ func remoteAlphaClientCertificateDecoderBlock(t *testing.T, path string) string 
 // certificate decoder. The two copies must be the same code, so that both
 // operator status tools judge the operator certificate the same way.
 func TestRemoteAlphaOperatorHealthcheckTLSCertificateDecoderCopiesMatch(t *testing.T) {
+	t.Parallel()
 	collector := remoteAlphaClientCertificateDecoderBlock(t, p0vRemoteCollectorPath())
 	renew := remoteAlphaClientCertificateDecoderBlock(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_operator_healthcheck_tls_renew.sh"))
 	if collector != renew {

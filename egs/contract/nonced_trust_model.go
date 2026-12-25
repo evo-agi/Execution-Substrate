@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+
+	"execution-substrate/internal/contracts/signedstatement"
 )
 
 // The v2 trust model is EGS's signed answer to one request of ES: the runtime
@@ -19,7 +21,7 @@ const (
 	NoncedTrustModelPath = "/v2/trust-model"
 	// NoncedTrustModelNonceParameter is the one query parameter of that route.
 	NoncedTrustModelNonceParameter = "nonce"
-	// NoncedTrustModelFormat names the signed bytes and their rules.
+	// NoncedTrustModelFormat names the canonical bytes and their rules.
 	NoncedTrustModelFormat = "execution-substrate.egs-trust-model/v2"
 	// NoncedTrustModelNonceBytes is the size of the random nonce ES sends.
 	NoncedTrustModelNonceBytes = 32
@@ -73,7 +75,17 @@ func (s NoncedTrustModel) Validate() error {
 	return s.RuntimeTrust.Validate()
 }
 
-// CanonicalBytes returns the bytes EGS signs and ES verifies: compact JSON
+// SignedBytes returns what EGS signs and ES verifies: the statement about the
+// model's canonical bytes.
+func (s NoncedTrustModel) SignedBytes() ([]byte, error) {
+	canonical, err := s.CanonicalBytes()
+	if err != nil {
+		return nil, err
+	}
+	return signedstatement.Bytes(signedstatement.TrustModel, canonical)
+}
+
+// CanonicalBytes returns the model as the one document it is: compact JSON
 // with the keys in this order, the trust lists normalized and encoded exactly
 // as the v1 payload's CanonicalBytes encodes them.
 func (s NoncedTrustModel) CanonicalBytes() ([]byte, error) {

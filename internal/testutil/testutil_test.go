@@ -52,11 +52,12 @@ func TestOnlyTestFilesImportTestutil(t *testing.T) {
 }
 
 // rootTestFiles are the test files that the repository root keeps besides
-// its docs tests, which are named *_docs_contract_test.go. Four of them are
+// its docs tests, which are named *_docs_contract_test.go. Six of them are
 // repository-wide guards that belong to no one package: artifact hygiene,
+// leftover merge conflict markers, version fields outside the schema object,
 // private details in public files, the layout of the service directories, and
 // the names of agent vendors in the services' code.
-var rootTestFiles = []string{"artifact_hygiene_test.go", "docs_contract_test.go", "public_files_privacy_test.go", "service_layout_test.go", "testtmpdir_main_test.go", "vendor_names_test.go"}
+var rootTestFiles = []string{"artifact_hygiene_test.go", "docs_contract_test.go", "merge_conflict_markers_test.go", "payload_schema_fields_test.go", "public_files_privacy_test.go", "service_layout_test.go", "testtmpdir_main_test.go", "vendor_names_test.go"}
 
 // TestRootKeepsOnlyItsDocsTests holds the layout of the repository root's
 // tests: the root keeps the tests that check the repository's docs, named
@@ -90,7 +91,9 @@ func TestRootLayoutCheckFindsEachKindOfProblem(t *testing.T) {
 		"codex_agent_configs_docs_contract_test.go",
 		"docs_contract_test.go",
 		"host_access_docs_contract_test.go",
+		"merge_conflict_markers_test.go",
 		"outside_observer_docs_contract_test.go",
+		"payload_schema_fields_test.go",
 		"public_files_privacy_test.go",
 		"service_layout_test.go",
 		"testtmpdir_main_test.go",
@@ -112,6 +115,8 @@ func TestRootLayoutCheckFindsEachKindOfProblem(t *testing.T) {
 		"remote_alpha_firewall_docs_contract_test.go: " + rootLayoutRule,
 		"hygiene_test.go: " + rootLayoutRule,
 		"helpers.go: " + rootLayoutRule,
+		"merge_conflict_markers_test.go is missing from the repository root",
+		"payload_schema_fields_test.go is missing from the repository root",
 		"public_files_privacy_test.go is missing from the repository root",
 		"service_layout_test.go is missing from the repository root",
 		"testtmpdir_main_test.go is missing from the repository root",
@@ -123,7 +128,7 @@ func TestRootLayoutCheckFindsEachKindOfProblem(t *testing.T) {
 }
 
 const rootLayoutRule = "the repository root keeps only the tests of its docs, named *_docs_contract_test.go " +
-	"and without remote_alpha in the name, and artifact_hygiene_test.go, docs_contract_test.go, public_files_privacy_test.go, service_layout_test.go, testtmpdir_main_test.go and vendor_names_test.go; " +
+	"and without remote_alpha in the name, and artifact_hygiene_test.go, docs_contract_test.go, merge_conflict_markers_test.go, payload_schema_fields_test.go, public_files_privacy_test.go, service_layout_test.go, testtmpdir_main_test.go and vendor_names_test.go; " +
 	"a test of a script belongs in scripts/, next to the script"
 
 // rootLayoutProblems checks the names of the Go files at the repository

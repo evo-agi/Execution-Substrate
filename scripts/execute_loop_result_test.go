@@ -11,12 +11,12 @@ import (
 
 // TestExecuteLoopScriptFetchesTheResultWhenAsked runs the loop with
 // FETCH_RESULT=1 against the stand-in curl: it saves the result bundle's
-// bytes, waits while ES still answers 409, and fails the result phase on any
-// other answer. Without FETCH_RESULT it never asks for the result.
+// bytes, waits while ES still answers 409 result_unavailable, and fails the
+// result phase on any other answer. Without FETCH_RESULT it never asks for the result.
 func TestExecuteLoopScriptFetchesTheResultWhenAsked(t *testing.T) {
 	const request = "GET /v1/executions/run-0123456789abcdef/result"
 	const bundle = "stand-in result bundle\n"
-	notReady := []any{409, map[string]any{"code": "result_not_ready", "message": "the run is not terminal yet"}}
+	notReady := []any{409, map[string]any{"code": "result_unavailable", "message": "execution is not terminal"}}
 	for _, test := range []struct {
 		name      string
 		fetch     string
@@ -30,6 +30,7 @@ func TestExecuteLoopScriptFetchesTheResultWhenAsked(t *testing.T) {
 		{"FETCH_RESULT is not 1", "0", []any{[]any{200, bundle}}, 0, false, "", ""},
 		{"at once", "1", []any{[]any{200, bundle}}, 1, true, "", ""},
 		{"after ES was not ready", "1", []any{notReady, []any{200, bundle}}, 2, true, "", ""},
+		{"a 409 that is not about the result", "1", []any{[]any{409, map[string]any{"code": "mount_conflict", "message": "another conflict"}}, []any{200, bundle}}, 1, false, "mount_conflict", "another conflict"},
 		{"no result kept", "1", []any{[]any{404, map[string]any{"code": "result_not_found", "message": "no result bundle"}}}, 1, false, "result_not_found", "no result bundle"},
 		{"result store down", "1", []any{[]any{503, map[string]any{"code": "result_unavailable", "message": "the result store is down"}}}, 1, false, "result_unavailable", "the result store is down"},
 		{"an answer ES does not give", "1", []any{[]any{302, ""}}, 1, false, "", "unexpected execution result response"},

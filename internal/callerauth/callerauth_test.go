@@ -96,6 +96,7 @@ var refusedIDs = []struct {
 	{raw: "spiffe://execution-internal/operator/local", want: callerauth.ErrForeignTrustDomain},
 	{raw: "spiffe://execution_internal/operator/local", want: callerauth.ErrForeignTrustDomain},
 	{raw: "spiffe://0/operator/local", want: callerauth.ErrForeignTrustDomain},
+	{raw: "spiffe://z9/operator/local", want: callerauth.ErrForeignTrustDomain},
 	{raw: "spiffe://other.internal/workload/codex-agent", want: callerauth.ErrForeignTrustDomain},
 	// Workload identities are never callers (.docs/system_overview/contracts.md,
 	// section 3A): the shared ID, the named IDs, the reserved per-run IDs, and
@@ -273,6 +274,17 @@ func TestCallerFromConnectionStateAcceptsOneConformingURISAN(t *testing.T) {
 		if caller.ID().String() != tc.raw || caller.ID().Path() != tc.path {
 			t.Errorf("%q: caller = %q path %q", tc.raw, caller.ID(), caller.ID().Path())
 		}
+	}
+}
+
+func TestCallerFromConnectionStateRefusesAThirdURISAN(t *testing.T) {
+	cert := callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer,
+		"spiffe://execution.internal/operator/local",
+		"spiffe://execution.internal/service/other",
+		"spiffe://execution.internal/service/third")
+	caller, err := callerauth.CallerFromConnectionState(callerauthtest.State(cert), time.Now())
+	if !errors.Is(err, callerauth.ErrMultipleURISANs) || caller != (callerauth.Caller{}) {
+		t.Fatalf("three URI SANs: caller %q, error %v; want %v", caller.ID(), err, callerauth.ErrMultipleURISANs)
 	}
 }
 
@@ -533,6 +545,10 @@ func TestCallerFromConnectionStateChecksTheValidityPeriodAtTheGivenTime(t *testi
 func TestCallerFromConnectionStateAcceptsAnyStillValidChainOfTheLeaf(t *testing.T) {
 	leaf := callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, "spiffe://execution.internal/operator/local")
 	other := callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, "spiffe://execution.internal/operator/local")
+	sameLeaf, err := x509.ParseCertificate(leaf.Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := leaf.NotBefore.Add(time.Minute)
 	expired := validityCA(now.Add(-2*time.Hour), now.Add(-time.Minute))
 	valid := validityCA(now.Add(-time.Hour), now.Add(time.Hour))
@@ -546,6 +562,15 @@ func TestCallerFromConnectionStateAcceptsAnyStillValidChainOfTheLeaf(t *testing.
 	}
 	if _, err := callerauth.CallerFromConnectionState(&tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, expired}, {leaf, nil}}}, now); !errors.Is(err, callerauth.ErrOutsideValidity) {
 		t.Fatalf("second chain with a nil certificate: error %v, want %v", err, callerauth.ErrOutsideValidity)
+	}
+	if caller, err := callerauth.CallerFromConnectionState(&tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, expired}, {sameLeaf, valid}}}, now); err != nil || caller.ID().Path() != "operator/local" {
+		t.Fatalf("valid second chain with an equal leaf: caller %q, error %v; want operator/local", caller.ID(), err)
+	}
+	if caller, err := callerauth.CallerFromConnectionState(&tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, valid}, {}}}, now); err != nil || caller.ID().Path() != "operator/local" {
+		t.Fatalf("empty second chain: caller %q, error %v; want operator/local", caller.ID(), err)
+	}
+	if _, err := callerauth.CallerFromConnectionState(&tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf, expired}, {}}}, now); !errors.Is(err, callerauth.ErrOutsideValidity) {
+		t.Fatalf("expired first chain and empty second chain: error %v, want %v", err, callerauth.ErrOutsideValidity)
 	}
 }
 

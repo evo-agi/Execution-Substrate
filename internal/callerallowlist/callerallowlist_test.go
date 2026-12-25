@@ -158,6 +158,7 @@ func TestMatchesIsExactOrBelowAValidPrefix(t *testing.T) {
 		{"operator", "operator/local", false},
 		{"operator/loca", "operator/local", false},
 		{"Operator/Local", "operator/local", false},
+		{"x/operator/local/a", "operator/local", false},
 		{"service/deployment", "service/release-bot", false},
 		// A prefix that fails ValidatePrefix matches nothing, not even the
 		// path it spells after trimming or the paths below it.

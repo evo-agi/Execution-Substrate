@@ -159,6 +159,19 @@ func TestWorkloadGrantRuleKeysAgreeWithRunFacts(t *testing.T) {
 	}
 }
 
+func TestWorkloadGrantFactsTrimArtifactTypeAndKeepResolvedFacts(t *testing.T) {
+	base := testWorkloadGrantFacts()
+	facts := newWorkloadGrantFacts(base.caller, "future-runtime/v1", preparedArtifact{
+		manifest:      Manifest{ArtifactType: " static-script\t"},
+		networkAccess: true,
+		grantFacts:    base.evidence,
+	})
+	if facts.artifactType != "static-script" || facts.runtimeProfile != "future-runtime/v1" ||
+		!facts.networkAccess || facts.evidence != base.evidence || facts.caller != base.caller {
+		t.Fatalf("grant facts = %+v", facts)
+	}
+}
+
 // The grant decision takes the effective runtime profile from the
 // runtime-profile gate, so every profile the gate resolves gets a grant
 // decision on that name, and a request the gate refuses gets the gate's own

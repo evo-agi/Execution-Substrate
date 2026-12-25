@@ -251,7 +251,11 @@ func TestDiagnosticsPolicyBundleCollectsTheESLog(t *testing.T) {
 
 	repoRoot := executionPlatformRepoRoot(t)
 	scriptPath := filepath.Join(repoRoot, "scripts", "70_diagnostics.sh")
+	// The script refuses a folder that its group can write, as umask 002 leaves it.
 	bundleBase := t.TempDir()
+	if err := os.Chmod(bundleBase, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(scriptPath, "--category", "admission policy refusal", "--output-dir", bundleBase)
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "BRINGUP_DIR="+bringupDir)

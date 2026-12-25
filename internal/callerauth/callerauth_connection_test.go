@@ -190,7 +190,9 @@ func TestNewListenerRefusesAConfigurationThatCouldChangeTheVerifiedChains(t *tes
 		"UnwrapSession": withCAs(func(c *tls.Config) {
 			c.UnwrapSession = func([]byte, tls.ConnectionState) (*tls.SessionState, error) { return nil, nil }
 		}),
-		"h2": withCAs(func(c *tls.Config) { c.NextProtos = []string{"h2", "http/1.1"} }),
+		"h2":                  withCAs(func(c *tls.Config) { c.NextProtos = []string{"h2", "http/1.1"} }),
+		"other ALPN protocol": withCAs(func(c *tls.Config) { c.NextProtos = []string{"acme-tls/1"} }),
+		"h2 after http/1.1":   withCAs(func(c *tls.Config) { c.NextProtos = []string{"http/1.1", "h2"} }),
 	} {
 		if listener, err := callerauth.NewListener(inner, config, nil); err == nil || listener != nil {
 			t.Errorf("%s: NewListener accepted the configuration", name)

@@ -2,11 +2,14 @@ package executionsubstrate_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -69,7 +72,7 @@ var callersScriptDefaults = []struct {
 	path, line, bullet, says string
 }{
 	{"scripts/72_supported_local_setup.sh", `allowed_callers = ["operator/local"]`, `["operator/local"]`, "the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n"},
-	{"scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the AGS upgrade\nchanges only a single-segment `operator` entry, which it turns into\n`operator/local`"},
+	{"scripts/internal/remote_alpha_upgrade_service.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, "", "the service upgrade\nchanges only a single-segment `operator` entry of AGS's or ARS's, which it\nturns into `operator/local`"},
 }
 
 // callersDecidingNames are the names whose lines decide which callers the
@@ -143,7 +146,7 @@ var callersAllowlistMentions = map[string]struct {
 }{
 	"scripts/72_supported_local_setup.sh":                                    {3, "listed: the supported-local setup"},
 	"scripts/internal/client_failures.sh":                                    {1, "an error message that names the setting"},
-	"scripts/internal/remote_alpha_upgrade_ags.py":                           {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
+	"scripts/internal/remote_alpha_upgrade_service.py":                       {5, "listed: moves `operator` to `operator/local` (ALLOWLIST_MOVES)"},
 	"scripts/internal/remote_alpha_upgrade_es.py":                            {5, "listed: reads the allowlist for today's workload grants and checks its keys; writes no entry"},
 	"scripts/internal/remote_alpha_user_identity.py":                         {4, "listed: adds and removes one user/<name>"},
 	".examples/config/ars.json":                                              {1, "ARS's own allowlist, of the callers of ARS, which the list does not cover"},
@@ -332,47 +335,41 @@ func callersExampleConfigs(fsys fs.FS) (map[string]string, error) {
 	return examples, err
 }
 
-// callersAllowlistMentionCounts counts, in each file under scripts/,
-// .examples/ and .runbooks/ of fsys, the mentions of
-// allowed_spiffe_path_prefixes. Tests, test data and the AGS and ES example
+// callersAllowlistMentionCounts counts, in each path in files under scripts/,
+// .examples/ or .runbooks/, the mentions of allowed_spiffe_path_prefixes,
+// reading each file from fsys. Listed files missing from fsys (such as a
+// tracked file deleted on disk), tests, test data and the AGS and ES example
 // configs, which the list names, are left out.
-func callersAllowlistMentionCounts(fsys fs.FS) (map[string]int, error) {
+func callersAllowlistMentionCounts(fsys fs.FS, files []string) (map[string]int, error) {
 	found := map[string]int{}
-	for _, root := range []string{"scripts", ".examples", ".runbooks"} {
-		err := fs.WalkDir(fsys, root, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() {
-				if entry.Name() == "testdata" {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			name := entry.Name()
-			if strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "test_") || isCallersExampleConfig(path) {
-				return nil
-			}
-			body, err := fs.ReadFile(fsys, path)
-			if err != nil {
-				return err
-			}
-			if n := strings.Count(string(body), "allowed_spiffe_path_prefixes"); n > 0 {
-				found[path] = n
-			}
-			return nil
-		})
+	for _, file := range files {
+		if !strings.HasPrefix(file, "scripts/") && !strings.HasPrefix(file, ".examples/") && !strings.HasPrefix(file, ".runbooks/") {
+			continue
+		}
+		name := path.Base(file)
+		if isTestData(file) || strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, "test_") || isCallersExampleConfig(file) {
+			continue
+		}
+		body, err := fs.ReadFile(fsys, file)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			return nil, err
+		}
+		if n := strings.Count(string(body), "allowed_spiffe_path_prefixes"); n > 0 {
+			found[file] = n
 		}
 	}
 	return found, nil
 }
 
 // TestCallersReadersFindEveryExampleConfigAndMention runs the two readers
-// on a small tree: an example config outside .examples/config/, a script
-// under .examples/ and a runbook count, and tests, test data and the AGS
-// and ES example configs do not.
+// on a small tree in memory: callersExampleConfigs walks .examples/, while
+// callersAllowlistMentionCounts reads only the paths in the list it is
+// given. An example config outside .examples/config/, a script under
+// .examples/ and a runbook count; tests, test data, unlisted files, missing
+// listed files and the AGS and ES example configs do not.
 func TestCallersReadersFindEveryExampleConfigAndMention(t *testing.T) {
 	key := `{"authorization": {"allowed_spiffe_path_prefixes": ["operator/local"]}}`
 	// Built from parts, so TestRunbookPathMentionsExist does not read it as
@@ -386,9 +383,12 @@ func TestCallersReadersFindEveryExampleConfigAndMention(t *testing.T) {
 		".examples/config/notes.md":      {Data: []byte("no key here\n")},
 		runbook:                          {Data: []byte("add it to allowed_spiffe_path_prefixes and allowed_spiffe_path_prefixes\n")},
 		"scripts/x.sh":                   {Data: []byte("allowed_spiffe_path_prefixes\n")},
+		"scripts/unlisted.sh":            {Data: []byte("allowed_spiffe_path_prefixes\n")},
 		"scripts/x_test.go":              {Data: []byte("allowed_spiffe_path_prefixes\n")},
 		"scripts/test_x.py":              {Data: []byte("allowed_spiffe_path_prefixes\n")},
 		"scripts/testdata/x.json":        {Data: []byte(key)},
+		"scripts/testdata/sub/y.json":    {Data: []byte(key)},
+		"scripts_extra/x.sh":             {Data: []byte("allowed_spiffe_path_prefixes\n")},
 		"docs/es.json":                   {Data: []byte(key)},
 	}
 	examples, err := callersExampleConfigs(fsys)
@@ -403,13 +403,124 @@ func TestCallersReadersFindEveryExampleConfigAndMention(t *testing.T) {
 	if got, want := strings.Join(paths, " "), ".examples/config/es.json .examples/other/ags.extra.json"; got != want {
 		t.Errorf("example configs %q, want %q", got, want)
 	}
-	found, err := callersAllowlistMentionCounts(fsys)
+	var listed []string
+	for name := range fsys {
+		if name != "scripts/unlisted.sh" {
+			listed = append(listed, name)
+		}
+	}
+	listed = append(listed, "scripts/deleted.sh")
+	sort.Strings(listed)
+	found, err := callersAllowlistMentionCounts(fsys, listed)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got, want := fmt.Sprint(found), "map[.examples/config/ars.json:1 .examples/control/run.sh:1 "+runbook+":2 scripts/x.sh:1]"; got != want {
 		t.Errorf("mentions %s, want %s", got, want)
 	}
+}
+
+// TestCallersAllowlistMentionCountsReadsRepositoryFiles checks that
+// callersAllowlistMentionCounts paired with repositoryFilesIn reads only
+// tracked files in a Git checkout (ignoring untracked, gitignored and
+// deleted-on-disk tracked files), still works in a source tree without .git
+// while skipping generated byproducts, and returns read errors other than a
+// missing file.
+func TestCallersAllowlistMentionCountsReadsRepositoryFiles(t *testing.T) {
+	// Built from parts, so TestRunbookPathMentionsExist does not read it as
+	// a runbook that must exist.
+	runbook := ".runbooks/system/" + "a.md"
+	writeFiles := func(t *testing.T, root string, files map[string]string) {
+		t.Helper()
+		for name, content := range files {
+			full := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	git := func(t *testing.T, root string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, output)
+		}
+	}
+
+	t.Run("git checkout reads only tracked files", func(t *testing.T) {
+		root := t.TempDir()
+		writeFiles(t, root, map[string]string{
+			".gitignore":                         "__pycache__/\n*.pyc\nignored.sh\n",
+			"scripts/tracked.sh":                 "allowed_spiffe_path_prefixes\n",
+			"scripts/deleted.sh":                 "allowed_spiffe_path_prefixes\n",
+			"scripts/untracked.sh":               "allowed_spiffe_path_prefixes\n",
+			"scripts/ignored.sh":                 "allowed_spiffe_path_prefixes\n",
+			"scripts/internal/__pycache__/x.pyc": "allowed_spiffe_path_prefixes\n",
+			".examples/control/run.sh":           "allowed_spiffe_path_prefixes\n",
+			runbook:                              "allowed_spiffe_path_prefixes\n",
+		})
+		git(t, root, "init", "-q")
+		git(t, root, "add", ".gitignore", "scripts/tracked.sh", "scripts/deleted.sh", ".examples/control/run.sh", runbook)
+		if err := os.Remove(filepath.Join(root, "scripts", "deleted.sh")); err != nil {
+			t.Fatal(err)
+		}
+		files, tracked, err := repositoryFilesIn(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tracked {
+			t.Fatal("repositoryFilesIn reported tracked=false in a Git checkout")
+		}
+		if !slices.Contains(files, "scripts/deleted.sh") {
+			t.Fatalf("expected git ls-files to still list deleted tracked file scripts/deleted.sh; got %v", files)
+		}
+		found, err := callersAllowlistMentionCounts(os.DirFS(root), files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "map[.examples/control/run.sh:1 " + runbook + ":1 scripts/tracked.sh:1]"
+		if got := fmt.Sprint(found); got != want {
+			t.Fatalf("mentions = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("source tree without .git skips generated byproducts", func(t *testing.T) {
+		root := t.TempDir()
+		writeFiles(t, root, map[string]string{
+			"scripts/tracked.sh":                 "allowed_spiffe_path_prefixes\n",
+			"scripts/internal/__pycache__/x.pyc": "allowed_spiffe_path_prefixes\n",
+			".examples/control/run.sh":           "allowed_spiffe_path_prefixes\n",
+			runbook:                              "allowed_spiffe_path_prefixes\n",
+		})
+		files, tracked, err := repositoryFilesIn(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tracked {
+			t.Fatal("repositoryFilesIn reported tracked=true without .git")
+		}
+		found, err := callersAllowlistMentionCounts(os.DirFS(root), files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "map[.examples/control/run.sh:1 " + runbook + ":1 scripts/tracked.sh:1]"
+		if got := fmt.Sprint(found); got != want {
+			t.Fatalf("mentions = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("read errors other than missing file fail", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"scripts/as_dir": {Mode: fs.ModeDir},
+		}
+		if _, err := callersAllowlistMentionCounts(fsys, []string{"scripts/as_dir"}); err == nil {
+			t.Fatal("expected a read error for a directory in files, got nil")
+		}
+	})
 }
 
 func readCallersInputs(t *testing.T) (string, map[string]string, map[string]string) {
@@ -501,7 +612,7 @@ func TestCallersListCheckRefusesEachDrift(t *testing.T) {
 		{"the setup adds a caller", doc, examples, withScript(setupScript, `allowed_callers = ["operator/local"]`, `allowed_callers = ["operator/local", "user/demo"]`), setupScript + ": want the line"},
 		{"the setup sets its callers twice", doc, examples, withScript(setupScript, "allowed_callers = [\"operator/local\"]\n", "allowed_callers = [\"operator/local\"]\nallowed_callers = [\"operator/local\"]\n"), "found it 2 times"},
 		{"the setup appends a caller", doc, examples, withScript(setupScript, "allowed_callers = [\"operator/local\"]\n", "allowed_callers = [\"operator/local\"]\nallowed_callers.append(\"service/release-bot\")\n"), "is there 1 times, want 0"},
-		{"the AGS upgrade moves another entry", doc, examples, withScript("scripts/internal/remote_alpha_upgrade_ags.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, `ALLOWLIST_MOVES = {"operator": "operator/local", "service": "service/release-bot"}`), "remote_alpha_upgrade_ags.py: want the line"},
+		{"the AGS upgrade moves another entry", doc, examples, withScript("scripts/internal/remote_alpha_upgrade_service.py", `ALLOWLIST_MOVES = {"operator": "operator/local"}`, `ALLOWLIST_MOVES = {"operator": "operator/local", "service": "service/release-bot"}`), "remote_alpha_upgrade_service.py: want the line"},
 		{"the list stops naming the setup", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n", "    bring-up configs an operator copies from them.\n"), examples, scripts, "which " + setupScript + " does"},
 		{"the list says the setup writes the operator only on request", replaced(doc, "`scripts/72_supported_local_setup.sh setup`\n    writes.\n", "`scripts/72_supported_local_setup.sh setup`\n    writes when asked to.\n"), examples, scripts, "which " + setupScript + " does"},
 		{"the setup's line moved into a paragraph after the list's bullet", replaced(doc, "    bring-up configs an operator copies from them;\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n", "    bring-up configs an operator copies from them.\n\nAlso:\n  - the AGS and ES configs that `scripts/72_supported_local_setup.sh setup`\n    writes.\n\n"), examples, scripts, "which " + setupScript + " does"},
@@ -601,12 +712,14 @@ func TestDocsPointToTheCallersList(t *testing.T) {
 	}
 }
 
-// TestScriptsThatNameTheCallerAllowlistAreKnown fails when a script starts
-// to name allowed_spiffe_path_prefixes, or names it more often, so someone
-// checks whether it now adds a caller the list in configuration.md does not
-// name.
+// TestFilesThatNameTheCallerAllowlistAreKnown reads the repository's files
+// (from repositoryFiles) under scripts/, .examples/ and .runbooks/ and fails
+// when a file starts to name allowed_spiffe_path_prefixes, or names it more
+// or less often, so someone checks whether it now adds a caller the list in
+// configuration.md does not name.
 func TestFilesThatNameTheCallerAllowlistAreKnown(t *testing.T) {
-	found, err := callersAllowlistMentionCounts(os.DirFS("."))
+	files, _ := repositoryFiles(t)
+	found, err := callersAllowlistMentionCounts(os.DirFS("."), files)
 	if err != nil {
 		t.Fatal(err)
 	}

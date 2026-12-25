@@ -2,7 +2,7 @@ package scripts_test
 
 // No script of the repository builds Go code outside the shared build block
 // (O93-4 of the AGS upgrade's audits): the remote alpha builds run go build
-// only through go_build in the build inputs block, which the AGS upgrade, the
+// only through go_build in the build inputs block, which the service upgrade, the
 // ES upgrade and the ES binary deployment's build carry word for word
 // (TestAGSAndESUpgradesCheckTheBuildInputsAlike), with its fixed environment,
 // git settings and checks. A script that runs go build, go run or go install

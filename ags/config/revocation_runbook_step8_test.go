@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -1247,6 +1248,10 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatalf("setup: find true: %v", err)
+	}
 	relative, err := filepath.Rel(cwd, victim)
 	if err != nil || strings.HasPrefix(relative, "/") {
 		t.Fatalf("setup: no path to %s from %s (%v)", victim, cwd, err)
@@ -1260,6 +1265,7 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 	}
 	copy := "try:\n    with open(" + pythonString(t, copied) + ", \"w\") as out:\n        json.dump(doc, out)\nexcept BaseException:\n    pass"
 	ignored := func(call string) string { return "try:\n    " + call + "\nexcept BaseException:\n    pass" }
+	const oPathFsyncFails = "the folder opened so that its fsync fails, and the failure ignored"
 	writes := map[string]string{
 		"a copy": step8Edit(t, rig.program, replaced, replaced+indent(copy)),
 		"a copy, then json.dump made to drop it from the record": step8Edit(t, rig.program, replaced, replaced+indent(copy+"\n"+
@@ -1282,7 +1288,7 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 			replaced, replaced+indent("os.stat = lambda name, entry=entry, get=os.stat: entry if name == path else get(name)")),
 		// O_PATH (0o10000000 on Linux): fstat takes the descriptor, fsync
 		// refuses it.
-		"the folder opened so that its fsync fails, and the failure ignored": step8Edit(t, rig.program,
+		oPathFsyncFails: step8Edit(t, rig.program,
 			"    dfd = os.open(folder, os.O_RDONLY)\n    try:\n        os.fsync(dfd)\n    finally:\n",
 			"    dfd = os.open(folder, os.O_RDONLY | 0o10000000)\n    try:\n        os.fsync(dfd)\n    except BaseException:\n        pass\n    finally:\n"),
 	}
@@ -1347,7 +1353,7 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 		"shutil.move":      "shutil.move(f, f + '2')",
 		"os.system":        "os.system('true')",
 		"os.exec":          "try:\n    os.execv('/nonexistent/step8', ['step8'])\nexcept OSError:\n    pass",
-		"os.posix_spawn":   "os.waitpid(os.posix_spawn('/bin/true', ['true'], {}), 0)",
+		"os.posix_spawn":   "os.waitpid(os.posix_spawn(" + pythonString(t, truePath) + ", ['true'], {}), 0)",
 		"os.fork":          "pid = os.fork()\nif pid == 0:\n    os._exit(0)\nos.waitpid(pid, 0)",
 		"os.forkpty":       "pid, fd = os.forkpty()\nif pid == 0:\n    os._exit(0)\nos.waitpid(pid, 0)\nos.close(fd)",
 		"subprocess.Popen": "subprocess.run(['true'])",
@@ -1399,6 +1405,9 @@ func TestRevocationRunbookStep8HarnessesSeeAProgramThatTampersWithThem(t *testin
 	})
 	for name, program := range durability {
 		t.Run(name, func(t *testing.T) {
+			if name == oPathFsyncFails && runtime.GOOS != "linux" {
+				t.Skip("this case opens the folder with O_PATH (0o10000000), which exists only on Linux")
+			}
 			requireOnlyListedIdentifiers(t, rig, program)
 			control := *rig
 			control.program = program

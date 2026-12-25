@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// The build settings check that the AGS upgrade, the ES upgrade and the ES
+// The build settings check that the service upgrade, the ES upgrade and the ES
 // binary deployment carry word for word (build_settings_problem in their
 // shared "go build info" block) reads what a binary's Go build info records,
 // and nothing else. Under -trimpath, which every remote alpha build uses,

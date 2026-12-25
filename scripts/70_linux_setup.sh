@@ -293,6 +293,130 @@ ensure_user_in_docker_group() {
   DOCKER_GROUP_CHANGED=1
 }
 
+# BEGIN nomad_release (scripts/remote_alpha_host_updates.sh and the tests run these functions on their own)
+# The one Nomad this repository supports: the release that CI tests ES
+# against, from HashiCorp's archive, checked against the SHA-256 below, which
+# comes from the release's own SHA256SUMS file. It is not HashiCorp's apt
+# package: that package has no version here, restarts Nomad whenever apt
+# upgrades it, and gives /etc/nomad.d, which root's Nomad reads, to another
+# account each time.
+NOMAD_RELEASE="2.1.1"
+NOMAD_BINARY="/usr/local/bin/nomad"
+NOMAD_UNIT_PATH="/etc/systemd/system/nomad.service"
+
+# nomad_release_fetch <folder>: download the release for this machine into
+# <folder>, check it, and unpack its nomad there.
+nomad_release_fetch() {
+  local dir=$1
+  local arch
+  local sha256
+
+  case "$(uname -m)" in
+    x86_64|amd64)
+      arch="amd64"
+      sha256="073084f7690fdaea756ff1eff8b669b25c3a6c17778f19ae0c47606973ed3f39"
+      ;;
+    aarch64|arm64)
+      arch="arm64"
+      sha256="ed7222af2f9b924262a8c4e053688ad9e7a7c82fa9485d6d147261072b3b8d50"
+      ;;
+    *)
+      echo "nomad: no release of Nomad ${NOMAD_RELEASE} is pinned for $(uname -m)" >&2
+      return 1
+      ;;
+  esac
+  curl --fail --location --proto =https --silent --show-error -o "${dir}/nomad.zip" \
+    "https://releases.hashicorp.com/nomad/${NOMAD_RELEASE}/nomad_${NOMAD_RELEASE}_linux_${arch}.zip" || return 1
+  if [[ "$(sha256sum "${dir}/nomad.zip" | awk '{print $1}')" != "${sha256}" ]]; then
+    echo "nomad: the archive of Nomad ${NOMAD_RELEASE} for ${arch} does not have its pinned SHA-256 ${sha256}" >&2
+    return 1
+  fi
+  unzip -q "${dir}/nomad.zip" nomad -d "${dir}"
+}
+
+# nomad_service_unit: print nomad.service, with the settings of HashiCorp's
+# own unit. Nomad runs as root, which its client needs.
+nomad_service_unit() {
+  cat <<EOF
+# Managed by Execution Substrate scripts/70_linux_setup.sh.
+[Unit]
+Description=Nomad
+Documentation=https://developer.hashicorp.com/nomad/docs
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=root
+Group=root
+Type=notify
+EnvironmentFile=-/etc/nomad.d/nomad.env
+ExecStart=${NOMAD_BINARY} agent -config /etc/nomad.d
+ExecReload=/bin/kill -HUP \$MAINPID
+KillMode=process
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+LimitNPROC=infinity
+TasksMax=infinity
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+# END nomad_release
+
+# Root runs the Nomad at NOMAD_BINARY, so only root may be able to change the
+# file, or a folder above it. remote_alpha_host_updates.sh refuses a host
+# where that is not so.
+nomad_binary_is_roots() {
+  local path="${NOMAD_BINARY}"
+  local type="f"
+  local advice="Remove it (sudo rm ${path})"
+
+  while :; do
+    if [[ -e "${path}" || -L "${path}" ]] && [[ -z "$(find "${path}" -prune -type "${type}" -user 0 ! -perm -020 ! -perm -002)" ]]; then
+      echo "nomad: ${path} is a link, or someone other than root can change it, and root runs ${NOMAD_BINARY}. ${advice} and rerun this script." >&2
+      return 1
+    fi
+    [[ "${path}" != / ]] || return 0
+    path="$(dirname -- "${path}")"
+    type="d"
+    advice="Put a folder there that only root can change (sudo chown root:root ${path} && sudo chmod go-w ${path})"
+  done
+}
+
+# Install the pinned Nomad and its unit. A host that has another Nomad keeps
+# it and the setup stops: an upgrade needs a backup of Nomad's state, which
+# cannot go back to an older version, and a Nomad at another place is one that
+# this script did not install.
+install_nomad_release() {
+  local installed
+  local work
+
+  nomad_binary_is_roots || return 1
+  if ! installed="$(command -v nomad)"; then
+    echo "==> Installing Nomad ${NOMAD_RELEASE}"
+    work="$(mktemp -d)"
+    if ! nomad_release_fetch "${work}"; then
+      rm -rf -- "${work}"
+      return 1
+    fi
+    sudo install -o root -g root -m 0755 "${work}/nomad" "${NOMAD_BINARY}"
+    rm -rf -- "${work}"
+  elif [[ "${installed}" != "${NOMAD_BINARY}" ]]; then
+    echo "nomad: this host already has a Nomad at ${installed}, and this script puts it at ${NOMAD_BINARY} only. Use a fresh host, or remove that Nomad with /etc/nomad.d and /opt/nomad, which ends every job it knows, and rerun this script." >&2
+    return 1
+  elif [[ "$(nomad version | head -n 1)" != "Nomad v${NOMAD_RELEASE}" ]]; then
+    echo "nomad: this host already has $(nomad version | head -n 1) at ${installed}. Move it to Nomad ${NOMAD_RELEASE} with 'sudo scripts/remote_alpha_host_updates.sh upgrade-nomad', from a clone that root owns, and rerun this script." >&2
+    return 1
+  fi
+  nomad_service_unit | sudo tee "${NOMAD_UNIT_PATH}" >/dev/null
+  sudo chmod 0644 "${NOMAD_UNIT_PATH}"
+  sudo systemctl daemon-reload
+}
+
 # BEGIN nomad_tls (the tests run these functions on their own)
 # Nomad's HTTPS identity: a server certificate for server.global.nomad,
 # localhost, 127.0.0.1 and ::1, signed by a CA that signs nothing else. The CA's
@@ -832,9 +956,11 @@ EOF
 
 # BEGIN nomad_acl_bootstrap (the tests run these functions on their own)
 # nomad_curl <curl args...>: HTTPS to Nomad only, TLS 1.3, trusting only
-# Nomad's CA, with no proxy.
+# Nomad's CA, with no proxy; waits at most 5 seconds to connect and 10
+# seconds for the whole request.
 nomad_curl() {
-  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null "$@"
+  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+    --connect-timeout 5 --max-time 10 "$@"
 }
 
 # require_nomad_listener: every socket listening where NOMAD_HTTP_ADDR points
@@ -887,25 +1013,33 @@ nomad_token_curl() {
 
 # Bootstrap Nomad's ACLs once. The management secret is written root-only
 # before Nomad sees it, so a lost response never loses it, and a rerun reuses
-# it. Nomad needs a leader to bootstrap; it elects one a few seconds after
-# start, so this is the script's one bounded wait.
+# it. A leader request must succeed and name a leader to end the wait. If the
+# saved token check gets no answer, it stops, keeps the secret file and can be
+# run again. Nomad elects a leader a few seconds after start, so this is the
+# script's one bounded wait.
 bootstrap_nomad_acl() {
   local secret=""
   local created=0
   local status
   local response_path
   local leader=""
-  local waited=0
+  local got_leader=0
+  local deadline=$((SECONDS + NOMAD_LEADER_WAIT_SECONDS))
 
-  # Nomad answers "" while it elects a leader; only a named leader counts.
-  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); }; do
-    if (( waited >= NOMAD_LEADER_WAIT_SECONDS )); then
-      echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
-      return 1
+  # Nomad answers "" while it elects a leader; only a successful request that
+  # names a leader counts.
+  while ((SECONDS < deadline)); do
+    if leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" &&
+      (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+      got_leader=1
+      break
     fi
     sleep 1
-    waited=$((waited + 1))
   done
+  if (( got_leader == 0 )); then
+    echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
+    return 1
+  fi
   require_nomad_listener || return 1
 
   if ! sudo test -d "${NOMAD_ACL_DIR}"; then
@@ -925,6 +1059,11 @@ bootstrap_nomad_acl() {
 
   response_path="$(mktemp)"
   status="$(nomad_token_curl "${secret}" --silent --output "${response_path}" --write-out '%{http_code}' "${NOMAD_HTTP_ADDR}/v1/acl/token/self")" || status="000"
+  if [[ "${status}" == "000" ]]; then
+    cleanup_tempfiles "${response_path}"
+    echo "nomad acl: the management token check got no answer; ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} is kept, and the script can be run again" >&2
+    return 1
+  fi
   if [[ "${status}" == "200" ]] && grep -q '"Type":"management"' "${response_path}"; then
     cleanup_tempfiles "${response_path}"
     NOMAD_QUALIFY_TOKEN="${secret}"
@@ -1006,7 +1145,10 @@ import os
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1026,7 +1168,12 @@ if not base_url.startswith("https://"):
     raise SystemExit("nomad: the Nomad address must use https")
 headers = {"X-Nomad-Token": os.environ.get("NOMAD_TOKEN", "")}
 try:
-    nodes = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/nodes", headers=headers)))
+    nodes = json.load(
+        nomad_opener.open(
+            urllib.request.Request(f"{base_url}/v1/nodes", headers=headers),
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+    )
 except Exception:
     raise SystemExit(1)
 
@@ -1038,7 +1185,17 @@ for node in ready:
     node_id = (node.get("ID") or "").strip()
     if not node_id:
         raise SystemExit(1)
-    detail = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers=headers)))
+    try:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers=headers,
+        )
+        detail = json.load(nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS))
+    except Exception:
+        raise SystemExit(1)
+    if not isinstance(detail, dict):
+        raise SystemExit(1)
     attrs = detail.get("Attributes") or {}
     try:
         cpu_total_compute = int(str(attrs.get("cpu.totalcompute", "0")).strip() or "0")
@@ -1142,9 +1299,15 @@ qualify_supported_substrate() {
 import json
 import os
 import pathlib
+import re
 import ssl
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
+from decimal import Decimal
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1168,7 +1331,10 @@ if not isinstance(leader, str) or not leader.strip():
     raise SystemExit("nomad: leader missing")
 
 agent = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
-config = agent.get("config") or {}
+if not isinstance(agent, dict):
+    raise SystemExit("nomad: the /v1/agent/self answer is not a JSON object")
+raw_config = agent.get("config")
+config = raw_config if isinstance(raw_config, dict) else {}
 if config.get("DevMode") is True:
     raise SystemExit("nomad: agent reports DevMode=true; this VM is not a supported profile")
 # Nomad reports "true" or "false", as a string.
@@ -1177,23 +1343,220 @@ serf = stats.get("serf") if isinstance(stats.get("serf"), dict) else {}
 if serf.get("encrypted") != "true":
     raise SystemExit("nomad: the agent does not encrypt its gossip; it reads the keyring this script writes only when it starts, so restart nomad.service (sudo systemctl restart nomad) and rerun")
 
-nodes = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+# Nomad reports the configured server GC thresholds in config.Server as Go
+# duration strings; an empty string means Nomad's default. The supported
+# setup keeps jobs for 24h and leaves evaluation collection at Nomad's
+# 1 hour default.
+JOB_RETENTION_NS = 24 * 3600 * 1_000_000_000
+EVAL_RETENTION_FLOOR_NS = 3600 * 1_000_000_000
+CONFIG_HINT = (
+    "check /etc/nomad.d (nomad.hcl and any later *.hcl or *.json file there, "
+    "or a later value in the same file) and restart nomad.service"
+)
+_DURATION_UNITS = {
+    "ns": 1,
+    "us": 1_000,
+    "µs": 1_000,
+    "μs": 1_000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60_000_000_000,
+    "h": 3_600_000_000_000,
+}
+
+
+def parse_duration_ns(text):
+    sign = 1
+    if text[0] in "+-":
+        if text[0] == "-":
+            sign = -1
+        text = text[1:]
+    if text == "":
+        return None
+    if text == "0":
+        return 0
+    total = 0
+    while text:
+        match = re.match(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", text)
+        if match is None:
+            return None
+        number = match.group(0)
+        text = text[match.end():]
+        unit_match = re.match(r"[^0-9.]+", text)
+        if unit_match is None:
+            return None
+        unit = unit_match.group(0)
+        if unit not in _DURATION_UNITS:
+            return None
+        text = text[unit_match.end():]
+        total += int(Decimal(number) * _DURATION_UNITS[unit])
+    return sign * total
+
+
+JSON_TYPE_NAMES = {
+    type(None): "null",
+    bool: "boolean",
+    int: "number",
+    float: "number",
+    str: "string",
+    list: "array",
+    dict: "object",
+}
+
+
+def json_type_name(value):
+    return JSON_TYPE_NAMES.get(type(value), "object")
+
+
+def server_config_value(agent, field):
+    config_value = agent.get("config")
+    if "config" not in agent:
+        raise SystemExit("nomad: the /v1/agent/self answer is missing config; " + CONFIG_HINT)
+    if not isinstance(config_value, dict):
+        raise SystemExit(
+            f"nomad: the /v1/agent/self answer reports config as {json_type_name(config_value)} "
+            f"{json.dumps(config_value)}, not an object; " + CONFIG_HINT
+        )
+    if "Server" not in config_value:
+        raise SystemExit("nomad: the /v1/agent/self answer is missing config.Server; " + CONFIG_HINT)
+    server = config_value.get("Server")
+    if not isinstance(server, dict):
+        raise SystemExit(
+            f"nomad: the /v1/agent/self answer reports config.Server as {json_type_name(server)} "
+            f"{json.dumps(server)}, not an object; " + CONFIG_HINT
+        )
+    if field not in server:
+        raise SystemExit(f"nomad: the /v1/agent/self answer is missing config.Server.{field}; " + CONFIG_HINT)
+    value = server[field]
+    if not isinstance(value, str):
+        raise SystemExit(
+            f"nomad: the /v1/agent/self answer reports config.Server.{field} as {json_type_name(value)} "
+            f"{json.dumps(value)}, not a string duration; " + CONFIG_HINT
+        )
+    return value
+
+
+job_raw = server_config_value(agent, "JobGCThreshold")
+if job_raw == "":
+    raise SystemExit(
+        "nomad: the running agent's job retention (config.Server.JobGCThreshold) is "
+        "\"\" (unset; Nomad's default is 4h), not the documented 24h (24 hours); " + CONFIG_HINT
+    )
+job_ns = parse_duration_ns(job_raw)
+if job_ns is None:
+    raise SystemExit(
+        f"nomad: the running agent reports config.Server.JobGCThreshold={json.dumps(job_raw)}, "
+        "which is not a duration; " + CONFIG_HINT
+    )
+if job_ns != JOB_RETENTION_NS:
+    raise SystemExit(
+        f"nomad: the running agent's job retention (config.Server.JobGCThreshold) is {json.dumps(job_raw)}, "
+        "not the documented 24h (24 hours); " + CONFIG_HINT
+    )
+
+eval_raw = server_config_value(agent, "EvalGCThreshold")
+if eval_raw == "":
+    eval_ns = EVAL_RETENTION_FLOOR_NS
+else:
+    eval_ns = parse_duration_ns(eval_raw)
+    if eval_ns is None:
+        raise SystemExit(
+            f"nomad: the running agent reports config.Server.EvalGCThreshold={json.dumps(eval_raw)}, "
+            "which is not a duration; " + CONFIG_HINT
+        )
+if eval_ns < EVAL_RETENTION_FLOOR_NS:
+    raise SystemExit(
+        f"nomad: the running agent's evaluation retention (config.Server.EvalGCThreshold) is {json.dumps(eval_raw)}, "
+        "below the documented floor of 1h (1 hour, Nomad's default when unset); " + CONFIG_HINT
+    )
+
+try:
+    nodes = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    raise SystemExit("nomad: the node list could not be read")
+if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+    raise SystemExit("nomad: the node list is not a JSON list of objects")
+
+
+def node_display_name(node):
+    for key in ("Name", "ID"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return "unknown"
+
+
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    shown = []
+    length = 0
+    for character in text:
+        piece = character if character.isprintable() else ascii(character)[1:-1]
+        if length + len(piece) > 200:
+            break
+        shown.append(piece)
+        length += len(piece)
+    if shown:
+        return "".join(shown)
+    return type(error).__name__
+
+
 ready = [node for node in nodes if node.get("Status") == "ready"]
 if not ready:
     raise SystemExit("nomad: no ready client nodes")
+if len(ready) > 1:
+    names = ", ".join(node_display_name(node) for node in ready)
+    raise SystemExit(
+        f"nomad: {len(ready)} ready client nodes ({names}); ES supports exactly one: stop the others"
+    )
 
 reasons = []
 schedulable = []
 for node in ready:
-    node_id = (node.get("ID") or "").strip()
-    node_name = (node.get("Name") or node_id or "unknown").strip()
+    raw_id = node.get("ID")
+    node_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    node_name = node_display_name(node)
     if not node_id:
         reasons.append(f"{node_name}=missing-id")
         continue
-    detail = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers=headers)))
-    attrs = detail.get("Attributes") or {}
-    drivers = detail.get("Drivers") or {}
-    docker = drivers.get("docker") or {}
+    try:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers=headers,
+        )
+        detail = json.load(nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS))
+    except Exception as exc:
+        reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
+        continue
+    if not isinstance(detail, dict):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = detail.get("Attributes")
+    drivers = detail.get("Drivers")
+    docker = None
+    node_resources = detail.get("NodeResources")
+    networks = None
+    if isinstance(drivers, dict):
+        docker = drivers.get("docker")
+    if isinstance(node_resources, dict):
+        networks = node_resources.get("Networks")
+    if (
+        (attrs is not None and not isinstance(attrs, dict))
+        or (drivers is not None and not isinstance(drivers, dict))
+        or (docker is not None and not isinstance(docker, dict))
+        or (node_resources is not None and not isinstance(node_resources, dict))
+        or (networks is not None and not isinstance(networks, list))
+        or any(not isinstance(network, dict) for network in (networks or []))
+    ):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = attrs or {}
+    docker = docker or {}
+    networks = networks or []
     try:
         cpu_total_compute = int(str(attrs.get("cpu.totalcompute", "0")).strip() or "0")
     except Exception:
@@ -1205,7 +1568,6 @@ for node in ready:
         reasons.append(f"{node_name}=docker:{docker.get('HealthDescription') or 'unhealthy'}")
         continue
     # ES's jobs need a host-mode network on the node (network_interface above).
-    networks = (detail.get("NodeResources") or {}).get("Networks") or []
     if not any(isinstance(network, dict) and network.get("Mode") == "host" for network in networks):
         reasons.append(f"{node_name}=no-host-network")
         continue
@@ -1229,6 +1591,25 @@ PY
   SUPPORTED_SUBSTRATE_READY=1
 }
 
+# Install the weekly update window from the new clone, so that Ubuntu's daily
+# security updates do not restart the services ES needs at any time of day.
+# Its tool refuses to run as root from a folder another account can change, so
+# it runs from a copy that only root can.
+install_update_window() {
+  local copy
+
+  if [[ ! -f "${CLONE_DIR}/scripts/remote_alpha_host_updates.sh" ]]; then
+    echo "update window: the clone has no scripts/remote_alpha_host_updates.sh, so it is not installed; install it from a later commit with 'sudo scripts/remote_alpha_host_updates.sh install-window'" >&2
+    return 0
+  fi
+  echo "==> Installing the update window"
+  copy="$(sudo mktemp -d /root/execution-substrate-setup.XXXXXX)"
+  sudo cp -R --no-preserve=all -- "${CLONE_DIR}/scripts" "${copy}/"
+  sudo chmod -R u=rwX,go=rX "${copy}/scripts"
+  sudo bash "${copy}/scripts/remote_alpha_host_updates.sh" install-window
+  sudo rm -rf -- "${copy}"
+}
+
 # Non-mutating Go archive selection must run before the first sudo invocation.
 select_go_toolchain_archive
 require_go_toolchain_archive_cleanup_trap_ownership
@@ -1250,12 +1631,14 @@ sudo apt-get install -y \
   python3 \
   software-properties-common \
   unzip \
+  needrestart \
+  unattended-upgrades \
   docker.io
 
 install_go_toolchain
 
-# Add the official HashiCorp apt repository so vault and nomad come from a
-# predictable source on Ubuntu/Debian systems.
+# Add the official HashiCorp apt repository so vault comes from a predictable
+# source on Ubuntu/Debian systems.
 echo "==> Configuring HashiCorp apt repository"
 curl -fsSL https://apt.releases.hashicorp.com/gpg | \
   sudo gpg --dearmor -o "$HASHICORP_KEYRING"
@@ -1263,9 +1646,11 @@ echo \
   "deb [signed-by=$HASHICORP_KEYRING] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | \
   sudo tee "$HASHICORP_LIST" >/dev/null
 
-echo "==> Installing Nomad and Vault"
+echo "==> Installing Vault"
 sudo apt-get update
-sudo apt-get install -y nomad vault
+sudo apt-get install -y vault
+
+install_nomad_release
 
 echo "==> Enabling Docker"
 sudo systemctl enable --now docker
@@ -1338,6 +1723,8 @@ if ! git clone "$REPO_URL" "$CLONE_DIR"; then
   fi
   exit 1
 fi
+
+install_update_window
 
 echo "==> Verifying required tools"
 printf 'git: '; git --version

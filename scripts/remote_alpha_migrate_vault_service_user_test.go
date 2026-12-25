@@ -229,6 +229,8 @@ require_backup_ok() {
   fi
 }
 
+loaded() { grep -qs daemon-reload "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}"; }
+`+serviceOtherUnits+`
 case "$1" in
   daemon-reload)
     require_backup_ok
@@ -242,16 +244,43 @@ case "$1" in
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl restart $2" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
     fi
+    # The process gets the unit's account, before it answers its first call.
+    account=root:root
+    if [ "$("$0" show "$2" --property=User,Group | grep -Ec '^(User|Group)=vault$')" = 2 ]; then
+      account=vault:vault
+    fi
+    echo "$account" > "${0%%/*}/vault-process-starts"
+    exit 0
+    ;;
+  stop|start|reset-failed)
+    require_backup_ok
+    if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
+      printf '%%s\n' "systemctl $*" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
+    fi
     exit 0
     ;;
   is-active|is-enabled)
     exit 0
     ;;
+  list-dependencies)
+    [ "$*" = "list-dependencies --reverse --all --plain --full vault.service" ] || exit 1
+    list_needing vault.service
+    exit 0
+    ;;
   show)
     service_name="$2"
     if [ "$service_name" != "vault" ] && [ "$service_name" != "vault.service" ]; then
-      exit 1
+      show_other "$@"
+      exit 0
     fi
+    asked=""
+    value_only=false
+    for arg; do
+      case "$arg" in
+        --property=*) asked=",${arg#--property=}," ;;
+        --value) value_only=true ;;
+      esac
+    done
     user=""
     group=""
     umask=""
@@ -266,10 +295,32 @@ case "$1" in
         umask="0027"
       fi
     fi
-    cat <<EOF
-User=${user}
-Group=${group}
-UMask=${umask}
+    bound_by="${REMOTE_ALPHA_TEST_VAULT_BOUND_BY:-}"
+    dropins="${SERVICE_DROPIN_TEST_DROPINS:-}"
+    if loaded; then
+      bound_by="${bound_by}${REMOTE_ALPHA_TEST_VAULT_BOUND_BY_AFTER_RELOAD:-}"
+      dropins="${dropins}${SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD:-}"
+    fi
+    # Like systemd, it shows nothing that it is not asked for.
+    while IFS= read -r line; do
+      case "$asked" in
+        *",${line%%%%=*},"*)
+          if [ "$value_only" = true ]; then
+            line="${line#*=}"
+          fi
+          printf '%%s\n' "$line"
+          ;;
+      esac
+    done <<EOF
+Restart=on-failure
+RestartUSec=100ms
+MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
+DropInPaths=${dropins}
+BoundBy=${bound_by}
+PropagatesStopTo=${REMOTE_ALPHA_TEST_VAULT_PROPAGATES_STOP_TO:-}
+User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}
+Group=${REMOTE_ALPHA_TEST_SYSTEMD_GROUP-${group}}
+UMask=${REMOTE_ALPHA_TEST_SYSTEMD_UMASK-${umask}}
 ExecStart={ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=${REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE:-active}
@@ -279,14 +330,48 @@ EOF
     ;;
 esac
 exit 1
-`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, serviceDropinPID, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
+[ "$*" = '-c %%U:%%G /proc/%s' ] || exec /usr/bin/stat "$@"
+if [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT+x}" ]; then
+  echo "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT}"
+  [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT}" ]
+  exit
+fi
+cat "${0%%/*}/vault-process-account" 2>/dev/null || echo root:root
+`, serviceDropinPID))
 
-	writeExecutable(t, dir, "curl", `#!/bin/sh
+	// The stand-in takes the URL only from --url and refuses any argument that
+	// is not a known option or its value.
+	writeExecutable(t, dir, "curl", `#!/bin/bash
+if [ -e "${0%/*}/vault-process-starts" ]; then
+  mv "${0%/*}/vault-process-starts" "${0%/*}/vault-process-account"
+fi
+if [ -n "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH:-}" ]; then
+  { printf '%s\n' "$@"; echo "end of call"; } >> "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH}"
+fi
 url=""
-for arg in "$@"; do
-  case "$arg" in
-    http://*|https://*)
-      url="$arg"
+wformat=""
+cutoff=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fail-with-body|--silent|--show-error)
+      shift
+      ;;
+    --proto|--connect-timeout|--max-time|--cacert|--cert|--key)
+      shift 2
+      ;;
+    --write-out)
+      wformat="$2"
+      shift 2
+      ;;
+    --url)
+      url="$2"
+      shift 2
+      ;;
+    *)
+      echo "unexpected curl argument: $1" >&2
+      exit 2
       ;;
   esac
 done
@@ -296,31 +381,49 @@ case "$url" in
       echo "simulated vault health failure" >&2
       exit 1
     fi
-    cat <<'EOF'
-{"initialized":true,"sealed":false,"standby":false}
-EOF
+    body='{"initialized":true,"sealed":false,"standby":false}'
+    status=200
     ;;
   https://127.0.0.1:8445/health)
     if [ "${REMOTE_ALPHA_TEST_CURL_FAIL_ES_HEALTH:-false}" = "true" ]; then
       echo "simulated es health failure" >&2
       exit 1
     fi
-    cat <<'EOF'
-{"status":"healthy","ready":true,"service":"execution"}
-EOF
+    if [ "${REMOTE_ALPHA_TEST_CURL_ES_HEALTH_BODY+x}" = "x" ]; then
+      body="${REMOTE_ALPHA_TEST_CURL_ES_HEALTH_BODY}"
+    else
+      body='{"status":"healthy","ready":true,"service":"execution"}'
+    fi
+    status="${REMOTE_ALPHA_TEST_CURL_ES_HEALTH_STATUS:-200}"
+    cutoff="${REMOTE_ALPHA_TEST_CURL_ES_HEALTH_CUTOFF:-false}"
     ;;
   https://127.0.0.1:8445/v1/executions:contract)
     if [ "${REMOTE_ALPHA_TEST_CURL_FAIL_CONTRACT:-false}" = "true" ]; then
       echo "simulated contract failure" >&2
       exit 1
     fi
-    cat <<'EOF'
-{"schema_version":"execution-substrate.producer-contract/v1","service":"execution","governed_execution":{"contract":"governed-execution-producer/v1","enabled":true}}
-EOF
+    body='{"schema_version":"execution-substrate.producer-contract/v1","service":"execution","governed_execution":{"contract":"governed-execution-producer/v1","enabled":true}}'
+    status=200
     ;;
   *)
     echo "unexpected curl url: $url" >&2
     exit 1
+    ;;
+esac
+printf '%s' "$body"
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/$status}"
+fi
+if [ "$cutoff" = "true" ]; then
+  echo "curl: (18) transfer closed with 1 bytes remaining to read" >&2
+  exit 18
+fi
+case "$status" in
+  [0-9]*)
+    if [ "$status" -ge 400 ]; then
+      exit 22
+    fi
     ;;
 esac
 `)
@@ -698,7 +801,7 @@ remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflig
 		t.Fatalf("expected rollback notes, got %+v", backup)
 	}
 	postChecks := nestedMap(t, summary, "post_apply_checks")
-	for _, name := range []string{"vault_health", "es_health", "es_contract"} {
+	for _, name := range []string{"vault_process", "vault_health", "es_health", "es_contract"} {
 		check := jsonMap(t, postChecks[name])
 		if check["status"] != "pass" {
 			t.Fatalf("expected %s pass, got %+v", name, check)
@@ -761,6 +864,88 @@ remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflig
 	contractCheck := jsonMap(t, nestedMap(t, summary, "post_apply_checks")["es_contract"])
 	if contractCheck["status"] != "fail" {
 		t.Fatalf("expected failed contract check, got %+v", contractCheck)
+	}
+}
+
+func TestRemoteAlphaVaultServiceUserMigrationApplyRejectsESHealthStatusOtherThan200(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		status      string
+		setBody     bool
+		body        string
+		cutOff      bool
+		wantSummary string
+	}{
+		{name: "201 with a ready answer", status: "201", wantSummary: "HTTP 201"},
+		{name: "302 with a ready answer", status: "302", wantSummary: "HTTP 302"},
+		{name: "503 with a ready answer", status: "503", wantSummary: "HTTP 503"},
+		{name: "200 with an empty answer", status: "200", setBody: true, body: ""},
+		{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok"},
+		{name: "200 with a JSON list", status: "200", setBody: true, body: "[]"},
+		{name: "without a status", status: "missing", wantSummary: "status missing"},
+		{name: "200 with a ready answer that is not valid UTF-8", status: "200", setBody: true, body: "{\"status\":\"healthy\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}", wantSummary: "not valid UTF-8"},
+		{name: "200 with a ready answer cut off by curl", status: "200", cutOff: true, wantSummary: "curl: (18)"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tmpDir := t.TempDir()
+			fakeBin := filepath.Join(tmpDir, "bin")
+			if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+				t.Fatalf("mkdir fake bin: %v", err)
+			}
+			fixture := setupVaultServiceUserMigrationFixture(t, tmpDir)
+			summaryPath := filepath.Join(tmpDir, "apply-summary.json")
+			preflightPath := filepath.Join(tmpDir, "preflight.json")
+			mutationLogPath := filepath.Join(tmpDir, "mutations.log")
+			backupSentinelPath := filepath.Join(tmpDir, "backup.sentinel")
+			setupFakeVaultServiceUserMigrationCommands(t, fakeBin, fakeVaultServiceUserAccount{
+				Present:   true,
+				UID:       os.Getuid(),
+				GID:       os.Getgid(),
+				GroupName: "vault",
+			}, fixture, mutationLogPath)
+
+			env := []string{
+				"REMOTE_ALPHA_TEST_MUTATION_LOG_PATH=" + mutationLogPath,
+				"REMOTE_ALPHA_TEST_BACKUP_SENTINEL_PATH=" + backupSentinelPath,
+				"REMOTE_ALPHA_TEST_CURL_ES_HEALTH_STATUS=" + tc.status,
+			}
+			if tc.setBody {
+				env = append(env, "REMOTE_ALPHA_TEST_CURL_ES_HEALTH_BODY="+tc.body)
+			}
+			if tc.cutOff {
+				env = append(env, "REMOTE_ALPHA_TEST_CURL_ES_HEALTH_CUTOFF=true")
+			}
+			shellBody := fmt.Sprintf(`
+remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q
+`, summaryPath, preflightPath, fixture.BackupRootDir, fixture.ESConfigPath, fixture.HealthEnvPath)
+			output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(fakeBin, env...), shellBody)
+			if err == nil {
+				t.Fatalf("apply accepted %s\noutput=%s\nsummary=%s", tc.name, output, mustRead(t, summaryPath))
+			}
+			summary := readJSONFile(t, summaryPath)
+			if got := nestedMap(t, summary, "result")["status"]; got != "post_apply_validation_failed" {
+				t.Fatalf("result status %v, want post_apply_validation_failed\nsummary=%s", got, mustRead(t, summaryPath))
+			}
+			esHealth := jsonMap(t, nestedMap(t, summary, "post_apply_checks")["es_health"])
+			if got := esHealth["status"]; got != "fail" {
+				t.Fatalf("es_health status %v, want fail: %+v", got, esHealth)
+			}
+			if tc.wantSummary != "" {
+				if got := fmt.Sprint(esHealth["summary"]); !strings.Contains(got, tc.wantSummary) {
+					t.Fatalf("es_health summary %q does not name %q", got, tc.wantSummary)
+				}
+			}
+			if tc.cutOff {
+				if got := fmt.Sprint(esHealth["summary"]); strings.Contains(got, "HTTP ") {
+					t.Fatalf("cut-off answer named an HTTP status: %q", got)
+				}
+			}
+		})
 	}
 }
 

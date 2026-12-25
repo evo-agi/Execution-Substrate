@@ -16,6 +16,7 @@ import (
 	arscontract "execution-substrate/ars/contract"
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 func TestFetchArtifactDiscoveryRecordReturnsDiscoveryPayload(t *testing.T) {
@@ -309,7 +310,7 @@ func (f preparedArtifactFixture) resealed(t *testing.T) preparedArtifactFixture 
 	if err != nil {
 		t.Fatalf("canonicalize evidence: %v", err)
 	}
-	f.evidence.Seal = evidence.NewSeal(canonical, f.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(f.privateKey, canonical)))
+	f.evidence.Seal = evidencetest.Seal(t, canonical, f.keyID, f.privateKey)
 
 	identity := f.evidence.Claims.Package.Identity
 	f.discovery.Artifact.ArtifactDigest = identity.ArtifactDigest

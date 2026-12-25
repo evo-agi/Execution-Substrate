@@ -12,6 +12,7 @@ func TestCanonicalV2ExactAcceptedBytes(t *testing.T) {
 	valid := []string{
 		`{}`, `[]`, `null`, `true`, `false`, `0`, `-1`, `9007199254740993`,
 		`9223372036854775808`, `"-0"`, `"1.0"`, `"1e2"`, `"\\u0061"`,
+		`"a\"b"`, `{"":1}`, `{"":1,"a":2}`,
 		`{"a":1,"b":2}`, `"<>&  "`, `"é"`, `"\b\t\n\f\r\u0000\u001f"`,
 	}
 	for _, raw := range valid {
@@ -44,7 +45,7 @@ func TestCanonicalV2Refusals(t *testing.T) {
 		[]byte(`-0`), []byte(`01`), []byte(`+1`), []byte(`1.0`),
 		[]byte(`1e2`), []byte(`NaN`), []byte(`Infinity`),
 		[]byte(`"\/"`), []byte(`"\u0041"`), []byte(`"\u00AF"`),
-		[]byte(`"\ud800"`), []byte(`"\q"`), []byte(`"`),
+		[]byte(`"\ud800"`), []byte(`"\u00"`), []byte(`"\q"`), []byte(`"`),
 		[]byte("²"), []byte("٢"), []byte("２"), []byte("-٢"),
 		[]byte(strings.Repeat("[", 129) + "0" + strings.Repeat("]", 129)),
 		bytes.Repeat([]byte("x"), maxCanonicalBytes+1),

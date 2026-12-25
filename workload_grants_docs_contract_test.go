@@ -94,7 +94,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"| WI-3a | The caller authentication contract refuses `workload` caller paths |",
 		"| WI-3 | Named identities:",
 		"| WI-4 | Egress lanes:",
-		"| WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name",
+		"| WI-5 | Durable replay and operational formats carry the lane name",
 	} {
 		assertContainsAll(t, "F1 delivery table", delivery, row)
 	}
@@ -360,6 +360,10 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
+	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
+		[]string{"identity grants (WI-3)"}},
+	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
+		[]string{"identity grants (WI-3)"}},
 }
 
 type f1StatusSentence struct {
@@ -378,7 +382,8 @@ var (
 // WI-2, WI-3a or WI-3, "until then" or "until it lands") in a Markdown
 // paragraph, list item or table row that mentions F1. A sentence is read
 // within its block. Other phrasings, and status text about WI-4 and WI-5,
-// are outside its scope.
+// are outside its scope; f1StatusSentences lists the status sentences of the
+// design of named workload identities by hand.
 func scanF1StatusSentences(t *testing.T) []f1StatusSentence {
 	t.Helper()
 	files := []string{"PLANS.md"}
@@ -473,6 +478,9 @@ func TestF1StatusSentencesAreAllClassified(t *testing.T) {
 // sentence is still in its document and a marker of a part it speaks for is
 // already in ES Go code: the pull request that lands a part moves that
 // part's status sentences to the current rule in the same change.
+// It also fails when a listed sentence is no longer in its document although
+// none of its parts has landed: otherwise a reworded sentence that the scan
+// does not find would drop out of the check unseen.
 func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	landed := map[string]string{}
 	for _, root := range []string{"es", "internal", "cmd"} {
@@ -499,6 +507,13 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	}
 	for _, known := range f1StatusSentences {
 		if !strings.Contains(compactText(mustRead(t, known.file)), known.sentence) {
+			partLanded := false
+			for _, part := range known.parts {
+				partLanded = partLanded || landed[part] != ""
+			}
+			if !partLanded {
+				t.Errorf("%s no longer says %q, and none of its parts has landed: list the sentence as it reads now", known.file, known.sentence)
+			}
 			continue
 		}
 		for _, part := range known.parts {
