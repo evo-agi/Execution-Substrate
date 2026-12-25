@@ -707,7 +707,12 @@ turns into `operator/local`.
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`.
   A config with a submit setting that is present but blank (only white space)
-  is refused, not treated as prepare-only.
+  is refused, not treated as prepare-only. ES refuses a value of
+  `nomad.datacenter`, `execution.staging_root_dir`,
+  `execution.results_root_dir`, `execution.base_image`,
+  `execution.runtime_support_binary` or
+  `execution.spire_workload_api_socket_path` with white space before or after
+  it, naming the setting.
 - `execution.retained_result_auth.store_id`, `execution.retained_result_auth.key_id`, `execution.retained_result_auth.key_file` and `execution.runtime_identity_tmpfs_size` are submit-only: setting them alone does not configure submit, and ES refuses to start when submit is not configured and any of them is set, naming that field and saying to configure submit or remove it
 - the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
@@ -819,7 +824,11 @@ they were not passed or waived.
   - ES refuses to start when submit is not configured and any of `store_id`, `key_id` or `key_file` is set; these fields do not make submit configured themselves, so configure submit or remove the field
   - `store_id` and `key_id` are stable non-secret 1–32 byte ASCII identifiers matching `[a-z][a-z0-9_-]{0,31}`
   - `key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach ("Folders that runs reach"), to an externally provisioned regular file containing exactly 32 raw HMAC-SHA-256 key bytes; `/key` and `/` are outside the supported placement contract; ES itself has no default, generator, fallback, reuse of an existing service key, or automatic rotation for it. On the Remote Alpha box, the `provision-key` command of the ES upgrade script (`scripts/internal/remote_alpha_upgrade_es.py`) writes such a file from 32 random bytes, or accepts an existing one when it is a regular file with one link, owned by ES's user, with mode `0400` or `0600` and exactly 32 bytes, in a parent directory that is no symbolic link, is owned by ES's user or root and is not writable by group or others; it does not check that the file is outside the staging and results roots, which ES checks when it starts. The box's first ES upgrade made its key that way, and each later upgrade only checks that the key is still there. Elsewhere the operator provisions it
-  - exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way; no-follow key lookup preserves every component of the canonical configured key path, including a space in a parent component
+  - exclusion compares the key path with the effective `Clean(root)`
+    staging/results roots and with the folder of the SPIRE socket's path,
+    cleaned in the same way; no-follow key lookup preserves every component
+    of the canonical configured key path, including a space in a parent
+    component
   - supported-local setup requires the two stable non-secret identifiers and the key-file reference through trusted operator inputs `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID`, `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID`, and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`; the proof wrapper forwards these as guest-local metadata and never transfers a Mac key file
   - the key reference must be lexically outside the setup proof workspace and, through the wrapper, outside guest proof/bootstrap/repository and `/tmp/es-proof-*` cleanup scopes; this lexical check does not prove physical alias isolation or safety against a same-UID process
   - supported-local owned proof, bootstrap, repository, host collection and cleanup path scopes must be clean, single-leading-slash absolute non-root spellings; root, equality, and either ancestor/descendant overlap with the key reference fail closed before wrapper mutation or finalizer registration, while distinct sibling components remain distinct

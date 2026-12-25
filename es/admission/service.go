@@ -686,11 +686,10 @@ func validateExecutionRuntimeInputs(cfg esconfig.ExecutionConfig) error {
 }
 
 func validateSPIREWorkloadAPISocketPathConfigShape(path string) error {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
+	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("validate execution.spire_workload_api_socket_path: path is required")
 	}
-	if !filepath.IsAbs(trimmed) {
+	if !filepath.IsAbs(path) {
 		return fmt.Errorf("validate execution.spire_workload_api_socket_path: path must be absolute")
 	}
 	return nil

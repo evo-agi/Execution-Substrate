@@ -32,7 +32,6 @@ func TestResolveExecutionRuntimeProfileKeepsDefaultWhenAnnotationAbsent(t *testi
 
 func TestResolveExecutionRuntimeProfileTrimsConfiguredValues(t *testing.T) {
 	cfg := controlPlaneNormalShellProfileExecutionConfig()
-	cfg.BaseImage = "  alpine:3.20\n"
 	cfg.RuntimeProfiles.ControlPlaneNormalShell.Image = "  execution-substrate/control-plane-normal-shell:test "
 	cfg.RuntimeProfiles.ControlPlaneNormalShell.CodexCLIPath = " /usr/local/bin/codex "
 	cfg.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretPath = " proof-secrets/data/codex-runtime-profile "
@@ -60,7 +59,7 @@ func TestResolveExecutionRuntimeProfileTrimsConfiguredValues(t *testing.T) {
 	}
 	defaultProfile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{}, artifact)
 	if err != nil || defaultProfile.name != runtimeProfileDefaultStaticScript || defaultProfile.image != "alpine:3.20" {
-		t.Fatalf("expected trimmed default profile image, got %+v, %+v", defaultProfile, err)
+		t.Fatalf("expected default profile image, got %+v, %+v", defaultProfile, err)
 	}
 }
 
