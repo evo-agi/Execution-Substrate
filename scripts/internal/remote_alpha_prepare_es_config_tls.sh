@@ -2063,6 +2063,7 @@ remote_alpha_es_config_tls_prep_main() {
   local ownership_meta_path service_account_meta_path pre_service_account_meta_path rewrite_scope_meta_path
   local backup_meta_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
   local service_account_status=""
@@ -2103,8 +2104,9 @@ remote_alpha_es_config_tls_prep_main() {
   fi
 
   tmpdir="$(mktemp -d)"
+  printf -v tmpdir_literal '%q' "${tmpdir}"
   # The exit status tells how the run went, not whether this cleanup worked.
-  trap "rm -rf -- '${tmpdir}' || echo 'cannot remove the temporary folder ${tmpdir}, remove it by hand' >&2" EXIT
+  trap "rm -rf -- ${tmpdir_literal} || echo 'cannot remove the temporary folder '${tmpdir_literal}', remove it by hand' >&2" EXIT
 
   source_config_copy_path="${tmpdir}/source-es-config.json"
   source_runtime_meta_path="${tmpdir}/source-runtime.json"

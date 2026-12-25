@@ -4393,6 +4393,9 @@ Renew behavior:
   `scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh`.
 - The remote command invokes only `--status` or `--execute-renew` through
   `ssh -tt`; it passes no helper override flags.
+- Before `sudo` may ask for a password, the remote command enters the stage
+  folder that this run made and starts the helper by its name inside it. When
+  that folder is gone or replaced by then, nothing runs.
 - Current renewal is design-blocked because no authoritative Remote Alpha CA
   custody/signing topology exists for this host-local operator client
   identity.
@@ -6932,10 +6935,23 @@ The required operator flow for this binary-deployment surface is:
    to `es-binary-deployment-apply-summary.json`. It does so only when apply
    names the summary last on its stdout, which apply does once it has written
    it: without that line, a file at the path is incomplete or an earlier
-   run's. With `--apply` the wrapper first removes an earlier run's file of
-   that name from the output folder, so a run that stops, at whatever step,
-   leaves none there.
+   run's. With `--apply` the wrapper removes an earlier run's file of that
+   name from the output folder before it stages anything, so a run that
+   stops, at whatever step, leaves none there.
    `scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.
+   The wrapper removes an earlier run's
+   `es-binary-deployment-helper-staging-record.json` from the output folder
+   before it checks commands or stages anything, in both check-only and apply
+   modes; if it cannot remove it, the run stops there and the error names the
+   path. The wrapper writes the record to a new file beside its path and
+   renames it into place, with mode `0666` minus the umask, so the record is
+   whole or absent: if the record cannot be made, whether a small JSON file it
+   is built from cannot be read or the write fails, one stderr line names the
+   record's path and the reason, with no traceback, a run that would have
+   ended `0` ends `1`, a run that already failed keeps its exit code, the host
+   cleanup and the removal of the temporary folder still run, and the bytes
+   of a record that is written are unchanged.
+   `scripts/remote_alpha_deploy_run_record_test.go` holds this.
    Root refuses to write the
    summary through a symbolic link, and then names the backup path in its
    error instead. A hard link at that path is not refused: root writes the
@@ -6966,6 +6982,62 @@ The required operator flow for this binary-deployment surface is:
    `scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths,
    the fetch, the host's three answers and the kept artifact root, with and
    without `--interactive-sudo`.
+   `remote_cleanup_completed` is `true` only when every folder the run had
+   to remove on the host is gone, after the check ran and found it not
+   there, after a success, failed deployment or failed later step;
+   `transient_staging_removed` follows it, with two exceptions where it stays
+   `false`: an artifact root kept on purpose for an unfetched summary, which
+   is not a failed cleanup, and an `--interactive-sudo` run that ends early,
+   because a batch whose connection broke may still run and stage again. A run
+   that stops at the noninteractive sudo check before it makes any folder on
+   the host has nothing to clean up: both fields are `true`, no cleanup batch
+   runs and no cleanup line is printed, and the other fields, including
+   `remote_staged_path`, keep their values; with `--interactive-sudo` the
+   first host step already makes a folder. When the connection broke while
+   apply ran without `--interactive-sudo` (apply's exit status is 128 or
+   more), or the wrapper itself was stopped before apply ended, apply may
+   still run and need its programs: the cleanup removes the upload folder and
+   any unkept artifact root, leaves root's staging folder, says in one line
+   `cleanup left <folder> on <host> because apply may still run`, and both
+   fields are `false`. The host batch tries every folder even
+   if one removal fails and fails at the
+   end if a folder remains. The two user-owned `/tmp` folders are checked
+   as the SSH user. Without a password the root-owned staging folder is
+   checked with `sudo -n`, as it is removed; only explicit "there" and "not
+   there" answers count, and any other status, such as sudo refusing, is
+   "cannot tell" (sudo's stdout or stderr does not change the answer).
+   With `--interactive-sudo` the cleanup batch has no sudo and walks from
+   `/` to the staging folder's parent: an existing parent the user cannot
+   search is "cannot tell", while a missing parent means the folder is
+   gone. Each interactive batch looks with sudo, at its end, at whether the
+   staging folder is gone and leaves that answer in the run's artifact folder,
+   where the cleanup reads it before it removes that folder; it opens the
+   file of its answer once, before it makes the staging folder, which takes
+   the previous answer back, and a batch that cannot open it stops there.
+   A batch that is stopped while root still copies looks only after the
+   copying has ended.
+   Each staging batch enters the run's own upload folder in `/tmp`, and an
+   interactive one also its artifact folder, and uses bare file names there
+   (`remote_alpha_enter_run_folder`), so a batch that still runs when the
+   cleanup has removed them stops and does not start root's helper.
+   Only the exact answer "gone" counts as gone and the exact answer "left"
+   as left; an empty, cut-off or other answer counts as "cannot tell", and the
+   answer is used only when the walk cannot tell. With no answer file at all
+   no interactive batch reached staging, so nothing is said about it, also
+   when sudo refused its password. "Cannot tell" counts as not removed, sets the record false and
+   prints one stderr line, `cleanup cannot tell whether <folder> is gone on
+   <host>`; a folder left prints `cleanup left <folder> on <host>` once
+   and sets it false too. When the cleanup batch cannot run (exit other
+   than 0 and 3), one more stderr line in both modes, on the way out and in
+   the visible interactive cleanup, names the host and the folders that may
+   be left, and the record stays false. The exit status stays the one the
+   deployment or failed step gave. When the run stops before it makes any
+   folder on the host, the cleanup counts as complete and no cleanup batch
+   runs. In `--interactive-sudo` mode the interactive batch removes the
+   root-owned staging folder itself, its EXIT trap does not make the artifact
+   folder again after the cleanup removed it, and keeps the batch's exit
+   status, and the cleanup checks that folder too.
+   `--keep-staging-on-failure` leaves all of this unchanged.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.
@@ -8671,18 +8743,52 @@ copy's SHA-256, and that `created.json` names only `/etc/nomad.d/tls`)
 before it touches a service, stops ES and Nomad and confirms that both are
 stopped (if either will not stop, nothing is put back and the result is
 `rollback_failed`), puts every backed-up file back with its owner and mode,
-removes `/etc/nomad.d/tls`, starts Nomad and ES, and requires Nomad to name
-a leader within 90 seconds at the address the restored `nomad.hcl` serves
-(plain HTTP after a full restore), because ES's `/health` does not ask
-Nomad. It records `rolled_back`, `rolled_back_unhealthy` when ES's and
-AGS's `/health` do not answer as ready, or ES's contract does not answer
-200, within 60 seconds, or `rollback_failed`, with the failure.
+and removes every path `apply` created. Every file and every created path
+is tried: after verifying the backup, a file that cannot be put back or
+does not match its backup afterwards in bytes, mode, owner or group, or a
+created path that cannot be removed, is recorded with its path and error
+and the restore goes on with the next one. The result names the paths put
+back in `restored` (with `changed`), absent at the backup in
+`absent_at_backup`, removed in `removed`, and failed in `failed`, each with
+its error; a result with any failed path is a failed restore. An incomplete restore starts
+nothing: Nomad and ES stay stopped, because old and new files side by side
+must not run. A reboot of the host starts both again, so finish the restore
+before one. Only a restore with every file back and every created path
+removed starts Nomad and ES, and requires Nomad to name a leader within 90
+seconds at the address the restored `nomad.hcl` serves (plain HTTP after a
+full restore), because ES's `/health` does not ask Nomad. It then waits up to
+60 seconds until ES and AGS answer as ready, and looks at the host once more.
+That last look, which the report shows, decides: `rolled_back` needs every
+service active, ES's and AGS's `/health` ready, ES's contract at 200 and a
+Nomad that still names a leader (`nomad_leader` is in the report only when it
+names none). Otherwise the result is `rolled_back_unhealthy`, and
+`after_rollback_problem` says why, also when the state cannot be read, for
+example because `systemctl` does not answer for every service, or the wait
+could not ask at all (`error` in `after_rollback`). A restore that fails is
+`rollback_failed`, with the failure. A `rollback_failed` always records
+`after_rollback`: the state of the services, the health answers and a Nomad
+without a leader, read once without waiting, in every case (a service that does not stop, a file
+that cannot be put back, a service that does not start, a Nomad without a
+leader); what the restore put back and removed before the failure is in
+the rollback result too. If reading part of the state for `after_rollback`
+fails, `rollback_failure` keeps the first error and `after_rollback` records
+what could be read under its name, with an `error` that names what could not
+be read and why. `apply` prints its report before it writes `summary.json`:
+when the summary cannot be written, for example on a disk that turned
+read-only, the last line says so, the printed report is the only copy, and
+`apply` exits 1, also after an upgrade whose result is `applied`. A good
+`apply` ends with the same last look, in `after`: when it isn't good, the
+upgrade stays in place, the result is `applied_unhealthy`, `after_problem`
+says why, and `apply` names the reason and exits 1.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
-1 on any of those failures. Before it stops anything, `rollback` (and
-`restore`) refuses a backup whose `es.json` would not bind a namespace to a
-CA that ES's client CA file holds, or the user CA to `user`, or that would
-put back a `user/` allowlist entry `es.json` no longer lists; no backup may
-hold the client CA file, so the user identity helper's binding and its CA
+1 on any of those failures. `rollback` and `restore`, run by hand, print
+their JSON result even when the restore fails, then fail with the error
+line and exit 1; the error line names the files that are not back, at most
+five of them and then the number of the others. Before it stops anything,
+`rollback` (and `restore`) refuses a backup whose `es.json` would not bind a
+namespace to a CA that ES's client CA file holds, or the user CA to `user`,
+or that would put back a `user/` allowlist entry `es.json` no longer lists;
+no backup may hold the client CA file, so the user identity helper's binding and its CA
 must not come apart. `apply`, `rollback` and `restore` hold the helper's
 lock throughout ("ES upgrade rollback interaction" in the user identity
 section). It refuses a backup of ES PR #54's upgrade
@@ -8711,7 +8817,10 @@ submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
-`scripts/remote_alpha_upgrade_es_host_test.go` and
+`scripts/remote_alpha_upgrade_es_host_test.go`,
+`scripts/remote_alpha_upgrade_es_rollback_report_test.go`,
+`scripts/remote_alpha_upgrade_es_restore_outcome_test.go`,
+`scripts/remote_alpha_upgrade_es_signal_start_test.go` and
 `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,
 `apply`, the in-place check of a migrated host, the automatic rollback, an
 interrupted apply and `rollback` on a host-shaped folder with fake
@@ -8721,8 +8830,11 @@ part; payload binaries whose Go build info names another commit, another Go
 or a modified build; payload files of another owner or group; a validation
 warning about unreadable TLS files; failures at each step after the backup;
 damaged backups; an `apply` whose terminal hangs up and one whose output
-pipe closes; and `build` with a fake Go against a dirty checkout and build
-info that names another commit or a modified build.
+pipe closes; every-file and every-created-path restore attempts, failed
+paths in the result and error line, the whole `after_rollback` state on each
+`rollback_failed` case, and the rollback output kept as before; and `build`
+with a fake Go against a dirty checkout and build info that names another
+commit or a modified build.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

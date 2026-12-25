@@ -1669,12 +1669,15 @@ func TestRemoteAlphaHardeningExitStatusIsNotTheCleanups(t *testing.T) {
 	forEachHardeningTool(t, func(t *testing.T, service string) {
 		host := newHardeningToolHost(t, service)
 		host.body = `rm() { [[ "$1" != "-rf" ]] && command rm "$@"; }` + "\n" + host.body
-		output, err := host.run(t)
+		// The warning has to name the folder as it is, whatever is in its name.
+		writeTempFolderCleanupMktemp(t, host.dir)
+		tmpDir := makeTempFolderPath(t, t.TempDir(), `it's a "folder" $(false)`)
+		output, err := host.run(t, "TMPDIR="+tmpDir)
 		if err != nil {
 			t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
 		}
 		host.requireResult(t, true)
-		assertContainsAll(t, "output", output, "cannot remove the temporary folder /", ", remove it by hand\n")
+		assertContainsAll(t, "output", output, "cannot remove the temporary folder "+tmpDir+"/tmp.", ", remove it by hand\n")
 	})
 }
 

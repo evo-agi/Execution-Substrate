@@ -1866,6 +1866,7 @@ remote_alpha_egs_hardening_main() {
   local ownership_meta_path
   local service_account_meta_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
   local service=""
@@ -1900,8 +1901,9 @@ remote_alpha_egs_hardening_main() {
   remote_alpha_egs_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
+  printf -v tmpdir_literal '%q' "${tmpdir}"
   # The exit status tells how the run went, not whether this cleanup worked.
-  trap "rm -rf -- '${tmpdir}' || echo 'cannot remove the temporary folder ${tmpdir}, remove it by hand' >&2" EXIT
+  trap "rm -rf -- ${tmpdir_literal} || echo 'cannot remove the temporary folder '${tmpdir_literal}', remove it by hand' >&2" EXIT
 
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
   runtime_meta_path="${tmpdir}/runtime.json"

@@ -54,7 +54,7 @@ var revocationScopeSentences = []string{
 	"Fix that by hand in this shell, then run the restart block again and check that it prints `active`; if ES stopped, start it with `systemctl start es.service` after that.",
 	"The tools that hold the lock do not help here.",
 	"The AGS upgrade, the signing key rotation and the ES upgrade refuse to check or apply while AGS is stopped.",
-	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS does not answer.",
+	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS is not active.",
 	"The User Identity helper, when it changes AGS's files, restarts AGS itself on `ags.json` as step 8 left it, so the caller stays stopped.",
 	"Leave the locked shell with `exit`.",
 	"After this step, the `rollback` of the AGS upgrade and of the signing key rotation refuse a backup made before it, because `ags.json` is neither what their apply wrote nor what it replaced.",
@@ -226,7 +226,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
             copy, doc = egs_rollback_copy(copy, f"the backup copy of {path}")`)
 	// While AGS is stopped, the AGS upgrade, the key rotation and the ES
 	// upgrade refuse to check or apply, the ES upgrade's rollback starts only
-	// Nomad and ES and then refuses because AGS does not answer, and the User
+	// Nomad and ES and then refuses because AGS is not active, and the User
 	// Identity helper restarts AGS when it changes AGS's files.
 	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
 		`problems.append(f"{SERVICE.label} must run and answer /health as ready before the upgrade")`,
@@ -238,8 +238,10 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`block("services", "not every service is active")`)
 	upgradeES := mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py")
 	assertContainsAll(t, "ES upgrade rollback without AGS", upgradeES,
-		"    result = restore_host(args.backup_dir, say)\n    ok, after = health_after_restore()",
-		`raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")`,
+		"        result = restore_host(args.backup_dir, say)\n",
+		"    ok, after = health_after_restore()\n",
+		"    if stopped:\n        return f\"not every service is active ({', '.join(stopped)})\"\n",
+		"    if not ok:\n        raise Refusal(f\"{state_problem(after)}, after the rollback\")\n",
 		"    except Refusal as exc:\n        say(f\"remote alpha ES upgrade refused: {exc}\", sys.stderr)\n        return 1\n")
 	// Every line of the ES upgrade that names systemctl is on this exact list,
 	// so any other start (another unit, a flag before the verb, several units,
@@ -251,6 +253,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`state = run(["systemctl", "is-active", name]).stdout.strip()`,
 		`raise Refusal(f"{name} is {state!r} after systemctl stop")`,
 		`proc = run(["systemctl", "is-active", *SERVICES])`,
+		`return dict(zip(SERVICES, states)), f"systemctl is-active answered for {len(states)} of {len(SERVICES)} services: {why}"`,
 		`proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
