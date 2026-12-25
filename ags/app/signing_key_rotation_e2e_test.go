@@ -70,6 +70,7 @@ case "$1" in
     echo "ExecStart={ path=/usr/local/lib/execution-substrate/bin/$u ; argv[]=/usr/local/lib/execution-substrate/bin/$u -config /etc/execution-substrate/$u.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }" ;;
   stop) touch "$s/inactive-$2" ;;
   start|restart) rm -f "$s/inactive-$2" ;;
+  reset-failed) ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 2 ;;
 esac
 `
@@ -641,4 +642,59 @@ func TestSigningKeyRotationEndToEnd(t *testing.T) {
 			t.Fatalf("prepare X's first record after the rollback: %d %s", code, name)
 		}
 	})
+}
+
+// TestSigningKeyRotationMovesTheServicesToANewStore: the secret store is a
+// new one, whose keys have the old names. AGS and EGS cannot sign until the
+// rotation has moved them; afterwards they can, and ES takes nothing that was
+// sealed with a key of the earlier store, which somebody may have a copy of.
+func TestSigningKeyRotationMovesTheServicesToANewStore(t *testing.T) {
+	h := newRotationE2EHost(t)
+	h.restartAll()
+	const payload = "artifact payload bytes"
+	status, body, published := h.publish(payload)
+	if status != http.StatusOK {
+		t.Fatalf("publish before the new store: %d %s", status, body)
+	}
+	oldKeyID, _ := h.signer("ags")
+	oldKey := h.stack.fixture.agsPrivateKey
+
+	// What `vault_setup.sh init` leaves on such a host.
+	for role, store := range map[string]*secretstoretest.Server{"ags": h.stack.fixture.agsStore, "egs": h.stack.fixture.egsStore} {
+		public := store.Memory.AddSigningKey(role + "-signing-1")
+		h.writeJSON(h.path("etc/execution-substrate/secret-store/"+role+".json"), map[string]any{
+			"secret_store": store.Config(),
+			"signing_keys": []map[string]string{{"name": role + "-signing-1", "public_key_hex": hex.EncodeToString(public)}},
+		}, 0o644)
+	}
+	if status, body, _ := h.publish("published with a key that the new store does not have"); status != http.StatusInternalServerError {
+		t.Fatalf("publish with the new store and the old key: %d %s", status, body)
+	}
+
+	report, _, code := h.run("apply")
+	if problems := fmt.Sprint(report["problems"]); code != 1 || !strings.Contains(problems, "run this again with --new-store") {
+		t.Fatalf("apply exit %d with the problems %s, want it to name --new-store", code, problems)
+	}
+	report, stderr, code := h.run("apply", "--new-store")
+	if code != 0 || report["result"] != "rotated" {
+		t.Fatalf("apply --new-store exit %d result %v failure %v problems %v\nstderr %s", code, report["result"], report["failure"], report["problems"], stderr)
+	}
+	h.restartAll()
+	newKeyID, newKeyName := h.signer("ags")
+	if newKeyID == oldKeyID || newKeyName != "ags-signing-1" {
+		t.Fatalf("AGS signs with %s as %s, want the new store's ags-signing-1", newKeyName, newKeyID)
+	}
+	for _, keyID := range []string{oldKeyID, newKeyID} {
+		digest := h.forge("forged payload under "+keyID, keyID, oldKey)
+		if code, name := h.prepare(digest); code != http.StatusForbidden || name != "artifact_evidence_invalid" {
+			t.Fatalf("prepare of a record sealed with the earlier store's key under key ID %s: %d %s", keyID, code, name)
+		}
+	}
+	status, body, again := h.publish(payload)
+	if status != http.StatusOK || again.ArtifactDigest != published.ArtifactDigest {
+		t.Fatalf("publish again after the move: %d %s", status, body)
+	}
+	if code, name := h.prepare(again.ArtifactDigest); code != http.StatusOK {
+		t.Fatalf("prepare after the move: %d %s", code, name)
+	}
 }

@@ -51,6 +51,14 @@ public key. The old key stays in the store, so a rollback can sign with it.
 AGS and EGS listen only once the store has signed with the key their config
 names, so both answering after the restart shows that the new keys work.
 
+After `scripts/vault_setup.sh init` has made a new store, AGS and EGS name keys
+that it does not have. They cannot sign any more, and after a restart they,
+and ES, do not even start. `check --new-store` and `apply --new-store` are for
+such a host: they take a key in use that is not among those of the store, and
+services that do not run or answer before. All else is the same, so ES no
+longer accepts what the earlier keys sign, also when somebody has a copy of
+one. A rollback puts configs back that only the earlier store fits.
+
 A host set up before the secret store has its keys in ags.json and egs.json
 themselves (signer.private_key_hex, and no secret_store). The rotation moves
 such a host to the store: it takes the newest key there and adds the way to
@@ -883,11 +891,12 @@ def key_id(role, public):
     return f"{role}-{sha256_hex(public)[:16]}"
 
 
-def new_signer(role, path, doc):
+def new_signer(role, path, doc, new_store):
     """The newest key that the secret store has for role, as the signer object
-    AGS and EGS take, and the way to the store. path is what vault_setup.sh
-    wrote about both, and doc is the service's config, whose key must be an
-    earlier one there or be in the config itself."""
+    AGS and EGS take, the way to the store, and whether the key in use is of
+    another store. path is what vault_setup.sh wrote about the store, and doc
+    is the service's config, whose key must be an earlier one there or be in
+    the config itself. With new_store it can also be of another store."""
     problems = folder_chain_problems(os.path.dirname(path))
     data, st = read_regular_file(host(path), shown=path)
     if st.st_uid != root_uid() or stat.S_IMODE(st.st_mode) & 0o022 or st.st_nlink != 1:
@@ -905,19 +914,25 @@ def new_signer(role, path, doc):
             isinstance(key, dict) and sorted(key) == sorted(STORE_KEY_FIELDS) and isinstance(key["name"], str)
             and key["name"] and is_hex(key["public_key_hex"], 64) for key in keys):
         raise Refusal(f"{path} signing_keys is not a list of keys, each with exactly {list(STORE_KEY_FIELDS)}")
+    signer, elsewhere = doc["signer"], False
     if not key_in_config(doc):
-        if doc.get("secret_store") != settings["secret_store"]:
+        names = [key["name"] for key in keys if key["public_key_hex"] == signer["public_key_hex"]]
+        if not names:
+            if not new_store:
+                raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}. When "
+                              "`scripts/vault_setup.sh init` has made a new store since that key was made, run this again "
+                              "with --new-store")
+            elsewhere = True
+        elif doc.get("secret_store") != settings["secret_store"]:
             raise Refusal(f"{role}.json secret_store is not the one in {path}, so the keys there may be another store's")
-        signer = doc["signer"]
-        in_use = {"name": signer["key_name"], "public_key_hex": signer["public_key_hex"]}
-        if in_use not in keys:
-            raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}")
-        if in_use == keys[-1]:
+        elif signer["key_name"] not in names:
+            raise Refusal(f"{role}.json calls its key {signer['key_name']}, and {path} calls it {names[0]}")
+        elif signer["public_key_hex"] == keys[-1]["public_key_hex"]:
             raise Refusal(f"{role}.json signs with {signer['key_name']}, the newest key in {path}: make the next one "
                           f"with `{configure} --new-signing-key {role}`")
     public = keys[-1]["public_key_hex"]
     return {"algorithm": "ed25519", "key_id": key_id(role, bytes.fromhex(public)), "key_name": keys[-1]["name"],
-            "public_key_hex": public}, settings["secret_store"]
+            "public_key_hex": public}, settings["secret_store"], elsewhere
 
 
 def public_part(signer):
@@ -1030,14 +1045,20 @@ def consistency_problems(docs):
     return problems
 
 
-def planned_changes(docs, index, new):
-    """What apply changes on a host that inspect accepts."""
+def planned_changes(docs, index, new, elsewhere):
+    """What apply changes on a host that inspect accepts. elsewhere names the
+    roles whose key in use is of another secret store."""
     old_ags_id = docs["ags"]["signer"]["key_id"]
     revision = docs["egs"]["publication"]["update_revision"]
+
+    def in_use(role):
+        if key_in_config(docs[role]):
+            return "the one in the file, and the secret_store that has it"
+        return docs[role]["signer"]["key_name"] + (" of another secret store" if role in elsewhere else "")
+
     changes = [
-        *[f"{role}.json signer: the {role.upper()} key {new[role]['key_name']} instead of "
-          + ("the one in the file, and the secret_store that has it" if key_in_config(docs[role])
-             else docs[role]["signer"]["key_name"]) for role in ("ags", "egs")],
+        *[f"{role}.json signer: the {role.upper()} key {new[role]['key_name']} instead of {in_use(role)}"
+          for role in ("ags", "egs")],
         f"egs.json runtime_trust.signer_policy.allowed_signers: the new AGS key ID instead of {old_ags_id}",
         f"egs.json runtime_trust.signer_policy.revoked_signers: add {old_ags_id}",
         f"egs.json publication.update_revision: {revision} to {revision + 1}",
@@ -1049,6 +1070,9 @@ def planned_changes(docs, index, new):
     count = "its records" if index.get("entries") is None else f"its {index['entries']} record(s)"
     changes.append(f"ARS index {index['path']}: {count}, each sealed with a key this rotation retires, move into the "
                    "backup, and ARS starts again on an empty index")
+    if elsewhere:
+        changes.append("a rollback puts back keys that the present secret store does not have: the services then run "
+                       "again only once the store that has them is back")
     return changes
 
 
@@ -1335,13 +1359,14 @@ def rollback_advice(path, shown, does, or_settle=False):
     return rollback
 
 
-def inspect(mode):
+def inspect(mode, new_store):
     """Read everything check and apply look at. Returns (report, state):
-    state holds the documents and bytes apply works from."""
-    report = {"schema": SCHEMA, "host_root": HOST_ROOT, "mode": mode}
+    state holds the documents and bytes apply works from. new_store says that
+    the operator knows that the keys in use are of an earlier secret store."""
+    report = {"schema": SCHEMA, "host_root": HOST_ROOT, "mode": mode, "new_store": new_store}
     test_point("inspect-reading")
     problems = folder_chain_problems(CONFIG_DIR)
-    docs, data, files, new, stores = {}, {}, {}, {}, {}
+    docs, data, files, new, stores, elsewhere = {}, {}, {}, {}, {}, []
     for name, path, group in CONFIGS + (("ars", ARS_CONFIG, "ars"),):
         try:
             docs[name], data[name], files[name], more = read_config(name, path, group)
@@ -1390,10 +1415,13 @@ def inspect(mode):
             report["current"] = {role: key_shown(docs[role]["signer"]) for role in ("ags", "egs")}
             for role, path in STORE_SETTINGS:
                 try:
-                    new[role], stores[role] = new_signer(role, path, docs[role])
+                    new[role], stores[role], other = new_signer(role, path, docs[role], new_store)
+                    elsewhere += [role] if other else []
                 except Refusal as exc:
                     problems.append(str(exc))
             report["new"] = new
+            if new_store and not elsewhere:
+                problems.append("neither AGS nor EGS signs with a key of another secret store: leave out --new-store")
             if "ags" in new and new["ags"]["key_id"] in docs["egs"]["runtime_trust"]["signer_policy"].get("revoked_signers", []):
                 problems.append(f"egs.json revokes {new['ags']['key_id']}, the key that AGS would get: make another with "
                                 "`scripts/vault_setup.sh configure --new-signing-key ags`")
@@ -1403,14 +1431,18 @@ def inspect(mode):
         except Refusal as exc:
             ok = False
             problems.append(str(exc))
-        if not ok:
+        if new_store:
+            # Without a store that has their keys, AGS and EGS cannot answer
+            # ready, and once restarted they do not run, nor does ES.
+            problems += services_view_problems(index.get("path"), running_only=True)
+        elif not ok:
             problems.append("ARS, EGS, AGS and ES must all run, ARS and EGS accept connections, ES's and AGS's "
                             "/health answer ready and ES's contract 200, before the rotation")
         else:
             problems += services_view_problems(index.get("path"))
     report["problems"] = problems
     if not problems:
-        report["changes"] = planned_changes(docs, index, new)
+        report["changes"] = planned_changes(docs, index, new, elsewhere)
     return report, {"docs": docs, "data": data, "files": files, "index": index, "new": new, "stores": stores}
 
 
@@ -1834,6 +1866,14 @@ def stop_services(steps, best_effort):
     return ok
 
 
+def restart(unit):
+    """Restart unit, also when systemd refuses further starts of it because
+    it failed too often in a short time: a service whose key the secret store
+    does not have ends at every start."""
+    systemctl("reset-failed", unit, check=False)
+    systemctl("restart", unit)
+
+
 def start_services(steps, docs, best_effort):
     """Restart ARS on its index, EGS on its key, then AGS, then ES, which
     fetches EGS's trust policy when it starts, so EGS must already accept
@@ -1843,12 +1883,12 @@ def start_services(steps, docs, best_effort):
     restart gives a process that read them after. Returns whether every
     step worked."""
     ok = True
-    ok &= take_step(steps, "restart ars", lambda: systemctl("restart", "ars"), best_effort)
+    ok &= take_step(steps, "restart ars", lambda: restart("ars"), best_effort)
     ok &= take_step(steps, "wait for ars", lambda: wait_listening("ars", docs), best_effort)
-    ok &= take_step(steps, "restart egs", lambda: systemctl("restart", "egs"), best_effort)
+    ok &= take_step(steps, "restart egs", lambda: restart("egs"), best_effort)
     ok &= take_step(steps, "wait for egs", lambda: wait_listening("egs", docs), best_effort)
-    ok &= take_step(steps, "restart ags", lambda: systemctl("restart", "ags"), best_effort)
-    ok &= take_step(steps, "restart es", lambda: systemctl("restart", "es"), best_effort)
+    ok &= take_step(steps, "restart ags", lambda: restart("ags"), best_effort)
+    ok &= take_step(steps, "restart es", lambda: restart("es"), best_effort)
     return ok
 
 
@@ -2018,8 +2058,8 @@ def finish(report, backup_dir, record_name):
     return None
 
 
-def cmd_check(_args):
-    report, _ = inspect("check")
+def cmd_check(args):
+    report, _ = inspect("check", args.new_store)
     if not report["problems"]:
         report["result"] = "ready"
     say(json.dumps(report, indent=2, sort_keys=True))
@@ -2027,7 +2067,7 @@ def cmd_check(_args):
         raise Refusal(f"{len(report['problems'])} problem(s); nothing was changed")
 
 
-def cmd_apply(_args):
+def cmd_apply(args):
     catch_signals()
     SIGNALS["armed"] = True
     events = []
@@ -2037,7 +2077,7 @@ def cmd_apply(_args):
         say(message, sys.stderr)
 
     take_user_identity_lock()
-    report, state = inspect("apply")
+    report, state = inspect("apply", args.new_store)
     report["events"] = events
     if report["problems"]:
         say(json.dumps(report, indent=2, sort_keys=True))
@@ -2252,8 +2292,11 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="remote_alpha_rotate_signing_keys.py")
     parser.add_argument("--host-root", default="/", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("check").set_defaults(func=cmd_check)
-    sub.add_parser("apply").set_defaults(func=cmd_apply)
+    for command, func in (("check", cmd_check), ("apply", cmd_apply)):
+        parser_of_command = sub.add_parser(command)
+        parser_of_command.add_argument("--new-store", action="store_true",
+                                       help="the keys in use are of an earlier secret store than the present one")
+        parser_of_command.set_defaults(func=func)
     rb = sub.add_parser("rollback")
     rb.add_argument("--backup-dir", required=True)
     rb.set_defaults(func=cmd_rollback)

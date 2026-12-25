@@ -671,10 +671,12 @@ PRIVATE_KEY_MODE = 0o640
 
 
 @functools.cache
-def advise_restart(service: str) -> None:
+def advise_restart(service: Service) -> None:
     """Said at once, because a run that ends early has changed the files too,
     and only once in a run."""
-    say(f"restart {service} if it runs: it reads its settings, its login certificate and Vault's CA only when it starts")
+    say(f"restart {service.name} if it runs: it reads its settings, its login certificate and Vault's CA only when it starts"
+        + (". When it signs with a key of an earlier Vault, run `scripts/remote_alpha_rotate_signing_keys.sh apply --new-store` "
+           "instead" if service.signs else ""))
 
 
 def ensure_certificate(L: Layout, files: tuple[str, str, str], name: str, usage: str, san: str, gid: int) -> bool:
@@ -912,7 +914,7 @@ def ensure_host_files(L: Layout, unit: Unit, data: str) -> None:
         make_folder(L, folder)
     if ensure_certificate(L, server_files(L), "vault", "serverAuth", f"IP:{SERVER_NAME}", unit.account.pw_gid):
         for service in SERVICES:
-            advise_restart(service.name)
+            advise_restart(service)
     write_file(L, L.config, config_text(L, data), 0o640, unit.account.pw_gid)
     write_file(L, L.dropin, dropin_text(L, unit), 0o644)
 
@@ -1392,7 +1394,7 @@ def ensure_login(L: Layout, vault: Vault, service: Service, account: pwd.struct_
     the service's signing keys."""
     files = login_files(L, service)
     if ensure_certificate(L, files, f"secret store login {service.name}", "clientAuth", login_san(service), account.pw_gid):
-        advise_restart(service.name)
+        advise_restart(service)
     names = choose_signing_keys(L, vault, service)
     ensure_policy(vault, service.name, policy_text(service, names))
     ensure_role(vault, service, role_document(service, (read_file(files[0]) or b"").decode("ascii")))
@@ -1658,7 +1660,7 @@ def configure(L: Layout, accounts: dict[str, pwd.struct_passwd], terminal: Termi
             keys = look_at_signing_keys(L, vault, service, names[service.name])
             path, text = settings_file(L, service), settings_text(L, service, keys)
             if read_file(path) != text:
-                advise_restart(service.name)
+                advise_restart(service)
             write_file(L, path, text, 0o644)
         unknown = strangers(vault, {name for of_service in names.values() for name in of_service})
         if new_keys and unknown:

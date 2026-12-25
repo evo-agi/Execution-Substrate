@@ -271,9 +271,10 @@ skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnEx
 skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
 skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
 
-# The tests of the Vault that the same setup starts for AGS and EGS, and of
-# what the setup and the proof do with it, skip themselves for the same
-# reason. go.yml runs all six.
+# The tests of the Vault that the same setup and the bring-up runbook start for
+# AGS and EGS, and of what the setup and the proof do with it, skip themselves
+# for the same reason. go.yml runs all seven.
+skips-itself execution-substrate/scripts TestBringUpRunbookGivesAGSAndEGSTheirKeys
 skips-itself execution-substrate/scripts TestSupportedLocalScriptsStopTheSecretStore
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreKeepsNothingThatOpensIt
 skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreRefusals

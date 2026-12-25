@@ -355,3 +355,68 @@ cleanup_control_plane`
 		})
 	}
 }
+
+// TestBringUpRunbookGivesAGSAndEGSTheirKeys runs the commands of step 1 of the
+// bring-up runbook that start a Vault and print what goes into ags.json and
+// egs.json, as they are written there apart from the folder and the port. Each
+// service can then sign with the key it was given, although one user runs all.
+func TestBringUpRunbookGivesAGSAndEGSTheirKeys(t *testing.T) {
+	needsVaultOnLinux(t)
+	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := regexp.MustCompile("(?s)```bash\n(.*?)```\n").FindAllStringSubmatch(string(runbook), -1)
+	var start, show string
+	for i, block := range blocks {
+		if strings.Contains(block[1], "supported_local_secret_store.py") && i+1 < len(blocks) {
+			start, show = block[1], blocks[i+1][1]
+		}
+	}
+	folder, port := filepath.Join(t.TempDir(), "store"), testports.Reserve(t, testports.Scripts)
+	for old, value := range map[string]string{`"/abs/path/store"`: `"` + folder + `"`, `"$STORE_DIR" 8206`: fmt.Sprintf(`"$STORE_DIR" %d`, port)} {
+		if strings.Count(start, old) != 1 {
+			t.Fatalf("the runbook's commands do not hold %s once:\n%s", old, start)
+		}
+		start = strings.Replace(start, old, value, 1)
+	}
+	run := exec.Command("bash", "-euc", start+show)
+	run.Dir = repoPath(".")
+	var stdout, stderr bytes.Buffer
+	run.Stdout, run.Stderr = &stdout, &stderr
+	if err := run.Run(); err != nil {
+		t.Fatalf("the runbook's commands: %v\n%s\n%s", err, stdout.String(), stderr.String())
+	}
+	stopProofStoreAtTheEnd(t, folder)
+	for _, service := range []string{"ags", "egs"} {
+		_, printed, found := strings.Cut("\n"+stdout.String(), "\n"+service+".json: ")
+		if !found {
+			t.Fatalf("the runbook's commands print nothing for %s.json:\n%s", service, stdout.String())
+		}
+		var config struct {
+			Signer struct {
+				KeyName      string `json:"key_name"`
+				PublicKeyHex string `json:"public_key_hex"`
+			} `json:"signer"`
+			SecretStore storeconfig.Config `json:"secret_store"`
+		}
+		if err := json.NewDecoder(strings.NewReader(printed)).Decode(&config); err != nil {
+			t.Fatal(err)
+		}
+		public, err := hex.DecodeString(config.Signer.PublicKeyHex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SecretStore.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		store, err := config.SecretStore.Open(service)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message := []byte("a statement")
+		if signature, err := store.Sign(t.Context(), config.Signer.KeyName, message); err != nil || !ed25519.Verify(public, message, signature) {
+			t.Errorf("%s cannot sign with the key that the runbook gives it: %v", service, err)
+		}
+	}
+}

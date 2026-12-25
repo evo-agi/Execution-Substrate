@@ -58,6 +58,8 @@ const (
 //   - signal-<SIG>-at-<verb>-<unit>: after the job, send SIG to the rotation;
 //   - symlink-at-<verb>-<unit>: after the job, make the symbolic link named
 //     on the file's first line, pointing at its second;
+//   - start-limit-<unit>: starts of the unit fail until reset-failed, as
+//     after too many failed starts in a short time;
 //   - rm-healthcheck-at-es-start-<n>: the nth start of es removes
 //     healthcheck.env;
 //   - write-index-once-at-<verb>-<unit>: before the job, the index file gets
@@ -157,6 +159,7 @@ case "$1" in
     failed=
     if [[ -e "$s/fail-$1-$2-once" ]]; then rm -f "$s/fail-$1-$2-once"; failed=1; fi
     [[ -e "$s/fail-$1-$2-always" ]] && failed=1
+    [[ "$1" != stop && -e "$s/start-limit-$2" ]] && failed=1
     if [[ -n "$failed" ]]; then
       # As systemd leaves it: a stop that fails leaves the unit running, a
       # restart or start that fails leaves it stopped.
@@ -186,7 +189,10 @@ case "$1" in
       # ARS reads its index when it starts and keeps it in memory.
       if [[ "$2" == ars ]]; then cat "$root/var/lib/ars/index.json" > "$s/ars-loaded-index" 2>/dev/null || :; fi
     fi ;;
-  reset-failed) ;;
+  reset-failed)
+    # As systemd: a unit that did not fail is not loaded when it is stopped.
+    if [[ ! -e "$s/start-limit-$2" ]]; then echo "Unit $2.service not loaded." >&2; exit 1; fi
+    rm -f "$s/start-limit-$2" ;;
   *) echo "fake systemctl: unexpected $*" >&2; exit 2 ;;
 esac
 if [[ -e "$s/write-config-once-at-$1-${2:-}" ]]; then
@@ -209,6 +215,7 @@ done
 
 // The fake curl refuses to run unless -q comes first, logs the URL, and
 // answers 503 with unhealthy in the state folder, with
+// unhealthy-before-es-start before the first start of es, with
 // unhealthy-after-es-start-1 between the first and the second start of es,
 // and for as many requests after the first start of es as slow-es-polls
 // says; 200 otherwise, or on /health the status in health-code-<port>, or
@@ -238,7 +245,8 @@ answer() {
   exit 0
 }
 starts=$(( $(wc -l < "$s/es-starts" 2>/dev/null || echo 0) ))
-if [[ -e "$s/unhealthy" ]] || { [[ -e "$s/unhealthy-after-es-start-1" ]] && (( starts == 1 )); }; then
+if [[ -e "$s/unhealthy" ]] || { [[ -e "$s/unhealthy-after-es-start-1" ]] && (( starts == 1 )); } \
+  || { [[ -e "$s/unhealthy-before-es-start" ]] && (( starts == 0 )); }; then
   answer "" 503
 fi
 if [[ -e "$s/slow-es-polls" ]] && (( starts >= 1 )); then
@@ -645,11 +653,12 @@ func (h *rotationHost) calls(prefix string) []string {
 	return out
 }
 
-// serviceCalls is every systemctl call other than the reads.
+// serviceCalls is every systemctl call that stops or starts a service.
 func (h *rotationHost) serviceCalls() []string {
 	var out []string
 	for _, call := range h.calls("systemctl") {
-		if !strings.HasPrefix(call, "systemctl is-active") && !strings.HasPrefix(call, "systemctl show") {
+		if !strings.HasPrefix(call, "systemctl is-active") && !strings.HasPrefix(call, "systemctl show") &&
+			!strings.HasPrefix(call, "systemctl reset-failed") {
 			out = append(out, call)
 		}
 	}
@@ -1355,7 +1364,7 @@ func TestSigningKeyRotationTakesWhatVaultSetupWrites(t *testing.T) {
 import json, runpy, sys
 m = runpy.run_path(sys.argv[1])
 m["set_host_root"](sys.argv[2])
-print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads(sys.argv[3]))))
+print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads(sys.argv[3]), False)))
 `, repoPath(rotateSigningKeysPython), h.folder, string(config))
 	read.Dir = t.TempDir()
 	var stderr bytes.Buffer
@@ -1364,7 +1373,7 @@ print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads
 	if err != nil {
 		t.Fatalf("the rotation refuses what vault_setup.sh wrote: %v\n%s", err, stderr.String())
 	}
-	var got []map[string]any
+	var got []any
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatal(err)
 	}
@@ -1372,8 +1381,8 @@ print(json.dumps(m["new_signer"]("ags", "/etc/secret-store/ags.json", json.loads
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []map[string]any{{"algorithm": "ed25519", "key_id": "ags-" + sha256Hex(public)[:16], "key_name": next.Name,
-		"public_key_hex": next.PublicKeyHex}, written.SecretStore}
+	want := []any{map[string]any{"algorithm": "ed25519", "key_id": "ags-" + sha256Hex(public)[:16], "key_name": next.Name,
+		"public_key_hex": next.PublicKeyHex}, written.SecretStore, false}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the rotation takes %v, want %v", got, want)
 	}
@@ -1389,7 +1398,7 @@ func TestBringUpRunbookPrintsWhatAGSAndEGSNeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const command = "for service in ags egs; do\n  python3 -I - \"$service\" \"/etc/execution-substrate/secret-store/$service.json\" <<'PY'\n"
+	const command = "for service in ags egs; do\n  python3 -I - \"$service\" \"$STORE_DIR/secret-store/$service.json\" <<'PY'\n"
 	_, program, ok := strings.Cut(string(runbook), command)
 	program, _, end := strings.Cut(program, "\nPY\ndone\n")
 	if !ok || !end {
