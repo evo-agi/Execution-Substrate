@@ -29,14 +29,15 @@ import (
 )
 
 const (
-	mountedSourceTarget      = "/execution/mounts/config"
-	mountedSourceFile        = "app.conf"
-	mountedSourceReleasePath = "/execution/run/result/.mount-observer-release"
-	mountedSourceReadyPath   = "/execution/run/result/.mount-observer-ready"
-	mountedSourceReadyText   = "MOUNT-OBSERVER-READY\n"
-	mountedSourceText        = "MOUNT-CONTENT\n"
-	mountedRegisterLimit     = 512 * 1024
-	mountedCommandLimit      = 16 * 1024
+	mountedSourceTarget         = "/execution/mounts/config"
+	mountedSourceFile           = "app.conf"
+	mountedSourceReleasePath    = "/execution/run/result/.mount-observer-release"
+	mountedSourceReadyPath      = "/execution/run/result/.mount-observer-ready"
+	mountedSourceReadyText      = "MOUNT-OBSERVER-READY\n"
+	mountedSourceText           = "MOUNT-CONTENT\n"
+	mountedRegisterLimit        = 512 * 1024
+	mountedCommandLimit         = 16 * 1024
+	mountedTerminalPollInterval = 100 * time.Millisecond
 )
 
 type mountedObjectIdentity struct {
@@ -570,6 +571,11 @@ type mountedTerminalAllocation struct {
 }
 
 func (n *nomadHarness) waitForMountedTerminalAllocation(anchor *heldMountedSource, allocationID string, timeout time.Duration) (time.Time, error) {
+	return n.waitForMountedTerminalAllocationWithPoll(anchor, allocationID, timeout, mountedTerminalPollInterval)
+}
+
+func (n *nomadHarness) waitForMountedTerminalAllocationWithPoll(anchor *heldMountedSource, allocationID string,
+	timeout, poll time.Duration) (time.Time, error) {
 	if allocationID == "" || anchor == nil {
 		return time.Time{}, errors.New("mount witness: terminal binding unavailable")
 	}
@@ -625,7 +631,7 @@ func (n *nomadHarness) waitForMountedTerminalAllocation(anchor *heldMountedSourc
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(poll):
 		}
 	}
 	return time.Time{}, errors.New("mount witness: terminal allocation observation timed out")
@@ -1915,17 +1921,21 @@ func TestMountedSourceIdentitySafeNomadFailureDiagnostics(t *testing.T) {
 		name         string
 		list, detail []byte
 		timeout      time.Duration
+		poll         time.Duration
 		success      bool
 	}{
-		{"terminal timeout with private daemon log", list(allocationID, anchor.jobID), detail("running", false, nil), 25 * time.Millisecond, false},
-		{"wrong allocation record", list("other", anchor.jobID), detail("complete", false, validEvent), time.Second, false},
-		{"wrong job record", list(allocationID, "other"), detail("complete", false, validEvent), time.Second, false},
-		{"multiple allocation records", multipleList, detail("complete", false, validEvent), time.Second, false},
-		{"oversized allocation detail", list(allocationID, anchor.jobID), []byte(strings.Repeat("x", 64*1024) + canary), time.Second, false},
-		{"malformed allocation detail", list(allocationID, anchor.jobID), []byte(`{"ID":` + canary), time.Second, false},
-		{"failed terminal task", list(allocationID, anchor.jobID), detail("complete", true, []any{map[string]any{"Type": "Terminated", "ExitCode": 1, "Message": canary}}), time.Second, false},
-		{"missing terminal exit evidence", list(allocationID, anchor.jobID), detail("complete", false, nil), time.Second, false},
-		{"valid complete exit zero", list(allocationID, anchor.jobID), detail("complete", false, validEvent), time.Second, true},
+		// A poll window longer than the limit gives this row one poll (two
+		// requests) on every machine, then lets the limit expire in the wait.
+		{"terminal timeout with private daemon log", list(allocationID, anchor.jobID), detail("running", false, nil), time.Second, 2 * time.Second, false},
+		{"wrong allocation record", list("other", anchor.jobID), detail("complete", false, validEvent), time.Second, 0, false},
+		{"wrong job record", list(allocationID, "other"), detail("complete", false, validEvent), time.Second, 0, false},
+		{"multiple allocation records", multipleList, detail("complete", false, validEvent), time.Second, 0, false},
+		{"oversized allocation detail", list(allocationID, anchor.jobID), []byte(strings.Repeat("x", 64*1024) + canary), time.Second, 0, false},
+		{"malformed allocation detail", list(allocationID, anchor.jobID), []byte(`{"ID":` + canary), time.Second, 0, false},
+		{"failed terminal task", list(allocationID, anchor.jobID),
+			detail("complete", true, []any{map[string]any{"Type": "Terminated", "ExitCode": 1, "Message": canary}}), time.Second, 0, false},
+		{"missing terminal exit evidence", list(allocationID, anchor.jobID), detail("complete", false, nil), time.Second, 0, false},
+		{"valid complete exit zero", list(allocationID, anchor.jobID), detail("complete", false, validEvent), time.Second, 0, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
@@ -1948,14 +1958,19 @@ func TestMountedSourceIdentitySafeNomadFailureDiagnostics(t *testing.T) {
 			if err := os.WriteFile(privateLog, []byte(canary+anchor.sourcePath), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			at, err := (&nomadHarness{addr: server.URL, outputPath: privateLog, tls: nomadTLS}).waitForMountedTerminalAllocation(anchor, allocationID, test.timeout)
+			poll := test.poll
+			if poll == 0 {
+				poll = mountedTerminalPollInterval
+			}
+			harness := &nomadHarness{addr: server.URL, outputPath: privateLog, tls: nomadTLS}
+			at, err := harness.waitForMountedTerminalAllocationWithPoll(anchor, allocationID, test.timeout, poll)
 			if test.success != (err == nil) || test.success == at.IsZero() {
 				t.Fatalf("selected terminal observation outcome mismatch: %v", err)
 			}
 			if err != nil && (strings.Contains(err.Error(), canary) || strings.Contains(err.Error(), anchor.sourcePath) || strings.Contains(err.Error(), "Message")) {
 				t.Fatal("raw terminal diagnostic escaped")
 			}
-			if requests == 0 || requests > 4 {
+			if requests == 0 || requests > 2 {
 				t.Fatal("terminal waiter did not bound selected request work")
 			}
 		})

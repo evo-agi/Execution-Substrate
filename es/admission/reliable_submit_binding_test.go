@@ -440,6 +440,33 @@ func TestReliableSubmitBindingInvalidWitnessBeforeEffect(t *testing.T) {
 	}
 }
 
+func TestReliableSubmitBindingRefusesMalformedVaultConfigDigest(t *testing.T) {
+	base, family, key, _, _ := reliableBindingResolvedFixture(t)
+	good := base.plan.authority.workloadZoneVaultConfigDigest
+	if !isLabeledSHA256Digest(good) {
+		t.Fatalf("fixture vault config digest %q is not a good digest", good)
+	}
+	for _, test := range []struct {
+		name   string
+		digest string
+	}{
+		{"not a digest", "not-a-digest"},
+		{"space around a good digest", " " + good + " "},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			changed := reliableBindingCloneResolved(base)
+			changed.plan.authority.workloadZoneVaultConfigDigest = test.digest
+			assessment, err := buildReliableSubmitAdmissionBinding(changed, family, key)
+			if err == nil || assessment.boundPlan.Valid() || assessment.effectReady {
+				t.Fatalf("malformed vault config digest produced a bound plan: error=%v", err)
+			}
+			if err.Error() != bindingInvalidFacts().Error() {
+				t.Fatalf("malformed vault config digest refused earlier: %v", err)
+			}
+		})
+	}
+}
+
 func TestReliableSubmitBindingCapturedMaterialProvenance(t *testing.T) {
 	base, family, key, _, _ := reliableBindingResolvedFixture(t)
 	original := reliableBindingMustBuild(t, base, family, key)

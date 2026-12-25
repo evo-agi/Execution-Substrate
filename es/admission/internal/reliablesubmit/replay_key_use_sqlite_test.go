@@ -550,26 +550,47 @@ func TestReplayKeyIdentityPurposeAndLifecycle(t *testing.T) {
 	if err != nil || permit == nil {
 		t.Fatalf("reserve: %v", err)
 	}
-	if err := store.checkOriginalReplayKeys(ctx, keys, false); err != nil {
+	if err := store.checkOriginalReplayKeys(ctx, keys, true); err != nil {
 		t.Fatalf("active original: %v", err)
+	}
+	mismatch, err := NewPrivateReplayKeys(keys.bindingID, bytes.Repeat([]byte{9}, 32), keys.envelopeID, keys.envelope[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if permit, err := store.reserveReplaySealUse(ctx, mismatch, digest, false); permit != nil || !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("mismatched key reserve permit=%v error=%v", permit, err)
 	}
 	if err := store.transitionReplayKeyState(ctx, keys.envelopeID, replayKeyStateRetired); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.transitionReplayKeyState(ctx, keys.envelopeID, replayKeyStateRetired); !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("repeated retired state error = %v", err)
+	}
 	if err := store.checkOriginalReplayKeys(ctx, keys, false); err != nil {
 		t.Fatalf("retired original: %v", err)
 	}
-	if _, err := store.reserveReplaySealUse(ctx, keys, digest, false); err == nil {
-		t.Fatal("retired key received grant")
+	if permit, err := store.reserveReplaySealUse(ctx, keys, digest, false); permit != nil || !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("retired key reserve permit=%v error=%v", permit, err)
 	}
 	if err := store.transitionReplayKeyState(ctx, keys.envelopeID, replayKeyStateRevoked); err != nil {
 		t.Fatal(err)
+	}
+	if permit, err := store.reserveReplaySealUse(ctx, keys, digest, false); permit != nil || !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("revoked key reserve permit=%v error=%v", permit, err)
+	}
+	if err := store.transitionReplayKeyState(ctx, keys.envelopeID, replayKeyStateRevoked); !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("repeated revoked state error = %v", err)
 	}
 	if err := store.checkOriginalReplayKeys(ctx, keys, false); err == nil {
 		t.Fatal("revoked original verified")
 	}
 	if err := store.transitionReplayKeyState(ctx, keys.envelopeID, replayKeyStateRetired); err == nil {
 		t.Fatal("reversed key state")
+	}
+	var grantCount int64
+	row := store.db.QueryRowContext(ctx, `SELECT granted_count FROM reliable_submit_seal_use WHERE envelope_key_id=?`, keys.envelopeID)
+	if err := row.Scan(&grantCount); err != nil || grantCount != 1 {
+		t.Fatalf("refused reserves changed grant count=%d error=%v", grantCount, err)
 	}
 }
 
