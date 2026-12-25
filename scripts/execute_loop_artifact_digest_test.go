@@ -187,6 +187,8 @@ elif path.endswith("/logs"):
         answer = os.environ.get("STUB_LOGS_BODY", "")
     else:
         status, answer = 200, "STUB-WORKLOAD-LOG\n"
+elif path.endswith("/result"):
+    status, answer = 200, "STUB-RESULT\n"
 elif path.endswith(":cancel") and method == "POST":
     status, answer = 200, {"status": "cancel_requested"}
 if isinstance(answer, str):

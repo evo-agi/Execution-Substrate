@@ -3057,6 +3057,24 @@ func TestRemoteAlphaOperatorVaultHelperUnavailabilityAndHostLocalDelegation(t *t
 			}
 		}
 	})
+	t.Run("non-executable reset helper refuses unseal and reset before contact", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		helper := filepath.Join(filepath.Dir(script), "remote_alpha_reset_disposable_vault.sh")
+		writeFile(t, helper, []byte("#!/bin/sh\nexit 0\n"), 0o644)
+		wantErr := "error: Vault reset helper is unavailable\nNo recovery-session live helper or IM execution occurred.\n"
+		cases := [][]string{
+			{"recovery-session", "vault-unseal-existing", "--host-local"},
+			{"recovery-session", "vault-reset-disposable", "--ssh-target", "host", "--dry-run"},
+		}
+		for _, args := range cases {
+			stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script, args...)
+			exit, ok := err.(*exec.ExitError)
+			if !ok || exit.ExitCode() != 2 || stdout != "" || stderr != wantErr {
+				t.Fatalf("non-executable reset helper was not refused for %v: exit=%v stdout=%q stderr=%q", args, err, stdout, stderr)
+			}
+		}
+	})
 	t.Run("host local delegates only unseal-only", func(t *testing.T) {
 		t.Parallel()
 		script := copyRemoteAlphaOperatorForTest(t)
@@ -3072,6 +3090,41 @@ func TestRemoteAlphaOperatorVaultHelperUnavailabilityAndHostLocalDelegation(t *t
 		}
 		if got := mustRead(t, helperLog); got != "--unseal-only\n" {
 			t.Fatalf("host-local helper args=%q, want --unseal-only", got)
+		}
+	})
+}
+
+func TestRemoteAlphaOperatorVaultWorkloadAuthBootstrapHelperUnavailabilityRefusesBeforeContact(t *testing.T) {
+	t.Parallel()
+	t.Run("non-executable public helper", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		scriptsDir := filepath.Dir(script)
+		writeFile(t, filepath.Join(scriptsDir, "remote_alpha_vault_workload_auth_bootstrap.sh"),
+			[]byte("#!/bin/sh\nexit 0\n"), 0o644)
+		writeFile(t, filepath.Join(scriptsDir, "internal", "remote_alpha_vault_workload_auth_bootstrap.sh"),
+			[]byte("#!/bin/sh\nexit 0\n"), 0o644)
+		// Override only the visible-terminal guard in this copy so the helper
+		// check is reached without a working pseudo-terminal.
+		source := mustRead(t, script)
+		const mainCall = "main \"$@\"\n"
+		if strings.Count(source, mainCall) != 1 {
+			t.Fatal("operator main call changed")
+		}
+		override := "recovery_session_vault_workload_auth_bootstrap_require_local_tty() {\n  return 0\n}\n" + mainCall
+		source = strings.Replace(source, mainCall, override, 1)
+		if err := os.WriteFile(script, []byte(source), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script,
+			"recovery-session", "vault-workload-auth-bootstrap",
+			"--ssh-target", "host", "--execute-bootstrap", "--interactive-tty")
+		exit, ok := err.(*exec.ExitError)
+		wantErr := "error: Vault workload-auth bootstrap public helper is unavailable\n" +
+			"No recovery-session live helper or IM execution occurred.\n"
+		if !ok || exit.ExitCode() != 2 || stdout != "" || stderr != wantErr {
+			t.Fatalf("non-executable bootstrap public helper was not refused: exit=%v stdout=%q stderr=%q",
+				err, stdout, stderr)
 		}
 	})
 }
@@ -3558,6 +3611,53 @@ func TestRemoteAlphaOperatorGrammarDiagnosticVerifyOnlyAndParserRules(t *testing
 			t.Fatalf("missing collector source was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
 		}
 	})
+	t.Run("verify only refuses symbolic link local collector source", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		internal := filepath.Join(filepath.Dir(script), "internal")
+		if err := os.MkdirAll(internal, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_tls_status.py")
+		if err := os.Symlink(target, filepath.Join(internal, "remote_alpha_es_tls_status.py")); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script,
+			"recovery-session", route, "--verify-only")
+		exit, ok := err.(*exec.ExitError)
+		wantErr := "error: diagnostic collector source is not a regular readable file\n" +
+			"No recovery-session live helper or IM execution occurred.\n"
+		if !ok || exit.ExitCode() != 2 || stdout != "" || stderr != wantErr {
+			t.Fatalf("symlink collector source was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+	t.Run("verify only refuses fixed command over the size limit", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		internal := filepath.Join(filepath.Dir(script), "internal")
+		collector := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_tls_status.py")
+		writeFile(t, filepath.Join(internal, "remote_alpha_es_tls_status.py"), []byte(mustRead(t, collector)), 0o600)
+		source := mustRead(t, script)
+		const innerGuard = "[[ ${#remote_command} -le 32768 ]] || return 2"
+		const wrapperOpen = "IFS= read -r -d '' wrapper <<'REMOTE_ALPHA_ES_TLS_STATUS_REMOTE_WRAPPER' || true\n"
+		if strings.Count(source, innerGuard) != 1 || strings.Count(source, wrapperOpen) != 1 {
+			t.Fatal("diagnostic wrapper size guard or heredoc changed")
+		}
+		source = strings.Replace(source, innerGuard, "[[ ${#remote_command} -le 100000 ]] || return 2", 1)
+		padding := "# " + strings.Repeat("x", 20000) + "\n"
+		source = strings.Replace(source, wrapperOpen, wrapperOpen+padding, 1)
+		if err := os.WriteFile(script, []byte(source), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script,
+			"recovery-session", route, "--verify-only")
+		exit, ok := err.(*exec.ExitError)
+		wantErr := "error: diagnostic fixed command too large\n" +
+			"No recovery-session live helper or IM execution occurred.\n"
+		if !ok || exit.ExitCode() != 2 || stdout != "" || stderr != wantErr {
+			t.Fatalf("overlarge diagnostic command was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -3871,6 +3971,21 @@ func TestRemoteAlphaOperatorOperatorHealthcheckTLSHelperUnavailabilityRefusesBef
 		exit, ok := err.(*exec.ExitError)
 		if !ok || exit.ExitCode() != 2 || stdout != "" || !strings.Contains(stderr, "operator healthcheck TLS public helper is unavailable") {
 			t.Fatalf("public helper absence was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+	})
+	t.Run("non-executable public helper", func(t *testing.T) {
+		t.Parallel()
+		script := copyRemoteAlphaOperatorForTest(t)
+		helper := filepath.Join(filepath.Dir(script), "remote_alpha_operator_healthcheck_tls_renew.sh")
+		writeFile(t, helper, []byte("#!/bin/sh\nexit 0\n"), 0o644)
+		stdout, stderr, err := runRemoteAlphaOperatorScriptWithHostShims(t, script,
+			"recovery-session", "operator-healthcheck-tls-status",
+			"--ssh-target", "host", "--interactive-tty")
+		exit, ok := err.(*exec.ExitError)
+		wantErr := "error: operator healthcheck TLS public helper is unavailable\n" +
+			"No recovery-session live helper or IM execution occurred.\n"
+		if !ok || exit.ExitCode() != 2 || stdout != "" || stderr != wantErr {
+			t.Fatalf("non-executable public helper was not refused: exit=%v stdout=%q stderr=%q", err, stdout, stderr)
 		}
 	})
 	t.Run("missing internal helper", func(t *testing.T) {

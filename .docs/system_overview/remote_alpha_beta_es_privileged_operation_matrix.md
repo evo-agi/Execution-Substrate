@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | ES run-root creation/materialization | Active `Bounded slice rule` | Exclusive no-follow descriptor custody; refuse pre-existing objects; validate exact expected membership before one Nomad handoff |
 | Post-claim staging retention | `Current invariant` | Retain on every Submit, lifecycle, cancellation, and result-publication outcome |
-| Read-only result packaging reopen | Active narrow read path | `openStagingTree` may read a retained root for packaging; no mutation, deletion, adoption, or reclamation method exists |
+| Read-only result packaging reopen | Active narrow read path | `openStagingTreeFromQualifiedRoot` may read a retained root for packaging; no mutation, deletion, adoption, or reclamation method exists |
 | Whole-run-root reclamation | Not implemented; `Reopened redesign seam` | No lifecycle or result fact grants deletion authority |
 | Exact operation-local temporary removal | Active bounded exception | Descriptor-relative exact object only; no general scan, recursion, sibling access, or later residue authority |
 | Remote Alpha ES writable-state readiness/staging | Retired compatibility edge | Fixed tombstone; no inspection, SSH, host contact, artifact, or authority |

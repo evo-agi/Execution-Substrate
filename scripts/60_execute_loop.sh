@@ -210,6 +210,12 @@ finalize() {
       NEXT_STEP="$(client_subshell_prepare; client_next_step_for_category "${FAILURE_CATEGORY}" "${FAILED_PHASE}")"
     fi
   fi
+  if [[ "${OK}" != "true" ]]; then
+    # A signal to the whole process group also ends the commands that read these
+    # two, and can leave them empty. summary.json needs a value for each.
+    EXIT_CODE_JSON="${EXIT_CODE_JSON:-null}"
+    RESULT_BYTES="${RESULT_BYTES:-0}"
+  fi
 
   write_summary
   if [[ "${FAILED_PHASE}" == "submit" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
@@ -1068,8 +1074,10 @@ while true; do
       fi
       case "${result_http}" in
         200)
-          RESULT_AVAILABLE="true"
+          # The size first: after a signal in between, summary.json must not
+          # call a result available and give it no bytes.
           RESULT_BYTES="$(client_subshell_prepare; wc -c < "${RESULT_PATH}" | tr -d '[:space:]')"
+          RESULT_AVAILABLE="true"
           break
           ;;
         409)

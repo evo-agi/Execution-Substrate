@@ -32,11 +32,13 @@ import (
 //
 // These checks read text and are best-effort: each match below says what
 // it does not see. TestRealNomadKeepsFinishedJobsForTheSupportedThreshold
-// in es/app starts a real Nomad from each whole configuration. No check
-// reads what a running Nomad was handed from elsewhere, such as a file an
-// operator or a script adds to /etc/nomad.d under a name built or escaped
-// so no match sees it (backlog NOMAD-GC-LIVE-READ: the setup's
-// qualification would read the running agent's thresholds).
+// in es/app starts a real Nomad from each whole configuration. The setup's
+// qualification reads the running Nomad's /v1/agent/self and refuses a
+// config.Server.JobGCThreshold other than 24h or a
+// config.Server.EvalGCThreshold below 1 hour, so a later file in
+// /etc/nomad.d or a later value in nomad.hcl that changes either threshold
+// stops the setup at qualification; this text check and readiness cannot
+// see such an override.
 
 const (
 	nomadJobGCSetupPath     = "scripts/70_linux_setup.sh"
@@ -285,7 +287,12 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 			"- finished jobs kept for " + hours + " hours: `server { job_gc_threshold = \"" + hours + "h\" }` (`scripts/70_linux_setup.sh` and `.examples/config/nomad.hcl` set it; Nomad's default is 4 hours). " +
 				"Nomad collects a job at least that long after it ends, and status and cancel answer from the job until then; logs can go sooner, when the Nomad client collects older allocations. " +
 				"The reliable-submit retention window must be longer ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 17), and because the job holds the caller's `env` and `argv`, neither may carry a secret ([contracts](../execution_lifecycle/contracts.md) section 5). " +
-				"Readiness does not check the setting. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line - ",
+				"The setup sets no `eval_gc_threshold`, so evaluation retention is Nomad's default of 1 hour, and the setup's qualification reads " +
+				"the running agent's `/v1/agent/self` and refuses `config.Server.JobGCThreshold` other than `" + hours + "h` or " +
+				"`config.Server.EvalGCThreshold` below 1 hour (an unset `EvalGCThreshold` is Nomad's default 1 hour), naming the value it found " +
+				"and `/etc/nomad.d` as the place to look since a later file there or a later value in `nomad.hcl` wins. " +
+				"Bring-up readiness does not check the thresholds. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps " +
+				"Nomad's default until its upgrade adds the line - ",
 		}},
 		// The shorter time holds on every host: Remote Supported-Host
 		// Alpha's box keeps Nomad's default, minimumHours hours.
@@ -469,6 +476,7 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 			edit{submitRecoveryDoc, "longer than 24 hours", "longer than " + hours + " hours"},
 			edit{nomadJobGCConfigDoc, "kept for 24 hours", "kept for " + hours + " hours"},
 			edit{nomadJobGCConfigDoc, "`server { job_gc_threshold = \"24h\" }`", "`server { job_gc_threshold = \"" + hours + "h\" }`"},
+			edit{nomadJobGCConfigDoc, "other than `24h`", "other than `" + hours + "h`"},
 			edit{nomadJobGCRunbook, "for 24 hours", "for " + hours + " hours"},
 		)
 	}

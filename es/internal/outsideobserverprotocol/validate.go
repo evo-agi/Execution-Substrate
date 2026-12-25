@@ -153,7 +153,6 @@ func validHex(s string, n int) bool {
 	return true
 }
 func validHex32(s string) bool { return validHex(s, 32) }
-func validHex64(s string) bool { return validHex(s, 64) }
 
 func hexField(obj map[string]any, key string, n int) (string, error) {
 	s, err := stringField(obj, key)
