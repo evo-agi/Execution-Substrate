@@ -927,6 +927,13 @@ func byPathOwnershipChangeLines(source string) []string {
 // and it is in /etc/systemd/system, which only root can change. One of the three
 // lines of remote_alpha_migrate_vault_service_user.sh is the text of a refusal,
 // which tells the caller what to run.
+//
+// remote_alpha_runtime_security_boundary_check.sh's line came with #347: it
+// sets the mode of the temporary file that the same shell has just created
+// with mktemp in the summary's folder. remote_alpha_prepare_output_dir has
+// accepted that folder before, so only root, the user running the step and
+// the user who ran sudo can change it or a folder above it, and nobody else
+// can put a link in the file's place.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       11,
@@ -953,6 +960,8 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
 	"scripts/remote_alpha_upgrade_service.sh":                         2,
 	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
+
+	"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": 1,
 }
 
 // Red-team section 9 item 5: a source guard. Scripts may not add by-name

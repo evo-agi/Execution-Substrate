@@ -402,7 +402,10 @@ import pathlib
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -455,6 +458,24 @@ def node_display_name(node):
     return "unknown"
 
 
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    shown = []
+    length = 0
+    for character in text:
+        piece = character if character.isprintable() else ascii(character)[1:-1]
+        if length + len(piece) > 200:
+            break
+        shown.append(piece)
+        length += len(piece)
+    if shown:
+        return "".join(shown)
+    return type(error).__name__
+
+
 ready_nodes = [node for node in nodes if node.get("Status") == "ready"]
 if not ready_nodes:
     print("nomad: no ready client nodes", file=sys.stderr)
@@ -484,16 +505,42 @@ for node in ready_nodes:
         reasons.append(f"{node_name}=missing-id")
         continue
     try:
-        request = urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers={"X-Nomad-Token": nomad_token})
-        with nomad_opener.open(request) as response:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers={"X-Nomad-Token": nomad_token},
+        )
+        with nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             detail = json.load(response)
-    except urllib.error.URLError as exc:
-        reasons.append(f"{node_name}=detail-unavailable:{exc.reason}")
+    except Exception as exc:
+        reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
+        continue
+    if not isinstance(detail, dict):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
         continue
 
-    attrs = detail.get("Attributes") or {}
-    drivers = detail.get("Drivers") or {}
-    docker = drivers.get("docker") or {}
+    attrs = detail.get("Attributes")
+    drivers = detail.get("Drivers")
+    docker = None
+    node_resources = detail.get("NodeResources")
+    networks = None
+    if isinstance(drivers, dict):
+        docker = drivers.get("docker")
+    if isinstance(node_resources, dict):
+        networks = node_resources.get("Networks")
+    if (
+        (attrs is not None and not isinstance(attrs, dict))
+        or (drivers is not None and not isinstance(drivers, dict))
+        or (docker is not None and not isinstance(docker, dict))
+        or (node_resources is not None and not isinstance(node_resources, dict))
+        or (networks is not None and not isinstance(networks, list))
+        or any(not isinstance(network, dict) for network in (networks or []))
+    ):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = attrs or {}
+    docker = docker or {}
+    networks = networks or []
     cpu_total_compute = parse_int(attrs.get("cpu.totalcompute"))
 
     if cpu_total_compute <= 0:
@@ -505,7 +552,6 @@ for node in ready_nodes:
     # ES's jobs (network mode none, or bridge, and no Nomad network block)
     # need a host-mode network on the node; without one, every plan fails
     # with "missing network".
-    networks = (detail.get("NodeResources") or {}).get("Networks") or []
     if not any(isinstance(network, dict) and network.get("Mode") == "host" for network in networks):
         reasons.append(f"{node_name}=no-host-network")
         continue
