@@ -1438,6 +1438,53 @@ over_result = {"result": over, "read": reads[:], "limit": limits[:]}
 print(json.dumps({"exact": exact_result, "over": over_result}))
 `
 
+const serviceUpgradeRulesKeepChangedProblemScript = `
+import importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ags")
+upgrade.set_host_root(sys.argv[2])
+path = "/etc/execution-substrate/ags.json"
+full = os.path.join(sys.argv[2], path.lstrip("/"))
+os.makedirs(os.path.dirname(full), exist_ok=True)
+with open(full, "wb") as handle:
+    handle.write(b"by hand")
+os.chmod(full, 0o640)
+
+def run():
+    report = {}
+    notes = []
+    kept = upgrade.keep_changed_file(report, {"path": path}, b"apply", os.path.dirname(full), notes.append)
+    return {"kept": kept, "report": report, "notes": notes}
+
+def with_lstat_error():
+    real = upgrade.os.lstat
+    def bad(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == full:
+            raise OSError(5, "Input/output error")
+        return real(path, *args, **kwargs)
+    upgrade.os.lstat = bad
+    try:
+        return run()
+    finally:
+        upgrade.os.lstat = real
+
+def with_read_error():
+    real = upgrade.read_regular_file
+    def bad(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+    upgrade.read_regular_file = bad
+    try:
+        return run()
+    finally:
+        upgrade.read_regular_file = real
+
+print(json.dumps({"lstat": with_lstat_error(), "read": with_read_error()}))
+`
+
 const serviceUpgradeRulesKnownFailedSyncScript = `
 import importlib.util, json, sys
 sys.dont_write_bytecode = True
@@ -1562,6 +1609,43 @@ func TestServiceUpgradeRulesHoldsCopyReadsUpToLimit(t *testing.T) {
 	}
 	if got.Over.Result || len(got.Over.Read) != 0 || !reflect.DeepEqual(got.Over.Limit, []int{limit}) {
 		t.Fatalf("holds_copy over the limit: %+v, want result false, nothing read, limit [%d]", got.Over, limit)
+	}
+}
+
+func TestServiceUpgradeRulesKeepChangedFileNamesAReadError(t *testing.T) {
+	t.Parallel()
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesKeepChangedProblemScript, t.TempDir())
+	var got map[string]struct {
+		Kept   bool
+		Report map[string]any
+		Notes  []string
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("keep_changed_file output %q: %v", out, err)
+	}
+	const path = "/etc/execution-substrate/ags.json"
+	const wantProblem = "[Errno 5] Input/output error"
+	wantLine := path + " changed after apply wrote it and could not be copied (" + wantProblem +
+		"); the rollback replaces it"
+	if len(got) != 2 {
+		t.Fatalf("keep_changed_file ran %d cases, want 2", len(got))
+	}
+	for _, name := range []string{"lstat", "read"} {
+		result, ok := got[name]
+		if !ok {
+			t.Fatalf("missing %s result in %v", name, got)
+		}
+		list, ok := result.Report["replaced_files_kept"].([]any)
+		if result.Kept || !ok || len(list) != 1 {
+			t.Fatalf("%s: kept %v report %v, want one unkept entry", name, result.Kept, result.Report)
+		}
+		item, ok := list[0].(map[string]any)
+		if !ok || item["path"] != path || item["copy"] != nil || item["problem"] != wantProblem {
+			t.Fatalf("%s: report entry %v, want copy null and problem %q", name, item, wantProblem)
+		}
+		if len(result.Notes) != 1 || result.Notes[0] != wantLine {
+			t.Fatalf("%s: notes %q, want [%q]", name, result.Notes, wantLine)
+		}
 	}
 }
 

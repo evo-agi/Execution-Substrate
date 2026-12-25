@@ -280,20 +280,24 @@ exec "$0.real" "$@"
 		h.noKey("output of apply", out.String())
 		return out.String(), code
 	}
+	const configMaxBytes = 1 << 20
 	for _, tc := range []struct {
-		name    string
-		service string
-		change  func(h *agsHost) []byte // the kept bytes, or nil when none are kept
+		name      string
+		service   string
+		change    func(h *agsHost) []byte // the kept bytes, or nil when no copy is kept
+		wantEntry bool
+		problem   string // expected problem when copy is null; "{path}" is the config path
+		verify    func(t *testing.T, h *agsHost)
 	}{
-		{"ags.json", "ags", editedConfig},
-		{"ars.json", "ars", editedConfig},
+		{"ags.json", "ags", editedConfig, true, "", nil},
+		{"ars.json", "ars", editedConfig, true, "", nil},
 		{"nothing changed", "ags", func(h *agsHost) []byte {
 			return nil
-		}},
+		}, false, "", nil},
 		{"an empty ags.json", "ags", func(h *agsHost) []byte {
 			h.write(h.config(), nil, 0o640)
 			return []byte{}
-		}},
+		}, true, "", nil},
 		{"ags.json replaced by a symbolic link", "ags", func(h *agsHost) []byte {
 			h.write("etc/by-hand", []byte("by hand\n"), 0o640)
 			if err := os.Remove(h.path(h.config())); err != nil {
@@ -303,7 +307,21 @@ exec "$0.real" "$@"
 				h.t.Fatal(err)
 			}
 			return nil
+		}, true, "{path} is a symbolic link", func(t *testing.T, h *agsHost) {
+			if got := h.read("etc/by-hand"); !bytes.Equal(got, []byte("by hand\n")) {
+				t.Fatalf("the link's target holds %q, want it unchanged", got)
+			}
 		}},
+		{"a config larger than the limit", "ags", func(h *agsHost) []byte {
+			h.write(h.config(), bytes.Repeat([]byte("x"), configMaxBytes+1), 0o640)
+			return nil
+		}, true, fmt.Sprintf("{path} is larger than %d bytes", configMaxBytes), nil},
+		{"a deleted config", "ags", func(h *agsHost) []byte {
+			if err := os.Remove(h.path(h.config())); err != nil {
+				h.t.Fatal(err)
+			}
+			return nil
+		}, true, "it was gone", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -327,15 +345,49 @@ exec "$0.real" "$@"
 			if !bytes.Equal(h.read(h.config()), oldConfig) {
 				t.Fatal("the rollback did not put the old config back")
 			}
+			if tc.verify != nil {
+				tc.verify(t, h)
+			}
 			kept, hasKept := summary["replaced_files_kept"]
-			if changed == nil {
+			path := "/" + h.config()
+			if !tc.wantEntry {
 				if hasKept {
 					t.Fatalf("the report named kept files %v, want none", kept)
+				}
+				for _, phrase := range []string{path + " changed after apply wrote it",
+					path + " was gone when the rollback put it back"} {
+					if strings.Contains(out, phrase) {
+						t.Fatalf("apply said %q when nothing changed:\n%s", phrase, out)
+					}
+				}
+				return
+			}
+			if changed == nil {
+				problem := strings.ReplaceAll(tc.problem, "{path}", path)
+				wantLine := fmt.Sprintf("%s changed after apply wrote it and could not be copied (%s); the rollback replaces it",
+					path, problem)
+				if problem == "it was gone" {
+					wantLine = path + " was gone when the rollback put it back"
+				}
+				if !strings.Contains(out, wantLine) {
+					t.Fatalf("apply did not name %s on stderr:\n%s", wantLine, out)
+				}
+				list, ok := kept.([]any)
+				if !ok || len(list) != 1 {
+					t.Fatalf("the report names kept files %v, want one", kept)
+				}
+				item, ok := list[0].(map[string]any)
+				if !ok || item["path"] != path || item["copy"] != nil || item["problem"] != problem {
+					t.Fatalf("the report names %v, want %s with copy null and problem %q", item, path, problem)
+				}
+				copyPath := filepath.Join(dir, tc.service+".replaced-apply.json")
+				if _, err := os.Lstat(copyPath); !os.IsNotExist(err) {
+					t.Fatalf("the rollback left a copy %s (%v)", copyPath, err)
 				}
 				return
 			}
 			copyPath := filepath.Join(dir, tc.service+".replaced-apply.json")
-			if !strings.Contains(out, "/"+h.config()+" changed after apply wrote it; kept its copy as "+copyPath) {
+			if !strings.Contains(out, path+" changed after apply wrote it; kept its copy as "+copyPath) {
 				t.Fatalf("apply did not name the file and its copy on stderr:\n%s", out)
 			}
 			data, err := os.ReadFile(copyPath)
@@ -357,8 +409,8 @@ exec "$0.real" "$@"
 				t.Fatalf("the report names kept files %v, want one", kept)
 			}
 			item, ok := list[0].(map[string]any)
-			if !ok || item["path"] != "/"+h.config() || item["copy"] != copyPath {
-				t.Fatalf("the report names %v, want %s kept as %s", kept, "/"+h.config(), copyPath)
+			if !ok || item["path"] != path || item["copy"] != copyPath {
+				t.Fatalf("the report names %v, want %s kept as %s", kept, path, copyPath)
 			}
 		})
 	}
@@ -444,6 +496,47 @@ exec "$0.real" "$@"
 		}
 		if !bytes.Equal(h.read(h.config()), changed) {
 			t.Fatal("the rollback overwrote the change it could not keep")
+		}
+	})
+	t.Run("a later rollback accepts the backup with the kept copy", func(t *testing.T) {
+		t.Parallel()
+		h := newHostOf(t, "ags", buildConfigCheck(t, "agsconfigcheck"))
+		oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
+		h.mark("proc-root-once-at-restart-ags", t.TempDir())
+		pauseCurl(h)
+		h.mark("unhealthy-after-restart-1", "")
+		var changed []byte
+		out, code := runWhileWaiting(h, func(h *agsHost) {
+			changed = editedConfig(h)
+		})
+		if code != 1 {
+			t.Fatalf("apply: exit %d\n%s", code, out)
+		}
+		dir := h.onlyBackup()
+		summary := h.record(dir, "summary.json")
+		if summary["result"] != "rollback_failed" ||
+			!strings.Contains(fmt.Sprint(summary["rollback_failure"]), "cannot see ") {
+			t.Fatalf("apply: result %v rollback_failure %v\n%s", summary["result"], summary["rollback_failure"], out)
+		}
+		keptCopy := filepath.Join(dir, "ags.replaced-apply.json")
+		if data, err := os.ReadFile(keptCopy); err != nil || !bytes.Equal(data, changed) {
+			t.Fatalf("the kept copy is %q (%v), want %q", data, err, changed)
+		}
+		if err := os.Remove(filepath.Join(h.state, "proc", "4103", "root")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/", filepath.Join(h.state, "proc", "4103", "root")); err != nil {
+			t.Fatal(err)
+		}
+		report, stderr, code := h.rollback(dir)
+		if code != 0 || report["result"] != "rolled_back" {
+			t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		if !bytes.Equal(h.read(h.config()), oldConfig) || !bytes.Equal(h.read(h.binary()), oldBinary) {
+			t.Fatal("the rollback did not put the old files back")
+		}
+		if data, err := os.ReadFile(keptCopy); err != nil || !bytes.Equal(data, changed) {
+			t.Fatalf("the later rollback changed the kept copy %q (%v), want %q", data, err, changed)
 		}
 	})
 }

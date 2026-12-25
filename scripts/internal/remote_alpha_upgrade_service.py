@@ -37,7 +37,8 @@ and unit only where that build would not start without it:
             before is ready again (one that systemd left down is started,
             once); on any failure or interrupting signal, put the backup back
             as rollback does, keeping a copy in the backup folder of any file
-            something else changed since apply wrote it
+            something else changed since apply wrote it and naming any it
+            cannot copy
   rollback  (root) put back what a backup's apply changed, and nothing else,
             and restart the service, or remove the folder an apply stopped
             before it changed anything. Each copy is written next to its file
@@ -2676,6 +2677,44 @@ def replaced_copy_name(path):
     return f"{stem}.replaced-apply{extension}"
 
 
+def keep_changed_file(report, entry, expected, backup_dir, note):
+    """Before apply's own rollback puts back the file entry names, keep in
+    backup_dir a copy of what the path holds now when it differs from
+    expected, or name in report and note a file that is gone or cannot be
+    read. Returns whether a copy was kept."""
+    path = entry["path"]
+
+    def unkept(problem):
+        report.setdefault("replaced_files_kept", []).append(
+            {"path": path, "copy": None, "problem": problem})
+        note(f"{path} changed after apply wrote it and could not be copied ({problem}); "
+             "the rollback replaces it")
+
+    try:
+        try:
+            os.lstat(host(path))
+        except FileNotFoundError:
+            report.setdefault("replaced_files_kept", []).append(
+                {"path": path, "copy": None, "problem": "it was gone"})
+            note(f"{path} was gone when the rollback put it back")
+            return False
+        data, _ = read_regular_file(host(path), limit_of(path), shown=path)
+    except (Refusal, OSError) as exc:
+        unkept(str(exc))
+        return False
+    if data == expected:
+        return False
+    kept = os.path.join(backup_dir, replaced_copy_name(path))
+    try:
+        write_new_file(kept, data)
+        sync_dir(backup_dir)
+    except OSError as exc:
+        raise Failed(f"cannot keep the changed {path} in {kept}: {exc.strerror or exc}") from None
+    report.setdefault("replaced_files_kept", []).append({"path": path, "copy": kept})
+    note(f"{path} changed after apply wrote it; kept its copy as {kept}")
+    return True
+
+
 def restore_file(entry, copy, tmp):
     """Put a file back: rename tmp, the file write_copies made, over it. Without
     one the file holds its copy already, and its folder is synced, since the
@@ -2755,7 +2794,8 @@ def restore_files(report, steps, entries, keep_changed=None):
     build is gone, and an older one that does not read the record does not
     start either while the newer build's config is there. keep_changed, when
     given, is called with each entry before its file goes back (apply's own
-    rollback uses it to keep what something else changed since apply wrote)."""
+    rollback uses it to keep or name what something else changed since apply
+    wrote)."""
     new = {}
 
     def write():
@@ -3011,21 +3051,7 @@ def cmd_apply(args):
         report["failure"] = str(failure)
 
         def keep_changed(entry):
-            path = entry["path"]
-            try:
-                data, _ = read_regular_file(host(path), limit_of(path), shown=path)
-            except (Refusal, OSError):
-                return
-            if data == new_data[path]:
-                return
-            kept = os.path.join(backup_dir, replaced_copy_name(path))
-            try:
-                write_new_file(kept, data)
-                sync_dir(backup_dir)
-            except OSError as exc:
-                raise Failed(f"cannot keep the changed {path} in {kept}: {exc.strerror or exc}") from None
-            report.setdefault("replaced_files_kept", []).append({"path": path, "copy": kept})
-            log(f"{path} changed after apply wrote it; kept its copy as {kept}")
+            keep_changed_file(report, entry, new_data[entry["path"]], backup_dir, log)
 
         try:
             entries = [(dict(state["files"][path], new_sha256=sha256_hex(new_data[path])), state["data"][path])
