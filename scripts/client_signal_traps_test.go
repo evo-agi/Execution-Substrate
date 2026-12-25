@@ -27,7 +27,12 @@ CA_CERT=ca.pem
 stub_exit=0
 exec 5>&1
 state() { echo "[$1]" >&5; trap -p >&5; }
-rm() { state "before curl"; command rm "$@"; }
+rm() {
+  if [[ "$*" == *client-run-request-status* ]]; then
+    state "before curl"
+  fi
+  command rm "$@"
+}
 curl() { state "during curl"; printf 200; return "${stub_exit}"; }
 request() {
   local answer=""
@@ -67,7 +72,7 @@ state "without a temporary folder"`
 	want := "[sourced]\n" + idle +
 		during + "[after curl]\n" + idle +
 		during + "exit 52\n[after a failed curl]\n" + idle +
-		"exit 7\n[without a temporary folder]\n" + idle
+		"exit 125\n[without a temporary folder]\n" + idle
 	if got != want {
 		t.Errorf("bash %s has these traps:\n%s\nwant:\n%s", version, got, want)
 	}

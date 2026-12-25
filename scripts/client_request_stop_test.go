@@ -184,6 +184,21 @@ func (tc stoppingCurlRun) run(t *testing.T) clientScriptRun {
 		}
 	}
 	waitFor(paths.started, "its request")
+	answerPath := strings.TrimSpace(readTestFile(t, paths.output))
+	if answerPath == "" {
+		t.Fatal("the curl stand-in recorded no output path")
+	}
+	answerFolder := filepath.Dir(answerPath)
+	if answerFolder == ws.dir || !strings.HasPrefix(answerFolder, ws.dir+string(os.PathSeparator)) {
+		t.Fatalf("the answer file %s is not in a private temporary folder", answerPath)
+	}
+	answerFolderInfo, err := os.Lstat(answerFolder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !answerFolderInfo.IsDir() || answerFolderInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("the temporary folder %s has mode %v, want a folder with mode 0700", answerFolder, answerFolderInfo.Mode())
+	}
 	if err := syscall.Kill(cmd.Process.Pid, tc.signal); err != nil {
 		t.Fatal(err)
 	}
@@ -223,10 +238,6 @@ func (tc stoppingCurlRun) run(t *testing.T) clientScriptRun {
 			t.Fatalf("%s did not stop curl within %s", tc.script, limit)
 		}
 		time.Sleep(10 * time.Millisecond)
-	}
-	answerPath := strings.TrimSpace(readTestFile(t, paths.output))
-	if answerPath == "" {
-		t.Fatal("the curl stand-in recorded no output path")
 	}
 	select {
 	case err := <-done:
@@ -337,4 +348,16 @@ func TestClientScriptsKillCurlThatDoesNotStop(t *testing.T) {
 		},
 	}.run(t)
 	wantInterruptedSubmitOutput(t, run)
+}
+
+// A signal that arrives just as the lifecycle helper's curl starts must not
+// let the late answer create its output file after the handler removed it.
+func TestLifecycleLeavesNoFilesWhenSignalArrivesAsCurlStarts(t *testing.T) {
+	stoppingCurlRun{
+		script: "scripts/50_lifecycle.sh",
+		signal: syscall.SIGTERM,
+		extra: func(t *testing.T, ws clientStubWorkspace, paths stoppingCurlPaths) map[string]string {
+			return map[string]string{"RUN_ID": "run-0123456789abcdef"}
+		},
+	}.run(t)
 }
