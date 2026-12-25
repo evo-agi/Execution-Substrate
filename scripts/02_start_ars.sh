@@ -11,7 +11,7 @@ if [[ -z "${ARS_CONFIG:-}" ]]; then
   echo "ARS_CONFIG is required" >&2
   exit 1
 fi
-if [[ ! -r "${ARS_CONFIG}" ]]; then
+if [[ ! -r "${ARS_CONFIG}" || -d "${ARS_CONFIG}" ]]; then
   echo "ARS_CONFIG must point to a readable file: ${ARS_CONFIG}" >&2
   exit 1
 fi

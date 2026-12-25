@@ -50,8 +50,8 @@ mkdir -p "$(dirname "${OUTPUT_PATH}")"
   printf '\n'
   printf '\n'
   # verify_ars_storage_for_operator (scripts/internal/control_plane.sh) runs
-  # /bin/sh with mktemp, flock, xargs, rm, wc, tr, cat, chmod and mv in this
-  # image, as ARS's identity; Alpine's BusyBox provides them.
+  # /bin/sh with mktemp, flock, xargs, rm, wc, tr, cat, chmod, mv and sync in
+  # this image, as ARS's identity; Alpine's BusyBox provides them.
   printf '%s\n' 'FROM alpine:3.20'
   printf '\n'
   printf '%s\n' 'RUN apk add --no-cache ca-certificates'

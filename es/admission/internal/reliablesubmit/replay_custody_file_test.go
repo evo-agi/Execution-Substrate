@@ -2370,15 +2370,6 @@ func TestReplayCustodyAllocateObjectRules(t *testing.T) {
 	})
 }
 
-func allocatorFixtureCustody(t *testing.T) (*PrivateReplayCustody, string) {
-	t.Helper()
-	root := fixtureReplayRoot(t)
-	custody, err := OpenPrivateReplayCustody(context.Background(), root)
-	replayRequireOK(t, err)
-	t.Cleanup(func() { _ = custody.Close() })
-	return custody, root
-}
-
 func TestReplayCustodyPublishRules(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

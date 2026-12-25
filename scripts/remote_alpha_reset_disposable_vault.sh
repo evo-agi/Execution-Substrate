@@ -214,7 +214,6 @@ parse_config_field() {
   local raw
   raw="$(cat)"
   FIELD="${field}" RAW_CONFIG="${raw}" python3 -I <<'PY'
-import json
 import os
 import re
 
@@ -257,13 +256,6 @@ elif field == "tls_client_ca_file":
             if item:
                 emit(item.group(1).strip())
                 break
-elif field == "json_summary":
-    result = {"raft_path": "", "api_addr": "", "listener_addr": "", "tls_client_ca_file": ""}
-    for key in result:
-        proc = re.search(r"(?:^|\n)\s*" + key + r"\s*=\s*\"([^\"]+)\"", raw)
-        if proc:
-            result[key] = proc.group(1).strip()
-    print(json.dumps(result, sort_keys=True))
 PY
 }
 

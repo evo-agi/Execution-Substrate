@@ -274,6 +274,11 @@ func TestNewNomadClientRefusesWithoutAUsableRootCAOrPin(t *testing.T) {
 	if client, err := newNomadClient(spaced); err != nil || client == nil {
 		t.Fatalf("client refused two certificates with white space around them: %v", err)
 	}
+	exact := base
+	exact.RootCAFile = write("exact-limit.pem", append(append([]byte{}, caPEM...), []byte(strings.Repeat(" ", (1<<20)-len(caPEM)))...))
+	if client, err := newNomadClient(exact); err != nil || client == nil {
+		t.Fatalf("client refused a CA file of exactly the size limit: %v", err)
+	}
 	for _, test := range []struct {
 		name string
 		edit func(*esconfig.NomadConfig)
@@ -307,6 +312,9 @@ func TestNewNomadClientRefusesWithoutAUsableRootCAOrPin(t *testing.T) {
 		}},
 		{"oversized CA file", func(c *esconfig.NomadConfig) {
 			c.RootCAFile = write("huge.pem", append(append([]byte{}, caPEM...), make([]byte, nomadRootCAFileMaxBytes)...))
+		}},
+		{"CA file one byte over the size limit", func(c *esconfig.NomadConfig) {
+			c.RootCAFile = write("one-over.pem", append(append([]byte{}, caPEM...), []byte(strings.Repeat(" ", (1<<20)-len(caPEM)+1))...))
 		}},
 		{"upper-case pin", func(c *esconfig.NomadConfig) { c.ServerSPKISHA256 = strings.ToUpper(pin) }},
 		{"short pin", func(c *esconfig.NomadConfig) { c.ServerSPKISHA256 = pin[:62] }},

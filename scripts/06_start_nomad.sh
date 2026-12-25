@@ -5,7 +5,7 @@ if [[ -z "${NOMAD_CONFIG:-}" ]]; then
   echo "NOMAD_CONFIG is required" >&2
   exit 1
 fi
-if [[ ! -r "${NOMAD_CONFIG}" ]]; then
+if [[ ! -r "${NOMAD_CONFIG}" || -d "${NOMAD_CONFIG}" ]]; then
   echo "NOMAD_CONFIG must point to a readable file: ${NOMAD_CONFIG}" >&2
   exit 1
 fi

@@ -1028,15 +1028,6 @@ func (s *publishedStack) loadIndexEntry(t *testing.T) arsindex.Entry {
 	return entry
 }
 
-func (s *publishedStack) loadDescriptor(t *testing.T) (arsindex.Entry, arscontract.ArtifactDescriptor) {
-	t.Helper()
-
-	entry := s.loadIndexEntry(t)
-	var descriptor arscontract.ArtifactDescriptor
-	readJSONBlob(t, s.rootDir, entry.DescriptorDigest, &descriptor)
-	return entry, descriptor
-}
-
 func (s *publishedStack) loadDiscovery(t *testing.T) (arsindex.Entry, arscontract.ArtifactDiscovery) {
 	t.Helper()
 
@@ -1076,20 +1067,6 @@ func (s *publishedStack) replaceIndexedBlobAndRestartARS(t *testing.T, mutate fu
 	}
 
 	s.restartARS(t)
-}
-
-func (s *publishedStack) mutateDescriptorAndRestartARS(t *testing.T, mutate func(*arscontract.ArtifactDescriptor)) {
-	t.Helper()
-
-	entry, descriptor := s.loadDescriptor(t)
-	mutate(&descriptor)
-	updatedDescriptorDigest := s.writeJSONBlob(t, descriptor)
-	s.replaceIndexedBlobAndRestartARS(t, func(entry *arsindex.Entry) {
-		entry.DescriptorDigest = updatedDescriptorDigest
-	})
-	if s.publishResponse.DescriptorDigest == entry.DescriptorDigest {
-		s.publishResponse.DescriptorDigest = updatedDescriptorDigest
-	}
 }
 
 func (s *publishedStack) mutateDiscoveryAndRestartARS(t *testing.T, mutate func(*arscontract.ArtifactDiscovery)) {
@@ -1397,19 +1374,6 @@ func (f *tlsFixture) clientTLSConfigForServer(t *testing.T, serverName string, s
 	}
 	cfg.Certificates = []tls.Certificate{certificate}
 	return cfg
-}
-
-func (f *tlsFixture) serverTLSConfig(t *testing.T, serverName string) *tls.Config {
-	t.Helper()
-
-	rootCAs := x509.NewCertPool()
-	rootCAs.AddCert(f.runtimeCA)
-
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    rootCAs,
-		ServerName: serverName,
-	}
 }
 
 func digestBytes(data []byte) string {
