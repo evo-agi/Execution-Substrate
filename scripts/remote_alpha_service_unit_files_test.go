@@ -301,6 +301,8 @@ func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
 		{name: "a target", text: "[Service]\nType=exec\n[Install]\nWantedBy=multi-user.target\n"},
 		{name: "several targets", text: "[Install]\n\n# Alias=d.service\n ; Alias=d.service\n \tWantedBy = a-b.target c@d.target\t%p_x:y.z.target \nWantedBy=\nWantedBy=e.target"},
 		{name: "another section after it", text: "[Install]\nWantedBy=a.target\n [Service] \nAlias=d.service\n"},
+		{name: "another section with a longer name after it", text: "[Install]\n[X-Other v1.2 part]\nAlias=d.service\n"},
+		{name: "a line that only names the section", text: "[Unit]\nDescription=[Install]\nAlias=d.service\n"},
 
 		{name: "another name", text: "[Install]\nAlias=d.service\n", line: "Alias=d.service"},
 		{name: "another name, further down", text: "[Install]\nWantedBy=a.target\n[Service]\n[Install]\n \tAlias = d.service \n", line: "Alias = d.service"},
@@ -322,7 +324,11 @@ func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
 		{name: "lines that end with a carriage return", text: "[Install]\rWantedBy=a.target\rAlias=d.service\r", line: "Alias=d.service"},
 		{name: "lines that end with a zero byte", text: "[Unit]\x00[Install]\x00Alias=d.service", line: "Alias=d.service"},
 		{name: "a byte order mark before the section", text: "\ufeff[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "a byte order mark and blanks before the section", text: "\ufeff \t[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "a section line that an empty line goes on", text: "[Install] \\\n\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "a section line that goes on from an empty one", text: "\\\n[Install]\nAlias=d.service\n", line: "Alias=d.service"},
 		{name: "what systemd does not take as another section", text: "[Install]\n\v[Service]\nAlias=d.service\n", line: "\v[Service]"},
+		{name: "a section with more behind it", text: "[Install]\n[Service] d\nAlias=d.service\n", line: "[Service] d"},
 		{name: "a section without its end", text: "[Install]\n[Service\nAlias=d.service\n", line: "[Service"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -360,6 +366,8 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 		{name: "a drop-in by another name", file: "units/c.service.d/50-other.conf"},
 		{name: "a drop-in by the beginning of the name", file: "units/a-.service.d/50-other.conf"},
 		{name: "a drop-in of all services", file: "units/service.d/50-other.conf"},
+		{name: "the unit in another folder", file: "more/a-b.service"},
+		{name: "a drop-in of all services in another folder", file: "more/service.d/50-other.conf"},
 		{name: "a drop-in elsewhere", file: "far/x.service.d/50-other.conf", shown: true},
 		{name: "a drop-in next to the tool's own", file: "own/a-b.service.d/50-other.conf"},
 		{name: "a file in the folder that is no drop-in", file: "units/a-b.service.d/50-other.conf.old", passes: true},

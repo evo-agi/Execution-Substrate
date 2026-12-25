@@ -766,8 +766,12 @@ def more_than_wanted_by(path):
     install = False
     for line in lines:
         line = line.strip(b" \t")
-        if line[:1] == b"[" and line[-1:] == b"]" or line == b"\xef\xbb\xbf[Install]":
-            install = line.endswith(b"[Install]")
+        # systemd drops a byte order mark, and joins a line that ends in a
+        # backslash with the next one, which can be empty.
+        if line.strip(b" \t\\\xef\xbb\xbf") == b"[Install]":
+            install = True
+        elif re.fullmatch(rb"\[[\w .-]+\]", line):
+            install = False
         elif install and line and line[:1] not in (b"#", b";"):
             setting, _, targets = line.partition(b"=")
             if setting.strip() != b"WantedBy" or not all(re.fullmatch(rb"[\w:.@%-]+\.target", target) for target in targets.split()):
