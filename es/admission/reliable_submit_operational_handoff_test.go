@@ -274,7 +274,7 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, canonical))
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, statementAbout("trust-model", canonical)))
 	body, err := json.Marshal(signedNoncedTrustModelResponse{TrustModel: egscontract.NoncedTrustModel{
 		Format: egscontract.NoncedTrustModelFormat, Nonce: nonce, RuntimeTrust: trust.Normalized(), Sequence: sequence},
 		Algorithm: "ed25519", KeyID: "synthetic-egs", Signature: signature})

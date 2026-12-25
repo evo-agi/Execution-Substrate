@@ -128,6 +128,139 @@ func TestInboundFailureClassification(t *testing.T) {
 	}
 }
 
+func TestInboundCompletionLogsStatusSentToClient(t *testing.T) {
+	testCases := []struct {
+		name                string
+		respond             func(http.ResponseWriter) error
+		wantClientStatus    int
+		wantBody            string
+		readBody            bool
+		wantWriteHeaderWarn bool
+	}{
+		{
+			name: "first of two WriteHeader calls counts",
+			respond: func(w http.ResponseWriter) error {
+				w.WriteHeader(http.StatusCreated)
+				w.WriteHeader(http.StatusInternalServerError)
+				return nil
+			},
+			wantClientStatus:    http.StatusCreated,
+			readBody:            true,
+			wantWriteHeaderWarn: true,
+		},
+		{
+			name: "Write before WriteHeader counts as 200",
+			respond: func(w http.ResponseWriter) error {
+				_, err := w.Write([]byte("written first"))
+				w.WriteHeader(http.StatusInternalServerError)
+				return err
+			},
+			wantClientStatus:    http.StatusOK,
+			wantBody:            "written first",
+			readBody:            true,
+			wantWriteHeaderWarn: true,
+		},
+		{
+			name: "103 then 200 logs the final 200",
+			respond: func(w http.ResponseWriter) error {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusOK)
+				return nil
+			},
+			wantClientStatus: http.StatusOK,
+			readBody:         true,
+		},
+		{
+			name: "100 then 200 logs the final 200",
+			respond: func(w http.ResponseWriter) error {
+				w.WriteHeader(http.StatusContinue)
+				w.WriteHeader(http.StatusOK)
+				return nil
+			},
+			wantClientStatus: http.StatusOK,
+			readBody:         true,
+		},
+		{
+			name: "199 then 200 logs the final 200",
+			respond: func(w http.ResponseWriter) error {
+				w.WriteHeader(199)
+				w.WriteHeader(http.StatusOK)
+				return nil
+			},
+			wantClientStatus: http.StatusOK,
+			readBody:         true,
+		},
+		{
+			name: "101 counts as the final status",
+			respond: func(w http.ResponseWriter) error {
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				return nil
+			},
+			wantClientStatus: http.StatusSwitchingProtocols,
+		},
+		{
+			name: "no WriteHeader or Write call counts as 200",
+			respond: func(http.ResponseWriter) error {
+				return nil
+			},
+			wantClientStatus: http.StatusOK,
+			readBody:         true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			capture := startObservabilityLogCapture(t)
+			handlerErrors := make(chan error, 1)
+			handler := WrapHandler("svc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerErrors <- testCase.respond(w)
+			}))
+			server := httptest.NewServer(handler)
+			defer server.Close()
+			capture.Reset()
+
+			client := server.Client()
+			client.Timeout = 60 * time.Second
+			response, err := client.Get(server.URL + "/status")
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			var body []byte
+			if testCase.readBody {
+				body, err = io.ReadAll(response.Body)
+			}
+			response.Body.Close()
+			if err != nil {
+				t.Fatalf("read response body: %v", err)
+			}
+			if err := <-handlerErrors; err != nil {
+				t.Fatalf("handler response error: %v", err)
+			}
+
+			if response.StatusCode != testCase.wantClientStatus {
+				t.Fatalf("client status = %d, want %d", response.StatusCode, testCase.wantClientStatus)
+			}
+			if string(body) != testCase.wantBody {
+				t.Fatalf("response body = %q, want %q", string(body), testCase.wantBody)
+			}
+
+			events := capture.Events(t)
+			if len(events) != 1 {
+				t.Fatalf("expected one inbound completion log, got %d: %+v", len(events), events)
+			}
+			event := events[0]
+			wantLogStatus := classifyInboundStatus(response.StatusCode)
+			if event.Event != "inbound_request_complete" || event.Status != wantLogStatus {
+				t.Fatalf("event = %+v, want inbound_request_complete with status %q", event, wantLogStatus)
+			}
+			gotWarning := strings.Contains(capture.RawString(), "superfluous response.WriteHeader call")
+			if gotWarning != testCase.wantWriteHeaderWarn {
+				t.Fatalf("superfluous WriteHeader warning = %v, want %v; log output: %q", gotWarning, testCase.wantWriteHeaderWarn, capture.RawString())
+			}
+		})
+	}
+}
+
 func TestOutboundFailureClassification(t *testing.T) {
 	testCases := []struct {
 		name           string
@@ -263,21 +396,40 @@ func TestInvalidTraceparentStartsANewTracePerRequest(t *testing.T) {
 	handler := WrapHandler("svc", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	for _, header := range []string{"not-a-traceparent", "01-" + rejectedTraceID + "-" + parentID + "-01", ""} {
+	headers := []string{
+		"not-a-traceparent",
+		"01-" + rejectedTraceID + "-" + parentID + "-01",
+		"",
+		"00-" + strings.Repeat("0", 32) + "-" + parentID + "-01",
+		"00-" + rejectedTraceID + "-" + strings.Repeat("0", 16) + "-01",
+		"00-4Bf92f3577b34da6a3ce929d0e0e4736-" + parentID + "-01",
+		"00-" + rejectedTraceID + "-00F067aa0ba902b7-01",
+		"00-" + rejectedTraceID + "-" + parentID + "-0A",
+	}
+	for _, header := range headers {
 		request := httptest.NewRequest(http.MethodGet, "/entry", nil)
 		if header != "" {
 			request.Header.Set("traceparent", header)
 		}
-		handler.ServeHTTP(httptest.NewRecorder(), request)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("header %q: response status = %d, want %d", header, recorder.Code, http.StatusNoContent)
+		}
 	}
 	events := capture.Events(t)
-	if len(events) != 3 {
-		t.Fatalf("expected three inbound completion logs, got %d: %+v", len(events), events)
+	if len(events) != len(headers) {
+		t.Fatalf("expected %d inbound completion logs, got %d: %+v", len(headers), len(events), events)
 	}
 	seenTrace := map[string]bool{}
 	seenRequest := map[string]bool{}
+	rejectedTraceIDs := map[string]bool{
+		rejectedTraceID:                    true,
+		"4Bf92f3577b34da6a3ce929d0e0e4736": true,
+		strings.Repeat("0", 32):            true,
+	}
 	for i, event := range events {
-		if event.TraceID == "" || event.TraceID == rejectedTraceID || seenTrace[event.TraceID] {
+		if event.TraceID == "" || rejectedTraceIDs[event.TraceID] || seenTrace[event.TraceID] {
 			t.Fatalf("request %d did not start a fresh trace: %+v", i, event)
 		}
 		if event.RequestID == "" || event.RequestID == event.TraceID || seenRequest[event.RequestID] {
@@ -323,11 +475,17 @@ func TestTraceIDFromTraceParentValidatesFormat(t *testing.T) {
 	}{
 		{"valid", valid, traceID, true},
 		{"surrounded by whitespace", " \t" + valid + " \n", traceID, true},
+		{"all-zero flags", "00-" + traceID + "-" + parentID + "-00", traceID, true},
 		{"empty", "", "", false},
 		{"too few parts", "00-" + traceID + "-" + parentID, "", false},
 		{"too many parts", valid + "-00", "", false},
 		{"other version", "01-" + traceID + "-" + parentID + "-01", "", false},
 		{"non-hex trace id", "00-" + strings.Repeat("g", 32) + "-" + parentID + "-01", "", false},
+		{"all-zero trace id", "00-" + strings.Repeat("0", 32) + "-" + parentID + "-01", "", false},
+		{"all-zero parent id", "00-" + traceID + "-" + strings.Repeat("0", 16) + "-01", "", false},
+		{"upper-case trace id digit", "00-4Bf92f3577b34da6a3ce929d0e0e4736-" + parentID + "-01", "", false},
+		{"upper-case parent id digit", "00-" + traceID + "-00F067aa0ba902b7-01", "", false},
+		{"upper-case flags digit", "00-" + traceID + "-" + parentID + "-0A", "", false},
 		{"short trace id", "00-" + strings.Repeat("a", 30) + "-" + parentID + "-01", "", false},
 		{"long trace id", "00-" + strings.Repeat("a", 34) + "-" + parentID + "-01", "", false},
 		{"non-hex parent id", "00-" + traceID + "-" + strings.Repeat("g", 16) + "-01", "", false},

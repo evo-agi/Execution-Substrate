@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -245,22 +246,24 @@ func TestReplayClaimDescriptorScopeGrammarAndEquality(t *testing.T) {
 			t.Fatalf("size %d refused", size)
 		}
 	}
-	for _, tc := range []struct {
-		name   string
-		mutate func(*replayClaimDescriptor)
-	}{
-		{"intent format", func(d *replayClaimDescriptor) { d.intentFormat = 2 }},
-		{"intent MAC", func(d *replayClaimDescriptor) { d.intentMAC[0] ^= 1 }},
-		{"context MAC", func(d *replayClaimDescriptor) { d.contextMAC[0] ^= 1 }},
-		{"binding key fingerprint", func(d *replayClaimDescriptor) { d.bindingKeyFP[0] ^= 1 }},
-		{"envelope key fingerprint", func(d *replayClaimDescriptor) { d.envelopeKeyFP[0] ^= 1 }},
-	} {
-		other := valid
-		tc.mutate(&other)
-		if valid.equal(other) || other.equal(valid) {
-			t.Errorf("%s difference ignored by equality", tc.name)
-		}
+	rows := map[string]func(*replayClaimDescriptor){
+		"scope":         func(d *replayClaimDescriptor) { d.scope = 2 },
+		"intentFormat":  func(d *replayClaimDescriptor) { d.intentFormat = 2 },
+		"intentMAC":     func(d *replayClaimDescriptor) { d.intentMAC[0] ^= 1 },
+		"contextMAC":    func(d *replayClaimDescriptor) { d.contextMAC[0] ^= 1 },
+		"wrapperFormat": func(d *replayClaimDescriptor) { d.wrapperFormat = 2 },
+		"payloadFormat": func(d *replayClaimDescriptor) { d.payloadFormat = 2 },
+		"algorithm":     func(d *replayClaimDescriptor) { d.algorithm = 2 },
+		"ref":           func(d *replayClaimDescriptor) { d.ref = "objects/v1/" + strings.Repeat("b", 64) },
+		"size":          func(d *replayClaimDescriptor) { d.size++ },
+		"fileSHA":       func(d *replayClaimDescriptor) { d.fileSHA[0] ^= 1 },
+		"bindingKeyID":  func(d *replayClaimDescriptor) { d.bindingKeyID = "Binding-B" },
+		"bindingKeyFP":  func(d *replayClaimDescriptor) { d.bindingKeyFP[0] ^= 1 },
+		"envelopeKeyID": func(d *replayClaimDescriptor) { d.envelopeKeyID = "Envelope-B" },
+		"envelopeKeyFP": func(d *replayClaimDescriptor) { d.envelopeKeyFP[0] ^= 1 },
 	}
+	requireEqualFieldRows(t, reflect.TypeOf(replayClaimDescriptor{}), func(a, b replayClaimDescriptor) bool { return a.equal(b) },
+		func(v replayClaimDescriptor) replayClaimDescriptor { return v.clone() }, valid, rows)
 }
 
 func TestReplayClaimConstructorsValidateInputs(t *testing.T) {

@@ -2944,10 +2944,10 @@ func linuxSetupFakeSudo(args []string, stdin io.Reader, stdout io.Writer, stderr
 	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "update"}) {
 		return linuxSetupFakeRecord("sudo apt-get update", stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "docker.io"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "needrestart", "unattended-upgrades", "docker.io"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "nomad", "vault"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "vault"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
 	if linuxSetupFakeArgsEqual(args, []string{"rm", "-rf", "/usr/local/go"}) {

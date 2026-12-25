@@ -59,8 +59,8 @@ func TestCurrentTrustModelRefusesARevokedArtifactNotInLowerCaseHex(t *testing.T)
 // newRevokedDigestTrustModelService returns a Service whose EGS serves a v2
 // trust model that revokes entry, signed the way an EGS that accepts entry
 // would sign it. CanonicalBytes refuses an entry the contract refuses, so the
-// signed bytes are built here in the same shape; for a lower-case entry the
-// test checks that they equal CanonicalBytes.
+// bytes the signature is about are built here in the same shape; for a
+// lower-case entry the test checks that they equal CanonicalBytes.
 func newRevokedDigestTrustModelService(t *testing.T, entry string) *Service {
 	t.Helper()
 	const sequence = 3
@@ -83,7 +83,7 @@ func newRevokedDigestTrustModelService(t *testing.T, entry string) *Service {
 	if err != nil {
 		t.Fatalf("marshal canonical lists: %v", err)
 	}
-	signed := func(nonce string) []byte {
+	canonical := func(nonce string) []byte {
 		t.Helper()
 		bytes, err := json.Marshal(struct {
 			Format       string          `json:"format"`
@@ -92,13 +92,13 @@ func newRevokedDigestTrustModelService(t *testing.T, entry string) *Service {
 			Sequence     int64           `json:"sequence"`
 		}{egscontract.NoncedTrustModelFormat, nonce, canonicalLists, sequence})
 		if err != nil {
-			t.Fatalf("marshal signed bytes: %v", err)
+			t.Fatalf("marshal canonical bytes: %v", err)
 		}
 		if trust.Validate() == nil {
 			want, err := egscontract.NoncedTrustModel{Format: egscontract.NoncedTrustModelFormat, Nonce: nonce,
 				RuntimeTrust: trust, Sequence: sequence}.CanonicalBytes()
 			if err != nil || string(want) != string(bytes) {
-				t.Errorf("test signed bytes %s differ from CanonicalBytes %s (%v)", bytes, want, err)
+				t.Errorf("test canonical bytes %s differ from CanonicalBytes %s (%v)", bytes, want, err)
 			}
 		}
 		return bytes
@@ -120,7 +120,7 @@ func newRevokedDigestTrustModelService(t *testing.T, entry string) *Service {
 				RuntimeTrust: trust, Sequence: sequence},
 			Algorithm: "ed25519",
 			KeyID:     "synthetic-egs",
-			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(private, signed(nonce))),
+			Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(private, statementAbout("trust-model", canonical(nonce)))),
 		})
 		if err != nil {
 			t.Errorf("marshal trust model response: %v", err)

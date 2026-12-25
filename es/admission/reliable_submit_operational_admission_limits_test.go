@@ -147,7 +147,7 @@ func TestOperationalRollbackReplayConfirmsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	canonical, err := answer.TrustModel.CanonicalBytes()
-	if err != nil || f.service.trustModelVerifier.verifyDetached(canonical, answer.KeyID, answer.Algorithm, answer.Signature) != nil ||
+	if err != nil || f.service.trustModelVerifier.verifyDetached(statementAbout("trust-model", canonical), answer.KeyID, answer.Algorithm, answer.Signature) != nil ||
 		answer.TrustModel.Nonce != nonce || answer.TrustModel.Sequence != operationalInstalledView(f.service).Sequence() {
 		t.Fatalf("control: the recorded answer is not a valid answer for the commissioned trust: %v", err)
 	}
