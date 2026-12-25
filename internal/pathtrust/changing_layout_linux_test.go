@@ -86,6 +86,24 @@ func TestCheckRefusesALayoutThatChanges(t *testing.T) {
 	}
 }
 
+// The owner, the mode and the mount of a folder are of one look: of two folders
+// that each break the rule in another way, no mixture is accepted.
+func TestCheckLooksOnceAtAFolder(t *testing.T) {
+	home := newLayout(t).folder
+	for _, folder := range []string{home + "/u/kept", home + "/v/kept"} {
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chmod(t, home+"/u", 0o775)
+	setup := withSaidMounts(t, saidMount{holds: home + "/v", point: home + "/u", facts: fmt.Sprintf("fuse.x x rw,user_id=%d", nobody)})
+	path := home + "/u/kept"
+	tryMoves(t, func() { rename(t, home) }, func() error { return Service("ARS").Check(folder(path)) })
+	if got, want := hostVerdict(t, setup+fmt.Sprintf(hostMoves, home, coverSource, nobody, path, os.Geteuid(), "rename"), path, os.Geteuid()), "every check refused"; got != want {
+		t.Errorf("the host check: %s", got)
+	}
+}
+
 // rename exchanges the names u and v in home. One of them can be missing.
 func rename(t *testing.T, home string) {
 	t.Helper()
@@ -128,12 +146,12 @@ func tryMoves(t *testing.T, move func(), check func() error) {
 		}
 		moment++
 	}
-	realLstat, realTable := lstat, readTableFile
-	defer func() { statx, lstat, readTableFile = unix.Statx, realLstat, realTable }()
+	realStatx, realLstat, realTable := statx, lstat, readTableFile
+	defer func() { statx, lstat, readTableFile = realStatx, realLstat, realTable }()
 	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
 		look() // between the open and the questions about what it found
 		defer look()
-		return unix.Statx(at, path, flags, mask, stat)
+		return realStatx(at, path, flags, mask, stat)
 	}
 	lstat = func(path string) (fs.FileInfo, error) {
 		defer look()
@@ -180,7 +198,7 @@ const hostMoves = `
 import ctypes, os
 home, theirs, user, value, uid = %q, %q, %d, %q, %d
 libc = ctypes.CDLL(None, use_errno=True)
-real_open, real_lstat, real_file = os.open, os.lstat, open
+real_open, real_lstat, real_file = os.open, os.lstat, check.get("open", open)
 
 def rename():
     for one, two in (("u", "spare"), ("v", "u"), ("spare", "v")):

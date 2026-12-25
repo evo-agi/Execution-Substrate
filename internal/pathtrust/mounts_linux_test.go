@@ -5,6 +5,7 @@ package pathtrust
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -393,6 +394,83 @@ check["open"] = lambda name, *given, **named: io.StringIO(next(tables)) if name 
 `, quoted), mount
 }
 
+// saidMount is a mount that is only in what the kernel says to a check, so a
+// test that needs no real one needs no root.
+type saidMount struct {
+	// holds is a folder that the mount holds, with all that is in it, and
+	// point is where the table has the mount.
+	holds, point string
+	// shows is the folder that a bind mount shows, or "" for a whole file
+	// system.
+	shows string
+	// facts are the type, the source and the options.
+	facts string
+}
+
+// withSaidMounts adds mounts to what a service is told for the rest of the
+// test. hostSetup does the same to the host check (hostVerdict).
+func withSaidMounts(t *testing.T, mounts ...saidMount) (hostSetup string) {
+	t.Helper()
+	below, err := mountID(filepath.Dir(mounts[0].holds))
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, _, err := recordsOf([]uint64{below}, mounts[0].holds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, rows, heldBy := records[0], "", map[uint64]uint64{}
+	for i, mount := range mounts {
+		id, device, root := uint64(900000001+i), "0:999999", "/"
+		if mount.shows != "" {
+			device = fmt.Sprintf("%d:%d", disk.Major, disk.Minor)
+			root = filepath.Join(disk.Root, strings.TrimPrefix(mount.shows, disk.MountPoint))
+		}
+		rows += fmt.Sprintf("%d %d %s %s %s rw - %s\n", id, below, device, root, mount.point, mount.facts)
+		if err := filepath.WalkDir(mount.holds, func(path string, _ fs.DirEntry, err error) error {
+			var stat unix.Stat_t
+			if err == nil {
+				err = unix.Lstat(path, &stat)
+			}
+			heldBy[stat.Ino] = id
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realTable := readTableFile
+	t.Cleanup(func() { statx, readTableFile = unix.Statx, realTable })
+	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
+		err := unix.Statx(at, path, flags, mask|unix.STATX_INO, stat)
+		if id, said := heldBy[stat.Ino]; err == nil && said {
+			stat.Mnt_id = id
+		}
+		return err
+	}
+	readTableFile = func() ([]byte, error) {
+		content, err := realTable()
+		return append(content, rows...), err
+	}
+	quoted, err := json.Marshal(heldBy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf(`
+import io, json, os
+held_by, rows, unchanged = json.loads(%q), %q, open
+def said(name, *given, **named):
+    if name == check["MOUNT_TABLE"]:
+        with unchanged(name, *given, **named) as table:
+            return io.StringIO(table.read() + rows)
+    if name.startswith("/proc/self/fdinfo/"):
+        held = held_by.get(str(os.fstat(int(os.path.basename(name))).st_ino))
+        if held:
+            return io.StringIO(f"mnt_id:\t{held}\n")
+    return unchanged(name, *given, **named)
+check["open"] = said
+`, quoted, rows)
+}
+
 // hostVerdict is what the host check says about a folder that a service with
 // this process's user trusts: "" when it accepts it. It asks the script's own
 // functions, because the config file would lie on the same file system and is
@@ -655,29 +733,53 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 }
 
 // A source that is not where the table has it is accepted only when another
-// mount hides it. The test changes where the table has it.
-func TestCheckRefusesASourceThatNothingHides(t *testing.T) {
-	if !withOwnMounts(t) {
-		return
-	}
-	for name, place := range map[string]string{
-		"nothing is there":                         "/none",
-		"the folder that would hold it is missing": "/none/kept",
-		"another folder is there":                  "/kept/below",
-		"a file is there":                          "/kept/secret",
+// mount hides it, below folders that follow the rule.
+func TestCheckGoesDownToAHiddenSource(t *testing.T) {
+	const notThere = ", is not there, and no other mount hides it: start "
+	for _, test := range []struct {
+		name string
+		// source is where the table has it, below a folder that holds the
+		// folder "other", the file "secret" and "open/other", where the group
+		// can write "open". cover is where another mount lies, if one does.
+		source, cover string
+		// want is what a service says, and host what the host check says;
+		// both empty when they accept the path. {source} is what they call
+		// the source.
+		want, host string
+	}{
+		{"nothing is there", "none", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
+		{"the folder that would hold it is missing", "none/kept", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
+		{"another folder is there", "other", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
+		{"a file is there", "secret", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
+		{"another mount hides it", "other", "other", "", ""},
+		{"another mount hides the folder that would hold it", "other/kept", "other", "", ""},
+		{"another mount hides it below a folder that its group can write", "open/other", "open/other",
+			"{folder}/open, above {source}, has mode 0775: its group and others must not write it",
+			"{folder}/open, above {source}, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
+		{"another mount hides the folder that its group can write", "open/other", "open", "", ""},
 	} {
-		t.Run(name, func(t *testing.T) {
-			m := newMountTest(t)
-			m.bind(m.own+"/kept", m.one)
-			setup, _ := withTable(t, m.one, func(lines []string, held int, _ string, _ int) []string {
-				lines[held] = strings.Replace(lines[held], "/own/kept ", "/own"+place+" ", 1)
-				return lines
-			})
-			called := m.own + place + ", which storage.root_dir"
-			if got, want := verdict(Service("ARS").Check(folder(m.one))), called+" is mounted from, is not there, and no other mount hides it: start ARS again when nobody moves it"; got != want {
+		t.Run(test.name, func(t *testing.T) {
+			l := newLayout(t)
+			for _, folder := range []string{"/other", "/open", "/open/other"} {
+				if err := os.Mkdir(l.folder+folder, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chmod(t, l.folder+"/open", 0o775)
+			source := l.folder + "/" + test.source
+			mounts := []saidMount{{holds: l.state, point: l.state, shows: source, facts: "ext4 disk rw"}}
+			if test.cover != "" {
+				cover := l.folder + "/" + test.cover
+				mounts = append(mounts, saidMount{holds: cover, point: cover, facts: "tmpfs tmpfs rw"})
+			}
+			setup := withSaidMounts(t, mounts...)
+			called := source + ", which storage.root_dir"
+			fill := strings.NewReplacer("{folder}", l.folder, "{source}", called+" is mounted from").Replace
+			if got, want := verdict(Service("ARS").Check(folder(l.state))), fill(test.want); got != want {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
 			}
-			if got, want := hostVerdict(t, setup, m.one, os.Geteuid()), called+" "+m.one+" is mounted from on this host, is not there, and no other mount hides it: start the service again when nobody moves it"; got != want {
+			fill = strings.NewReplacer("{folder}", l.folder, "{source}", called+" "+l.state+" is mounted from on this host").Replace
+			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), fill(test.host); got != want {
 				t.Errorf("the host check: got  %s\nwant %s", got, want)
 			}
 		})
