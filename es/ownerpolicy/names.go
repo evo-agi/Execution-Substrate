@@ -20,11 +20,12 @@ import (
 // correct Cedar: the answer is false for every run, Cedar's validation accepts
 // it and does not look at what depends on it, and nothing fails when the rule
 // is evaluated. After "unless" or "!", that no permits what the rule was
-// written to refuse. The same holds for the id of a caller or a package in a
-// form that ES never gives, and for one caller after "in", where Cedar looks
-// for a group and ES gives none. So ES looks at every name in a rule itself,
-// also in the parts that Cedar's validation skips, and takes only what is
-// listed here: a form of Cedar that this file does not know is refused.
+// written to refuse. The same holds for a fact that only some of the rule's
+// actions have, for the id of a caller or a package in a form that ES never
+// gives, and for one caller after "in", where Cedar looks for a group and ES
+// gives none. So ES looks at every name in a rule itself, also in the parts
+// that Cedar's validation skips, and takes only what is listed here: a form of
+// Cedar that this file does not know is refused.
 
 // kind says what a part of a rule stands for: a value, one entity type, or a
 // set of what another kind stands for.
@@ -175,8 +176,6 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 		return aValue, n.values(part.Arg)
 	case cedarast.NodeTypeLike:
 		return aValue, n.values(part.Arg)
-	case cedarast.NodeTypeExtensionCall:
-		return aValue, n.values(part.Args...)
 	case cedarast.NodeTypeHasTag, cedarast.NodeTypeGetTag:
 		return "", errors.New("it asks for a tag, and ES gives none")
 	}
@@ -286,19 +285,33 @@ func (n ruleNames) canBe(entity types.EntityUID) error {
 }
 
 // kindOfFact returns the kind of the fact called name that ES gives about a
-// part of a rule: about the run in context, for one of the rule's actions at
-// least, or about a package of the request.
+// part of a rule: about the run in context, for each of the rule's actions, or
+// about a package of the request.
 func (n ruleNames) kindOfFact(about cedarast.IsNode, name types.String) (kind, error) {
 	given := resolved.RecordType{}
 	var whose string
 	requested := true
 	if variable, _ := about.(cedarast.NodeTypeVariable); variable.Name == "context" {
-		var names []string
-		for _, action := range n.actions {
-			names = append(names, string(action.ID))
-			maps.Copy(given, n.facts.Actions[action].AppliesTo.Context)
+		var all, some []string
+		for i, action := range n.actions {
+			context := n.facts.Actions[action].AppliesTo.Context
+			if i == 0 {
+				given = maps.Clone(context)
+			}
+			maps.DeleteFunc(given, func(fact types.String, _ resolved.Attribute) bool {
+				_, ok := context[fact]
+				return !ok
+			})
+			all = append(all, string(action.ID))
+			if _, ok := context[name]; ok {
+				some = append(some, string(action.ID))
+			}
 		}
-		whose = "for " + strings.Join(names, " and ") + ", context"
+		if len(some) > 0 && len(some) < len(all) {
+			these := strings.Join(some, " and ")
+			return "", fmt.Errorf("context.%s is there only for %s: write a rule of its own for %s", name, these, these)
+		}
+		whose = "for " + strings.Join(all, " and ") + ", context"
 	} else {
 		entity, err := n.kindOf(about)
 		if err != nil {

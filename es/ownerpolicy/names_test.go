@@ -69,9 +69,55 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 	requireRefused(t, "a misspelled fact in a rule for one action",
 		`@id("a") permit (principal, action == ES::Action::"run", resource) unless { context has timeout && context.timeout > 3600 };`, `for run, context has no "timeout": it has `+runFacts)
 	requireRefused(t, "a fact that neither action has", ruleFor(`unless { context has target_path }`, "run", "use_network"),
-		`for run and use_network, context has no "target_path": it has cpu_mhz, egress_lane, memory_mb, runtime_profile, timeout_seconds`)
+		`for run and use_network, context has no "target_path": it has `+runFacts)
 	requireRefused(t, "a misspelled attribute of the package that runs", ruleFor(`unless { context.package has publsher }`, "mount"),
 		`ES::Package has no "publsher": it has artifact_type, publisher`)
+}
+
+// For an action that does not have a fact, Cedar answers "has" with a no, and
+// what depends on it is void for that action. So a rule may use a fact only
+// when each of its actions has it.
+func TestLoadRulesRefusesAFactThatOnlySomeOfTheActionsHave(t *testing.T) {
+	for _, c := range []struct{ name, text, want string }{
+		{"a mount's package", ruleFor(`unless { context has package && context.package.publisher == `+callerElse+` }`, "run", "mount"),
+			`context.package is there only for mount: write a rule of its own for mount`},
+		{"a mount's place", ruleFor(`unless { context has target_path && context.target_path like "/work*" }`, "mount", "run"),
+			`context.target_path is there only for mount: write a rule of its own for mount`},
+		{"the network's lane", ruleFor(`unless { context has egress_lane && context.egress_lane == "a" }`, "run", "use_network", "mount"),
+			`context.egress_lane is there only for use_network: write a rule of its own for use_network`},
+		{"behind a no", ruleFor(`when { false && context has target_path }`, "run", "mount"),
+			`context.target_path is there only for mount: write a rule of its own for mount`},
+	} {
+		requireRefused(t, c.name, c.text, c.want)
+	}
+
+	facts := factsSchema()
+	var actions []string
+	names := map[types.String]bool{}
+	for id, action := range facts.Actions {
+		actions = append(actions, string(id.ID))
+		for name := range action.AppliesTo.Context {
+			names[name] = true
+		}
+	}
+	for chosen := 1; chosen < 1<<len(actions); chosen++ {
+		var rule []string
+		for i, action := range actions {
+			if chosen&(1<<i) != 0 {
+				rule = append(rule, action)
+			}
+		}
+		for name := range names {
+			everyActionHasIt := true
+			for _, action := range rule {
+				_, has := facts.Actions[types.NewEntityUID(actionType, types.String(action))].AppliesTo.Context[name]
+				everyActionHasIt = everyActionHasIt && has
+			}
+			if _, err := LoadRules(ruleFor("unless { context has "+string(name)+" }", rule...)); (err == nil) != everyActionHasIt {
+				t.Errorf("context has %s in a rule for %q: %v, want a rule that loads: %t", name, rule, err, everyActionHasIt)
+			}
+		}
+	}
 }
 
 // ES gives Cedar the facts of the two packages of a request. About any other,
@@ -202,7 +248,6 @@ func TestLoadRulesChecksTheNamesInEveryPartOfARule(t *testing.T) {
 		`X && true`, `true && X`, `X || true`, `true || X`,
 		`if X then true else true`, `if true then X else true`, `if true then true else X`,
 		`[X].contains(1)`, `[1].contains(X)`, `[1, X].contains(1)`, `[X].containsAll([1])`, `[1].containsAll([X])`, `[X].containsAny([1])`, `[1].containsAny([X])`,
-		`decimal("1.0").lessThan(X)`, `X.lessThan(decimal("1.0"))`,
 		`X.publisher == principal`, `X has publisher`, `X is ES::Package`, `X is ES::Package in [resource]`, `resource is ES::Package in X`,
 		`X in [resource]`, `resource in X`, `resource in [X]`,
 	} {
@@ -243,6 +288,10 @@ func TestLoadRulesRefusesAMixOfCallersPackagesActionsAndValues(t *testing.T) {
 		`{typo: 1} has typo`:                                                 `it uses a form of Cedar that ES does not take (Record)`,
 		`[].contains(1)`:                                                     `it has an empty set, which Cedar does not take in a rule`,
 		`[1].isEmpty()`:                                                      `it uses a form of Cedar that ES does not take (IsEmpty)`,
+		`decimal("1.0").lessThan(decimal("2.0"))`:                            `it uses a form of Cedar that ES does not take (ExtensionCall)`,
+		`ip("10.0.0.1").isInRange(ip("10.0.0.0/8"))`:                         `it uses a form of Cedar that ES does not take (ExtensionCall)`,
+		`ip(context.runtime_profile).isLoopback()`:                           `it uses a form of Cedar that ES does not take (ExtensionCall)`,
+		`datetime("2026-01-01") < datetime("2027-01-01")`:                    `it uses a form of Cedar that ES does not take (ExtensionCall)`,
 	} {
 		requireRefused(t, condition, ruleFor("unless { false && ("+condition+") }", "run"), want)
 	}
@@ -257,48 +306,55 @@ func TestLoadRulesTakesEachFormOfCedarItKnows(t *testing.T) {
 		RuntimeProfile: "operator-static-script/v1", CPU: 100, MemoryMB: 256, TimeoutSeconds: 600,
 	}
 	mounted := Package{Digest: digestTwo, ArtifactType: "source-tree", Publisher: idElse}
-	for condition, want := range map[string]bool{
-		`context has timeout_seconds && context.timeout_seconds <= 600`:                                      true,
-		`context has timeout_seconds && context.timeout_seconds < 600`:                                       false,
+	forRunsAndMounts := map[string]bool{
+		`context has timeout_seconds && context.timeout_seconds <= 600`:                                  true,
+		`context has timeout_seconds && context.timeout_seconds < 600`:                                   false,
+		`!(context has timeout_seconds) || context has timeout_seconds && context.timeout_seconds > 600`: false,
+		`resource has publisher && resource.publisher != ` + callerAlice:                                 true,
+		`resource.publisher == principal`:                                                                false,
+		`resource.publisher != principal`:                                                                true,
+		`resource.publisher in [` + callerElse + `]`:                                                     true,
+		`resource.publisher in [` + callerAlice + `]`:                                                    false,
+		`resource.publisher in [principal, ` + callerElse + `] && resource.publisher is ES::Caller`:      true,
+		`resource == ` + packageTwo + ` && resource != ` + packageElse:                                   true,
+		`principal is ES::Caller && resource is ES::Package && action is ES::Action`:                     true,
+		`principal is ES::Caller in [` + callerAlice + `]`:                                               true,
+		`principal is ES::Caller in [` + callerElse + `]`:                                                false,
+		`principal in [` + callerElse + `, ` + callerAlice + `]`:                                         true,
+		`principal in [` + callerElse + `]`:                                                              false,
+		`action == ES::Action::"mount"`:                                                                  true,
+		`action in [ES::Action::"run"]`:                                                                  false,
+		`[` + packageOne + `, ` + packageTwo + `].contains(resource)`:                                    true,
+		`["source-tree", "other"].contains(resource.artifact_type)`:                                      true,
+		`[` + callerAlice + `, principal].contains(resource.publisher)`:                                  false,
+		`[1, 2].containsAll([2]) && [1, 2].containsAny([2, 3]) && [principal] == [principal]`:            true,
+		`context.cpu_mhz + 1 == 101 && context.cpu_mhz - 1 == 99 && context.cpu_mhz * 2 == 200`:          true,
+		`-context.cpu_mhz == -100 && context.memory_mb >= 256`:                                           true,
+		`(if context.cpu_mhz > 1000 then ` + packageElse + ` else ` + packageTwo + `) == resource`:       true,
+		`if context.cpu_mhz > 1000 then false else true`:                                                 true,
+		`false`: false,
+	}
+	forMounts := map[string]bool{
 		`context has target_path && context.target_path like "/work*"`:                                       true,
-		`!(context has timeout_seconds) || context has timeout_seconds && context.timeout_seconds > 600`:     false,
-		`resource has publisher && resource.publisher != ` + callerAlice:                                     true,
 		`context has package && context.package.publisher == ` + callerAlice:                                 true,
 		`context has package && context.package has publisher && context.package.publisher == ` + callerElse: false,
-		`resource.publisher == principal`:                                                                    false,
-		`resource.publisher != principal`:                                                                    true,
 		`context has package && context.package.publisher == principal`:                                      true,
 		`context has package && resource.publisher == context.package.publisher`:                             false,
-		`resource.publisher in [` + callerElse + `]`:                                                         true,
-		`resource.publisher in [` + callerAlice + `]`:                                                        false,
-		`resource.publisher in [principal, ` + callerElse + `] && resource.publisher is ES::Caller`:          true,
-		`resource == ` + packageTwo + ` && resource != ` + packageElse:                                       true,
 		`context has package && context.package != resource && context.package is ES::Package`:               true,
-		`principal is ES::Caller && resource is ES::Package && action is ES::Action`:                         true,
-		`principal is ES::Caller in [` + callerAlice + `]`:                                                   true,
-		`principal is ES::Caller in [` + callerElse + `]`:                                                    false,
-		`principal in [` + callerElse + `, ` + callerAlice + `]`:                                             true,
-		`principal in [` + callerElse + `]`:                                                                  false,
-		`action == ES::Action::"mount"`:                                                                      true,
-		`action in [ES::Action::"run"]`:                                                                      false,
-		`[` + packageOne + `, ` + packageTwo + `].contains(resource)`:                                        true,
-		`["source-tree", "other"].contains(resource.artifact_type)`:                                          true,
-		`[` + callerAlice + `, principal].contains(resource.publisher)`:                                      false,
-		`[1, 2].containsAll([2]) && [1, 2].containsAny([2, 3]) && [principal] == [principal]`:                true,
-		`context.cpu_mhz + 1 == 101 && context.cpu_mhz - 1 == 99 && context.cpu_mhz * 2 == 200`:              true,
-		`-context.cpu_mhz == -100 && context.memory_mb >= 256`:                                               true,
-		`(if context.cpu_mhz > 1000 then ` + packageElse + ` else ` + packageTwo + `) == resource`:           true,
-		`if context.cpu_mhz > 1000 then false else true`:                                                     true,
-		`decimal("1.0").lessThan(decimal("2.0"))`:                                                            true,
-		`false`: false,
-	} {
-		rules, err := LoadRules(ruleFor("when { "+condition+" }", "run", "mount"))
-		if err != nil {
-			t.Errorf("%s: %v", condition, err)
-			continue
-		}
-		if permitted, err := rules.PermitMount(run, mounted, "/workspace"); (err == nil) != want || want != (len(permitted) == 1) {
-			t.Errorf("%s: permitted by %q (%v), want a permit: %t", condition, permitted, err, want)
+	}
+	for _, rule := range []struct {
+		actions    []string
+		conditions map[string]bool
+	}{{[]string{"run", "mount"}, forRunsAndMounts}, {[]string{"mount"}, forMounts}} {
+		for condition, want := range rule.conditions {
+			rules, err := LoadRules(ruleFor("when { "+condition+" }", rule.actions...))
+			if err != nil {
+				t.Errorf("%s: %v", condition, err)
+				continue
+			}
+			if permitted, err := rules.PermitMount(run, mounted, "/workspace"); (err == nil) != want || want != (len(permitted) == 1) {
+				t.Errorf("%s: permitted by %q (%v), want a permit: %t", condition, permitted, err, want)
+			}
 		}
 	}
 }

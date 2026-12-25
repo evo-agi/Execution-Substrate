@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/cedar-policy/cedar-go"
 	"github.com/cedar-policy/cedar-go/types"
@@ -56,9 +58,10 @@ var factsSchema = sync.OnceValue(func() *resolved.Schema {
 })
 
 // factsValidator checks a rule against FactsSchema with Cedar's strict rules.
-// cedar-go calls that package experimental. ES uses it to refuse a wrong rule
-// early and with a reason, and takes no rule on its word alone: it accepts
-// names that ES never gives, which checkNames refuses.
+// cedar-go calls that package experimental. ES takes no rule on its word alone:
+// it accepts names that ES never gives, which checkNames refuses. It is not
+// optional either: it alone refuses context.cpu_mhz == "100", which Cedar would
+// answer with a no.
 var factsValidator = sync.OnceValue(func() *validate.Validator {
 	return validate.New(factsSchema())
 })
@@ -124,9 +127,9 @@ func LoadRules(text string) (*Rules, error) {
 
 // checkRulesText takes only the characters a person sees as they are. In
 // other text, what the owner reads before signing can differ from what Cedar
-// parses: a letter that looks like another, or a mark that turns the order
-// of a line around. It also takes no comment between /* and */. cedar-go
-// skips one, and Cedar itself refuses it.
+// parses: a letter that looks like another, a mark that turns the order of a
+// line around, or a code for a plain character. It also takes no comment
+// between /* and */. cedar-go skips one, and Cedar itself refuses it.
 func checkRulesText(text string) error {
 	if len(text) > MaxRulesBytes {
 		return fmt.Errorf("the rules are %d bytes long, and ES takes at most %d", len(text), MaxRulesBytes)
@@ -137,31 +140,46 @@ func checkRulesText(text string) error {
 				return fmt.Errorf("line %d of the rules has a character that is not plain ASCII text: write it as a Cedar escape, such as \\u{e9}", i+1)
 			}
 		}
-		if opensBlockComment(line) {
-			return fmt.Errorf("line %d of the rules starts a comment with /*, which Cedar does not take: start each line of a comment with //", i+1)
+		if err := checkRulesLine(line); err != nil {
+			return fmt.Errorf("line %d of the rules %w", i+1, err)
 		}
 	}
 	return nil
 }
 
-// opensBlockComment says whether line has /* outside a string and outside a
-// comment. It looks at one line because cedar-go takes no string with a line
-// break in it. A backslash stands only in a string.
-func opensBlockComment(line string) bool {
+// checkRulesLine refuses /* outside a string, and a code that ES does not
+// take. It looks at one line because cedar-go takes no string with a line break
+// in it. A backslash stands only in a string or in a comment after //.
+func checkRulesLine(line string) error {
 	quoted := false
 	for i := 0; i < len(line); i++ {
 		switch {
 		case line[i] == '\\':
 			i++
+			if !isCodeESTakes(line[i:]) {
+				return errors.New(`writes a character as a code that ES does not take: write it as itself, and only one outside plain ASCII as a code such as \u{e9}`)
+			}
 		case line[i] == '"':
 			quoted = !quoted
 		case !quoted && strings.HasPrefix(line[i:], "//"):
-			return false
+			return nil
 		case !quoted && strings.HasPrefix(line[i:], "/*"):
-			return true
+			return errors.New("starts a comment with /*, which Cedar does not take: start each line of a comment with //")
 		}
 	}
-	return false
+	return nil
+}
+
+// isCodeESTakes says whether text, which follows a backslash, starts with a
+// code that ES takes: one of Cedar's codes of one character, or u{...} with the
+// number of a character outside plain ASCII.
+func isCodeESTakes(text string) bool {
+	if number, ok := strings.CutPrefix(text, "u{"); ok {
+		number, _, _ = strings.Cut(number, "}")
+		character, err := strconv.ParseUint(number, 16, 32)
+		return err == nil && character >= utf8.RuneSelf
+	}
+	return text != "" && strings.IndexByte(`"\*'nrt0`, text[0]) >= 0
 }
 
 // Count is how many rules there are.

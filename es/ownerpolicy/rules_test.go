@@ -200,6 +200,66 @@ func TestAValueIsNeverReadAsARule(t *testing.T) {
 	requirePermitted(t, "use_network", got, err, "lane")
 }
 
+// What the owner reads in a rule is what Cedar reads. A code for a plain
+// character would hide it, wherever a string stands.
+func TestLoadRulesRefusesACodeForAPlainCharacter(t *testing.T) {
+	const refused = `line %d of the rules writes a character as a code that ES does not take: write it as itself, and only one outside plain ASCII as a code such as \u{e9}`
+	inARule := func(code string) map[string]string {
+		return map[string]string{
+			"a value":               "// a\n" + ownerpolicytest.Rule("a", `context.runtime_profile != "a`+code+`"`, "run"),
+			"a pattern":             "// a\n" + ownerpolicytest.Rule("a", `context.runtime_profile like "a`+code+`"`, "run"),
+			"a pattern with a star": "// a\n" + ownerpolicytest.Rule("a", `context.runtime_profile like "*\\`+code+`\*"`, "run"),
+			"an id":                 "// a\n" + ownerpolicytest.Rule("a", `principal != ES::Caller::"spiffe://execution.internal/user/`+code+`"`, "run"),
+			"the name of a rule":    "// a\n" + ownerpolicytest.Rule("a"+code, "", "run"),
+			"a note":                "// a\n" + `@note("` + code + `")` + ownerpolicytest.Rule("a", "", "run"),
+			"the name of a fact":    "// a\n" + ownerpolicytest.Rule("a", `context["`+code+`"] == 1`, "run"),
+		}
+	}
+	require := func(code string) {
+		t.Helper()
+		for place, rules := range inARule(code) {
+			before, _, _ := strings.Cut(rules, code)
+			want := fmt.Sprintf(refused, 1+strings.Count(before, "\n"))
+			if _, err := ownerpolicy.LoadRules(rules); err == nil || err.Error() != want {
+				t.Errorf("%s in %s: %v, want %s", code, place, err, want)
+			}
+		}
+	}
+	for c := range rune(0x80) {
+		for _, form := range []string{`\x%02x`, `\x%02X`, `\u{%x}`, `\u{%X}`, `\u{%06x}`} {
+			require(fmt.Sprintf(form, c))
+		}
+	}
+	for _, code := range []string{
+		`\u{2_a}`, `\u{0_2_a_}`, `\u{2a_}`, `\u{e_9}`, `\u{e9_}`, `\u{_e9}`, `\u{+e9}`, `\u{}`, `\u{0}`, `\u{e9`, `\ue9`, `\u2a`, `\U{e9}`, `\X2a`, `\xe9`, `\x`, `\u`, `\a`, `\/`, `\ `,
+	} {
+		require(code)
+	}
+
+	// Each code that ES takes stands for what it says.
+	for _, c := range []struct{ code, want string }{
+		{`\"`, `"`}, {`\\`, `\`}, {`\\x2a`, `\x2a`}, {`\\u{2a}`, `\u{2a}`}, {`\'`, `'`}, {`\n`, "\n"}, {`\r`, "\r"}, {`\t`, "\t"}, {`\0`, "\x00"},
+		{`\u{80}`, "\u0080"}, {`\u{e9}`, "\u00e9"}, {`\u{E9}`, "\u00e9"}, {`\u{0000e9}`, "\u00e9"}, {`\u{10ffff}`, "\U0010ffff"},
+	} {
+		run := testRun()
+		run.RuntimeProfile = "a" + c.want
+		for _, condition := range []string{`context.runtime_profile == "a` + c.code + `"`, `context.runtime_profile like "a` + c.code + `"`, `context.runtime_profile like "*` + c.code + `"`} {
+			got, err := ownerpolicytest.Rules(t, ownerpolicytest.Rule("a", condition, "run")).PermitRun(run)
+			requirePermitted(t, condition, got, err, "a")
+		}
+	}
+	star := ownerpolicytest.Rules(t, ownerpolicytest.Rule("a", `context.runtime_profile like "a\*"`, "run"))
+	for profile, want := range map[string]error{"a*": nil, "ab": ownerpolicy.ErrNotPermitted, "a": ownerpolicy.ErrNotPermitted} {
+		run := testRun()
+		run.RuntimeProfile = profile
+		if got, err := star.PermitRun(run); !errors.Is(err, want) || (err == nil) != (want == nil) {
+			t.Errorf("%s: %v %v, want %v", profile, got, err, want)
+		}
+	}
+	// A comment is no part of a rule.
+	ownerpolicytest.Rules(t, `// \x2a and \u{2a}`+"\n"+ownerpolicytest.Rule("a", `context.runtime_profile != "//"`, "run")+`// \x2a`)
+}
+
 // LoadRules refuses each kind of rule that ES does not take, and says why.
 func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 	good := ownerpolicytest.Rule("good", "", "run")

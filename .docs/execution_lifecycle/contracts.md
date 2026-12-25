@@ -1474,12 +1474,16 @@ statement is written for signing, when it is installed and when ES starts:
 - Each rule names its actions, with `==` or a list. A rule for every action
   would also permit an effect that a later ES asks about.
 - Each rule fits the schema above under Cedar's strict validation.
-- Each name in a rule is one that ES gives: each fact of `context` is one of an
-  action the rule names, each fact of a package is in the schema, each type is
-  that of what it is asked about, and each action is one the rule names. Cedar
+- Each name in a rule is one that ES gives: each fact of `context` is there for
+  every action the rule names, each fact of a package is in the schema, each type
+  is that of what it is asked about, and each action is one the rule names. Cedar
   alone answers a question about any other name with a no and says nothing. So
   `unless { context has memory && context.memory > 2048 }` would permit a run of
   any size, because the fact is `memory_mb`. ES refuses that rule.
+- A fact that only some of a rule's actions have needs a rule of its own for
+  those. Only a mount has `context.package`, so in one rule for `run` and `mount`,
+  `unless { context has package && context.package.publisher == ES::Caller::"..." }`
+  would let that publisher's packages run. ES refuses that rule.
 - A rule asks for the facts of `resource` and of `context.package` only. A package
   that it writes out by its digest can be compared with those two, as in
   `resource == ES::Package::"sha256:..."`. ES gives no facts about it, and Cedar
@@ -1498,14 +1502,17 @@ statement is written for signing, when it is installed and when ES starts:
   or action there.
 - A caller is compared only with callers, a package with packages, an action with
   actions and a value with values. `context` is used one fact at a time. Tags,
-  record values, empty sets and `isEmpty()` are refused: no fact here needs them.
+  record values, empty sets, `isEmpty()` and functions such as `ip()` and
+  `decimal()` are refused: no fact here needs them.
 - The publisher of a package is a caller too, so a rule can compare it with the
   one who asks. `resource.publisher == principal` permits each caller its own
   packages, and `resource.publisher != principal` only those of others. ES
   compares SPIFFE IDs, so one person with two of them is two callers.
 - The rules are plain ASCII text, so that what the owner reads is what Cedar
-  reads. A character outside it is written as a Cedar escape, such as `\u{e9}`. A
-  comment starts with `//` on each of its lines. Cedar has no `/* */`.
+  reads. A character outside it is written as a Cedar escape, such as `\u{e9}`.
+  ES refuses such a code for a plain character, because it hides what the rule
+  says: `\u{61}lice` is `alice`. A comment starts with `//` on each of its lines.
+  Cedar has no `/* */`.
 - There are at most 256 rules, and at most 128 KiB of text. A policy without a
   rule is valid and permits nothing.
 
