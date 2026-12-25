@@ -3,11 +3,11 @@
 package pathtrust
 
 import (
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,10 +28,11 @@ import (
 // folders bound into it and not the host's. The launchers' check looks at
 // those on the host (scripts/internal/service_paths_host_check.py).
 //
-// called is what a refusal calls path, as in checkFoldersAbove. followed holds
-// the mounts whose source is already being looked at.
-func (s Service) checkMounts(name, called, path string, followed map[uint64]bool) error {
-	mounts, table, err := mountsAbove(path)
+// called is what a refusal calls path, as in checkPlace, and ids are the
+// mounts of path and of the folders above it. followed holds the mounts whose
+// source is already being looked at.
+func (s Service) checkMounts(name, called, path string, ids []uint64, followed map[uint64]bool) error {
+	mounts, table, err := recordsOf(ids, path)
 	if err != nil {
 		return err
 	}
@@ -43,29 +44,61 @@ func (s Service) checkMounts(name, called, path string, followed map[uint64]bool
 		if err := s.checkFUSE(name, called, mount); err != nil {
 			return err
 		}
-		source, hidden, err := sourceOf(mount, table)
+		source, missing, err := sourceOf(mount, table)
 		if err != nil {
 			return err
 		}
 		if source != "" {
-			if err := s.checkFoldersAbove(name, source+", which "+name+" is mounted from", source, followed); err != nil {
+			if _, err := s.checkPlace(name, source+", which "+name+" is mounted from", source, followed); err != nil {
 				return err
 			}
 			continue
 		}
-		for _, place := range hidden {
-			covers, _, err := mountsAbove(place)
-			if err != nil {
+		for _, place := range missing {
+			if err := s.checkHidden(name, place, table); err != nil {
 				return err
-			}
-			for _, cover := range covers {
-				if err := s.checkFUSE(name, place+", which "+name+" is mounted from", cover); err != nil {
-					return err
-				}
 			}
 		}
 	}
 	return nil
+}
+
+// checkHidden accepts the source of a mount that is not where the table has it
+// when another mount hides it there. It goes from the root folder down to the
+// source. As long as the mounts that lead there hold what it finds, each
+// folder must follow the rule: below one that does not, a missing source
+// proves nothing. The first thing that another mount holds hides the rest.
+func (s Service) checkHidden(name string, source place, table []mountinfo.Record) error {
+	called := source.path + ", which " + name + " is mounted from"
+	for _, step := range wayTo(source.path) {
+		info, id, err := look(step)
+		if notThere(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		shows, err := source.mountOf(step, table)
+		if err != nil {
+			return err
+		}
+		holds := []mountinfo.Record{shows}
+		if id != shows.ID {
+			if holds, _, err = recordsOf([]uint64{id}, source.path); err != nil {
+				return err
+			}
+		}
+		if err := s.checkFUSE(name, called, holds[0]); err != nil || id != shows.ID {
+			return err
+		}
+		if step == source.path {
+			break
+		}
+		if err := s.checkFolder(name, called, step, info); err != nil {
+			return err
+		}
+	}
+	return refuse("%s, is not there, and no other mount hides it: start %s again when nobody moves it", called, s)
 }
 
 // checkFUSE refuses mount when it is a FUSE file system that a user runs who
@@ -84,57 +117,73 @@ func (s Service) checkFUSE(name, called string, mount mountinfo.Record) error {
 	return nil
 }
 
-// mountsAbove returns the mount of path, when that exists, and of each folder
+// recordsOf returns the records of the mounts ids, which hold path or folders
 // above it, and the table of all mounts. The table can change while it is
-// read, so it is read again when it lacks one of them.
-func mountsAbove(path string) ([]mountinfo.Record, []mountinfo.Record, error) {
-	var ids []uint64
-	for place := path; ; place = filepath.Dir(place) {
-		id, err := mountID(place)
-		switch {
-		case notThere(err): // a folder that the service makes, or a source that is hidden
-		case err != nil:
-			return nil, nil, err
-		default:
-			ids = append(ids, id)
-		}
-		if place == filepath.Dir(place) {
-			break
-		}
-	}
-	for attempt := 1; ; attempt++ {
-		table, err := readMountTable()
-		if err != nil {
+// read, so it is read again when it lacks one of them. The kernel gives the ID
+// of a mount that is gone to a new one, which then lies elsewhere.
+func recordsOf(ids []uint64, path string) (mounts, table []mountinfo.Record, err error) {
+	for range 3 {
+		if table, err = readMountTable(); err != nil {
 			return nil, nil, err
 		}
-		var mounts []mountinfo.Record
+		mounts = nil
 		for _, id := range ids {
 			for _, record := range table {
-				if record.ID == id {
+				if record.ID == id && isAt(record.MountPoint, path) {
 					mounts = append(mounts, record)
+					break
 				}
 			}
 		}
 		if len(mounts) == len(ids) {
 			return mounts, table, nil
 		}
-		if attempt == 3 {
-			return nil, nil, fmt.Errorf("%s has no complete record of the mounts on the way to %s", mountTable, path)
-		}
 	}
+	return nil, nil, fmt.Errorf("%s has no complete record of the mounts on the way to %s", mountTable, path)
 }
 
-// mountID is the ID of the mount that holds what path names, not following a
-// link. The kernel knows it, so whoever serves the file system is not asked.
-func mountID(path string) (uint64, error) {
+// isAt says that path is folder or lies below it.
+func isAt(folder, path string) bool {
+	return folder == path || strings.HasPrefix(path, strings.TrimSuffix(folder, "/")+"/")
+}
+
+// wayTo returns the root folder, each folder below it on the way to path, and
+// path.
+func wayTo(path string) []string {
+	way := []string{path}
+	for path != filepath.Dir(path) {
+		path = filepath.Dir(path)
+		way = append(way, path)
+	}
+	slices.Reverse(way)
+	return way
+}
+
+// look returns what stands at path, not following a link, and the ID of the
+// mount that holds it. Both are of the same moment, because they are asked of
+// the one thing that the open finds. The kernel knows the ID, so whoever
+// serves the file system is not asked for it.
+func look(path string) (fs.FileInfo, uint64, error) {
+	file, err := os.OpenFile(path, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, lookError(err)
+	}
+	defer file.Close()
 	var stat unix.Statx_t
-	if err := statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &stat); err != nil {
-		return 0, &fs.PathError{Op: "statx", Path: path, Err: err}
+	err = statx(int(file.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &stat)
+	if err == nil && stat.Mask&unix.STATX_MNT_ID == 0 {
+		return nil, 0, fmt.Errorf("this kernel does not say which mount holds %s: Linux 5.8 or later does", path)
 	}
-	if stat.Mask&unix.STATX_MNT_ID == 0 {
-		return 0, fmt.Errorf("this kernel does not say which mount holds %s: Linux 5.8 or later does", path)
+	var info fs.FileInfo
+	if err == nil {
+		info, err = file.Stat()
 	}
-	return stat.Mnt_id, nil
+	if err != nil {
+		// Something is there, whatever its file system says: %v, so that the
+		// error does not say that nothing is.
+		return nil, 0, fmt.Errorf("look at %s: %v", path, err)
+	}
+	return info, stat.Mnt_id, nil
 }
 
 const mountTable = "/proc/self/mountinfo"
@@ -142,11 +191,12 @@ const mountTable = "/proc/self/mountinfo"
 // These are variables for the tests.
 var (
 	statx         = unix.Statx
+	lstat         = func(path string) (fs.FileInfo, error) { return os.Lstat(path) }
 	readTableFile = func() ([]byte, error) { return os.ReadFile(mountTable) }
 )
 
 // readMountTable leaves out a record it cannot read, such as that of a mount
-// whose source was removed. mountsAbove refuses when it needs that record.
+// whose source was removed. recordsOf refuses when it needs that record.
 func readMountTable() ([]mountinfo.Record, error) {
 	content, err := readTableFile()
 	if err != nil {
@@ -172,17 +222,42 @@ func fuseUser(mount mountinfo.Record) (uint32, error) {
 	return 0, fmt.Errorf("%s does not say which user runs the file system on %s", mountTable, mount.MountPoint)
 }
 
+// place is where the table has something: its path, and the mount that shows
+// it there.
+type place struct {
+	path  string
+	mount mountinfo.Record
+}
+
+// mountOf is the mount that holds step when the way to p leads through the
+// mounts that the table has p in. step is p.path or a folder above it.
+func (p place) mountOf(step string, table []mountinfo.Record) (mountinfo.Record, error) {
+	mount := p.mount
+	for range table {
+		if isAt(mount.MountPoint, step) {
+			return mount, nil
+		}
+		parent := slices.IndexFunc(table, func(other mountinfo.Record) bool { return other.ID == mount.ParentID })
+		if parent < 0 {
+			break
+		}
+		mount = table[parent]
+	}
+	return mountinfo.Record{}, fmt.Errorf("%s has no complete record of the mounts on the way to %s", mountTable, p.path)
+}
+
 // sourceOf returns the first name of what mount shows, when mount is a bind
 // mount and another mount shows more of the same file system. Of several, it
 // takes the one that shows the most. It returns "" when nothing shows the
 // source, and when mount shows a whole file system: that comes from its
-// device, and not from a folder that someone could replace. hidden are the
-// names that the source has by the table and where another mount hides it.
-func sourceOf(mount mountinfo.Record, table []mountinfo.Record) (source string, hidden []string, err error) {
+// device, and not from a folder that someone could replace. missing are the
+// places where the table has the source and where something else is, or
+// nothing.
+func sourceOf(mount mountinfo.Record, table []mountinfo.Record) (source string, missing []place, err error) {
 	if mount.Root == "/" {
 		return "", nil, nil
 	}
-	here, err := os.Lstat(mount.MountPoint)
+	here, err := lstat(mount.MountPoint)
 	if err != nil {
 		return "", nil, err
 	}
@@ -193,20 +268,15 @@ func sourceOf(mount mountinfo.Record, table []mountinfo.Record) (source string, 
 			continue
 		}
 		candidate := filepath.Join(other.MountPoint, below)
-		there, err := os.Lstat(candidate)
+		there, err := lstat(candidate)
 		if err != nil && !notThere(err) {
 			return "", nil, fmt.Errorf("look at %s, which is mounted on %s: %w", candidate, mount.MountPoint, err)
 		}
 		if err == nil && os.SameFile(here, there) {
 			source, shown = candidate, other.Root
 		} else {
-			hidden = append(hidden, candidate)
+			missing = append(missing, place{candidate, other})
 		}
 	}
-	return source, hidden, nil
-}
-
-// notThere says that nothing has the name that err is about.
-func notThere(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ENOTDIR)
+	return source, missing, nil
 }

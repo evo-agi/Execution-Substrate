@@ -273,6 +273,12 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			}
 			return folder(m.one)
 		}, "", ""},
+		{"a source that another mount hides below a folder that its group can write", func(m mountTest) Path {
+			m.bind(m.shared+"/kept", m.one)
+			m.tmpfs(m.shared + "/kept")
+			return folder(m.one)
+		}, "{shared}, above {shared}/kept, which storage.root_dir is mounted from, has mode 0775: its group and others must not write it",
+			"{shared}, above {shared}/kept, which storage.root_dir {path} is mounted from on this host, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
 		{"a source that was removed", func(m mountTest) Path {
 			m.mkdir(m.own + "/gone")
 			m.bind(m.own+"/gone", m.one)
@@ -300,6 +306,12 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			if got, want := fmt.Sprint(Service("ARS").Check(path)), fill(test.want); got != want && (want != "" || got != "<nil>") {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
 			}
+			if strings.HasPrefix(test.want, "{") {
+				// CheckAbove looks at the path itself and says the same.
+				if _, err := Service("ARS").CheckAbove(path.Name, path.Value); fmt.Sprint(err) != fill(test.want) {
+					t.Errorf("CheckAbove: got  %v\nwant %s", err, fill(test.want))
+				}
+			}
 			if test.host == "-" {
 				return // The launcher makes the folder before it checks.
 			}
@@ -324,6 +336,12 @@ func configOf(t *testing.T, path Path) string {
 		t.Fatal(err)
 	}
 	return config
+}
+
+// mountID is the ID of the mount that holds path.
+func mountID(path string) (uint64, error) {
+	_, id, err := look(path)
+	return id, err
 }
 
 // withTable changes what a service reads in the table of mounts for the rest
@@ -481,10 +499,10 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 			return m.one, m.shared
 		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
 		{"over the source itself", func(m mountTest) (string, string) {
-			m.bind(m.shared+"/kept", m.one)
-			m.tmpfs(m.shared + "/kept")
-			return m.one, m.shared + "/kept"
-		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
+			m.bind(m.own+"/kept", m.one)
+			m.tmpfs(m.own + "/kept")
+			return m.one, m.own + "/kept"
+		}, other, "{own}/kept, which storage.root_dir{host} is mounted from"},
 		{"with something else by the source's name", func(m mountTest) (string, string) {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
@@ -577,10 +595,22 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 // until it has each mount on the way. A source that cannot be looked at is an
 // error, and not a source that something hides.
 func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
+	var beside string
 	without := func(reads int) func([]string, int, string, int) []string {
 		return func(lines []string, held int, _ string, read int) []string {
 			if read <= reads {
 				return slices.Delete(lines, held, held+1)
+			}
+			return lines
+		}
+	}
+	// The kernel gives the ID of a mount that is gone to a new one. This one
+	// lies beside the path and is another user's.
+	elsewhere := func(reads int) func([]string, int, string, int) []string {
+		return func(lines []string, held int, _ string, read int) []string {
+			if read <= reads {
+				fields := strings.Fields(lines[held])
+				lines[held] = strings.Join(append(fields[:4], beside, "rw", "-", "fuse.x", "x", "rw,user_id=65534"), " ")
 			}
 			return lines
 		}
@@ -596,6 +626,10 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 		{"no read has it", without(3),
 			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {state}",
 			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {state}"},
+		{"the third read has its ID where it is", elsewhere(2), "", ""},
+		{"every read has its ID elsewhere", elsewhere(3),
+			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {state}",
+			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {state}"},
 		{"a source that cannot be looked at", func(lines []string, held int, _ string, _ int) []string {
 			fields := strings.Fields(lines[held])
 			fields[3] = "/a/b"
@@ -607,12 +641,43 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			state := newLayout(t).state
+			beside = state[:len(state)-1]
 			setup, mount := withTable(t, state, test.change)
 			fill := strings.NewReplacer("{state}", state, "{mount}", mount).Replace
 			if got, want := verdict(Service("ARS").Check(folder(state))), fill(test.want); got != want {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
 			}
 			if got, want := hostVerdict(t, setup, state, os.Geteuid()), fill(test.host); got != want {
+				t.Errorf("the host check: got  %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
+// A source that is not where the table has it is accepted only when another
+// mount hides it. The test changes where the table has it.
+func TestCheckRefusesASourceThatNothingHides(t *testing.T) {
+	if !withOwnMounts(t) {
+		return
+	}
+	for name, place := range map[string]string{
+		"nothing is there":                         "/none",
+		"the folder that would hold it is missing": "/none/kept",
+		"another folder is there":                  "/kept/below",
+		"a file is there":                          "/kept/secret",
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newMountTest(t)
+			m.bind(m.own+"/kept", m.one)
+			setup, _ := withTable(t, m.one, func(lines []string, held int, _ string, _ int) []string {
+				lines[held] = strings.Replace(lines[held], "/own/kept ", "/own"+place+" ", 1)
+				return lines
+			})
+			called := m.own + place + ", which storage.root_dir"
+			if got, want := verdict(Service("ARS").Check(folder(m.one))), called+" is mounted from, is not there, and no other mount hides it: start ARS again when nobody moves it"; got != want {
+				t.Errorf("the service: got  %s\nwant %s", got, want)
+			}
+			if got, want := hostVerdict(t, setup, m.one, os.Geteuid()), called+" "+m.one+" is mounted from on this host, is not there, and no other mount hides it: start the service again when nobody moves it"; got != want {
 				t.Errorf("the host check: got  %s\nwant %s", got, want)
 			}
 		})
@@ -658,7 +723,7 @@ func TestTheMountOfALinkIsItsOwn(t *testing.T) {
 	if got, err := mountID(link); err != nil || got != here {
 		t.Errorf("the service: mount %d, %v, want %d", got, err, here)
 	}
-	asked := fmt.Sprintf("print(check['mount_id'](%q), end='')\nraise SystemExit\n", link)
+	asked := fmt.Sprintf("print(check['look'](%q)[1], end='')\nraise SystemExit\n", link)
 	if got, want := hostVerdict(t, asked, top, 0), fmt.Sprint(here); got != want {
 		t.Errorf("the host check: mount %s, want %s", got, want)
 	}
@@ -675,8 +740,14 @@ func TestCheckNeedsTheKernelToNameTheMounts(t *testing.T) {
 	}
 	readTableFile = real
 	statx = func(int, string, int, int, *unix.Statx_t) error { return syscall.EPERM }
-	if got, want := verdict(Service("ARS").Check(folder(state))), "check storage.root_dir: statx "+state+": operation not permitted"; got != want {
+	if got, want := verdict(Service("ARS").Check(folder(state))), "check storage.root_dir: look at "+state+": operation not permitted"; got != want {
 		t.Errorf("no statx: got %s, want %s", got, want)
+	}
+	// The open found something, so this is not a folder that ARS will make.
+	statx = func(int, string, int, int, *unix.Statx_t) error { return syscall.ENOENT }
+	made := Path{Name: "storage.root_dir", Value: state, Folder: true, MadeAtStart: true}
+	if got, want := verdict(Service("ARS").Check(made)), "check storage.root_dir: look at "+state+": no such file or directory"; got != want {
+		t.Errorf("a file system that denies what is there: got %s, want %s", got, want)
 	}
 	statx = func(_ int, _ string, _ int, _ int, stat *unix.Statx_t) error {
 		stat.Mask = ^uint32(unix.STATX_MNT_ID)

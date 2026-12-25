@@ -15,6 +15,10 @@
 // source, and refuses a FUSE file system that another user runs
 // (checkMounts).
 //
+// A check learns the owner, the mode and the mount of a file or folder in one
+// look at it (look), and a verdict rests only on what lies below folders that
+// it found to follow the rule: nobody else can change that.
+//
 // A check looks at the path once, before the service opens it. ES makes it
 // again for the two files that it reads for every run, and ARS looks with
 // CheckItself at what an earlier owner of its storage could have left there.
@@ -80,7 +84,7 @@ func (s Service) Check(paths ...Path) error {
 // something when that folder was still theirs to write.
 func (s Service) CheckItself(paths ...Path) error {
 	for _, path := range paths {
-		if err := s.checkItself(path); err != nil {
+		if _, err := s.checkItself(path); err != nil {
 			return err
 		}
 	}
@@ -88,38 +92,39 @@ func (s Service) CheckItself(paths ...Path) error {
 }
 
 func (s Service) check(p Path) error {
-	err := s.checkItself(p)
+	mount, err := s.checkItself(p)
 	if p.MadeAtStart && errors.Is(err, fs.ErrNotExist) {
 		return s.checkMissing(p)
 	}
 	if err != nil {
 		return err
 	}
-	return s.checkAbove(p.Name, p.Value)
+	return s.checkAbove(p.Name, p.Value, []uint64{mount})
 }
 
-func (s Service) checkItself(p Path) error {
+// checkItself returns the mount that holds p too, as look does.
+func (s Service) checkItself(p Path) (mount uint64, err error) {
 	if !filepath.IsAbs(p.Value) || filepath.Clean(p.Value) != p.Value {
-		return refuse("%s %q is not an absolute path in its shortest form: write it from / without a trailing slash, a doubled slash, . or ..", p.Name, p.Value)
+		return 0, refuse("%s %q is not an absolute path in its shortest form: write it from / without a trailing slash, a doubled slash, . or ..", p.Name, p.Value)
 	}
-	info, err := os.Lstat(p.Value)
+	info, mount, err := look(p.Value)
 	if err != nil {
-		return fmt.Errorf("check %s: %w", p.Name, err)
+		return 0, fmt.Errorf("check %s: %w", p.Name, err)
 	}
 	mode := info.Mode()
 	if mode&fs.ModeSymlink != 0 {
-		return refuse("%s %s is a link: name what it points to, by a path with no link", p.Name, p.Value)
+		return 0, refuse("%s %s is a link: name what it points to, by a path with no link", p.Name, p.Value)
 	}
 	if p.Folder {
 		if !mode.IsDir() {
-			return refuse("%s %s is not a folder: name a folder", p.Name, p.Value)
+			return 0, refuse("%s %s is not a folder: name a folder", p.Name, p.Value)
 		}
 		if err := s.checkOwner(p.Name, p.Value, info); err != nil {
-			return err
+			return 0, err
 		}
 	} else {
 		if !mode.IsRegular() {
-			return refuse("%s %s is not a regular file: name a regular file", p.Name, p.Value)
+			return 0, refuse("%s %s is not a regular file: name a regular file", p.Name, p.Value)
 		}
 		// Whoever owns a file can change it. ES that runs as root is the one
 		// exception: in supported-local it reads the files of the operator,
@@ -130,29 +135,29 @@ func (s Service) checkItself(p Path) error {
 		if !judged {
 			folder, err := os.Lstat(filepath.Dir(p.Value))
 			if err != nil {
-				return fmt.Errorf("check %s: %w", p.Name, err)
+				return 0, fmt.Errorf("check %s: %w", p.Name, err)
 			}
 			judged = groupOrOthersCanWrite(folder.Mode())
 		}
 		if judged {
 			if err := s.checkOwner(p.Name, p.Value, info); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
 	if groupOrOthersCanWrite(mode) {
 		if p.Folder && mode&fs.ModeSticky != 0 {
-			return refuse("%s %s is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write", p.Name, p.Value)
+			return 0, refuse("%s %s is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write", p.Name, p.Value)
 		}
-		return refuse("%s %s has mode %04o: remove its group and other write permission (chmod go-w)", p.Name, p.Value, mode.Perm())
+		return 0, refuse("%s %s has mode %04o: remove its group and other write permission (chmod go-w)", p.Name, p.Value, mode.Perm())
 	}
-	return nil
+	return mount, nil
 }
 
-// checkAbove is CheckAbove with the name of the path in an error of the file
-// system too.
-func (s Service) checkAbove(name, path string) error {
-	err := s.CheckAbove(name, path)
+// checkAbove is checkFoldersAbove for a configured path, with its name in an
+// error of the file system too.
+func (s Service) checkAbove(name, path string, mounts []uint64) error {
+	err := s.checkFoldersAbove(name, name, path, mounts, map[uint64]bool{})
 	if err == nil || errors.As(err, new(Refusal)) {
 		return err
 	}
@@ -175,7 +180,7 @@ func (s Service) checkMissing(p Path) error {
 		if err != nil {
 			return fmt.Errorf("check %s: %w", p.Name, err)
 		}
-		if err := s.checkAbove(p.Name, missing); err != nil {
+		if err := s.checkAbove(p.Name, missing, nil); err != nil {
 			return err
 		}
 		if groupOrOthersCanWrite(info.Mode()) {
@@ -204,39 +209,81 @@ func (s Service) checkOwner(name, path string, info fs.FileInfo) error {
 // place. On Linux it holds the mounts on the way to path to the rule too
 // (checkMounts). name is what a refusal calls path. An error that is not a
 // Refusal is one of the file system.
-func (s Service) CheckAbove(name, path string) error {
-	return s.checkFoldersAbove(name, name, path, map[uint64]bool{})
+//
+// itself is what stands at path, for the caller to judge, or nil when nothing
+// does. It is there beside a Refusal too. What another look at path finds is
+// not covered by the verdict.
+func (s Service) CheckAbove(name, path string) (itself fs.FileInfo, err error) {
+	return s.checkPlace(name, name, path, map[uint64]bool{})
 }
 
-// checkFoldersAbove is CheckAbove for the path of name and for the source of
-// a mount on the way to it. called is what a refusal calls the one it looks
-// at: name, or the source by its path.
-func (s Service) checkFoldersAbove(name, called, path string, followed map[uint64]bool) error {
+// checkPlace is CheckAbove for the path of name and for the source of a mount
+// on the way to it. called is what a refusal calls the one it looks at: name,
+// or the source by its path.
+func (s Service) checkPlace(name, called, path string, followed map[uint64]bool) (fs.FileInfo, error) {
+	info, mount, err := look(path)
+	mounts := []uint64{mount}
+	if err != nil {
+		mounts = nil
+	}
+	if above := s.checkFoldersAbove(name, called, path, mounts, followed); above != nil || notThere(err) {
+		return info, above
+	}
+	return info, err
+}
+
+// checkFoldersAbove is checkPlace once path itself was looked at. mounts holds
+// the ID of its mount, or nothing when nothing stands there.
+func (s Service) checkFoldersAbove(name, called, path string, mounts []uint64, followed map[uint64]bool) error {
 	for folder := filepath.Dir(path); ; folder = filepath.Dir(folder) {
-		info, err := os.Lstat(folder)
+		info, mount, err := look(folder)
 		if err != nil {
 			return err
 		}
-		switch {
-		case info.Mode()&fs.ModeSymlink != 0:
-			return refuse("%s, above %s, is a link: name %s by a path with no link", folder, called, name)
-		case !info.IsDir():
-			return refuse("%s, above %s, is not a folder", folder, called)
-		}
-		owner, err := ownerOf(folder, info)
-		if err != nil {
+		if err := s.checkFolder(name, called, folder, info); err != nil {
 			return err
 		}
-		if !s.trusts(owner) {
-			return refuse("%s, above %s, belongs to user %d: every folder above it must belong to root or to %s's user %d", folder, called, owner, s, os.Geteuid())
-		}
-		if groupOrOthersCanWrite(info.Mode()) && info.Mode()&fs.ModeSticky == 0 {
-			return refuse("%s, above %s, has mode %04o: its group and others must not write it", folder, called, info.Mode().Perm())
-		}
+		mounts = append(mounts, mount)
 		if folder == filepath.Dir(folder) {
-			return s.checkMounts(name, called, path, followed)
+			return s.checkMounts(name, called, path, mounts, followed)
 		}
 	}
+}
+
+// checkFolder holds one folder above called to the rule. info is what was
+// seen there.
+func (s Service) checkFolder(name, called, folder string, info fs.FileInfo) error {
+	switch {
+	case info.Mode()&fs.ModeSymlink != 0:
+		return refuse("%s, above %s, is a link: name %s by a path with no link", folder, called, name)
+	case !info.IsDir():
+		return refuse("%s, above %s, is not a folder", folder, called)
+	}
+	owner, err := ownerOf(folder, info)
+	if err != nil {
+		return err
+	}
+	if !s.trusts(owner) {
+		return refuse("%s, above %s, belongs to user %d: every folder above it must belong to root or to %s's user %d", folder, called, owner, s, os.Geteuid())
+	}
+	if groupOrOthersCanWrite(info.Mode()) && info.Mode()&fs.ModeSticky == 0 {
+		return refuse("%s, above %s, has mode %04o: its group and others must not write it", folder, called, info.Mode().Perm())
+	}
+	return nil
+}
+
+// lookError gives an error of look the same text on every system.
+func lookError(err error) error {
+	var at *fs.PathError
+	if errors.As(err, &at) {
+		at.Op = "look at"
+	}
+	return err
+}
+
+// notThere says that nothing has the name that err is about.
+func notThere(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
 func (s Service) trusts(owner uint32) bool {

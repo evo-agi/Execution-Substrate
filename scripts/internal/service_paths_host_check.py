@@ -32,7 +32,8 @@ On Linux a bind mount is followed to its source, whose folders are held to
 the same rule, and a FUSE file system on the way, or one that hides such a
 source, must be run by root or the service's user (internal/pathtrust,
 mounts_linux.go). The container does not see the host's mounts, so this check
-is the one that does.
+is the one that does. It learns the owner, mode and mount of a file or folder
+in one look.
 
 Exit 0: every path is accepted. Exit 1: refused, with one line on standard
 error naming what is wrong and the next action.
@@ -200,7 +201,7 @@ def check(path: TrustedPath) -> None:
 def check_on_host(path: TrustedPath) -> None:
     name, value = path.name, path.value
     try:
-        info = os.lstat(value)
+        info, mount = look(value)
     except FileNotFoundError:
         if name == "state.dir":
             path.refuse(f"state.dir {value} does not exist on this host: on a new host run `es state init` once before ES first starts")
@@ -220,29 +221,40 @@ def check_on_host(path: TrustedPath) -> None:
             path.refuse(f"{where} is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write")
         if others_can_write(info):
             path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission (chmod go-w)")
-    check_folders_above(path, f"{name} {value} on this host", value, set())
+    check_folders_above(path, f"{name} {value} on this host", value, [mount], set())
 
 
-def check_folders_above(path: TrustedPath, called: str, value: str, followed: set[int]) -> None:
+def way_to(value: str) -> list[str]:
+    """The root folder, each folder below it on the way to value, and value."""
+    way = [value]
+    while os.path.dirname(way[0]) != way[0]:
+        way.insert(0, os.path.dirname(way[0]))
+    return way
+
+
+def check_folders_above(path: TrustedPath, called: str, value: str, held_by: list[int], followed: set[int]) -> None:
     """Hold the folders above value to the rule, and the mounts on the way to it.
 
-    value is the path itself or the source of a mount on the way to it, and
-    called is what a refusal calls it.
+    value is the path itself or the source of a mount on the way to it, called
+    is what a refusal calls it, and held_by has the mount that holds it.
     """
-    name, folder = path.name, value
-    while os.path.dirname(folder) != folder:
-        folder = os.path.dirname(folder)
-        info = os.lstat(folder)
-        where = f"{folder}, above {called},"
-        if stat.S_ISLNK(info.st_mode):
-            path.refuse(f"{where} is a symbolic link: name {name} by a path with no link in it")
-        if not stat.S_ISDIR(info.st_mode):
-            path.refuse(f"{where} is not a folder: name {name} by a path of folders only")
-        check_owner(path, where, info)
-        if others_can_write(info) and not info.st_mode & stat.S_ISVTX:
-            path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission, or move {name}")
+    for folder in reversed(way_to(value)[:-1]):
+        info, mount = look(folder)
+        check_folder(path, called, folder, info)
+        held_by.append(mount)
     if sys.platform == "linux":
-        check_mounts(path, called, value, followed)
+        check_mounts(path, called, value, held_by, followed)
+
+
+def check_folder(path: TrustedPath, called: str, folder: str, info: os.stat_result) -> None:
+    where = f"{folder}, above {called},"
+    if stat.S_ISLNK(info.st_mode):
+        path.refuse(f"{where} is a symbolic link: name {path.name} by a path with no link in it")
+    if not stat.S_ISDIR(info.st_mode):
+        path.refuse(f"{where} is not a folder: name {path.name} by a path of folders only")
+    check_owner(path, where, info)
+    if others_can_write(info) and not info.st_mode & stat.S_ISVTX:
+        path.refuse(f"{where} has mode {stat.S_IMODE(info.st_mode):04o}: remove its group and other write permission, or move {path.name}")
 
 
 class Mount:
@@ -251,7 +263,7 @@ class Mount:
     def __init__(self, line: str):
         fields = line.split(" ")
         separator = fields.index("-", 6)
-        self.id = int(fields[0])
+        self.id, self.parent = int(fields[0]), int(fields[1])
         self.device = fields[2]
         self.root = unescape(fields[3])
         self.point = unescape(fields[4])
@@ -267,7 +279,7 @@ def mount_table() -> list[Mount]:
     """The mounts whose record can be read.
 
     A mount whose source was removed has no path there, only one that ends in
-    "//deleted". mounts_above refuses when it needs a record left out here.
+    "//deleted". records_of refuses when it needs a record left out here.
     """
     with open(MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
         lines = table.read().split("\n")
@@ -282,56 +294,104 @@ def mount_table() -> list[Mount]:
     return mounts
 
 
-def mount_id(place: str) -> int:
-    """The ID of the mount that holds what place names, not following a link."""
+def look(place: str) -> tuple[os.stat_result, int]:
+    """What stands at place, not following a link, and the ID of the mount that holds it.
+
+    Both are of the same moment, because they are asked of the one thing that
+    the open finds. The kernel knows the ID, so whoever serves the file system
+    is not asked for it. Outside Linux the ID is 0.
+    """
+    if sys.platform != "linux":
+        return os.lstat(place), 0
     opened = os.open(place, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         with open(f"/proc/self/fdinfo/{opened}", encoding="ascii") as facts:
-            for line in facts:
-                if line.startswith("mnt_id:"):
-                    return int(line.split()[1])
+            ids = [int(line.split()[1]) for line in facts if line.startswith("mnt_id:")]
+        if not ids:
+            raise OSError(f"this kernel does not say which mount holds {place}")
+        try:
+            return os.fstat(opened), ids[0]
+        except (FileNotFoundError, NotADirectoryError) as err:
+            # Something is there, whatever its file system says.
+            raise OSError(f"cannot look at {place}: {err.strerror}") from None
     finally:
         os.close(opened)
-    raise OSError(f"this kernel does not say which mount holds {place}")
 
 
-def mounts_above(value: str) -> tuple[list[Mount], list[Mount]]:
-    """The mounts of value and of each folder above it, and the whole table.
+def is_at(folder: str, place: str) -> bool:
+    """Whether place is folder or lies below it."""
+    return folder == place or place.startswith(folder.rstrip("/") + "/")
 
-    A source that another mount hides, and folders above it, can be missing.
+
+def records_of(ids: list[int], value: str) -> tuple[list[Mount], list[Mount]]:
+    """The records of the mounts ids, which hold value or folders above it, and the whole table.
+
     The table can change while it is read, so it is read again when it lacks
-    one of the mounts.
+    one of the mounts. The kernel gives the ID of a mount that is gone to a new
+    one, which then lies elsewhere.
     """
-    ids, place, below = [], value, ""
-    while place != below:
-        try:
-            ids.append(mount_id(place))
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        place, below = os.path.dirname(place), place
     for _ in range(3):
         table = mount_table()
-        mounts = [mount for wanted in ids for mount in table if mount.id == wanted]
-        if len(mounts) == len(ids):
-            return mounts, table
+        found = {mount.id: mount for mount in table if is_at(mount.point, value)}
+        if all(wanted in found for wanted in ids):
+            return [found[wanted] for wanted in ids], table
     raise OSError(f"{MOUNT_TABLE} has no complete record of the mounts on the way to {value}")
 
 
-def check_mounts(path: TrustedPath, called: str, value: str, followed: set[int]) -> None:
-    mounts, table = mounts_above(value)
+def check_mounts(path: TrustedPath, called: str, value: str, held_by: list[int], followed: set[int]) -> None:
+    mounts, table = records_of(held_by, value)
     for mount in mounts:
         if mount.id in followed:
             continue
         followed.add(mount.id)
         check_fuse(path, called, mount)
-        source, hidden = source_of(mount, table)
+        source, missing = source_of(mount, table)
         mounted_from = f"which {path.name} {path.value} is mounted from on this host"
         if source:
-            check_folders_above(path, f"{source}, {mounted_from}", source, followed)
+            try:
+                held_by = [look(source)[1]]
+            except (FileNotFoundError, NotADirectoryError):
+                held_by = []
+            check_folders_above(path, f"{source}, {mounted_from}", source, held_by, followed)
             continue
-        for place in hidden:
-            for cover in mounts_above(place)[0]:
-                check_fuse(path, f"{place}, {mounted_from}", cover)
+        for place, shown_by in missing:
+            check_hidden(path, f"{place}, {mounted_from}", place, shown_by, table)
+
+
+def check_hidden(path: TrustedPath, called: str, source: str, shown_by: Mount, table: list[Mount]) -> None:
+    """Accept the source of a mount that is not where the table has it when another mount hides it there.
+
+    The check goes from the root folder down to source. As long as the mounts
+    that lead there hold what it finds, each folder must follow the rule:
+    below one that does not, a missing source proves nothing. The first thing
+    that another mount holds hides the rest.
+    """
+    for step in way_to(source):
+        try:
+            info, held_by = look(step)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        shows = mount_of(step, source, shown_by, table)
+        hides = held_by != shows.id
+        check_fuse(path, called, records_of([held_by], source)[0][0] if hides else shows)
+        if hides:
+            return
+        if step != source:
+            check_folder(path, called, step, info)
+    path.refuse(f"{called}, is not there, and no other mount hides it: start the service again when nobody moves it")
+
+
+def mount_of(step: str, source: str, shown_by: Mount, table: list[Mount]) -> Mount:
+    """The mount that holds step when the way to source leads through the mounts that the table has it in."""
+    by_id = {mount.id: mount for mount in table}
+    mount = shown_by
+    for _ in table:
+        if is_at(mount.point, step):
+            return mount
+        if mount.parent not in by_id:
+            break
+        mount = by_id[mount.parent]
+    raise OSError(f"{MOUNT_TABLE} has no complete record of the mounts on the way to {source}")
 
 
 def check_fuse(path: TrustedPath, called: str, mount: Mount) -> None:
@@ -345,18 +405,19 @@ def check_fuse(path: TrustedPath, called: str, mount: Mount) -> None:
         path.refuse(f"{mount.point}, on the way to {called}, is a FUSE file system that user {user[1]} runs: that user decides what it shows, so name {path.name} on another file system")
 
 
-def source_of(mount: Mount, table: list[Mount]) -> tuple[str, list[str]]:
+def source_of(mount: Mount, table: list[Mount]) -> tuple[str, list[tuple[str, Mount]]]:
     """The first name of what a bind mount shows, or "" when nothing shows it.
 
     Of several mounts that show more of the same file system, the one that
     shows the most counts. A whole file system comes from its device, and not
-    from a folder that someone could replace. The list holds the names that
-    the source has by the table and where another mount hides it.
+    from a folder that someone could replace. The list holds the places where
+    the table has the source, each with the mount that shows it there, and
+    where something else is, or nothing.
     """
     if mount.root == "/":
         return "", []
     here, source, shown = os.lstat(mount.point), "", ""
-    hidden = []
+    missing = []
     for other in table:
         above = other.root.rstrip("/") + "/"
         if other.device != mount.device or not mount.root.startswith(above) or (source and len(other.root) >= len(shown)):
@@ -369,8 +430,8 @@ def source_of(mount: Mount, table: list[Mount]) -> tuple[str, list[str]]:
         if found:
             source, shown = candidate, other.root
         else:
-            hidden.append(candidate)
-    return source, hidden
+            missing.append((candidate, other))
+    return source, missing
 
 
 def main(args: list[str]) -> int:

@@ -191,18 +191,24 @@ func TestCheckReportsAMissingPath(t *testing.T) {
 func TestCheckAboveReportsAMissingFolder(t *testing.T) {
 	l := newLayout(t)
 	below := l.folder + "/none/key"
-	err := Service("ES").CheckAbove("the state folder", below)
-	if !errors.Is(err, fs.ErrNotExist) || errors.As(err, new(Refusal)) {
-		t.Fatalf("CheckAbove: %v", err)
+	itself, err := Service("ES").CheckAbove("the state folder", below)
+	if itself != nil || !errors.Is(err, fs.ErrNotExist) || errors.As(err, new(Refusal)) {
+		t.Fatalf("CheckAbove: %v, %v", itself, err)
 	}
-	if err := Service("ES").checkAbove("the state folder", below); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "check the state folder: ") {
+	if err := Service("ES").checkAbove("the state folder", below, nil); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "check the state folder: ") {
 		t.Fatalf("checkAbove: %v", err)
+	}
+	if itself, err := Service("ES").CheckAbove("the state folder", l.folder+"/none"); itself != nil || err != nil {
+		t.Fatalf("CheckAbove of a path that is missing itself: %v, %v", itself, err)
+	}
+	if itself, err := Service("ES").CheckAbove("the state folder", l.folder+"/"+strings.Repeat("x", 300)); itself != nil || !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatalf("CheckAbove of a path that cannot be looked at: %v, %v", itself, err)
 	}
 }
 
 func TestCheckAboveRefusesAFileAboveThePath(t *testing.T) {
 	l := newLayout(t)
-	err := Service("ES").CheckAbove("the state folder", l.secret+"/state")
+	_, err := Service("ES").CheckAbove("the state folder", l.secret+"/state")
 	if want := l.secret + ", above the state folder, is not a folder"; !errors.As(err, new(Refusal)) || err.Error() != want {
 		t.Fatalf("CheckAbove: %v; want the refusal %q", err, want)
 	}
@@ -352,7 +358,7 @@ func TestCheckAcceptsRootAndTheServicesOwnUser(t *testing.T) {
 		if err := syscall.Seteuid(test.uid); err != nil {
 			t.Fatal(err)
 		}
-		above := Service("ES").CheckAbove("the key", key)
+		_, above := Service("ES").CheckAbove("the key", key)
 		theirFile, rootsFile := Service("ES").Check(file(theirs)), Service("ES").Check(file(l.secret))
 		if back := syscall.Seteuid(0); back != nil {
 			t.Fatal(back)
