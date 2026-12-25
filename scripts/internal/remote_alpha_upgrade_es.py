@@ -1160,6 +1160,9 @@ def service_health():
     return {url: ready_answer(url, tls) if url.endswith("/health") else curl_status(url, tls) for url in health_urls()}
 
 
+NOT_READY = "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200"
+
+
 def healthy(result):
     """Whether ES's and AGS's /health answer ready and ES's contract 200."""
     return bool(result) and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in result.items())
@@ -1530,7 +1533,7 @@ def inspect_host(payload_dir, commit):
     try:
         report["health"] = service_health()
         if not healthy(report["health"]):
-            block("health", "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200 (healthcheck runbook step 4)")
+            block("health", f"{NOT_READY} (healthcheck runbook step 4)")
     except (Refusal, OSError, ValueError) as exc:
         block("health", str(exc))
 
@@ -1931,7 +1934,7 @@ def state_problem(state):
     if stopped:
         return f"not every service is active ({', '.join(stopped)})"
     if not healthy(state["health"]):
-        return "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200"
+        return NOT_READY
     return None
 
 
