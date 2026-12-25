@@ -419,9 +419,12 @@ func TestStartRulesESAppTLSBoundaryAndRefusals(t *testing.T) {
 		name      string
 		configure func(t *testing.T, cfg *esconfig.Config)
 		wantErr   func(t *testing.T, err error)
+		// refusedByNew: the check of the TLS paths refuses the file before there is an app to start.
+		refusedByNew bool
 	}{
 		{
-			name: "missing server certificate",
+			name:         "missing server certificate",
+			refusedByNew: true,
 			configure: func(t *testing.T, cfg *esconfig.Config) {
 				cfg.TLS.CertFile = filepath.Join(t.TempDir(), "missing-cert.pem")
 			},
@@ -432,7 +435,8 @@ func TestStartRulesESAppTLSBoundaryAndRefusals(t *testing.T) {
 			},
 		},
 		{
-			name: "missing client CA file",
+			name:         "missing client CA file",
+			refusedByNew: true,
 			configure: func(t *testing.T, cfg *esconfig.Config) {
 				cfg.TLS.ClientCAFile = filepath.Join(t.TempDir(), "missing-ca.pem")
 			},
@@ -481,6 +485,11 @@ func TestStartRulesESAppTLSBoundaryAndRefusals(t *testing.T) {
 				cfg.State.Dir = newESStateFolder(t)
 				row.configure(t, cfg)
 			})
+			if row.refusedByNew {
+				_, err := esapp.New(cfg)
+				row.wantErr(t, err)
+				return
+			}
 			service := StartRulesNewES(t, cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -1131,12 +1140,13 @@ func TestStartRulesESCommand(t *testing.T) {
 	t.Run("app start error", func(t *testing.T) {
 		cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
 			cfg.State.Dir = newESStateFolder(t)
-			cfg.TLS.CertFile = filepath.Join(t.TempDir(), "missing-cert.pem")
+			cfg.TLS.CertFile = filepath.Join(t.TempDir(), "bad-cert.pem")
+			StartRulesWriteFile(t, cfg.TLS.CertFile, []byte("not a certificate\n"))
 		})
 		path := StartRulesWriteESConfig(t, cfg)
 		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", path)
 		if code != 1 || stdout != "" || !strings.Contains(stderr, "start app:") {
-			t.Fatalf("missing server cert: exit %d stdout %q stderr %q, want start app refusal", code, stdout, stderr)
+			t.Fatalf("server cert file with no certificate: exit %d stdout %q stderr %q, want start app refusal", code, stdout, stderr)
 		}
 	})
 
