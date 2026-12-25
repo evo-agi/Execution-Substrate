@@ -12738,10 +12738,6 @@ func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ars`",
 		"`/etc/execution-substrate/ars.json`",
-		"source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`",
-		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`",
-		"source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`",
-		"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's pre-hardening `ars.json` still names the shared TLS directory",
 		"`/etc/execution-substrate/ars-tls`",
 		"`/etc/execution-substrate/ars-tls/ars-server-cert.pem`",
 		"`/etc/execution-substrate/ars-tls/ars-server-key.pem`",
@@ -12767,6 +12763,37 @@ func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing
 		if !strings.Contains(remote, required) && !strings.Contains(configuration, required) {
 			t.Fatalf("remote ARS hardening docs missing %q", required)
 		}
+	}
+
+	documents := []struct {
+		path string
+		text string
+	}{
+		{".docs/system_overview/remote_supported_host_alpha.md", remote},
+		{".docs/system_overview/configuration.md", configuration},
+	}
+	requiredInEach := []string{
+		"source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem` - " +
+			"source client CA / runtime root CA at the time of the hardening " +
+			"`/etc/execution-substrate/tls/runtime-ca.pem`",
+		"The shared TLS paths above are read only while a host is hardened: " +
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+			"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths.",
+		"After that step, and on any later run, ARS reads only the dedicated paths under `/etc/execution-substrate/ars-tls`.",
+		"keeps ARS config, the pre-hardening source TLS material, and ARS writable state root-owned",
+	}
+	forbidden := []string{
+		"current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`",
+		"current source server key `/etc/execution-substrate/tls/ars-server-key.pem`",
+		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
+		"current source TLS material",
+	}
+	for _, document := range documents {
+		assertContainsAll(t, document.path, document.text, requiredInEach...)
+		assertContainsNone(t, document.path, document.text, forbidden...)
 	}
 }
 
@@ -12837,10 +12864,6 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/egs`",
 		"`/etc/execution-substrate/egs.json`",
-		"source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`",
-		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`",
-		"source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`",
-		"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's pre-hardening `egs.json` still names the shared TLS directory",
 		"`/etc/execution-substrate/egs-tls`",
 		"`/etc/execution-substrate/egs-tls/egs-server-cert.pem`",
 		"`/etc/execution-substrate/egs-tls/egs-server-key.pem`",
@@ -12869,6 +12892,37 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 		if !strings.Contains(remote, required) && !strings.Contains(configuration, required) {
 			t.Fatalf("remote EGS hardening docs missing %q", required)
 		}
+	}
+
+	documents := []struct {
+		path string
+		text string
+	}{
+		{".docs/system_overview/remote_supported_host_alpha.md", remote},
+		{".docs/system_overview/configuration.md", configuration},
+	}
+	requiredInEach := []string{
+		"source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem` - " +
+			"source client CA / runtime root CA at the time of the hardening " +
+			"`/etc/execution-substrate/tls/runtime-ca.pem`",
+		"The shared TLS paths above are read only while a host is hardened: " +
+			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
+		"After that step, and on any later run, EGS reads only the dedicated paths under `/etc/execution-substrate/egs-tls`.",
+		"keeps EGS config, the pre-hardening source TLS material, and the inline signer material in that config root-owned",
+	}
+	forbidden := []string{
+		"current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`",
+		"current source server key `/etc/execution-substrate/tls/egs-server-key.pem`",
+		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
+		"current source TLS material",
+	}
+	for _, document := range documents {
+		assertContainsAll(t, document.path, document.text, requiredInEach...)
+		assertContainsNone(t, document.path, document.text, forbidden...)
 	}
 }
 
