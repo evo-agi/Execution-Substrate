@@ -66,7 +66,7 @@ The payload is read once, verified (root:root, not writable by group or
 others, every SHA-256 as provenance.json says, the service binary's own Go
 build info naming a clean build of the commit), and installed from those
 bytes. The config apply would write is checked by the payload's config
-checker, which calls the service's own config.Load and app.CheckTrustedPaths,
+checker, which calls the service's own config.Load and Config.CheckTrustedPaths,
 the same startup check of its trusted paths; it runs as the service's
 account, so no code of the payload runs as root, from a new root:<service>
 0750 folder under /run (a memory file system on the box) that is removed at
