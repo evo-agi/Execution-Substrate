@@ -417,6 +417,13 @@ func TestStartRulesEGSAddressStartedAndShutdown(t *testing.T) {
 	if host != cfg.HTTP.BindAddress {
 		t.Fatalf("Start address host %q, want configured bind address %q", host, cfg.HTTP.BindAddress)
 	}
+	conn, err := tls.Dial("tcp", addr, fixture.clientTLSConfig(t, "service/execution", false))
+	if err != nil {
+		t.Fatalf("dial egs app before Shutdown: %v", err)
+	}
+	if closeErr := conn.Close(); closeErr != nil {
+		t.Fatalf("close egs app connection before Shutdown: %v", closeErr)
+	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := service.Shutdown(shutdownCtx); err != nil {

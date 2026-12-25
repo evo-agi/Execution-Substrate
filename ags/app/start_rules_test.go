@@ -432,6 +432,13 @@ func TestStartRulesAGSAddressStartedAndShutdown(t *testing.T) {
 	if host != cfg.HTTP.BindAddress {
 		t.Fatalf("Start address host %q, want configured bind address %q", host, cfg.HTTP.BindAddress)
 	}
+	conn, err := tls.Dial("tcp", addr, fixture.clientTLSConfigForServer(t, fixture.agsServerName, operatorCallerPath, false))
+	if err != nil {
+		t.Fatalf("dial ags app before Shutdown: %v", err)
+	}
+	if closeErr := conn.Close(); closeErr != nil {
+		t.Fatalf("close ags app connection before Shutdown: %v", closeErr)
+	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := service.Shutdown(shutdownCtx); err != nil {
