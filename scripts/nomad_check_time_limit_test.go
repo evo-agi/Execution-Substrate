@@ -59,7 +59,7 @@ const NomadCheckTimeLimitReadyDetail = `{"Attributes":{"cpu.totalcompute":"4000"
 
 const NomadCheckTimeLimitZeroCPUDetail = `{"Attributes":{"cpu.totalcompute":"0"}}`
 
-const NomadCheckTimeLimitAgent = `{"config":{"DevMode":false},"stats":{"serf":{"encrypted":"true"}}}`
+const NomadCheckTimeLimitAgent = `{"config":{"DevMode":false,"Server":{"JobGCThreshold":"24h","EvalGCThreshold":""}},"stats":{"serf":{"encrypted":"true"}}}`
 
 const NomadCheckTimeLimitReadySummary = "mode=non-dev ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000"
 
