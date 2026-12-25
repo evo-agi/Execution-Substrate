@@ -1,7 +1,6 @@
 package app_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -11,7 +10,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -1405,12 +1403,6 @@ type tlsFixture struct {
 	bootstrapCACN  string
 }
 
-type rawHTTPResponse struct {
-	StatusCode int
-	Header     http.Header
-	Body       string
-}
-
 type artifactRegisterRequest struct {
 	DiscoveryDigest  string `json:"discovery_digest"`
 	DescriptorDigest string `json:"descriptor_digest"`
@@ -1851,33 +1843,6 @@ func doJSONRequest(t *testing.T, addr string, method string, path string, body a
 	}
 
 	return response
-}
-
-func doRawRequest(t *testing.T, addr string, tlsConfig *tls.Config, method string, rawPath string) rawHTTPResponse {
-	t.Helper()
-
-	conn, err := tls.Dial("tcp", addr, tlsConfig)
-	if err != nil {
-		t.Fatalf("raw tls dial: %v", err)
-	}
-	defer conn.Close()
-
-	if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", method, rawPath, addr); err != nil {
-		t.Fatalf("write raw request: %v", err)
-	}
-
-	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatalf("read raw response: %v", err)
-	}
-	defer response.Body.Close()
-
-	body := mustReadBody(t, response.Body)
-	return rawHTTPResponse{
-		StatusCode: response.StatusCode,
-		Header:     response.Header.Clone(),
-		Body:       string(body),
-	}
 }
 
 func makeClient(tlsConfig *tls.Config) *http.Client {
