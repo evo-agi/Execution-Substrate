@@ -1367,6 +1367,10 @@ A question that no rule answers is a no, so a rule for `run` alone never gives a
 network or a mount, and an effect that a later ES asks about is refused until the
 owner permits it. A `:prepare` that succeeds says nothing about the mounts.
 
+A yes to `run` includes the shared workload identity that every run gets today
+(section 5B). A named identity gets a question of its own here, in the change that
+lets ES hand one out.
+
 This is the whole Cedar schema of what ES tells the rules. The facts are ES's
 own: the caller is the one it authenticated on the connection, the package is as
 its verified evidence describes it, and the limits are those the job gets.
@@ -1379,7 +1383,9 @@ its verified evidence describes it, and the limits are those the job gets.
 // installed. ES asks one question for each effect a run would have. A rule
 // that says nothing about an effect never permits it.
 namespace ES {
-  // A caller that ES has authenticated. Its id is the caller's SPIFFE ID.
+  // Who asks ES for a run, as ES authenticated it, or who published a package,
+  // as AGS authenticated it. Its id is its SPIFFE ID, so the two can be
+  // compared.
   entity Caller;
 
   // An artifact. Its id is the artifact digest, sha256: and 64 lowercase
@@ -1387,21 +1393,20 @@ namespace ES {
   // verified the signature of that evidence before it asks.
   entity Package = {
     artifact_type: String,
-    publisher: String,
-    signer_key_id: String,
+    publisher: Caller,
   };
 
   // May this caller run this package? Asked for every run.
   //
-  // cpu (MHz) and memory_mb are what the run gets, also when the request
-  // leaves them out. timeout_seconds is there only when the run has a time
-  // limit: a run without one runs until it ends or is cancelled.
+  // cpu_mhz and memory_mb are what the run gets, also when the request leaves
+  // them out. timeout_seconds is there only when the run has a time limit: a
+  // run without one runs until it ends or is cancelled.
   action run appliesTo {
     principal: Caller,
     resource: Package,
     context: {
       runtime_profile: String,
-      cpu: Long,
+      cpu_mhz: Long,
       memory_mb: Long,
       timeout_seconds?: Long,
     },
@@ -1414,7 +1419,7 @@ namespace ES {
     resource: Package,
     context: {
       runtime_profile: String,
-      cpu: Long,
+      cpu_mhz: Long,
       memory_mb: Long,
       timeout_seconds?: Long,
       egress_lane: String,
@@ -1429,7 +1434,7 @@ namespace ES {
     resource: Package,
     context: {
       runtime_profile: String,
-      cpu: Long,
+      cpu_mhz: Long,
       memory_mb: Long,
       timeout_seconds?: Long,
       package: Package,
@@ -1451,7 +1456,7 @@ permit (
   action == ES::Action::"run",
   resource
 ) when {
-  resource.publisher == "spiffe://execution.internal/service/ci" &&
+  resource.publisher == ES::Caller::"spiffe://execution.internal/service/ci" &&
   context has timeout_seconds && context.timeout_seconds <= 3600 &&
   context.memory_mb <= 2048
 };
@@ -1480,8 +1485,9 @@ statement is written for signing, when it is installed and when ES starts:
   `resource == ES::Package::"sha256:..."`. ES gives no facts about it, and Cedar
   answers `has` with a no there too.
 - A package that a rule writes out is `sha256:` and 64 lowercase hexadecimal
-  digits. A caller is the whole SPIFFE ID of a caller that ES's allowlist can let
-  in (section 4), as in `ES::Caller::"spiffe://execution.internal/user/alice"`.
+  digits. A caller or a publisher is a whole SPIFFE ID that an allowlist of ES or
+  AGS can let in (section 4), as in
+  `ES::Caller::"spiffe://execution.internal/user/alice"`.
   Cedar compares ids byte for byte, and ES never gives one in another form. So
   `unless { resource == ES::Package::"sha256:AB..." }`, with the digest in
   capitals, would permit the package it names. ES refuses that rule.
@@ -1493,6 +1499,10 @@ statement is written for signing, when it is installed and when ES starts:
 - A caller is compared only with callers, a package with packages, an action with
   actions and a value with values. `context` is used one fact at a time. Tags,
   record values, empty sets and `isEmpty()` are refused: no fact here needs them.
+- The publisher of a package is a caller too, so a rule can compare it with the
+  one who asks. `resource.publisher == principal` permits each caller its own
+  packages, and `resource.publisher != principal` only those of others. ES
+  compares SPIFFE IDs, so one person with two of them is two callers.
 - The rules are plain ASCII text, so that what the owner reads is what Cedar
   reads. A character outside it is written as a Cedar escape, such as `\u{e9}`. A
   comment starts with `//` on each of its lines. Cedar has no `/* */`.
@@ -1506,9 +1516,9 @@ meant. Such a mistake can refuse a run that was meant to be permitted, and it ca
 permit one that was meant to be refused, after `when` as well as after `unless`.
 A rule that says what it keeps out, with `unless`, `!` or `!=`, permits whatever a
 wrong value fails to keep out: with a misspelled publisher,
-`when { resource.publisher != "..." }` permits the one it was meant to refuse. So
-say what a rule permits, wherever that can be said, and try every rule on runs
-that it must refuse.
+`when { resource.publisher != ES::Caller::"..." }` permits the one it was meant to
+refuse. So say what a rule permits, wherever that can be said, and try every rule
+on runs that it must refuse.
 
 A run without a time limit has no `timeout_seconds`, and a rule that limits the
 time has to refuse it as well. After `when`, `team-builds` above does. After
@@ -1543,8 +1553,9 @@ the rule would permit a run without a time limit.
   and about a mount after it has verified that mount's evidence and before it
   reads that mount's payload. So a run that the rules do not permit costs no
   payload read.
-- The limits the rules judged are the ones the job gets. When the request leaves
-  them out, the rules see ES's defaults.
+- The limits the rules judged are the ones the job gets. ES works them out before
+  it asks: for a limit that the request leaves out, the rules see what the run gets
+  in its place.
 
 ### Fixed checks
 
@@ -1556,7 +1567,8 @@ refusal, and no rule is asked about them:
   environment rules, limits and size;
 - the EGS trust model: a signer it does not allow, a revoked signer, a revoked
   artifact, and trust older than ES's trust floor;
-- the signature of the artifact's evidence, and every digest (section 5A);
+- the signature of the artifact's evidence, by the one signing key that ES is
+  configured with, and every digest (section 5A);
 - what the evidence declares: the environment keys, mount targets, capabilities
   and platform that the publisher signed;
 - the runtime profiles ES knows and has enabled, and the workload grants
@@ -1664,8 +1676,8 @@ which rule failed. The rule that failed, and why, is in ES's log.
   an older copy of its own. The digest of the policy in ES's log and in the
   decision record, compared with the owner's own record, shows that.
 - The rules are as good as the facts. `publisher` is what AGS signed about who
-  published, and `signer_key_id` is AGS's key.
-- `cpu` is in MHz, as Nomad counts it.
+  published.
+- `cpu_mhz` is the `cpu` of the request's `resources`, in MHz as Nomad counts it.
 - A time limit is what the request asks for. The rules decide whether ES admits
   a run without one ("What a rule looks like" above).
 
@@ -1675,9 +1687,18 @@ which rule failed. The rule that failed, and why, is in ES's log.
   a request or in `es.json`, and no reason code or message that the owner or a
   caller defines.
 - Nothing in ES reads the text of a rule except to check and evaluate it.
-- A change that lets ES cause a new effect adds a question for it here. A change
-  of the facts changes the schema above and the tests that compare it with the
-  code.
+- A change that lets ES cause a new effect, or give a run more, such as an
+  identity, a device or more disk, adds a question for it here. It never comes as
+  a new fact, or a new value of one: a rule that was signed before says nothing
+  about it. To a new question that is a no, but a fact that a rule does not look at
+  holds no run back.
+- A new fact describes a run and gives it nothing. A fact, a type or an action
+  never gets another name, type, unit or meaning once an owner can have signed a
+  rule with it.
+- An ES that takes a new version of the policy document still takes the earlier
+  ones, because it verifies every revision from the first at each start.
+- A change of the facts changes the schema above and the tests that compare it
+  with the code.
 
 ## 6. Submit contract
 

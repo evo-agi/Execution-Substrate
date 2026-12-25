@@ -96,7 +96,6 @@ func ownerPackage(artifact preparedArtifact) ownerpolicy.Package {
 		Digest:       artifact.manifest.ArtifactDigest,
 		ArtifactType: strings.TrimSpace(artifact.manifest.ArtifactType),
 		Publisher:    artifact.grantFacts.publisherPrincipal,
-		SignerKeyID:  artifact.grantFacts.signerKeyID,
 	}
 }
 

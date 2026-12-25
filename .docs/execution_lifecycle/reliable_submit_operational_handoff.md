@@ -1211,7 +1211,7 @@ round trip as its expected value. Otherwise-valid signed contradictions
 isolate evidence-to-plan/material
 association from signature refusal. An eligible retained cut observes the run
 that the owner policy is asked about: the caller of the delivery, the artifact
-and its publisher and signer key from the authenticated evidence, and the
+and its publisher from the authenticated evidence, and the
 profile and limits of the bound plan. Two and three Services on one domain, and two
 processes on one database, prove the fence, the denial and the later
 completion; a fake signed EGS proves the freshness rules. These are local

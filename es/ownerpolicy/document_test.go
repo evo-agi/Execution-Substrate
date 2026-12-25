@@ -39,7 +39,7 @@ func TestADocumentHasOneSpelling(t *testing.T) {
 		Revision:     1,
 		Previous:     "sha256:" + strings.Repeat("0", 64),
 		OwnerKeys:    []ownerpolicy.OwnerKey{key("desk", "everyday", 1), key("safe", "spare", 2)},
-		Rules:        "@id(\"a\")\npermit (principal, action == ES::Action::\"run\", resource)\nwhen { context.cpu < 3 && context.cpu > 1 };\n",
+		Rules:        "@id(\"a\")\npermit (principal, action == ES::Action::\"run\", resource)\nwhen { context.cpu_mhz < 3 && context.cpu_mhz > 1 };\n",
 	}
 	want := `{
   "schema": {
@@ -61,7 +61,7 @@ func TestADocumentHasOneSpelling(t *testing.T) {
       "public_key": "` + document.OwnerKeys[1].PublicKey + `"
     }
   ],
-  "rules": "@id(\"a\")\npermit (principal, action == ES::Action::\"run\", resource)\nwhen { context.cpu < 3 && context.cpu > 1 };\n"
+  "rules": "@id(\"a\")\npermit (principal, action == ES::Action::\"run\", resource)\nwhen { context.cpu_mhz < 3 && context.cpu_mhz > 1 };\n"
 }
 `
 	encoded, err := document.Encode()
@@ -86,7 +86,7 @@ func TestADocumentHasOneSpelling(t *testing.T) {
 		"a key ES does not know":    {other(want, `"revision": 1,`, `"revision": 1,`+"\n"+`  "expires": 9,`, 1), none + `: json: unknown field "expires"`},
 		"a key twice":               {other(want, `"revision": 1,`, `"revision": 2,`+"\n"+`  "revision": 1,`, 1), oneWay},
 		"a key in another case":     {other(want, `"revision"`, `"Revision"`, 1), oneWay},
-		"an escaped character":      {other(want, `cpu < 3`, `cpu \u003c 3`, 1), oneWay},
+		"an escaped character":      {other(want, `cpu_mhz < 3`, `cpu_mhz \u003c 3`, 1), oneWay},
 		"a missing key":             {other(want, "  \"revision\": 1,\n", "", 1), "the revision is 0"},
 		"a fraction":                {other(want, `"revision": 1,`, `"revision": 1.0,`, 1), none},
 		"a key in upper case":       {other(want, "046b17d1", "046B17D1", 1), "is not lowercase hexadecimal"},

@@ -178,7 +178,6 @@ type Package struct {
 	Digest       string
 	ArtifactType string
 	Publisher    string
-	SignerKeyID  string
 }
 
 // Run is a run that a caller asks ES for, with the limits it gets.
@@ -220,7 +219,7 @@ func (r *Rules) PermitMount(run Run, mounted Package, targetPath string) ([]stri
 func (run Run) facts() cedar.RecordMap {
 	facts := cedar.RecordMap{
 		"runtime_profile": cedar.String(run.RuntimeProfile),
-		"cpu":             cedar.Long(run.CPU),
+		"cpu_mhz":         cedar.Long(run.CPU),
 		"memory_mb":       cedar.Long(run.MemoryMB),
 	}
 	if run.TimeoutSeconds > 0 {
@@ -236,8 +235,7 @@ func (p Package) uid() cedar.EntityUID {
 func (p Package) entity() cedar.Entity {
 	return cedar.Entity{UID: p.uid(), Attributes: cedar.NewRecord(cedar.RecordMap{
 		"artifact_type": cedar.String(p.ArtifactType),
-		"publisher":     cedar.String(p.Publisher),
-		"signer_key_id": cedar.String(p.SignerKeyID),
+		"publisher":     cedar.NewEntityUID(callerType, cedar.String(p.Publisher)),
 	})}
 }
 

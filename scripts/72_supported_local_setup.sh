@@ -1706,7 +1706,7 @@ permit (
   action in [ES::Action::"run", ES::Action::"use_network"],
   resource
 ) when {{
-  resource.publisher == "{caller}"
+  resource.publisher == principal
 }};
 
 @id("{name}-mounts-own-packages")
@@ -1715,8 +1715,8 @@ permit (
   action == ES::Action::"mount",
   resource
 ) when {{
-  resource.publisher == "{caller}" &&
-  context.package.publisher == "{caller}"
+  resource.publisher == principal &&
+  context.package.publisher == principal
 }};
 """)
 PY

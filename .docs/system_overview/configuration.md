@@ -910,7 +910,10 @@ of the installation is to join this database rather than a second store.
   format 3. So before you install the first policy on a host where you may go back,
   stop ES and copy the folder. To go back, stop ES, keep the folder of format 3
   elsewhere for its record, put the copy in its place, and apply the restore rule
-  above with the older ES.
+  above with the older ES. That ES keeps no floor for the owner policy. So when you
+  upgrade it again, apply the restore rule with the new ES as well, before you
+  install a policy: without `-policy-floor` and `-policy-digest` from your record,
+  the new ES would also start under a revision older than your newest.
 
 ### The owner policy
 
@@ -1015,7 +1018,10 @@ es policy install -config <es.json> -policy policy-2.json -signature everyday:po
 ```
 
 A revision that takes a permission away does not stop a run that ES has already
-admitted: cancel it. To go back to earlier rules, draft them as a new revision.
+admitted. ES cancels a run only for the caller that submitted it. A run of another
+caller is stopped in Nomad, as in step 5 of
+`.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md`. To go
+back to earlier rules, draft them as a new revision.
 
 **A lost or stolen key.** Draft a revision with the keys you want from now on: give
 `-owner-key` for each of them, and no `-rules`. Two different present keys sign it,

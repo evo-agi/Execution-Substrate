@@ -28,18 +28,18 @@ import (
 // that states every fact ES gives for it. change can put another value, or
 // another condition, in place of one of the facts.
 type exactRules struct {
-	caller, artifact, publisher, signer, artifactType string
-	profile                                           string
-	cpu, memoryMB                                     int
-	timeout                                           string
-	lane                                              string
-	mounted, mountedPublisher, mountedSigner          string
-	target                                            string
+	caller, artifact, publisher, artifactType string
+	profile                                   string
+	cpu, memoryMB                             int
+	timeout                                   string
+	lane                                      string
+	mounted, mountedPublisher                 string
+	target                                    string
 }
 
 func (r exactRules) text() string {
-	limits := fmt.Sprintf(`context.runtime_profile == %q && context.cpu == %d && context.memory_mb == %d && %s`, r.profile, r.cpu, r.memoryMB, r.timeout)
-	artifact := fmt.Sprintf(`resource.artifact_type == %q && resource.publisher == %q && resource.signer_key_id == %q`, r.artifactType, r.publisher, r.signer)
+	limits := fmt.Sprintf(`context.runtime_profile == %q && context.cpu_mhz == %d && context.memory_mb == %d && %s`, r.profile, r.cpu, r.memoryMB, r.timeout)
+	artifact := fmt.Sprintf(`resource.artifact_type == %q && resource.publisher == ES::Caller::%q`, r.artifactType, r.publisher)
 	return fmt.Sprintf(`@id("run")
 permit (principal == ES::Caller::%[1]q, action == ES::Action::"run", resource == ES::Package::%[2]q)
 when { %[3]s && %[4]s };
@@ -49,21 +49,21 @@ when { %[3]s && %[4]s && context.egress_lane == %[5]q };
 @id("mount")
 permit (principal == ES::Caller::%[1]q, action == ES::Action::"mount", resource == ES::Package::%[6]q)
 when {
-  resource.artifact_type == "static-script" && resource.publisher == %[7]q && resource.signer_key_id == %[8]q && %[4]s &&
-  context.package == ES::Package::%[2]q && context.package.artifact_type == %[9]q && context.package.publisher == %[10]q && context.package.signer_key_id == %[11]q &&
-  context.target_path == %[12]q
+  resource.artifact_type == "static-script" && resource.publisher == ES::Caller::%[7]q && %[4]s &&
+  context.package == ES::Package::%[2]q && context.package.artifact_type == %[8]q && context.package.publisher == ES::Caller::%[9]q &&
+  context.target_path == %[10]q
 };
-`, r.caller, r.artifact, artifact, limits, r.lane, r.mounted, r.mountedPublisher, r.mountedSigner, r.artifactType, r.publisher, r.signer, r.target)
+`, r.caller, r.artifact, artifact, limits, r.lane, r.mounted, r.mountedPublisher, r.artifactType, r.publisher, r.target)
 }
 
 // ownerRulesFor states f's run with its default limits.
 func ownerRulesFor(f *trustRecheckFixture) exactRules {
-	const publisher, signer = "spiffe://execution.internal/operator/local", "ags-artifact-signer"
+	const publisher = "spiffe://execution.internal/operator/local"
 	return exactRules{
-		caller: testGrantCaller, artifact: f.artifact.discovery.Artifact.ArtifactDigest, publisher: publisher, signer: signer, artifactType: "static-script",
+		caller: testGrantCaller, artifact: f.artifact.discovery.Artifact.ArtifactDigest, publisher: publisher, artifactType: "static-script",
 		profile: runtimeProfileDefaultStaticScript, cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB, timeout: "!(context has timeout_seconds)",
 		lane:    "unrestricted",
-		mounted: f.mount.discovery.Artifact.ArtifactDigest, mountedPublisher: publisher, mountedSigner: signer, target: "/execution/mounts/config",
+		mounted: f.mount.discovery.Artifact.ArtifactDigest, mountedPublisher: publisher, target: "/execution/mounts/config",
 	}
 }
 
@@ -91,7 +91,6 @@ func TestTheOwnersRulesSeeTheRunThatStarts(t *testing.T) {
 		{"another caller", func(r *exactRules) { r.caller = other }, refusedRun},
 		{"another package", func(r *exactRules) { r.artifact = otherDigest }, refusedRun},
 		{"another publisher", func(r *exactRules) { r.publisher = other }, refusedRun},
-		{"another signer key", func(r *exactRules) { r.signer = "other" }, refusedRun},
 		{"another artifact type", func(r *exactRules) { r.artifactType = "other" }, refusedRun},
 		{"another runtime profile", func(r *exactRules) { r.profile = runtimeProfileControlPlaneNormalShell }, refusedRun},
 		{"another cpu", func(r *exactRules) { r.cpu++ }, refusedRun},
@@ -100,7 +99,6 @@ func TestTheOwnersRulesSeeTheRunThatStarts(t *testing.T) {
 		{"another lane", func(r *exactRules) { r.lane = "other" }, refusedNetwork},
 		{"another mounted package", func(r *exactRules) { r.mounted = otherDigest }, refusedMount},
 		{"another publisher of the mount", func(r *exactRules) { r.mountedPublisher = other }, refusedMount},
-		{"another signer key of the mount", func(r *exactRules) { r.mountedSigner = "other" }, refusedMount},
 		{"another mount path", func(r *exactRules) { r.target = "/execution/mounts/other" }, refusedMount},
 	} {
 		for limits, rulesOf := range map[string]func(*trustRecheckFixture) exactRules{"default limits": ownerRulesFor, "limits in the request": explicit} {

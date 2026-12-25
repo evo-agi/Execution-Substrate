@@ -18,14 +18,14 @@ func testRun() ownerpolicy.Run {
 	return ownerpolicy.Run{
 		Caller: operator,
 		Package: ownerpolicy.Package{
-			Digest: "sha256:" + strings.Repeat("1a", 32), ArtifactType: "static-script", Publisher: "publisher-one", SignerKeyID: "key-one",
+			Digest: "sha256:" + strings.Repeat("1a", 32), ArtifactType: "static-script", Publisher: "spiffe://execution.internal/service/publisher-one",
 		},
 		RuntimeProfile: "operator-static-script/v1", CPU: 100, MemoryMB: 256, TimeoutSeconds: 600,
 	}
 }
 
 func testMount() ownerpolicy.Package {
-	return ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("2b", 32), ArtifactType: "source-tree", Publisher: "publisher-two", SignerKeyID: "key-two"}
+	return ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("2b", 32), ArtifactType: "source-tree", Publisher: "spiffe://execution.internal/service/publisher-two"}
 }
 
 type permit func(rules *ownerpolicy.Rules, run ownerpolicy.Run) ([]string, error)
@@ -82,14 +82,13 @@ func TestTheRulesSeeEachFactOfARun(t *testing.T) {
 		return []string{
 			fmt.Sprintf(`%s == ES::Package::"%s"`, entity, p.Digest),
 			fmt.Sprintf(`%s.artifact_type == "%s"`, entity, p.ArtifactType),
-			fmt.Sprintf(`%s.publisher == "%s"`, entity, p.Publisher),
-			fmt.Sprintf(`%s.signer_key_id == "%s"`, entity, p.SignerKeyID),
+			fmt.Sprintf(`%s.publisher == ES::Caller::"%s"`, entity, p.Publisher),
 		}
 	}
 	every := []string{
 		`principal == ES::Caller::"` + operator + `"`,
 		`context.runtime_profile == "operator-static-script/v1"`,
-		`context.cpu == 100`,
+		`context.cpu_mhz == 100`,
 		`context.memory_mb == 256`,
 		`context has timeout_seconds && context.timeout_seconds == 600`,
 	}
@@ -143,7 +142,7 @@ func TestARunWithoutACallerIsNeverPermitted(t *testing.T) {
 // One rule that fails refuses the run, though another permits it. Cedar alone
 // would skip the failed rule and permit.
 func TestAFailedRuleRefusesWhateverTheOthersPermit(t *testing.T) {
-	overflow := ownerpolicytest.Rule("overflow", fmt.Sprintf("context.cpu + %d > 0", int64(math.MaxInt64)), "run", "use_network", "mount")
+	overflow := ownerpolicytest.Rule("overflow", fmt.Sprintf("context.cpu_mhz + %d > 0", int64(math.MaxInt64)), "run", "use_network", "mount")
 	alone, both := ownerpolicytest.Rules(t, overflow), ownerpolicytest.Rules(t, ownerpolicytest.PermitEverything+overflow)
 	for name, ask := range questions {
 		for _, rules := range []*ownerpolicy.Rules{alone, both} {
@@ -165,7 +164,7 @@ func TestAFailedRuleRefusesWhateverTheOthersPermit(t *testing.T) {
 func TestEveryFailedRuleIsNamed(t *testing.T) {
 	text, want := ownerpolicytest.PermitEverything, []string{}
 	for _, id := range []string{"e", "a", "d", "b", "c"} {
-		text += ownerpolicytest.Rule(id, fmt.Sprintf("context.cpu + %d > 0", int64(math.MaxInt64)), "run")
+		text += ownerpolicytest.Rule(id, fmt.Sprintf("context.cpu_mhz + %d > 0", int64(math.MaxInt64)), "run")
 	}
 	for _, id := range []string{"a", "b", "c", "d", "e"} {
 		want = append(want, id+": integer overflow while attempting to add `100` with `9223372036854775807`")
@@ -178,7 +177,7 @@ func TestEveryFailedRuleIsNamed(t *testing.T) {
 
 // Every rule that permits is named, in one order.
 func TestThePermittingRulesAreNamedInOrder(t *testing.T) {
-	rules := ownerpolicytest.Rules(t, ownerpolicytest.Rule("b", "", "run")+ownerpolicytest.Rule("c", "context.cpu > 100", "run")+ownerpolicytest.Rule("a", "", "run", "mount")+ownerpolicytest.Rule("d", "", "mount"))
+	rules := ownerpolicytest.Rules(t, ownerpolicytest.Rule("b", "", "run")+ownerpolicytest.Rule("c", "context.cpu_mhz > 100", "run")+ownerpolicytest.Rule("a", "", "run", "mount")+ownerpolicytest.Rule("d", "", "mount"))
 	for range 20 {
 		got, err := rules.PermitRun(testRun())
 		requirePermitted(t, "run", got, err, "a", "b")
@@ -225,7 +224,7 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		{"an entity without its namespace", `@id("bare") permit (principal == Caller::"a", action == ES::Action::"run", resource);`, "rule bare does not fit the facts ES gives"},
 		{"a fact ES does not give", ownerpolicytest.Rule("fact", `context.color == "red"`, "run"), "rule fact does not fit the facts ES gives: attribute `color` "},
 		{"a fact of another effect", ownerpolicytest.Rule("fact", `context.egress_lane == "a"`, "run", "use_network"), "rule fact does not fit the facts ES gives"},
-		{"a fact compared with another type", ownerpolicytest.Rule("type", `context.cpu == "100"`, "run"), "rule type does not fit the facts ES gives"},
+		{"a fact compared with another type", ownerpolicytest.Rule("type", `context.cpu_mhz == "100"`, "run"), "rule type does not fit the facts ES gives"},
 		{"an attribute ES does not give", ownerpolicytest.Rule("attribute", `resource.name == "a"`, "run"), "rule attribute does not fit the facts ES gives"},
 		{"a letter that looks like another", "// \u0430\n" + good, "line 1 of the rules has a character that is not plain ASCII"},
 		{"a mark that turns the line around", good + "// \u202e", "line 3 of the rules has a character that is not plain ASCII"},
@@ -233,9 +232,9 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		{"a NUL", good + "\x00", "is not plain ASCII"},
 		{"a DEL", good + "\x7f", "is not plain ASCII"},
 		{"a comment that Cedar does not have", "// why\n/* why */\n" + good, "line 2 of the rules starts a comment with /*, which Cedar does not take: start each line of a comment with //"},
-		{"such a comment in a rule", ownerpolicytest.Rule("in", `true /* && context.cpu < 5 */`, "run"), "of the rules starts a comment with /*"},
-		{"such a comment after a string with slashes", ownerpolicytest.Rule("in", `resource.publisher != "spiffe://a" /* or b */`, "run"), "of the rules starts a comment with /*"},
-		{"such a comment after a string with a quote", ownerpolicytest.Rule("in", `resource.publisher != "a\"" /* or b */`, "run"), "of the rules starts a comment with /*"},
+		{"such a comment in a rule", ownerpolicytest.Rule("in", `true /* && context.cpu_mhz < 5 */`, "run"), "of the rules starts a comment with /*"},
+		{"such a comment after a string with slashes", ownerpolicytest.Rule("in", `context.runtime_profile != "spiffe://a" /* or b */`, "run"), "of the rules starts a comment with /*"},
+		{"such a comment after a string with a quote", ownerpolicytest.Rule("in", `context.runtime_profile != "a\"" /* or b */`, "run"), "of the rules starts a comment with /*"},
 		{"text over the limit", strings.Repeat(" ", ownerpolicy.MaxRulesBytes+1), "and ES takes at most 131072"},
 	} {
 		if rules, err := ownerpolicy.LoadRules(c.rules); err == nil || rules != nil || !strings.Contains(err.Error(), c.want) || strings.Contains(err.Error(), "\n") {
@@ -260,8 +259,8 @@ func TestLoadRulesRefusesWhatESDoesNotTake(t *testing.T) {
 		"a comment":        "// why\n" + good,
 		"a tilde":          "// ~\n" + good,
 		"a star after //":  "// /* why */\n" + good,
-		"a star in a text": ownerpolicytest.Rule("s", `resource.publisher != "/*" && resource.publisher != "\"/*"`, "run"),
-		"a Cedar escape":   ownerpolicytest.Rule("e", `resource.publisher == "caf\u{e9}"`, "run"),
+		"a star in a text": ownerpolicytest.Rule("s", `context.runtime_profile != "/*" && context.runtime_profile != "\"/*"`, "run"),
+		"a Cedar escape":   ownerpolicytest.Rule("e", `context.runtime_profile == "caf\u{e9}"`, "run"),
 		"the longest text": good + strings.Repeat(" ", ownerpolicy.MaxRulesBytes-len(good)),
 	} {
 		if _, err := ownerpolicy.LoadRules(rules); err != nil {

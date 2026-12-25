@@ -1160,10 +1160,10 @@ func TestOperationalRetainedAdmissionAsksAboutTheBoundRun(t *testing.T) {
 	want := ownerpolicy.Run{
 		Caller: testGrantCaller,
 		Package: ownerpolicy.Package{Digest: identity.ArtifactDigest, ArtifactType: "static-script",
-			Publisher: identity.PublisherPrincipal, SignerKeyID: operationalFixtureEvidence(t, f).Seal.KeyID},
+			Publisher: identity.PublisherPrincipal},
 		RuntimeProfile: "static-script/default", CPU: plan.resources.cpu, MemoryMB: plan.resources.memoryMB, TimeoutSeconds: plan.timeoutSeconds,
 	}
-	if want.CPU == 0 || want.MemoryMB == 0 || want.Package.Publisher == "" || want.Package.SignerKeyID == "" {
+	if want.CPU == 0 || want.MemoryMB == 0 || want.Package.Publisher == "" {
 		t.Fatalf("control: the fixture's run has no limits or no publisher: %+v", want)
 	}
 	for _, run := range asked {

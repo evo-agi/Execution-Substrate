@@ -199,7 +199,9 @@ var decisionRecordProcedures = []string{
 		"`es policy install` brings it to format 3 with the first revision, and `es state restore` does with a `-policy-floor` above 0. " +
 		"Both keep the installation, the floors and the record. " +
 		"An older ES refuses a database of format 3. So before you install the first policy on a host where you may go back, stop ES and copy the folder. " +
-		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES.",
+		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES. " +
+		"That ES keeps no floor for the owner policy. " +
+		"So when you upgrade it again, apply the restore rule with the new ES as well, before you install a policy: without `-policy-floor` and `-policy-digest` from your record, the new ES would also start under a revision older than your newest.",
 }
 
 func TestTheDecisionRecordContractIsPinned(t *testing.T) {

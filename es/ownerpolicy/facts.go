@@ -10,7 +10,9 @@ const FactsSchema = `// What ES tells the owner's rules about a run, and what it
 // installed. ES asks one question for each effect a run would have. A rule
 // that says nothing about an effect never permits it.
 namespace ES {
-  // A caller that ES has authenticated. Its id is the caller's SPIFFE ID.
+  // Who asks ES for a run, as ES authenticated it, or who published a package,
+  // as AGS authenticated it. Its id is its SPIFFE ID, so the two can be
+  // compared.
   entity Caller;
 
   // An artifact. Its id is the artifact digest, sha256: and 64 lowercase
@@ -18,21 +20,20 @@ namespace ES {
   // verified the signature of that evidence before it asks.
   entity Package = {
     artifact_type: String,
-    publisher: String,
-    signer_key_id: String,
+    publisher: Caller,
   };
 
   // May this caller run this package? Asked for every run.
   //
-  // cpu (MHz) and memory_mb are what the run gets, also when the request
-  // leaves them out. timeout_seconds is there only when the run has a time
-  // limit: a run without one runs until it ends or is cancelled.
+  // cpu_mhz and memory_mb are what the run gets, also when the request leaves
+  // them out. timeout_seconds is there only when the run has a time limit: a
+  // run without one runs until it ends or is cancelled.
   action run appliesTo {
     principal: Caller,
     resource: Package,
     context: {
       runtime_profile: String,
-      cpu: Long,
+      cpu_mhz: Long,
       memory_mb: Long,
       timeout_seconds?: Long,
     },
@@ -45,7 +46,7 @@ namespace ES {
     resource: Package,
     context: {
       runtime_profile: String,
-      cpu: Long,
+      cpu_mhz: Long,
       memory_mb: Long,
       timeout_seconds?: Long,
       egress_lane: String,
@@ -60,7 +61,7 @@ namespace ES {
     resource: Package,
     context: {
       runtime_profile: String,
-      cpu: Long,
+      cpu_mhz: Long,
       memory_mb: Long,
       timeout_seconds?: Long,
       package: Package,

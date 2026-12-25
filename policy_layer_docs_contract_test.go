@@ -89,12 +89,14 @@ var ownerPolicyContract = []string{
 	"| `mount` | Each mount of the run. | `:submit` only, because `:prepare` does not read mount artifacts |",
 	"A question that no rule answers is a no, so a rule for `run` alone never gives a network or a mount, and an effect that a later ES asks about is refused until the owner permits it. " +
 		"A `:prepare` that succeeds says nothing about the mounts.",
+	"A yes to `run` includes the shared workload identity that every run gets today (section 5B). " +
+		"A named identity gets a question of its own here, in the change that lets ES hand one out.",
 	"This is the whole Cedar schema of what ES tells the rules. " +
 		"The facts are ES's own: the caller is the one it authenticated on the connection, the package is as its verified evidence describes it, and the limits are those the job gets.",
 	ownerPolicyFactsSchemaBlock,
 	"Cedar's own tools can read this schema, so rules can be checked and tried without an ES.",
 	"### What a rule looks like",
-	"```cedar @id(\"team-builds\") permit ( principal == ES::Caller::\"spiffe://execution.internal/user/alice\", action == ES::Action::\"run\", resource ) when { resource.publisher == \"spiffe://execution.internal/service/ci\" && context has timeout_seconds && context.timeout_seconds <= 3600 && context.memory_mb <= 2048 }; ```",
+	"```cedar @id(\"team-builds\") permit ( principal == ES::Caller::\"spiffe://execution.internal/user/alice\", action == ES::Action::\"run\", resource ) when { resource.publisher == ES::Caller::\"spiffe://execution.internal/service/ci\" && context has timeout_seconds && context.timeout_seconds <= 3600 && context.memory_mb <= 2048 }; ```",
 	"ES takes only rules that meet all of these, when a policy is drafted, before its statement is written for signing, when it is installed and when ES starts:",
 	"- Each rule is a `permit`. " +
 		"A `forbid` is refused: with permits only, what a rule gives can be read from that rule alone, and no rule can be lost and take a ban with it.",
@@ -109,7 +111,7 @@ var ownerPolicyContract = []string{
 		"A package that it writes out by its digest can be compared with those two, as in `resource == ES::Package::\"sha256:...\"`. " +
 		"ES gives no facts about it, and Cedar answers `has` with a no there too.",
 	"- A package that a rule writes out is `sha256:` and 64 lowercase hexadecimal digits. " +
-		"A caller is the whole SPIFFE ID of a caller that ES's allowlist can let in (section 4), as in `ES::Caller::\"spiffe://execution.internal/user/alice\"`. " +
+		"A caller or a publisher is a whole SPIFFE ID that an allowlist of ES or AGS can let in (section 4), as in `ES::Caller::\"spiffe://execution.internal/user/alice\"`. " +
 		"Cedar compares ids byte for byte, and ES never gives one in another form. " +
 		"So `unless { resource == ES::Package::\"sha256:AB...\" }`, with the digest in capitals, would permit the package it names. ES refuses that rule.",
 	"- `in` stands before a list, in a condition such as `principal in [ES::Caller::\"...\", ES::Caller::\"...\"]`, and asks whether the list has it. " +
@@ -117,12 +119,15 @@ var ownerPolicyContract = []string{
 		"ES refuses a rule that has one caller, package or action there.",
 	"- A caller is compared only with callers, a package with packages, an action with actions and a value with values. " +
 		"`context` is used one fact at a time. Tags, record values, empty sets and `isEmpty()` are refused: no fact here needs them.",
+	"- The publisher of a package is a caller too, so a rule can compare it with the one who asks. " +
+		"`resource.publisher == principal` permits each caller its own packages, and `resource.publisher != principal` only those of others. " +
+		"ES compares SPIFFE IDs, so one person with two of them is two callers.",
 	"- The rules are plain ASCII text, so that what the owner reads is what Cedar reads. " +
 		"A character outside it is written as a Cedar escape, such as `\\u{e9}`. A comment starts with `//` on each of its lines. Cedar has no `/* */`.",
 	"- There are at most 256 rules, and at most 128 KiB of text. A policy without a rule is valid and permits nothing.",
 	"ES refuses a name or an id in a form that it never gives, but it cannot see a wrong value, such as a misspelled publisher, the digest of another package or a limit that is too high, nor that a condition says something else than the owner meant. " +
 		"Such a mistake can refuse a run that was meant to be permitted, and it can permit one that was meant to be refused, after `when` as well as after `unless`. " +
-		"A rule that says what it keeps out, with `unless`, `!` or `!=`, permits whatever a wrong value fails to keep out: with a misspelled publisher, `when { resource.publisher != \"...\" }` permits the one it was meant to refuse. " +
+		"A rule that says what it keeps out, with `unless`, `!` or `!=`, permits whatever a wrong value fails to keep out: with a misspelled publisher, `when { resource.publisher != ES::Caller::\"...\" }` permits the one it was meant to refuse. " +
 		"So say what a rule permits, wherever that can be said, and try every rule on runs that it must refuse.",
 	"A run without a time limit has no `timeout_seconds`, and a rule that limits the time has to refuse it as well. After `when`, `team-builds` above does. " +
 		"After `unless`, \"at most an hour\" is:",
@@ -137,13 +142,14 @@ var ownerPolicyContract = []string{
 	"- A request without an authenticated ES caller is never permitted.",
 	"- ES asks after the workload grants (section 5B) and before it reads any payload, and about a mount after it has verified that mount's evidence and before it reads that mount's payload. " +
 		"So a run that the rules do not permit costs no payload read.",
-	"- The limits the rules judged are the ones the job gets. When the request leaves them out, the rules see ES's defaults.",
+	"- The limits the rules judged are the ones the job gets. " +
+		"ES works them out before it asks: for a limit that the request leaves out, the rules see what the run gets in its place.",
 	"### Fixed checks",
 	"These stay in ES's Go code. No rule changes one, turns one off or overrules its refusal, and no rule is asked about them:",
 	"- the caller allowlist and the authentication of the caller (section 4);",
 	"- the form and the bounds of a request (section 5): its fields, argument and environment rules, limits and size;",
 	"- the EGS trust model: a signer it does not allow, a revoked signer, a revoked artifact, and trust older than ES's trust floor;",
-	"- the signature of the artifact's evidence, and every digest (section 5A);",
+	"- the signature of the artifact's evidence, by the one signing key that ES is configured with, and every digest (section 5A);",
 	"- what the evidence declares: the environment keys, mount targets, capabilities and platform that the publisher signed;",
 	"- the runtime profiles ES knows and has enabled, and the workload grants (section 5B);",
 	"- the shape of a `static-script` payload (section 5);",
@@ -210,14 +216,19 @@ var ownerPolicyContract = []string{
 	"- The signatures protect the rules from everyone who does not hold the owner's keys, except where ES itself is changed. " +
 		"The user ES runs as, and root, can replace the ES program, or the whole database with one of another owner or with an older copy of its own. " +
 		"The digest of the policy in ES's log and in the decision record, compared with the owner's own record, shows that.",
-	"- The rules are as good as the facts. `publisher` is what AGS signed about who published, and `signer_key_id` is AGS's key.",
-	"- `cpu` is in MHz, as Nomad counts it.",
+	"- The rules are as good as the facts. `publisher` is what AGS signed about who published.",
+	"- `cpu_mhz` is the `cpu` of the request's `resources`, in MHz as Nomad counts it.",
 	"- A time limit is what the request asks for. The rules decide whether ES admits a run without one (\"What a rule looks like\" above).",
 	"### Guardrails",
 	"- There is no other rule language, no evaluator outside ES's process, no rule in a request or in `es.json`, and no reason code or message that the owner or a caller defines.",
 	"- Nothing in ES reads the text of a rule except to check and evaluate it.",
-	"- A change that lets ES cause a new effect adds a question for it here. " +
-		"A change of the facts changes the schema above and the tests that compare it with the code.",
+	"- A change that lets ES cause a new effect, or give a run more, such as an identity, a device or more disk, adds a question for it here. " +
+		"It never comes as a new fact, or a new value of one: a rule that was signed before says nothing about it. " +
+		"To a new question that is a no, but a fact that a rule does not look at holds no run back.",
+	"- A new fact describes a run and gives it nothing. " +
+		"A fact, a type or an action never gets another name, type, unit or meaning once an owner can have signed a rule with it.",
+	"- An ES that takes a new version of the policy document still takes the earlier ones, because it verifies every revision from the first at each start.",
+	"- A change of the facts changes the schema above and the tests that compare it with the code.",
 }
 
 // ownerPolicyProcedures is the operator's section on the owner policy, whole
@@ -265,7 +276,8 @@ var ownerPolicyProcedures = []string{
 	"Where the new ES is already in place and does not start, leave it stopped and go through the same steps, or put the older `es` back first.",
 	"**New rules.** Draft the next revision from the newest one, sign it with one everyday key, and install it with ES stopped:",
 	"```bash es policy draft -after policy-1.json -rules rules.cedar > policy-2.json es policy statement -policy policy-2.json -role everyday > policy-2.everyday openssl dgst -sha256 -sign desk.key.pem -out policy-2.desk.sig policy-2.everyday es policy install -config <es.json> -policy policy-2.json -signature everyday:policy-2.desk.sig ```",
-	"A revision that takes a permission away does not stop a run that ES has already admitted: cancel it. " +
+	"A revision that takes a permission away does not stop a run that ES has already admitted. ES cancels a run only for the caller that submitted it. " +
+		"A run of another caller is stopped in Nomad, as in step 5 of `.runbooks/system/Governed Execution ES Revoke An Artifact Or Signer.md`. " +
 		"To go back to earlier rules, draft them as a new revision.",
 	"**A lost or stolen key.** Draft a revision with the keys you want from now on: give `-owner-key` for each of them, and no `-rules`. " +
 		"Two different present keys sign it, each in its own role, and each key that is not in the present revision signs it in the role `new`:",
@@ -369,7 +381,7 @@ func TestTheRulesInTheDocsDecideAsTheDocsSay(t *testing.T) {
 		for seconds, want := range map[int]bool{0: test.unlimited, 1: true, 3600: true, 3601: false, 86400: false} {
 			run := ownerpolicy.Run{
 				Caller:         alice,
-				Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: "spiffe://execution.internal/service/ci", SignerKeyID: "key-1"},
+				Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: "spiffe://execution.internal/service/ci"},
 				RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 2048, TimeoutSeconds: seconds,
 			}
 			if _, err := rules.PermitRun(run); (err == nil) != want {
@@ -386,17 +398,20 @@ func TestAWrongValueCanPermitAsTheDocsSay(t *testing.T) {
 	const ci = "spiffe://execution.internal/service/ci"
 	run := ownerpolicy.Run{
 		Caller:         "spiffe://execution.internal/user/alice",
-		Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: ci, SignerKeyID: "key-1"},
+		Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: ci},
 		RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 2048, TimeoutSeconds: 7200,
 	}
-	const quoted = `when { resource.publisher != "..." }`
+	const (
+		misspelled = "spiffe://execution.internal/service/cl"
+		quoted     = `when { resource.publisher != ES::Caller::"..." }`
+	)
 	if !strings.Contains(compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5D. ", "\n## 6. "), "`"+quoted+"`") {
 		t.Errorf("section 5D does not quote %s", quoted)
 	}
 	other := `ES::Package::"sha256:` + strings.Repeat("b", 64) + `"`
 	for name, rule := range map[string]struct{ meant, mistaken string }{
-		"a misspelled publisher":               {strings.Replace(quoted, "...", ci, 1), quoted},
-		"a misspelled publisher, after unless": {`unless { resource.publisher == "` + ci + `" }`, `unless { resource.publisher == "..." }`},
+		"a misspelled publisher":               {strings.Replace(quoted, "...", ci, 1), strings.Replace(quoted, "...", misspelled, 1)},
+		"a misspelled publisher, after unless": {`unless { resource.publisher == ES::Caller::"` + ci + `" }`, `unless { resource.publisher == ES::Caller::"` + misspelled + `" }`},
 		"the digest of another package":        {`when { resource == ` + other + ` }`, `when { resource == ES::Package::"` + run.Package.Digest + `" }`},
 		"a limit that is too high": {
 			`when { context has timeout_seconds && context.timeout_seconds <= 3600 }`,
@@ -414,6 +429,34 @@ func TestAWrongValueCanPermitAsTheDocsSay(t *testing.T) {
 	}
 }
 
+// Section 5D says that a rule can compare the publisher of a package with the
+// caller, and what each way permits.
+func TestARuleComparesThePublisherWithTheCallerAsTheDocsSay(t *testing.T) {
+	const alice, bob = "spiffe://execution.internal/user/alice", "spiffe://execution.internal/user/bob"
+	section := compactDocSection(t, mustRead(t, ".docs/execution_lifecycle/contracts.md"), "\n## 5D. ", "\n## 6. ")
+	for condition, own := range map[string]bool{"resource.publisher == principal": true, "resource.publisher != principal": false} {
+		if !strings.Contains(section, "`"+condition+"`") {
+			t.Errorf("section 5D does not quote %s", condition)
+		}
+		rules, err := ownerpolicy.LoadRules(`@id("a") permit (principal, action == ES::Action::"run", resource) when { ` + condition + ` };`)
+		if err != nil {
+			t.Fatalf("%s: %v", condition, err)
+		}
+		for _, caller := range []string{alice, bob} {
+			for _, publisher := range []string{alice, bob} {
+				run := ownerpolicy.Run{
+					Caller:         caller,
+					Package:        ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: publisher},
+					RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 128,
+				}
+				if _, err := rules.PermitRun(run); (err == nil) != ((caller == publisher) == own) {
+					t.Errorf("%s, a package of %s for %s: %v", condition, publisher, caller, err)
+				}
+			}
+		}
+	}
+}
+
 // The example's rules permit what their comments say, and nothing beside it.
 func TestTheExampleRulesPermitWhatTheySay(t *testing.T) {
 	rules, err := ownerpolicy.LoadRules(mustRead(t, ".examples/config/owner_policy.cedar"))
@@ -421,7 +464,7 @@ func TestTheExampleRulesPermitWhatTheySay(t *testing.T) {
 		t.Fatal(err)
 	}
 	const operator = "spiffe://execution.internal/operator/local"
-	own := ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: operator, SignerKeyID: "key-1"}
+	own := ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: operator}
 	data := own
 	data.Digest = "sha256:" + strings.Repeat("b", 64)
 	run := ownerpolicy.Run{Caller: operator, Package: own, RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 128, TimeoutSeconds: 3600}
@@ -466,6 +509,26 @@ func TestTheExampleRulesPermitWhatTheySay(t *testing.T) {
 	} {
 		if err == nil {
 			t.Errorf("the example permits %s", name)
+		}
+	}
+}
+
+// The example says in a comment how to name another publisher.
+func TestTheExampleNamesAnotherPublisherInAFormThatESTakes(t *testing.T) {
+	const ci = "spiffe://execution.internal/service/ci"
+	condition := `resource.publisher == ES::Caller::"` + ci + `"`
+	if !strings.Contains(mustRead(t, ".examples/config/owner_policy.cedar"), "\n// "+condition+"\n") {
+		t.Fatalf("the example has no comment line %s", condition)
+	}
+	rules, err := ownerpolicy.LoadRules(`@id("a") permit (principal, action == ES::Action::"run", resource) when { ` + condition + ` };`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for publisher, want := range map[string]bool{ci: true, "spiffe://execution.internal/service/other": false} {
+		run := ownerpolicy.Run{Caller: "spiffe://execution.internal/user/alice", RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 128,
+			Package: ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: publisher}}
+		if _, err := rules.PermitRun(run); (err == nil) != want {
+			t.Errorf("a package of %s: %v, want permitted %t", publisher, err, want)
 		}
 	}
 }
@@ -681,7 +744,7 @@ var ownerPolicyMentions = map[string][]string{
 		"- **Admission digest** is SHA-256 over the label `ESOHADM4` followed by length-framed fields: the sequenced trust bytes (the v2 trust model's signed bytes without its nonce, `.docs/system_overview/contracts.md` section 8), the verifier algorithm, key ID and public key, the document of the owner policy, and last the release.",
 		"run bounded local evidence verification, the trust check, the payload's shape check and the owner policy's rules, then sample the view, latches, deadline and identity again before positive return.",
 		"A retry after a changed owner policy, artifact revocation or signer revocation is refused at its first remaining cut, after a committed run assignment or intent, without advancing or disclosing the claim.",
-		"An eligible retained cut observes the run that the owner policy is asked about: the caller of the delivery, the artifact and its publisher and signer key from the authenticated evidence, and the profile and limits of the bound plan.",
+		"An eligible retained cut observes the run that the owner policy is asked about: the caller of the delivery, the artifact and its publisher from the authenticated evidence, and the profile and limits of the bound plan.",
 		"The existing per-instance `operationalAdmissionProofHooks` may carry one nil-default `asked` callback for inert test observation. " +
 			"It receives a copy of the run that the owner policy is about to be asked about.",
 		"Of two more, `evaluated` observes the answer and `stricter` can only turn a yes into a no.",

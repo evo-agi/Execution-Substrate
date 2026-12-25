@@ -91,7 +91,7 @@ func (n ruleNames) kindOf(part cedarast.IsNode) (kind, error) {
 		case "resource":
 			return kind(packageType), nil
 		}
-		return "", fmt.Errorf("it uses %s as a whole: name one fact of it, as in context.cpu", part.Name)
+		return "", fmt.Errorf("it uses %s as a whole: name one fact of it, as in context.cpu_mhz", part.Name)
 	case cedarast.NodeValue:
 		return n.kindOfLiteral(part.Value)
 	case cedarast.NodeTypeHas:
@@ -277,7 +277,7 @@ func (n ruleNames) canBe(entity types.EntityUID) error {
 	case callerType:
 		id, err := callerauth.ParseSPIFFEID(string(entity.ID))
 		if err != nil || callerallowlist.ValidatePrefix(id.Path()) != nil {
-			return fmt.Errorf("it names %s, and ES lets no caller with that id in: write a caller's whole SPIFFE ID, as in spiffe://%s/user/alice", entity, callerauth.TrustDomain)
+			return fmt.Errorf("it names %s, and no caller has that id: write the whole SPIFFE ID of a caller or a publisher, as in spiffe://%s/user/alice", entity, callerauth.TrustDomain)
 		}
 	default:
 		return fmt.Errorf("it names %s, and ES has nothing of that type", entity)

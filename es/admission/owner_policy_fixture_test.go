@@ -48,7 +48,7 @@ func runRefusingOwnerPolicy(t testing.TB) *ownerpolicy.Policy {
 
 // failingRule names every effect and fails on every run: the sum is larger
 // than Cedar's integers.
-var failingRule = ownerpolicytest.Rule("overflow", fmt.Sprintf("context.cpu + %d > 0", int64(math.MaxInt64)),
+var failingRule = ownerpolicytest.Rule("overflow", fmt.Sprintf("context.cpu_mhz + %d > 0", int64(math.MaxInt64)),
 	ownerpolicy.EffectRun, ownerpolicy.EffectUseNetwork, ownerpolicy.EffectMount)
 
 // deliveredBy is ctx as a delivery of the domain's caller carries it.
@@ -68,10 +68,10 @@ func operationalFixtureRule(t *testing.T, f *operationalFixture) string {
 	return fmt.Sprintf(`@id("exactly-this-run")
 permit (principal == ES::Caller::%q, action == ES::Action::"run", resource == ES::Package::%q)
 when {
-  resource.artifact_type == "static-script" && resource.publisher == %q && resource.signer_key_id == %q &&
-  context.runtime_profile == %q && context.cpu == %d && context.memory_mb == %d && !(context has timeout_seconds)
+  resource.artifact_type == "static-script" && resource.publisher == ES::Caller::%q &&
+  context.runtime_profile == %q && context.cpu_mhz == %d && context.memory_mb == %d && !(context has timeout_seconds)
 };
-`, testGrantCaller, identity.ArtifactDigest, identity.PublisherPrincipal, record.Seal.KeyID,
+`, testGrantCaller, identity.ArtifactDigest, identity.PublisherPrincipal,
 		runtimeProfileDefaultStaticScript, plan.resources.cpu, plan.resources.memoryMB)
 }
 
@@ -89,7 +89,7 @@ func requireFailedRuleLines(t testing.TB, logs string, count int) {
 		t.Fatalf("the log has %d lines on the owner policy, want %d: %q", len(lines), count, lines)
 	}
 	for _, line := range lines {
-		if !strings.Contains(line, "es policy: refused a run: ") || !strings.Contains(line, "overflow") || strings.Contains(line, "context.cpu") {
+		if !strings.Contains(line, "es policy: refused a run: ") || !strings.Contains(line, "overflow") || strings.Contains(line, "context.cpu_mhz") {
 			t.Fatalf("the log says %q", line)
 		}
 	}

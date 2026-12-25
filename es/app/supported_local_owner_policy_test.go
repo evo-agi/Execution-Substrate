@@ -135,7 +135,7 @@ func TestSupportedLocalSetupInstallsItsOwnerPolicy(t *testing.T) {
 		for _, caller := range principals {
 			for _, publisher := range principals {
 				run := ownerpolicy.Run{Caller: caller, RuntimeProfile: "static-script/default", CPU: 100, MemoryMB: 128,
-					Package: ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: publisher, SignerKeyID: "key-1"}}
+					Package: ownerpolicy.Package{Digest: "sha256:" + strings.Repeat("a", 64), ArtifactType: "static-script", Publisher: publisher}}
 				want := caller == publisher && caller != principals[2]
 				for effect, ask := range map[string]func() ([]string, error){
 					"run":         func() ([]string, error) { return installed.Rules.PermitRun(run) },

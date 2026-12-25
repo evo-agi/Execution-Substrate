@@ -27,7 +27,7 @@ func requireRefused(t *testing.T, name, text, want string) {
 	}
 }
 
-const runFacts = "cpu, memory_mb, runtime_profile, timeout_seconds"
+const runFacts = "cpu_mhz, memory_mb, runtime_profile, timeout_seconds"
 
 // Three packages and two callers as a rule writes them out.
 const (
@@ -37,8 +37,9 @@ const (
 	packageTwo  = `ES::Package::"` + digestTwo + `"`
 	packageElse = `ES::Package::"sha256:0000000000000000000000000000000000000000000000000000000000000000"`
 	idAlice     = "spiffe://execution.internal/operator/alice"
+	idElse      = "spiffe://execution.internal/service/else"
 	callerAlice = `ES::Caller::"` + idAlice + `"`
-	callerElse  = `ES::Caller::"spiffe://execution.internal/service/else"`
+	callerElse  = `ES::Caller::"` + idElse + `"`
 )
 
 // A question about a name that ES never gives is refused. Cedar would answer
@@ -51,7 +52,7 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 		{"a misspelled fact before the right one", `context has timeout && context.timeout_seconds > 3600`, `for run, context has no "timeout": it has ` + runFacts},
 		{"a fact of another effect", `context has egress_lane && context.egress_lane == "a"`, `for run, context has no "egress_lane": it has ` + runFacts},
 		{"a fact with a line break in its name", `context has "a\nb"`, `for run, context has no "a\nb": it has ` + runFacts},
-		{"a misspelled attribute", `resource has publisher_id && resource.publisher_id == "guest"`, `ES::Package has no "publisher_id": it has artifact_type, publisher, signer_key_id`},
+		{"a misspelled attribute", `resource has publisher_id && resource.publisher_id == "guest"`, `ES::Package has no "publisher_id": it has artifact_type, publisher`},
 		{"an attribute of a caller", `principal has department`, `ES::Caller has no "department": it has no facts`},
 		{"an attribute of an action", `action has name`, `ES::Action has no "name": it has no facts`},
 		{"a tag", `resource.hasTag("guest")`, `it asks for a tag, and ES gives none`},
@@ -68,9 +69,9 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 	requireRefused(t, "a misspelled fact in a rule for one action",
 		`@id("a") permit (principal, action == ES::Action::"run", resource) unless { context has timeout && context.timeout > 3600 };`, `for run, context has no "timeout": it has `+runFacts)
 	requireRefused(t, "a fact that neither action has", ruleFor(`unless { context has target_path }`, "run", "use_network"),
-		`for run and use_network, context has no "target_path": it has cpu, egress_lane, memory_mb, runtime_profile, timeout_seconds`)
+		`for run and use_network, context has no "target_path": it has cpu_mhz, egress_lane, memory_mb, runtime_profile, timeout_seconds`)
 	requireRefused(t, "a misspelled attribute of the package that runs", ruleFor(`unless { context.package has publsher }`, "mount"),
-		`ES::Package has no "publsher": it has artifact_type, publisher, signer_key_id`)
+		`ES::Package has no "publsher": it has artifact_type, publisher`)
 }
 
 // ES gives Cedar the facts of the two packages of a request. About any other,
@@ -80,8 +81,8 @@ func TestLoadRulesRefusesAFactOfAPackageOutsideTheRequest(t *testing.T) {
 		packageElse + ` has publisher && resource.publisher == ` + packageElse + `.publisher`,
 		`resource.publisher == ` + packageElse + `.publisher`,
 		`false && ` + packageElse + ` has publisher`,
-		`(if context.cpu > 1 then ` + packageElse + ` else resource) has publisher`,
-		`(if context.cpu > 1 then resource else context.package).publisher == "a"`,
+		`(if context.cpu_mhz > 1 then ` + packageElse + ` else resource) has publisher`,
+		`(if context.cpu_mhz > 1 then resource else context.package).publisher == principal`,
 	} {
 		requireRefused(t, condition, ruleFor("unless { "+condition+" }", "mount"),
 			`it asks for the "publisher" of a package that is neither resource nor context.package, and ES gives facts about those two only`)
@@ -117,7 +118,7 @@ func TestLoadRulesRefusesAnIDThatESNeverGives(t *testing.T) {
 		return `it names ES::Package::"` + id + `", and no package has that id: write sha256: and 64 lowercase hexadecimal digits`
 	}
 	noCaller := func(id string) string {
-		return `it names ES::Caller::"` + id + `", and ES lets no caller with that id in: write a caller's whole SPIFFE ID, as in spiffe://execution.internal/user/alice`
+		return `it names ES::Caller::"` + id + `", and no caller has that id: write the whole SPIFFE ID of a caller or a publisher, as in spiffe://execution.internal/user/alice`
 	}
 	refused := func(entity, variable, id, want string) {
 		t.Helper()
@@ -142,6 +143,8 @@ func TestLoadRulesRefusesAnIDThatESNeverGives(t *testing.T) {
 	}
 	requireRefused(t, "in a list", ruleFor(`unless { resource in [resource, ES::Package::"`+digits+`"] }`, "run"), noPackage(digits))
 	requireRefused(t, "in a list after is", ruleFor(`unless { principal is ES::Caller in [`+callerElse+`, ES::Caller::"user/alice"] }`, "run"), noCaller("user/alice"))
+	requireRefused(t, "a publisher", ruleFor(`unless { resource.publisher == ES::Caller::"service/ci" }`, "run"), noCaller("service/ci"))
+	requireRefused(t, "a publisher behind a no", ruleFor(`when { false && context.package.publisher in [ES::Caller::"service/ci"] }`, "mount"), noCaller("service/ci"))
 	for _, text := range []string{
 		ruleFor(`unless { resource == `+packageOne+` || principal == `+callerElse+` }`, "run"),
 		`@id("a") permit (principal == ` + callerAlice + `, action == ES::Action::"run", resource == ` + packageOne + `);`,
@@ -174,7 +177,8 @@ func TestLoadRulesRefusesInWithOneCallerPackageOrAction(t *testing.T) {
 	const want = "it has one caller, package or action after in, and ES gives no groups: write == for that one, or, in a condition, in [...] with each one"
 	for _, condition := range []string{
 		`principal in ` + callerElse, `principal is ES::Caller in ` + callerElse, `resource in ` + packageOne, `resource is ES::Package in context.package`,
-		`action in ES::Action::"mount"`, `principal in (if context.cpu > 1 then principal else ` + callerElse + `)`,
+		`resource.publisher in ` + callerElse, `principal in resource.publisher`,
+		`action in ES::Action::"mount"`, `principal in (if context.cpu_mhz > 1 then principal else ` + callerElse + `)`,
 	} {
 		requireRefused(t, condition, ruleFor("unless { "+condition+" }", "mount"), want)
 		requireRefused(t, condition+" behind a no", ruleFor("when { false && "+condition+" }", "mount"), want)
@@ -199,7 +203,7 @@ func TestLoadRulesChecksTheNamesInEveryPartOfARule(t *testing.T) {
 		`if X then true else true`, `if true then X else true`, `if true then true else X`,
 		`[X].contains(1)`, `[1].contains(X)`, `[1, X].contains(1)`, `[X].containsAll([1])`, `[1].containsAll([X])`, `[X].containsAny([1])`, `[1].containsAny([X])`,
 		`decimal("1.0").lessThan(X)`, `X.lessThan(decimal("1.0"))`,
-		`X.publisher == "a"`, `X has publisher`, `X is ES::Package`, `X is ES::Package in [resource]`, `resource is ES::Package in X`,
+		`X.publisher == principal`, `X has publisher`, `X is ES::Package`, `X is ES::Package in [resource]`, `resource is ES::Package in X`,
 		`X in [resource]`, `resource in X`, `resource in [X]`,
 	} {
 		requireRefused(t, form, ruleFor("unless { false && ("+strings.ReplaceAll(form, "X", "context.typo")+") }", "run"), `for run, context has no "typo": it has `+runFacts)
@@ -210,31 +214,35 @@ func TestLoadRulesChecksTheNamesInEveryPartOfARule(t *testing.T) {
 func TestLoadRulesRefusesAMixOfCallersPackagesActionsAndValues(t *testing.T) {
 	uses := func(got, want string) string { return "it uses " + got + " where only " + want + " can stand" }
 	for condition, want := range map[string]string{
-		`principal == resource`:                                          uses("ES::Package", "ES::Caller"),
-		`resource != ` + callerElse:                                      uses("ES::Caller", "ES::Package"),
-		`action == principal`:                                            uses("ES::Caller", "ES::Action"),
-		`resource == "sha256:00"`:                                        uses("a value", "ES::Package"),
-		`context.cpu == resource`:                                        uses("ES::Package", "a value"),
-		`principal in resource`:                                          uses("ES::Package", "a set of ES::Caller"),
-		`resource.publisher in ["a"]`:                                    uses("a value", "a caller, a package or an action"),
-		`principal in [` + packageOne + `]`:                              uses("a set of ES::Package", "a set of ES::Caller"),
-		`principal is ES::Caller in ` + packageOne:                       uses("ES::Package", "a set of ES::Caller"),
-		`principal is ES::Caller in [` + packageOne + `]`:                uses("a set of ES::Package", "a set of ES::Caller"),
-		`[principal] == [resource]`:                                      uses("a set of ES::Package", "a set of ES::Caller"),
-		`[principal, resource].contains(principal)`:                      uses("ES::Package", "ES::Caller"),
-		`[principal].contains(resource)`:                                 uses("a set of ES::Caller", "a set of ES::Package"),
-		`["a"].contains(resource)`:                                       uses("a value", "a set of ES::Package"),
-		`[principal].containsAll([resource])`:                            uses("a set of ES::Package", "a set of ES::Caller"),
-		`[principal].containsAny([resource])`:                            uses("a set of ES::Package", "a set of ES::Caller"),
-		`(if context.cpu > 1 then principal else resource) == principal`: uses("ES::Package", "ES::Caller"),
-		`if principal then true else true`:                               uses("ES::Caller", "a value"),
-		`principal || true`:                                              uses("ES::Caller", "a value"),
-		`!resource`:                                                      uses("ES::Package", "a value"),
-		`context == context`:                                             `it uses context as a whole: name one fact of it, as in context.cpu`,
-		`(if true then context else context) has cpu`:                    `it uses context as a whole: name one fact of it, as in context.cpu`,
-		`{typo: 1} has typo`:                                             `it uses a form of Cedar that ES does not take (Record)`,
-		`[].contains(1)`:                                                 `it has an empty set, which Cedar does not take in a rule`,
-		`[1].isEmpty()`:                                                  `it uses a form of Cedar that ES does not take (IsEmpty)`,
+		`principal == resource`:                                              uses("ES::Package", "ES::Caller"),
+		`resource != ` + callerElse:                                          uses("ES::Caller", "ES::Package"),
+		`action == principal`:                                                uses("ES::Caller", "ES::Action"),
+		`resource == "sha256:00"`:                                            uses("a value", "ES::Package"),
+		`context.cpu_mhz == resource`:                                        uses("ES::Package", "a value"),
+		`principal in resource`:                                              uses("ES::Package", "a set of ES::Caller"),
+		`resource.artifact_type in ["a"]`:                                    uses("a value", "a caller, a package or an action"),
+		`resource.publisher in ["` + idElse + `"]`:                           uses("a value", "a set of ES::Caller"),
+		`resource.publisher == "` + idElse + `"`:                             uses("a value", "ES::Caller"),
+		`resource.publisher != resource`:                                     uses("ES::Package", "ES::Caller"),
+		`resource.publisher like "spiffe://*"`:                               uses("ES::Caller", "a value"),
+		`principal in [` + packageOne + `]`:                                  uses("a set of ES::Package", "a set of ES::Caller"),
+		`principal is ES::Caller in ` + packageOne:                           uses("ES::Package", "a set of ES::Caller"),
+		`principal is ES::Caller in [` + packageOne + `]`:                    uses("a set of ES::Package", "a set of ES::Caller"),
+		`[principal] == [resource]`:                                          uses("a set of ES::Package", "a set of ES::Caller"),
+		`[principal, resource].contains(principal)`:                          uses("ES::Package", "ES::Caller"),
+		`[principal].contains(resource)`:                                     uses("a set of ES::Caller", "a set of ES::Package"),
+		`["a"].contains(resource)`:                                           uses("a value", "a set of ES::Package"),
+		`[principal].containsAll([resource])`:                                uses("a set of ES::Package", "a set of ES::Caller"),
+		`[principal].containsAny([resource])`:                                uses("a set of ES::Package", "a set of ES::Caller"),
+		`(if context.cpu_mhz > 1 then principal else resource) == principal`: uses("ES::Package", "ES::Caller"),
+		`if principal then true else true`:                                   uses("ES::Caller", "a value"),
+		`principal || true`:                                                  uses("ES::Caller", "a value"),
+		`!resource`:                                                          uses("ES::Package", "a value"),
+		`context == context`:                                                 `it uses context as a whole: name one fact of it, as in context.cpu_mhz`,
+		`(if true then context else context) has cpu_mhz`:                    `it uses context as a whole: name one fact of it, as in context.cpu_mhz`,
+		`{typo: 1} has typo`:                                                 `it uses a form of Cedar that ES does not take (Record)`,
+		`[].contains(1)`:                                                     `it has an empty set, which Cedar does not take in a rule`,
+		`[1].isEmpty()`:                                                      `it uses a form of Cedar that ES does not take (IsEmpty)`,
 	} {
 		requireRefused(t, condition, ruleFor("unless { false && ("+condition+") }", "run"), want)
 	}
@@ -245,35 +253,43 @@ func TestLoadRulesRefusesAMixOfCallersPackagesActionsAndValues(t *testing.T) {
 func TestLoadRulesTakesEachFormOfCedarItKnows(t *testing.T) {
 	run := Run{
 		Caller:         idAlice,
-		Package:        Package{Digest: digestOne, ArtifactType: "static-script", Publisher: "one", SignerKeyID: "key-one"},
+		Package:        Package{Digest: digestOne, ArtifactType: "static-script", Publisher: idAlice},
 		RuntimeProfile: "operator-static-script/v1", CPU: 100, MemoryMB: 256, TimeoutSeconds: 600,
 	}
-	mounted := Package{Digest: digestTwo, ArtifactType: "source-tree", Publisher: "two", SignerKeyID: "key-two"}
+	mounted := Package{Digest: digestTwo, ArtifactType: "source-tree", Publisher: idElse}
 	for condition, want := range map[string]bool{
-		`context has timeout_seconds && context.timeout_seconds <= 600`:                                  true,
-		`context has timeout_seconds && context.timeout_seconds < 600`:                                   false,
-		`context has target_path && context.target_path like "/work*"`:                                   true,
-		`!(context has timeout_seconds) || context has timeout_seconds && context.timeout_seconds > 600`: false,
-		`resource has publisher && resource.publisher != "one"`:                                          true,
-		`context has package && context.package.publisher == "one"`:                                      true,
-		`context has package && context.package has publisher && context.package.publisher == "two"`:     false,
-		`resource == ` + packageTwo + ` && resource != ` + packageElse:                                   true,
-		`context has package && context.package != resource && context.package is ES::Package`:           true,
-		`principal is ES::Caller && resource is ES::Package && action is ES::Action`:                     true,
-		`principal is ES::Caller in [` + callerAlice + `]`:                                               true,
-		`principal is ES::Caller in [` + callerElse + `]`:                                                false,
-		`principal in [` + callerElse + `, ` + callerAlice + `]`:                                         true,
-		`principal in [` + callerElse + `]`:                                                              false,
-		`action == ES::Action::"mount"`:                                                                  true,
-		`action in [ES::Action::"run"]`:                                                                  false,
-		`[` + packageOne + `, ` + packageTwo + `].contains(resource)`:                                    true,
-		`["one", "three"].contains(resource.publisher)`:                                                  false,
-		`[1, 2].containsAll([2]) && [1, 2].containsAny([2, 3]) && [principal] == [principal]`:            true,
-		`context.cpu + 1 == 101 && context.cpu - 1 == 99 && context.cpu * 2 == 200`:                      true,
-		`-context.cpu == -100 && context.memory_mb >= 256`:                                               true,
-		`(if context.cpu > 1000 then ` + packageElse + ` else ` + packageTwo + `) == resource`:           true,
-		`if context.cpu > 1000 then false else true`:                                                     true,
-		`decimal("1.0").lessThan(decimal("2.0"))`:                                                        true,
+		`context has timeout_seconds && context.timeout_seconds <= 600`:                                      true,
+		`context has timeout_seconds && context.timeout_seconds < 600`:                                       false,
+		`context has target_path && context.target_path like "/work*"`:                                       true,
+		`!(context has timeout_seconds) || context has timeout_seconds && context.timeout_seconds > 600`:     false,
+		`resource has publisher && resource.publisher != ` + callerAlice:                                     true,
+		`context has package && context.package.publisher == ` + callerAlice:                                 true,
+		`context has package && context.package has publisher && context.package.publisher == ` + callerElse: false,
+		`resource.publisher == principal`:                                                                    false,
+		`resource.publisher != principal`:                                                                    true,
+		`context has package && context.package.publisher == principal`:                                      true,
+		`context has package && resource.publisher == context.package.publisher`:                             false,
+		`resource.publisher in [` + callerElse + `]`:                                                         true,
+		`resource.publisher in [` + callerAlice + `]`:                                                        false,
+		`resource.publisher in [principal, ` + callerElse + `] && resource.publisher is ES::Caller`:          true,
+		`resource == ` + packageTwo + ` && resource != ` + packageElse:                                       true,
+		`context has package && context.package != resource && context.package is ES::Package`:               true,
+		`principal is ES::Caller && resource is ES::Package && action is ES::Action`:                         true,
+		`principal is ES::Caller in [` + callerAlice + `]`:                                                   true,
+		`principal is ES::Caller in [` + callerElse + `]`:                                                    false,
+		`principal in [` + callerElse + `, ` + callerAlice + `]`:                                             true,
+		`principal in [` + callerElse + `]`:                                                                  false,
+		`action == ES::Action::"mount"`:                                                                      true,
+		`action in [ES::Action::"run"]`:                                                                      false,
+		`[` + packageOne + `, ` + packageTwo + `].contains(resource)`:                                        true,
+		`["source-tree", "other"].contains(resource.artifact_type)`:                                          true,
+		`[` + callerAlice + `, principal].contains(resource.publisher)`:                                      false,
+		`[1, 2].containsAll([2]) && [1, 2].containsAny([2, 3]) && [principal] == [principal]`:                true,
+		`context.cpu_mhz + 1 == 101 && context.cpu_mhz - 1 == 99 && context.cpu_mhz * 2 == 200`:              true,
+		`-context.cpu_mhz == -100 && context.memory_mb >= 256`:                                               true,
+		`(if context.cpu_mhz > 1000 then ` + packageElse + ` else ` + packageTwo + `) == resource`:           true,
+		`if context.cpu_mhz > 1000 then false else true`:                                                     true,
+		`decimal("1.0").lessThan(decimal("2.0"))`:                                                            true,
 		`false`: false,
 	} {
 		rules, err := LoadRules(ruleFor("when { "+condition+" }", "run", "mount"))
@@ -336,8 +352,8 @@ func TestTheFactsAreWhatCheckNamesReliesOn(t *testing.T) {
 	for name, fact := range kinds {
 		switch fact.(type) {
 		case resolved.EntityType:
-			if name != "package" {
-				t.Errorf("%s is an entity, and isPackageOfTheRequest does not know it", name)
+			if typed := types.EntityType(fact.(resolved.EntityType)); typed != callerType && (typed != packageType || name != "package") {
+				t.Errorf("%s is a %s, and checkNames does not know it", name, typed)
 			}
 		case resolved.StringType, resolved.LongType:
 		default:
