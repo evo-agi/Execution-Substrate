@@ -413,12 +413,12 @@ func TestLockAndReleaseRulesNomadSetupRefusesToRunWithoutRoot(t *testing.T) {
 		LockAndReleaseRulesMkdir(t, bin, 0o755)
 		callLog := filepath.Join(workspace, "calls.log")
 		aclDir := filepath.Join(workspace, "acl")
-		LockAndReleaseRulesMkdir(t, aclDir, 0o755)
 		successStub := `#!/bin/sh
 printf '\037' >> "$ROOT_TEST_LOG"
 exit 0
 `
 		idStub := `#!/bin/sh
+printf '\037' >> "$ROOT_TEST_LOG"
 printf '0\n'
 exit 0
 `
@@ -504,8 +504,8 @@ func TestLockAndReleaseRulesNomadSetupRefusesInvalidDirectoryBeforeAnyCall(t *te
 		{"relative path", "relative/acl"},
 		{"root directory", "/"},
 		{"space in path", "/tmp/acl with space"},
-		{"tab in path", "/tmp/acl\twith tab"},
-		{"newline in path", "/tmp/acl\nwith newline"},
+		{"tab in path", "/tmp/acl\twithtab"},
+		{"newline in path", "/tmp/acl\nwithnewline"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -566,7 +566,7 @@ func TestLockAndReleaseRulesNomadSetupRefusesMissingUsersBeforeAnyCall(t *testin
 	}
 }
 
-// Check, rotate and placement pass the whole argument list in order, resolve owners, encrypt nothing and do not call install for check or placement.
+// Check, rotate and placement pass the whole argument list in order, resolve owners and do not call install for check or placement.
 func TestLockAndReleaseRulesNomadSetupActionsPassExactToolArguments(t *testing.T) {
 	const (
 		addr          = "https://nomad-rules.test:4647"
@@ -624,8 +624,8 @@ func TestLockAndReleaseRulesNomadSetupActionsPassExactToolArguments(t *testing.T
 					t.Fatalf("%s did not print next steps: %q", action, result.Stdout)
 				}
 				for _, want := range []string{
-					filepath.Join(aclDir, "es-token"),
-					filepath.Join(aclDir, "observer-token"),
+					"nomad.token_file to " + filepath.Join(aclDir, "es-token"),
+					"NOMAD_TOKEN_FILE=" + filepath.Join(aclDir, "observer-token"),
 					ca,
 					"placement",
 				} {
@@ -671,8 +671,8 @@ func TestLockAndReleaseRulesNomadSetupUsesDocumentedDefaults(t *testing.T) {
 		LockAndReleaseRulesRequireCalls(t, LockAndReleaseRulesReadCalls(t, setup.InstallLog), nil, "install calls")
 		for _, want := range []string{
 			"next:",
-			filepath.Join(aclDir, "es-token"),
-			filepath.Join(aclDir, "observer-token"),
+			"nomad.token_file to " + filepath.Join(aclDir, "es-token"),
+			"NOMAD_TOKEN_FILE=" + filepath.Join(aclDir, "observer-token"),
 			"/etc/nomad.d/tls/ca.pem",
 			"placement",
 		} {
@@ -1224,18 +1224,36 @@ func TestLockAndReleaseRulesPackageExampleArchiveWritesDeterministicEntry(t *tes
 	if secondRaw := LockAndReleaseRulesReadFile(t, secondOutput); !bytes.Equal(raw, secondRaw) {
 		t.Fatalf("archives over equal files differ between runs")
 	}
+	for _, mode := range []os.FileMode{0o755, 0o604} {
+		t.Run("permission bits are the source's "+mode.String(), func(t *testing.T) {
+			modeSource := filepath.Join(t.TempDir(), "source")
+			LockAndReleaseRulesWriteFile(t, modeSource, []byte("mode\n"), 0o600)
+			if err := os.Chmod(modeSource, mode); err != nil {
+				t.Fatal(err)
+			}
+			modeOutput := filepath.Join(t.TempDir(), "out.tar.gz")
+			packed := LockAndReleaseRulesPackageArchive(t, modeSource, modeOutput, "entrypoint")
+			if packed.ExitCode != 0 || packed.Stderr != "" {
+				t.Fatalf("package archive: exit=%d stderr=%q stdout=%q", packed.ExitCode, packed.Stderr, packed.Stdout)
+			}
+			modeHeader, _ := LockAndReleaseRulesReadArchiveEntry(t, modeOutput)
+			if modeHeader.Mode != int64(mode) {
+				t.Fatalf("archive mode = %#o, want %#o", modeHeader.Mode, int64(mode))
+			}
+		})
+	}
 	t.Run("special permission bits are not stored", func(t *testing.T) {
 		specialSource := filepath.Join(t.TempDir(), "source")
 		LockAndReleaseRulesWriteFile(t, specialSource, []byte("mode\n"), 0o600)
-		if err := os.Chmod(specialSource, 0o640|os.ModeSticky); err != nil {
+		if err := os.Chmod(specialSource, 0o640|os.ModeSetuid|os.ModeSetgid|os.ModeSticky); err != nil {
 			t.Fatal(err)
 		}
 		info, err := os.Stat(specialSource)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode()&os.ModeSticky == 0 {
-			t.Skip("file system does not preserve the sticky bit on files")
+		if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != os.ModeSetuid|os.ModeSetgid|os.ModeSticky {
+			t.Skip("file system does not preserve the special bits on files")
 		}
 		specialOutput := filepath.Join(t.TempDir(), "out.tar.gz")
 		special := LockAndReleaseRulesPackageArchive(t, specialSource, specialOutput, "entrypoint")
@@ -1484,6 +1502,18 @@ func TestLockAndReleaseRulesCanonicalizeJSONProducesCanonicalText(t *testing.T) 
 				t.Fatalf("canonicalize stdin: exit=%d stdout=%q stderr=%q, want %q", fromStdin.ExitCode, fromStdin.Stdout, fromStdin.Stderr, test.want)
 			}
 		})
+	}
+}
+
+// A file is read and the text is written as UTF-8 also where Python's own default is another encoding.
+func TestLockAndReleaseRulesCanonicalizeJSONIgnoresTheDefaultEncoding(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "input.json")
+	LockAndReleaseRulesWriteFile(t, file, []byte(`{"π":"βéta"}`), 0o600)
+	script := LockAndReleaseRulesScript(t, "canonicalize_json.py")
+	result := LockAndReleaseRulesRun(t, LockAndReleaseRulesPythonPath(t),
+		[]string{"-I", "-X", "utf8=0", script, "canonicalize", file}, "", auditControlledScriptEnv(t), "")
+	if result.ExitCode != 0 || result.Stderr != "" || result.Stdout != "{\"π\":\"βéta\"}\n" {
+		t.Fatalf("canonicalize without UTF-8 mode: exit=%d stdout=%q stderr=%q", result.ExitCode, result.Stdout, result.Stderr)
 	}
 }
 
