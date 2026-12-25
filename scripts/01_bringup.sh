@@ -248,6 +248,7 @@ stop_managed_service() {
   local pid_file
   local pid
   local waited=0
+  local wait_seconds=10
   local container_name=""
 
   pid_file="$(pid_file_for "${service}")"
@@ -255,13 +256,24 @@ stop_managed_service() {
   if managed_service_uses_container "${service}" && declare -f control_plane_container_name >/dev/null 2>&1; then
     container_name="$(control_plane_container_name "${service}")"
   fi
+  if [[ "${service}" == "ars" ]]; then
+    wait_seconds=60
+  fi
   if ! pid_is_running "${pid}"; then
     if [[ -n "${container_name}" ]]; then
       # The launcher is gone but its container may still run. docker stop lets
       # the service end by itself, as the signal below does through a launcher
       # that still runs: an ARS killed while it syncs its storage leaves the
       # next one with its writes stopped until the host reboots.
-      docker stop "${container_name}" >/dev/null 2>&1 || true
+      if [[ "${service}" == "ars" ]]; then
+        # ARS makes four syncs when it starts and an orderly stop waits for the
+        # one under way, so on a slow disk they can take longer than the 10 s
+        # docker stop waits by default; docker stop returns as soon as the
+        # container has ended.
+        docker stop -t 60 "${container_name}" >/dev/null 2>&1 || true
+      else
+        docker stop "${container_name}" >/dev/null 2>&1 || true
+      fi
       docker rm -f "${container_name}" >/dev/null 2>&1 || true
     fi
     rm -f "${pid_file}"
@@ -273,7 +285,7 @@ stop_managed_service() {
     pkill -TERM -P "${pid}" >/dev/null 2>&1 || true
   fi
   kill "${pid}" >/dev/null 2>&1 || true
-  while pid_is_running "${pid}" && (( waited < 10 )); do
+  while pid_is_running "${pid}" && (( waited < wait_seconds )); do
     sleep 1
     waited=$((waited + 1))
   done

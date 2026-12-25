@@ -1802,6 +1802,246 @@ exec "$ROOT_REAL_DOCKER" "$@"
 	}
 }
 
+// TestBringupDownStopsARSWithSixtySecondTimeout pins that
+// scripts/01_bringup.sh down gives ARS's container 60 s to end by itself,
+// because ARS makes four syncs when it starts and an orderly stop waits for
+// the one under way, while the other services keep docker stop's default 10 s.
+func TestBringupDownStopsARSWithSixtySecondTimeout(t *testing.T) {
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(workspace, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	events := filepath.Join(workspace, "events")
+	fakeDocker := `#!/bin/sh
+printf 'docker' >> "$DOCKER_EVENTS"
+for arg in "$@"; do
+  printf ' %s' "$arg" >> "$DOCKER_EVENTS"
+done
+printf '\n' >> "$DOCKER_EVENTS"
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fakeDocker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bringupDir := filepath.Join(workspace, "bringup")
+	command := exec.Command("/bin/bash", filepath.Join(executionPlatformRepoRoot(t), "scripts", "01_bringup.sh"), "down")
+	command.Dir = workspace
+	command.Env = auditControlledScriptEnv(t,
+		"PATH="+bin+string(os.PathListSeparator)+auditSafeScriptPath(t),
+		"DOCKER_EVENTS="+events,
+		"BRINGUP_DIR="+bringupDir,
+	)
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != "bring-up processes stopped\n" {
+		t.Fatalf("bring-up down: err=%v output=%q, want success with its stopped line", err, output)
+	}
+	eventBytes, err := os.ReadFile(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want strings.Builder
+	for _, service := range []struct {
+		name    string
+		timeout string
+	}{
+		{"es", ""},
+		{"ags", ""},
+		{"egs", ""},
+		{"ars", "-t 60 "},
+	} {
+		container := testControlPlaneContainerName(bringupDir, service.name)
+		want.WriteString("docker stop " + service.timeout + container + "\n")
+		want.WriteString("docker rm -f " + container + "\n")
+	}
+	if string(eventBytes) != want.String() {
+		t.Fatalf("bring-up down docker calls = %q, want %q", eventBytes, want.String())
+	}
+}
+
+// TestBringupStopManagedServiceWaitsForARS pins how stop_managed_service in
+// scripts/01_bringup.sh waits for a launcher that still runs: an ARS that
+// ends after 15 seconds is not killed, while another service keeps ten
+// seconds and is killed after them. A stand-in sleep shortens the seconds.
+func TestBringupStopManagedServiceWaitsForARS(t *testing.T) {
+	repo := executionPlatformRepoRoot(t)
+	realSleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		service    string
+		wantEnded  bool
+		wantSleeps int
+		wantKilled bool
+	}{
+		{name: "ARS ends after 15 seconds and is not killed", service: "ars", wantEnded: true, wantSleeps: 15},
+		{name: "EGS is killed after 10 seconds as before", service: "egs", wantEnded: false, wantSleeps: 10, wantKilled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := filepath.Join(workspace, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			events := filepath.Join(workspace, "docker-events")
+			sleepCount := filepath.Join(workspace, "sleep-count")
+			started := filepath.Join(workspace, "started")
+			ended := filepath.Join(workspace, "ended")
+			launcherScript := filepath.Join(workspace, "launcher.sh")
+			launcherBody := `#!/bin/bash
+trap 'term_seen=1' TERM
+trap 'finish_seen=1' USR1
+: > "$L_STARTED"
+while [[ -z "${term_seen:-}" || -z "${finish_seen:-}" ]]; do
+  "$L_REAL_SLEEP" 0.02
+done
+: > "$L_ENDED"
+exit 0
+`
+			if err := os.WriteFile(launcherScript, []byte(launcherBody), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			launcher := exec.Command("/bin/bash", launcherScript)
+			launcher.Env = auditControlledScriptEnv(t,
+				"L_STARTED="+started,
+				"L_ENDED="+ended,
+				"L_REAL_SLEEP="+realSleep,
+			)
+			var launcherOutput bytes.Buffer
+			launcher.Stdout, launcher.Stderr = &launcherOutput, &launcherOutput
+			if err := launcher.Start(); err != nil {
+				t.Fatal(err)
+			}
+			launcherFinished := make(chan struct{})
+			var launcherErr error
+			go func() {
+				launcherErr = launcher.Wait()
+				close(launcherFinished)
+			}()
+			t.Cleanup(func() {
+				_ = launcher.Process.Kill()
+				select {
+				case <-launcherFinished:
+				case <-time.After(60 * time.Second):
+				}
+			})
+			for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+				select {
+				case <-launcherFinished:
+					t.Fatalf("the launcher ended before it started: %s", launcherOutput.String())
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the launcher did not start within 60 s")
+				}
+			}
+			sleepBody := `#!/bin/sh
+count=0
+if [ -f "$L_SLEEP_COUNT" ]; then
+  count=$(cat "$L_SLEEP_COUNT")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$L_SLEEP_COUNT"
+if [ "$count" -eq "$L_FINISH_AFTER" ]; then
+  kill -USR1 "$L_LAUNCHER_PID"
+  while kill -0 "$L_LAUNCHER_PID" 2>/dev/null; do
+    "$L_REAL_SLEEP" 0.01
+  done
+fi
+exit 0
+`
+			dockerBody := `#!/bin/sh
+printf 'docker %s\n' "$*" >> "$L_DOCKER_EVENTS"
+exit 0
+`
+			for name, body := range map[string]string{"sleep": sleepBody, "docker": dockerBody} {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bringupDir := filepath.Join(workspace, "bringup")
+			pidsDir := filepath.Join(bringupDir, "pids")
+			if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pid := strconv.Itoa(launcher.Process.Pid)
+			pidFile := filepath.Join(pidsDir, test.service+".pid")
+			if err := os.WriteFile(pidFile, []byte(pid+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			command := exec.CommandContext(ctx, "/bin/bash", filepath.Join(repo, "scripts", "01_bringup.sh"), "down")
+			command.Dir = workspace
+			command.Env = auditControlledScriptEnv(t,
+				"PATH="+bin+string(os.PathListSeparator)+auditSafeScriptPath(t),
+				"BRINGUP_DIR="+bringupDir,
+				"L_DOCKER_EVENTS="+events,
+				"L_SLEEP_COUNT="+sleepCount,
+				"L_LAUNCHER_PID="+pid,
+				"L_FINISH_AFTER=15",
+				"L_REAL_SLEEP="+realSleep,
+			)
+			var stdout, stderr bytes.Buffer
+			command.Stdout, command.Stderr = &stdout, &stderr
+			err = command.Run()
+			if ctx.Err() != nil {
+				t.Fatalf("bring-up down did not end within two minutes: %v stdout=%q stderr=%q", ctx.Err(), stdout.String(), stderr.String())
+			}
+			wantOutput := fmt.Sprintf("==> stopping %s (pid %s)\nbring-up processes stopped\n", test.service, pid)
+			if err != nil || stdout.String() != wantOutput || stderr.String() != "" {
+				t.Fatalf("bring-up down: err=%v stdout=%q stderr=%q, want stdout %q and no stderr", err, stdout.String(), stderr.String(), wantOutput)
+			}
+			select {
+			case <-launcherFinished:
+			case <-time.After(60 * time.Second):
+				t.Fatal("the launcher did not end within 60 s")
+			}
+			if test.wantKilled {
+				waitStatus, ok := launcher.ProcessState.Sys().(syscall.WaitStatus)
+				if !ok || !waitStatus.Signaled() || waitStatus.Signal() != syscall.SIGKILL {
+					t.Fatalf("the launcher ended with %v (err=%v), want SIGKILL", launcher.ProcessState, launcherErr)
+				}
+			} else if launcherErr != nil {
+				t.Fatalf("the launcher did not end in order: %v: %s", launcherErr, launcherOutput.String())
+			}
+			_, endedErr := os.Stat(ended)
+			if test.wantEnded {
+				if endedErr != nil {
+					t.Fatalf("the launcher did not end by itself: %v", endedErr)
+				}
+			} else if !os.IsNotExist(endedErr) {
+				t.Fatalf("the killed launcher wrote its ended mark: %v", endedErr)
+			}
+			sleepData, err := os.ReadFile(sleepCount)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotSleeps, err := strconv.Atoi(strings.TrimSpace(string(sleepData)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotSleeps != test.wantSleeps {
+				t.Fatalf("the stop waited %d sleep calls, want %d", gotSleeps, test.wantSleeps)
+			}
+			if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+				t.Fatalf("the stop left the pid file: %v", err)
+			}
+		})
+	}
+}
+
 // testBringupUp is a workspace for running 01_bringup.sh up with the
 // prepare-only profile: the configs and files up reads, a bin directory for
 // fakes that comes first on PATH, an events file the fakes append to, and the
