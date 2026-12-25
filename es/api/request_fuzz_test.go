@@ -131,7 +131,8 @@ func requestFuzzWriteStats(total *atomic.Uint64, acceptedBody *atomic.Uint64, ac
 func requestFuzzSeeds() []requestFuzzSeed {
 	validBody := []byte(`{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:` +
 		strings.Repeat("a", 64) + `","derivation_spec_digest":"sha256:` + strings.Repeat("b", 64) +
-		`","output_id":"runtime","argv":["/bin/true"],"env":{"K":"V"},"annotations":{"a":"b"}},"mode":"async","timeout_seconds":30}`)
+		`","output_id":"runtime","argv":["/bin/true"],"env":{"K":"V"},"mounts":[{"source":{"artifact_digest":"sha256:` +
+		strings.Repeat("c", 64) + `"},"target_path":"/execution/mounts/data","read_only":true}],"annotations":{"a":"b"}},"mode":"async","timeout_seconds":30}`)
 	emptyContainers := []byte(`{"schema_version":"v1","invocation":{"schema_version":"v1","argv":[],"env":{},"mounts":[],"annotations":{}}}`)
 	longBody := append([]byte(`{"schema_version":"v1","invocation":{"schema_version":"v1"},`),
 		bytes.Repeat([]byte{' '}, int(admission.MaxRunRequestBytes))...)
@@ -270,6 +271,18 @@ func FuzzExecutionRequestReader(f *testing.F) {
 			if baseRecorder.Code != http.StatusOK || prepareCalls != 1 || baseRecorder.Body.String() != requestFuzzAcceptedPrepareBody {
 				t.Fatalf("written body %q for accepted body %q answered %d %q with %d prepare calls",
 					encoded, body, baseRecorder.Code, baseRecorder.Body.String(), prepareCalls)
+			}
+			firstJSON, err := json.Marshal(firstRequest)
+			if err != nil {
+				t.Fatalf("accepted request %q could not be compared as JSON: %v", body, err)
+			}
+			secondJSON, err := json.Marshal(captured)
+			if err != nil {
+				t.Fatalf("second request of accepted body %q could not be compared as JSON: %v", body, err)
+			}
+			if !bytes.Equal(firstJSON, secondJSON) {
+				t.Fatalf("written body %q for accepted body %q decoded to %q, want the first request %q",
+					encoded, body, secondJSON, firstJSON)
 			}
 			expectRefusedBody(requestFuzzUnknownBody(encoded))
 			if nested, ok := requestFuzzNestedUnknownBody(encoded); ok {

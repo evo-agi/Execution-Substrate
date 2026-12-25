@@ -373,6 +373,132 @@ func TestOperationalRetentionRulesKeyUsabilityClassification(t *testing.T) {
 	})
 }
 
+func TestOperationalRetentionRulesKeyUsabilitySqlConditions(t *testing.T) {
+	ctx := context.Background()
+	keys := fixtureReplayKeys(t, 241)
+	otherFingerprint := keys.bindingFP
+	otherFingerprint[0] ^= 1
+	type keyRow struct {
+		id          string
+		purpose     int
+		fingerprint [32]byte
+		state       int
+	}
+	insertKey := func(t *testing.T, db *sql.DB, row keyRow) {
+		t.Helper()
+		if _, err := db.Exec("INSERT INTO reliable_submit_key_registry VALUES (?,?,?,1)",
+			row.id, row.purpose, row.fingerprint[:]); err != nil {
+			t.Fatalf("insert key %s: %v", row.id, err)
+		}
+		if row.state == 1 {
+			return
+		}
+		if _, err := db.Exec("UPDATE reliable_submit_key_registry SET state=? WHERE key_id=? COLLATE BINARY",
+			row.state, row.id); err != nil {
+			t.Fatalf("set key %s state %d: %v", row.id, row.state, err)
+		}
+	}
+	validBinding := keyRow{id: keys.bindingID, purpose: 1, fingerprint: keys.bindingFP, state: 1}
+	validEnvelope := keyRow{id: keys.envelopeID, purpose: 2, fingerprint: keys.envelopeFP, state: 1}
+	cases := []struct {
+		name            string
+		binding         keyRow
+		envelope        keyRow
+		wantUnavailable bool
+	}{
+		{
+			name:            "active keys are usable",
+			binding:         validBinding,
+			envelope:        validEnvelope,
+			wantUnavailable: true,
+		},
+		{
+			name:            "retired keys are usable",
+			binding:         keyRow{id: keys.bindingID, purpose: 1, fingerprint: keys.bindingFP, state: 2},
+			envelope:        keyRow{id: keys.envelopeID, purpose: 2, fingerprint: keys.envelopeFP, state: 2},
+			wantUnavailable: true,
+		},
+		{
+			name:            "binding key id differs",
+			binding:         keyRow{id: "Other-" + keys.bindingID, purpose: 1, fingerprint: keys.bindingFP, state: 1},
+			envelope:        validEnvelope,
+			wantUnavailable: false,
+		},
+		{
+			name:            "binding purpose differs",
+			binding:         keyRow{id: keys.bindingID, purpose: 2, fingerprint: keys.bindingFP, state: 1},
+			envelope:        validEnvelope,
+			wantUnavailable: false,
+		},
+		{
+			name:            "binding fingerprint differs",
+			binding:         keyRow{id: keys.bindingID, purpose: 1, fingerprint: otherFingerprint, state: 1},
+			envelope:        validEnvelope,
+			wantUnavailable: false,
+		},
+		{
+			name:            "binding state revoked",
+			binding:         keyRow{id: keys.bindingID, purpose: 1, fingerprint: keys.bindingFP, state: 3},
+			envelope:        validEnvelope,
+			wantUnavailable: false,
+		},
+		{
+			name:            "envelope key id differs",
+			binding:         validBinding,
+			envelope:        keyRow{id: "Other-" + keys.envelopeID, purpose: 2, fingerprint: keys.envelopeFP, state: 1},
+			wantUnavailable: false,
+		},
+		{
+			name:            "envelope purpose differs",
+			binding:         validBinding,
+			envelope:        keyRow{id: keys.envelopeID, purpose: 1, fingerprint: keys.envelopeFP, state: 1},
+			wantUnavailable: false,
+		},
+		{
+			name:            "envelope fingerprint differs",
+			binding:         validBinding,
+			envelope:        keyRow{id: keys.envelopeID, purpose: 2, fingerprint: otherFingerprint, state: 1},
+			wantUnavailable: false,
+		},
+		{
+			name:            "envelope state revoked",
+			binding:         validBinding,
+			envelope:        keyRow{id: keys.envelopeID, purpose: 2, fingerprint: keys.envelopeFP, state: 3},
+			wantUnavailable: false,
+		},
+	}
+	for index, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := sqliteTestPath(t, "state", fmt.Sprintf("expiry-keys-sql-%d.sqlite3", index))
+			store := mustOpenSQLiteClaimStore(t, path)
+			t.Cleanup(func() {
+				if err := store.close(); err != nil {
+					t.Error(err)
+				}
+			})
+			insertKey(t, store.db, tc.binding)
+			insertKey(t, store.db, tc.envelope)
+			store.a1ReadBeginAttempt = func(context.Context, *sql.Conn) error {
+				return errors.New("injected key read failure")
+			}
+			usable, err := store.operationalExpiryKeysUsable(ctx, keys)
+			t.Logf("expiry key usability sql: usable=%t err=%v", usable, err)
+			if usable {
+				t.Fatalf("key usability accepted keys %+v and %+v", tc.binding, tc.envelope)
+			}
+			if tc.wantUnavailable {
+				if !errors.Is(err, errClaimStoreUnavailable) {
+					t.Fatalf("usable keys fallback error = %v, want %v", err, errClaimStoreUnavailable)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("refused keys fallback error = %v, want nil", err)
+			}
+		})
+	}
+}
+
 func TestOperationalRetentionRulesCandidateKeyIDIsCaseSensitive(t *testing.T) {
 	ctx := context.Background()
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
@@ -689,6 +815,15 @@ func TestOperationalRetentionRulesSlotRequiresExactCallerAndKey(t *testing.T) {
 	}
 	if got := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5"); got != 2 {
 		t.Fatalf("claims after same-key other-caller establishment = %d, want 2", got)
+	}
+	otherKey := f.base
+	otherKey.claim = mustPrivateClaimID(t, f.base.claim.caller,
+		mustPrivateSubmitKeyRef(t, bytes.Repeat([]byte{223}, 32)))
+	if f.establish(otherKey) != OperationalApplied {
+		t.Fatal("another submit key under the same caller was refused")
+	}
+	if got := f.count("SELECT count(*) FROM reliable_submit_claims WHERE codec_version=5"); got != 3 {
+		t.Fatalf("claims after same-caller other-key establishment = %d, want 3", got)
 	}
 }
 

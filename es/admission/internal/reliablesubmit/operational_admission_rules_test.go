@@ -87,6 +87,20 @@ func TestOperationalAdmissionRulesTokenIdentityAndStorage(t *testing.T) {
 	if !token.Valid() {
 		t.Fatal("a complete token was not valid")
 	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*OperationalAdmissionToken)
+	}{
+		{"zero epoch", func(token *OperationalAdmissionToken) { token.epoch = 0 }},
+		{"zero generation", func(token *OperationalAdmissionToken) { token.generation = 0 }},
+	} {
+		invalid := token
+		test.mutate(&invalid)
+		t.Logf("%s token valid=%t", test.name, invalid.Valid())
+		if invalid.Valid() {
+			t.Fatalf("%s token was valid", test.name)
+		}
+	}
 	if !token.Names(installation, 3, digest) {
 		t.Fatal("a token did not name its own installation, epoch and digest")
 	}

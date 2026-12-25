@@ -669,7 +669,6 @@ func FuzzStoredReplayCustodyFormat(f *testing.F) {
 				if encodeErr != nil {
 					t.Fatalf("encodeHeader refused derived inputs: %v", encodeErr)
 				}
-				acceptedHere = true
 				parsed, parsedHeader, parseErr := format.parseHeader(header)
 				if parseErr != nil || !bytes.Equal(parsedHeader, header) {
 					t.Fatalf("written header was not accepted: %v", parseErr)

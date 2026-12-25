@@ -710,40 +710,86 @@ func TestOwnershipNormalizationMarkerIsBoundedBySize(t *testing.T) {
 
 func TestOwnershipNormalizationMarkerOwnedByAnotherUserOrGroupFailsClosed(t *testing.T) {
 	const runID = "run-0123456789abcdef"
-	platformDir := filepath.Join(t.TempDir(), "run", "platform")
-	mkdirWithMode(t, platformDir, 0o700)
-	writeOwnershipNormalizationMarker(t, platformDir, validOwnershipNormalizationMarker(runID), 0o600)
-	markerPath := filepath.Join(platformDir, ownershipNormalizationMarkerName)
-	uid, gid := os.Getuid(), os.Getgid()
-	if os.Geteuid() == 0 {
-		if err := os.Chown(markerPath, uid+1, gid+1); err != nil {
-			t.Fatalf("give marker another owner as root: %v", err)
-		}
-	} else {
-		foreignGID := -1
-		groups, err := os.Getgroups()
+	prepare := func(t *testing.T) (string, string) {
+		t.Helper()
+		platformDir := filepath.Join(t.TempDir(), "run", "platform")
+		mkdirWithMode(t, platformDir, 0o700)
+		writeOwnershipNormalizationMarker(t, platformDir, validOwnershipNormalizationMarker(runID), 0o600)
+		return platformDir, filepath.Join(platformDir, ownershipNormalizationMarkerName)
+	}
+	refused := func(t *testing.T, platformDir, label string) {
+		t.Helper()
+		info, err := os.Lstat(platformDir)
 		if err != nil {
-			t.Skipf("cannot read supplementary groups: %v", err)
+			t.Fatal(err)
 		}
-		for _, candidate := range groups {
-			if candidate != gid {
-				foreignGID = candidate
-				break
+		expectedUID, expectedGID, err := ownershipIDsFromInfo(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, ownershipNormalizationMarkerExpectations{
+			RunID: runID, ExpectedUID: &expectedUID, ExpectedGID: &expectedGID,
+		})
+		if err == nil || present {
+			t.Fatalf("marker with %s = %v, %v; want refusal", label, present, err)
+		}
+		t.Logf("marker with %s refusal: %v", label, err)
+		if err.Error() != "ownership-normalization marker has unexpected ownership" {
+			t.Fatalf("marker with %s refused for another reason: %v", label, err)
+		}
+	}
+	t.Run("owning user", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			rerunTestAsRootThroughSudo(t)
+			return
+		}
+		platformDir, markerPath := prepare(t)
+		info, err := os.Lstat(platformDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectedUID, _, err := ownershipIDsFromInfo(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(markerPath, expectedUID+1, -1); err != nil {
+			t.Fatalf("give marker another user as root: %v", err)
+		}
+		refused(t, platformDir, "another owning user")
+	})
+	t.Run("group", func(t *testing.T) {
+		platformDir, markerPath := prepare(t)
+		info, err := os.Lstat(platformDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, expectedGID, err := ownershipIDsFromInfo(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreignGID := -1
+		if os.Geteuid() == 0 {
+			foreignGID = expectedGID + 1
+		} else {
+			groups, err := os.Getgroups()
+			if err != nil {
+				t.Skipf("cannot read supplementary groups: %v", err)
+			}
+			for _, candidate := range groups {
+				if candidate != expectedGID {
+					foreignGID = candidate
+					break
+				}
 			}
 		}
 		if foreignGID < 0 {
-			t.Skip("needs root or a supplementary group to give the marker another owner")
+			t.Skip("needs root or a supplementary group to give the marker another group")
 		}
 		if err := os.Chown(markerPath, -1, foreignGID); err != nil {
-			t.Skipf("cannot give marker another group without root: %v", err)
+			t.Fatalf("give marker another group: %v", err)
 		}
-	}
-	expectedUID, expectedGID := uid, gid
-	if present, err := preflightOptionalOwnershipNormalizationMarker(platformDir, ownershipNormalizationMarkerExpectations{
-		RunID: runID, ExpectedUID: &expectedUID, ExpectedGID: &expectedGID,
-	}); err == nil || present {
-		t.Fatalf("marker owned by another user/group = %v, %v; want refusal", present, err)
-	}
+		refused(t, platformDir, "another group")
+	})
 }
 
 func terminalSuccessNomadClient(t *testing.T, jobID string) *nomadClient {

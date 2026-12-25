@@ -781,6 +781,97 @@ func TestReliableSubmitBindingRulesMountBudgetSharing(t *testing.T) {
 	}
 	reliableBindingMustBuild(t, shared, family, key)
 }
+
+func TestReliableSubmitBindingRulesMountCompressedLimits(t *testing.T) {
+	incompressible := func(size int) []byte {
+		body := make([]byte, size)
+		var input [8]byte
+		for offset, counter := 0, uint64(0); offset < size; counter++ {
+			binary.BigEndian.PutUint64(input[:], counter)
+			sum := sha256.Sum256(input[:])
+			offset += copy(body[offset:], sum[:])
+		}
+		return body
+	}
+	archiveFor := func(t *testing.T, bodySize int) ([]byte, validatedMountArchive) {
+		t.Helper()
+		archiveBytes := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{
+			name: "blob", body: incompressible(bodySize), typeflag: '0', mode: 0o644,
+		})
+		parsed, extractedBytes, _, err := validateRuntimeMountArchiveWithinBudgets(
+			archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, nil,
+		)
+		if err != nil {
+			t.Fatalf("parse compressed-limit mount archive: %v", err)
+		}
+		if extractedBytes != int64(bodySize) {
+			t.Fatalf("parsed mount body = %d, want %d", extractedBytes, bodySize)
+		}
+		return archiveBytes, parsed
+	}
+	attach := func(t *testing.T, resolved *resolvedExecution, archiveBytes []byte,
+		parsed validatedMountArchive, target string) {
+		t.Helper()
+		resolved.plan.mounts = append(resolved.plan.mounts, resolvedMountPlan{
+			artifactDigest: resolved.plan.artifactDigest, verifiedArtifactDigest: resolved.plan.artifactDigest,
+			payloadDigest: digestBytes(archiveBytes), targetPath: target, readOnly: true,
+		})
+		resolved.material.mounts = append(resolved.material.mounts, parsed)
+	}
+	t.Run("per-mount compressed bytes", func(t *testing.T) {
+		base, _, _, _, _ := reliableBindingResolvedFixture(t)
+		archiveBytes, parsed := archiveFor(t, int(maxRuntimeMountBytes))
+		if int64(len(archiveBytes)) <= maxRuntimeMountBytes {
+			t.Fatalf("incompressible archive of %d bytes does not exceed the per-mount limit %d",
+				len(archiveBytes), maxRuntimeMountBytes)
+		}
+		over := reliableBindingCloneResolved(base)
+		attach(t, &over, archiveBytes, parsed, "/execution/mounts/compressed-over")
+		if bindingMountsValid(over) {
+			t.Fatal("mount compressed bytes over the per-mount limit were accepted")
+		}
+		underBytes, underParsed := archiveFor(t, int(maxRuntimeMountBytes)-4096)
+		if int64(len(underBytes)) > maxRuntimeMountBytes {
+			t.Fatalf("fixture archive of %d bytes exceeds the per-mount limit %d",
+				len(underBytes), maxRuntimeMountBytes)
+		}
+		under := reliableBindingCloneResolved(base)
+		attach(t, &under, underBytes, underParsed, "/execution/mounts/compressed-under")
+		if !bindingMountsValid(under) {
+			t.Fatal("mount compressed bytes under the per-mount limit were refused")
+		}
+	})
+	t.Run("total compressed bytes", func(t *testing.T) {
+		base, _, _, _, _ := reliableBindingResolvedFixture(t)
+		bodySize := int(maxRuntimeMountTotalBytes / 8)
+		archiveBytes, parsed := archiveFor(t, bodySize)
+		if int64(len(archiveBytes)) > maxRuntimeMountBytes {
+			t.Fatalf("fixture archive of %d bytes exceeds the per-mount limit %d",
+				len(archiveBytes), maxRuntimeMountBytes)
+		}
+		total := int64(len(archiveBytes)) * 8
+		if total <= maxRuntimeMountTotalBytes {
+			t.Fatalf("fixture total compressed bytes %d does not exceed the total limit %d",
+				total, maxRuntimeMountTotalBytes)
+		}
+		build := func(count int) resolvedExecution {
+			resolved := reliableBindingCloneResolved(base)
+			for index := 0; index < count; index++ {
+				target := "/execution/mounts/compressed-" + string(rune('a'+index))
+				attach(t, &resolved, archiveBytes, parsed, target)
+			}
+			return resolved
+		}
+		if !bindingMountsValid(build(7)) {
+			t.Fatal("seven mounts under the total compressed limit were refused")
+		}
+		if bindingMountsValid(build(8)) {
+			t.Fatal("eight mounts over the total compressed limit were accepted")
+		}
+	})
+}
+
 func TestReliableSubmitBindingRulesDistinctEncodingSlots(t *testing.T) {
 	base, family, _, _, _ := reliableBindingResolvedFixture(t)
 	archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "file", body: []byte("x"), typeflag: '0', mode: 0o644})

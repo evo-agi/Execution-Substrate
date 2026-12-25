@@ -110,8 +110,27 @@ func TestStagingCustodyRulesTreeAndClaimRefuseEscapingRunID(t *testing.T) {
 	if err == nil {
 		t.Fatal("staging tree accepted a run id escaping the staging root")
 	}
+	t.Logf("staging tree escaping run id refusal: %v", err)
 	if err.Error() != "run id is not a safe staging name" {
 		t.Fatalf("staging tree refused escaping run id for another cause: %v", err)
+	}
+	owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
+	custody, claimErr := claimStagingCustody(stagingRoot, "../escape/new", owner)
+	if custody != nil {
+		_ = custody.close()
+	}
+	if claimErr == nil {
+		t.Fatal("staging claim accepted a run id escaping the staging root")
+	}
+	t.Logf("staging claim escaping run id refusal: %v", claimErr)
+	if claimErr.Error() != "run id is not a safe staging name" {
+		t.Fatalf("staging claim refused escaping run id for another cause: %v", claimErr)
+	}
+	if entries, readErr := os.ReadDir(stagingRoot); readErr != nil || len(entries) != 0 {
+		t.Fatalf("staging claim escaping run id changed the staging root: entries=%v err=%v", entries, readErr)
+	}
+	if _, statErr := os.Lstat(filepath.Join(workspace, "escape", "new")); !os.IsNotExist(statErr) {
+		t.Fatalf("staging claim escaping run id created the escaped path: %v", statErr)
 	}
 }
 
