@@ -78,9 +78,9 @@ These stay outside, because nothing could be read from the store without them:
 **A service signs a short statement, not a document.** The statement says what
 kind of document it is about and holds the document's SHA-256. So the message
 stays short however long the document is, and a store whose keys sign only short
-messages will do, such as AWS KMS with at most 4,096 bytes. The statements of
-AGS and EGS are defined in the change that moves their keys into the store.
-Until then both sign whole documents with the keys in their configuration files.
+messages will do, such as AWS KMS with at most 4,096 bytes. AGS and EGS sign
+the statements of the [contracts](contracts.md), section 3, "Signed
+statements", still with the keys in their configuration files.
 
 **Signatures are checked.** A service does not call `Sign` itself. It uses the
 interface's signer, which is made for one key name and one public key. The
@@ -226,10 +226,12 @@ operator are in the runbook
   is lost: the services then need new signing keys from a new `init`.
 - **No root token is kept.** `configure` has Vault make one from the unseal
   key. At its end it revokes that token, and at its start every other token
-  that Vault has stored.
+  that Vault has stored. When new ones have come since then, it says so and
+  fails.
 - **What the script does not know is a fault.** When Vault holds a login
   method, an engine, a role, a policy, a signing key or an audit log that the
-  script does not make, `configure` names it, leaves it alone and fails.
+  script does not make, `configure` names it, leaves it alone and fails. It
+  also fails when it cannot read one of Vault's lists to the end.
 - **Vault's own policies give nothing.** Vault makes `default` and
   `default-ceiling` itself, and no service has them. `configure` takes all
   rights from them, because a token that somebody left behind can have one, and
@@ -239,14 +241,20 @@ operator are in the runbook
   for that group. A service may run as root. `init` and `configure` refuse
   other users, and `check` names them.
 - **Vault runs as the script says.** The unit starts Vault with one
-  configuration file and no other argument. When Vault was started in another
-  way, or before its program, its unit or one of its files was changed, `check`
-  says so and `configure` restarts it.
+  configuration file and no other argument. When Vault was started before its
+  program, its unit file, a drop-in, its configuration or its certificate was
+  changed, `check` says so and `configure` restarts it. So they do when the
+  running Vault has another program, command or user, another limit for core
+  dumps or for swap space, or a variable for Vault, for Go or for the program
+  loader. Another kind of setting that Vault was started with, from a file that
+  is gone since, the script does not see. A restart takes it away. On a host
+  without cgroups of version 2, the script does not see the limit for swap
+  space either.
 - **Nothing else changes the unit.** Another drop-in for `vault.service` could
   open Vault to the network or start another program. `check` names it, and the
   other actions refuse before they ask for anything. A drop-in that says only
   which user Vault has is allowed. What the unit file itself says, which comes
-  with HashiCorp's package, is taken as it is.
+  with HashiCorp's package, is taken as it is, without its variables.
 - **Only root decides what Vault starts with.** The unit file, a drop-in that is
   allowed, and Vault's program must belong to root. Nobody else may be able to
   change one of them, put another in its place, or turn a link that leads to
@@ -269,7 +277,11 @@ operator are in the runbook
 - **Vault's data is only what Vault made.** Somebody who could write into the
   data folder may have left a link or a file there, which gives Vault other
   data at its next start. `check` names what does not belong to Vault's user,
-  and every link, and `configure` and `unseal` refuse.
+  every link, what others can write to, and a file that has another name too,
+  and `configure` and `unseal` refuse. The script sees only what is there now.
+  It does not see that somebody still has a file open from a time when others
+  could write to it, or what they wrote. After such a time Vault needs a new
+  copy of its data, as the runbook says, or `init` makes a new Vault.
 - **Only root changes the script's files.** `check` names one that somebody
   else can change, or that has an access control list, and `configure` gives it
   back its rights. A private key that somebody else could read is replaced.
@@ -303,15 +315,24 @@ operator are in the runbook
   configuration that is put back works again.
 - **A new signing key is one that the script made.** It makes none while Vault
   holds something that it does not know, such as a key under the next name.
-  First it notes the name in the settings, then it makes the key and names it
-  in the settings, and last it lets the service sign with it. When a run is cut
-  off, the next `configure` deletes a key that is only noted, and finishes one
-  that is named. Whoever has a token with all rights, or the unseal key, at that
-  moment can still put a key of their own in its place: see "After a stolen
-  unseal key".
+  First it notes the name in the settings, and then it makes the key. When
+  something that it does not know has come meanwhile, it fails, and the key
+  stays only noted. Otherwise it names the key in the settings, and last it
+  lets the service sign with it. The next `configure` finishes a key that is
+  named. It deletes one that is only noted, as long as the service's policy is
+  exactly the one for the other keys that the settings name. Whoever has a
+  token with all rights, or the unseal key, at that moment can still put a key
+  of their own in its place and take away what would show it: see "After a
+  stolen unseal key".
 - **Old settings take no key away.** When Vault lets a service sign with a key
   that its settings do not name, the settings are an old copy or those of
-  another Vault. `configure` says so and stops, and the service goes on signing.
+  another Vault, or somebody changed Vault. `configure` says so and stops, also
+  when Vault no longer has that key, and the service goes on signing. When
+  somebody has also changed the service's policy so that it does not name the
+  key, `configure` fails because it does not know the key, and the service may
+  sign only with the keys of the old settings then. The key stays, with one
+  exception: old settings that note this key as unfinished, and a policy that
+  is exactly the one for them, look like a run that was cut off.
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.

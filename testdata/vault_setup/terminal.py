@@ -91,14 +91,15 @@ def cut_off(module):
 
 
 def stranger(module):
-    """STRANGER=FUNCTION makes a policy in Vault when this function of the tool
-    is called, as somebody else with all rights could at that moment."""
-    name = os.environ.get("STRANGER")
+    """STRANGER=[FUNCTION, METHOD, PATH, BODY] sends this request to Vault when
+    this function of the tool is called with it, as somebody else with all
+    rights could at that moment."""
+    name, *request = json.loads(os.environ.get("STRANGER", "[null]"))
     if name:
         work = getattr(module, name)
 
         def with_stranger(vault, *arguments):
-            vault.call("PUT", "sys/policies/acl/stranger", {"policy": "# It gives nothing.\n"})
+            vault.call(*request)
             return work(vault, *arguments)
 
         setattr(module, name, with_stranger)

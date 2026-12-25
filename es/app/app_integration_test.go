@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -40,6 +39,7 @@ import (
 	"execution-substrate/es/controlstate"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -1385,7 +1385,7 @@ func signedArtifactEvidenceJSON(
 	if err != nil {
 		t.Fatalf("canonicalize artifact evidence: %v", err)
 	}
-	record.Seal = evidence.NewSeal(canonical, fixture.agsKeyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.agsPrivateKey, canonical)))
+	record.Seal = evidencetest.Seal(t, canonical, fixture.agsKeyID, fixture.agsPrivateKey)
 	return mustMarshalJSON(t, record)
 }
 
