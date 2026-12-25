@@ -1565,6 +1565,10 @@ def plan_summary():
     if account_status["classification"] == "blocker":
         blockers.append({"name": "service_account", "summary": account_status["summary"]})
 
+    for name, problem in (("service_dropin", dropin_problem(service_dropin_path)), ("bound_units", bound_units_problem())):
+        if problem:
+            blockers.append({"name": name, "summary": problem})
+
     config_access = {
         "classification": "blocker",
         "summary": vault_config_error,
@@ -1777,20 +1781,39 @@ def command_problem(proc):
     return proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
 
 
-def refuse_foreign_dropins(dropin_path):
-    # systemd runs what these files say as root. The folder is closed by now,
-    # and the drop-in itself gets its whole content from this helper.
-    folder, name = os.path.split(dropin_path)
-    for entry in [""] + sorted(os.listdir(folder)):
-        path = os.path.join(folder, entry) if entry else folder
-        info = os.stat(path) if path == folder else os.lstat(path)
-        open_to_others = not statmod.S_ISLNK(info.st_mode) and info.st_mode & 0o022
-        # Root in production; the test user in tests.
-        if entry != name and (info.st_uid != os.geteuid() or open_to_others):
-            raise RuntimeError(
-                f"{path} belongs to another account than root or others can write it, and systemd runs what it says; "
-                "read it, then remove it or take it over with chown root and chmod go-w, and run this tool again"
+def open_to_others(path):
+    # Root in production; the test user in tests.
+    info = os.lstat(path)
+    return statmod.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or bool(info.st_mode & 0o022)
+
+
+def dropin_problem(dropin_path):
+    # systemd runs what the files in this folder say as root, and this tool goes
+    # by its own one. While the folder and each entry in it are root's alone,
+    # nobody else can change them later in the run.
+    folder, own_name = os.path.split(dropin_path)
+    why = "is a link, belongs to another account than root, or can be written by others, and systemd runs what"
+    try:
+        if not os.path.lexists(folder):
+            return ""
+        if open_to_others(folder):
+            return (
+                f"{folder} {why} the files in it say as root; read them, then make it a folder of root's that only root "
+                "can write, and run this tool again"
             )
+        for name in sorted(os.listdir(folder)):
+            path = os.path.join(folder, name)
+            if open_to_others(path):
+                # Without its own drop-in, this tool could take a Vault that ran
+                # as vault for one that never did.
+                removal = "" if name == own_name else ", or remove it"
+                return (
+                    f"{path} {why} it says as root; read it, then replace it with a new file of root's that says only "
+                    f"what you want{removal}, and run this tool again"
+                )
+    except OSError as exc:
+        return f"cannot look through the systemd drop-in folder {folder}: {exc.strerror}"
+    return ""
 
 
 def sync_folder(folder):
@@ -1809,7 +1832,6 @@ def run_install_dropin(dropin_path, dropin):
     proc = run_command(["install", "-d", "-m", "0755", folder])
     if proc.returncode != 0:
         raise RuntimeError(f"cannot make {folder}: {command_problem(proc)}")
-    refuse_foreign_dropins(dropin_path)
     new_path = os.path.join(folder, f".{name}.{os.urandom(8).hex()}.tmp")
     try:
         with open(os.open(new_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as new_file:
@@ -1846,16 +1868,11 @@ def load_dropin(dropin_path):
 
 
 def read_dropin(dropin_path):
-    # None without a drop-in, and for one that somebody else could write: that
-    # one is never put back as root's.
+    # None without a drop-in.
     try:
-        with open(dropin_path, "rb") as dropin_file:
-            info = os.fstat(dropin_file.fileno())
-            if info.st_uid == os.geteuid() and not info.st_mode & 0o022:
-                return dropin_file.read()
+        return pathlib.Path(dropin_path).read_bytes()
     except FileNotFoundError:
-        pass
-    return None
+        return None
 
 
 def undo_dropin(dropin_path, old_dropin):
@@ -1889,17 +1906,29 @@ def signals_wait():
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
-def units_bound_to_vault():
-    # The running units that systemd stops with Vault and does not start again
-    # with it.
-    proc = run_command(["systemctl", "show", f"{SERVICE_NAME}.service", "--property=BoundBy", "--value"])
-    return [unit for unit in proc.stdout.split() if systemctl_state("is-active", unit)]
+def bound_units_problem():
+    # While Vault alone is stopped, systemd stops these units too, and each unit
+    # that needs one of them, and starts none of them again with Vault.
+    unit = f"{SERVICE_NAME}.service"
+    proc = run_command(["systemctl", "show", unit, "--property=BoundBy,PropagatesStopTo", "--value"])
+    if proc.returncode != 0:
+        return f"cannot ask systemd which units stop with {unit}: {command_problem(proc)}"
+    running = []
+    for bound in proc.stdout.split():
+        state = run_command(["systemctl", "show", bound, "--property=ActiveState", "--value"]).stdout.strip()
+        if state not in ("inactive", "failed"):
+            running.append(bound)
+    if not running:
+        return ""
+    return (
+        f"systemd stops these units with {unit} and does not start them again with it: {' '.join(running)}; "
+        f"stop them with: {shlex.join(['systemctl', 'stop', *running])}; run this tool again; "
+        "then start them and what stopped with them"
+    )
 
 
-def start_vault(mode, bound):
+def start_vault(mode):
     run_simple_command(["systemctl", mode, f"{SERVICE_NAME}.service"], f"cannot {mode} {SERVICE_NAME}.service")
-    if bound:
-        run_simple_command(["systemctl", "start", *bound], f"cannot start {' '.join(bound)} again")
 
 
 def switch_vault_account(preflight_summary, storage_path):
@@ -1923,15 +1952,20 @@ def switch_vault_account(preflight_summary, storage_path):
 
     old_dropin = read_dropin(dropin_path)
     with signals_wait():
-        bound = None
+        stopping = False
         try:
             run_install_dropin(dropin_path, SERVICE_DROPIN_TEXT.encode())
             load_dropin(dropin_path)
+            # systemd knows only now of what changed on disk since its last
+            # reload.
+            bound_problem = bound_units_problem()
+            if bound_problem:
+                raise RuntimeError(bound_problem)
             # Vault writes files as its old account until it ends, so they
             # change hands while it is stopped. A plain stop would stop every
             # unit that needs Vault; this one leaves them to the restart,
             # which restarts them.
-            bound = units_bound_to_vault()
+            stopping = True
             run_simple_command(
                 ["systemctl", "stop", "--job-mode=ignore-dependencies", f"{SERVICE_NAME}.service"],
                 f"cannot stop {SERVICE_NAME}.service",
@@ -1940,14 +1974,14 @@ def switch_vault_account(preflight_summary, storage_path):
                 change_paths(targets, account, keep_existing, apply)
         except Exception as exc:  # noqa: BLE001
             problem = f"{exc}{undo_dropin(dropin_path, old_dropin)}"
-            if bound is None:
+            if not stopping:
                 raise RuntimeError(f"{problem}; {SERVICE_NAME}.service was not restarted") from exc
             try:
-                start_vault("start", bound)
+                start_vault("start")
             except RuntimeError as start_exc:
                 raise RuntimeError(f"{problem}; {start_exc}") from exc
             raise RuntimeError(f"{problem}; {SERVICE_NAME}.service runs without the change") from exc
-        start_vault("restart", bound)
+        start_vault("restart")
 
 
 def probe_process_account():
@@ -2313,7 +2347,9 @@ try:
             else:
                 if (preflight_summary.get("schema_version") != SCHEMA_VERSION or (preflight_summary.get("mode") or {}).get("name") != "check_only" or (preflight_summary.get("mode") or {}).get("non_mutating") is not True or (preflight_summary.get("plan") or {}).get("apply_ready") is not True):
                     summary = build_blocked_apply_summary(
-                        preflight_summary, "existing preflight artifact did not prove apply readiness"
+                        preflight_summary,
+                        f"existing preflight artifact {PRECHECK_PATH} did not prove apply readiness; "
+                        "run check-only again and do what its blockers say",
                     )
                     exit_code = 1
         else:
@@ -2321,19 +2357,24 @@ try:
             write_json(PRECHECK_PATH, preflight_summary)
             if (preflight_summary.get("plan") or {}).get("apply_ready") is not True:
                 summary = build_blocked_apply_summary(
-                    preflight_summary, "preflight checks were rerun and are not ready for apply"
+                    preflight_summary,
+                    f"preflight checks were rerun and are not ready for apply; do what the blockers in {PRECHECK_PATH} say, "
+                    "then run check-only again",
                 )
                 exit_code = 1
 
         if not summary:
-            # Read again here, because the preflight artifact may be older than
-            # the config. The checks after the restart use this address.
+            # Looked at again here, because the preflight artifact may be older
+            # than the config, the drop-ins and the units. The checks after the
+            # restart use this address.
             config_path = ((preflight_summary.get("validation") or {}).get("config_access") or {}).get("path", "")
             vault_config, vault_health_problem = parse_vault_config(config_path)
             if vault_config is not None:
                 vault_health_url, vault_cacert, vault_health_problem = vault_health_target(vault_config)
-            if vault_health_problem:
-                summary = build_blocked_apply_summary(preflight_summary, f"{vault_health_problem}; nothing was changed")
+            service_dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path") or ""
+            problem = vault_health_problem or dropin_problem(service_dropin_path) or bound_units_problem()
+            if problem:
+                summary = build_blocked_apply_summary(preflight_summary, f"{problem}; nothing was changed")
                 exit_code = 1
 
         if not summary:

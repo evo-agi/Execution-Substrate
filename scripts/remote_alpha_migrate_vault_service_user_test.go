@@ -258,13 +258,16 @@ case "$1" in
     exit 0
     ;;
   is-active|is-enabled)
-    [ "$2" != "${REMOTE_ALPHA_TEST_STOPPED_UNIT:-}" ]
-    exit
+    exit 0
     ;;
   show)
     service_name="$2"
     if [ "$service_name" != "vault" ] && [ "$service_name" != "vault.service" ]; then
-      exit 1
+      # The name of another unit ends with its state.
+      [ "$3 $4" = "--property=ActiveState --value" ] || exit 1
+      name="${service_name%%.*}"
+      printf '%%s\n' "${name##*-}"
+      exit 0
     fi
     asked=""
     value_only=false
@@ -288,6 +291,10 @@ case "$1" in
         umask="0027"
       fi
     fi
+    bound_by="${REMOTE_ALPHA_TEST_VAULT_BOUND_BY:-}"
+    if grep -qs daemon-reload "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}"; then
+      bound_by="${bound_by}${REMOTE_ALPHA_TEST_VAULT_BOUND_BY_AFTER_RELOAD:-}"
+    fi
     # Like systemd, it shows nothing that it is not asked for.
     while IFS= read -r line; do
       case "$asked" in
@@ -300,7 +307,8 @@ case "$1" in
       esac
     done <<EOF
 MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
-BoundBy=${REMOTE_ALPHA_TEST_VAULT_BOUND_BY:-}
+BoundBy=${bound_by}
+PropagatesStopTo=${REMOTE_ALPHA_TEST_VAULT_PROPAGATES_STOP_TO:-}
 User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}
 Group=${REMOTE_ALPHA_TEST_SYSTEMD_GROUP-${group}}
 UMask=${REMOTE_ALPHA_TEST_SYSTEMD_UMASK-${umask}}

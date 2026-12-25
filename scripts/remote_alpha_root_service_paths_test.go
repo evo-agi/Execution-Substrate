@@ -924,9 +924,9 @@ func byPathOwnershipChangeLines(source string) []string {
 //
 // The ARS, EGS and AGS hardening helpers each have one install -d, which gives
 // the service's systemd drop-in folder mode 0755. The folder's path is fixed,
-// and it is in /etc/systemd/system, which only root can change. One more line
-// in each is the text of a refusal, and so are two of the four lines of
-// remote_alpha_migrate_vault_service_user.sh: they tell the caller what to run.
+// and it is in /etc/systemd/system, which only root can change. One of the three
+// lines of remote_alpha_migrate_vault_service_user.sh is the text of a refusal,
+// which tells the caller what to run.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       11,
@@ -937,11 +937,11 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
-	"scripts/internal/remote_alpha_harden_ags_service.sh":             12,
-	"scripts/internal/remote_alpha_harden_ars_service.sh":             8,
-	"scripts/internal/remote_alpha_harden_egs_service.sh":             8,
+	"scripts/internal/remote_alpha_harden_ags_service.sh":             11,
+	"scripts/internal/remote_alpha_harden_ars_service.sh":             7,
+	"scripts/internal/remote_alpha_harden_egs_service.sh":             7,
 	"scripts/internal/remote_alpha_host_firewall.sh":                  7,
-	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     4,
+	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     3,
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          5,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":       3,

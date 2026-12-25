@@ -5695,27 +5695,47 @@ service and reports that umask as a failure afterwards.
 The Vault service-user migration writes Vault's drop-in in the same way, as a
 new file with mode `0644` that it syncs and renames over the old one, and
 makes the same checks. When it fails before it has restarted Vault, it puts
-the old drop-in back, or leaves none when there was none or when others than
-root could write the old one. So Vault keeps its account then, also when
-something else restarts it.
+the old drop-in back, or leaves none when there was none. So Vault keeps its
+account then, also when something else restarts it.
 
-All four give the systemd drop-in folder mode `0755`, whatever the caller's
-umask is, and then look at what else is in it, because systemd runs what these
-files say as root. When the folder or an entry in it belongs to another
-account than root, or others than root can write it, the tool names it and
-stops before systemd loads anything. The helpers do not set a umask of their
-own: the summary folder that they create must stay readable for the accounts
-that read it. Each of the four removes the summary of an earlier run when it
-starts, so a run that stops early leaves none that says it passed.
+systemd runs what the files in the drop-in folder say as root. So before they
+change anything of the service, all four look at the folder and at each entry
+in it, their own drop-in included. When one is a link, belongs to another
+account than root, or can be written by others than root, the tool names it and
+stops; the plan of the Vault migration has it as the blocker `service_dropin`.
+Read the file, and then replace it with a new file of root's, or remove it. A
+new owner and mode for the old file are not enough, because whoever had it open
+can still write to it. Do not remove Vault's own drop-in: by that file the
+migration knows a Vault that ran as the Vault user before. A missing folder is
+made with mode `0755`, and an older one gets it, whatever the caller's umask is.
+
+The helpers do not set a umask of their own: the summary folder that they
+create must stay readable for the accounts that read it. Each of the four
+removes the summary of an earlier run when it starts, so a run that stops early
+leaves none that says it passed.
 
 A service writes files as the account that it runs under, up to the moment it
-ends. So ARS's state and Vault's storage change hands while the service is
-stopped, and the tool starts the service in any case, also when it refuses a
-file or gets a signal meanwhile. Only a tool that is killed with `SIGKILL` in
-that moment, or a host that goes down, can leave the service stopped; run the
-tool again then. For the units that need the service this is one restart, as
-with `systemctl restart`, and the tool starts those again that are bound to it
-(`BindsTo=`).
+ends. So the ARS hardening and the Vault migration hand its files over while it
+is stopped. They start it afterwards, also when they refuse a file or get
+`SIGHUP`, `SIGINT` (Ctrl-C) or `SIGTERM` meanwhile. What else ends the tool in
+that moment can leave the service stopped: `SIGKILL`, Ctrl-\, or a host that
+goes down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
+hangs, in any script, when a Ctrl-C comes in the instant in which it starts to
+wait for a command. That is rare; when a tool does not go on after a Ctrl-C, end
+it with `SIGKILL`. Run the tool again then, and do what it says. The ARS
+hardening finishes the work in that run. The Vault migration can refuse first,
+more than once: with its drop-in in place it takes no file for Vault's by
+itself, and says for each file, or for the storage, how to hand it over. Vault
+stays stopped until an apply passes.
+
+While such a tool has the service stopped, systemd also stops each unit that is
+bound to it (`BindsTo=`, or `StopPropagatedFrom=`) and what needs that unit, and
+starts none of them again. So both tools refuse while a bound unit runs, before
+they change anything and once more after systemd has loaded the drop-in. They
+name the units; the plan of the Vault migration has them as the blocker
+`bound_units`. Stop them, run the tool, and then start them and what stopped
+with them. Any other unit that needs the service sees one restart, as with
+`systemctl restart`.
 
 The unit says only which account systemd would use. So after the restart and
 the health checks, each of the four also reads the account of the service's

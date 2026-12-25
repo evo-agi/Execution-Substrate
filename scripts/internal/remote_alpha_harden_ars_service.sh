@@ -953,18 +953,26 @@ except OSError as exc:
 PY
 }
 
-# systemd runs what the files in the drop-in folder say as root. The folder is
-# closed when this looks, and the helper replaces its own drop-in as a whole.
+# systemd runs what the files in the drop-in folder say as root. While the folder
+# and each entry in it are root's alone, nobody else can change them later in the
+# run.
 remote_alpha_ars_hardening_refuse_foreign_dropins() {
-  local foreign=""
+  local folder="${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" foreign="" advice=""
 
+  [[ -e "${folder}" || -L "${folder}" ]] || return 0
   # EUID is root in production, and the test user in tests.
-  foreign="$(find -H "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" -maxdepth 1 ! -name "$(basename "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}")" \
-    \( ! -uid "${EUID}" -o ! -type l \( -perm -020 -o -perm -002 \) \) -print)" || return 1
-  if [[ -n "${foreign}" ]]; then
-    echo "${foreign%%$'\n'*} belongs to another account than root or others can write it, and systemd runs what it says; read it, then remove it or take it over with chown root and chmod go-w, and run this tool again" >&2
+  if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
+    echo "cannot look through the systemd drop-in folder ${folder}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
+  foreign="${foreign%%$'\n'*}"
+  case "${foreign}" in
+    "") return 0 ;;
+    "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
+    *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
+  esac
+  echo "${foreign} is a link, belongs to another account than root, or can be written by others, and systemd runs what ${advice}, and run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  return 1
 }
 
 # systemd takes the service's account from this file, so the file gets its name
@@ -978,7 +986,6 @@ Group=${REMOTE_ALPHA_SERVICE_GROUP}
 UMask=0027"
 
   install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
-  remote_alpha_ars_hardening_refuse_foreign_dropins || return 1
   remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
 }
@@ -995,6 +1002,29 @@ remote_alpha_ars_hardening_dropin_gives() {
   done
 }
 
+# While ARS alone is stopped, systemd stops these units too, and each unit that
+# needs one of them, and starts none of them again with ARS.
+remote_alpha_ars_hardening_refuse_bound_units() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" bound="" name="" running="" command="systemctl stop"
+
+  if ! bound="$(systemctl show "${unit}" -p BoundBy -p PropagatesStopTo --value)"; then
+    echo "cannot ask systemd which units stop with ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  for name in ${bound}; do
+    case "$(systemctl show "${name}" -p ActiveState --value)" in
+      inactive | failed) ;;
+      *)
+        running="${running} ${name}"
+        command="${command} $(printf '%q' "${name}")"
+        ;;
+    esac
+  done
+  [[ -n "${running}" ]] || return 0
+  echo "systemd stops these units with ${unit} and does not start them again with it:${running}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
+  return 1
+}
+
 # ARS writes files as its old account until it ends, so its state changes
 # hands while it is stopped. A plain stop would stop every unit that needs ARS;
 # this one leaves them to the restart, which restarts them. A signal must not
@@ -1002,21 +1032,11 @@ remote_alpha_ars_hardening_dropin_gives() {
 remote_alpha_ars_hardening_restart_with_own_state() {
   local runtime_meta_path=$1
   local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" status=0
-  local bound="" dependent=""
 
-  # systemd stops these units with ARS and does not start them again with it.
-  for dependent in $(systemctl show "${unit}" -p BoundBy --value); do
-    if systemctl is-active --quiet "${dependent}"; then
-      bound="${bound} ${dependent}"
-    fi
-  done
   trap '' HUP INT TERM
   systemctl stop --job-mode=ignore-dependencies "${unit}" || status=1
   remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || status=1
   systemctl restart "${unit}" || status=1
-  for dependent in ${bound}; do
-    systemctl start "${dependent}" || status=1
-  done
   trap - HUP INT TERM
   return "${status}"
 }
@@ -1658,6 +1678,10 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_verify_runtime_paths "${source_runtime_meta_path}" "${health_env_meta_path}" "${ags_runtime_meta_path}" || return 1
   remote_alpha_ars_hardening_assert_unit_execstart || return 1
 
+  # Before the first change.
+  remote_alpha_ars_hardening_refuse_foreign_dropins || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+
   remote_alpha_ars_hardening_ensure_group || return 1
   remote_alpha_ars_hardening_ensure_user || return 1
   remote_alpha_ars_hardening_prepare_tls_material "${source_runtime_meta_path}" || return 1
@@ -1696,6 +1720,8 @@ remote_alpha_ars_hardening_main() {
     echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
+  # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 

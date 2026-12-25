@@ -169,11 +169,6 @@ func TestRemoteAlphaVaultStorageChangesHandsWhileVaultIsStopped(t *testing.T) {
 			calls: []string{reload, allThere, stop, reload},
 		},
 		{
-			name: "the storage is refused, and a unit is bound to Vault", first: pipe, left: 5, undone: true, env: []string{"REMOTE_ALPHA_TEST_VAULT_BOUND_BY=a.service"},
-			want:  pipeThere + "; vault.service runs without the change",
-			calls: []string{reload, allThere, stop, reload, start, "start a.service"},
-		},
-		{
 			name: "the disk fails before the last file", left: 1, undone: true,
 			program: `import errno
 def fchown_all_but_one(fd, uid, gid, change=os.fchown):
@@ -193,14 +188,6 @@ os.fchown = fchown_all_but_one`,
 		{
 			name: "Vault does not start", first: fails(restart), want: "cannot restart vault.service: systemctl: no",
 			calls: []string{reload, allThere, stop},
-		},
-		{
-			name: "units are bound to Vault", env: []string{"REMOTE_ALPHA_TEST_VAULT_BOUND_BY=a.service b.service c.service", "REMOTE_ALPHA_TEST_STOPPED_UNIT=b.service"},
-			calls: []string{reload, allThere, stop, restart, "start a.service c.service"},
-		},
-		{
-			name: "a unit that is bound to Vault does not start", first: fails("start a.service"), env: []string{"REMOTE_ALPHA_TEST_VAULT_BOUND_BY=a.service"},
-			want: "cannot start a.service again: systemctl: no", calls: []string{reload, allThere, stop, restart},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -353,6 +340,60 @@ func TestRemoteAlphaVaultStorageKeepsFilesOfAnotherAccount(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A migration that is killed while Vault is stopped leaves it stopped, with the
+// new drop-in in place. The next runs don't hand over what may not be Vault's,
+// and what they say leads to a Vault that runs.
+func TestRemoteAlphaVaultMigrationKilledWhileVaultIsStopped(t *testing.T) {
+	const stop = "stop --job-mode=ignore-dependencies vault.service"
+	f := newVaultMigrationFixture(t)
+	f.mustBeReady(t)
+	key, storage := filepath.Join(f.TLSDir, "vault-server-key.pem"), []string{filepath.Join(f.StorageDir, "vault.db"), filepath.Join(f.StorageDir, "raft", "raft.db")}
+	owners := newVaultStorageOwners(t, f.fakeBin)
+	owners.giveToOther(t, append([]string{key}, storage...)...)
+	once := filepath.Join(f.fakeBin, "killed")
+	vaultSystemctlFirst(t, f.fakeBin, fmt.Sprintf("if [ \"$1\" = stop ] && [ ! -e %[1]q ]; then echo \"systemctl $*\" >>\"$log\"; : >%[1]q; kill -KILL $PPID; exit 1; fi", once))
+	if output, err := f.run(t, fmt.Sprintf("--apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
+		f.summary, f.preflight, f.BackupRootDir, f.ESConfigPath, f.HealthEnvPath)); err == nil {
+		t.Errorf("the killed migration passed:\n%s", output)
+	}
+
+	requireCalls := func(want ...string) {
+		t.Helper()
+		if got := vaultSystemctlCalls(t, f.mutations); !slices.Equal(got, want) {
+			t.Errorf("systemctl was called with %q, want %q", got, want)
+		}
+	}
+	requireCalls("daemon-reload", stop)
+	unreadable := fmt.Sprintf("%s is not readable by vault now (it belongs to 4711:%d with mode 0600), and this step opens up only what was Vault's before its first run as vault; if Vault needs it, give it to root:vault with mode 0640 first", key, rootPathStat(t, key).gid)
+	if blockers := fmt.Sprint(f.checkOnly(t)["blockers"]); !strings.Contains(blockers, unreadable) {
+		t.Errorf("check-only has the blockers %s, want one that says %q", blockers, unreadable)
+	}
+
+	// The operator does what it says.
+	if err := os.WriteFile(owners.list, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owners.giveToOther(t, storage...)
+	rootPathChmod(t, 0o640, key)
+	f.mustBeReady(t)
+	summary, output, err := f.apply(t)
+	want := fmt.Sprintf("Vault storage: %[1]s belongs to uid 4711, not to vault, and this step gives vault only what was Vault's before its first run as vault; "+
+		"if it is Vault's, stop Vault and give it to vault: systemctl stop vault.service && chown -R vault:vault %[2]s; then run check-only and apply again; no path was changed", storage[1], f.StorageDir)
+	if result := nestedMap(t, summary, "result"); err == nil || result["summary"] != want {
+		t.Errorf("the migration ended with %v and %v, want a failure that says %q\n%s", err, result, want, output)
+	}
+	requireCalls("daemon-reload", stop)
+
+	if err := os.WriteFile(owners.list, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.mustBeReady(t)
+	if summary, output, err := f.apply(t); err != nil {
+		t.Errorf("the migration failed: %v, %v\n%s", err, summary["result"], output)
+	}
+	requireCalls("daemon-reload", stop, "daemon-reload", stop, "restart vault.service")
 }
 
 // Another drop-in can make the unit root's again. Vault's own drop-in still
