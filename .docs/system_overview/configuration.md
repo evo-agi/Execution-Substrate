@@ -131,6 +131,11 @@ can write.
   looked at, because ES then uses the copy in its image. And a path must also
   hold no control character, no colon and no U+FFFD, which `docker run -v` and
   the service could read as different paths.
+- `scripts/01_bringup.sh up` holds a `BRINGUP_DIR` that its caller names to the
+  same rule, for root and that caller, before it writes there: it keeps its
+  Nomad's config and tokens, the services' process IDs and their logs in that
+  folder. The default one, `.tmp/bringup`, lies in the repository beside the
+  scripts that use it, and is not looked at.
 - Where a service runs as root, as ES does in supported-local, and the
   launcher does not, the launcher runs that check as root through `sudo -n`
   when sudo asks for no password, because the retained-result key may lie in
@@ -1222,7 +1227,8 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   start alone. So Nomad answers only a client with a certificate from that
   CA, and bring-up has the only one, in `nomad-provisioning` under
   `BRINGUP_DIR` (owner only). `NOMAD_CONFIG` must not name
-  `rpc_upgrade_mode`, which no later file can switch off. When another Nomad
+  `rpc_upgrade_mode`, which no later file can switch off, and must not write a
+  character by its number, such as `\x5f` for `_`. When another Nomad
   already runs at `NOMAD_ADDR`, bring-up stops and leaves that one as it is.
   When the tokens are in place, bring-up stops the Nomad it started, removes
   the folder and starts Nomad from `NOMAD_CONFIG` as it is. When

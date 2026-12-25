@@ -686,6 +686,17 @@ bringup_nomad_acl_dir() {
   printf '%s/nomad-acl\n' "${BRINGUP_DIR:-$(bringup_repo_root)/.tmp/bringup}"
 }
 
+# make_bringup_dir makes BRINGUP_DIR, where bring-up keeps its Nomad's config
+# and tokens, the services' process IDs and their logs. A folder that the caller
+# names is held to the rule for the paths that a service trusts
+# (configuration.md). The default one lies in this repository, beside the
+# scripts that use it, and is taken as it is.
+make_bringup_dir() {
+  (umask g-w,o-w && mkdir -p -- "${BRINGUP_DIR}") || return 1
+  [[ "${BRINGUP_DIR}" == "$(bringup_repo_root)/.tmp/bringup" ]] ||
+    python3 -I -X utf8 "$(bringup_repo_root)/scripts/internal/service_paths_host_check.py" --folder BRINGUP_DIR "${BRINGUP_DIR}" "${EUID}"
+}
+
 # write_nomad_provisioning_files <folder>: make the folder (owner only) for the
 # start in which bring-up provisions Nomad's ACLs. With its nomad.json as
 # NOMAD_PROVISIONING_CONFIG, 06_start_nomad.sh starts a Nomad that takes HTTP

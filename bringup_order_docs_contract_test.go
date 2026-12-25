@@ -36,6 +36,7 @@ func (step bringUpFullProfileStep) name() string {
 // starts, and ARS's readiness and Vault blob checks; the Nomad bullet holds
 // the access control and the readiness wait.
 var bringUpFullProfileSteps = []bringUpFullProfileStep{
+	{"make_bringup_dir", nil, "- makes `BRINGUP_DIR`"},
 	{"check_docker_ready", nil, "- verifies Docker readiness"},
 	{"ensure_control_plane_image", nil, "- regenerates `.out/Dockerfile`"},
 	{"probe_control_plane_host_loopback", nil, "- proves that Docker host networking"},
@@ -307,7 +308,7 @@ func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
 		"full-profile `scripts/01_bringup.sh up` starts its Nomad twice.",
 		"one more config file, which comes last, switches TLS on for HTTP and RPC, sets `verify_https_client = true` and names a CA that bring-up makes for that start alone.",
 		"So Nomad answers only a client with a certificate from that CA, and bring-up has the only one, in `nomad-provisioning` under `BRINGUP_DIR` (owner only).",
-		"`NOMAD_CONFIG` must not name `rpc_upgrade_mode`, which no later file can switch off.",
+		"`NOMAD_CONFIG` must not name `rpc_upgrade_mode`, which no later file can switch off, and must not write a character by its number, such as `\\x5f` for `_`.",
 		"When another Nomad already runs at `NOMAD_ADDR`, bring-up stops and leaves that one as it is.",
 		"When the tokens are in place, bring-up stops the Nomad it started, removes the folder and starts Nomad from `NOMAD_CONFIG` as it is.",
 		"When provisioning fails, it stops Nomad and does not start it again.",
@@ -315,6 +316,7 @@ func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
 	)
 	assertContainsAll(t, "the full profile's Nomad", compactText(mustRead(t, bringUpRunbookPath)),
 		"In the first start Nomad answers only bring-up, which provisions its access control and so writes the token file ES reads (`nomad.token_file`); then bring-up stops it and starts it for its clients.",
+		"- makes `BRINGUP_DIR`, where it keeps its own state. A folder that you name there must be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), \"Paths a service trusts\"); the refusal begins with `Bring-up start refused:`. The default, `.tmp/bringup` in this repository, is taken as it is",
 	)
 }
 

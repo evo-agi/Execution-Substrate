@@ -330,6 +330,8 @@ cmd_up`
 			"start es",
 		}
 	}
+	// Nomad reads each of these forms, in HCL and in JSON.
+	const byNumber = `nomad: CONFIG writes a character by its number, such as \x5f; write the character itself and rerun` + "\n"
 	for _, test := range []struct {
 		name  string
 		env   string
@@ -338,7 +340,7 @@ cmd_up`
 		says  string
 		fails bool
 	}{
-		{name: "all steps", want: steps("agent -config=CONFIG")},
+		{name: "all steps", conf: `name = "a \"b\" \\ \n"`, want: steps("agent -config=CONFIG")},
 		{name: "with a CPU override", env: "NOMAD_CLIENT_CPU_TOTAL_COMPUTE=4", want: steps("agent -config=CONFIG -config=DIR/nomad-client-overrides.hcl")},
 		{name: "no CA", env: "FAKE_FAILS=tls ca create", fails: true,
 			says: "nomad: could not make the certificate that provisioning Nomad's ACLs needs in DIR/nomad-provisioning\n"},
@@ -355,6 +357,14 @@ cmd_up`
 		{name: "the tool fails", env: "TOOL_FAILS=1", fails: true, says: "nomad: ACL provisioning failed; ",
 			want: []string{"agent -config=CONFIG -config=DIR/nomad-provisioning/nomad.json", "ask", "ask", "tool", "stop nomad"}},
 		{name: "RPC in upgrade mode", conf: "tls {\n  RPC_upgrade_mode = true\n}\n", fails: true, says: "nomad: remove rpc_upgrade_mode from CONFIG and rerun\n"},
+		{name: "RPC in upgrade mode, in JSON", conf: `{"tls": {"rpc_upgrade_mode": true}}`, fails: true, says: "nomad: remove rpc_upgrade_mode from CONFIG and rerun\n"},
+		{name: "RPC in upgrade mode, on one line", conf: "tls { rpc_upgrade_mode = true }\n", fails: true, says: "nomad: remove rpc_upgrade_mode from CONFIG and rerun\n"},
+		{name: "RPC in upgrade mode, switched off", conf: "tls {\n  rpc_upgrade_mode = false\n}\n", fails: true, says: "nomad: remove rpc_upgrade_mode from CONFIG and rerun\n"},
+		{name: "RPC in upgrade mode, in a comment", conf: "# rpc_upgrade_mode is not set\n", fails: true, says: "nomad: remove rpc_upgrade_mode from CONFIG and rerun\n"},
+		{name: "a character by its number, hexadecimal", conf: `tls { "rpc\x5fupgrade_mode" = true }`, fails: true, says: byNumber},
+		{name: "a character by its number, octal", conf: `tls { "\162pc_upgrade_mode" = true }`, fails: true, says: byNumber},
+		{name: "a character by its number, Unicode", conf: `{"tls": {"rpc\u005Fupgrade_mode": true}}`, fails: true, says: byNumber},
+		{name: "a character by its number, long Unicode", conf: `tls { "rpc\U0000005fupgrade_mode" = true }`, fails: true, says: byNumber},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()

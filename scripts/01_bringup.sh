@@ -25,7 +25,8 @@ Usage:
 
 Environment:
   BRINGUP_PROFILE=full|prepare-only   default: full
-  BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root
+  BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root; up refuses one that
+                                      someone other than root and you can write or replace
   READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency; ARS's starts
                                       once its launcher's storage check has passed
 
@@ -173,9 +174,15 @@ provision_bringup_nomad_acl() {
     (umask g-w,o-w && mkdir -p -m 0700 "$(dirname "${es_token_file}")") || return 1
   fi
   # A later config file cannot turn this setting off again, and with it Nomad
-  # also takes RPC without TLS.
+  # also takes RPC without TLS. Nomad reads its name in any letter case, and with
+  # characters written by their numbers (\x5f, \137, \u005f, \U0000005f).
+  # wait_for_nomad_ready refuses it too, but only after this start.
   if LC_ALL=C grep -qsi 'rpc_upgrade_mode' "${NOMAD_CONFIG}"; then
     echo "nomad: remove rpc_upgrade_mode from ${NOMAD_CONFIG} and rerun" >&2
+    return 1
+  fi
+  if LC_ALL=C grep -qsi '\\[0-7xu]' "${NOMAD_CONFIG}"; then
+    echo "nomad: ${NOMAD_CONFIG} writes a character by its number, such as \\x5f; write the character itself and rerun" >&2
     return 1
   fi
   write_nomad_provisioning_files "${provisioning_dir}" || return 1
@@ -340,6 +347,7 @@ cmd_up() {
   local ars_container_user
   ars_container_user="$(control_plane_operator_user ARS)"
 
+  make_bringup_dir
   mkdir -p "${PIDS_DIR}" "${LOGS_DIR}"
   check_docker_ready
   ensure_control_plane_image "${LOGS_DIR}/control-plane-image-build.log"
