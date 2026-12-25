@@ -42,17 +42,25 @@ log() {
 remove_path_owned() {
   local path=$1
   local label=$2
+  local status=0
 
   if [[ ! -e "${path}" ]]; then
     return 0
   fi
   if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
     log "cleanup: removing ${label} via sudo ${path}"
-    sudo -n rm -rf "${path}"
-    return 0
+    sudo -n rm -rf "${path}" || status=$?
+  else
+    rm -rf "${path}" || status=$?
   fi
-
-  rm -rf "${path}"
+  if (( status != 0 )); then
+    if [[ -e "${path}" ]]; then
+      log "cleanup: could not remove ${label} ${path}; it stayed"
+    else
+      log "cleanup: could not remove ${label} ${path}"
+    fi
+  fi
+  return "${status}"
 }
 
 proof_dir_is_owned() {
@@ -227,6 +235,8 @@ cleanup_owned_dir() {
   local dir=$1
   local bootstrap_dir
   local es_state_dir
+  local state_failed=0
+  local failed=0
 
   bootstrap_dir="$(bootstrap_dir_for "${dir}")"
   es_state_dir="$(es_state_dir_for "${dir}")"
@@ -241,20 +251,31 @@ cleanup_owned_dir() {
   # folder that finds this one again.
   if [[ -n "${es_state_dir}" ]] && [[ -e "${es_state_dir}" || -L "${es_state_dir}" ]]; then
     log "cleanup: removing proof-owned ES state ${es_state_dir}"
-    remove_path_owned "${es_state_dir}" "proof-owned ES state"
+    if ! remove_path_owned "${es_state_dir}" "proof-owned ES state"; then
+      state_failed=1
+      failed=1
+    fi
   fi
 
-  log "cleanup: removing proof-owned guest scratch ${dir}"
-  remove_path_owned "${dir}" "proof-owned guest scratch"
+  if (( state_failed == 0 )); then
+    log "cleanup: removing proof-owned guest scratch ${dir}"
+    remove_path_owned "${dir}" "proof-owned guest scratch" || failed=1
+  else
+    log "cleanup: leaving proof-owned guest scratch ${dir}; its proof-owned ES state could not be removed"
+  fi
 
   if [[ -e "${bootstrap_dir}" ]]; then
     log "cleanup: removing proof-owned bootstrap scratch ${bootstrap_dir}"
-    remove_path_owned "${bootstrap_dir}" "proof-owned bootstrap scratch"
+    remove_path_owned "${bootstrap_dir}" "proof-owned bootstrap scratch" || failed=1
+  fi
+  if (( failed != 0 )); then
+    CLEANUP_REMOVAL_FAILED=1
   fi
 }
 
 cleanup_orphan_bootstrap_dirs() {
   local found=0
+  local failed=0
   local bootstrap_dir
   local proof_dir
 
@@ -269,9 +290,12 @@ cleanup_orphan_bootstrap_dirs() {
     fi
     found=1
     log "cleanup: removing orphan proof-owned bootstrap scratch ${bootstrap_dir}"
-    remove_path_owned "${bootstrap_dir}" "orphan proof-owned bootstrap scratch"
+    remove_path_owned "${bootstrap_dir}" "orphan proof-owned bootstrap scratch" || failed=1
   done
   shopt -u nullglob
+  if (( failed != 0 )); then
+    return 2
+  fi
   if (( found > 0 )); then
     return 0
   fi
@@ -281,7 +305,9 @@ cleanup_orphan_bootstrap_dirs() {
 cleanup_stale() {
   local found=0
   local dir
+  local orphan_status=0
 
+  CLEANUP_REMOVAL_FAILED=0
   log "cleanup: scanning ${PROOF_PARENT}/${PROOF_GLOB} for stale proof-owned guest scratch"
 
   shopt -s nullglob
@@ -300,8 +326,16 @@ cleanup_stale() {
   done
   shopt -u nullglob
 
-  if cleanup_orphan_bootstrap_dirs; then
+  cleanup_orphan_bootstrap_dirs || orphan_status=$?
+  if (( orphan_status == 0 )); then
     found=1
+  fi
+  if (( orphan_status == 2 )); then
+    CLEANUP_REMOVAL_FAILED=1
+  fi
+
+  if (( CLEANUP_REMOVAL_FAILED != 0 )); then
+    return 1
   fi
 
   if (( found == 0 )); then
