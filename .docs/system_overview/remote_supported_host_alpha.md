@@ -8238,7 +8238,7 @@ What it owns, and nothing else:
   installed ruleset at boot and then fails unless both tables exist (`nft -f`
   succeeds on an empty file and loads nothing)
 - sshd drop-in `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`
-- a transient `es-host-firewall-rollback` timer and the records of an apply
+- a transient `es-host-firewall-rollback` service and the records of an apply
   that awaits `--confirm`, under `/var/lib/es-host-firewall`. They are on
   disk so that an apply cut short by a reboot (which also ends the timer)
   stays visible: its marker makes `--status` report it and `--plan` and
@@ -8356,10 +8356,14 @@ Modes:
   newly blocked listener is accepted, the sshd checks, no earlier apply
   awaiting confirm or left unconfirmed), then it arms the rollback
   timer (`ROLLBACK_SECONDS`, default 180), loads the ruleset, installs and
-  checks the drop-in and reloads sshd. Existing sessions stay
+  checks the drop-in and reloads sshd. Existing sessions stay. The rollback
+  timer is the service `es-host-firewall-rollback`, which sleeps and then rolls
+  back. It is no timer of systemd, because systemd counts the time of such a
+  timer from zero again when it reloads
 - `--confirm`: only from an SSH connection opened after `--apply` and with
   the same settings; installs the ruleset and unit, keeps the drop-in and
-  cancels the timer. Every file it installs (and the drop-in `--apply`
+  cancels the timer. When the rollback has already begun, it lets the rollback
+  finish and installs nothing. Every file it installs (and the drop-in `--apply`
   installs) is written to a temporary file, flushed to disk, renamed into
   place, and its directory flushed, so a crash or power cut leaves the old
   file or the new one, never an empty one. The new connection must come from an address inside

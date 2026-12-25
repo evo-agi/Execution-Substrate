@@ -221,7 +221,7 @@ Workstream F slice F1 land.
   `/etc/execution-substrate/host-firewall`, the unit
   `es-host-firewall.service`, the sshd drop-in
   `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf` and a
-  transient rollback timer. It never touches Docker's, ufw's or other rules,
+  transient rollback service. It never touches Docker's, ufw's or other rules,
   other sshd files, Vault, Nomad or ES, and reads no secrets.
 - One chain in its own table keeps the box's own connections to Vault on the
   bridge address as their source (an identity snat ahead of Docker's

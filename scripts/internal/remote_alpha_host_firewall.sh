@@ -289,7 +289,7 @@ Scope:
   forwarding), the records of an --apply in RUN_DIR (/var/lib/es-host-firewall
   by default; they survive a reboot, so --status and --apply can tell an
   apply that was never confirmed) and a transient es-host-firewall-rollback
-  timer. It reloads
+  service, which is the rollback timer. It reloads
   sshd and does not touch Docker's, ufw's or any other rules, other sshd
   files, Vault, Nomad or ES. One chain in table inet es_host_firewall keeps
   the source address of the box's own connections to Vault (Docker's
@@ -381,10 +381,10 @@ remote_alpha_host_firewall_live_listing() {
   done
 }
 
-# A rollback is pending while its transient timer waits to fire. An elapsed
-# or missing timer is not pending.
+# A rollback is pending while its transient service runs: it waits, or it rolls
+# back right now. See remote_alpha_host_firewall_apply.
 remote_alpha_host_firewall_rollback_pending() {
-  [[ "$(systemctl show -p SubState --value "${remote_alpha_host_firewall_rollback_unit}.timer" 2>/dev/null)" == "waiting" ]]
+  [[ "$(systemctl show -p ActiveState --value "${remote_alpha_host_firewall_rollback_unit}.service" 2>/dev/null)" == "active" ]]
 }
 
 # --apply writes this marker before it arms the timer; --confirm, rollback.sh
@@ -661,8 +661,8 @@ remote_alpha_host_firewall_plan() {
 
 # Write RUN_DIR/rollback.sh: it restores the rules loaded before --apply
 # and the sshd drop-in as it was before --apply, then reloads sshd. Tool
-# paths are resolved now, so the transient timer unit does not depend on
-# its PATH.
+# paths are resolved now, so the transient service does not depend on its
+# PATH.
 remote_alpha_host_firewall_write_rollback_script() {
   local run_dir=$1
   local nft_path systemctl_path cp_path rm_path drop_in service
@@ -738,12 +738,13 @@ remote_alpha_host_firewall_apply() {
   # remote_alpha_host_firewall_unconfirmed_leftover).
   date -u +%Y-%m-%dT%H:%M:%SZ >"$(remote_alpha_host_firewall_unconfirmed_marker)"
   # Arm the rollback before loading, so a lockout can never outlive the timer.
-  systemctl reset-failed "${remote_alpha_host_firewall_rollback_unit}.service" "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+  # The timer is a small service that sleeps, not a timer of systemd: systemd
+  # counts the time of such a timer from zero again when it reloads. A stop ends
+  # the sleep. When the rollback has begun, a stop waits for its end.
+  systemctl reset-failed "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
   if ! systemd-run --quiet --collect --unit="${remote_alpha_host_firewall_rollback_unit}" \
     --description="Roll back an unconfirmed es-host-firewall apply" \
-    --on-active="${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}s" \
-    --timer-property=AccuracySec=1s \
-    /bin/sh "${run_dir}/rollback.sh"; then
+    /bin/sh -c 'sleep "$1"; trap "" TERM; exec /bin/sh "$2"' sh "${REMOTE_ALPHA_HOST_FIREWALL_ROLLBACK_SECONDS}" "${run_dir}/rollback.sh"; then
     rm -f "$(remote_alpha_host_firewall_unconfirmed_marker)"
     remote_alpha_host_firewall_die "could not arm the rollback timer; nothing was changed"
     return 1
@@ -755,7 +756,7 @@ remote_alpha_host_firewall_apply() {
   fi
 
   if ! nft -f "${candidate}"; then
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
     rm -f "$(remote_alpha_host_firewall_unconfirmed_marker)"
     remote_alpha_host_firewall_die "nft refused the ruleset; the transaction changed nothing"
     return 1
@@ -765,7 +766,7 @@ remote_alpha_host_firewall_apply() {
   # The sshd drop-in: install, check what sshd would now do, then reload.
   # Existing SSH sessions are not affected by a reload.
   if ! remote_alpha_host_firewall_install_file "${sshd_candidate}" "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}"; then
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
     /bin/sh "${run_dir}/rollback.sh" || true
     remote_alpha_host_firewall_die "could not install the sshd drop-in; restored the state from before --apply"
     return 1
@@ -773,7 +774,7 @@ remote_alpha_host_firewall_apply() {
   printf 'sshd with the drop-in installed:\n'
   if ! remote_alpha_host_firewall_sshd_check "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_CONFIG}" >"${run_dir}/sshd-check.out"; then
     sed 's/^/  /' "${run_dir}/sshd-check.out"
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
     /bin/sh "${run_dir}/rollback.sh" || true
     remote_alpha_host_firewall_die "sshd does not do what the drop-in says; restored the state from before --apply"
     return 1
@@ -781,7 +782,7 @@ remote_alpha_host_firewall_apply() {
   sed 's/^/  /' "${run_dir}/sshd-check.out"
   rm -f "${run_dir}/sshd-check.out"
   if ! remote_alpha_host_firewall_sshd_reload; then
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
     /bin/sh "${run_dir}/rollback.sh" || true
     remote_alpha_host_firewall_die "sshd did not reload; restored the state from before --apply"
     return 1
@@ -855,7 +856,7 @@ remote_alpha_host_firewall_confirm() {
 
   # Stop the timer first, so it cannot fire half way through the install.
   # From here on a failure restores the previous rules itself.
-  systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+  systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
   if remote_alpha_host_firewall_rollback_pending; then
     rm -rf "${work}"
     remote_alpha_host_firewall_die "could not stop the rollback timer; it will restore the previous rules. Nothing was installed"
@@ -1040,7 +1041,7 @@ remote_alpha_host_firewall_rollback() {
   ruleset_path=$(remote_alpha_host_firewall_ruleset_path)
   listing_path=$(remote_alpha_host_firewall_listing_path)
   printf 'Remote Alpha host firewall: rollback (remove)\n'
-  systemctl stop "${remote_alpha_host_firewall_rollback_unit}.timer" >/dev/null 2>&1 || true
+  systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
   if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]]; then
     systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
     rm -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
