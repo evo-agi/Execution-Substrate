@@ -820,7 +820,7 @@ client_run_request_run() {
   if [[ "${client_curl_is_function}" == "true" ]]; then
     curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   else
-    /bin/sh -c 'set -e; printf "%s\n" "$$" > "$1"; shift; exec curl "$@"' \
+    /bin/sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; shift; exec curl "$@"' \
       client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   fi
   curl_exit=$?

@@ -73,6 +73,25 @@ real = os.environ["STUB_REAL_MKTEMP"]
 os.execv(real, [real] + sys.argv[1:])
 `
 
+const requestPIDFolderMktempStandIn = `#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+real = os.environ["STUB_REAL_MKTEMP"]
+if "-d" in args:
+    result = subprocess.run([real] + args, capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        sys.exit(result.returncode)
+    folder = result.stdout.strip()
+    os.mkdir(os.path.join(folder, "request.pid"))
+    sys.stdout.write(result.stdout)
+    sys.exit(0)
+os.execv(real, [real] + args)
+`
+
 type waitingStatusMktempCase struct {
 	name   string
 	script string
@@ -470,4 +489,71 @@ func TestClientScriptsKeepForeignTemporaryFolders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A run folder whose request.pid cannot be written must be a temporary-file
+// failure with exit 125 and no request, not curl's own exit 1 or 2.
+func TestClientScriptsReportUnwritableRequestPIDAsTemporaryFailure(t *testing.T) {
+	t.Run("submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		realMktemp, err := exec.LookPath("mktemp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(requestPIDFolderMktempStandIn), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		submitPath := writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":      submitPath,
+			"STUB_REAL_MKTEMP": realMktemp,
+		})
+		want := clientRequestLine(t, ws, "POST", "https://es.stub.test:8445/v1/executions:submit", submitPath) +
+			temporaryFileFailureReport("submit", ws.dir)
+		if run.exitCode != temporaryFileExitCode || len(run.calls) != 0 || run.output != want {
+			t.Fatalf("exit code %d with requests %v, want %d and none:\n%s\nwant:\n%s",
+				run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, run.output, want)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("execute_loop", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		realMktemp, err := exec.LookPath("mktemp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(requestPIDFolderMktempStandIn), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{
+				"WORKDIR_BASE":     filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":          "",
+				"STUB_REAL_MKTEMP": realMktemp,
+			})
+		if run.exitCode != temporaryFileExitCode || len(run.calls) != 0 {
+			t.Fatalf("exit code %d with requests %v, want %d and none:\n%s",
+				run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, run.output)
+		}
+		if len(run.workdirs) != 1 {
+			t.Fatalf("expected one workdir, found %v:\n%s", run.workdirs, run.output)
+		}
+		want := "workdir=" + run.workdirs[0] + "\n" +
+			"publish: skipped artifact_digest=" + stubRunDigest + "\n" +
+			temporaryFileFailureReport("prepare", ws.dir)
+		if run.output != want {
+			t.Fatalf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+		}
+		summary := readExecuteLoopSummary(t, run)
+		if summary.OK ||
+			summary.FailedPhase != "prepare" ||
+			summary.FailureCategory != temporaryFileCategory ||
+			summary.ErrorCode != temporaryFileError ||
+			summary.Message != "cannot create a temporary file in "+ws.dir {
+			t.Fatalf("summary %+v, want temporary-file failure before prepare", summary)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
 }
