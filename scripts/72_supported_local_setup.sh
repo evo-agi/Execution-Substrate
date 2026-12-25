@@ -245,6 +245,10 @@ preflight_supported_local_setup_execution_roots() {
     echo "supported-local service Dockerfile is incompatible" >&2
     return 1
   fi
+  if [[ -e "${PROOF_DIR}" || -L "${PROOF_DIR}" ]]; then
+    echo "supported-local proof folder ${PROOF_DIR} is left from an earlier proof: remove it, or choose another SUPPORTED_LOCAL_PROOF_DIR" >&2
+    return 1
+  fi
   if ! python3 -I "${ES_ROOTS_HELPER}" preflight "${PROOF_DIR}" "${PROOF_ID}" >/dev/null 2>&1; then
     echo "supported-local execution-root scope is invalid" >&2
     return 1
@@ -449,6 +453,38 @@ create_private_file() {
   (umask 077 && set -C && : >"$1")
 }
 
+# ensure_supported_local_folder PATH MODE makes PATH a folder with MODE,
+# whatever the caller's umask. A folder that is already there is narrowed when
+# it is wider; anything else is refused.
+ensure_supported_local_folder() {
+  local path=$1
+  local mode=$2
+
+  if [[ -e "${path}" || -L "${path}" ]]; then
+    python3 -I - "${path}" "${mode}" <<'PY' || return 1
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+mode = int(sys.argv[2], 8)
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+try:
+    fd = os.open(path, flags)
+except OSError:
+    raise SystemExit(f"supported-local folder {path} is not a real folder: remove it and run the setup again")
+try:
+    held = os.fstat(fd)
+    if stat.S_IMODE(held.st_mode) & ~mode:
+        os.fchmod(fd, mode)
+finally:
+    os.close(fd)
+PY
+    return 0
+  fi
+  mkdir -m "${mode}" -- "${path}"
+}
+
 # openssl creates the file of -keyout with mode 0600 itself.
 make_leaf_certificate() {
   local tls_dir=$1
@@ -589,7 +625,7 @@ prepare_spire_distribution() {
     exit 1
   fi
 
-  mkdir -p "$(dirname "${tarball_path}")"
+  ensure_supported_local_folder "$(dirname "${tarball_path}")" 0700
   if [[ -n "${PREBUILT_SPIRE_TARBALL}" ]]; then
     install_prebuilt_file "${PREBUILT_SPIRE_TARBALL}" "${tarball_path}" "SPIRE distribution"
   else
@@ -604,7 +640,8 @@ prepare_spire_distribution() {
   fi
 
   rm -rf "${extract_root}"
-  mkdir -p "${extract_root}"
+  ensure_supported_local_folder "$(dirname "${extract_root}")" 0700
+  ensure_supported_local_folder "${extract_root}" 0700
   tar -xzf "${tarball_path}" -C "${extract_root}"
 
   extracted_dir="$(find "${extract_root}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
@@ -717,13 +754,16 @@ write_spire_configs() {
   local server_socket="${proof_dir}/spire-server/private/api.sock"
   local agent_socket="${proof_dir}/spire-agent/public/api.sock"
 
-  mkdir -p \
-    "$(dirname "${server_config}")" \
-    "$(dirname "${agent_config}")" \
-    "$(dirname "${server_socket}")" \
-    "$(dirname "${agent_socket}")" \
-    "${proof_dir}/spire-data/server" \
-    "${proof_dir}/spire-data/agent"
+  ensure_supported_local_folder "${proof_dir}/spire" 0700
+  ensure_supported_local_folder "${proof_dir}/spire/server" 0700
+  ensure_supported_local_folder "${proof_dir}/spire/agent" 0700
+  ensure_supported_local_folder "${proof_dir}/spire-server" 0700
+  ensure_supported_local_folder "${proof_dir}/spire-server/private" 0700
+  ensure_supported_local_folder "${proof_dir}/spire-agent" 0700
+  ensure_supported_local_folder "${proof_dir}/spire-agent/public" 0755
+  ensure_supported_local_folder "${proof_dir}/spire-data" 0700
+  ensure_supported_local_folder "${proof_dir}/spire-data/server" 0700
+  ensure_supported_local_folder "${proof_dir}/spire-data/agent" 0700
 
   cat > "${server_config}" <<EOF
 server {
@@ -1189,7 +1229,8 @@ start_vault_dev_server() {
   local vault_public_host=$4
   local cert_dir="${PROOF_DIR}/tls/vault-dev"
 
-  mkdir -p "${cert_dir}"
+  ensure_supported_local_folder "${PROOF_DIR}/tls" 0700
+  ensure_supported_local_folder "${cert_dir}" 0700
   # Vault prints the root token into this log.
   create_private_file "${log_path}"
 
@@ -1222,7 +1263,7 @@ configure_vault_dev_target() {
 
   vault_secret_logical_path="$(normalize_kv_v2_logical_path "${VAULT_SECRET_PATH}")"
   codex_secret_logical_path="$(normalize_kv_v2_logical_path "${codex_secret_path}")"
-  mkdir -p "$(dirname "${policy_path}")"
+  ensure_supported_local_folder "${proof_dir}/vault" 0700
   cat > "${policy_path}" <<EOF
 path "${VAULT_SECRET_PATH#/}" {
   capabilities = ["read"]
@@ -1267,7 +1308,7 @@ generate_supported_local_signing_keys() {
   local role
 
   require_supported_go_toolchain
-  (umask 077 && mkdir -- "${signing_dir}")
+  ensure_supported_local_folder "${signing_dir}" 0700
   for role in ags egs; do
     (
       cd "${REPO_ROOT}"
@@ -1419,6 +1460,32 @@ egs_signer = read_signer("egs")
 def verifier(signer):
     return {"algorithm": signer["algorithm"], "key_id": signer["key_id"], "public_key_hex": signer["public_key_hex"]}
 
+
+def ensure_folder(path, mode):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        ensure_folder(path.parent, mode)
+        previous_umask = os.umask(0)
+        try:
+            path.mkdir(mode=mode)
+        finally:
+            os.umask(previous_umask)
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise SystemExit(f"supported-local folder {path} is not a real folder: remove it and run the setup again")
+    try:
+        held = os.fstat(fd)
+        if stat.S_IMODE(held.st_mode) & ~mode:
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+ensure_folder(ars_storage, 0o700)
 allow_control_plane = os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "0").strip().lower() in {"1", "true", "yes"}
 operator_and_maybe_control_plane = ["operator/local"]
 if allow_control_plane:
@@ -1436,7 +1503,7 @@ blob = {
 blob_bytes = (json.dumps(blob, separators=(",", ":")) + "\n").encode("utf-8")
 digest = "sha256:" + hashlib.sha256(blob_bytes).hexdigest()
 blob_path = ars_storage / "sha256" / digest[7:9] / digest[9:11] / digest
-blob_path.parent.mkdir(parents=True, exist_ok=True)
+ensure_folder(blob_path.parent, 0o700)
 blob_path.write_bytes(blob_bytes)
 digest_file.write_text(digest + "\n", encoding="utf-8")
 index_path.write_text("{}\n", encoding="utf-8")
@@ -1445,7 +1512,7 @@ index_path.write_text("{}\n", encoding="utf-8")
 # beside the storage: the record carries the host's boot ID, so a directory
 # that survives a reboot works too.
 ars_runtime = proof_dir / "ars-runtime"
-ars_runtime.mkdir(mode=0o700, exist_ok=True)
+ensure_folder(ars_runtime, 0o700)
 # The renderer serializes the two roots already provisioned by setup. It does
 # not create, adopt, or normalize execution state.
 
@@ -1779,8 +1846,14 @@ setup() {
   stop_vault_dev_listener "${VAULT_PORT}"
   # This setup selects a fresh proof root; retained failed roots belong to the
   # wrapper's separately bounded cleanup, not an in-place owner migration.
-  mkdir -- "${PROOF_DIR}"
-  mkdir -p "${PROOF_DIR}/tls" "${PROOF_DIR}/ars-storage" "${PROOF_DIR}/bin" "${PROOF_DIR}/logs" "${PROOF_DIR}/workdirs" "${PROOF_DIR}/downloads" "${PROOF_DIR}/spire"
+  ensure_supported_local_folder "${PROOF_DIR}" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/tls" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/ars-storage" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/bin" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/logs" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/workdirs" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/downloads" 0700
+  ensure_supported_local_folder "${PROOF_DIR}/spire" 0700
   provision_supported_local_execution_roots
   echo "==> keeping or issuing Nomad tokens for ES and readiness checks"
   provision_supported_local_nomad_acl
