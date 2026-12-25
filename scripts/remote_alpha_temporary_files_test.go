@@ -575,25 +575,28 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles(t *testin
 		prints  bool   // the summary is printed, and written to a summary path
 		signal  bool
 		says    string
-		early   bool // it ends before it makes a temporary folder
+		early   bool   // it ends before it makes a temporary folder
+		during  string // done while the check runs
 	}{
 		{name: "printed", prints: true},
 		{name: "written", summary: "new/summary.json", prints: true},
-		{name: "written over a link", summary: "link.json", prints: true},
 		{name: "refused", config: "-hvs.not-a-token-only-its-shape", summary: "summary.json", says: "summary contains secret-like material"},
 		{name: "no summary", failing: "python3", summary: "summary.json"},
 		{name: "no temporary folder", failing: "mktemp", summary: "summary.json", early: true},
 		{name: "no folder for the summary", summary: "file/summary.json", says: "file is not a directory", early: true},
 		{name: "a folder that others can write", summary: "shared/summary.json", says: "shared can be written by its group or others", early: true},
 		{name: "a link to a folder", summary: "folder-link/summary.json", says: "folder-link is not a directory or is a symbolic link", early: true},
-		{name: "a link to a folder at the summary's name", summary: "folder-link", says: "folder-link is a folder; give the name of a file", early: true},
-		{name: "summary not written", failing: "install", summary: "summary.json"},
+		{name: "a link at the summary's name", summary: "link.json", says: "link.json is a symbolic link; refusing to write it", early: true},
+		{name: "a link to a folder at the summary's name", summary: "folder-link", says: "folder-link is a symbolic link; refusing to write it", early: true},
+		{name: "a folder at the summary's name", summary: "linked", says: "linked is a directory; refusing to write it", early: true},
+		{name: "summary not copied", failing: "cat", summary: "summary.json"},
+		{name: "summary's mode not set", failing: "chmod", summary: "summary.json"},
+		{name: "summary not written", failing: "mv", summary: "summary.json"},
+		{name: "a link put at the summary's name", during: `ln -s "$TEST_ROOT/file" "$TEST_ROOT/new.json"`, summary: "new.json", says: "new.json is a symbolic link; refusing to write it"},
+		{name: "a folder opened to others", during: `/bin/chmod 0777 "$TEST_ROOT/linked"`, summary: "linked/summary.json", says: "linked can be written by its group or others"},
 		{name: "stopped by a signal", summary: "summary.json", signal: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.summary == "link.json" && runtime.GOOS != "linux" {
-				t.Skip("another system's install may refuse a link; the check runs on the Linux host")
-			}
 			t.Parallel()
 			root := remoteAlphaOutputDirTempDir(t)
 			bin, shared, linked := filepath.Join(root, "bin"), filepath.Join(root, "shared"), filepath.Join(root, "linked")
@@ -610,7 +613,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles(t *testin
 				t.Fatal(err)
 			}
 			real := map[string]string{}
-			for _, name := range []string{"python3", "install"} {
+			for _, name := range []string{"python3", "chmod", "mv"} {
 				if err := os.Remove(filepath.Join(bin, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 					t.Fatal(err)
 				}
@@ -635,9 +638,17 @@ if [ ! -e %[1]q ]; then
 fi
 exec %[3]q "$@"
 `, listing, folder, real["python3"]))
-			writeExecutable(t, bin, "install", fmt.Sprintf("#!/bin/sh\n[ \"$TEST_FAILING_COMMAND\" = install ] && exit 1\nexec %q \"$@\"\n", real["install"]))
+			for _, name := range []string{"chmod", "mv"} {
+				writeExecutable(t, bin, name, fmt.Sprintf("#!/bin/sh\n[ \"$TEST_FAILING_COMMAND\" = %s ] && exit 1\nexec %q \"$@\"\n", name, real[name]))
+			}
 			if tc.signal {
 				writeExecutable(t, bin, "systemctl", "#!/bin/sh\nkill -TERM 0\n")
+			}
+			if tc.during != "" {
+				writeExecutable(t, bin, "systemctl", "#!/bin/sh\n"+tc.during+" 2>/dev/null\nexit 1\n")
+			}
+			if tc.failing == "cat" {
+				writeExecutable(t, bin, "cat", "#!/bin/sh\necho '{'\nexit 1\n")
 			}
 			target := filepath.Join(root, "file")
 			writeFile(t, target, []byte(untouched), 0o644)
@@ -656,7 +667,7 @@ exec %[3]q "$@"
 			}
 			command := exec.Command("/bin/bash", args...)
 			command.Dir = executionSubstrateRepoRoot
-			command.Env = envWithPath(bin, "TMPDIR="+folder, "TEST_FAILING_COMMAND="+tc.failing)
+			command.Env = envWithPath(bin, "TMPDIR="+folder, "TEST_FAILING_COMMAND="+tc.failing, "TEST_ROOT="+root)
 			command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			var stderr strings.Builder
 			command.Stderr = &stderr
@@ -675,7 +686,7 @@ exec %[3]q "$@"
 				info, err := os.Lstat(summary)
 				switch {
 				case !tc.prints:
-					if err == nil && info.Mode()&fs.ModeSymlink == 0 {
+					if err == nil && info.Mode().IsRegular() {
 						t.Errorf("the check wrote %s: %s", summary, mustRead(t, summary))
 					}
 				case err != nil:
@@ -691,6 +702,9 @@ exec %[3]q "$@"
 			}
 			requireEmptyDir(t, shared)
 			requireEmptyDir(t, linked)
+			if staged, err := filepath.Glob(filepath.Join(root, ".remote-alpha-*")); err != nil || len(staged) != 0 {
+				t.Errorf("the check left %q beside the summary: %v", staged, err)
+			}
 			if tc.early {
 				requireEmptyDir(t, folder)
 				for _, path := range []string{log, listing} {

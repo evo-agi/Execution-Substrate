@@ -1124,11 +1124,19 @@ def command_placement(args) -> None:
     observer = read_token_file(args.observer_token_file, "observer token file", owner_uid=observer_uid)
     deadline = time.monotonic() + args.wait_seconds
     while True:
-        ready, reasons = host_network_nodes(nomad, observer, args.fresh_after)
-        failures = plan_failures(nomad, es_token, datacenter) if ready else []
-        if ready and not failures:
+        ready, reasons, failures, unanswered = [], [], [], None
+        try:
+            ready, reasons = host_network_nodes(nomad, observer, args.fresh_after)
+            failures = plan_failures(nomad, es_token, datacenter) if ready else []
+        except Refusal as refusal:
+            # Until a restarted Nomad has a leader and has loaded its tokens,
+            # it answers a valid token with HTTP 500 or 403.
+            unanswered = refusal
+        if ready and not failures and unanswered is None:
             break
         if time.monotonic() >= deadline:
+            if unanswered is not None:
+                raise Refusal(f"after {args.wait_seconds} s: {unanswered}")
             if not ready:
                 raise Refusal(
                     f"after {args.wait_seconds} s no ready, eligible client node has a healthy Docker driver and a "

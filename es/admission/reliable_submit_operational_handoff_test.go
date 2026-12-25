@@ -124,7 +124,8 @@ func makeOperationalFixture(t *testing.T, mode string, argv ...string) *operatio
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3"))
+	// This connection of the test waits for a COMMIT under way, as ES's own do.
+	db, err := sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3")+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +274,7 @@ func (a *operationalTrustAuthority) handle(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, canonical))
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(signer, statementAbout("trust-model", canonical)))
 	body, err := json.Marshal(signedNoncedTrustModelResponse{TrustModel: egscontract.NoncedTrustModel{
 		Format: egscontract.NoncedTrustModelFormat, Nonce: nonce, RuntimeTrust: trust.Normalized(), Sequence: sequence},
 		Algorithm: "ed25519", KeyID: "synthetic-egs", Signature: signature})
@@ -418,10 +419,14 @@ func TestOperationalHandoffMarkerDispositionAndStageResidue(t *testing.T) {
 		op       reliablesubmit.OperationalOperation
 		rollback bool
 		rev      int
+		// later is what the next submit with the same key answers.
+		later      operationalResultKind
+		laterRev   int
+		laterPosts int
 	}{
-		{"StampResponseLost", reliablesubmit.OperationalStamp, false, 4},
-		{"MarkerRollback", reliablesubmit.OperationalMark, true, 4},
-		{"MarkerResponseLost", reliablesubmit.OperationalMark, false, 5},
+		{"StampResponseLost", reliablesubmit.OperationalStamp, false, 4, operationalAccepted, 6, 1},
+		{"MarkerRollback", reliablesubmit.OperationalMark, true, 4, operationalAccepted, 6, 1},
+		{"MarkerResponseLost", reliablesubmit.OperationalMark, false, 5, operationalAmbiguous, 5, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := makeOperationalFixture(t, "")
@@ -441,6 +446,9 @@ func TestOperationalHandoffMarkerDispositionAndStageResidue(t *testing.T) {
 			if err != nil || len(held) == 0 {
 				t.Fatalf("physical residue missing: %v", err)
 			}
+			if state := operationalPrestageStateAt(t, f); state.Revision != tc.rev || state.Posts != 0 {
+				t.Fatalf("stopped attempt: %+v", state)
+			}
 			reopened := f.reopen()
 			result := f.service.handoffOperational(context.Background(), reopened, reopened.caller, f.raw)
 			newBytes, err := os.ReadFile(probe)
@@ -452,8 +460,9 @@ func TestOperationalHandoffMarkerDispositionAndStageResidue(t *testing.T) {
 				t.Fatal(err)
 			}
 			posts, _, _ := f.receiver.counts()
-			if err != nil || !bytes.Equal(newBytes, held) || rev != tc.rev || grants != 1 || result.run != first.run || posts != 0 {
-				t.Fatalf("later owner changed failed mutation or residue: phase=%d rev=%d grants=%d posts=%d", result.kind, rev, grants, posts)
+			if err != nil || !bytes.Equal(newBytes, held) || result.kind != tc.later || rev != tc.laterRev || grants != 1 ||
+				result.run != first.run || posts != tc.laterPosts {
+				t.Fatalf("next submit with the same key: phase=%d rev=%d grants=%d posts=%d", result.kind, rev, grants, posts)
 			}
 		})
 	}
@@ -479,7 +488,7 @@ func TestOperationalHandoffStageParentRequalification(t *testing.T) {
 			}
 		}
 	})
-	for _, cut := range []string{"before-stage", "before-stamp", "before-marker", "before-entry", "sibling-after-stamp"} {
+	for _, cut := range []string{"before-stage", "before-create", "before-stamp", "before-marker", "before-entry", "sibling-after-stamp"} {
 		t.Run(cut, func(t *testing.T) {
 			f := makeOperationalFixture(t, "positive")
 			path := f.domain.stage.path
@@ -503,6 +512,8 @@ func TestOperationalHandoffStageParentRequalification(t *testing.T) {
 			switch cut {
 			case "before-stage":
 				f.domain.proof.beforePrestage = drift
+			case "before-create":
+				f.domain.proof.beforeStageCreate = drift
 			case "before-stamp":
 				f.domain.proof.beforeStamp = drift
 			case "before-marker":
@@ -523,11 +534,15 @@ func TestOperationalHandoffStageParentRequalification(t *testing.T) {
 			if err := f.db.QueryRow("SELECT revision FROM reliable_submit_claims").Scan(&revision); err != nil {
 				t.Fatal(err)
 			}
-			wantRevision := map[string]int{"before-stage": 3, "before-stamp": 3, "before-marker": 4, "before-entry": 5, "sibling-after-stamp": 6}[cut]
+			wantRevision := map[string]int{"before-stage": 3, "before-create": 3, "before-stamp": 3, "before-marker": 4, "before-entry": 5, "sibling-after-stamp": 6}[cut]
 			if !changed || revision != wantRevision || (posts == 1) != (cut == "sibling-after-stamp") || posts > 1 {
 				t.Fatalf("stage boundary %s not witnessed: changed=%v revision=%d posts=%d outcome=%v", cut, changed, revision, posts, out.kind)
 			}
-			if cut == "before-stage" || cut == "before-stamp" || cut == "before-marker" {
+			stages, err := os.ReadDir(path)
+			if early := cut == "before-stage" || cut == "before-create"; err != nil || early != (len(stages) == 0) {
+				t.Fatalf("%s left %d stages: %v", cut, len(stages), err)
+			}
+			if cut != "before-entry" && cut != "sibling-after-stamp" {
 				if out.run != "" || out.receipt.Valid() {
 					t.Fatal("stage qualification failure disclosed a projection")
 				}
@@ -1052,6 +1067,9 @@ type operationalChildFixture struct {
 	// stamp's COMMIT and before it binds the first marker, and wait there.
 	// The parent kills it there; a child that is released instead fails.
 	HoldBeforeMarker bool
+	// HoldBeforeMaterialize and HoldBeforeStamp do the same with the stage
+	// created and nothing in it, and with everything staged and no stamp.
+	HoldBeforeMaterialize, HoldBeforeStamp bool
 }
 
 func (f *operationalFixture) childFixture() operationalChildFixture {
@@ -1143,12 +1161,19 @@ func TestOperationalHandoffChildProcess(t *testing.T) {
 			t.Errorf("child held before its POST was released instead of killed")
 		}}
 	}
+	holdUntilKilled := func() {
+		fmt.Println("ES_OPERATIONAL_CHILD_HELD")
+		_, _ = fmt.Fscanln(os.Stdin, &gate)
+		t.Errorf("child held before its marker was released instead of killed")
+	}
+	if f.HoldBeforeMaterialize {
+		d.proof = &operationalHandoffProofHooks{beforeMaterialize: holdUntilKilled}
+	}
+	if f.HoldBeforeStamp {
+		d.proof = &operationalHandoffProofHooks{beforeStamp: holdUntilKilled}
+	}
 	if f.HoldBeforeMarker {
-		d.proof = &operationalHandoffProofHooks{beforeMarker: func() {
-			fmt.Println("ES_OPERATIONAL_CHILD_HELD")
-			_, _ = fmt.Fscanln(os.Stdin, &gate)
-			t.Errorf("child held before its marker was released instead of killed")
-		}}
+		d.proof = &operationalHandoffProofHooks{beforeMarker: holdUntilKilled}
 	}
 	result := service.handoffOperational(context.Background(), d, peer, f.Request)
 	if result.run == "" || result.kind != operationalAccepted && result.kind != operationalAmbiguous {
@@ -1361,12 +1386,15 @@ func testOperationalStageTamper(t *testing.T) {
 		if !changed || first.kind == operationalAccepted {
 			t.Fatal("marker cut failed to exercise changed stage contents")
 		}
-		reopened := f.reopen()
-		again := f.service.handoffOperational(context.Background(), reopened, reopened.caller, f.raw)
-		posts, gets, _ := f.receiver.counts()
-		var rev int
-		if err := f.db.QueryRow("SELECT revision FROM reliable_submit_claims WHERE codec_version=5").Scan(&rev); err != nil || rev != 4 || posts != 0 || gets != 0 || again.kind == operationalAccepted {
-			t.Fatalf("changed stage advanced rev=%d posts=%d gets=%d error=%v", rev, posts, gets, err)
+		if state := operationalPrestageStateAt(t, f); state.Revision != 4 || state.Posts != 0 || state.Gets != 0 {
+			t.Fatalf("changed stage advanced: %+v", state)
+		}
+		// The next attempt writes the retained payload again before it sends.
+		again := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+		assertOperationalCompleted(t, f, again, "the submit after a changed stage")
+		staged, err := os.ReadFile(filepath.Join(f.domain.realm.staging, again.run, "payload", "artifact.tar.gz"))
+		if err != nil || bytes.Equal(staged, []byte("changed retained proof artifact")) {
+			t.Fatalf("the changed payload was sent: %v", err)
 		}
 	})
 	t.Run("RetainedStampWithoutThePhysicalStage", func(t *testing.T) {
@@ -1385,9 +1413,11 @@ func testOperationalStageTamper(t *testing.T) {
 		}
 		reopened := f.reopen()
 		again := f.service.handoffOperational(context.Background(), reopened, reopened.caller, f.raw)
-		posts, gets, _ := f.receiver.counts()
-		if _, err := os.Lstat(original); !os.IsNotExist(err) || posts != 0 || gets != 0 || again.run != first.run || again.kind != operationalPending {
-			t.Fatalf("missing stage was replaced or admitted: phase=%d posts=%d gets=%d error=%v", again.kind, posts, gets, err)
+		// The stage ref names what was staged, not which inodes held it, so
+		// the new stage meets the retained stamp.
+		assertOperationalCompleted(t, f, again, "the submit after the stage was lost")
+		if again.run != first.run {
+			t.Fatal("the lost stage was replaced under another run")
 		}
 	})
 }

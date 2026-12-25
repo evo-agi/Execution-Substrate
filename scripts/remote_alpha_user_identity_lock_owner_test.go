@@ -10,10 +10,12 @@ import (
 )
 
 // The user identity helper, the ES upgrade, the service upgrade, the signing key
-// rotation and the shell tools that rewrite a service config take one lock,
-// /run/execution-substrate-remote-alpha-user-identity.lock, and each refuses a lock file that another account owns: that account could
-// open it, and flock needs only a descriptor open for reading, so it could
-// hold the lock and keep every tool that takes it out (re-check 18, N18-1).
+// rotation, the host updates tool and the shell tools that rewrite a service
+// config take one lock,
+// /run/execution-substrate-remote-alpha-user-identity.lock, and each refuses
+// a lock file that another account owns: that account could open it, and
+// flock needs only a descriptor open for reading, so it could hold the lock
+// and keep every tool that takes it out (re-check 18, N18-1).
 // Only root can give a file to another account, so the test runs as root and
 // skips itself otherwise; go.yml runs it as root. Each tool's own lock
 // function runs in its own process, under a temporary host root; the shell
@@ -30,7 +32,7 @@ spec.loader.exec_module(tool)
 try:
     if which == "helper":
         tool.take_lock(types.SimpleNamespace(lock_path=root + "/run/execution-substrate-remote-alpha-user-identity.lock"))
-    elif which == "upgrade":
+    elif which in ("upgrade", "updates"):
         tool.HOST_ROOT = root
         tool.take_user_identity_lock()
     else:
@@ -56,6 +58,8 @@ func TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot(t *testing.T) {
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
 		{"the service upgrade", "ags", "scripts/internal/remote_alpha_upgrade_service.py",
 			"the lock file /run/execution-substrate-remote-alpha-user-identity.lock is not a regular file owned by this user; nothing was changed"},
+		{"the host updates tool", "updates", hostUpdatesTool,
+			"/run/execution-substrate-remote-alpha-user-identity.lock is not a file that only root can open, so another account could hold it; remove it once no Remote Alpha tool runs"},
 		{shellTools, "", serviceConfigLockDefinitionPath,
 			"remote alpha user identity lock: the lock file %s is not a regular file owned by this user; nothing was changed"},
 	} {

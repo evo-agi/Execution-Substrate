@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"execution-substrate/egs/contract"
+	"execution-substrate/internal/contracts/signedstatement"
 )
 
 // TestNewEd25519SignerRefusesA64ByteKeyWhoseHalvesDoNotBelongTogether: a
@@ -136,6 +137,10 @@ func TestSignReturnsAVerifiableNormalizedResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	statement, err := signedstatement.Bytes(signedstatement.RuntimeTrust, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, err := signer.Sign(trust)
 	if err != nil {
 		t.Fatalf("Sign() error = %v", err)
@@ -154,8 +159,8 @@ func TestSignReturnsAVerifiableNormalizedResult(t *testing.T) {
 		t.Errorf("PayloadDigest = %q, want %q", result.PayloadDigest, want)
 	}
 	signature, err := base64.StdEncoding.DecodeString(result.Signature)
-	if err != nil || !ed25519.Verify(public, canonical, signature) {
-		t.Fatalf("Signature does not verify over canonical bytes: %v", err)
+	if err != nil || !ed25519.Verify(public, statement, signature) {
+		t.Fatalf("Signature does not verify over the statement about the canonical bytes: %v", err)
 	}
 }
 
@@ -185,6 +190,10 @@ func TestSignNoncedTrustModelSignsNormalizedModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	statement, err := signedstatement.Bytes(signedstatement.TrustModel, canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result, err := signer.SignNoncedTrustModel(model)
 	if err != nil {
 		t.Fatalf("SignNoncedTrustModel() error = %v", err)
@@ -202,11 +211,11 @@ func TestSignNoncedTrustModelSignsNormalizedModel(t *testing.T) {
 		t.Errorf("RevokedSigners = %q, want normalized y,z", got)
 	}
 	if again, err := result.TrustModel.CanonicalBytes(); err != nil || string(again) != string(canonical) {
-		t.Fatalf("returned model canonical bytes = %s, %v; want signed bytes %s", again, err, canonical)
+		t.Fatalf("returned model canonical bytes = %s, %v; want %s", again, err, canonical)
 	}
 	signature, err := base64.StdEncoding.DecodeString(result.Signature)
-	if err != nil || !ed25519.Verify(public, canonical, signature) {
-		t.Fatalf("Signature does not verify over canonical bytes: %v", err)
+	if err != nil || !ed25519.Verify(public, statement, signature) {
+		t.Fatalf("Signature does not verify over the statement about the canonical bytes: %v", err)
 	}
 }
 

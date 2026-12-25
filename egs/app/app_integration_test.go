@@ -222,7 +222,9 @@ func TestValidTrustModelFetchReturnsVerifiableSignedPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode signature: %v", err)
 	}
-	if !ed25519.Verify(fixture.publicKey, canonical, signatureBytes) {
+	// EGS signs a statement about the lists, written out here (contracts.md §3).
+	statement := `{"schema":{"name":"execution-substrate.signed-statement","version":"v1"},"document":{"kind":"runtime-trust","digest":"` + expectedDigest + `"}}`
+	if !ed25519.Verify(fixture.publicKey, []byte(statement), signatureBytes) {
 		t.Fatalf("expected signature verification to succeed")
 	}
 }

@@ -5,9 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+
+	"execution-substrate/internal/contracts/signedstatement"
 )
+
+// ErrRetiredSeal is returned by Verify for a record that the key did sign, but
+// over the record itself, as AGS did before it signed statements. ES admits no
+// such record. The carry-over of revocations still reads them in the
+// registries that earlier signing keys left.
+var ErrRetiredSeal = errors.New("the signature is over the record itself, not over a statement about it")
 
 type ArtifactEvidence struct {
 	Claims Claims `json:"claims"`
@@ -23,6 +32,12 @@ type Seal struct {
 
 func (e ArtifactEvidence) CanonicalBytes() ([]byte, error) {
 	return e.Claims.CanonicalBytes()
+}
+
+// SignedBytes returns what the seal's signature is over: the statement about
+// the record's canonical bytes.
+func SignedBytes(canonical []byte) ([]byte, error) {
+	return signedstatement.Bytes(signedstatement.ArtifactEvidence, canonical)
 }
 
 func (e ArtifactEvidence) Validate() error {
@@ -80,7 +95,14 @@ func Verify(e ArtifactEvidence, expectedKeyID string, expectedAlgorithm string, 
 	if err != nil {
 		return fmt.Errorf("decode signature: %w", err)
 	}
-	if !ed25519.Verify(publicKey, canonical, signature) {
+	signed, err := SignedBytes(canonical)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(publicKey, signed, signature) {
+		if ed25519.Verify(publicKey, canonical, signature) {
+			return ErrRetiredSeal
+		}
 		return fmt.Errorf("signature verification failed")
 	}
 	return nil

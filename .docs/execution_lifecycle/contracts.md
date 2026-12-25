@@ -1336,7 +1336,10 @@ marker, cleanup eligibility state, mutation/adoption reopening path,
 quarantine rename, general residue or cleanup scan, or recursive whole-root
 deletion. The bounded pre-handoff enumeration above is operation-local
 completeness validation only and cannot be reused for discovery, adoption,
-cleanup, quarantine, or reclamation.
+cleanup, quarantine, or reclamation. These are the rules of an ordinary
+Submit. The private keyed handoff, which has no production caller, completes in
+place the locked root that a stopped attempt at the same run left
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 
 Result packaging may call `openStagingTree` to reopen a retained root read-only.
 That read-only handle exposes only visibility verification, no-follow directory
@@ -2001,7 +2004,7 @@ Successful response is:
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
-| Allocation or logs not ready | `409` | `logs_unavailable` |
+| Allocation or logs not ready, or logs gone after the run ended | `409` | `logs_unavailable` |
 | Nomad unavailable or unusable runtime response | `503` | `execution_runtime_unavailable` |
 
 ### Bounded slice notes
@@ -2276,7 +2279,7 @@ Successful response is:
 | Disallowed or bootstrap caller | `403` | plain text |
 | Invalid `run_id` | `400` | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `404` | `execution_not_found` |
-| Execution is not terminal or retained bundle is not ready | `409` | `result_unavailable` |
+| Execution is not terminal, result is not retained yet, or the retained result or its storage is not readable or usable | `409` | `result_unavailable` |
 | Execution is terminal but no retained result bundle exists | `404` | `result_not_found` |
 | Nomad unavailable or unusable runtime response while the endpoint still needs terminal lookup | `503` | `execution_runtime_unavailable` |
 
@@ -2421,8 +2424,8 @@ Successful response is `200` JSON with these fields:
 | Aggregate artifact evidence not registered for admission | `:prepare`, `:submit` | `404` | JSON | `artifact_evidence_not_found` |
 | Invalid `run_id` | `status`, `logs`, `result`, `cancel` | `400` | JSON | `invalid_run_id` |
 | Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |
-| Logs not ready | `logs` | `409` | JSON | `logs_unavailable` |
-| Result not ready | `result` | `409` | JSON | `result_unavailable` |
+| Logs not ready, or logs gone after the run ended | `logs` | `409` | JSON | `logs_unavailable` |
+| Result not ready, not retained yet, or not readable or usable | `result` | `409` | JSON | `result_unavailable` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
 | Submit ended while ES staged or checked the run's files | `:submit` | `500` | JSON | `submission_failed`; no run was started |
