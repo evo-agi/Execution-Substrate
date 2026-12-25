@@ -790,7 +790,7 @@ func TestSupportedLocalExecutionRootSetupAndProofOrdering(t *testing.T) {
 		}
 	}
 	preflight := strings.Index(setup, "preflight_supported_local_setup_execution_roots\n")
-	fresh := strings.Index(setup, `mkdir -- "${PROOF_DIR}"`)
+	fresh := strings.Index(setup, `  ensure_supported_local_folder "${PROOF_DIR}" 0700`+"\n")
 	provision := strings.Index(setup, "  provision_supported_local_execution_roots\n")
 	build := strings.Index(setup, "  build_codex_runtime_profile_image\n")
 	if preflight < 0 || fresh < preflight || provision < fresh || build < provision {
