@@ -8,9 +8,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/secretstore"
 	"execution-substrate/internal/secretstore/storeconfig"
+	"execution-substrate/internal/sharedcheck"
 )
 
 const secretStoreDoc = ".docs/system_overview/secret_store.md"
@@ -176,7 +178,7 @@ var secretStoreRules = []string{
 	"| `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |",
 	"| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |",
 	"| `unseal` | opens Vault after a restart | the unseal key |",
-	"| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |",
+	"| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing. With `--newest-signing-keys` it says only whether AGS and EGS can sign with the newest key of each, which they may not use yet | nothing |",
 	"| the private key and the configuration: root and Vault's group |",
 	"| a private key: root and that service's group. The rest: everyone |",
 	"- **`check` tries, and `configure` compares.** `check` has no root token. It sees what a service can do of the things that it tries, and not every right that the service has. Only `configure` compares all roles, policies and engines with what the script makes.",
@@ -261,6 +263,9 @@ func TestSecretStoreDocsMatchTheCode(t *testing.T) {
 	)
 	if secretstore.MaxSecretBytes != 64<<10 || secretstore.MaxMessageBytes != 4<<10 {
 		t.Errorf("%s says that a secret is at most 64 KiB and a message 4 KiB; the code says %d and %d bytes", secretStoreDoc, secretstore.MaxSecretBytes, secretstore.MaxMessageBytes)
+	}
+	if time.Second/sharedcheck.Interval != 4 {
+		t.Errorf("%s says that at most four checks of the signing key begin in a second; the code has one begin every %v", secretStoreDoc, sharedcheck.Interval)
 	}
 
 	// The example is a configuration that the code takes, and the table
@@ -466,6 +471,9 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"When only Vault was restarted, as in step 5, leave this out: a service that runs signs again as soon as Vault is open.",
 		"When step 13 with `--new-store` is still to be done, do that instead: it restarts them.",
 		"If AGS and EGS already sign through the new Vault, only a Vault that this script made can take its place, and they need step 13 afterwards.",
+		"### 9. Go back to the Vault from before Never go back to a Vault that you left because of step 11: whoever has its unseal key can still sign there.",
+		"| `AGS and EGS could not sign with their new keys, so they would not start: …` (step 13) | nothing was stopped or changed. The rest of the line says why, in the words of this table. If Vault is sealed, open it with the first command of step 7. Then run step 13 again |",
+		"| `<service>.json would get <key> again, the key that the rotation with the backup <folder> replaced: …` (step 13) | this Vault is an earlier one that has no newer key for the service: do step 12, then step 13 again |",
 		"If AGS and EGS had moved to the keys of the Vault that you leave, do step 12 and then step 13 with `--new-store`. EGS has the earlier AGS key on its list of revoked ones, so it takes a new key.",
 		"So make a new Vault: step 4. It makes new signing keys. Then do steps 5 and 6, and step 13 with `--new-store`. From then on ES accepts nothing that the old keys sign, and what AGS signed before has to be published again.",
 		"This writes the newest keys of `ags.json` and `egs.json` into the configurations of AGS, EGS and ES, revokes the AGS key that was in use, empties ARS's index and restarts the four services. What AGS signed before has to be published again.",
@@ -476,14 +484,16 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"If you did not, somebody else changed the file or Vault: look in the audit log (Notes) first.",
 		"It also says what else a host needs whose AGS and EGS still have their keys in their configuration files.",
 		"It runs from an Execution-Substrate checkout of the merged commit on the host, which only root can change:",
-		"The entries under `changes` say what will happen. An agent can run both commands of this step, because no key is shown or asked for.",
+		"The entries under `changes` say what will happen. Vault has then signed with both new keys, so a sealed Vault shows here, before a service stops. An agent can run both commands of this step, because no key is shown or asked for.",
 		"Then wait a minute and run the last command again: it shows what the rotation said. Expect `\"result\": \"rotated\"`. With any other result it has put the configurations back, or says what it could not put back.",
 		"| `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, \"When to use `--new-store`\" |",
 		"After step 13 this way is closed, because they could not sign any more.",
 		"The services then need new signing keys from a new `init` (step 4), and step 13 with `--new-store` moves them there. Do both before that restart, at a time that suits you: until then the services work.",
 	)
 	rotation := mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py")
-	assertContainsAll(t, "scripts/internal/remote_alpha_rotate_signing_keys.py", rotation, `add_argument("--new-store"`, "with --new-store\"", ", which is not among the keys in {path}. ")
+	assertContainsAll(t, "scripts/internal/remote_alpha_rotate_signing_keys.py", rotation, `add_argument("--new-store"`, "with --new-store\"", ", which is not among the keys in {path}. ",
+		`"AGS and EGS could not sign with their new keys, so they would not start: "`, " again, the key that the rotation with the ",
+		`os.path.join(SCRIPTS_DIR, "vault_setup.sh")`)
 	assertContainsAll(t, vaultSetupScript, script, "`"+rotationWrapper+" apply --new-store`")
 	// The commands between these two are run by the script's own tests.
 	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),

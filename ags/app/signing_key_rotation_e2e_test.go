@@ -281,6 +281,8 @@ func newRotationE2EHost(t *testing.T) *rotationE2EHost {
 	for name, body := range map[string]string{
 		"systemctl": fmt.Sprintf(rotationE2ESystemctl, h.state),
 		"curl":      rotationE2ECurl,
+		// The services themselves try their keys when they start here.
+		"vault_setup.sh": "#!/bin/sh\n",
 	} {
 		if err := os.WriteFile(filepath.Join(h.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -308,6 +310,7 @@ func (h *rotationE2EHost) run(args ...string) (map[string]any, string, int) {
 	cmd.Env = append(os.Environ(),
 		"SIGNING_KEY_ROTATION_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
 		"SIGNING_KEY_ROTATION_TEST_CURL="+filepath.Join(h.bin, "curl"),
+		"SIGNING_KEY_ROTATION_TEST_VAULT_SETUP="+filepath.Join(h.bin, "vault_setup.sh"),
 		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=5",
 		"SIGNING_KEY_ROTATION_TEST_PROC="+filepath.Join(h.state, "proc"))
 	var stdout, stderr bytes.Buffer

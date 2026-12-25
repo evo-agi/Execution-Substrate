@@ -2207,6 +2207,108 @@ func TestVaultSetupMakesTheNextSigningKey(t *testing.T) {
 	}
 }
 
+// TestVaultSetupTriesTheNewestSigningKeys: check --newest-signing-keys says
+// whether AGS and EGS could sign with the last key of their settings, which
+// the services do not use yet. It says nothing about ES, which can have no
+// user of its own, and it changes nothing.
+func TestVaultSetupTriesTheNewestSigningKeys(t *testing.T) {
+	t.Parallel()
+	h := newVaultHost(t)
+	h.init(t)
+	h.run(t, "configure --new-signing-key ags", [2]string{"paste): ", h.key + "\n"}).requireGood(t)
+	ags, egs := h.accounts["ags"], h.accounts["egs"]
+	try := func(t *testing.T) vaultSetupRun {
+		t.Helper()
+		files := filesBelow(t, h.path("etc"))
+		run := h.run(t, "check --newest-signing-keys")
+		if !maps.Equal(filesBelow(t, h.path("etc")), files) {
+			t.Error("the check changed a file")
+		}
+		return run
+	}
+	requireLines := func(t *testing.T, run vaultSetupRun, code int, lines ...string) {
+		t.Helper()
+		result := "Result: everything is as it should be"
+		if code != 0 {
+			result = "Result: something needs attention, see the lines with [fail]"
+		}
+		if want := strings.Join(append(lines, result), "\n") + "\n"; run.code != code || run.output != want {
+			t.Errorf("exit status %d:\n%s\nwant exit status %d:\n%s", run.code, run.output, code, want)
+		}
+	}
+	const open = "[ok] Vault is open"
+	agsGood, egsGood := "[ok] ags can sign with ags-signing-2, as the user "+ags, "[ok] egs can sign with egs-signing-1, as the user "+egs
+
+	es := h.accounts["es"]
+	h.accounts["es"] = "no-such-user"
+	inside := h.inside(t)
+	requireLines(t, try(t), 0, open, agsGood, egsGood)
+	if after := h.inside(t); after != inside {
+		t.Errorf("the check changed something in Vault:\n%s\nand before\n%s", after, inside)
+	}
+	h.accounts["es"] = es
+
+	t.Run("no right to use the new key", func(t *testing.T) {
+		root := h.root(t)
+		text := root.call(t, http.MethodGet, "sys/policies/acl/ags", nil)["data"].(map[string]any)["policy"].(string)
+		setPolicy("ags", strings.ReplaceAll(text, "ags-signing-2", "ags-signing-3"))(t, root)
+		requireLines(t, try(t), 1, open, "[fail] ags can sign with ags-signing-2, as the user "+ags+
+			": Vault refused the signature with HTTP 403: run this script's action configure", egsGood)
+		setPolicy("ags", text)(t, root)
+	})
+	t.Run("another public key in the settings", func(t *testing.T) {
+		settings := h.read(t, "etc/secret-store/egs.json")
+		h.replace(t, "etc/secret-store/egs.json", h.settings(t, "egs").SigningKeys[0].PublicKeyHex, h.settings(t, "ags").SigningKeys[0].PublicKeyHex)
+		requireLines(t, try(t), 1, open, agsGood, "[fail] egs can sign with egs-signing-1, as the user "+egs+
+			": the signature does not fit the public key in "+h.path("etc/secret-store/egs.json"))
+		h.write(t, "etc/secret-store/egs.json", settings)
+	})
+	t.Run("damaged settings", func(t *testing.T) {
+		settings := h.read(t, "etc/secret-store/ags.json")
+		h.replace(t, "etc/secret-store/ags.json", `"role": "ags"`, `"role": "egs"`)
+		requireLines(t, try(t), 1, open, "[fail] ags's settings: "+h.path("etc/secret-store/ags.json")+" is missing or damaged: run configure", egsGood)
+		h.write(t, "etc/secret-store/ags.json", settings)
+	})
+	t.Run("a login key that the service cannot read", func(t *testing.T) {
+		if os.Getuid() != 0 {
+			t.Skip("needs root: the service has to be another user than the check")
+		}
+		key := h.path("etc/secret-store/ags-key.pem")
+		if err := os.Chmod(key, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if run := try(t); run.code != 1 || !strings.Contains(run.output, "[fail] ags can sign with ags-signing-2, as the user "+ags+": ") || !strings.Contains(run.output, egsGood) {
+			t.Errorf("exit status %d:\n%s", run.code, run.output)
+		}
+		if err := os.Chmod(key, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		requireLines(t, try(t), 0, open, agsGood, egsGood)
+	})
+	t.Run("a login that Vault does not take", func(t *testing.T) {
+		root := h.root(t)
+		role := root.call(t, http.MethodGet, "auth/cert/certs/egs", nil)["data"].(map[string]any)
+		root.call(t, http.MethodDelete, "auth/cert/certs/egs", nil)
+		if run := try(t); run.code != 1 || !strings.Contains(run.output, "[fail] egs can sign with egs-signing-1, as the user "+egs+": Vault refused the login with HTTP 4") ||
+			!strings.Contains(run.output, agsGood) {
+			t.Errorf("exit status %d:\n%s", run.code, run.output)
+		}
+		root.call(t, http.MethodPost, "auth/cert/certs/egs", role)
+	})
+	t.Run("a sealed Vault", func(t *testing.T) {
+		h.systemctl(t, "stop")
+		h.systemctl(t, "start")
+		requireLines(t, try(t), 1, "[fail] Vault is open: it is sealed: run unseal")
+		h.systemctl(t, "stop")
+		if run := try(t); run.code != 1 || !strings.HasPrefix(run.output, "[fail] Vault is open: Vault does not answer at ") {
+			t.Errorf("exit status %d:\n%s", run.code, run.output)
+		}
+	})
+	if run := h.run(t, "configure --newest-signing-keys"); run.code != 2 || !strings.Contains(run.output+run.terminal, "--newest-signing-keys goes with check only") {
+		t.Errorf("configure with the option: exit status %d:\n%s", run.code, run.output)
+	}
+}
+
 // Everybody on the host can disturb Vault while it makes a root token. That
 // must not look like a wrong unseal key. A signal must not leave a root token.
 func TestVaultSetupMakesItsRootTokenUndisturbed(t *testing.T) {

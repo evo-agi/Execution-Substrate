@@ -266,6 +266,16 @@ if [[ "$url" == */v1/executions:contract && -e "$s/contract-code" ]]; then code=
 answer "$body" "$code"
 `
 
+// The fake vault_setup.sh logs its arguments. It says that all is well, or,
+// with store-says in the state folder, what that file holds, and fails.
+const rotationFakeVaultSetup = `#!/usr/bin/env bash
+set -u
+s=%q
+echo "vault_setup $*" >> "$s/calls.log"
+if [[ -e "$s/store-says" ]]; then cat "$s/store-says"; exit 1; fi
+echo "Result: everything is as it should be"
+`
+
 type rotationHost struct {
 	t      *testing.T
 	root   string
@@ -273,6 +283,7 @@ type rotationHost struct {
 	state  string
 	helper string
 	env    []string
+	pid    int // of the rotation that runPausedAt started last
 }
 
 var rotationConfigPaths = map[string]string{
@@ -325,8 +336,9 @@ func newRotationHost(t *testing.T) *rotationHost {
 	h.write("etc/execution-substrate/healthcheck.env",
 		[]byte("CA_CERT=/etc/execution-substrate/tls/ca.pem\nOPERATOR_CERT=/etc/x/op.pem\nOPERATOR_KEY=/etc/x/op-key.pem\n"), 0o640)
 	for name, script := range map[string]string{
-		"systemctl": fmt.Sprintf(rotationFakeSystemctl, h.state, h.root),
-		"curl":      fmt.Sprintf(rotationFakeCurl, h.state),
+		"systemctl":      fmt.Sprintf(rotationFakeSystemctl, h.state, h.root),
+		"curl":           fmt.Sprintf(rotationFakeCurl, h.state),
+		"vault_setup.sh": fmt.Sprintf(rotationFakeVaultSetup, h.state),
 	} {
 		if err := os.WriteFile(filepath.Join(h.bin, name), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
@@ -357,7 +369,9 @@ func newRotationHost(t *testing.T) *rotationHost {
 		if err := os.WriteFile(filepath.Join(h.state, "port-"+unit), []byte(strconv.Itoa(port)), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		start := exec.Command(filepath.Join(h.bin, "systemctl"), "restart", unit)
+		// Through bash: Linux refuses to start a file that another test's new
+		// process still has open for writing.
+		start := exec.Command("bash", filepath.Join(h.bin, "systemctl"), "restart", unit)
 		start.Dir = h.state
 		if out, err := start.CombinedOutput(); err != nil {
 			t.Fatalf("start the %s stand-in: %v %s", unit, err, out)
@@ -515,19 +529,24 @@ func (h *rotationHost) doc(name string) map[string]any {
 func (h *rotationHost) makeNextKeys() {
 	h.t.Helper()
 	for role := range rotationStorePaths {
-		h.editStore(role, func(d map[string]any) {
-			keys := d["signing_keys"].([]any)
-			if keys[len(keys)-1].(map[string]any)["name"] != h.doc(role)["signer"].(map[string]any)["key_name"] {
-				return
-			}
-			public, _, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				h.t.Fatal(err)
-			}
-			d["signing_keys"] = append(keys, map[string]any{"name": fmt.Sprintf("%s-signing-%d", role, len(keys)+1),
-				"public_key_hex": hex.EncodeToString(public)})
-		})
+		keys := h.storeKeys(role)
+		if keys[len(keys)-1].(map[string]any)["name"] == h.doc(role)["signer"].(map[string]any)["key_name"] {
+			h.makeNextKey(role)
+		}
 	}
+}
+
+func (h *rotationHost) makeNextKey(role string) {
+	h.t.Helper()
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.editStore(role, func(d map[string]any) {
+		keys := d["signing_keys"].([]any)
+		d["signing_keys"] = append(keys, map[string]any{"name": fmt.Sprintf("%s-signing-%d", role, len(keys)+1),
+			"public_key_hex": hex.EncodeToString(public)})
+	})
 }
 
 // storeDoc is what vault_setup.sh wrote for role.
@@ -671,6 +690,7 @@ func (h *rotationHost) command(args ...string) *exec.Cmd {
 	cmd.Env = append(append(os.Environ(),
 		"SIGNING_KEY_ROTATION_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
 		"SIGNING_KEY_ROTATION_TEST_CURL="+filepath.Join(h.bin, "curl"),
+		"SIGNING_KEY_ROTATION_TEST_VAULT_SETUP="+filepath.Join(h.bin, "vault_setup.sh"),
 		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=60",
 		"SIGNING_KEY_ROTATION_TEST_PROC="+filepath.Join(h.state, "proc"),
 	), h.env...)

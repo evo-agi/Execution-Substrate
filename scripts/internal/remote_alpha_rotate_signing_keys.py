@@ -12,8 +12,9 @@ a key the rotation retires:
   check     (root, read-only) read the configs, ARS's index, the units and
             the backups; check that the configs agree with each other, that
             each unit starts with its config, that ARS, EGS, AGS and ES run
-            and answer, and that no earlier rotation was left half done; and
-            print every change apply would make
+            and answer, that the secret store signs with the new keys, and
+            that no earlier rotation was left half done; and print every
+            change apply would make
   apply     (root) check; back the three configs up; write AGS's and EGS's
             new signers, each the newest key the secret store has for it,
             EGS's allow list (the new AGS key ID instead of the old one, the
@@ -49,7 +50,10 @@ refuses when that is the key in use. The key ID that ES and EGS know a key by
 is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the
 public key. The old key stays in the store, so a rollback can sign with it.
 AGS and EGS listen only once the store has signed with the key their config
-names, so both answering after the restart shows that the new keys work.
+names, so both answering after the restart shows that the new keys work. A
+store that is sealed or does not take their login would show only then, with
+the services stopped. So check and apply have `scripts/vault_setup.sh check
+--newest-signing-keys` try both keys first, as the users ags and egs.
 
 After `scripts/vault_setup.sh init` has made a new store, AGS and EGS name keys
 that it does not have. They cannot sign any more, and after a restart they,
@@ -145,6 +149,7 @@ BINARY_DIR = "/usr/local/lib/execution-substrate/bin"
 HEALTH_WAIT_SECONDS = 60
 LISTEN_WAIT_SECONDS = 60
 SYSTEMCTL = "/usr/bin/systemctl"
+STORE_TRY_SECONDS = 180
 # Where the kernel shows each process's own root folder and mounts.
 PROC = "/proc"
 CURL = "/usr/bin/curl"
@@ -620,6 +625,20 @@ def systemctl(*args, check=True):
     return proc.stdout.decode(errors="replace")
 
 
+def store_problems():
+    """Why AGS or EGS could not sign with the newest key of each, or []."""
+    script = program("VAULT_SETUP", None if test_mode() else os.path.join(SCRIPTS_DIR, "vault_setup.sh"))
+    if script is None:
+        raise Refusal("a test has to name what stands in for scripts/vault_setup.sh")
+    proc = run([script, "check", "--newest-signing-keys"], timeout=STORE_TRY_SECONDS)
+    if proc.returncode == 0:
+        return []
+    said = (proc.stdout + proc.stderr).decode(errors="replace").splitlines()
+    wrong = [line.removeprefix("[fail] ") for line in said if line.startswith(("[fail] ", "vault setup: "))]
+    return ["AGS and EGS could not sign with their new keys, so they would not start: "
+            + ("; ".join(wrong) or f"scripts/vault_setup.sh ended with status {proc.returncode}")[:1000]]
+
+
 def units_active():
     out = systemctl("is-active", *UNITS, check=False).split()
     return dict(zip(UNITS, out + ["unknown"] * (len(UNITS) - len(out))))
@@ -919,9 +938,9 @@ def new_signer(role, path, doc, new_store):
         names = [key["name"] for key in keys if key["public_key_hex"] == signer["public_key_hex"]]
         if not names:
             if not new_store:
-                raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}. When "
-                              "`scripts/vault_setup.sh init` has made a new store since that key was made, run this again "
-                              "with --new-store")
+                raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}. None "
+                              f"there has its public key {signer['public_key_hex']}. When `scripts/vault_setup.sh init` has "
+                              "made a new store since that key was made, run this again with --new-store")
             elsewhere = True
         elif doc.get("secret_store") != settings["secret_store"]:
             raise Refusal(f"{role}.json secret_store is not the one in {path}, so the keys there may be another store's")
@@ -1281,6 +1300,28 @@ def backup_entries():
     return [(name, os.path.join(root, name)) for name in names]
 
 
+def given_up_problems(new):
+    """Keys that a service would get and that an earlier rotation took from
+    it: each backup holds the configs, and so the keys, from before its
+    rotation. That is so after a way back to an earlier store. EGS keeps no
+    list of the EGS keys that are given up, and its list of AGS keys has IDs,
+    which can have been given by hand."""
+    problems = []
+    for role, signer in new.items():
+        for name, path in backup_entries():
+            try:
+                data, _ = read_regular_file(os.path.join(path, f"{role}.json"))
+                before = parse_strict(data, name)["signer"]["public_key_hex"]
+            except (Refusal, KeyError, TypeError):
+                continue  # unfinished_problems and rollback judge the backup itself
+            if before == signer["public_key_hex"]:
+                problems.append(f"{role}.json would get {signer['key_name']} again, the key that the rotation with the "
+                                f"backup {os.path.join(BACKUP_ROOT, name)} replaced: make another with "
+                                f"`scripts/vault_setup.sh configure --new-signing-key {role}`")
+                break
+    return problems
+
+
 def recorded(path, name, shown):
     """The record name in the backup folder path, or None."""
     if not os.path.lexists(os.path.join(path, name)):
@@ -1420,6 +1461,11 @@ def inspect(mode, new_store):
                 except Refusal as exc:
                     problems.append(str(exc))
             report["new"] = new
+            if len(new) == len(STORE_SETTINGS):
+                try:
+                    problems += given_up_problems(new) + store_problems()
+                except Refusal as exc:
+                    problems.append(str(exc))
             if new_store and not elsewhere:
                 problems.append("neither AGS nor EGS signs with a key of another secret store: leave out --new-store")
             if "ags" in new and new["ags"]["key_id"] in docs["egs"]["runtime_trust"]["signer_policy"].get("revoked_signers", []):

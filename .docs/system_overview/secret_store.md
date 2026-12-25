@@ -213,7 +213,7 @@ operator are in the runbook
 | `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
 | `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |
 | `unseal` | opens Vault after a restart | the unseal key |
-| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |
+| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing. With `--newest-signing-keys` it says only whether AGS and EGS can sign with the newest key of each, which they may not use yet | nothing |
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |

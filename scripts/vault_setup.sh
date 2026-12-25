@@ -5,6 +5,7 @@
 #   sudo scripts/vault_setup.sh configure --new-signing-key ags  # and its next key
 #   sudo scripts/vault_setup.sh unseal     # after a restart of the host
 #   sudo scripts/vault_setup.sh check      # asks for nothing, changes nothing
+#   sudo scripts/vault_setup.sh check --newest-signing-keys  # only: can they sign?
 # A service that runs as another user than its own name: --account es=root
 # Contract: .docs/system_overview/secret_store.md
 set -euo pipefail

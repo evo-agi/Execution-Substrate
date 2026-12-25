@@ -48,8 +48,11 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 		{".docs/system_overview/remote_supported_host_alpha.md", "## Remote Signing Key Rotation", "After the rotation ES refuses evidence sealed with the old AGS key.", []string{
 			"The rotation changes only `ags.json`, `egs.json`, `es.json` and ARS's index file; it does not change a binary, a unit file, TLS material, `ars.json`, a key in the store, or a blob ARS stores.",
 			"where both then wait, unused, for the rotation: ```bash sudo scripts/vault_setup.sh configure --new-signing-key ags --new-signing-key egs ```",
-			"AGS, EGS and ES that sign and verify this way refuse the old configs, and older ones refuse the new configs. So the new binaries of the three services have to be in place, without a restart, before `apply`, which restarts all of them.",
+			"AGS and EGS that sign this way refuse the old configs, and older ones refuse the new configs. ES takes the configs as before, but a new ES accepts nothing that AGS and EGS sign the old way (`.docs/system_overview/contracts.md`, section 3), and an older ES nothing that they sign the new way. So the new binaries of the three services have to be in place, without a restart, before `apply`, which restarts all of them.",
 			"When that `apply` rolls back, it ends `rolled_back_unhealthy`, because the new binaries refuse the configs that it puts back: put the old binaries back and restart the services.",
+			"The same helps when one of the three was restarted on its new binary before `apply`: AGS and EGS do not start with the old configs, nor ES with a trust model signed the old way, and `check` refuses a host where one of them does not run. Then put the new binaries in place again, without a restart.",
+			"- the store does not sign with both keys that AGS and EGS would get, when each service's user logs in and asks for it: for example because the store is sealed. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so `apply` finds it before it stops a service;",
+			"- AGS or EGS would get a key that an earlier rotation replaced, as the configs in the backups show. That is so after a way back to an earlier store, and `check` names the command that makes another key;",
 			"- AGS's or EGS's `signer` is not exactly an Ed25519 key with its four fields, or AGS and EGS share a key;",
 			"where `configure` writes the way to the store and the service's signing keys, is not such a file of root's that nobody else can write, or names a key that is not finished;",
 			"- AGS or EGS signs with a key that is not in that file, and `--new-store` is not given;",
@@ -61,7 +64,7 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 			"1. takes, for AGS and for EGS, the last key of that file. The key ID is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the public key. The rotation never sees a private key;",
 			"The folder is built under a `.incomplete-` name and gets its final name only once every copy is on disk and each config still holds what `check` read;",
 			"ES fetches EGS's trust policy and verifies it with `verification.trust_model` before it listens (`es/app/app.go`, `Start`), so ES answering shows that ES and the new EGS key agree.",
-			"- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only.",
+			"- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only, and has the store sign a fixed text with each new key.",
 			"- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply [--new-store]` runs the same checks, then the steps below.",
 			"Mounts that show the same file, as `ProtectSystem=` or `ReadOnlyPaths=` make, pass.",
 			"A `systemctl reset-failed` before each lets systemd start a unit that failed too often before.",
@@ -71,7 +74,7 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 		{".docs/system_overview/remote_supported_host_alpha.md", "Other copies of the configs are out of date too.", "stand-in listeners for ARS and EGS", []string{
 			"none of them is a valid rollback target after the rotation.",
 			"A backup of the rotation that moved the host to the store, and every older one, holds private keys: its `ags.json` and `egs.json` have them. Once the rotated host has run its smoke test, delete those two files, and treat any copy of `/etc/execution-substrate` from that time as secret.",
-			"Once they are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.",
+			"Once they are deleted, the folder can no longer be rolled back. `check` and `apply` go on: of a finished rotation they need only the records (`summary.json`, `rollback-started.json`, `rollback.json`), and the store never had these keys.",
 			"Roll back only while the box runs binaries that accept the old configs, so after the move to the store, put the old binaries back first: otherwise the rollback ends `rolled_back_unhealthy` with the services down.",
 		}},
 		{".docs/system_overview/observability.md", "- the caller propagates `traceparent`", "Services must not invent parallel propagation formats", []string{

@@ -210,6 +210,7 @@ skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRo
 skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
 skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
+skips-itself execution-substrate/scripts TestVaultSetupTriesTheNewestSigningKeys
 
 # The ES upgrade against a real Nomad, which the test starts on the box's own
 # nomad.hcl. That config's client settings are Linux's, so the test skips
@@ -237,10 +238,12 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachS
 skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
-# The signing key rotation's test of the settings that scripts/vault_setup.sh
-# writes runs that script, which is for Linux only (see the setup of Vault
-# above), so it skips itself. go.yml runs it.
+# The signing key rotation's tests of the settings that scripts/vault_setup.sh
+# writes, and of what it says about the new keys, run that script, which is for
+# Linux only (see the setup of Vault above), so they skip themselves. go.yml
+# runs them.
 skips-itself execution-substrate/scripts TestSigningKeyRotationTakesWhatVaultSetupWrites
+skips-itself execution-substrate/scripts TestSigningKeyRotationTriesTheKeysInVault
 
 # The test that the user identity lock's holders refuse a lock file of
 # another owner gives the file to another account, which needs root. The
