@@ -1145,16 +1145,22 @@ client_validate_run_id_or_die() {
 # helper sends requests from it. So each of these folders must belong to the
 # caller, to root or to the user who ran sudo, and may be writable by its group
 # or by others only when it is sticky, as /tmp is.
+#
+# A folder that belongs to the overflow user, or a refusal of /, means the
+# caller cannot tell accounts apart in a sandbox, so the next step says to run
+# outside it rather than to change the folder.
 client_make_output_folder_or_die() {
   local phase=$1
   local base=$2
   local name=$3
   local checked
+  local check_status
+  local next_step
 
   (umask 077 && mkdir -p -- "${base}") || exit 1
   # The answer is BASE's real path with a slash at the end: a link on the way
   # that somebody changes later leads nowhere else.
-  if ! checked="$(client_subshell_prepare; python3 -I - "${base}" <<'PY'
+  if checked="$(client_subshell_prepare; python3 -I - "${base}" <<'PY'
 import os
 import pathlib
 import stat
@@ -1164,6 +1170,12 @@ base = pathlib.Path(os.path.realpath(sys.argv[1]))
 trusted = {0, os.geteuid()}
 if os.environ.get("SUDO_UID", "").isdigit():
     trusted.add(int(os.environ["SUDO_UID"]))
+overflow = None
+try:
+    with open("/proc/sys/kernel/overflowuid", encoding="ascii") as file:
+        overflow = int(file.read().strip())
+except (OSError, ValueError):
+    pass
 # From / down: in a folder that passed, no other account can replace a folder
 # that passes next, so each one stays where it was looked at. The path has no
 # link in it, so a link here was put in since then and is refused.
@@ -1182,11 +1194,20 @@ for path in [*reversed(base.parents), base]:
         problem = "can be changed by its group"
     if problem:
         print(f"the output folder {base} is refused: {path} {problem}")
+        if str(path) == "/" or info.st_uid == overflow:
+            sys.exit(2)
         sys.exit(1)
 print(os.path.join(base, ""))
 PY
   )"; then
-    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${checked:-cannot check the output folder ${base}}" "Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    :
+  else
+    check_status=$?
+    next_step="Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    if [[ ${check_status} -eq 2 ]]; then
+      next_step="The script cannot tell accounts apart in this sandbox, so run it outside the sandbox and retry."
+    fi
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${checked:-cannot check the output folder ${base}}" "${next_step}"
     exit 1
   fi
   mktemp -d "${checked}${name}-XXXXXX"
