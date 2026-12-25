@@ -2,42 +2,88 @@ package scripts_test
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
 )
 
 // hostUpdatesStops runs one command of the tool again and again on copies of
-// a host, and stops it before every step that changes something: the tool is
-// killed there, or the step fails. Python's audit hook sees each change of a
-// file before it happens, also one that is new in the tool, and host_run
-// stands in for the programs the tool starts. After each stop it asks check,
-// does once what check says, and wants the host whole again.
+// a host, and stops it at every step that changes something: the tool is
+// killed there, gets a signal, or the step fails before or after it takes
+// effect. Python's audit hook sees each change of a file before it happens,
+// also one that is new in the tool, and host_run stands in for the programs
+// the tool starts. After each stop it asks check, does once what check says,
+// and wants the host whole again.
 const hostUpdatesStops = `
-import contextlib, importlib.util, io, os, re, shutil, subprocess, sys
+import builtins, contextlib, importlib.util, io, os, re, shutil, signal, subprocess, sys
 path, base, what, mode = sys.argv[1:5]
 spec = importlib.util.spec_from_file_location("tool", path)
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 tool.WAIT_SECONDS = 0
 tool.HOST_ROOT = base  # for its bash: macOS has none in /usr/bin
+# The stops end this process, not the power: syncing only slows the copies.
+os.sync = lambda: None
+os.fsync = lambda fd: None
 pin = tool.pinned_release()
 tool.pinned_release = lambda: pin
+new_tag = "Nomad v" + ".".join(str(part) for part in pin["version"])
+new_version = ".".join(str(part) for part in pin["version"])
+failing = what == "upgrade-nomad whose new Nomad does not pass"
+SIGNALS = ("SIGTERM", "SIGHUP", "SIGINT")
 root = base
 steps = stop_at = quiet = 0
+pending = None
+in_makedirs = 0
+ignores = False
+tool_write_note = tool.write_note
+
+def mark_note(note):
+    global ignores
+    ignores = True
+    return tool_write_note(note)
+
+tool.write_note = mark_note
+
+def hit(what):
+    global steps
+    if quiet:
+        return False
+    steps += 1
+    return steps == stop_at
+
+def mark(what):
+    place = what.replace(root, "")
+    with silence():
+        with open(root + "/fake/stopped", "w") as handle:
+            handle.write(place)
+    return place
 
 def step(what):
-    global steps
+    global steps, pending
     if quiet:
         return
     steps += 1
-    if steps == stop_at:
+    if mode == "locate":
+        if what.replace(root, "") == "before /usr/bin/systemctl daemon-reload":
+            with silence():
+                write("/fake/stopped", str(steps))
+        return
+    if steps != stop_at:
+        return
+    place = mark(what)
+    if mode == "killed":
+        os._exit(137)
+    if mode in SIGNALS:
         with silence():
-            with open(root + "/fake/stopped", "w") as handle:
-                handle.write(what.replace(root, ""))
-        if mode == "killed":
-            os._exit(137)
-        raise OSError(5, "Input/output error (injected)", what.replace(root, ""))
+            write("/fake/ignored", "1" if ignores else "0")
+        os.kill(os.getpid(), getattr(signal, mode))
+        return
+    if mode == "failed after":
+        pending = OSError(5, "Input/output error (injected)", place)
+        return
+    raise OSError(5, "Input/output error (injected)", place)
 
 @contextlib.contextmanager
 def silence():
@@ -47,6 +93,93 @@ def silence():
         yield
     finally:
         quiet -= 1
+
+def wrap_changes():
+    global pending, in_makedirs
+    close = os.close
+
+    def after(result, error):
+        if isinstance(result, int):
+            with contextlib.suppress(OSError):
+                close(result)
+        elif hasattr(result, "close"):
+            with contextlib.suppress(OSError):
+                result.close()
+        with silence():
+            write("/fake/after", "1")
+        raise error
+
+    def wrap(name):
+        original = getattr(os, name, None)
+        if original is None:
+            return
+
+        def called(*args, **kwargs):
+            global pending
+            try:
+                result = original(*args, **kwargs)
+            except BaseException:
+                pending = None
+                raise
+            if pending is not None:
+                error, pending = pending, None
+                after(result, error)
+            return result
+
+        setattr(os, name, called)
+
+    for name in ("rename", "replace", "remove", "unlink", "rmdir", "chmod", "fchmod", "chown", "fchown", "symlink", "link",
+                 "removexattr", "setxattr", "truncate", "ftruncate", "utime", "open"):
+        wrap(name)
+    original_mkdir = os.mkdir
+
+    def mkdir(*args, **kwargs):
+        global pending
+        try:
+            result = original_mkdir(*args, **kwargs)
+        except BaseException:
+            if not in_makedirs:
+                pending = None
+            raise
+        if pending is not None and not in_makedirs:
+            error, pending = pending, None
+            after(result, error)
+        return result
+
+    os.mkdir = mkdir
+    original_makedirs = os.makedirs
+
+    def makedirs(*args, **kwargs):
+        global pending, in_makedirs
+        in_makedirs += 1
+        try:
+            result = original_makedirs(*args, **kwargs)
+        except BaseException:
+            pending = None
+            raise
+        finally:
+            in_makedirs -= 1
+        if pending is not None:
+            error, pending = pending, None
+            after(result, error)
+        return result
+
+    os.makedirs = makedirs
+    original_open = builtins.open
+
+    def opened(*args, **kwargs):
+        global pending
+        try:
+            result = original_open(*args, **kwargs)
+        except BaseException:
+            pending = None
+            raise
+        if pending is not None:
+            error, pending = pending, None
+            after(result, error)
+        return result
+
+    builtins.open = opened
 
 CHANGES = {"os.rename", "os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.symlink", "os.link", "os.removexattr", "os.setxattr", "os.truncate", "os.utime"}
 
@@ -135,6 +268,8 @@ def host_answer(args):
     if line.endswith("/health"):
         return text("/fake/health") + "\n200\n" if state("es.service") == "active" else None
     if "/v1/allocations" in line or "nomad_acl.py" in line:
+        if failing and "nomad_acl.py" in line and " placement " in line and new_tag in text(tool.NOMAD_PROGRAM):
+            return None
         return "[]" if state("nomad.service") == "active" and state("docker.service") == "active" else None
     if args[0].endswith("apt-get"):
         return text("/fake/apt-simulation")
@@ -157,10 +292,22 @@ def host_run(*args, timeout=120, env=None, check=True):
     if changes:
         # Two places to stop: before the program does it, and after.
         try:
-            step("before " + name)
-            with silence():
-                problem = host_change(args)
-            step("after " + name)
+            if mode == "failed after":
+                before = hit("before " + name)
+                with silence():
+                    problem = host_change(args)
+                if before or hit("after " + name):
+                    place = mark("before " + name if before else "after " + name)
+                    with silence():
+                        write("/fake/after", "1")
+                        if not check:
+                            write("/fake/silent", "1")
+                    raise OSError(5, "Input/output error (injected)", place)
+            else:
+                step("before " + name)
+                with silence():
+                    problem = host_change(args)
+                step("after " + name)
         except OSError as exc:
             problem = str(exc)
         if problem and check:
@@ -186,6 +333,11 @@ def run(host_root, at, *args):
         os.dup2(out[1], 2)
         code = 70
         try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            if mode == "failed after":
+                wrap_changes()
             sys.addaudithook(hook)
             code = tool.main(["--host-root", host_root, *args])
         except BaseException:
@@ -242,15 +394,14 @@ if args == ["rollback-nomad"]:
     if what == "rollback-nomad after a kill":
         # In the middle of the upgrade: the new program and unit are there, and
         # systemd still has the old unit loaded.
-        wanted, mode = mode, "killed"
-        _, _, total = run(copy(work), 0, "upgrade-nomad")
-        for number in range(1, total + 1):
-            run(copy(work), number, "upgrade-nomad")
-            with open(work + "/fake/stopped") as handle:
-                if handle.read() == "before /usr/bin/systemctl daemon-reload":
-                    break
-        else:
+        wanted, mode = mode, "locate"
+        _, _, _ = run(copy(work), 0, "upgrade-nomad")
+        if not os.path.exists(work + "/fake/stopped"):
             raise AssertionError("the upgrade never wrote the unit")
+        with open(work + "/fake/stopped") as handle:
+            number = int(handle.read())
+        mode = "killed"
+        run(copy(work), number, "upgrade-nomad")
         mode = wanted
         shutil.rmtree(base)
         shutil.copytree(work, base, symlinks=True)
@@ -261,18 +412,51 @@ if args == ["rollback-nomad"]:
         before = [files(base)]
     args += ["--backup-dir", BACKUPS + "/" + os.listdir(base + BACKUPS)[0]]
 code, output, total = run(copy(work), 0, *args)
-assert code == 0 and not down(work), output
+if failing:
+    assert code == 1 and "the upgrade failed:" in output and " did not pass, and Nomad " in output and "is back" in output, output
+else:
+    assert code == 0, output
+assert not down(work), output
 after = files(work)
-assert total > 20, total
+minimum = {"upgrade-nomad": 75, "rollback-nomad": 56, "rollback-nomad after a kill": 53, "run-window": 26,
+           "install-window": 49, "remove-window": 14, "upgrade-nomad whose new Nomad does not pass": 114}
+assert total >= minimum[what], total
+
+def completed(code, output):
+    if failing:
+        return code == 1 and "the upgrade failed:" in output and " did not pass, and Nomad " in output and "is back" in output
+    if args[0] == "upgrade-nomad":
+        return code == 0 and new_version + " runs" in output
+    if args[0] == "rollback-nomad":
+        return code == 0 and "the rollback is complete" in output
+    if args[0] == "run-window":
+        return code == 0 and "ES is ready" in output
+    if args[0] == "install-window":
+        return code == 0 and "the update window is installed" in output
+    return code == 0 and "the update window is removed" in output
+
+window_cmd = args[0] in ("install-window", "remove-window")
 wrong = 0
 for number in range(1, total + 1):
     code, output, _ = run(copy(work), number, *args)
     problems = []
     with open(work + "/fake/stopped") as handle:
         place = handle.read()
-    if mode == "failed":
+    if mode in SIGNALS:
+        with open(work + "/fake/ignored") as handle:
+            ignored = handle.read().strip()
+        if ignored == "1" and not completed(code, output):
+            problems.append(f"a signal {mode} after ES stopped ended the run: {code} {output}")
+        elif ignored == "0" and completed(code, output):
+            problems.append(f"a signal {mode} before ES stopped did not end the run")
+    if mode in ("failed", "failed after"):
         if "Traceback" in output:
             problems.append("it ends in a traceback")
+        if mode == "failed after":
+            if not os.path.exists(work + "/fake/after"):
+                problems.append("the failed step was not let through")
+            elif not os.path.exists(work + "/fake/silent") and ("Input/output error (injected)" not in output or code == 0):
+                problems.append(f"the failed step did not end the run: {code} {output}")
         if "nothing was changed:" in output and down(work) and before:
             problems.append("it says that nothing was changed")
         unnamed = [name for name in down(work) if f"this run stopped {name}: it is inactive" not in output and code]
@@ -285,8 +469,13 @@ for number in range(1, total + 1):
     if checked not in (0, 1) or "host updates: " in report or "update window" not in report:
         problems.append("check does not get to its end: " + report)
     way = re.search(r"rollback-nomad (--backup-dir) (\S+)$", report, re.M)
-    if way or "run-window finishes it" in report:
-        advice = ["rollback-nomad", *way.groups()] if way else ["run-window"]
+    if way or "run-window finishes it" in report or window_cmd and "run install-window" in report:
+        if way:
+            advice = ["rollback-nomad", *way.groups()]
+        elif "run-window finishes it" in report:
+            advice = ["run-window"]
+        else:
+            advice = ["install-window"]
         again, told, _ = run(work, 0, *advice)
         if again:
             problems.append(f"{advice[0]}, which check names, fails: {told}")
@@ -319,8 +508,16 @@ sys.exit(1 if wrong else 0)
 
 func TestHostUpdatesSurvivesAStopAtEveryStep(t *testing.T) {
 	t.Parallel()
-	for _, what := range []string{"upgrade-nomad", "rollback-nomad", "rollback-nomad after a kill", "run-window"} {
-		for _, mode := range []string{"killed", "failed"} {
+	all := os.Getenv("ES_HOST_UPDATES_STOP_ALL") == "1"
+	for _, what := range []string{"upgrade-nomad", "rollback-nomad", "rollback-nomad after a kill", "run-window", "install-window",
+		"remove-window", "upgrade-nomad whose new Nomad does not pass"} {
+		for _, mode := range []string{"killed", "failed", "failed after", "SIGTERM", "SIGHUP", "SIGINT"} {
+			// Every command runs killed and failed, except the window commands
+			// and the failing upgrade, which run failed; the remaining modes run
+			// on one case each, unless ES_HOST_UPDATES_STOP_ALL=1 asks for all.
+			if !all && !hostUpdatesStopDefaultCase(what, mode) {
+				continue
+			}
 			t.Run(what+" "+mode, func(t *testing.T) {
 				t.Parallel()
 				h := newUpdatesHost(t)
@@ -332,6 +529,16 @@ func TestHostUpdatesSurvivesAStopAtEveryStep(t *testing.T) {
 						h.replaced(name, fmt.Sprint(10+i), replacedLibrary, map[bool]string{true: nomadProgram, false: "/usr/bin/" + name}[name == "nomad"])
 					}
 				}
+				if what == "install-window" {
+					h.write(windowStamp, "", 0o644)
+				}
+				if what == "remove-window" {
+					output, code, _ := h.run("install-window")
+					if code != 0 {
+						t.Fatalf("install-window: exit %d: %s", code, output)
+					}
+					h.write(windowStamp, "", 0o644)
+				}
 				cmd := exec.Command("python3", "-I", "-B", "-c", hostUpdatesStops, repoPath(hostUpdatesTool), h.root, what, mode)
 				cmd.Dir = h.root
 				output, err := cmd.CombinedOutput()
@@ -342,4 +549,17 @@ func TestHostUpdatesSurvivesAStopAtEveryStep(t *testing.T) {
 			})
 		}
 	}
+}
+
+func hostUpdatesStopDefaultCase(what, mode string) bool {
+	if mode == "killed" || mode == "failed" {
+		if what == "install-window" || what == "remove-window" || what == "upgrade-nomad whose new Nomad does not pass" {
+			return mode == "failed"
+		}
+		return true
+	}
+	if what == "upgrade-nomad" && mode == "failed after" {
+		return true
+	}
+	return what == "run-window" && (mode == "SIGTERM" || mode == "SIGHUP" || mode == "SIGINT")
 }
