@@ -57,30 +57,36 @@ func TestRemoteAlphaOperatorHealthcheckTLSRunStaysInItsStageFolder(t *testing.T)
 	for name, route := range routes {
 		args := append([]string{"recovery-session", route[0], "--ssh-target", "ds@m75q-test", "--interactive-tty"}, route[1:]...)
 
-		t.Run(name+"/replaced while sudo asks", func(t *testing.T) {
-			h := setupFakeRemoteAlphaESServiceTLSHarness(t)
-			other := filepath.Join(t.TempDir(), "other-folder.log")
-			// Like sudo, and unlike exec in Bash, this starts the command by the
-			// name it was given, not by a path made from $PWD.
-			writeExecutable(t, h.remoteBin, "sudo", "#!/usr/bin/env bash\nset -euo pipefail\n"+remoteAlphaOperatorReplaceStage+remoteAlphaOperatorStageOnFakeHost+
-				`replace_stage "${stage}" '`+other+`'
+		// Like sudo, and unlike exec in Bash, the stand-in starts the command by
+		// the name it was given, not by a path made from $PWD. sudo-rs, the sudo
+		// of newer Ubuntu releases, makes a full path of the command first.
+		for sudo, resolve := range map[string]string{
+			"sudo":    "",
+			"sudo-rs": `if [[ "$1" == */* && "$1" != /* ]]; then full="$(pwd -P)/$1"; shift; set -- "${full}" "$@"; fi` + "\n",
+		} {
+			t.Run(name+"/replaced while "+sudo+" asks", func(t *testing.T) {
+				h := setupFakeRemoteAlphaESServiceTLSHarness(t)
+				other := filepath.Join(t.TempDir(), "other-folder.log")
+				writeExecutable(t, h.remoteBin, "sudo", "#!/usr/bin/env bash\nset -euo pipefail\n"+remoteAlphaOperatorReplaceStage+remoteAlphaOperatorStageOnFakeHost+resolve+
+					`replace_stage "${stage}" '`+other+`'
 printf '%s\n' "$*" >>'`+h.sudoLog+`'
 "$@"
 `)
-			output, err := runRemoteAlphaOperatorWithPTY(t, h.env(), args...)
-			if err == nil {
-				t.Errorf("the route succeeded although its stage folder was gone:\n%s", output)
-			}
-			if got := remoteAlphaOperatorLogOf(t, h.sudoLog); !strings.Contains(got, remoteAlphaOperatorHealthcheckTLSHelperName) {
-				t.Fatalf("the run step did not reach sudo: %q\n%s", got, output)
-			}
-			if got := remoteAlphaOperatorLogOf(t, other); got != "" {
-				t.Errorf("the run step started a helper of another folder: %q\n%s", got, output)
-			}
-			if got := remoteAlphaOperatorLogOf(t, h.helperLog); got != "" {
-				t.Errorf("a helper ran: %q", got)
-			}
-		})
+				output, err := runRemoteAlphaOperatorWithPTY(t, h.env(), args...)
+				if err == nil {
+					t.Errorf("the route succeeded although its stage folder was gone:\n%s", output)
+				}
+				if got := remoteAlphaOperatorLogOf(t, h.sudoLog); !strings.Contains(got, remoteAlphaOperatorHealthcheckTLSHelperName) {
+					t.Fatalf("the run step did not reach sudo: %q\n%s", got, output)
+				}
+				if got := remoteAlphaOperatorLogOf(t, other); got != "" {
+					t.Errorf("the run step started a helper of another folder: %q\n%s", got, output)
+				}
+				if got := remoteAlphaOperatorLogOf(t, h.helperLog); got != "" {
+					t.Errorf("a helper ran: %q", got)
+				}
+			})
+		}
 
 		t.Run(name+"/link in its place after the check", func(t *testing.T) {
 			h := setupFakeRemoteAlphaESServiceTLSHarness(t)
