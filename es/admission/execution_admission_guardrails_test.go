@@ -3145,7 +3145,8 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 	// type. A generic body is the one place where code handles a value without
 	// naming its type, so each is a listed, reviewed declaration.
 	genericInventories := map[string][]string{
-		admissionPath: {"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]"},
+		admissionPath: {"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]",
+			"es/admission/stable_mount_table.go:readStableMountTable[T any]"},
 	}
 	validateGenerics := func(views []typedProductionView, importPath string) error {
 		want := genericInventories[importPath]
@@ -4468,7 +4469,7 @@ func TestOperationalGuardImportInventoryIsExact(t *testing.T) {
 		// the part as the loader does. It reads types only and holds no
 		// reflect.Value.
 		"es/config/part.go":                      "reflect sha256:853f74cd817005e572aa5558c90b8bbea2f027d494bf69e3541f49498bcc7ff7",
-		"es/admission/execution_roots_darwin.go": "unsafe sha256:ef4eb848684af759689740b9c7526dccff3a8c063fb3cf55485fa60ecd78531c",
+		"es/admission/execution_roots_darwin.go": "unsafe sha256:7212976ada238c5ba8f56635709036f7aa0d76bbf1d8ee603735d48cd303b771",
 		// Reviewed: the ES config loader walks the reflect.Type of the
 		// configuration to refuse keys encoding/json would match only by
 		// letter case. It reads types only and holds no reflect.Value.
@@ -8918,7 +8919,6 @@ es/admission/execution_roots_darwin.go:darwinFilesystemID
 es/admission/execution_roots_darwin.go:darwinHasDescendantMount
 es/admission/execution_roots_darwin.go:observeDarwinExecutionRoot
 es/admission/execution_roots_darwin.go:platformObserveExecutionRoots
-es/admission/execution_roots_darwin.go:readBoundedDarwinMounts
 es/admission/execution_roots_darwin.go:readStableDarwinMounts
 es/admission/executionlocator.go:executionLocator.JobID
 es/admission/executionlocator.go:newExecutionLocator
@@ -8954,6 +8954,7 @@ es/admission/runtimeidentity.go:runtimeIdentityHandoff.workspaceDir
 es/admission/runtimeidentity.go:runtimeIdentityHandoffForRun
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse
 es/admission/service.go:decodeCompatibleJSONDocument
+es/admission/stable_mount_table.go:readStableMountTable
 es/admission/staging_custody.go:claimRunRoot
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot
 es/admission/staging_custody.go:cleanCustodyRelative
@@ -9010,11 +9011,11 @@ es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 19
+builtin.append 18
 builtin.copy 3
 builtin.delete 1
-builtin.len 42
-builtin.make 11
+builtin.len 39
+builtin.make 9
 bytes:bytes.NewReader 1
 context:context.Cause 1
 crypto/rand:crypto/rand.Read 1
@@ -9026,7 +9027,7 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 13
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 122
+fmt:fmt.Errorf 117
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -9037,7 +9038,6 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
-golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Openat 1
@@ -9055,9 +9055,9 @@ net/url:(net/url.Values).Set 1
 os:(*os.File).Close 1
 os:os.NewFile 1
 path/filepath:path/filepath.Base 1
-path/filepath:path/filepath.Clean 8
+path/filepath:path/filepath.Clean 7
 path/filepath:path/filepath.Dir 1
-path/filepath:path/filepath.IsAbs 5
+path/filepath:path/filepath.IsAbs 4
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
@@ -9082,10 +9082,14 @@ strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
 `),
 		dynamic: planInventoryOccurrences(`
+es/admission/execution_roots_darwin.go:readStableDarwinMounts->execution-substrate/es/admission:execution-substrate/es/admission.readBoundedDarwinMounts 1
+es/admission/execution_roots_darwin.go:readStableDarwinMounts->execution-substrate/es/admission:execution-substrate/es/admission.sameStableMountTables 1
 es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Context).Err 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
+es/admission/stable_mount_table.go:readStableMountTable->call-through-equal 1
+es/admission/stable_mount_table.go:readStableMountTable->call-through-read 2
 es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
@@ -9140,18 +9144,28 @@ es/admission/execution_roots_linux.go:linuxHasDescendantMount
 es/admission/execution_roots_linux.go:observeLinuxExecutionRoot
 es/admission/execution_roots_linux.go:parseLinuxMountInfo
 es/admission/execution_roots_linux.go:platformObserveExecutionRoots
-es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo
 es/admission/execution_roots_linux.go:readStableLinuxMountInfo
 es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
+		linuxDynamic := make([]string, 0, len(inventory.dynamic)+1)
+		for _, value := range inventory.dynamic {
+			if strings.HasPrefix(value, "es/admission/execution_roots_darwin.go:") {
+				continue
+			}
+			linuxDynamic = append(linuxDynamic, value)
+		}
+		linuxDynamic = append(linuxDynamic,
+			"es/admission/execution_roots_linux.go:readStableLinuxMountInfo->"+
+				"execution-substrate/es/admission:execution-substrate/es/admission.readBoundedLinuxMountInfo")
+		sort.Strings(linuxDynamic)
+		inventory.dynamic = linuxDynamic
 		inventory.external = planInventoryOccurrences(`
 builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 51
+builtin.len 48
 builtin.make 13
-bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
 context:context.Cause 1
@@ -9166,7 +9180,7 @@ errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
 execution-substrate/internal/mountinfo:execution-substrate/internal/mountinfo.ParseRecord 1
-fmt:fmt.Errorf 132
+fmt:fmt.Errorf 130
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -9184,8 +9198,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Openat2 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
-io:io.LimitReader 1
-io:io.ReadAll 2
+io:io.ReadAll 1
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9193,9 +9206,8 @@ net/url:(*net/url.URL).ResolveReference 3
 net/url:(*net/url.URL).String 3
 net/url:(net/url.Values).Encode 1
 net/url:(net/url.Values).Set 1
-os:(*os.File).Close 2
+os:(*os.File).Close 1
 os:os.NewFile 1
-os:os.Open 1
 os:os.Readlink 1
 path/filepath:path/filepath.Base 1
 path/filepath:path/filepath.Clean 5
@@ -9224,7 +9236,6 @@ strings:strings.Split 6
 strings:strings.TrimPrefix 5
 strings:strings.TrimSpace 8
 `)
-		inventory.structured = append(inventory.structured, "es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo->io:io.ReadAll")
 		sort.Strings(inventory.reachable)
 		sort.Strings(inventory.external)
 		sort.Strings(inventory.structured)
