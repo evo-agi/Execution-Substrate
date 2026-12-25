@@ -3213,11 +3213,14 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		}
 		holdAs := func(t *testing.T, h *upgradeHost, how int) {
 			t.Helper()
-			fd, err := syscall.Open(h.path(strings.TrimPrefix(helperLock[1], "/")), syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			fd, err := syscall.Open(h.path(strings.TrimPrefix(helperLock[1], "/")), syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = syscall.Close(fd) })
+			t.Cleanup(func() {
+				_ = syscall.Flock(fd, syscall.LOCK_UN)
+				_ = syscall.Close(fd)
+			})
 			if err := syscall.Flock(fd, how|syscall.LOCK_NB); err != nil {
 				t.Fatal(err)
 			}
