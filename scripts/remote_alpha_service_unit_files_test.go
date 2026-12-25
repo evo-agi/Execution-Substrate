@@ -426,7 +426,7 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 // serviceLinkRefusal is what a tool that enables the unit says about its unit
 // file when that is a link over another name.
 func serviceLinkRefusal(unit, link string) string {
-	return link + " is a link that does not keep the name " + unit + " on the way to its file, and systemctl enable can take it for another unit; put the unit file itself there instead of the link, and run this tool again"
+	return link + " is a link that does not keep the name " + unit + " on the way to its file, so systemctl enable can enable another unit instead, and can have done so before; read the file that it leads to, run systemctl disable " + unit + " while the link is there, then put the file itself in its place, and run this tool again"
 }
 
 // systemctl enable follows a link to the unit file, also out of the folders for
@@ -447,6 +447,9 @@ func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
 		files []string
 		// link is the unit file when one of the links ends in another name.
 		link string
+		// open says that others can also write to something on the way, which
+		// the look names only once the link is right.
+		open bool
 	}{
 		{name: "a file elsewhere of the same name", files: []string{"far/a-b.service 644", "units/a-b.service -> ../far/a-b.service"}},
 		{name: "a file elsewhere of the same name, with its full path", files: []string{"far/a-b.service 644", "units/a-b.service -> ROOT/far/a-b.service"}},
@@ -464,6 +467,8 @@ func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
 		{name: "another unit, over a file elsewhere", files: []string{"units/d.service 644", "far/ 755", "far/x.service -> ../units/d.service", "units/a-b.service -> ../far/x.service"}, link: "units/a-b.service"},
 		{name: "another unit, over a link of the same name", files: []string{"more/d.service 644", "far/ 755", "far/a-b.service -> ../more/d.service", "units/a-b.service -> ROOT/far/a-b.service"}, link: "units/a-b.service"},
 		{name: "another unit, over links and a folder that is a link", files: []string{"units/d.service 644", "far/v1/ 755", "far/now -> v1", "far/v1/a-b.service -> ../../units/d.service", "units/a-b.service -> ../far/now/a-b.service"}, link: "units/a-b.service"},
+		{name: "another unit, over a folder above the one that a link leads to", files: []string{"units/d.service 644", "far/a-b.service 644", "far/deep/v1/ 755", "far/now -> deep/v1", "far/deep/a-b.service -> ../../units/d.service", "units/a-b.service -> ../far/now/../a-b.service"}, link: "units/a-b.service"},
+		{name: "another unit, over a folder that others can write", files: []string{"units/d.service 644", "far/ 777", "far/a-b.service -> ../units/d.service", "units/a-b.service -> ../far/a-b.service"}, link: "units/a-b.service", open: true},
 		{name: "another unit, over links that are too long for one path together", files: long, link: "units/a-b.service"},
 		{name: "another unit that is not there", files: []string{"far/ 755", "far/a-b.service -> ../units/d.service", "units/a-b.service -> ../far/a-b.service"}, link: "units/a-b.service"},
 		{name: "its own file, over another name", files: []string{"far/a-b.service 644", "far/d.service -> a-b.service", "units/a-b.service -> ../far/d.service"}, link: "units/a-b.service"},
@@ -494,16 +499,21 @@ func TestRemoteAlphaServiceUnitFileLinksKeepTheName(t *testing.T) {
 			if got := unitFilesProblem(t, root, unit, "", true); got != want {
 				t.Errorf("the look says %q, want %q", got, want)
 			}
-			if got := unitFilesProblem(t, root, unit, "", false); got != "" {
+			if got := unitFilesProblem(t, root, unit, "", false); (got != "") != tc.open || strings.Contains(got, "systemctl enable") {
 				t.Errorf("the look for a tool that does not enable the unit says %q", got)
 			}
 		})
 	}
-	t.Run("links that never end", func(t *testing.T) {
-		root := t.TempDir()
-		makeUnitFiles(t, root, []string{"units/ 755", "far/ 755", "far/a-b.service -> ../units/a-b.service", "units/a-b.service -> ../far/a-b.service"})
-		if got, want := unitFilesProblem(t, root, unit, "", true), "cannot look at "+filepath.Join(root, "units/a-b.service")+": Too many levels of symbolic links"; got != want {
-			t.Errorf("the look says %q, want %q", got, want)
-		}
-	})
+	for name, files := range map[string][]string{
+		"links that never end":                              {"far/ 755", "far/a-b.service -> ../units/a-b.service", "units/a-b.service -> ../far/a-b.service"},
+		"a link to itself, over a folder that is not there": {"units/a-b.service -> gone/../a-b.service"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			makeUnitFiles(t, root, append([]string{"units/ 755"}, files...))
+			if got, want := unitFilesProblem(t, root, unit, "", true), "cannot look at "+filepath.Join(root, "units/a-b.service")+": Too many levels of symbolic links"; got != want {
+				t.Errorf("the look says %q, want %q", got, want)
+			}
+		})
+	}
 }

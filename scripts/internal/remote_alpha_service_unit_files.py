@@ -97,13 +97,14 @@ def link_over_another_name(unit, searched):
     start, sign, _ = unit.partition("@")
     own = (unit, f"{start}@.service") if sign else (unit,)
     first = path = next((path for name in own for path in (f"{folder}/{name}" for folder in searched) if os.path.lexists(path)), "")
-    # foreign_on_the_way does not take links that never end.
-    while os.path.islink(path):
+    for _ in range(41):
+        if not os.path.islink(path):
+            return ""
         folder, name = os.path.split(os.readlink(path))
         if name not in own:
             return first
         path = os.path.join(os.path.realpath(os.path.join(os.path.dirname(path), folder)), name)
-    return ""
+    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), first)
 
 
 def more_than_wanted_by(path):
@@ -137,6 +138,15 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
     if not names or not searched or "FragmentPath" not in says:
         return f"systemd does not say which files {unit} is made of"
+    # This comes first, because the advice for anything else on the way to the
+    # file would change the link, and systemctl disable needs it as it was.
+    link = link_over_another_name(unit, searched) if enables else ""
+    if link:
+        return (
+            f"{shell_word(link)} is a link that does not keep the name {unit} on the way to its file, so systemctl enable can enable another "
+            f"unit instead, and can have done so before; read the file that it leads to, run systemctl disable {unit} while the link is "
+            "there, then put the file itself in its place, and run this tool again"
+        )
     names = unit_names(names, searched)
     # systemd loads a file that is new there with its next reload.
     files = [says["FragmentPath"], *(f"{folder}/{name}" for folder in searched for name in names)]
@@ -179,12 +189,6 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
             return f"{why}the files in it say as root; read them, then make it a folder of root's that only root can write, and run this tool again"
         return f"{why}it says as root; read it, then replace it with a new file of root's that says only what you want{or_remove_it}, and run this tool again"
     if enables:
-        link = link_over_another_name(unit, searched)
-        if link:
-            return (
-                f"{shell_word(link)} is a link that does not keep the name {unit} on the way to its file, and systemctl enable can take it "
-                "for another unit; put the unit file itself there instead of the link, and run this tool again"
-            )
         entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
         for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
             line = more_than_wanted_by(path)

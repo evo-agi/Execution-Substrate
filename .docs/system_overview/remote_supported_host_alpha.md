@@ -5749,8 +5749,14 @@ finds there, and stops. Take that line out, and run the helper again.
 for units and back in. When one of them ends in the name of another unit, it
 can enable that unit instead. So when the unit file is a link, each link on the
 way has to end in the service's own name. Otherwise a helper names the unit
-file whenever it looks at the files above, and stops. Put the file itself there
-instead of the link, and run the helper again.
+file whenever it looks at the files above, and stops. An earlier `systemctl
+enable` can have enabled the other unit, which then starts with the host and
+has nothing of what the helper sets. So read the file that the link leads to,
+and run `systemctl disable` for the service while the link is still there. That
+disables the other unit, and can remove the link. See that `systemctl
+is-enabled` does not say `enabled` for the other unit any more, and stop it if
+it runs. Then put the file itself in the link's place, and run the helper
+again.
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,
