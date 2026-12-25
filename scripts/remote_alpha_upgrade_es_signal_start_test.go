@@ -763,9 +763,12 @@ print(json.dumps({"outcome": outcome, "message": message, "error_type": error_ty
 		driver := upgradeProbePrelude + `
 import json
 import os
+import signal
 import subprocess
 import time
 
+# Python leaves Ctrl-C ignored when the test itself was started that way.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 pidfile, childfile, target, resultfile = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 command = [sys.executable, "-I", sys.argv[6], pidfile, childfile, target, "wait"]
 outcome = "returned"

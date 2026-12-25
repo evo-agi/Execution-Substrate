@@ -789,7 +789,9 @@ printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 		if !strings.Contains(fmt.Sprint(summary["rollback_failure"]), "named no leader at http://127.0.0.1:4646") {
 			t.Fatalf("rollback_failure %v", summary["rollback_failure"])
 		}
-		if want := wantHostState("active", "active"); !reflect.DeepEqual(summary["after_rollback"], want) {
+		want := wantHostState("active", "active")
+		want["nomad_leader"] = "none at http://127.0.0.1:4646"
+		if !reflect.DeepEqual(summary["after_rollback"], want) {
 			t.Fatalf("after_rollback %v, want %v", summary["after_rollback"], want)
 		}
 		rollback := objectValue(t, summary["rollback"], "rollback")
@@ -1303,6 +1305,9 @@ func TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged(t *testing.T) {
 		_, summary := readSummary(t, h)
 		if summary["result"] != "rolled_back" {
 			t.Fatalf("result %v, want rolled_back", summary["result"])
+		}
+		if problem, ok := summary["after_rollback_problem"]; ok {
+			t.Fatalf("after_rollback_problem %v after a good rollback", problem)
 		}
 		if !strings.Contains(fmt.Sprint(summary["failure"]), "nomad_acl_setup.sh check failed") {
 			t.Fatalf("failure %v is not the intended acl check failure", summary["failure"])

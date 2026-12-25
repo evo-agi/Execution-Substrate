@@ -313,18 +313,26 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 		{"ES is no longer ready", answer + `printf '{"status":"unhealthy","ready":false}' > "$FAKE_STATE/es-health-body"`, notReady},
 		{"AGS is no longer ready", answer + `printf '{"status":"unhealthy","ready":false}' > "$FAKE_STATE/ags-health-body"`, notReady},
 		{"ES's contract answers 503", answer + `echo 503 > "$FAKE_STATE/es-contract-code"`, notReady},
+		{"Nomad has lost its leader", answer + `touch "$FAKE_STATE/no-leader"`, "Nomad is active but names no leader"},
 		{"systemd does not answer", `echo "Failed to connect to bus: Connection refused" >&2; exit 1`,
 			"the host's state could not be read in full (services: systemctl is-active answered for 0 of 9 services: Failed to connect to bus: Connection refused)"},
 		{"systemd answers ten times", "printf 'active\\n%.0s' 1 2 3 4 5 6 7 8 9 10; exit 0",
 			"the host's state could not be read in full (services: systemctl is-active answered for 10 of 9 services: exit code 0 and no message)"},
 	} {
-		check := func(t *testing.T, state map[string]any, stdout, stderr, line string) {
+		check := func(t *testing.T, state map[string]any, nomad, stdout, stderr, line string) {
 			t.Helper()
 			if !strings.HasSuffix(strings.TrimSpace(stderr), line) {
 				t.Fatalf("stderr %q, want it to end with %q\nstdout %s", stderr, line, stdout)
 			}
 			if _, unread := state["error"]; unread != strings.HasPrefix(tc.problem, "the host's state could not be read") {
 				t.Fatalf("state %v and problem %q don't agree about what could be read", state, tc.problem)
+			}
+			var leader any
+			if strings.Contains(tc.problem, "names no leader") {
+				leader = "none at " + nomad
+			}
+			if state["nomad_leader"] != leader {
+				t.Fatalf("state %v for the problem %q, want nomad_leader %v", state, tc.problem, leader)
 			}
 		}
 		t.Run("rollback, "+tc.name, func(t *testing.T) {
@@ -339,7 +347,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 			if code != 1 {
 				t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
 			}
-			check(t, objectValue(t, rollbackJSON(t, stdout)["after"], "rollback after"), stdout, stderr,
+			check(t, objectValue(t, rollbackJSON(t, stdout)["after"], "rollback after"), "http://127.0.0.1:4646", stdout, stderr,
 				"remote alpha ES upgrade refused: "+tc.problem+", after the rollback")
 		})
 		t.Run("apply with a whole restore, "+tc.name, func(t *testing.T) {
@@ -352,10 +360,10 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 				t.Fatalf("apply exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
 			}
 			backupDir, summary := readSummary(t, h)
-			check(t, objectValue(t, summary["after_rollback"], "after_rollback"), stdout, stderr,
+			check(t, objectValue(t, summary["after_rollback"], "after_rollback"), "http://127.0.0.1:4646", stdout, stderr,
 				"apply failed; result rolled_back_unhealthy; summary "+backupDir+"/summary.json")
-			if summary["result"] != "rolled_back_unhealthy" {
-				t.Fatalf("result %v, want rolled_back_unhealthy", summary["result"])
+			if summary["result"] != "rolled_back_unhealthy" || summary["after_rollback_problem"] != tc.problem {
+				t.Fatalf("result %v for the problem %v, want rolled_back_unhealthy for %q", summary["result"], summary["after_rollback_problem"], tc.problem)
 			}
 		})
 		t.Run("good apply, "+tc.name, func(t *testing.T) {
@@ -367,11 +375,87 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 				t.Fatalf("apply exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
 			}
 			backupDir, summary := readSummary(t, h)
-			check(t, objectValue(t, summary["after"], "after"), stdout, stderr,
+			check(t, objectValue(t, summary["after"], "after"), "https://127.0.0.1:4646", stdout, stderr,
 				"remote alpha ES upgrade refused: the upgrade is in place, but "+tc.problem+", after it; summary "+backupDir+"/summary.json")
-			if summary["result"] != "applied" || !reflect.DeepEqual(summary["after"], printedReport(t, "apply output", stdout)["after"]) {
-				t.Fatalf("summary %v, want result applied and the state that was printed", summary)
+			printed := printedReport(t, "apply output", stdout)
+			for _, report := range []map[string]any{summary, printed} {
+				if report["result"] != "applied_unhealthy" || report["after_problem"] != tc.problem {
+					t.Fatalf("result %v for the problem %v, want applied_unhealthy for %q", report["result"], report["after_problem"], tc.problem)
+				}
 			}
+			if !reflect.DeepEqual(summary["after"], printed["after"]) {
+				t.Fatalf("the summary has the state %v, and %v was printed", summary["after"], printed["after"])
+			}
+		})
+	}
+}
+
+// TestRemoteAlphaUpgradeESTheReportedLookIsTheOneJudged: a service that is down
+// only in the look that the report shows, and active in every later one, is
+// still not a good end, and each of the nine services counts.
+func TestRemoteAlphaUpgradeESTheReportedLookIsTheOneJudged(t *testing.T) {
+	services := []string{"ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker"}
+	for _, down := range services {
+		var words []string
+		for _, name := range services {
+			if name == down {
+				words = append(words, "failed")
+			} else {
+				words = append(words, "active")
+			}
+		}
+		// The marker goes first, so only one question gets this answer.
+		once := "rm -f \"$FAKE_STATE/services-cut-short\"\nprintf '" + strings.Join(words, `\n`) + "\\n'; exit 3"
+		problem := "not every service is active (" + down + ")"
+		reported := func(t *testing.T, state any) {
+			t.Helper()
+			if got := objectValue(t, objectValue(t, state, "state")["services"], "services")[down]; got != "failed" {
+				t.Fatalf("the report shows %s as %v, want the state that was judged: failed", down, got)
+			}
+		}
+		t.Run("rollback, "+down, func(t *testing.T) {
+			t.Parallel()
+			h := esRulesHost(t)
+			if _, stderr, code := h.apply(); code != 0 {
+				t.Fatalf("apply exited %d: %s", code, stderr)
+			}
+			backupDir, _ := readSummary(t, h)
+			wrapSystemctlForPartialAnswer(t, h, once)
+			h.mark("services-cut-short", "")
+			stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+			if code != 1 || !strings.Contains(stderr, problem) {
+				t.Fatalf("rollback exited %d, want 1 and %q\nstderr %s", code, problem, stderr)
+			}
+			reported(t, rollbackJSON(t, stdout)["after"])
+		})
+		t.Run("apply with a whole restore, "+down, func(t *testing.T) {
+			t.Parallel()
+			h := esRulesHost(t)
+			wrapSystemctlForPartialAnswer(t, h, once)
+			h.mark("acl-check-fails", "")
+			wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
+			if _, stderr, code := h.apply(); code != 1 || !strings.Contains(stderr, "result rolled_back_unhealthy") {
+				t.Fatalf("apply exited %d: %s", code, stderr)
+			}
+			_, summary := readSummary(t, h)
+			if summary["after_rollback_problem"] != problem {
+				t.Fatalf("after_rollback_problem %v, want %q", summary["after_rollback_problem"], problem)
+			}
+			reported(t, summary["after_rollback"])
+		})
+		t.Run("good apply, "+down, func(t *testing.T) {
+			t.Parallel()
+			h := esRulesHost(t)
+			wrapSystemctlForPartialAnswer(t, h, once)
+			wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
+			if _, stderr, code := h.apply(); code != 1 || !strings.Contains(stderr, problem) {
+				t.Fatalf("apply exited %d, want 1 and %q: %s", code, problem, stderr)
+			}
+			_, summary := readSummary(t, h)
+			if summary["result"] != "applied_unhealthy" || summary["after_problem"] != problem {
+				t.Fatalf("result %v for the problem %v, want applied_unhealthy for %q", summary["result"], summary["after_problem"], problem)
+			}
+			reported(t, summary["after"])
 		})
 	}
 }
@@ -390,8 +474,8 @@ func TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState(t *testing.T) {
 	}
 	_, summary := readSummary(t, h)
 	after := objectValue(t, summary["after"], "after")
-	if summary["result"] != "applied" || !reflect.DeepEqual(after["services"], wantHostState("active", "active")["services"]) {
-		t.Fatalf("result %v and state %v, want applied and the services that could be read", summary["result"], after)
+	if summary["result"] != "applied_unhealthy" || !reflect.DeepEqual(after["services"], wantHostState("active", "active")["services"]) {
+		t.Fatalf("result %v and state %v, want applied_unhealthy and the services that could be read", summary["result"], after)
 	}
 	if after := objectValue(t, printedReport(t, "apply output", stdout)["after"], "printed after"); !strings.HasPrefix(fmt.Sprint(after["error"]), "health: ") {
 		t.Fatalf("printed state %v does not say what could not be read", after)

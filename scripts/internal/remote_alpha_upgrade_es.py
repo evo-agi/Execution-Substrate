@@ -1908,9 +1908,10 @@ def restore_host(backup_dir, log):
 
 
 def host_state():
-    """The services and health answers, each read once and without waiting.
-    A read that fails, or that has no answer for some services, is named in
-    "error"; what could be read is still reported."""
+    """The services, the health answers and an active Nomad without a leader,
+    each read once and without waiting. A read that fails, or that has no
+    answer for some services, is named in "error"; what could be read is still
+    reported."""
     state, errors = {}, []
     for name, read in (("services", services_answer), ("health", lambda: (service_health(), None))):
         try:
@@ -1919,6 +1920,16 @@ def host_state():
             problem = exc
         if problem is not None:
             errors.append(f"{name}: {problem}")
+    # Nomad can stay active without a leader, for example on a full disk, and
+    # no health answer shows it. Named only when there is none, so the report
+    # of a good state stays as it was.
+    if state.get("services", {}).get("nomad") == "active":
+        try:
+            addr = live_nomad_addr()
+            if not nomad_leader_named(addr):
+                state["nomad_leader"] = f"none at {addr}"
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            errors.append(f"nomad: {exc}")
     if errors:
         state["error"] = "; ".join(errors)
     return state
@@ -1935,13 +1946,16 @@ def state_problem(state):
         return f"not every service is active ({', '.join(stopped)})"
     if not healthy(state["health"]):
         return NOT_READY
+    if "nomad_leader" in state:
+        return "Nomad is active but names no leader"
     return None
 
 
 def health_after_restore():
-    """Wait until ES and AGS are ready, then look at the host once more. Only
-    that last look, the one the report shows, decides: a service can stop
-    right after its ready answer."""
+    """Wait until ES and AGS are ready, then look at the host once more. That
+    last look, the one the report shows, decides: a service can stop right
+    after its ready answer. A wait that ends with an exception counts as a
+    state that could not be read."""
     waited = None
     try:
         wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
@@ -2122,11 +2136,17 @@ def cmd_apply(args):
         else:
             ok, report["after_rollback"] = health_after_restore()
             report["result"] = "rolled_back" if ok else "rolled_back_unhealthy"
+            if not ok:
+                report["after_rollback_problem"] = state_problem(report["after_rollback"])
         where, _ = report_and_record(report, summary_path)
         raise Refusal(f"apply failed; result {report['result']}; {where}")
     report["after"] = host_state()
-    where, recorded = report_and_record(report, summary_path)
     problem = state_problem(report["after"])
+    if problem is not None:
+        # In place, but not a good end, also for a reader of the file alone.
+        report["result"] = "applied_unhealthy"
+        report["after_problem"] = problem
+    where, recorded = report_and_record(report, summary_path)
     if problem is not None:
         raise Refusal(f"the upgrade is in place, but {problem}, after it; {where}")
     if not recorded:

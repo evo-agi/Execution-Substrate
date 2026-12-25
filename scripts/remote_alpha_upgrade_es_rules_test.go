@@ -999,6 +999,26 @@ print(json.dumps({"without_services": without_services, "without_health": withou
 		}
 	})
 
+	t.Run("only an active Nomad is asked for its leader", func(t *testing.T) {
+		got := esRulesProbe[map[string]map[string]any](t, `
+def leader(addr):
+    raise m.Refusal("curl did not finish")
+m.nomad_leader_named = leader
+m.service_health = lambda: {}
+answer = {}
+for word in ("inactive", "active"):
+    m.services_answer = lambda: ({"nomad": word}, None)
+    answer[word] = m.host_state()
+print(json.dumps(answer))
+`)
+		if state := got["inactive"]; len(state) != 2 {
+			t.Fatalf("host_state with a stopped Nomad %v, want only the services and the health answers", state)
+		}
+		if state := got["active"]; len(state) != 3 || state["error"] != "nomad: curl did not finish" {
+			t.Fatalf("host_state with a Nomad that can't be asked %v, want that error beside the rest", state)
+		}
+	})
+
 	t.Run("a failed wait keeps readable state and its error", func(t *testing.T) {
 		got := esRulesProbe[struct {
 			OK    bool           `json:"ok"`
@@ -1029,6 +1049,25 @@ print(json.dumps({"ok": ok, "state": state, "calls": len(calls)}))
 		}
 		if state["error"] != "health: health read failed" {
 			t.Fatalf("health_after_restore error %v, want the wait error", state["error"])
+		}
+	})
+
+	t.Run("a failed wait does not hide what the last look could not read", func(t *testing.T) {
+		got := esRulesProbe[struct {
+			OK    bool           `json:"ok"`
+			State map[string]any `json:"state"`
+		}](t, `
+def health():
+    raise m.Refusal("healthcheck.env is missing")
+m.service_health = health
+m.services_answer = lambda: ({"es": "active"}, "systemctl is-active answered for 1 of 9 services")
+m.wait_for = lambda predicate, seconds, step=2: predicate()
+ok, state = m.health_after_restore()
+print(json.dumps({"ok": ok, "state": state}))
+`)
+		want := "services: systemctl is-active answered for 1 of 9 services; health: healthcheck.env is missing"
+		if got.OK || got.State["error"] != want {
+			t.Fatalf("health_after_restore after a failed wait returned %v, want the last look's error %q", got, want)
 		}
 	})
 }

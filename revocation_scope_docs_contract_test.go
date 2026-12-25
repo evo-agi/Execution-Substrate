@@ -54,7 +54,7 @@ var revocationScopeSentences = []string{
 	"Fix that by hand in this shell, then run the restart block again and check that it prints `active`; if ES stopped, start it with `systemctl start es.service` after that.",
 	"The tools that hold the lock do not help here.",
 	"The AGS upgrade, the signing key rotation and the ES upgrade refuse to check or apply while AGS is stopped.",
-	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS does not answer.",
+	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS is not active.",
 	"The User Identity helper, when it changes AGS's files, restarts AGS itself on `ags.json` as step 8 left it, so the caller stays stopped.",
 	"Leave the locked shell with `exit`.",
 	"After this step, the `rollback` of the AGS upgrade and of the signing key rotation refuse a backup made before it, because `ags.json` is neither what their apply wrote nor what it replaced.",

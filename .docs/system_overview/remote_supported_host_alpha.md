@@ -8492,13 +8492,15 @@ seconds at the address the restored `nomad.hcl` serves (plain HTTP after a
 full restore), because ES's `/health` does not ask Nomad. It then waits up to
 60 seconds until ES and AGS answer as ready, and looks at the host once more.
 That last look, which the report shows, decides: `rolled_back` needs every
-service active, ES's and AGS's `/health` ready and ES's contract at 200.
-Otherwise the result is `rolled_back_unhealthy`, also when the state cannot
-be read, for example because `systemctl` does not answer for every service
-(`error` in `after_rollback` says why). A restore that fails is
+service active, ES's and AGS's `/health` ready, ES's contract at 200 and a
+Nomad that still names a leader (`nomad_leader` is in the report only when it
+names none). Otherwise the result is `rolled_back_unhealthy`, and
+`after_rollback_problem` says why, also when the state cannot be read, for
+example because `systemctl` does not answer for every service, or the wait
+could not ask at all (`error` in `after_rollback`). A restore that fails is
 `rollback_failed`, with the failure. A `rollback_failed` always records
-`after_rollback`: the state of the services and the health answers, read
-once without waiting, in every case (a service that does not stop, a file
+`after_rollback`: the state of the services, the health answers and a Nomad
+without a leader, read once without waiting, in every case (a service that does not stop, a file
 that cannot be put back, a service that does not start, a Nomad without a
 leader); what the restore put back and removed before the failure is in
 the rollback result too. If reading part of the state for `after_rollback`
@@ -8509,8 +8511,8 @@ when the summary cannot be written, for example on a disk that turned
 read-only, the last line says so, the printed report is the only copy, and
 `apply` exits 1, also after an upgrade whose result is `applied`. A good
 `apply` ends with the same last look, in `after`: when it isn't good, the
-result stays `applied`, because the upgrade is in place, and `apply` names
-the reason and exits 1.
+upgrade stays in place, the result is `applied_unhealthy`, `after_problem`
+says why, and `apply` names the reason and exits 1.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
 1 on any of those failures. `rollback` and `restore`, run by hand, print
 their JSON result even when the restore fails, then fail with the error
@@ -8549,7 +8551,9 @@ both on the host.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go`,
-`scripts/remote_alpha_upgrade_es_rollback_report_test.go` and
+`scripts/remote_alpha_upgrade_es_rollback_report_test.go`,
+`scripts/remote_alpha_upgrade_es_restore_outcome_test.go`,
+`scripts/remote_alpha_upgrade_es_signal_start_test.go` and
 `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,
 `apply`, the in-place check of a migrated host, the automatic rollback, an
 interrupted apply and `rollback` on a host-shaped folder with fake
