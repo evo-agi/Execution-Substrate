@@ -18,6 +18,7 @@ const macOSBash = "/bin/bash"
 // macOS release ships another, this test fails rather than passing against a
 // bash that no longer is the one a caller's Mac runs.
 func TestClientScriptsRunUnderTheBashOfMacOS(t *testing.T) {
+	t.Parallel()
 	probe := exec.Command(macOSBash, "-c", `printf '%s.%s' "${BASH_VERSINFO[0]}" "${BASH_VERSINFO[1]}"`)
 	probe.Dir = executionSubstrateRepoRoot
 	version, err := probe.Output()
