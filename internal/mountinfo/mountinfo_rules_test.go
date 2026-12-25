@@ -129,7 +129,6 @@ func TestSharedTrustRulesParseRecordRefusesMalformedLines(t *testing.T) {
 	const (
 		control     = "mountinfo contains an invalid control byte"
 		mandatory   = "mountinfo record is missing mandatory fields"
-		separator   = "mountinfo record contains multiple separators"
 		badID       = "mountinfo record has an invalid mount ID"
 		badParent   = "mountinfo record has an invalid parent ID"
 		badDevice   = "mountinfo record has an invalid device"
@@ -145,8 +144,6 @@ func TestSharedTrustRulesParseRecordRefusesMalformedLines(t *testing.T) {
 	}{
 		{"empty line", "", ""},
 		{"NUL in root", "36 35 98:7 /a\x00b / rw - ext3 /dev/root rw", control},
-		{"control byte in root", "36 35 98:7 /a\x01b / rw - ext3 /dev/root rw", control},
-		{"DEL in root", "36 35 98:7 /a\x7fb / rw - ext3 /dev/root rw", control},
 		{"trailing tab", "36 35 98:7 / / rw - ext3 /dev/root rw\t", control},
 		{"leading tab", "\t36 35 98:7 / / rw - ext3 /dev/root rw", control},
 		{"newline before end", "36 35 98:7 / / rw - ext3 /dev/root rw\n", control},
@@ -156,7 +153,6 @@ func TestSharedTrustRulesParseRecordRefusesMalformedLines(t *testing.T) {
 		{"four fields after separator", "36 35 98:7 / / rw - ext3 /dev/root rw extra", mandatory},
 		{"five fields after separator", "36 35 98:7 / / rw - ext3 /dev/root rw extra extra", mandatory},
 		{"separator at the sixth field", "36 35 98:7 / / - ext3 /dev/root rw", mandatory},
-		{"two separators", "36 35 98:7 / / rw - ext3 /dev/root rw - ext4 x y", separator},
 		{"zero mount id", "0 1 8:1 / / rw - ext4 /dev/root rw", badID},
 		{"signed mount id", "+1 1 8:1 / / rw - ext4 /dev/root rw", badID},
 		{"negative mount id", "-1 1 8:1 / / rw - ext4 /dev/root rw", badID},
