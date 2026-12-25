@@ -7526,8 +7526,10 @@ Required behavior for this helper:
   start, in the same `sudo`, the helper gives systemd a small service that waits
   180 seconds and then stops Vault, and takes it back after the init. It is no
   timer, because systemd counts the time of a timer from zero again when it
-  reloads. It asks again when the stop fails, as it does while systemd
-  re-executes itself. Each Vault unit has its own service, for example
+  reloads. A restart of the service, as after an update of a library, does not
+  begin the 180 seconds again, and systemd starts it again when it was killed.
+  It asks again when the stop fails, as it does while systemd re-executes
+  itself. Each Vault unit has its own service, for example
   `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
   start Vault. The helper asks systemd once for the name of the unit, before it
   changes anything, and refuses without an answer

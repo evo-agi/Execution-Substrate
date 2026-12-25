@@ -27,6 +27,8 @@ RAFT_BACKUP_PATH=""
 # the helper has called that off; see start_vault. Vault gets 90 seconds to
 # start (systemd's default) and 60 to answer.
 VAULT_GUARD_SECONDS=180
+# The clock for that: the seconds since the host has started.
+VAULT_GUARD_CLOCK=/proc/uptime
 # Set by name_vault_guard: the name of the service that does it.
 VAULT_GUARD=""
 # What a run of this helper locks, so that there is one at a time on the host.
@@ -996,7 +998,10 @@ PY
 # one that lost its terminal where sudo wants a password. Then systemd does it,
 # with a service that is there before the start, the guard. It is no timer,
 # because systemd counts the time of a timer from zero again when it reloads. It
-# asks again when the stop fails, as it does while systemd re-executes itself.
+# is told when to stop Vault, not how long to wait, because it may be restarted:
+# needrestart does that after an update of a library, and systemd when it was
+# killed. It asks again when the stop fails, as it does while systemd re-executes
+# itself.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -1005,19 +1010,27 @@ start_vault() {
   # an earlier run may have left and this one. If its time is over all the same,
   # Vault is stopped here, whatever has become of the helper.
   sudo bash -c '
-    guard=$1 seconds=$2 unit=$3
+    guard=$1 seconds=$2 unit=$3 clock=$4
     trap "" HUP INT QUIT TERM TSTP
     systemctl stop "${guard}" 2>/dev/null
-    systemd-run --quiet --collect --unit="${guard}" \
-      sh -c "sleep \"\$1\"; until systemctl stop \"\$2\"; do sleep 1; done" sh "${seconds}" "${unit}" || exit
+    IFS=. read -r now _ <"${clock}" || exit
+    systemd-run --quiet --collect --property=Restart=on-failure --unit="${guard}" \
+      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\"; do sleep 1; done" \
+      sh "$((now + seconds))" "${unit}" "${clock}" || exit
     trap - HUP INT QUIT TERM
     systemctl start "${unit}" || exit
     systemctl is-active --quiet "${guard}" && exit
     systemctl stop "${unit}"
     echo "[ERROR] ${unit} took more than ${seconds} seconds to start" >&2
     exit 1
-  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)"
+  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)" "${VAULT_GUARD_CLOCK}"
   wait_for_vault_status
+}
+
+# Whether systemd says that the guard is gone. A guard that is being restarted is
+# inactive for a moment too, but systemd still has a job for it.
+vault_guard_is_gone() {
+  [[ "$(systemctl_property ActiveState,Job "${VAULT_GUARD}")" == "inactive" ]]
 }
 
 # Vault is initialized, so it may outlive this helper: take back the guard of
@@ -1027,9 +1040,9 @@ start_vault() {
 keep_vault() {
   local report=$1
   trap - EXIT HUP INT QUIT TERM
-  [[ "$(systemctl_property ActiveState "${VAULT_GUARD}")" == "inactive" ]] || sudo systemctl stop "${VAULT_GUARD}" || true
-  if [[ "$(systemctl_property ActiveState "${VAULT_GUARD}")" != "inactive" ]]; then
-    "${report}" "systemd stops $(unit_name) within ${VAULT_GUARD_SECONDS} seconds; call that off with: sudo systemctl stop ${VAULT_GUARD}, then run --unseal-only"
+  vault_guard_is_gone || sudo systemctl stop "${VAULT_GUARD}" || true
+  if ! vault_guard_is_gone; then
+    "${report}" "systemd may stop $(unit_name) within ${VAULT_GUARD_SECONDS} seconds; call that off with: sudo systemctl stop ${VAULT_GUARD}, then run --unseal-only"
   elif [[ "$(systemctl_property ActiveState)" != "active" ]]; then
     "${report}" "$(unit_name) does not stay up, probably because ${VAULT_GUARD} has stopped it; run --unseal-only"
   fi
