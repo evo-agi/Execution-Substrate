@@ -49,6 +49,7 @@ import argparse
 import datetime
 import functools
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -88,6 +89,8 @@ OBSERVER_POLICY_RULES = (
 )
 
 TOKEN_PATTERN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.ASCII)
+# Nomad answers this tool reads are far smaller; 1 MiB bounds a stuck or
+# hostile server's answer.
 MAX_RESPONSE_BYTES = 1 << 20
 HTTP_TIMEOUT_SECONDS = 10
 DEFAULT_LEADER_WAIT_SECONDS = 30
@@ -184,6 +187,57 @@ def require_nomads_socket(sock: socket.socket, nomad_uid: int, base: str) -> Non
         )
 
 
+class _DeadlineRaw(io.RawIOBase):
+    def __init__(self, sock: socket.socket, deadline: float, release) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._release = release
+        self._released = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+        try:
+            return self._sock.recv_into(buffer)
+        except (TimeoutError, socket.timeout):
+            raise TimeoutError("timed out") from None
+
+    def close(self) -> None:
+        if not self._released:
+            self._released = True
+            self._sock.close()
+            self._release()
+        super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._open_files = 0
+
+    def sendall(self, data) -> None:
+        self._sock.sendall(data)
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        if "r" in mode and "b" in mode:
+            self._open_files += 1
+            return io.BufferedReader(_DeadlineRaw(self._sock, self._deadline, self._release_file))
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def _release_file(self) -> None:
+        self._open_files -= 1
+
+    def close(self) -> None:
+        if self._open_files == 0:
+            self._sock.close()
+
+
 class _NomadsConnection(http.client.HTTPSConnection):
     """An HTTPS connection that sends nothing, not even a TLS handshake,
     until the kernel shows that Nomad's user owns the accepting socket."""
@@ -195,12 +249,14 @@ class _NomadsConnection(http.client.HTTPSConnection):
         self._tls = tls
 
     def connect(self) -> None:
+        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
         # The TCP connection only (there is never a proxy tunnel: the opener
         # has no proxies), then the owner check, then TLS.
         http.client.HTTPConnection.connect(self)
         try:
             require_nomads_socket(self.sock, self._nomad_uid, self._base)
             self.sock = self._tls.wrap_socket(self.sock, server_hostname=self.host)
+            self.sock = _DeadlineSocket(self.sock, deadline)
         except BaseException:
             self.close()
             raise
@@ -274,13 +330,16 @@ class Nomad:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         try:
-            with self.opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-                status = response.status
-                payload = response.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as error:
-            status = error.code
-            payload = error.read(MAX_RESPONSE_BYTES + 1)
-            error.close()
+            try:
+                with self.opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+                    status = response.status
+                    payload = response.read(MAX_RESPONSE_BYTES + 1)
+            except urllib.error.HTTPError as error:
+                status = error.code
+                try:
+                    payload = error.read(MAX_RESPONSE_BYTES + 1)
+                finally:
+                    error.close()
         except (urllib.error.URLError, OSError) as error:
             raise Refusal(f"nomad is unreachable at {self.base}: {_reason(error)}") from None
         if len(payload) > MAX_RESPONSE_BYTES:

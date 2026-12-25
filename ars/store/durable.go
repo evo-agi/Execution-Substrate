@@ -312,10 +312,12 @@ func setPendingRegistration(artifactDigest string) {
 // starts, keeps it open, overwrites it in place with a mark or a failure
 // padded to runtimeRecordSize bytes, and at an orderly end empties it to that
 // many spaces: that write needs no new directory entry and no permission on
-// the directory, and on a memory file system no new block. ARS
-// holds an exclusive lock on the record while it runs, because a second ARS
-// would overwrite the first one's marks. The record must be a
-// regular file that ARS opens without following a symbolic link: a link, to
+// the directory, and on a memory file system no new block.
+// An ARS whose writes are stopped does not fill the record, so 0 bytes beside
+// such an ARS is normal. ARS holds an exclusive lock on the record while it
+// runs, because a second ARS would overwrite the first one's marks. The record
+// must be a regular file that ARS opens without following a symbolic link: a
+// link, to
 // /dev/null for example, would take a failure without holding it for a later
 // start. Neither the directory nor the record may be writable by group or
 // others, and both must belong to root or to ARS's user: another account that

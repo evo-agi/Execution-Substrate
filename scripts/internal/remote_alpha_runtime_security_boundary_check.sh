@@ -213,6 +213,8 @@ remote_alpha_runtime_security_boundary_main() {
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_WORKLOAD_ZONE_CONFIG_PATH}" \
     "${summary_tmp_path}" \
     "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_ACCEPT_CVE_31431_MITIGATION_RISK}" <<'PY' || return 1
+import http.client
+import io
 import json
 import os
 import pathlib
@@ -223,6 +225,9 @@ import socket
 import stat
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 SCHEMA = sys.argv[1]
@@ -230,6 +235,87 @@ CONFIG_PATH = pathlib.Path(sys.argv[2])
 WORKLOAD_ZONE_CONFIG_PATH = pathlib.Path(sys.argv[3])
 SUMMARY_PATH = pathlib.Path(sys.argv[4])
 ACCEPT_CVE_31431_MITIGATION_RISK = str(sys.argv[5]).lower() in {"1", "true", "yes"}
+HTTP_TIMEOUT_SECONDS = 3
+# Nomad answers for a host with many nodes hold one object per node; 16 MiB
+# is far above their size and bounds a stuck or hostile server's answer.
+MAX_ANSWER_BYTES = 16 * 1024 * 1024
+
+
+class _DeadlineRaw(io.RawIOBase):
+    def __init__(self, sock, deadline, release):
+        self._sock = sock
+        self._deadline = deadline
+        self._release = release
+        self._released = False
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+        try:
+            return self._sock.recv_into(buffer)
+        except (TimeoutError, socket.timeout):
+            raise TimeoutError("timed out") from None
+
+    def close(self):
+        if not self._released:
+            self._released = True
+            self._sock.close()
+            self._release()
+        super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._open_files = 0
+
+    def sendall(self, data):
+        self._sock.sendall(data)
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        if "r" in mode and "b" in mode:
+            self._open_files += 1
+            return io.BufferedReader(_DeadlineRaw(self._sock, self._deadline, self._release_file))
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def _release_file(self):
+        self._open_files -= 1
+
+    def close(self):
+        if self._open_files == 0:
+            self._sock.close()
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
+        super().connect()
+        self.sock = _DeadlineSocket(self.sock, deadline)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
+
+
+def read_answer(response):
+    chunks = []
+    total = 0
+    while True:
+        chunk = response.read1(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_ANSWER_BYTES:
+            raise ValueError("answer is larger than 16 MiB")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 NON_AUTHORITY_LABELS = [
     "not_service_health",
@@ -567,7 +653,6 @@ def collect_nomad_inventory():
 
     try:
         import ssl
-        import urllib.request
 
         # Nomad enforces ACLs: read with the read-only observer token named by
         # NOMAD_TOKEN_FILE, sent only in the request header.
@@ -598,11 +683,11 @@ def collect_nomad_inventory():
         nomad_tls = ssl.create_default_context(cafile=os.environ.get("NOMAD_CACERT") or "/etc/nomad.d/tls/ca.pem")
         nomad_tls.minimum_version = ssl.TLSVersion.TLSv1_3
         nomad_opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=nomad_tls), NoRedirect()
+            urllib.request.ProxyHandler({}), _DeadlineHTTPSHandler(context=nomad_tls), NoRedirect()
         )
 
-        with nomad_opener.open(nomad_get("/v1/agent/self"), timeout=3) as response:
-            agent_payload = json.loads(response.read().decode("utf-8"))
+        with nomad_opener.open(nomad_get("/v1/agent/self"), timeout=HTTP_TIMEOUT_SECONDS) as response:
+            agent_payload = json.loads(read_answer(response).decode("utf-8"))
         config = agent_payload.get("config") or agent_payload.get("Config") or {}
         member = agent_payload.get("member") or agent_payload.get("Member") or {}
         inventory["agent_api_observed"] = True
@@ -613,12 +698,12 @@ def collect_nomad_inventory():
             "datacenter": config.get("Datacenter") or "",
         }
 
-        with nomad_opener.open(nomad_get("/v1/nodes"), timeout=3) as response:
-            nodes_payload = json.loads(response.read().decode("utf-8"))
+        with nomad_opener.open(nomad_get("/v1/nodes"), timeout=HTTP_TIMEOUT_SECONDS) as response:
+            nodes_payload = json.loads(read_answer(response).decode("utf-8"))
         if isinstance(nodes_payload, list) and nodes_payload:
             node_id = str(nodes_payload[0].get("ID") or "")
-            with nomad_opener.open(nomad_get(f"/v1/node/{node_id}"), timeout=3) as response:
-                node_payload = json.loads(response.read().decode("utf-8"))
+            with nomad_opener.open(nomad_get(f"/v1/node/{node_id}"), timeout=HTTP_TIMEOUT_SECONDS) as response:
+                node_payload = json.loads(read_answer(response).decode("utf-8"))
             attributes = node_payload.get("Attributes") or {}
             drivers = node_payload.get("Drivers") or {}
             inventory["node_api_observed"] = True
