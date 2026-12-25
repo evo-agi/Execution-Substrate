@@ -337,6 +337,81 @@ func TestPublishResponseAndIndexAreEvidenceOnly(t *testing.T) {
 	}
 }
 
+// A publish answer and the manifest AGS stores keep the exact JSON names
+// that client scripts and older artifacts read. Every field carries a value
+// of its own, so two fields that exchange names change the bytes.
+func TestPublishAnswerAndStoredManifestKeepTheirJSONNames(t *testing.T) {
+	stack := startDependencyStack(t)
+	defer stack.shutdownAll(t)
+
+	payload := []byte("artifact payload bytes")
+	artifactType := "static-script"
+	intentDigest := labeledDigest("aa")
+	response := publishArtifactRequest(t, stack, operatorCallerPath, false, func(body map[string]any) {
+		body["artifact_payload_b64"] = base64.StdEncoding.EncodeToString(payload)
+		body["artifact"].(map[string]any)["artifact_type"] = artifactType
+		body["artifact"].(map[string]any)["intent_digest"] = intentDigest
+		runtime := body["admission"].(map[string]any)["runtime"].(map[string]any)
+		runtime["environment_variables"] = []string{"ENV_ONE", "ENV_TWO"}
+		runtime["required_capabilities"] = []string{"CAP_ONE", "CAP_TWO"}
+		runtime["mount_targets"] = []string{"/mounts/one", "/mounts/two"}
+	})
+	defer response.Body.Close()
+	answerBytes := mustReadBody(t, response.Body)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("publish answered %d: %s", response.StatusCode, answerBytes)
+	}
+
+	payloadDigest := arsstore.DigestBytes(payload)
+	artifactDigest, err := evidence.DeriveArtifactDigest(payloadDigest, artifactType, intentDigest, operatorSPIFFEID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestJSON := `{"artifact_digest":"` + artifactDigest + `",` +
+		`"artifact_type":"` + artifactType + `",` +
+		`"intent_digest":"` + intentDigest + `",` +
+		`"runtime_interface":{` +
+		`"environment_variables":["ENV_ONE","ENV_TWO"],` +
+		`"required_capabilities":["CAP_ONE","CAP_TWO"],` +
+		`"mount_targets":["/mounts/one","/mounts/two"]` +
+		`}}`
+	manifestDigest := arsstore.DigestBytes([]byte(manifestJSON))
+	storedManifest := readBlobBytes(t, stack.rootDir, manifestDigest)
+	if string(storedManifest) != manifestJSON {
+		t.Fatalf("stored manifest = %s, want %s", storedManifest, manifestJSON)
+	}
+
+	indexData, err := os.ReadFile(stack.indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries map[string]arsindex.Entry
+	if err := json.Unmarshal(indexData, &entries); err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := entries[artifactDigest]
+	if !ok {
+		t.Fatalf("artifact index has no entry for %s", artifactDigest)
+	}
+	discoveryBytes := readBlobBytes(t, stack.rootDir, entry.DiscoveryDigest)
+	var discovery arscontract.ArtifactDiscovery
+	if err := json.Unmarshal(discoveryBytes, &discovery); err != nil {
+		t.Fatal(err)
+	}
+	descriptorBytes := readBlobBytes(t, stack.rootDir, entry.DescriptorDigest)
+	evidenceBytes := readBlobBytes(t, stack.rootDir, discovery.Evidence.Digest)
+	wantAnswer := `{"published":true,` +
+		`"artifact_digest":"` + artifactDigest + `",` +
+		`"discovery_digest":"` + arsstore.DigestBytes(discoveryBytes) + `",` +
+		`"descriptor_digest":"` + arsstore.DigestBytes(descriptorBytes) + `",` +
+		`"evidence_digest":"` + arsstore.DigestBytes(evidenceBytes) + `",` +
+		`"manifest_digest":"` + manifestDigest + `",` +
+		`"payload_digest":"` + payloadDigest + `"}` + "\n"
+	if string(answerBytes) != wantAnswer {
+		t.Fatalf("publish answer = %s, want %s", answerBytes, wantAnswer)
+	}
+}
+
 func TestPublishArtifactIdentityIgnoresAdmissionOnlyChanges(t *testing.T) {
 	first := startPublishOnlyStack(t)
 	defer first.shutdownAll(t)
@@ -1268,6 +1343,20 @@ func readJSONBlob(t *testing.T, rootDir string, digest string, target any) {
 	if err := json.Unmarshal(data, target); err != nil {
 		t.Fatalf("decode blob: %v", err)
 	}
+}
+
+func readBlobBytes(t *testing.T, rootDir string, digest string) []byte {
+	t.Helper()
+
+	blobPath, err := arsstore.ResolvePath(rootDir, digest)
+	if err != nil {
+		t.Fatalf("resolve blob path: %v", err)
+	}
+	data, err := os.ReadFile(blobPath)
+	if err != nil {
+		t.Fatalf("read blob: %v", err)
+	}
+	return data
 }
 
 func removeBlob(t *testing.T, rootDir string, digest string) {
