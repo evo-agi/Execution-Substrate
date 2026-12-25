@@ -28,7 +28,6 @@ package evidence
 import (
 	"bytes"
 	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"reflect"
 	"strconv"
@@ -105,8 +104,7 @@ func fuzzEvidenceSignedRecord(tb testing.TB, record ArtifactEvidence) ArtifactEv
 	if err != nil {
 		tb.Fatalf("canonical bytes of the base record: %v", err)
 	}
-	record.Seal = NewSeal(canonical, fuzzEvidenceKeyID, fuzzEvidenceAlgorithm,
-		base64.StdEncoding.EncodeToString(ed25519.Sign(fuzzEvidencePrivateKey, canonical)))
+	record.Seal = sealed(tb, canonical, fuzzEvidenceKeyID, fuzzEvidencePrivateKey)
 	if err := Verify(record, fuzzEvidenceKeyID, fuzzEvidenceAlgorithm, fuzzEvidencePublicKey); err != nil {
 		tb.Fatalf("verify the signed base record: %v", err)
 	}

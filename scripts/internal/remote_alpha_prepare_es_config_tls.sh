@@ -99,7 +99,7 @@ if mode & 0o077:
     sys.exit(
         f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
         "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "
-        "the signing key rotation, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+        "the signing key rotation, the host updates, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
         f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
         "remove it and run this again: the next run makes it 0600"
     )
@@ -110,7 +110,8 @@ except BlockingIOError:
         "remote alpha user identity lock: another run of this step, a run of the user identity helper "
         "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the "
         "service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation "
-        "(scripts/remote_alpha_rotate_signing_keys.sh), of the ES config/TLS preparation "
+        "(scripts/remote_alpha_rotate_signing_keys.sh), of the host updates (scripts/remote_alpha_host_updates.sh), "
+        "of the ES config/TLS preparation "
         "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
         "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
         f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds {path}; nothing was "
@@ -773,13 +774,13 @@ remote_alpha_es_config_tls_prep_verify_runtime_paths() {
     "execution_governance.client_cert_file" \
     "execution_governance.client_key_file" \
     "execution_governance.root_ca_file"; do
-    value="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
 
   for field in "ca_cert" "operator_cert" "operator_key"; do
-    value="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
@@ -1307,8 +1308,13 @@ remote_alpha_es_config_tls_prep_service_meta() {
     unit_name="${unit_name}.service"
   fi
 
+  # A read that fails gives no account, so that it never looks like a service
+  # that runs as root by default.
+  local shown=""
+  shown="$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null)" || shown=""
+
   python3 -I - "${service_name}" \
-    "$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null || true)" \
+    "${shown}" \
     "$(remote_alpha_es_config_tls_prep_systemctl_state is-enabled "${unit_name}")" <<'PY'
 import json
 import sys
@@ -1327,8 +1333,8 @@ values = {
     "active_state": "",
     "enabled": enabled,
     "sub_state": "",
-    "effective_user": "root(default)",
-    "effective_group": "root(default)",
+    "effective_user": "",
+    "effective_group": "",
 }
 
 for raw in show_output.splitlines():
@@ -1339,8 +1345,10 @@ for raw in show_output.splitlines():
     value = value.strip()
     if key == "User":
         values["user"] = value
+        values["effective_user"] = value or "root(default)"
     elif key == "Group":
         values["group"] = value
+        values["effective_group"] = value or "root(default)"
     elif key == "ExecStart":
         values["exec_start"] = value
     elif key == "FragmentPath":
@@ -1350,11 +1358,6 @@ for raw in show_output.splitlines():
         values["active"] = value == "active"
     elif key == "SubState":
         values["sub_state"] = value
-
-if values["user"]:
-    values["effective_user"] = values["user"]
-if values["group"]:
-    values["effective_group"] = values["group"]
 
 print(json.dumps(values, sort_keys=True))
 PY
@@ -1409,6 +1412,12 @@ import json
 import pathlib
 import sys
 
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
 raw = pathlib.Path(sys.argv[2]).read_bytes()
 body_bytes, _, code_bytes = raw.rpartition(b"\n")
 try:
@@ -1435,7 +1444,7 @@ except UnicodeDecodeError:
     raise SystemExit(1)
 try:
     payload = json.loads(body)
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 if not isinstance(payload, dict):
     payload = {}
@@ -1448,10 +1457,10 @@ result = {
     "status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",
     "url": sys.argv[1],
     "ready": payload.get("ready") is True,
-    "service": payload.get("service", ""),
+    "service": text(payload.get("service")),
 }
 if dependency_field:
-    result[f"dependency_{dependency_field}"] = dependencies.get(dependency_field, "")
+    result[f"dependency_{dependency_field}"] = text(dependencies.get(dependency_field))
 print(json.dumps(result, sort_keys=True))
 PY
   return 0
@@ -1495,11 +1504,17 @@ import json
 import pathlib
 import sys
 
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
 # An answer of another form fails this check, and must not end the program: the
 # summary has to say what failed.
 try:
     payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 status = "pass"
 error = ""
@@ -1520,10 +1535,10 @@ if governed.get("enabled") is not True:
 print(json.dumps({
     "status": status,
     "url": sys.argv[1],
-    "schema_version": payload.get("schema_version", ""),
-    "service": payload.get("service", ""),
-    "governed_execution_contract": governed.get("contract", ""),
-    "governed_execution_enabled": governed.get("enabled"),
+    "schema_version": text(payload.get("schema_version")),
+    "service": text(payload.get("service")),
+    "governed_execution_contract": text(governed.get("contract")),
+    "governed_execution_enabled": governed.get("enabled") is True,
     **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
@@ -1602,6 +1617,33 @@ print(json.dumps({
 PY
 }
 
+# A run that stops after this leaves no summary of an earlier run behind. No
+# backup exists yet, so any other file at that path stays, and the run stops:
+# --summary-path can name a config by mistake.
+remote_alpha_es_config_tls_prep_remove_earlier_summary() {
+  python3 -I - "$1" "${remote_alpha_es_config_tls_prep_summary_schema_version%.v*}.v" <<'PY'
+import json
+import os
+import stat
+import sys
+
+path, schema = sys.argv[1:]
+try:
+    earlier = None
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        with open(path, "rb") as file:
+            earlier = json.load(file)
+except FileNotFoundError:
+    sys.exit()
+except (ValueError, RecursionError):
+    pass
+version = earlier.get("schema_version") if isinstance(earlier, dict) else None
+if not isinstance(version, str) or not version.startswith(schema):
+    sys.exit(f"{path} is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away")
+os.unlink(path)
+PY
+}
+
 remote_alpha_es_config_tls_prep_write_summary() {
   local summary_path=$1
   local source_runtime_meta_path=$2
@@ -1657,6 +1699,7 @@ remote_alpha_es_config_tls_prep_write_summary() {
     "${restart_result}" <<'PY'
 import ipaddress
 import json
+import os
 import pathlib
 import sys
 from datetime import datetime, timezone
@@ -2001,8 +2044,19 @@ summary = {
     },
 }
 
+# The file gets its name only when it is whole: the next run removes a summary,
+# and leaves a file alone that it cannot read as one.
 summary_path.parent.mkdir(parents=True, exist_ok=True)
-summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+new_path = summary_path.with_name(f".{summary_path.name}.{os.urandom(8).hex()}.tmp")
+try:
+    with open(new_path, "x", encoding="utf-8") as new_file:
+        new_file.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+        new_file.flush()
+        os.fsync(new_file.fileno())
+    os.rename(new_path, summary_path)
+except BaseException:
+    new_path.unlink(missing_ok=True)
+    raise
 PY
 }
 
@@ -2042,8 +2096,7 @@ remote_alpha_es_config_tls_prep_main() {
   # Only apply writes backups; check-only must leave the backup root alone.
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" ]]; then
     remote_alpha_prepare_output_dir "${remote_alpha_es_config_tls_prep_backup_root_dir}" || return 1
-    # A run that stops early leaves no summary of an earlier run behind.
-    rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
+    remote_alpha_es_config_tls_prep_remove_earlier_summary "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
   fi
   remote_alpha_es_config_tls_prep_require_command curl || return 1
   remote_alpha_es_config_tls_prep_require_command systemctl || return 1
@@ -2057,7 +2110,8 @@ remote_alpha_es_config_tls_prep_main() {
   fi
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  # The exit status tells how the run went, not whether this cleanup worked.
+  trap "rm -rf -- '${tmpdir}' || echo 'cannot remove the temporary folder ${tmpdir}, remove it by hand' >&2" EXIT
 
   source_config_copy_path="${tmpdir}/source-es-config.json"
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
@@ -2099,13 +2153,19 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_capture_config_copy "${REMOTE_ALPHA_CONFIG_PATH}" "${source_config_copy_path}" || return 1
 
   remote_alpha_es_config_tls_prep_service_account_meta >"${pre_service_account_meta_path}"
-  service_account_status="$(remote_alpha_es_config_tls_prep_json_field "${pre_service_account_meta_path}" "status" 2>/dev/null || true)"
+  service_account_status="$(remote_alpha_es_config_tls_prep_json_field "${pre_service_account_meta_path}" "status")" || return 1
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" && "${service_account_status}" == "fail" ]]; then
     cat "${pre_service_account_meta_path}" >&2
     return 1
   fi
 
   remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${pre_es_meta_path}"
+  # systemd gives every unit a state, so without one the read failed, and the
+  # backup and the plan would record an account that nobody read.
+  if [[ -z "$(remote_alpha_es_config_tls_prep_json_field "${pre_es_meta_path}" "active_state")" ]]; then
+    echo "cannot read the state of ${REMOTE_ALPHA_SERVICE_NAME}.service from systemd; ES was not changed" >&2
+    return 1
+  fi
 
   (umask 077 && remote_alpha_es_config_tls_prep_render_rewritten_config "${REMOTE_ALPHA_CONFIG_PATH}" >"${planned_config_path}") || return 1
   remote_alpha_es_config_tls_prep_runtime_meta "${planned_config_path}" "${REMOTE_ALPHA_CONFIG_PATH}" >"${runtime_meta_path}"

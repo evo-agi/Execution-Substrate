@@ -12667,19 +12667,28 @@ func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *
 	remote := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
 	const heading = "### How The Hardening Helpers Stop And What They Record"
 	assertContainsAll(t, heading, compactDocSection(t, remote, heading, "### Landed ARS De-root Step"),
-		"the AGS, ARS and EGS hardening helpers and the [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at the first step that fails",
-		"exits with status 1, before it restarts the service and without writing a summary",
-		"An apply of the ES preparation also removes the summary of an earlier run when it starts",
-		"`ownership_model` holds what was read, never what the helper meant to set",
-		"has an empty owner and mode there",
+		"the AGS, ARS and EGS hardening helpers and the [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at the first step that fails, whether that step reads a setting, reads how ES runs before the ES preparation changes anything, makes the ES preparation's backup, sets an owner or a mode, or writes a file or the systemd drop-in.",
+		"The helper then ends with an exit status other than 0, before it restarts the service and without writing a summary. What the earlier steps changed stays changed. Every step can be repeated, so remove the cause and run the helper again.",
+		"A write of the drop-in that fails can leave that file incomplete, and systemd may then start the service as root. The helper says so and names the file: run the helper again before the service or the host restarts.",
+		"An apply of the ES preparation removes the summary of an earlier run when it starts, so that none is left behind when it stops later. The summary stays when the helper stops even earlier, for example because another tool holds the lock or because it refuses the summary folder or the backup folder.",
+		"A file at the summary's path that is not a summary of this helper stays too, and the helper stops there, before it has read or changed ES's config.",
+		"After the restart and the health checks, each helper reads the owner and mode of the service's config, TLS folder and TLS files, and of ARS's state, from the files themselves",
+		"Each owner and mode in `ownership_model` is what was read, never what the helper meant to set. A file that could not be read, or that is not there yet when the ES preparation only checks, has an empty owner and mode there.",
+		"`service.user`, `service.group` and `ownership_model.account` (ES preparation: `ownership_model.live_service_posture`) hold the account that systemd gives the service after the restart. They are empty when that cannot be read, and another account than the right one is a failed check.",
+		"`ownership_model.systemd_dropin` holds the account, and for ARS and EGS the umask, that the drop-in file gives. `validation.systemd_dropin` passes only when the file is byte for byte what the helper wrote. The ES preparation writes no drop-in.",
 		"`validation.ownership` (ARS: `validation.state_ownership`) compares each file with the owner and mode that it must have.",
 		"`result.ok` is `true`, and `result.status` is not `fail`, only when every check passed, the restart of the service included. A helper whose `result.ok` is `false` exits with status 1. The ES preparation names each failed check in `plan.blockers`.",
-		"something else than the JSON object that the probe expects. That is a failed check like any other",
+		"A temporary folder that the helper cannot remove at its end gets a warning with its path, and changes neither `result` nor the exit status.",
+		"A service can answer a probe with something else than the JSON object that the probe expects. That is a failed check like any other: the summary records it, and the run goes on to the remaining checks. From an answer, the summary takes only text and yes-or-no values, so that it stays valid JSON.",
 	)
 	const seal = "### Landed AGS Seal Step"
 	assertContainsAll(t, seal, compactDocSection(t, remote, seal, "### How Root Writes A Service's Config And TLS Files"), "`validation.ownership`")
 	if got := strings.Count(remote, "- `not_claimed.new_remote_happy_path_proof`\n- `result.status`\n- `result.ok`\n"); got != 3 {
 		t.Errorf("remote_supported_host_alpha.md lists the result of a hardening summary %d times, want once each for AGS, ARS and EGS", got)
+	}
+
+	if got := strings.Count(remote, "ownership`\n- `validation.systemd_dropin`\n"); got != 3 {
+		t.Errorf("remote_supported_host_alpha.md lists the drop-in check of a hardening summary %d times, want once each for AGS, ARS and EGS", got)
 	}
 
 	configuration := mustRead(t, ".docs/system_overview/configuration.md")
@@ -12689,6 +12698,7 @@ func TestRemoteSupportedHostAlphaHardeningHelpersStopAndReadBackIsDocumented(t *
 	}
 	assertContainsAll(t, "configuration.md", compactText(configuration),
 		"After an apply, `plan.blockers` must name each check that failed, a failed restart of `es.service` included.",
+		"The owners and modes must be the ones "+link+".",
 		"`result.ok` must be `true` only when `plan.blockers` is empty, and the helper exits with status 1 when it is `false`.",
 	)
 }
@@ -16448,7 +16458,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"ES draws a new one for each request.",
 		"EGS answers 400 unless the raw query is exactly `nonce=` and the nonce, compared before anything decodes it",
 		"EGS authorizes the v2 route exactly as it authorizes `GET /v1/trust-model`, signs with the same key",
-		"The sequenced trust bytes of a v2 trust model are its signed bytes without the `nonce` key.",
+		"The sequenced trust bytes of a v2 trust model are its canonical bytes without the `nonce` key.",
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
 		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",

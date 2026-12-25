@@ -75,7 +75,7 @@ func TestCanonicalBytesNormalizeSlicesAndVerifySeal(t *testing.T) {
 	}
 
 	signed := record
-	signed.Seal = NewSeal(canonical, "ags-artifact-signer", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, canonical)))
+	signed.Seal = sealed(t, canonical, "ags-artifact-signer", privateKey)
 
 	if err := Verify(signed, "ags-artifact-signer", "ed25519", publicKey); err != nil {
 		t.Fatalf("verify record: %v", err)
@@ -384,6 +384,17 @@ func requireError(t *testing.T, err error, want, context string) {
 	}
 }
 
+// sealed is evidencetest.Seal, which this package can't import from its own
+// tests.
+func sealed(t testing.TB, canonical []byte, keyID string, key ed25519.PrivateKey) Seal {
+	t.Helper()
+	signed, err := SignedBytes(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(key, signed)))
+}
+
 func signedMountTargetsTestRecord(t *testing.T) (ArtifactEvidence, ed25519.PublicKey) {
 	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(nil)
@@ -391,8 +402,55 @@ func signedMountTargetsTestRecord(t *testing.T) (ArtifactEvidence, ed25519.Publi
 	record := mountTargetsTestRecord(t, nil)
 	canonical, err := record.CanonicalBytes()
 	requireNoError(t, err, "canonicalize record")
-	record.Seal = NewSeal(canonical, "ags-artifact-signer", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, canonical)))
+	record.Seal = sealed(t, canonical, "ags-artifact-signer", privateKey)
 	return record, publicKey
+}
+
+// The signature is over the statement about the record. A signature by the same
+// key over anything else that speaks of the record is refused, and one over the
+// record itself, as AGS signed before, has its own error.
+func TestVerifyTakesASignatureOverTheStatementOnly(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(nil)
+	requireNoError(t, err, "generate key")
+	_, otherKey, err := ed25519.GenerateKey(nil)
+	requireNoError(t, err, "generate another key")
+	record := mountTargetsTestRecord(t, nil)
+	canonical, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize record")
+	digest := ContentDigest(canonical)
+	statement := `{"schema":{"name":"execution-substrate.signed-statement","version":"v1"},"document":{"kind":"artifact-evidence","digest":"` + digest + `"}}`
+	verify := func(key ed25519.PrivateKey, message string) error {
+		record.Seal = NewSeal(canonical, "ags-artifact-signer", "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(message))))
+		return Verify(record, "ags-artifact-signer", "ed25519", publicKey)
+	}
+	requireNoError(t, verify(privateKey, statement), "the statement")
+	if err := verify(privateKey, string(canonical)); !errors.Is(err, ErrRetiredSeal) {
+		t.Errorf("the record itself: got %v, want ErrRetiredSeal", err)
+	}
+	for name, c := range map[string]struct {
+		key     ed25519.PrivateKey
+		message string
+	}{
+		"the statement, by another key":     {otherKey, statement},
+		"the record itself, by another key": {otherKey, string(canonical)},
+		"a statement of another kind":       {privateKey, strings.Replace(statement, "artifact-evidence", "trust-model", 1)},
+		"a statement of another version":    {privateKey, strings.Replace(statement, `"v1"`, `"v2"`, 1)},
+		"the digest alone":                  {privateKey, digest},
+		"a statement about another record":  {privateKey, strings.Replace(statement, digest, ContentDigest([]byte("{}")), 1)},
+	} {
+		if err := verify(c.key, c.message); err == nil || errors.Is(err, ErrRetiredSeal) || err.Error() != "signature verification failed" {
+			t.Errorf("%s: got %v, want the plain refusal", name, err)
+		}
+	}
+	// A record changed after it was sealed the old way is refused plainly, also
+	// when its content digest was changed to fit.
+	_ = verify(privateKey, string(canonical))
+	record.Claims.Admission.Execution.Access.NetworkAccess = !record.Claims.Admission.Execution.Access.NetworkAccess
+	requireError(t, Verify(record, "ags-artifact-signer", "ed25519", publicKey), "content digest mismatch", "a changed record")
+	changed, err := record.CanonicalBytes()
+	requireNoError(t, err, "canonicalize the changed record")
+	record.Seal.ContentDigest = ContentDigest(changed)
+	requireError(t, Verify(record, "ags-artifact-signer", "ed25519", publicKey), "signature verification failed", "a changed record with its own digest")
 }
 
 func TestArtifactEvidenceValidateRequiresEverySealField(t *testing.T) {
