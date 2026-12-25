@@ -21,6 +21,8 @@ VAULT_CACERT_OVERRIDE="${VAULT_CACERT:-}"
 WORKLOAD_AUTH_CHECKER="${REMOTE_ALPHA_WORKLOAD_AUTH_CHECKER:-}"
 # Set once per run by require_safe_workload_auth_checker, before anything changes.
 RESOLVED_WORKLOAD_AUTH_CHECKER=""
+# Set by run_execute_reset before it starts the new Vault, for stop_new_vault.
+RAFT_BACKUP_PATH=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -118,8 +120,14 @@ Options:
       Vault raft storage path. Overrides config parsing.
   --vault-addr <url>
       Vault CLI address. Defaults to VAULT_ADDR, config api_addr, or listener.
+      Must start with https://.
   --vault-cacert <path>
       Vault CLI CA path. Defaults to VAULT_CACERT or config listener CA.
+      Vault's certificate is always checked with it: without a CA file you can
+      read, --execute-reset and --unseal-only refuse, and --dry-run does not
+      ask Vault for its status.
+      Of your other Vault settings the CLI gets only VAULT_CLIENT_CERT and
+      VAULT_CLIENT_KEY.
   --workload-auth-checker <path>
       Repo-supported workload-auth checker path for --post-unseal-check.
       Defaults to the one in the checkout that holds this helper. Refused
@@ -428,6 +436,10 @@ replace_raft_directory() {
   if [[ "${vault_user}" != "root" ]] && sudo pgrep -u "${vault_user}" >/dev/null 2>&1; then
     die "processes still run as ${vault_user} after $(unit_name) stopped; nothing was moved and Vault stays stopped. List them with: pgrep -a -u ${vault_user}"
   fi
+  # Whatever answers now is not the Vault of this host, and it would get the init.
+  if [[ -n "$(vault_status_json || true)" ]]; then
+    die "another Vault answers at ${VAULT_ADDR} while $(unit_name) is stopped; nothing was moved and $(unit_name) stays stopped; give the address of this host's Vault with --vault-addr https://<host>:<port>"
+  fi
   info "Moving ${VAULT_RAFT_PATH} to ${backup_path} and recreating it for ${vault_user}:${vault_group}"
   # Every step works through a descriptor of the raft directory's parent,
   # reached from / without following a link, so no name the Vault account
@@ -676,22 +688,56 @@ else:
 PY
 }
 
+# Print why the Vault CLI could not check Vault's certificate with this address
+# and this CA file, and what to do about it, and exit 1; print nothing and exit
+# 0 when it can.
+vault_certificate_check_problem() {
+  local addr=$1
+  local cacert=$2
+  if [[ "${addr}" != https://* ]]; then
+    printf '%s' "the Vault address ${addr} does not start with https://, so Vault's certificate cannot be checked and nothing was sent to it; run remote_alpha_reset_disposable_vault.sh on the host with --vault-addr https://<host>:<port>"
+  elif [[ -z "${cacert}" ]]; then
+    printf '%s' "found no CA file to check Vault's certificate with, so nothing was sent to Vault; run remote_alpha_reset_disposable_vault.sh on the host with --vault-cacert <file>"
+  elif [[ ! -f "${cacert}" || ! -r "${cacert}" ]]; then
+    printf '%s' "$(id -un) cannot read a CA file at ${cacert} to check Vault's certificate with, so nothing was sent to Vault; run remote_alpha_reset_disposable_vault.sh on the host with --vault-cacert <file>"
+  else
+    return 0
+  fi
+  return 1
+}
+
+# Choose the address and the CA file for every later vault_cli, or stop.
 vault_env_prefix() {
   local addr=$1
   local cacert=$2
-  export VAULT_ADDR="${addr}"
-  if [[ -n "${cacert}" && -r "${cacert}" ]]; then
-    export VAULT_CACERT="${cacert}"
-    unset VAULT_SKIP_VERIFY
-  elif [[ -z "${VAULT_SKIP_VERIFY:-}" ]]; then
-    export VAULT_SKIP_VERIFY="true"
-  fi
-  unset VAULT_TOKEN || true
+  local problem
+  problem="$(vault_certificate_check_problem "${addr}" "${cacert}")" || die "${problem}"
+  VAULT_ADDR="${addr}"
+  VAULT_CACERT="${cacert}"
+}
+
+# Run the Vault CLI with the settings listed here and no others: an empty
+# environment, and a home folder that does not exist. Then nothing but
+# VAULT_ADDR and VAULT_CACERT decides where the CLI connects and which
+# certificate it accepts. The helper needs no token, so the one in
+# ~/.vault-token stays at home too.
+vault_cli() {
+  local settings=(
+    "PATH=${PATH}"
+    "HOME=/nonexistent"
+    "TERM=${TERM:-dumb}"
+    "VAULT_ADDR=${VAULT_ADDR}"
+    "VAULT_CACERT=${VAULT_CACERT}"
+  )
+  # The operator's own certificate, for a Vault that asks for one.
+  [[ -z "${VAULT_CLIENT_CERT:-}" ]] || settings+=("VAULT_CLIENT_CERT=${VAULT_CLIENT_CERT}")
+  [[ -z "${VAULT_CLIENT_KEY:-}" ]] || settings+=("VAULT_CLIENT_KEY=${VAULT_CLIENT_KEY}")
+  env -i "${settings[@]}" vault "$@"
 }
 
 vault_status_json() {
   set +e
-  vault status -format=json 2>/dev/null
+  vault_cli status -format=json 2>/dev/null
   local rc=$?
   set -e
   return "${rc}"
@@ -721,18 +767,23 @@ else:
 PY
 }
 
+print_last_summary_status() {
+  local checked_at summary_initialized summary_sealed summary_status
+  checked_at="$(summary_field checked_at || true)"
+  summary_initialized="$(summary_field vault.initialized || true)"
+  summary_sealed="$(summary_field vault.sealed || true)"
+  summary_status="$(summary_field vault.health_http_status || true)"
+  if [[ -n "${checked_at}${summary_initialized}${summary_sealed}${summary_status}" ]]; then
+    warn "Latest workload-auth summary observed checked_at=${checked_at:-unknown} initialized=${summary_initialized:-unknown} sealed=${summary_sealed:-unknown} health_http_status=${summary_status:-unknown}; this is evidence only and may be stale"
+  fi
+}
+
 print_vault_status() {
-  local status_json initialized sealed checked_at summary_initialized summary_sealed summary_status
+  local status_json initialized sealed
   status_json="$(vault_status_json || true)"
   if [[ -z "${status_json}" ]]; then
     warn "Vault status is unavailable from the CLI at ${VAULT_ADDR}"
-    checked_at="$(summary_field checked_at || true)"
-    summary_initialized="$(summary_field vault.initialized || true)"
-    summary_sealed="$(summary_field vault.sealed || true)"
-    summary_status="$(summary_field vault.health_http_status || true)"
-    if [[ -n "${checked_at}${summary_initialized}${summary_sealed}${summary_status}" ]]; then
-      warn "Latest workload-auth summary observed checked_at=${checked_at:-unknown} initialized=${summary_initialized:-unknown} sealed=${summary_sealed:-unknown} health_http_status=${summary_status:-unknown}; this is evidence only and may be stale"
-    fi
+    print_last_summary_status
     return 1
   fi
   initialized="$(printf '%s' "${status_json}" | vault_status_field initialized || true)"
@@ -741,7 +792,7 @@ print_vault_status() {
 }
 
 dry_run() {
-  local active fragment dropins identity raft_path addr cacert
+  local active fragment dropins identity raft_path addr cacert problem
   ensure_config_path
   active="$(systemctl_property ActiveState)"
   fragment="$(systemctl_property FragmentPath)"
@@ -770,11 +821,14 @@ dry_run() {
   info "Vault CLI address: ${addr}"
   if [[ -n "${cacert}" ]]; then
     info "Vault CLI CA path: ${cacert}"
-  else
-    warn "Vault CLI CA path not detected; Vault CLI commands may use VAULT_SKIP_VERIFY=true for this local Alpha helper"
   fi
-  vault_env_prefix "${addr}" "${cacert}"
-  print_vault_status || true
+  if problem="$(vault_certificate_check_problem "${addr}" "${cacert}")"; then
+    vault_env_prefix "${addr}" "${cacert}"
+    print_vault_status || true
+  else
+    warn "Vault status not checked: ${problem}"
+    print_last_summary_status
+  fi
   report_workload_auth_checker
   if [[ -e "${REMOTE_HEALTH_CHECK_PATH}" ]]; then
     info "Health-check path present: ${REMOTE_HEALTH_CHECK_PATH}"
@@ -796,7 +850,16 @@ wait_for_vault_status() {
     fi
     sleep "${sleep_seconds}"
   done
-  die "Vault CLI did not become reachable at ${VAULT_ADDR}"
+  die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
+}
+
+# The EXIT trap of run_execute_reset from the start of the new Vault until
+# its init has succeeded: until then anyone who reaches it can initialize it.
+stop_new_vault() {
+  # Another Ctrl-C must not end the stop.
+  trap '' HUP INT QUIT TERM
+  sudo systemctl stop "$(unit_name)" || die "$(unit_name) may still run, and anyone who reaches a new Vault can initialize it; stop it with: sudo systemctl stop $(unit_name)"
+  die "$(unit_name) was stopped again, because anyone who reaches a new Vault can initialize it; the old data is in ${RAFT_BACKUP_PATH}; run --execute-reset again"
 }
 
 run_post_unseal_check_if_requested() {
@@ -845,7 +908,7 @@ run_unseal_only() {
   initialized="$(printf '%s' "${status_json}" | vault_status_field initialized || true)"
   sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
   info "Vault initialized=${initialized:-unknown} sealed=${sealed:-unknown}"
-  [[ "${initialized}" != "false" ]] || die "Vault is not initialized; --unseal-only will not run init"
+  [[ "${initialized}" != "false" ]] || die "Vault is not initialized, and anyone who reaches it can initialize it; run --execute-reset, or stop Vault with: sudo systemctl stop $(unit_name)"
 
   if [[ "${sealed}" == "false" ]]; then
     info "Vault already reports sealed=false; no unseal prompt needed."
@@ -854,7 +917,7 @@ run_unseal_only() {
     warn "Do not pass the unseal key as a command-line argument, paste it into chat, or store it in shell history."
     printf 'Press Enter to run vault operator unseal interactively, or Ctrl-C to stop. ' >&2
     IFS= read -r _
-    vault operator unseal
+    vault_cli operator unseal
   fi
 
   status_json="$(vault_status_json || true)"
@@ -891,6 +954,11 @@ run_execute_reset() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
+  # Nothing answers at a wrong address or with a wrong CA file. Say so before
+  # anything changes.
+  if [[ "$(systemctl_property ActiveState)" == "active" && -z "$(vault_status_json || true)" ]]; then
+    die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
+  fi
 
   warn "DESTRUCTIVE DISPOSABLE REMOTE ALPHA VAULT RESET"
   warn "This will stop $(unit_name), move the existing Vault raft storage aside, and initialize a new Vault."
@@ -902,21 +970,29 @@ run_execute_reset() {
   info "Vault raft path to move: ${VAULT_RAFT_PATH}"
   confirm "Confirm destructive reset for disposable Remote Alpha Vault."
 
+  # From here to the init nothing waits for the operator, so the new Vault is
+  # not left open to others in the meantime.
+  warn "The reset now runs through to vault operator init, which prints the new unseal key and root token to this terminal."
+  warn "Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager."
+  printf 'Press Enter to run the reset and vault operator init, or Ctrl-C to stop with no changes. ' >&2
+  IFS= read -r _
+
   [[ -d "${VAULT_RAFT_PATH}" ]] || die "Vault raft path is not an existing directory: ${VAULT_RAFT_PATH}"
   timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
   backup_path="${VAULT_RAFT_PATH}.remote-alpha-reset-backup-${timestamp}"
   [[ ! -e "${backup_path}" ]] || die "backup path already exists: ${backup_path}"
 
   replace_raft_directory "${vault_user}" "${vault_group}" "${backup_path}"
+  RAFT_BACKUP_PATH="${backup_path}"
+  trap stop_new_vault EXIT
+  # Without these, bash ignores some of the signals, and now and then dies of
+  # one before it has run the EXIT trap.
+  trap 'exit 1' HUP INT QUIT TERM
   info "Starting $(unit_name)"
   sudo systemctl start "$(unit_name)"
   wait_for_vault_status
-
-  warn "The next command prints the new unseal key and root token to this terminal."
-  warn "Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager."
-  printf 'Press Enter to run vault operator init interactively, or Ctrl-C to stop. ' >&2
-  IFS= read -r _
-  vault operator init -key-shares=1 -key-threshold=1
+  vault_cli operator init -key-shares=1 -key-threshold=1
+  trap - EXIT HUP INT QUIT TERM
 
   warn "Store the newly printed unseal key and root token in your private password manager now."
   warn "Do not put either value in repo files, .out, logs, support bundles, retained bundles, shell history, or prompts."
@@ -926,7 +1002,7 @@ run_execute_reset() {
   warn "The next command prompts for the unseal key interactively. Do not pass the key as a command-line argument."
   printf 'Press Enter to run vault operator unseal interactively. ' >&2
   IFS= read -r _
-  vault operator unseal
+  vault_cli operator unseal
 
   status_json="$(vault_status_json || true)"
   [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"
