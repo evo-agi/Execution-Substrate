@@ -9520,9 +9520,10 @@ the key order is kept. A config that needs no change is not written at all.
 - an upgrade or a rollback of the service did not finish, or a temporary file
   of one is left next to a file it writes, as for the rotation;
 - ARS recorded a failed sync since the host started: `/run/ars/ars-sync-state`
-  holds anything but 4096 spaces (a missing or an empty record is none). Such
-  an ARS must not write before the host reboots, and an older build does not
-  read the record. This refuses AGS and EGS too: a run for EGS can start ES,
+  holds a failed or interrupted sync (4096 spaces, or a clean record carrying
+  its run ID, is none; a missing or an empty record is none too). Such an ARS
+  must not write before the host reboots, and an older build does not read the
+  record. This refuses AGS and EGS too: a run for EGS can start ES,
   and with it ARS, which ES requires, and none of the three is changed on a
   host that has to reboot first. Reboot the host first. An ARS that writes
   names each sync in the record too, while the sync runs. So the upgrade reads
@@ -9551,17 +9552,19 @@ the key order is kept. A config that needs no change is not written at all.
   look, unless there is none, since no ARS starts then;
 - ARS did not end in order since the host started, and its record is gone.
   While ARS runs it keeps a run mark, `.ars-running`, in `storage.root_dir`,
-  which names the boot and the record. An ARS that ends in order removes it,
-  and one that is killed leaves it. A sync that ARS is killed in leaves no
-  marker, so then only the record tells, and when that is missing or empty, or
-  the mark names another one than `/run/ars/ars-sync-state`, a sync may have
-  failed unseen. This refuses AGS and EGS too. A mark of an earlier boot is
-  none, and so is an empty one, which only a power cut leaves. One that names
-  no boot counts when the record is gone, as does any on a host that does not
-  name its own boot; one that cannot be read, that names no record, or that is
-  not ARS's own by its owner or mode, as for the markers, counts whatever the
-  record holds. Reboot the host, and remove such a mark then. An ARS that is
-  older than the run mark leaves none;
+  which names the boot, the record and the run ID that record carries. An ARS
+  that ends in order removes it, and one that is killed leaves it. A sync that
+  ARS is killed in leaves no marker, so then only the record tells, and when
+  that is missing or empty, does not carry the run ID the mark names, or the
+  mark names another one than `/run/ars/ars-sync-state`, a sync may have failed
+  unseen. This refuses AGS and EGS too. A mark of an earlier boot is none, and
+  so is an empty one, which only a power cut leaves. One that names no boot
+  counts when the record is gone, as does any on a host that does not name its
+  own boot; one that cannot be read, that names no record, or that is not
+  ARS's own by its owner or mode, as for the markers, counts whatever the
+  record holds. A mark of an earlier version, without a run ID, goes by the
+  earlier rule, whatever the record holds. Reboot the host, and remove such a
+  mark then. An ARS that is older than the run mark leaves none;
 - a rollback of ARS keeps it stopped until the host reboots (below), whatever
   the record says. This refuses AGS and EGS too.
 

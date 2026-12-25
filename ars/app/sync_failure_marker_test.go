@@ -58,6 +58,9 @@ type syncMarkerCase struct {
 	// interrupted says that what stops the ARS is the mark of a sync that
 	// never ended, not a failed one: its health says so.
 	interrupted bool
+	// upgradeReads is what the service upgrade must say of the failure, when
+	// it differs from the default for interrupted.
+	upgradeReads string
 }
 
 // syncMarkerLayout is the box's: the index in the state root and the blobs
@@ -106,6 +109,42 @@ func writeRunMarkIn(t *testing.T, dir, bootID string) string {
 	t.Helper()
 	path := filepath.Join(dir, ".ars-running")
 	if err := os.WriteFile(path, []byte(`{"boot_id":"`+bootID+`","runtime_record":"/run/gone/ars-sync-state"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writeRunMarkWithIDIn writes in dir, the storage root, the run mark of an ARS
+// that did not end in order and wrote runID into recordPath.
+func writeRunMarkWithIDIn(t *testing.T, dir, bootID, recordPath, runID string) string {
+	t.Helper()
+	path := filepath.Join(dir, ".ars-running")
+	fields := map[string]string{"boot_id": bootID, "runtime_record": recordPath}
+	if runID != "" {
+		fields["id"] = runID
+	}
+	payload, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writeCleanRecordIn writes in runtimeDir the clean runtime record of an ARS
+// that wrote runID into it.
+func writeCleanRecordIn(t *testing.T, runtimeDir, bootID, runID string) string {
+	t.Helper()
+	path := filepath.Join(runtimeDir, "ars-sync-state")
+	payload, err := json.Marshal(map[string]string{"id": runID, "boot_id": bootID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := []byte(strings.Repeat(" ", 4096))
+	copy(record, payload)
+	if err := os.WriteFile(path, record, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -187,6 +226,41 @@ var syncMarkerCases = map[string]syncMarkerCase{
 	// The same before the reboot.
 	"lost-record-earlier-boot": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
 		return []string{writeRunMarkIn(t, l.seeded.RootDir, earlierBootID)}, nil
+	}},
+	// The killed ARS's record was lost and another ARS, on another storage,
+	// filled the runtime folder with a record of its own.
+	"lost-record-another-id": {needs: "boot ID", want: "stopped", interrupted: true, upgradeReads: upgradeReadsAnotherRunID,
+		place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+			const runA, runB = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+			record := writeCleanRecordIn(t, l.runtimeDir, bootID, runB)
+			runMark := writeRunMarkWithIDIn(t, l.seeded.RootDir, bootID, filepath.Join(l.runtimeDir, "ars-sync-state"), runA)
+			return []string{record, runMark}, nil
+		}},
+	// A record of an earlier version has none of the run ID the mark names.
+	"lost-record-without-id": {needs: "boot ID", want: "stopped", interrupted: true, upgradeReads: upgradeReadsAnotherRunID,
+		place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+			const runA = "0123456789abcdef0123456789abcdef"
+			record := filepath.Join(l.runtimeDir, "ars-sync-state")
+			if err := os.WriteFile(record, []byte(strings.Repeat(" ", 4096)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runMark := writeRunMarkWithIDIn(t, l.seeded.RootDir, bootID, record, runA)
+			return []string{record, runMark}, nil
+		}},
+	// A mark and a record that carry the same run ID belong together.
+	"run-mark-and-record-with-the-same-id": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		const runA = "0123456789abcdef0123456789abcdef"
+		writeCleanRecordIn(t, l.runtimeDir, bootID, runA)
+		writeRunMarkWithIDIn(t, l.seeded.RootDir, bootID, filepath.Join(l.runtimeDir, "ars-sync-state"), runA)
+		return nil, nil
+	}},
+	// An earlier version's mark has no run ID: it goes by the earlier rule,
+	// whatever the record holds.
+	"earlier-mark-and-record-with-an-id": {needs: "boot ID", want: "writes", place: func(t *testing.T, l syncMarkerLayout, bootID string) ([]string, []string) {
+		const runA = "0123456789abcdef0123456789abcdef"
+		writeCleanRecordIn(t, l.runtimeDir, bootID, runA)
+		writeRunMarkWithIDIn(t, l.seeded.RootDir, bootID, filepath.Join(l.runtimeDir, "ars-sync-state"), "")
+		return nil, nil
 	}},
 	// An earlier boot's markers name it: after the reboot ARS writes again
 	// and serves what the disk holds.
@@ -342,6 +416,8 @@ func runSyncMarkerChild(t *testing.T, c syncMarkerCase) {
 	upgradeReads := map[bool]string{false: upgradeReadsAFailedSync, true: upgradeReadsAnEndlessOne}[c.interrupted]
 	if c.want == "writes" {
 		upgradeReads = ""
+	} else if c.upgradeReads != "" {
+		upgradeReads = c.upgradeReads
 	} else if c.interrupted && !slices.Contains(kept, filepath.Join(runtimeDir, "ars-sync-state")) {
 		upgradeReads = upgradeReadsAnotherRecord
 	}

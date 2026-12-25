@@ -222,12 +222,25 @@ func (l arsProcessLayout) record(t *testing.T) string {
 	return strings.TrimRight(string(data), " ")
 }
 
+// arsRunIDPattern is the form of the run ID that ARS writes into its run mark
+// and its runtime record.
+var arsRunIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 // requireOrderlyEnd checks that nothing is left of an ARS that ended in
 // order: neither a mark in its runtime record nor its run mark.
 func (l arsProcessLayout) requireOrderlyEnd(t *testing.T) {
 	t.Helper()
-	if record := l.record(t); record != "" {
-		t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+	var record struct {
+		ID           string `json:"id"`
+		Error        string `json:"error"`
+		SyncUnderWay string `json:"sync_under_way"`
+	}
+	raw := l.record(t)
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		t.Fatalf("runtime record after an orderly end = %q: %v", raw, err)
+	}
+	if !arsRunIDPattern.MatchString(record.ID) || record.Error != "" || record.SyncUnderWay != "" {
+		t.Fatalf("runtime record after an orderly end = %q, want a clean record with a run ID", raw)
 	}
 	if _, err := os.Lstat(l.runMarkPath); !os.IsNotExist(err) {
 		t.Fatalf("the run mark is still there after an orderly end (%v)", err)
@@ -235,12 +248,36 @@ func (l arsProcessLayout) requireOrderlyEnd(t *testing.T) {
 }
 
 // requireRunMark checks that the run mark of an ARS that runs, or that did
-// not end in order, names its boot and its runtime record.
+// not end in order, names its boot, its runtime record and the run ID that
+// record carries.
 func (l arsProcessLayout) requireRunMark(t *testing.T) {
 	t.Helper()
-	want := `{"boot_id":"` + hostBootID() + `","runtime_record":"` + l.recordPath + `"}`
-	if data, err := os.ReadFile(l.runMarkPath); err != nil || string(data) != want {
-		t.Fatalf("run mark = %q, %v, want %q", data, err, want)
+	data, err := os.ReadFile(l.runMarkPath)
+	if err != nil {
+		t.Fatalf("run mark: %v", err)
+	}
+	var mark struct {
+		ID            string `json:"id"`
+		BootID        string `json:"boot_id"`
+		RuntimeRecord string `json:"runtime_record"`
+	}
+	if err := json.Unmarshal(data, &mark); err != nil {
+		t.Fatalf("run mark = %q: %v", data, err)
+	}
+	if !arsRunIDPattern.MatchString(mark.ID) {
+		t.Fatalf("run mark = %q, want a run ID in ARS's form", data)
+	}
+	if mark.BootID != hostBootID() || mark.RuntimeRecord != l.recordPath {
+		t.Fatalf("run mark = %q, want boot %q and record %q", data, hostBootID(), l.recordPath)
+	}
+	var record struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(l.record(t)), &record); err != nil {
+		t.Fatalf("runtime record beside the run mark: %v", err)
+	}
+	if record.ID != mark.ID {
+		t.Fatalf("run mark names run ID %s and runtime record holds %s", mark.ID, record.ID)
 	}
 }
 

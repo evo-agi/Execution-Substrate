@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -1105,6 +1106,50 @@ func TestServiceUpgradeRulesHoldFailureNamesDropIn(t *testing.T) {
 	if code != 1 || report["result"] != "rollback_failed" ||
 		!strings.Contains(stderr, "/run/systemd/system/ars.service.d/90-reboot-first.conf") {
 		t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+	}
+}
+
+const serviceUpgradeRulesLostRecordOddScript = `
+import importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+path = "/var/lib/execution-substrate/ars/blobs/.ars-running"
+record = "/run/ars/ars-sync-state"
+mark = (path, "this boot", {"id": "0123456789abcdef0123456789abcdef",
+                            "boot_id": "0b1c2d3e-4f50-4a61-8b72-9c83ad94be05", "runtime_record": record})
+print(json.dumps({"no_data": upgrade.lost_record(mark, "none"),
+                  "list_content": upgrade.lost_record((path, "this boot", []), "blank"),
+                  "list_mark_id": upgrade.run_mark_id((path, "this boot", []))}))
+`
+
+func TestServiceUpgradeRulesRunIDRecordChecksForOddInput(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", serviceUpgradeRulesLostRecordOddScript,
+		repoPath(upgradeServicePython), t.TempDir())
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("lost_record: %v\n%s", err, out)
+	}
+	var got struct {
+		NoData      string `json:"no_data"`
+		ListContent string `json:"list_content"`
+		ListMarkID  string `json:"list_mark_id"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("lost_record output %q: %v", out, err)
+	}
+	wantNoData := "ARS did not end in order (/var/lib/execution-substrate/ars/blobs/.ars-running is there), and /run/ars/ars-sync-state is gone, "
+	wantList := "ARS may not have ended in order, and /var/lib/execution-substrate/ars/blobs/.ars-running, which it leaves then, "
+	if !strings.HasPrefix(got.NoData, wantNoData) || !strings.HasPrefix(got.ListContent, wantList) || got.ListMarkID != "" {
+		t.Fatalf("lost_record output %+v, want %q, %q and no run ID", got, wantNoData, wantList)
 	}
 }
 
