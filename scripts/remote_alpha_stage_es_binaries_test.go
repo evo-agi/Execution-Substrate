@@ -290,6 +290,11 @@ if [[ "${#args[@]}" -ne 2 ]]; then
 fi
 src="${args[0]}"
 dest="${args[1]}"
+if [[ "$src" == ./* ]]; then
+  here="$(pwd -P)"
+  host_root="$(cd -P -- "${FAKE_REMOTE_ROOT}" && pwd)"
+  src="${FAKE_REMOTE_ROOT}${here#"${host_root}"}/${src#./}"
+fi
 unmapped_src="$(unmap_path "$src")"
 if [[ -n "${FAKE_REMOTE_INSTALL_FAIL_ON:-}" && "$unmapped_src" == *"${FAKE_REMOTE_INSTALL_FAIL_ON}" && ( -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" || -s %q ) ]]; then
   echo "simulated install failure for ${unmapped_src}" >&2
@@ -375,6 +380,14 @@ restore_open_dir() {
   fi
 }
 trap restore_open_dir EXIT
+
+# Something that happens on the host while a batch runs: once, at the first
+# call that holds the text FAKE_REMOTE_SUDO_HOOK_ON.
+if [[ -n "${FAKE_REMOTE_SUDO_HOOK:-}" && "$*" == *"${FAKE_REMOTE_SUDO_HOOK_ON}"* && -e "${FAKE_REMOTE_SUDO_HOOK}" ]] &&
+  [[ -z "${FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK:-}" || -s %q ]]; then
+  mv -- "${FAKE_REMOTE_SUDO_HOOK}" "${FAKE_REMOTE_SUDO_HOOK}.done"
+  /bin/bash "${FAKE_REMOTE_SUDO_HOOK}.done"
+fi
 
 if [[ "${FAKE_REMOTE_SUDO_REFUSE_ALL:-}" == "1" ]]; then
   echo "sudo: a password is required" >&2
@@ -469,7 +482,7 @@ if [[ "${open_active}" == "true" ]]; then
   exit "${status}"
 fi
 exec "$@"
-`, h.sudoLogPath, h.helperLogPath, h.helperLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
+`, h.sudoLogPath, h.helperLogPath, h.helperLogPath, h.helperLogPath, h.helperLogPath, checkOnlyReportPath, h.helperLogPath, applySummaryPath, applySummaryPath))
 
 	return h
 }

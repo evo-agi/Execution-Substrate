@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -1428,7 +1429,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(
 			if got := cleanupRecordExitCode(t, err); got != 1 {
 				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
 			}
-			if !strings.Contains(string(stderr), answerPath+": Is a directory") {
+			if !strings.Contains(string(stderr), "./staging-answer: Is a directory") {
 				t.Fatalf("stderr does not name the file that cannot be opened:\n%s", stderr)
 			}
 			if got := strings.TrimPrefix(readIfExists(h.helperLogPath), "<missing>"); got != tc.wantHelper {
@@ -1446,6 +1447,122 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(
 			}
 		})
 	}
+}
+
+// A batch can go on after its connection broke, while the cleanup removes the
+// folders it uses in /tmp. When others stand under their names later, the batch
+// uses nothing in them: it writes there into no file, root copies nothing from
+// there, and root's helper does not start.
+func TestRemoteAlphaDeployESBinariesBatchUsesOnlyTheFoldersOfItsRun(t *testing.T) {
+	const applyOnly = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
+	const firstCopied = "/payload/es-runtime-support"
+	const lastCopied = "/payload/build-provenance.json"
+	for _, tc := range []struct {
+		name, operation, mode string
+		when                  string   // the first sudo call of the batch that holds this text
+		folders               string   // the folders that are replaced then
+		env                   []string // for a batch that is not the first one
+		wantLater             []string // the kinds of sudo calls that may still follow
+		wantHelper            string
+	}{
+		{name: "check, while sudo waits for the password", operation: "--check-only", mode: " --interactive-sudo", when: "-v", folders: "artifacts upload", wantLater: []string{"prepare"}},
+		{name: "check, upload folder while sudo waits", operation: "--check-only", mode: " --interactive-sudo", when: "-v", folders: "upload", wantLater: []string{"prepare"}},
+		{name: "check, while root copies", operation: "--check-only", mode: " --interactive-sudo", when: firstCopied, folders: "artifacts upload"},
+		{name: "check, after the last copy", operation: "--check-only", mode: " --interactive-sudo", when: lastCopied, folders: "artifacts"},
+		{name: "check, while it lists the copies", operation: "--check-only", mode: " --interactive-sudo", when: "%a", folders: "artifacts", wantLater: []string{"stat"}},
+		{name: "apply, while sudo waits for the password", operation: "--apply", mode: " --interactive-sudo", when: "-v", folders: "artifacts upload", env: []string{applyOnly}, wantLater: []string{"prepare"}, wantHelper: "check_only\t\n"},
+		{name: "apply, upload folder while sudo waits", operation: "--apply", mode: " --interactive-sudo", when: "-v", folders: "upload", env: []string{applyOnly}, wantLater: []string{"prepare"}, wantHelper: "check_only\t\n"},
+		{name: "apply, while root copies", operation: "--apply", mode: " --interactive-sudo", when: firstCopied, folders: "artifacts upload", env: []string{applyOnly}, wantHelper: "check_only\t\n"},
+		{name: "apply, after the last copy", operation: "--apply", mode: " --interactive-sudo", when: lastCopied, folders: "artifacts", env: []string{applyOnly}, wantHelper: "check_only\t\n"},
+		{name: "without a password, before root copies", operation: "--check-only", when: "-s --", folders: "upload"},
+		{name: "without a password, while root copies", operation: "--check-only", when: firstCopied, folders: "upload"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "replaced-" + strings.NewReplacer(",", "", " ", "-").Replace(tc.name)
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			folder := func(kind string) string {
+				return fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-es-binary-deployment-"+kind+"-"+runID)
+			}
+
+			// The new artifact folder has the permits, and links to one file under
+			// the names that the batch writes. The new upload folder is a link to
+			// a copy of the first one.
+			copied := filepath.Join(tmpDir, "copied")
+			target := filepath.Join(tmpDir, "linked-file")
+			hook := filepath.Join(tmpDir, "hook.sh")
+			writeFile(t, target, []byte("keep\n"), 0o600)
+			writeFile(t, hook, []byte(fmt.Sprintf(`set -euo pipefail
+if [[ %[3]q == *upload* ]]; then
+  cp -R -- %[1]q %[2]q
+fi
+for folder in %[3]s; do
+  rm -rf -- "%[4]s/tmp/execution-substrate-es-binary-deployment-${folder}-%[5]s"
+done
+if [[ %[3]q == *artifacts* ]]; then
+  mkdir -p -- %[6]q/check-permit %[6]q/apply-permit
+  for name in staging-answer stage-stat.txt es-binary-deployment-check-only.json es-binary-deployment-apply-stdout.txt; do
+    ln -s -- %[7]q %[6]q/"${name}"
+  done
+fi
+if [[ %[3]q == *upload* ]]; then
+  ln -s -- %[2]q %[1]q
+fi
+printf 'REPLACED\n' >> %[8]q
+`, folder("upload"), copied, tc.folders, h.remoteRoot, runID, folder("artifacts"), target, h.sudoLogPath)), 0o600)
+
+			// The cleanup of this test's own run would remove what the hook made.
+			keepFolders := `remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() { return 0; }
+remote_alpha_deploy_es_binaries_stage_remote_cleanup() { return 0; }
+`
+			env := h.env(append([]string{"FAKE_REMOTE_SUDO_HOOK=" + hook, "FAKE_REMOTE_SUDO_HOOK_ON=" + tc.when}, tc.env...)...)
+			shellBody := cleanupRecordStageShellBody(keepFolders, " "+tc.operation, runID, tc.mode, filepath.Join(tmpDir, "output"))
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Errorf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			if got := readIfExists(target); got != "keep\n" {
+				t.Errorf("the linked file holds %q, want it untouched", got)
+			}
+			if got := strings.TrimPrefix(readIfExists(h.helperLogPath), "<missing>"); got != tc.wantHelper {
+				t.Errorf("root's helper ran as %q, want %q", got, tc.wantHelper)
+			}
+			_, later, replaced := strings.Cut(readIfExists(h.sudoLogPath), "REPLACED\n")
+			if !replaced {
+				t.Fatalf("no sudo call held %q\nstderr=%s", tc.when, stderr)
+			}
+			for _, call := range strings.Split(strings.TrimSuffix(later, "\n"), "\n") {
+				kind := batchSudoCallKind(call)
+				if kind != "" && !slices.Contains(tc.wantLater, kind) {
+					t.Errorf("after that, root still ran %q", call)
+					break
+				}
+			}
+			if t.Failed() {
+				t.Logf("stderr=%s", stderr)
+			}
+		})
+	}
+}
+
+// batchSudoCallKind names what a sudo call of a staging batch does; it is
+// empty for the batch's own removal of the staging folder and the look after
+// it, which end every batch.
+func batchSudoCallKind(call string) string {
+	call = strings.TrimPrefix(call, "-n ")
+	switch {
+	case call == "", strings.HasPrefix(call, "rm -rf -- "), strings.Contains(call, "remote-alpha-stage-staging-check"):
+		return ""
+	case strings.HasPrefix(call, "/bin/bash -s -- "):
+		return "prepare"
+	}
+	kind, _, _ := strings.Cut(call, " ")
+	return kind
 }
 
 func ptrString(value string) *string {

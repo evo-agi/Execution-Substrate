@@ -816,6 +816,52 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 	}
 }
 
+// The staging batch copies only from the upload folder of its run, also when
+// the folder is removed while the batch runs and another one stands under its
+// name later.
+func TestRemoteAlphaStageESConfigTLSPrepCopiesOnlyFromTheFolderOfItsRun(t *testing.T) {
+	for _, tc := range []struct{ name, when string }{
+		{"before root copies", "/bin/bash -s -- "},
+		{"while root copies", "/scripts/remote_alpha_prepare_es_config_tls.sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			writeStageCheckOnlyReport(t, checkOnlyReportPath, goodStageCheckOnlyReport(remoteAlphaStageDefaultSummaryPath))
+			h := setupFakeRemoteStageHarness(t, checkOnlyReportPath, filepath.Join(tmpDir, "no-summary.json"))
+			runID := "replaced-" + strings.ReplaceAll(tc.name, " ", "-")
+			upload := fakeRemotePath(h.remoteRoot, "/tmp/execution-substrate-remote-alpha-helper-upload-"+runID)
+			copied := filepath.Join(tmpDir, "copied")
+			wrapFakeRemoteAlphaCommand(t, h.remoteBin, "sudo", fmt.Sprintf(`
+if [[ "$*" == *%[1]q* && ! -e %[2]q ]]; then
+  cp -R -- %[3]q %[2]q
+  rm -rf -- %[3]q
+  ln -s -- %[2]q %[3]q
+  "${fake}" "$@" && status=0 || status=$?
+  printf 'REPLACED\n' >> %[4]q
+  exit "${status}"
+fi
+exec "${fake}" "$@"
+`, tc.when, copied, upload, h.sudoLogPath))
+			output, err := runRemoteAlphaStageWrapper(t, h.env(), "--ssh-target", "ds@m75q-test", "--run-id", runID, "--output-dir", filepath.Join(tmpDir, "output"))
+			if err == nil {
+				t.Errorf("staging went on after its upload folder was replaced:\n%s", output)
+			}
+			_, later, replaced := strings.Cut(readIfExists(h.sudoLogPath), "REPLACED\n")
+			if !replaced {
+				t.Fatalf("no sudo call held %q\n%s", tc.when, output)
+			}
+			if strings.Contains(later, "install ") {
+				t.Errorf("after that, root still copied:\n%s", later)
+			}
+			if _, err := os.Stat(h.helperLogPath); !os.IsNotExist(err) {
+				t.Errorf("root's helper ran: %s", readIfExists(h.helperLogPath))
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaStageESConfigTLSPrepVerifiesRootOwnedStagingBeforeHelperExecution(t *testing.T) {
 	t.Parallel()
 

@@ -472,6 +472,54 @@ func TestRemoteAlphaOutputDirRefusesFolderOwnedByAnotherAccount(t *testing.T) {
 	requireEmptyDir(t, rootOpen)
 }
 
+// A batch enters a folder of its run only when that is the folder itself.
+func TestRemoteAlphaOutputDirEnterRunFolder(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	for _, name := range []string{"own", "other"} {
+		if err := os.Mkdir(filepath.Join(base, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(base, "other"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, want string }{
+		{"own", "entered own\n"},
+		{"link", "link is not the folder that this run made\n"},
+		{"missing", "No such file or directory\n"},
+	} {
+		output, err := runEnterRunFolder(t, filepath.Join(base, tc.name))
+		if !strings.HasSuffix(output, tc.want) || (err == nil) != (tc.name == "own") {
+			t.Errorf("%s: err=%v, output %q, want it to end with %q", tc.name, err, output, tc.want)
+		}
+	}
+}
+
+func TestRemoteAlphaOutputDirEnterRunFolderWithAnotherOwner(t *testing.T) {
+	t.Parallel()
+	other := filepath.Join(remoteAlphaOutputDirTempDir(t), "other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	remoteAlphaOutputDirGive(t, other, remoteAlphaOutputDirOtherAccount, "0777")
+	output, err := runEnterRunFolder(t, other)
+	if err == nil || !strings.HasSuffix(output, "other is not the folder that this run made\n") {
+		t.Fatalf("err=%v, output %q", err, output)
+	}
+}
+
+func runEnterRunFolder(t *testing.T, folder string) (string, error) {
+	t.Helper()
+	cmd := exec.Command("bash", "-c", `set -euo pipefail
+source "$1"
+remote_alpha_enter_run_folder "$2"
+printf 'entered %s\n' "$(basename "$(pwd)")"`, "batch", remoteAlphaOutputDirDefinitionPath, folder)
+	cmd.Dir = executionSubstrateRepoRoot
+	output, err := cmd.CombinedOutput()
+	return string(output), err
+}
+
 // runRemoteAlphaRuntimeIdentitySummary runs the runtime identity summary, a
 // root helper of the host, with its output at outputPath and every other path
 // below base.

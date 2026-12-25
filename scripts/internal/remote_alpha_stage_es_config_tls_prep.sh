@@ -261,12 +261,15 @@ upload_root=$1
 staging_root=$2
 
 remote_alpha_prepare_output_dir_as_root "$(dirname "${staging_root}")"
+(
+remote_alpha_enter_run_folder "${upload_root}"
 sudo rm -rf -- "${staging_root}"
 sudo install -d -m 0755 -o root -g root "${staging_root}"
 sudo install -d -m 0755 -o root -g root "${staging_root}/scripts"
 sudo install -d -m 0755 -o root -g root "${staging_root}/scripts/internal"
-sudo install -m 0755 -o root -g root "${upload_root}/scripts/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/remote_alpha_prepare_es_config_tls.sh"
-sudo install -m 0644 -o root -g root "${upload_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+sudo install -m 0755 -o root -g root "./scripts/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/remote_alpha_prepare_es_config_tls.sh"
+sudo install -m 0644 -o root -g root "./scripts/internal/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+)
 rm -rf -- "${upload_root}"
 EOF
 )"

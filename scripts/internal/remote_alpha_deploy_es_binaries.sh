@@ -1851,6 +1851,33 @@ fi' \
     "${answer_path}"
 }
 
+# Prints the lines with which a remote batch fills root's staging folder from
+# the upload folder and then removes the upload folder. SUDO_CMD is sudo with
+# its options. Root copies from inside the upload folder
+# (remote_alpha_enter_run_folder).
+remote_alpha_deploy_es_binaries_stage_staging_lines() {
+  local sudo_cmd=$1
+  cat <<EOF
+(
+remote_alpha_enter_run_folder "\${upload_root}"
+${sudo_cmd} rm -rf -- "\${staging_root}"
+${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}"
+${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}/scripts"
+${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}/scripts/internal"
+${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}/payload"
+${sudo_cmd} install -m 0755 -o root -g root "./scripts/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/remote_alpha_deploy_es_binaries.sh"
+${sudo_cmd} install -m 0644 -o root -g root "./scripts/internal/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
+${sudo_cmd} install -m 0755 -o root -g root "./payload/es" "\${staging_root}/payload/es"
+${sudo_cmd} install -m 0755 -o root -g root "./payload/es-runtime-support" "\${staging_root}/payload/es-runtime-support"
+${sudo_cmd} install -m 0755 -o root -g root "./payload/esconfigcheck" "\${staging_root}/payload/esconfigcheck"
+${sudo_cmd} install -m 0755 -o root -g root "./payload/agsconfigcheck" "\${staging_root}/payload/agsconfigcheck"
+${sudo_cmd} install -m 0755 -o root -g root "./payload/egsconfigcheck" "\${staging_root}/payload/egsconfigcheck"
+${sudo_cmd} install -m 0644 -o root -g root "./payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
+)
+rm -rf -- "\${upload_root}"
+EOF
+}
+
 remote_alpha_deploy_es_binaries_stage_remote_install_staged_tree() {
   local sudo_cmd body script
   if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
@@ -1864,20 +1891,7 @@ upload_root=\$1
 staging_root=\$2
 
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")" ${sudo_cmd#sudo}
-${sudo_cmd} rm -rf -- "\${staging_root}"
-${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}"
-${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}/scripts"
-${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}/scripts/internal"
-${sudo_cmd} install -d -m 0755 -o root -g root "\${staging_root}/payload"
-${sudo_cmd} install -m 0755 -o root -g root "\${upload_root}/scripts/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/remote_alpha_deploy_es_binaries.sh"
-${sudo_cmd} install -m 0644 -o root -g root "\${upload_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
-${sudo_cmd} install -m 0755 -o root -g root "\${upload_root}/payload/es" "\${staging_root}/payload/es"
-${sudo_cmd} install -m 0755 -o root -g root "\${upload_root}/payload/es-runtime-support" "\${staging_root}/payload/es-runtime-support"
-${sudo_cmd} install -m 0755 -o root -g root "\${upload_root}/payload/esconfigcheck" "\${staging_root}/payload/esconfigcheck"
-${sudo_cmd} install -m 0755 -o root -g root "\${upload_root}/payload/agsconfigcheck" "\${staging_root}/payload/agsconfigcheck"
-${sudo_cmd} install -m 0755 -o root -g root "\${upload_root}/payload/egsconfigcheck" "\${staging_root}/payload/egsconfigcheck"
-${sudo_cmd} install -m 0644 -o root -g root "\${upload_root}/payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
-rm -rf -- "\${upload_root}"
+$(remote_alpha_deploy_es_binaries_stage_staging_lines "${sudo_cmd}")
 EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
@@ -1900,13 +1914,13 @@ set -euo pipefail
 upload_root=\$1
 staging_root=\$2
 staged_wrapper=\$3
-stage_stat_path=\$4
-check_output=\$5
-check_permit=\$6
-answer_path="\$(dirname "\${check_permit}")/${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
+stage_stat_path="./\${4##*/}"
+check_output="./\${5##*/}"
+check_permit="./\${6##*/}"
+answer_path="./${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
 
-mkdir -p -- "\$(dirname "\${stage_stat_path}")"
-mkdir -p -- "\$(dirname "\${check_output}")"
+# Before sudo asks for the password: the connection can break while it waits.
+remote_alpha_enter_run_folder "\$(dirname "\$6")"
 sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
@@ -1923,20 +1937,7 @@ cleanup() {
 }
 exec 9>"\${answer_path}"
 trap cleanup EXIT
-sudo rm -rf -- "\${staging_root}"
-sudo install -d -m 0755 -o root -g root "\${staging_root}"
-sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts"
-sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts/internal"
-sudo install -d -m 0755 -o root -g root "\${staging_root}/payload"
-sudo install -m 0755 -o root -g root "\${upload_root}/scripts/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/remote_alpha_deploy_es_binaries.sh"
-sudo install -m 0644 -o root -g root "\${upload_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/es" "\${staging_root}/payload/es"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/es-runtime-support" "\${staging_root}/payload/es-runtime-support"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/esconfigcheck" "\${staging_root}/payload/esconfigcheck"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/agsconfigcheck" "\${staging_root}/payload/agsconfigcheck"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/egsconfigcheck" "\${staging_root}/payload/egsconfigcheck"
-sudo install -m 0644 -o root -g root "\${upload_root}/payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
-rm -rf -- "\${upload_root}"
+$(remote_alpha_deploy_es_binaries_stage_staging_lines "sudo")
 
 for path in \
   "\${staging_root}" \
@@ -2216,10 +2217,12 @@ upload_root=\$1
 staging_root=\$2
 staged_wrapper=\$3
 summary_path=\$4
-apply_permit=\$5
-apply_stdout=\$6
-answer_path="\$(dirname "\${apply_permit}")/${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
+apply_permit="./\${5##*/}"
+apply_stdout="./\${6##*/}"
+answer_path="./${remote_alpha_deploy_es_binaries_stage_staging_answer_file}"
 
+# Before sudo asks for the password: the connection can break while it waits.
+remote_alpha_enter_run_folder "\$(dirname "\$5")"
 sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
@@ -2236,20 +2239,7 @@ cleanup() {
 }
 exec 9>"\${answer_path}"
 trap cleanup EXIT
-sudo rm -rf -- "\${staging_root}"
-sudo install -d -m 0755 -o root -g root "\${staging_root}"
-sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts"
-sudo install -d -m 0755 -o root -g root "\${staging_root}/scripts/internal"
-sudo install -d -m 0755 -o root -g root "\${staging_root}/payload"
-sudo install -m 0755 -o root -g root "\${upload_root}/scripts/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/remote_alpha_deploy_es_binaries.sh"
-sudo install -m 0644 -o root -g root "\${upload_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh" "\${staging_root}/scripts/internal/remote_alpha_deploy_es_binaries.sh"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/es" "\${staging_root}/payload/es"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/es-runtime-support" "\${staging_root}/payload/es-runtime-support"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/esconfigcheck" "\${staging_root}/payload/esconfigcheck"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/agsconfigcheck" "\${staging_root}/payload/agsconfigcheck"
-sudo install -m 0755 -o root -g root "\${upload_root}/payload/egsconfigcheck" "\${staging_root}/payload/egsconfigcheck"
-sudo install -m 0644 -o root -g root "\${upload_root}/payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
-rm -rf -- "\${upload_root}"
+$(remote_alpha_deploy_es_binaries_stage_staging_lines "sudo")
 
 rmdir -- "\${apply_permit}"
 sudo "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}"
