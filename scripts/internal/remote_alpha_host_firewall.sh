@@ -385,7 +385,7 @@ remote_alpha_host_firewall_live_listing() {
 # remote_alpha_host_firewall_apply. "inactive" when there is none, nothing when
 # systemd does not answer, as while it re-executes itself.
 remote_alpha_host_firewall_rollback_state() {
-  systemctl show -p ActiveState --value "${remote_alpha_host_firewall_rollback_unit}.service" 2>/dev/null || true
+  systemctl show -p ActiveState --value "${remote_alpha_host_firewall_rollback_unit}.service" 2>/dev/null
 }
 
 # A rollback is pending while its service runs: it waits, or it rolls back right

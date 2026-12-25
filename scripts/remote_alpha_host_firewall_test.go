@@ -1574,7 +1574,8 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // changes the loaded rules after a successful unit restart. sshd runs, unless
 // FAKE_SYSTEMCTL_SSHD_STATE says something else. As while systemd re-executes
 // itself, systemctl does not say it with FAKE_SYSTEMCTL_SSHD_NO_ANSWER, and fails
-// from the first stop on with FAKE_SYSTEMCTL_SILENT_FROM_STOP.
+// from the first stop on with FAKE_SYSTEMCTL_SILENT_FROM_STOP, or as soon as the
+// rollback service runs with FAKE_SYSTEMCTL_SILENT_FROM_ARMING.
 func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	t.Helper()
 	fakeBin := t.TempDir()
@@ -1616,7 +1617,8 @@ for arg in "$@"; do case "$arg" in --*) ;; *) cmd+=("$arg") ;; esac; done
 printf '%%q ' "${cmd[@]}" >%q/rollback-command
 [[ -n "${FAKE_SYSTEMD_RUN_NO_TIMER:-}" ]] && exit 0
 echo active >%q/timer
-`, log, state, state))
+[[ -z "${FAKE_SYSTEMCTL_SILENT_FROM_ARMING:-}" ]] || touch %q/silent
+`, log, state, state, state))
 	writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/bash
 state=%q
 echo "systemctl $*" >>%q
@@ -2270,6 +2272,7 @@ func TestRemoteAlphaHostFirewallApplyFailuresLeaveNoUnconfirmedMarker(t *testing
 	}{
 		{"timer_cannot_be_armed", "FAKE_SYSTEMD_RUN_FAIL=1", "could not arm the rollback timer; nothing was changed", false},
 		{"timer_not_active_after_arming", "FAKE_SYSTEMD_RUN_NO_TIMER=1", "the rollback timer is not active after arming it; nothing was changed", false},
+		{"no_answer_after_arming", "FAKE_SYSTEMCTL_SILENT_FROM_ARMING=1", "the rollback timer is not active after arming it; nothing was changed", false},
 		{"nft_refuses_the_ruleset", "FAKE_NFT_LOAD_FAIL=1", "nft refused the ruleset; the transaction changed nothing", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
