@@ -3,8 +3,10 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -157,22 +159,21 @@ func (s *FilesystemStore) Write(digest string, data []byte) (bool, error) {
 	existing, err := readBlob(blobPath)
 	if err == nil {
 		existingDigest := DigestBytes(existing)
-		if existingDigest != digest {
-			return false, BlobCorruptError{
-				Digest: digest,
-				Actual: existingDigest,
-			}
-		}
+		damaged := existingDigest != digest
 
-		// A valid blob is already stored at this digest. The content-addressed
-		// contract treats the digest as authoritative, so this is an idempotent
+		// A blob is already stored at this digest, or the bytes there do not
+		// match it (the blob is damaged). The content-addressed contract
+		// treats the digest as authoritative, so this is an idempotent
 		// success. An earlier ARS process may have stopped before syncing the
 		// stored blob, or its sync may have failed, and a sync of the stored
 		// file now could succeed without writing it (see durable.go). So ARS
-		// writes the blob again from the uploaded bytes, which equal the stored
-		// ones, before it reports it as stored.
+		// writes the blob again from the uploaded bytes before it reports it
+		// as stored, replacing a damaged file the same way.
 		if err := WriteFileAtomically(blobPath, data, ".ars-upload-", s.rootDir); err != nil {
 			return false, fmt.Errorf("store blob again: %w", err)
+		}
+		if damaged {
+			logDamagedBlobReplaced(digest, existingDigest)
 		}
 		return false, nil
 	}
@@ -195,6 +196,30 @@ func (s *FilesystemStore) Write(digest string, data []byte) (bool, error) {
 		return false, fmt.Errorf("store blob: %w", err)
 	}
 	return true, nil
+}
+
+type damagedBlobReplacedEvent struct {
+	Event        string `json:"event"`
+	Service      string `json:"service"`
+	Digest       string `json:"digest"`
+	ActualDigest string `json:"actual_digest"`
+}
+
+// logDamagedBlobReplaced records that an upload replaced a stored file whose
+// bytes did not match the requested digest. It carries only the digests, no
+// blob bytes and no caller identity, and runs after the new file is in place.
+func logDamagedBlobReplaced(digest string, actualDigest string) {
+	event := damagedBlobReplacedEvent{
+		Event:        "damaged_blob_replaced",
+		Service:      "artifact-registry",
+		Digest:       digest,
+		ActualDigest: actualDigest,
+	}
+	line, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	log.Print(string(line))
 }
 
 func ValidateDigest(digest string) error {
