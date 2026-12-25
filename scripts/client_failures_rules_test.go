@@ -985,21 +985,25 @@ func TestClientFailuresRulesStopActiveRequestRespectsSubshellAndWaits(t *testing
 		"trap on_term TERM\n" +
 		"printf 'ready\\n' > \"${ready}\"\n" +
 		"counter=0\n" +
-		"while :\n" +
+		"while [ \"${counter}\" -lt 400 ]\n" +
 		"do\n" +
 		"  sleep 0.05\n" +
 		"  counter=$(( counter + 1 ))\n" +
-		"  if (( counter >= 100 ))\n" +
-		"  then\n" +
-		"    exit 1\n" +
-		"  fi\n" +
 		"done\n" +
+		"exit 1\n" +
 		"' client-failures-rules-child \"${MARKER}\" \"${READY}\" &\n" +
 		"child_pid=$!\n" +
-		"while [[ ! -e \"${READY}\" ]]\n" +
+		"ready_count=0\n" +
+		"while [[ ! -e \"${READY}\" ]] && [ \"${ready_count}\" -lt 6000 ]\n" +
 		"do\n" +
 		"  sleep 0.01\n" +
+		"  ready_count=$(( ready_count + 1 ))\n" +
 		"done\n" +
+		"if [[ ! -e \"${READY}\" ]]\n" +
+		"then\n" +
+		"  printf 'stop child did not become ready within 60 seconds\\n' >&2\n" +
+		"  exit 3\n" +
+		"fi\n" +
 		"printf '%s\\n' \"${child_pid}\" > \"${PID_FILE}\"\n" +
 		"CLIENT_REQUEST_PID_FILE=\"${PID_FILE}\"\n" +
 		"( client_stop_active_request\n" +
@@ -1489,6 +1493,14 @@ func TestClientFailuresRulesOutputFolderIgnoresNonNumericSudoUID(t *testing.T) {
 func TestClientFailuresRulesCleanupRemovesOwnFilesStopsChildAndKeepsForeign(t *testing.T) {
 	t.Parallel()
 	ws := newClientStubWorkspace(t)
+	childScript := filepath.Join(ws.dir, "cleanup-child.sh")
+	childBody := "#!/bin/sh\n" +
+		"printf 'ready\\n' > \"$1\"\n" +
+		"exec sleep 60\n"
+	if err := os.WriteFile(childScript, []byte(childBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(ws.dir, "cleanup-ready")
 	script := "source scripts/internal/client_failures.sh\n" +
 		"mkdir -p \"${TMPDIR}/own\"\n" +
 		"printf 'own\\n' > \"${TMPDIR}/own/file\"\n" +
@@ -1497,8 +1509,24 @@ func TestClientFailuresRulesCleanupRemovesOwnFilesStopsChildAndKeepsForeign(t *t
 		"foreign_status=\"${TMPDIR}/client-run-request-status.999999.foreign\"\n" +
 		"printf 'own\\n' > \"${own_status}\"\n" +
 		"printf 'foreign\\n' > \"${foreign_status}\"\n" +
-		"bash -c 'while :\\ndo\\n  sleep 0.05\\ndone' >/dev/null 2>&1 &\n" +
+		"\"${CHILD_SCRIPT}\" \"${READY}\" >/dev/null 2>&1 &\n" +
 		"child_pid=$!\n" +
+		"ready_count=0\n" +
+		"while [[ ! -e \"${READY}\" ]] && [ \"${ready_count}\" -lt 6000 ]\n" +
+		"do\n" +
+		"  sleep 0.01\n" +
+		"  ready_count=$(( ready_count + 1 ))\n" +
+		"done\n" +
+		"if [[ ! -e \"${READY}\" ]]\n" +
+		"then\n" +
+		"  printf 'cleanup child did not become ready within 60 seconds\\n' >&2\n" +
+		"  exit 3\n" +
+		"fi\n" +
+		"if ! kill -0 \"${child_pid}\" 2>/dev/null\n" +
+		"then\n" +
+		"  printf 'cleanup child exited before cleanup\\n' >&2\n" +
+		"  exit 3\n" +
+		"fi\n" +
 		"printf '%s\\n' \"${child_pid}\" > \"${TMPDIR}/request.pid\"\n" +
 		"CLIENT_REQUEST_PID_FILE=\"${TMPDIR}/request.pid\"\n" +
 		"client_cleanup_request_status_files\n" +
@@ -1536,7 +1564,7 @@ func TestClientFailuresRulesCleanupRemovesOwnFilesStopsChildAndKeepsForeign(t *t
 		"printf 'pid_var=%s\\n' \"${CLIENT_REQUEST_PID_FILE:-}\"\n" +
 		"kill \"${child_pid}\" 2>/dev/null || true\n" +
 		"wait \"${child_pid}\" 2>/dev/null || true\n"
-	run := runClientFailuresScript(t, ws, script, nil)
+	run := runClientFailuresScript(t, ws, script, map[string]string{"CHILD_SCRIPT": childScript, "READY": ready})
 	if run.exitCode != 0 {
 		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
 	}
@@ -1647,7 +1675,7 @@ func TestClientFailuresRulesStopActiveRequestKillsChildThatIgnoresTerm(t *testin
 		"signal.signal(signal.SIGHUP, ignore)\n" +
 		"with open(sys.argv[2], \"w\", encoding=\"utf-8\") as handle:\n" +
 		"    handle.write(\"ready\\n\")\n" +
-		"time.sleep(2.0)\n" +
+		"time.sleep(20.0)\n" +
 		"with open(sys.argv[1], \"w\", encoding=\"utf-8\") as handle:\n" +
 		"    handle.write(\"survived\\n\")\n"
 	if err := os.WriteFile(childScript, []byte(childBody), 0o600); err != nil {
@@ -1659,10 +1687,17 @@ func TestClientFailuresRulesStopActiveRequestKillsChildThatIgnoresTerm(t *testin
 	script := "source scripts/internal/client_failures.sh\n" +
 		"python3 \"${CHILD_SCRIPT}\" \"${MARKER}\" \"${READY}\" &\n" +
 		"child_pid=$!\n" +
-		"while [[ ! -e \"${READY}\" ]]\n" +
+		"ready_count=0\n" +
+		"while [[ ! -e \"${READY}\" ]] && [ \"${ready_count}\" -lt 6000 ]\n" +
 		"do\n" +
 		"  sleep 0.01\n" +
+		"  ready_count=$(( ready_count + 1 ))\n" +
 		"done\n" +
+		"if [[ ! -e \"${READY}\" ]]\n" +
+		"then\n" +
+		"  printf 'kill child did not become ready within 60 seconds\\n' >&2\n" +
+		"  exit 3\n" +
+		"fi\n" +
 		"printf '%s\\n' \"${child_pid}\" > \"${PID_FILE}\"\n" +
 		"CLIENT_REQUEST_PID_FILE=\"${PID_FILE}\"\n" +
 		"CLIENT_REQUEST_STOP_WAIT_TENTHS=1\n" +
