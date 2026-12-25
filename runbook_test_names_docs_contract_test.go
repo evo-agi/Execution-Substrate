@@ -27,6 +27,11 @@ var (
 	// form: optional package or file prefixes ending in a dot, then a test
 	// function name ("Test" and an upper-case ASCII letter).
 	malformedRunbookTestSpanStart = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+\.)?Test[A-Z]`)
+
+	// beginRunbookTestName matches the text after an unmatched opening
+	// backtick that can begin a Go test name, with or without a package or
+	// file prefix ending in a dot.
+	beginRunbookTestName = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+\.)?(?:T(?:e(?:s(?:t(?:[A-Z][^ \t]*)?)?)?)?)?$`)
 )
 
 type runbookTestMention struct {
@@ -34,17 +39,6 @@ type runbookTestMention struct {
 	mention   string
 	testName  string
 	malformed bool
-}
-
-type runbookCodeSpan struct {
-	line    int
-	content string
-}
-
-type openCodeSpan struct {
-	line    int
-	ticks   int
-	content strings.Builder
 }
 
 // trimCodeSpanSpace removes one leading and one trailing space from a code
@@ -77,116 +71,124 @@ func closingBacktickRun(line string, start, ticks int) (int, int) {
 	return -1, 0
 }
 
-// scanLineCodeSpans returns the inline code spans that close on one Markdown
-// line. When carry is true, an opening run that does not close on the line is
-// kept in open for a later line, as CommonMark allows a code span to cross a
-// line break; when carry is false, the unmatched run is skipped and scanning
-// continues after it.
-func scanLineCodeSpans(line string, lineNumber int, open **openCodeSpan, carry bool) []runbookCodeSpan {
-	var spans []runbookCodeSpan
-	pos := 0
-	if *open != nil {
-		closeStart, closeEnd := closingBacktickRun(line, 0, (*open).ticks)
-		if closeStart < 0 {
-			(*open).content.WriteString(line)
-			(*open).content.WriteByte('\n')
-			return nil
-		}
-		(*open).content.WriteString(line[:closeStart])
-		spans = append(spans, runbookCodeSpan{
-			line:    (*open).line,
-			content: trimCodeSpanSpace((*open).content.String()),
-		})
-		*open = nil
-		pos = closeEnd
+// backtickRunEnd returns the end of the run of backticks at start in line.
+func backtickRunEnd(line string, start int) int {
+	end := start
+	for end < len(line) && line[end] == '`' {
+		end++
 	}
-	for pos < len(line) {
+	return end
+}
+
+// lineCodeSpans returns the contents of the complete inline backtick code
+// spans on one Markdown line, scanned left to right. A run of n backticks
+// closes only at the next run of exactly n backticks on the same line, so
+// plain text sitting between two unrelated code spans (such as
+// `a`TestMissing`b`) is never mistaken for a code span.
+func lineCodeSpans(line string) []string {
+	var spans []string
+	for pos := 0; pos < len(line); {
 		if line[pos] != '`' {
 			pos++
 			continue
 		}
-		openEnd := pos
-		for openEnd < len(line) && line[openEnd] == '`' {
-			openEnd++
-		}
+		openEnd := backtickRunEnd(line, pos)
 		ticks := openEnd - pos
 		closeStart, closeEnd := closingBacktickRun(line, openEnd, ticks)
-		if closeStart >= 0 {
-			spans = append(spans, runbookCodeSpan{
-				line:    lineNumber,
-				content: trimCodeSpanSpace(line[openEnd:closeStart]),
-			})
-			pos = closeEnd
-			continue
-		}
-		if !carry {
+		if closeStart < 0 {
 			pos = openEnd
 			continue
 		}
-		*open = &openCodeSpan{line: lineNumber, ticks: ticks}
-		(*open).content.WriteString(line[openEnd:])
-		(*open).content.WriteByte('\n')
-		return spans
+		spans = append(spans, trimCodeSpanSpace(line[openEnd:closeStart]))
+		pos = closeEnd
 	}
 	return spans
 }
 
-// inlineCodeSpans returns the contents of the inline backtick code spans on
-// one Markdown line, scanned left to right. A run of n backticks closes only
-// at the next run of exactly n backticks on the same line, so plain text
-// sitting between two unrelated code spans (such as `a`TestMissing`b`) is
-// never mistaken for a code span.
-func inlineCodeSpans(line string) []string {
-	var open *openCodeSpan
-	spans := scanLineCodeSpans(line, 1, &open, false)
-	contents := make([]string, len(spans))
-	for i, span := range spans {
-		contents[i] = span.content
-	}
-	return contents
+type unmatchedBacktick struct {
+	ticks int
+	rest  string
 }
 
-// runbookCodeSpans returns the inline backtick code spans outside fenced
-// code blocks in markdown, each with the 1-based line on which it opens. A
-// code span opened on one line continues on later lines until a closing run
-// of exactly the same number of backticks, so a test name wrapped over two
-// lines is seen as one span.
-func runbookCodeSpans(markdown string) []runbookCodeSpan {
-	var spans []runbookCodeSpan
-	fence := ""
-	var open *openCodeSpan
-	for i, rawLine := range strings.Split(markdown, "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
-		if open == nil {
-			match := fenceLine.FindStringSubmatch(line)
-			if fence != "" {
-				if match != nil && match[1][0] == fence[0] && len(match[1]) >= len(fence) && strings.TrimSpace(match[2]) == "" {
-					fence = ""
-				}
-				continue
-			}
-			if match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
-				fence = match[1]
-				continue
-			}
+// unmatchedBacktickRuns returns the opening backtick runs on one line that
+// have no closing run of the same length later on the line, with the text
+// after each run through the end of the line. A complete pair on the line is
+// skipped as a span, so a backtick inside a complete span is not returned.
+func unmatchedBacktickRuns(line string) []unmatchedBacktick {
+	var unmatched []unmatchedBacktick
+	for pos := 0; pos < len(line); {
+		if line[pos] != '`' {
+			pos++
+			continue
 		}
-		spans = append(spans, scanLineCodeSpans(line, i+1, &open, true)...)
+		openEnd := backtickRunEnd(line, pos)
+		ticks := openEnd - pos
+		closeStart, closeEnd := closingBacktickRun(line, openEnd, ticks)
+		if closeStart >= 0 {
+			pos = closeEnd
+			continue
+		}
+		unmatched = append(unmatched, unmatchedBacktick{ticks: ticks, rest: line[openEnd:]})
+		pos = openEnd
 	}
-	return spans
+	return unmatched
+}
+
+// canBeginRunbookTestName reports whether text, the part of a line after an
+// unmatched opening backtick through the end of the line, can be the
+// beginning of a Go test name with or without a package or file prefix.
+func canBeginRunbookTestName(text string) bool {
+	return beginRunbookTestName.MatchString(text)
+}
+
+// wrappedSpanContent returns the content of the code span that opens with
+// ticks backticks before rest on line start and closes in a later line of the
+// same paragraph (lines start through end-1), keeping the line breaks between
+// its parts. It returns the empty string when no line closes the span.
+func wrappedSpanContent(lines []string, start, end, ticks int, rest string) string {
+	var content strings.Builder
+	content.WriteString(rest)
+	for j := start + 1; j < end; j++ {
+		closeStart, _ := closingBacktickRun(lines[j], 0, ticks)
+		content.WriteByte('\n')
+		if closeStart < 0 {
+			content.WriteString(lines[j])
+			continue
+		}
+		content.WriteString(lines[j][:closeStart])
+		return trimCodeSpanSpace(content.String())
+	}
+	return ""
 }
 
 // malformedRunbookTestSpan reports whether a code span writes a Go test name
 // in another form: a call (`TestX()`), a package-qualified name
 // (`scripts.TestX`), a pattern (`TestX|TestY`), a trailing slash without a
-// subtest, or a name wrapped over two lines. Such a span starts with a test
-// function name (optionally after a package or file prefix), holds no space or
-// tab, and is not a plain name matched by runbookTestNameSpan. Commands and
-// prose spans hold spaces and stay out of scope.
+// subtest, or a name wrapped over lines of a paragraph. Such a span starts
+// with a test function name (optionally after a package or file prefix),
+// holds no space or tab, and is not a plain name matched by
+// runbookTestNameSpan. Commands and prose spans hold spaces and stay out of
+// scope.
 func malformedRunbookTestSpan(span string) bool {
 	if strings.ContainsAny(span, " \t") {
 		return false
 	}
 	return malformedRunbookTestSpanStart.MatchString(strings.ReplaceAll(span, "\n", ""))
+}
+
+// runbookTestMentionForSpan classifies the content of one code span.
+func runbookTestMentionForSpan(line int, content string) (runbookTestMention, bool) {
+	if runbookTestNameSpan.MatchString(content) {
+		testName := content
+		if slash := strings.IndexByte(testName, '/'); slash >= 0 {
+			testName = testName[:slash]
+		}
+		return runbookTestMention{line: line, mention: content, testName: testName}, true
+	}
+	if malformedRunbookTestSpan(content) {
+		return runbookTestMention{line: line, mention: content, malformed: true}, true
+	}
+	return runbookTestMention{}, false
 }
 
 // runbookTestMentions returns every code span outside fenced code blocks in
@@ -195,32 +197,60 @@ func malformedRunbookTestSpan(span string) bool {
 // runbookTestNameSpan; a malformed mention is recognized by
 // malformedRunbookTestSpan and is reported with how to write it.
 //
+// Complete code spans on each line are scanned independently of other lines,
+// so a stray backtick elsewhere changes nothing for them. A malformed test
+// name wrapped over two or three lines of one paragraph is found by a second
+// pass, which considers an unmatched opening backtick only when its text to
+// the end of the line can begin a test name, with or without a prefix.
+//
 // Subtest names such as `TestA/some_case` are checked by their top-level test
 // function (`TestA`, the part before the first "/"): subtest names after "/"
 // are often constructed at run time in table loops and cannot be verified
 // reliably from file syntax alone, while checking the top-level test name
 // still catches a renamed or deleted test.
 func runbookTestMentions(markdown string) []runbookTestMention {
-	var mentions []runbookTestMention
-	for _, span := range runbookCodeSpans(markdown) {
-		if runbookTestNameSpan.MatchString(span.content) {
-			testName := span.content
-			if slash := strings.IndexByte(testName, '/'); slash >= 0 {
-				testName = testName[:slash]
+	lines := strings.Split(markdown, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSuffix(lines[i], "\r")
+	}
+	active := make([]bool, len(lines))
+	fence := ""
+	for i, line := range lines {
+		match := fenceLine.FindStringSubmatch(line)
+		if fence != "" {
+			if match != nil && match[1][0] == fence[0] && len(match[1]) >= len(fence) && strings.TrimSpace(match[2]) == "" {
+				fence = ""
 			}
-			mentions = append(mentions, runbookTestMention{
-				line:     span.line,
-				mention:  span.content,
-				testName: testName,
-			})
 			continue
 		}
-		if malformedRunbookTestSpan(span.content) {
-			mentions = append(mentions, runbookTestMention{
-				line:      span.line,
-				mention:   span.content,
-				malformed: true,
-			})
+		if match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
+			fence = match[1]
+			continue
+		}
+		active[i] = true
+	}
+	var mentions []runbookTestMention
+	for i, line := range lines {
+		if !active[i] {
+			continue
+		}
+		for _, content := range lineCodeSpans(line) {
+			if mention, ok := runbookTestMentionForSpan(i+1, content); ok {
+				mentions = append(mentions, mention)
+			}
+		}
+		for _, opener := range unmatchedBacktickRuns(line) {
+			if !canBeginRunbookTestName(opener.rest) {
+				continue
+			}
+			end := i + 1
+			for end < len(lines) && active[end] && strings.TrimSpace(lines[end]) != "" {
+				end++
+			}
+			content := wrappedSpanContent(lines, i, end, opener.ticks, opener.rest)
+			if mention, ok := runbookTestMentionForSpan(i+1, content); ok {
+				mentions = append(mentions, mention)
+			}
 		}
 	}
 	return mentions
@@ -511,6 +541,14 @@ func TestInTestdata(t *testing.T) {}
 			wantMissing: []string{malformedMessage(1, "TestAl\npha\nBeta")},
 		},
 		{
+			name: "a package-prefixed test name wrapped over two lines is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `scripts.TestAl\npha`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "scripts.TestAl\npha")},
+		},
+		{
 			name: "a test name with a trailing slash is refused with advice",
 			files: withRunbooks(map[string]string{
 				runbook: "Runs `TestTrailingSlash/`.\n",
@@ -621,6 +659,98 @@ func TestInTestdata(t *testing.T) {}
 				runbook + ":2: TestMissing",
 				malformedMessage(3, "TestAl\npha"),
 			},
+		},
+		{
+			name: "a stray single backtick before a blank line does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "Costs ` a lot.\n\nRuns `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":3: TestMissing"},
+		},
+		{
+			name: "a stray single backtick in the same paragraph does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "Costs ` a lot.\nRuns `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":2: TestMissing"},
+		},
+		{
+			name: "a stray single backtick in a heading does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "# A ` title\nRuns `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":2: TestMissing"},
+		},
+		{
+			name: "a stray single backtick in a list item does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "- one ` item\n- Runs `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":2: TestMissing"},
+		},
+		{
+			name: "a stray single backtick before a fenced block does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "One ` tick\n```bash\necho `x`\n```\nRuns `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":5: TestMissing"},
+		},
+		{
+			name: "a stray single backtick in a table row does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "| a ` | b |\n| Runs `TestMissing` | c |\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":2: TestMissing"},
+		},
+		{
+			name: "a stray double backtick before a blank line does not hide a later name",
+			files: withRunbooks(map[string]string{
+				runbook: "A `` pair\n\nRuns `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":3: TestMissing"},
+		},
+		{
+			name: "a wrapped test name after a stray backtick in an earlier paragraph is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Costs ` a lot.\n\nRuns `TestAl\npha`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(3, "TestAl\npha")},
+		},
+		{
+			name: "a test name split across two paragraphs is not a wrapped mention",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAl\n\npha`.\n",
+			}),
+			wantChecked: 0,
+		},
+		{
+			name: "a test name split by a fenced block is not a wrapped mention",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAl\n```\npha`.\n",
+			}),
+			wantChecked: 0,
+		},
+		{
+			name: "a complete double-backtick span is not an unmatched wrapped-span opener",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs ``TestAlpha``.\n``.\n",
+			}),
+			wantChecked: 1,
+		},
+		{
+			name: "an opening backtick whose line text is not a test-name beginning opens nothing",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `Testa\n.TestAlpha`.\n",
+			}),
+			wantChecked: 0,
 		},
 		{
 			name: "a fence closes only on a run of the same length without text",
