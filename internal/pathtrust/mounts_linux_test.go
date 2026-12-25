@@ -732,6 +732,24 @@ func TestCheckNeedsTheWholeTableOfMounts(t *testing.T) {
 	}
 }
 
+// A read of the table counts alone: records of an earlier one don't add up
+// with it.
+func TestCheckReadsTheTableAgain(t *testing.T) {
+	state := newLayout(t).state
+	withSaidMounts(t, saidMount{holds: state, point: state, facts: "tmpfs tmpfs rw"})
+	whole, reads := readTableFile, 0
+	readTableFile = func() ([]byte, error) {
+		content, err := whole()
+		if reads++; reads == 1 {
+			content = []byte(strings.ReplaceAll(string(content), " "+state+" ", " "+state+"/elsewhere "))
+		}
+		return content, err
+	}
+	if err := Service("ARS").Check(folder(state)); err != nil || reads != 2 {
+		t.Errorf("%v after %d reads, want nil after 2", err, reads)
+	}
+}
+
 // A source that is not where the table has it is accepted only when another
 // mount hides it, below folders that follow the rule.
 func TestCheckGoesDownToAHiddenSource(t *testing.T) {
