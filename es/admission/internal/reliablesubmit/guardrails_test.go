@@ -1003,19 +1003,49 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		}
 	}
 
+	type typeDeclaration struct {
+		file string
+		expr ast.Expr
+	}
+	allTypeDecls := map[string][]typeDeclaration{}
+	fieldTypes := func(fields *ast.FieldList) []ast.Expr {
+		if fields == nil {
+			return nil
+		}
+		var out []ast.Expr
+		for _, field := range fields.List {
+			out = append(out, field.Type)
+		}
+		return out
+	}
 	typeExprs := map[string]ast.Expr{}
 	typeDeclFile := map[string]string{}
-	interfaceTypes := map[string]bool{}
-	pureModelTypes := map[string]bool{}
 	packageFuncNames := map[string]bool{}
+	packageFunctionResults := map[string][][]ast.Expr{}
+	methodFunctionResults := map[string][][]ast.Expr{}
 	for _, name := range names {
 		file := parsed[name]
 		if file == nil {
 			continue
 		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			typeSpec, ok := node.(*ast.TypeSpec)
+			if !ok {
+				return true
+			}
+			allTypeDecls[typeSpec.Name.Name] = append(allTypeDecls[typeSpec.Name.Name],
+				typeDeclaration{file: name, expr: typeSpec.Type})
+			return true
+		})
 		for _, decl := range file.Decls {
-			if function, ok := decl.(*ast.FuncDecl); ok && (function.Recv == nil || len(function.Recv.List) == 0) {
-				packageFuncNames[function.Name.Name] = true
+			if function, ok := decl.(*ast.FuncDecl); ok {
+				results := fieldTypes(function.Type.Results)
+				if function.Recv == nil || len(function.Recv.List) == 0 {
+					packageFuncNames[function.Name.Name] = true
+					packageFunctionResults[function.Name.Name] = append(packageFunctionResults[function.Name.Name], results)
+				} else {
+					methodFunctionResults[function.Name.Name] = append(methodFunctionResults[function.Name.Name], results)
+				}
 			}
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok || gen.Tok != token.TYPE {
@@ -1029,12 +1059,6 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				typeName := typeSpec.Name.Name
 				typeExprs[typeName] = typeSpec.Type
 				typeDeclFile[typeName] = name
-				if _, ok := typeSpec.Type.(*ast.InterfaceType); ok {
-					interfaceTypes[typeName] = true
-				}
-				if name == "model.go" {
-					pureModelTypes[typeName] = true
-				}
 			}
 		}
 	}
@@ -1165,32 +1189,183 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		return ""
 	}
 
-	var functionType func(ast.Expr, map[string]bool) bool
-	functionType = func(expr ast.Expr, stack map[string]bool) bool {
+	var underlyingTypeViolation func(ast.Expr, map[string]bool) (string, string)
+	underlyingTypeViolation = func(expr ast.Expr, stack map[string]bool) (string, string) {
 		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return underlyingTypeViolation(typed.X, stack)
+		case *ast.InterfaceType:
+			return "interface", ""
+		case *ast.SelectorExpr:
+			return "qualified", ""
+		case *ast.Ident:
+			declarations := allTypeDecls[typed.Name]
+			if len(declarations) == 0 || stack[typed.Name] {
+				return "", ""
+			}
+			stack[typed.Name] = true
+			defer delete(stack, typed.Name)
+			for _, declaration := range declarations {
+				if declaration.file == "model.go" {
+					continue
+				}
+				if kind, _ := underlyingTypeViolation(declaration.expr, stack); kind != "" {
+					return kind, typed.Name
+				}
+			}
+		}
+		return "", ""
+	}
+
+	var typeExpressionViolation func(ast.Expr) (string, string)
+	typeExpressionViolation = func(expr ast.Expr) (string, string) {
+		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return typeExpressionViolation(typed.X)
+		case *ast.InterfaceType:
+			return "unnamed", ""
+		case *ast.SelectorExpr:
+			return "qualified", ""
+		case *ast.Ident:
+			for _, declaration := range allTypeDecls[typed.Name] {
+				if declaration.file == "model.go" {
+					continue
+				}
+				kind, _ := underlyingTypeViolation(declaration.expr, map[string]bool{typed.Name: true})
+				switch kind {
+				case "interface":
+					return "named", typed.Name
+				case "qualified":
+					return "qualified", typed.Name
+				}
+			}
+		}
+		return "", ""
+	}
+
+	var typeHoldsFunction func(ast.Expr, map[string]bool) bool
+	typeHoldsFunction = func(expr ast.Expr, stack map[string]bool) bool {
+		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return typeHoldsFunction(typed.X, stack)
 		case *ast.FuncType:
 			return true
-		case *ast.ParenExpr:
-			return functionType(typed.X, stack)
+		case *ast.StarExpr:
+			return typeHoldsFunction(typed.X, stack)
+		case *ast.ArrayType:
+			return typeHoldsFunction(typed.Elt, stack)
+		case *ast.MapType:
+			return typeHoldsFunction(typed.Key, stack) || typeHoldsFunction(typed.Value, stack)
+		case *ast.ChanType:
+			return typeHoldsFunction(typed.Value, stack)
+		case *ast.StructType:
+			if typed.Fields == nil {
+				return false
+			}
+			for _, field := range typed.Fields.List {
+				if typeHoldsFunction(field.Type, stack) {
+					return true
+				}
+			}
 		case *ast.Ident:
-			target, ok := typeExprs[typed.Name]
-			if !ok || stack[typed.Name] {
+			declarations := allTypeDecls[typed.Name]
+			if len(declarations) == 0 || stack[typed.Name] {
 				return false
 			}
 			stack[typed.Name] = true
 			defer delete(stack, typed.Name)
-			return functionType(target, stack)
+			for _, declaration := range declarations {
+				if typeHoldsFunction(declaration.expr, stack) {
+					return true
+				}
+			}
 		}
 		return false
 	}
 
-	var functionValue func(ast.Expr) bool
-	functionValue = func(expr ast.Expr) bool {
+	var resultsHoldFunction func(*ast.FieldList) bool
+	resultsHoldFunction = func(fields *ast.FieldList) bool {
+		if fields == nil {
+			return false
+		}
+		for _, field := range fields.List {
+			if typeHoldsFunction(field.Type, map[string]bool{}) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var callHoldsFunction func(*ast.CallExpr, map[string]bool) bool
+	var valueHoldsFunction func(ast.Expr, map[string]bool) bool
+	callHoldsFunction = func(call *ast.CallExpr, stack map[string]bool) bool {
+		fun := call.Fun
+		for {
+			paren, ok := fun.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			fun = paren.X
+		}
+		switch callee := fun.(type) {
+		case *ast.FuncLit:
+			return resultsHoldFunction(callee.Type.Results)
+		case *ast.Ident:
+			switch callee.Name {
+			case "new", "make":
+				if len(call.Args) > 0 && typeHoldsFunction(call.Args[0], map[string]bool{}) {
+					return true
+				}
+				return false
+			case "append":
+				for _, argument := range call.Args {
+					if valueHoldsFunction(argument, stack) || typeHoldsFunction(argument, map[string]bool{}) {
+						return true
+					}
+				}
+				return false
+			}
+			for _, resultTypes := range packageFunctionResults[callee.Name] {
+				for _, resultType := range resultTypes {
+					if typeHoldsFunction(resultType, map[string]bool{}) {
+						return true
+					}
+				}
+			}
+			return false
+		case *ast.SelectorExpr:
+			for _, resultTypes := range methodFunctionResults[callee.Sel.Name] {
+				for _, resultType := range resultTypes {
+					if typeHoldsFunction(resultType, map[string]bool{}) {
+						return true
+					}
+				}
+			}
+			return false
+		case *ast.ArrayType, *ast.MapType, *ast.StructType, *ast.FuncType, *ast.ChanType, *ast.StarExpr:
+			return typeHoldsFunction(callee, map[string]bool{})
+		}
+		return false
+	}
+	valueHoldsFunction = func(expr ast.Expr, stack map[string]bool) bool {
 		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return valueHoldsFunction(typed.X, stack)
 		case *ast.FuncLit:
 			return true
-		case *ast.ParenExpr:
-			return functionValue(typed.X)
+		case *ast.CompositeLit:
+			if typed.Type != nil && typeHoldsFunction(typed.Type, map[string]bool{}) {
+				return true
+			}
+			for _, element := range typed.Elts {
+				if valueHoldsFunction(element, stack) {
+					return true
+				}
+			}
+		case *ast.KeyValueExpr:
+			return valueHoldsFunction(typed.Key, stack) || valueHoldsFunction(typed.Value, stack)
+		case *ast.UnaryExpr:
+			return valueHoldsFunction(typed.X, stack)
 		case *ast.Ident:
 			return packageFuncNames[typed.Name]
 		case *ast.SelectorExpr:
@@ -1209,6 +1384,8 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 					return false
 				}
 			}
+		case *ast.CallExpr:
+			return callHoldsFunction(typed, stack)
 		}
 		return false
 	}
@@ -1231,10 +1408,10 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				if !ok {
 					continue
 				}
-				holdsFunction := valueSpec.Type != nil && functionType(valueSpec.Type, map[string]bool{})
+				holdsFunction := valueSpec.Type != nil && typeHoldsFunction(valueSpec.Type, map[string]bool{})
 				if !holdsFunction {
 					for _, value := range valueSpec.Values {
-						if functionValue(value) {
+						if valueHoldsFunction(value, map[string]bool{}) {
 							holdsFunction = true
 							break
 						}
@@ -1250,29 +1427,38 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch typed := node.(type) {
+			case *ast.TypeSwitchStmt:
+				if typed.Body == nil {
+					return true
+				}
+				for _, statement := range typed.Body.List {
+					clause, ok := statement.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					for _, caseType := range clause.List {
+						kind, typeName := typeExpressionViolation(caseType)
+						switch kind {
+						case "unnamed":
+							add("%s: must not use a type switch case with an unnamed interface", name)
+						case "named":
+							add("%s: must not use a type switch case with interface %s", name, typeName)
+						case "qualified":
+							add("%s: must not use a type switch case with a qualified type", name)
+						}
+					}
+				}
 			case *ast.TypeAssertExpr:
 				if typed.Type == nil {
 					return true
 				}
-				assertedType := typed.Type
-				for {
-					paren, ok := assertedType.(*ast.ParenExpr)
-					if !ok {
-						break
-					}
-					assertedType = paren.X
-				}
-				switch asserted := assertedType.(type) {
-				case *ast.InterfaceType:
+				kind, assertedName := typeExpressionViolation(typed.Type)
+				switch kind {
+				case "unnamed":
 					add("%s: must not use a type assertion to an unnamed interface", name)
-				case *ast.Ident:
-					if pureModelTypes[asserted.Name] {
-						break
-					}
-					if interfaceTypes[asserted.Name] {
-						add("%s: must not use a type assertion to interface %s", name, asserted.Name)
-					}
-				case *ast.SelectorExpr:
+				case "named":
+					add("%s: must not use a type assertion to interface %s", name, assertedName)
+				case "qualified":
 					add("%s: must not use a type assertion to a qualified type", name)
 				}
 			case *ast.InterfaceType:
@@ -1473,6 +1659,145 @@ func TestReliableSubmitPortBackendGuardRejectsSQLiteShapes(t *testing.T) {
 		{"malformed_source", func(sources map[string]string) {
 			sources["durable_record.go"] += "\nfunc zzBroken("
 		}, "durable_record.go: parse source:"},
+		{"type_switch_unnamed_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeSwitchUnnamed(s claimStore) {\n\tswitch s.(type) {\n\tcase interface{ zzRaw() int }:\n\t}\n}\n"
+		}, "operational_handoff.go: must not use a type switch case with an unnamed interface"},
+		{"type_switch_named_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzSwitchNamed interface{ zzRaw() int }\n\n" +
+				"func zzTypeSwitchNamed(s claimStore) {\n\tswitch s.(type) {\n\tcase zzSwitchNamed:\n\t}\n}\n"
+		}, "operational_handoff.go: must not use a type switch case with interface zzSwitchNamed"},
+		{"type_switch_qualified_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeSwitchQualified(s claimStore) {\n\tswitch s.(type) {\n\tcase pkg.zzType:\n\t}\n}\n"
+		}, "operational_handoff.go: must not use a type switch case with a qualified type"},
+		{"type_switch_chained_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzSwitchN interface{ zzRaw() int }\n\n" +
+				"type zzSwitchM zzSwitchN\n\n" +
+				"func zzTypeSwitchChain(s claimStore) {\n\tswitch s.(type) {\n\tcase zzSwitchM:\n\t}\n}\n"
+		}, "operational_handoff.go: must not use a type switch case with interface zzSwitchM"},
+		{"type_switch_local_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzLocalSwitch(s claimStore) {\n" +
+				"\ttype zzLocalSwitchI interface{ zzRaw() int }\n" +
+				"\tswitch s.(type) {\n\tcase zzLocalSwitchI:\n\t}\n}\n"
+		}, "operational_handoff.go: must not use a type switch case with interface zzLocalSwitchI"},
+		{"type_assertion_chained_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzChainN interface{ zzRaw() int }\n\n" +
+				"type zzChainM zzChainN\n\n" +
+				"func zzTypeAssertionChain(s claimStore) {\n\t_, _ = s.(zzChainM)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzChainM"},
+		{"type_assertion_aliased_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzAliasN interface{ zzRaw() int }\n\n" +
+				"type zzAliasM = zzAliasN\n\n" +
+				"func zzTypeAssertionAlias(s claimStore) {\n\t_, _ = s.(zzAliasM)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzAliasM"},
+		{"type_assertion_deep_interface_chain", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDeepA interface{ zzRaw() int }\n\n" +
+				"type zzDeepB zzDeepA\n\ntype zzDeepC zzDeepB\n\n" +
+				"func zzTypeAssertionDeep(s claimStore) {\n\t_, _ = s.(zzDeepC)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzDeepC"},
+		{"type_assertion_local_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeAssertionLocal(s claimStore) {\n" +
+				"\ttype zzLocalIface interface{ zzRaw() int }\n\t_, _ = s.(zzLocalIface)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzLocalIface"},
+		{"type_assertion_local_interface_chain", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeAssertionLocalChain(s claimStore) {\n" +
+				"\ttype zzLocalN interface{ zzRaw() int }\n\ttype zzLocalM zzLocalN\n" +
+				"\t_, _ = s.(zzLocalM)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzLocalM"},
+		{"type_assertion_duplicate_package_interface_local_concrete", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDupN interface{ zzRaw() int }\n\n" +
+				"func zzTypeAssertionDupConcrete(s claimStore) {\n" +
+				"\ttype zzDupN struct{}\n\t_, _ = s.(zzDupN)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzDupN"},
+		{"type_assertion_duplicate_package_concrete_local_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDupM struct{}\n\n" +
+				"func zzTypeAssertionDupInterface(s claimStore) {\n" +
+				"\ttype zzDupM interface{ zzRaw() int }\n\t_, _ = s.(zzDupM)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzDupM"},
+		{"type_assertion_duplicate_local_and_model_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzTypeAssertionDupModel(s claimStore) {\n" +
+				"\ttype PreAssignmentPhase interface{ zzRaw() int }\n\t_, _ = s.(PreAssignmentPhase)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface PreAssignmentPhase"},
+		{"package_variable_map_of_functions", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = map[string]func() int{\"a\": func() int { return 1 }}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_slice_of_functions", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = []func() int{func() int { return 1 }}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_struct_of_functions", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = struct{ f func() int }{f: func() int { return 1 }}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_array_of_functions", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = [1]func() int{func() int { return 1 }}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_pointer_function_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps *func() int\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_pointer_function_value", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = new(func() int)\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_channel_function_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps chan func() int\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_channel_function_value", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = make(chan func() int)\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_named_function_container", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzOpsHolder map[string]func() int\n\nvar zzOps zzOpsHolder\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_map_any_function_value", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = map[string]any{\"a\": func() int { return 1 }}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_call_returning_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzMake() func() int { return func() int { return 1 } }\n\nvar zzOp = zzMake()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"package_variable_call_returning_named_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzResult func() int\n\nfunc zzMakeNamed() zzResult { return nil }\n\nvar zzOp = zzMakeNamed()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"package_variable_call_returning_function_container", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzMakeMap() map[string]func() int { return nil }\n\nvar zzOp = zzMakeMap()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"package_variable_called_function_literal_returning_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOp = func() func() int { return nil }()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"type_assertion_named_qualified_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzQualifiedN pkg.zzType\n\nfunc zzTypeAssertionQualifiedNamed(s claimStore) {\n\t_, _ = s.(zzQualifiedN)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to a qualified type"},
+		{"package_variable_map_function_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps map[string]func() int\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_map_key_function_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps map[func() int]int\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_struct_function_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps struct{ f func() int }\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_slice_function_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps []func() int\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_empty_slice_of_functions", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = []func() int{}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_pointer_holder", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = &struct{ f func() int }{}\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_append_of_functions", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = append([]func() int{}, func() int { return 1 })\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_call_method_returning_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzMethodHolder struct{}\n\n" +
+				"func (zzMethodHolder) Make() func() int { return nil }\n\n" +
+				"var zzOp = zzMethodHolder{}.Make()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"package_variable_call_type_conversion", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOps = []func() int(nil)\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOps"},
+		{"package_variable_parenthesized_called_literal", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOp = (func() func() int { return nil })()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"type_assertion_parenthesized_declared_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzParenN (interface{ zzRaw() int })\n\n" +
+				"func zzTypeAssertionParenDeclared(s claimStore) {\n\t_, _ = s.(zzParenN)\n}\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzParenN"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -1481,6 +1806,36 @@ func TestReliableSubmitPortBackendGuardRejectsSQLiteShapes(t *testing.T) {
 			violations := reliableSubmitPortViolations(sources)
 			if !strings.Contains(strings.Join(violations, "\n"), row.want) {
 				t.Fatalf("violations = %q, want %q", violations, row.want)
+			}
+		})
+	}
+	passing := []struct {
+		name string
+		edit func(map[string]string)
+	}{
+		{"type_switch_concrete_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzSwitchConcrete(s claimStore) {\n\tswitch s.(type) {\n\tcase durableClaimRecord:\n\t}\n}\n"
+		}},
+		{"type_switch_model_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzSwitchModel(s claimStore) {\n\tswitch s.(type) {\n\tcase PreAssignmentPhase:\n\t}\n}\n"
+		}},
+		{"type_assertion_model_interface_alias", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzModelAlias = PreAssignmentPhase\n\n" +
+				"func zzTypeAssertionModelAlias(s claimStore) {\n\t_, _ = s.(zzModelAlias)\n}\n"
+		}},
+		{"package_variable_called_literal", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzAllowed = func() int { return 1 }()\n"
+		}},
+		{"package_variable_call_returning_non_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzMakeInt() int { return 1 }\n\nvar zzAllowed = zzMakeInt()\n"
+		}},
+	}
+	for _, row := range passing {
+		t.Run(row.name, func(t *testing.T) {
+			sources := copySources()
+			row.edit(sources)
+			if violations := reliableSubmitPortViolations(sources); len(violations) != 0 {
+				t.Fatalf("violations = %q, want none", violations)
 			}
 		})
 	}
