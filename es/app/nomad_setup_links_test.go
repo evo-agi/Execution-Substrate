@@ -623,14 +623,12 @@ func TestNomadTLSIssueFollowsNoLink(t *testing.T) {
 	}
 }
 
-// A46-2 (2): the closing summary says Nomad encrypts its gossip only when
-// qualification passed, which requires the agent to report
-// stats.serf.encrypted as "true"; otherwise it makes no such claim.
-func TestLinuxSetupSummaryClaimsGossipEncryptionOnlyAfterQualification(t *testing.T) {
-	text := linuxSetupText(t)
-	const claim = "Nomad encrypts its gossip with the key in"
+// linuxSetupTopLevelIf returns the top-level if block of the setup script that
+// makes claim, which the script must make once.
+func linuxSetupTopLevelIf(t *testing.T, text, claim string) string {
+	t.Helper()
 	if n := strings.Count(text, claim); n != 1 {
-		t.Fatalf("70_linux_setup.sh makes the gossip claim %d times, want once", n)
+		t.Fatalf("70_linux_setup.sh says %q %d times, want once", claim, n)
 	}
 	lines := strings.Split(text, "\n")
 	at := -1
@@ -647,9 +645,18 @@ func TestLinuxSetupSummaryClaimsGossipEncryptionOnlyAfterQualification(t *testin
 		end++
 	}
 	if start < 0 || end == len(lines) {
-		t.Fatal("the gossip claim is not inside a top-level if block")
+		t.Fatalf("%q is not inside a top-level if block", claim)
 	}
-	block := strings.Join(lines[start:end+1], "\n") + "\n"
+	return strings.Join(lines[start:end+1], "\n") + "\n"
+}
+
+// A46-2 (2): the closing summary says Nomad encrypts its gossip only when
+// qualification passed, which requires the agent to report
+// stats.serf.encrypted as "true"; otherwise it makes no such claim.
+func TestLinuxSetupSummaryClaimsGossipEncryptionOnlyAfterQualification(t *testing.T) {
+	text := linuxSetupText(t)
+	const claim = "Nomad encrypts its gossip with the key in"
+	block := linuxSetupTopLevelIf(t, text, claim)
 	for _, test := range []struct {
 		ready, want, not string
 	}{
