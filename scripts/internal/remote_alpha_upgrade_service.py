@@ -2360,11 +2360,14 @@ def last_outcome(path, shown):
     return (latest or {}).get("result"), unfinished
 
 
-def unfinished_problems():
+def unfinished_problems(skip=None):
     """An apply or rollback that a SIGKILL, a crash or a lost record left
-    without an end, or a rollback that could not put everything back."""
+    without an end, or a rollback that could not put everything back. skip
+    names the backup folder a rollback was given, which it may finish."""
     problems = []
     for name, path in backup_entries():
+        if name == skip:
+            continue
         shown = os.path.join(SERVICE.backup_root, name)
         if name.startswith(INCOMPLETE_PREFIX):
             problems.append(f"{shown} is the backup of an apply that stopped before it changed anything; "
@@ -2386,6 +2389,15 @@ def unfinished_problems():
             problems.append(f"the last rollback of {shown} could not put everything back (rollback_failed); "
                             + rollback_advice(path, shown, "tries again", or_settle=True))
     return problems
+
+
+def refuse_unfinished_others(name):
+    """Refuse a rollback of backup folder name while any other backup folder
+    of this service is unfinished: that one is rolled back first."""
+    others = unfinished_problems(name)
+    if others:
+        raise Refusal("another backup of this service is unfinished, so roll it back first: " + "; ".join(others) +
+                      "; nothing was changed")
 
 
 def by_hand(shown):
@@ -3012,6 +3024,7 @@ def cmd_rollback(args):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
             raise Refusal(f"{SERVICE.backup_root} must be a folder root owns")
         take_lock(root)
+        refuse_unfinished_others(name)
 
     if name.startswith(INCOMPLETE_PREFIX):
         st = os.lstat(backup_dir)

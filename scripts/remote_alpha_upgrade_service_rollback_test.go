@@ -610,6 +610,94 @@ func TestServiceUpgradeRollbackAdviceKeepsALaterChange(t *testing.T) {
 	requireSameTree(t, "a refused rollback", before, h.tree())
 }
 
+// A rollback refuses an older backup while another backup of the same service
+// is unfinished, names that backup as the one to roll back first, and changes
+// nothing; rolling that one back first lets the older one go back.
+func TestServiceUpgradeRollbackRefusesWhileAnotherBackupIsUnfinished(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "ags"} {
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+			oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
+			h.upgrade()
+			older := h.onlyBackup()
+			firstConfig, firstBinary := h.read(h.config()), h.read(h.binary())
+			firstPayload := h.payloadBytes(service)
+			later := stampedBinary(service, "go1.26.12", arsLaterCommit, "false")
+			h.writePayload(map[string][]byte{
+				service:                 later,
+				service + "configcheck": h.payloadBytes(service + "configcheck"),
+			}, map[string]any{"commit": arsLaterCommit})
+			h.killAt("temp-written:"+service, "apply", "--payload", h.payload, "--commit", arsLaterCommit)
+			dirs := h.backupDirs()
+			if len(dirs) != 2 {
+				t.Fatalf("backup folders %v, want two", dirs)
+			}
+			unfinished := ""
+			for _, dir := range dirs {
+				if dir != older {
+					unfinished = dir
+				}
+			}
+			if unfinished == "" {
+				t.Fatalf("backup folders %v have no other than %s", dirs, older)
+			}
+			shown := strings.TrimPrefix(unfinished, h.root)
+			want := "remote alpha " + strings.ToUpper(service) + " upgrade refused: another backup of this service is " +
+				"unfinished, so roll it back first: an upgrade did not finish (it was stopped, or its summary could not be " +
+				"written): its backup is " + shown + "; `rollback --service " + service + " --backup-dir " + shown +
+				"` puts that backup back; nothing was changed\n"
+			before := h.tree()
+			report, stderr, code := h.rollback(older)
+			if code != 1 || report != nil || stderr != want {
+				t.Fatalf("rollback of the older backup: exit %d report %v\nstderr %q\nwant %q", code, report, stderr, want)
+			}
+			requireSameTree(t, "a refused rollback", before, h.tree())
+			if result, stderr, code := h.rollback(unfinished); code != 0 || result["result"] != "rolled_back" {
+				t.Fatalf("rollback of the unfinished backup: exit %d result %v\n%s", code, result["result"], stderr)
+			}
+			if !bytes.Equal(h.read(h.config()), firstConfig) || !bytes.Equal(h.read(h.binary()), firstBinary) {
+				t.Fatalf("the unfinished backup's rollback did not put the first upgrade's files back")
+			}
+			if result, stderr, code := h.rollback(older); code != 0 || result["result"] != "rolled_back" {
+				t.Fatalf("rollback of the older backup after the unfinished one: exit %d result %v\n%s",
+					code, result["result"], stderr)
+			}
+			if !bytes.Equal(h.read(h.config()), oldConfig) || !bytes.Equal(h.read(h.binary()), oldBinary) {
+				t.Fatalf("the older backup's files are not back")
+			}
+			h.writePayload(map[string][]byte{
+				service:                 firstPayload,
+				service + "configcheck": h.payloadBytes(service + "configcheck"),
+			}, nil)
+			h.requireCheck("ready")
+			firstIncomplete := filepath.Join(h.path(h.backupRoot()), ".incomplete-20261225T000000Z-0123456789ab")
+			secondIncomplete := filepath.Join(h.path(h.backupRoot()), ".incomplete-20261225T000001Z-0123456789ab")
+			for _, dir := range []string{firstIncomplete, secondIncomplete} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			incompleteShown := strings.TrimPrefix(secondIncomplete, h.root)
+			incompleteWant := "remote alpha " + strings.ToUpper(service) + " upgrade refused: another backup of this service is " +
+				"unfinished, so roll it back first: " + incompleteShown + " is the backup of an apply that stopped before it " +
+				"changed anything; `rollback --service " + service + " --backup-dir " + incompleteShown +
+				"` removes it; nothing was changed\n"
+			incompleteBefore := h.tree()
+			incompleteReport, incompleteStderr, incompleteCode := h.rollback(firstIncomplete)
+			if incompleteCode != 1 || incompleteReport != nil || incompleteStderr != incompleteWant {
+				t.Fatalf("rollback of an incomplete backup: exit %d report %v\nstderr %q\nwant %q",
+					incompleteCode, incompleteReport, incompleteStderr, incompleteWant)
+			}
+			requireSameTree(t, "a refused incomplete rollback", incompleteBefore, h.tree())
+		})
+	}
+}
+
 // The config check's folder holds a copy of egs.json or ags.json, with the
 // private key. A signal ends check and apply only once it is removed, and one
 // that stayed is named until someone removes it.

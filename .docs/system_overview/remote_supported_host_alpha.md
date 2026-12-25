@@ -9777,8 +9777,11 @@ file that was changed again since, or AGS's after any change of `ags.json`: by
 the user identity helper's `allow` or `revoke`, by the signing key rotation,
 or by hand. When that backup's upgrade or rollback did not finish, the refusal
 and `check` say how to go on: note what changed in the file, put the backup's
-copy back by hand, roll back again, and then make that change again. It
-refuses a backup whose last result is `rolled_back`, `rolled_back_unhealthy`
+copy back by hand, roll back again, and then make that change again.
+`rollback` refuses while another backup folder of the same service is
+unfinished, and names that folder as the one to roll back first; nothing is
+changed by such a refusal. It refuses a backup whose last result is
+`rolled_back`, `rolled_back_unhealthy`
 or `rolled_back_reboot`. It refuses to roll any of the three back while ARS's
 record or a marker names a failed sync, while ARS's run mark is there and its
 record is gone, or while a rollback keeps ARS stopped, whatever they say
