@@ -165,3 +165,27 @@ func TestRemoteAlphaSetupToolsDocsHoldTheirChecks(t *testing.T) {
 		}
 	}
 }
+
+// TestLinuxSetupDocsSayWhenNomadAnswersAndWhatItsTokenFileHolds holds what
+// configuration.md says about scripts/70_linux_setup.sh and Nomad's ACLs; the
+// TestLinuxSetup tests of es/app hold the script to it.
+func TestLinuxSetupDocsSayWhenNomadAnswersAndWhatItsTokenFileHolds(t *testing.T) {
+	configuration := mustRead(t, ".docs/system_overview/configuration.md")
+	assertContainsAll(t, "a new Nomad's first start", compactDocSection(t, configuration, "### Nomad HTTPS", "### Nomad access control"),
+		"a new Nomad answers only the setup until the setup has bootstrapped its ACLs.",
+		"`scripts/70_linux_setup.sh` starts it with `verify_https_client = true` and shows Nomad's own certificate, whose key only root can read; then it writes `false` and restarts Nomad.",
+		"If a run stops before that, every other client gets a TLS error (`certificate required`) until a rerun finishes.",
+		"A Nomad that ran without ACLs counts as new.",
+	)
+	_, access, found := strings.Cut(configuration, "### Nomad access control")
+	if !found {
+		t.Fatal("configuration.md has no section on Nomad access control")
+	}
+	access, _, _ = strings.Cut(access, "\n### ")
+	assertContainsAll(t, "Nomad's management token", compactText(access),
+		"and bootstraps the ACL system, all before it checks Docker: a run that ends because the operator must log in again for the `docker` group has done this part.",
+		"`/etc/execution-substrate/nomad-acl/management-token` before it starts Nomad, and reuses it on later runs.",
+		"A run that cannot save the secret does not start Nomad.",
+		"If the file was lost, the setup run that refuses has already saved a new secret there, which Nomad does not know: the file alone does not show that Nomad takes its token.",
+	)
+}
