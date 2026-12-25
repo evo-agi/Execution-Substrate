@@ -9,7 +9,6 @@ package scripts_test
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -109,6 +108,10 @@ func newServiceDropinHost(t *testing.T, helper serviceDropinHelper) *serviceDrop
 	if err := os.Mkdir(h.bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	unitFile := filepath.Join(root, helper.service+".service")
+	if err := os.WriteFile(unitFile, []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	serviceFileGetent(t, h.bin, "root", serviceFileGroup(t))
 	writeExecutable(t, h.bin, "systemctl", fmt.Sprintf(`#!/bin/sh
 setting() {
@@ -119,7 +122,7 @@ loaded() { [ -e %[3]q ]; }
 case "$*" in
   "show %[4]s.service -p "*)
     # Like systemd, it shows what it is asked for, in an order of its own.
-    for name in Restart RestartUSec BoundBy PropagatesStopTo ActiveState DropInPaths MainPID UMask User Group; do
+    for name in Restart RestartUSec BoundBy PropagatesStopTo ActiveState Names FragmentPath DropInPaths MainPID UMask User Group; do
       case "$* " in *" -p $name "*) ;; *) continue ;; esac
       case $name in
         BoundBy)
@@ -130,6 +133,8 @@ case "$*" in
           value=$SERVICE_DROPIN_TEST_DROPINS
           ! loaded || value=$value$SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD
           ;;
+        Names) value=%[4]s.service ;;
+        FragmentPath) value=${SERVICE_DROPIN_TEST_UNIT_FILE-%[6]s} ;;
         Restart) value=on-failure ;;
         RestartUSec) value=100ms ;;
         ActiveState) value=active ;;
@@ -140,6 +145,7 @@ case "$*" in
       case "$* " in *" --value "*) printf '%%s\n' "$value" ;; *) printf '%%s\n' "$name=$value" ;; esac
     done
     ;;
+  "show -p UnitPath --value") echo "${SERVICE_DROPIN_TEST_UNIT_PATH-%[7]s}" ;;
   "show "*) show_other "$@" ;;
   "list-dependencies --reverse --all --plain --full %[4]s.service") list_needing %[4]s.service ;;
   daemon-reload | enable* | stop* | reset-failed* | restart* | start*)
@@ -153,7 +159,7 @@ if [ "$1" = daemon-reload ]; then
   { echo UMask=0022; cat %[1]q; echo "$SERVICE_DROPIN_TEST_OTHER_FILE"; } >%[3]q
 fi
 [ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ] && [ "$*" != "$SERVICE_DROPIN_TEST_FAIL" ]
-`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID))
+`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, unitFile, root))
 	writeExecutable(t, h.bin, "stat", fmt.Sprintf(`#!/bin/sh
 case "$*" in
   '-c %%U:%%G /proc/%s') [ ! -e %q ] || { echo "${SERVICE_DROPIN_TEST_PROCESS-%[3]s:%[3]s}"; exit 0; } ;;
@@ -182,7 +188,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_dropins | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -445,6 +451,7 @@ var serviceDropinFolders = []struct {
 	{name: "a link at the tool's own drop-in", entry: "10-account.conf", link: "a file", refused: true},
 	{name: "a file that everyone can write", entry: "50-other.conf", mode: 0o646, refused: true},
 	{name: "a file that a group can write", entry: "50-other.conf", mode: 0o664, refused: true},
+	{name: "a file with another ending that everyone can write", entry: "50-other.conf.old", mode: 0o646, refused: true},
 	{name: "a link", entry: "50-other.conf", link: "a file", refused: true},
 	{name: "a link to nothing", entry: "50-other.conf", link: "nothing", refused: true},
 	{name: "a folder that everyone can write", entry: "50-other.conf", mode: os.ModeDir | 0o777, refused: true},
@@ -461,7 +468,7 @@ var serviceDropinFolders = []struct {
 // Vault's account the migration knows a Vault that ran as vault, so it does not
 // say to remove one.
 func serviceDropinRefusal(path string, folder, keep bool) string {
-	text := path + " is a link, belongs to another account than root, or can be written by others, and systemd runs what "
+	text := unitFileWord(path) + " is a link, belongs to another account than root, or can be written by others, and systemd runs what "
 	switch {
 	case folder:
 		return text + "the files in it say as root; read them, then make it a folder of root's that only root can write, and run this tool again"
@@ -472,17 +479,13 @@ func serviceDropinRefusal(path string, folder, keep bool) string {
 	}
 }
 
-// bashQuoted quotes a path as a helper's bash does.
-func bashQuoted(t *testing.T, path string) string {
-	t.Helper()
-	cmd := exec.Command("/bin/bash", "-c", `printf %q "$1"`, "bash", path)
-	cmd.Dir = t.TempDir()
-	quoted, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(quoted)
-}
+// serviceDropinFolderUnreadable makes a folder of drop-ins one that the disk
+// does not give.
+const serviceDropinFolderUnreadable = `def listdir(path, real=os.listdir):
+    if str(path).endswith(".service.d"):
+        raise OSError(5, "Input/output error", path)
+    return real(path)
+os.listdir = listdir`
 
 // makeServiceDropinFolder makes the folder with the entry and returns the
 // entry's path.
@@ -527,37 +530,24 @@ func makeServiceDropinFolder(t *testing.T, folder, entry string, mode os.FileMod
 	return path
 }
 
+// serviceDropinOwnFolderOnly leaves the tool's own folder the only one that it
+// has to look into.
+const serviceDropinOwnFolderOnly = "SERVICE_DROPIN_TEST_UNIT_PATH=/nonexistent/units"
+
 // systemd runs what the files in the folder say as root, so a helper changes
 // nothing while somebody else can have written one.
 func TestRemoteAlphaServiceDropinFolderIsRootsAlone(t *testing.T) {
-	find, err := exec.LookPath("find")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, helper := range serviceDropinHelpers {
 		for _, tc := range serviceDropinFolders {
 			t.Run(tc.name+", "+helper.service, func(t *testing.T) {
 				h := newServiceDropinHost(t, helper)
 				path := makeServiceDropinFolder(t, h.folder, tc.entry, tc.mode, tc.link)
-				foreign := "*90-foreign.conf"
-				if tc.name == "a folder of another account" {
-					foreign = filepath.Base(h.folder)
+				if strings.Contains(tc.name, "of another account") {
+					newVaultStorageOwners(t, h.bin).giveToOther(t, path)
 				}
-				// A name can stand for another account's file, which only root can make.
-				writeExecutable(t, h.bin, "find", fmt.Sprintf(`#!/bin/sh
-for arg; do
-  shift
-  case "$last" in
-    -uid) set -- "$@" "$arg" ! -name '%s' ')' ;;
-    *) if [ "$arg" = -uid ]; then set -- "$@" '('; fi; set -- "$@" "$arg" ;;
-  esac
-  last=$arg
-done
-exec %q "$@"
-`, foreign, find))
 				before := folderTree(t, filepath.Dir(h.folder))
 
-				output, err := h.main(t)
+				output, err := h.main(t, serviceDropinOwnFolderOnly)
 				if !tc.refused {
 					if err != nil {
 						t.Errorf("the helper failed: %v\n%s", err, output)
@@ -565,33 +555,26 @@ exec %q "$@"
 					h.requireSystemctl(t, h.restarted()...)
 					return
 				}
-				h.requireRefusal(t, before, output, err, serviceDropinRefusal(bashQuoted(t, path), tc.entry == ".", false))
+				h.requireRefusal(t, before, output, err, serviceDropinRefusal(path, tc.entry == ".", false))
 			})
 		}
 		t.Run("two files that a group can write, "+helper.service, func(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
-			var want []string
-			for _, entry := range []string{"50-other.conf", "60-other.conf"} {
-				path := makeServiceDropinFolder(t, h.folder, entry, 0o664, "")
-				want = append(want, serviceDropinRefusal(bashQuoted(t, path), false, false)+"; "+helper.service+".service was not restarted\n")
-			}
-			// The message is one line, about either of the two.
-			if output, err := h.main(t); err == nil || !slices.Contains(want, output) {
-				t.Errorf("the helper ended with %v and said %q; want a failure that says one of %q", err, output, want)
-			}
-			h.requireLog(t)
+			first := makeServiceDropinFolder(t, h.folder, "50-other.conf", 0o664, "")
+			makeServiceDropinFolder(t, h.folder, "60-other.conf", 0o664, "")
+			before := folderTree(t, filepath.Dir(h.folder))
+			output, err := h.main(t)
+			h.requireRefusal(t, before, output, err, serviceDropinRefusal(first, false, false))
 		})
 		t.Run("nobody can tell what is in the folder, "+helper.service, func(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
 			if err := os.Mkdir(h.folder, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			writeExecutable(t, h.bin, "find", "#!/bin/sh\necho 'find: no' >&2\nexit 1\n")
+			newVaultStorageOwners(t, h.bin, serviceDropinFolderUnreadable)
+			before := folderTree(t, filepath.Dir(h.folder))
 			output, err := h.main(t)
-			if want := "find: no\ncannot look through the systemd drop-in folder " + h.folder + "; " + helper.service + ".service was not restarted\n"; err == nil || output != want {
-				t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
-			}
-			h.requireLog(t)
+			h.requireRefusal(t, before, output, err, "cannot look at "+h.folder+": Input/output error")
 		})
 	}
 }
@@ -680,7 +663,7 @@ func TestRemoteAlphaServiceDropinsElsewhereAreRootsAlone(t *testing.T) {
 					env = "SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD="
 				}
 				output, err := h.main(t, env+shown)
-				want := serviceDropinRefusal(bashQuoted(t, open), filepath.Ext(open) == ".d", false)
+				want := serviceDropinRefusal(open, filepath.Ext(open) == ".d", false)
 				switch {
 				case tc.late:
 					h.requireLateRefusal(t, output, err, want)
@@ -694,12 +677,17 @@ func TestRemoteAlphaServiceDropinsElsewhereAreRootsAlone(t *testing.T) {
 				}
 			})
 		}
-		t.Run("systemd does not tell them, "+helper.service, func(t *testing.T) {
-			h := newServiceDropinHost(t, helper)
-			before := folderTree(t, filepath.Dir(h.folder))
-			output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=show "+helper.service+".service -p DropInPaths --value")
-			h.requireRefusal(t, before, output, err, "cannot ask systemd for the drop-ins of "+helper.service+".service")
-		})
+		for name, call := range map[string]string{
+			"systemd does not tell them":           "show " + helper.service + ".service -p Names -p FragmentPath -p DropInPaths",
+			"systemd does not tell where it looks": "show -p UnitPath --value",
+		} {
+			t.Run(name+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				before := folderTree(t, filepath.Dir(h.folder))
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL="+call)
+				h.requireRefusal(t, before, output, err, "cannot ask systemd for the files of "+helper.service+".service")
+			})
+		}
 	}
 }
 
@@ -1251,10 +1239,10 @@ func TestRemoteAlphaVaultServiceDropinFolderIsRootsAlone(t *testing.T) {
 				newVaultStorageOwners(t, f.fakeBin).giveToOther(t, path)
 			}
 			if tc.refused {
-				f.refuses(t, ready, "service_dropin", serviceDropinRefusal(path, tc.entry == ".", true))
+				f.refuses(t, ready, "unit_files", serviceDropinRefusal(path, tc.entry == ".", true), serviceDropinOwnFolderOnly)
 				return
 			}
-			summary, output, err := f.apply(t)
+			summary, output, err := f.apply(t, serviceDropinOwnFolderOnly)
 			if log, _ := os.ReadFile(f.mutations); err != nil || !strings.Contains(string(log), "systemctl restart vault.service\n") {
 				t.Errorf("the migration failed: %v, %v\n%s", err, summary["result"], output)
 			}
@@ -1266,7 +1254,7 @@ func TestRemoteAlphaVaultServiceDropinFolderIsRootsAlone(t *testing.T) {
 		ready := mustRead(t, f.preflight)
 		makeServiceDropinFolder(t, f.ServiceDropInDir, "10-account.conf", 0o644, "")
 		path := makeServiceDropinFolder(t, f.ServiceDropInDir, "50-other.conf", 0o664, "")
-		f.refuses(t, ready, "service_dropin", serviceDropinRefusal(path, false, true))
+		f.refuses(t, ready, "unit_files", serviceDropinRefusal(path, false, true))
 	})
 	t.Run("nobody can tell what is in the folder", func(t *testing.T) {
 		f := newVaultMigrationFixture(t)
@@ -1275,12 +1263,8 @@ func TestRemoteAlphaVaultServiceDropinFolderIsRootsAlone(t *testing.T) {
 		if err := os.Mkdir(f.ServiceDropInDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		newVaultStorageOwners(t, f.fakeBin, `def listdir(path, real=os.listdir):
-    if str(path).endswith(".service.d"):
-        raise OSError(5, "Input/output error", path)
-    return real(path)
-os.listdir = listdir`)
-		f.refuses(t, ready, "service_dropin", "cannot look through the systemd drop-in folder "+f.ServiceDropInDir+": Input/output error")
+		newVaultStorageOwners(t, f.fakeBin, serviceDropinFolderUnreadable)
+		f.refuses(t, ready, "unit_files", "cannot look at "+f.ServiceDropInDir+": Input/output error")
 	})
 }
 
@@ -1298,15 +1282,17 @@ func TestRemoteAlphaVaultServiceDropinsElsewhereAreRootsAlone(t *testing.T) {
 			if tc.open != "" {
 				want = serviceDropinRefusal(open, filepath.Ext(open) == ".d", true)
 			}
-			f.passesOrRefuses(t, "service_dropin", want, tc.late, env+shown)
+			f.passesOrRefuses(t, "unit_files", want, tc.late, env+shown)
 		})
 	}
-	t.Run("systemd does not tell them", func(t *testing.T) {
-		f := newVaultMigrationFixture(t)
-		f.mustBeReady(t)
-		vaultSystemctlFirst(t, f.fakeBin, `case "$*" in *DropInPaths*) echo 'systemctl: no' >&2; exit 1 ;; esac`)
-		f.passesOrRefuses(t, "service_dropin", "cannot ask systemd for the drop-ins of vault.service: systemctl: no", false)
-	})
+	for name, property := range map[string]string{"systemd does not tell them": "DropInPaths", "systemd does not tell where it looks": "UnitPath"} {
+		t.Run(name, func(t *testing.T) {
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			vaultSystemctlFirst(t, f.fakeBin, `case "$*" in *`+property+`*) echo 'systemctl: no' >&2; exit 1 ;; esac`)
+			f.passesOrRefuses(t, "unit_files", "cannot ask systemd for the files of vault.service: systemctl: no", false)
+		})
+	}
 }
 
 // passesOrRefuses checks a migration that restarts Vault, or that says what it

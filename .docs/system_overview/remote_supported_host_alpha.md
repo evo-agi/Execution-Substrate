@@ -5707,20 +5707,33 @@ makes the same checks. When it fails before it has restarted Vault, it puts
 the old drop-in back, or leaves none when there was none. So Vault keeps its
 account then, also when something else restarts it.
 
-systemd runs what a drop-in says as root, and it reads several folders for
-them. So all four look at the folder of their own drop-in and at each folder
-from which systemd has loaded one for the service (`systemctl show <service> -p
-DropInPaths`), and at each entry in these folders. They look before they change
-anything of the service, and once more after systemd has loaded the new
-drop-in. When a folder or an entry is a link, belongs to another account than
-root, or can be written by others than root, the tool names it and stops; the
-plan of the Vault migration has it as the blocker `service_dropin`. Read the
-file, and then replace it with a new file of root's, or remove it. A new owner
-and mode for the old file are not enough, because whoever had it open can still
-write to it. For Vault, replace the file and do not remove it: by a drop-in
-that names the Vault user, the migration knows a Vault that ran as that user
-before. The folder of the tool's own drop-in gets mode `0755`, whether it is
-new or not and whatever the caller's umask is.
+systemd runs as root what a service's unit file and its drop-ins say, and it
+looks for them in several folders (`systemctl show -p UnitPath`). So all four
+tools look at:
+
+- the unit file that systemd has loaded, and the folders where it looks for
+  units;
+- the folder of the tool's own drop-in, each folder from which systemd has
+  loaded a drop-in for the service, and each one from which it would take one,
+  with each entry in these folders;
+- every folder above these.
+
+They look before they change anything of the service, and once more after
+systemd has loaded the new drop-in. When one of these belongs to another
+account than root, or can be written by others than root, the tool names it and
+stops; the plan of the Vault migration has it as the blocker `unit_files`. The
+tools follow a link of root's to where it leads. Only a folder of drop-ins and
+the entries in it may not be links. A sticky folder that everyone can write
+passes when it is only above the others, because nobody else can replace what
+root has there.
+
+Read a file that the tool names, and then replace it with a new file of root's.
+A drop-in can also go. A new owner and mode for the old file are not enough,
+because whoever had it open can still write to it. In a folder, first look for
+what root did not put there. For Vault, replace a drop-in and do not remove it:
+by one that names the Vault user, the migration knows a Vault that ran as that
+user before. The folder of the tool's own drop-in gets mode `0755`, whether it
+is new or not and whatever the caller's umask is.
 
 The helpers do not set a umask of their own: the summary folder that they
 create must stay readable for the accounts that read it. Each of the four
@@ -5758,17 +5771,18 @@ name the units; the plan of the Vault migration has them as the blocker
 with them. Any other unit that needs the service sees one restart, as with
 `systemctl restart`, unless it ends by itself when the service does.
 
-A unit that needs the service can end by itself when the service does. Without
-`Restart=` it then stays down: start it after the run. When systemd restarts it
-(`Restart=`), it starts the service with it, and that cancels a stop that still
-runs. So both tools also refuse, at the same two moments, while a unit runs that
-needs the service, itself or through other units, and that systemd restarts less
-than a second after its end (`RestartSec=`; without one, 100 ms). They name the
-units and their delays; the plan of the Vault migration has them as the blocker
-`restarting_units`. Stop them, run the tool, and start them again, or give them
-a longer `RestartSec=`. When the service needs longer to end than such a unit's
-delay, its stop can still be canceled. The tool then restarts the service and
-fails; stop the unit that started it, and run the tool again.
+A unit that needs the service can end by itself when the service does. It then
+stays down when systemd does not restart it (`Restart=`): start it after the
+run. When systemd does, it starts the service with it, and that cancels a stop
+that still runs. So both tools also refuse, at the same two moments, while a
+unit runs that needs the service, itself or through other units, and that
+systemd restarts less than a second after its end (`RestartSec=`; without one,
+100 ms). They name the units and their delays; the plan of the Vault migration
+has them as the blocker `restarting_units`. Stop them, run the tool, and start
+them again, or give them a longer `RestartSec=`. When the service needs longer
+to end than such a unit's delay, its stop can still be canceled. The tool then
+restarts the service and fails; stop the unit that started it, and run the tool
+again.
 
 The checks at the end of a run fail for a service that you stopped for it, such
 as ES. Start that service then, and look at its health yourself.
