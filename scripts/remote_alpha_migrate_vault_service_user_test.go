@@ -229,6 +229,8 @@ require_backup_ok() {
   fi
 }
 
+loaded() { grep -qs daemon-reload "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}"; }
+`+serviceOtherUnits+`
 case "$1" in
   daemon-reload)
     require_backup_ok
@@ -242,16 +244,43 @@ case "$1" in
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl restart $2" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
     fi
+    # The process gets the unit's account, before it answers its first call.
+    account=root:root
+    if [ "$("$0" show "$2" --property=User,Group | grep -Ec '^(User|Group)=vault$')" = 2 ]; then
+      account=vault:vault
+    fi
+    echo "$account" > "${0%%/*}/vault-process-starts"
+    exit 0
+    ;;
+  stop|start|reset-failed)
+    require_backup_ok
+    if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
+      printf '%%s\n' "systemctl $*" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
+    fi
     exit 0
     ;;
   is-active|is-enabled)
     exit 0
     ;;
+  list-dependencies)
+    [ "$*" = "list-dependencies --reverse --all --plain --full vault.service" ] || exit 1
+    list_needing vault.service
+    exit 0
+    ;;
   show)
     service_name="$2"
     if [ "$service_name" != "vault" ] && [ "$service_name" != "vault.service" ]; then
-      exit 1
+      show_other "$@"
+      exit 0
     fi
+    asked=""
+    value_only=false
+    for arg; do
+      case "$arg" in
+        --property=*) asked=",${arg#--property=}," ;;
+        --value) value_only=true ;;
+      esac
+    done
     user=""
     group=""
     umask=""
@@ -266,10 +295,32 @@ case "$1" in
         umask="0027"
       fi
     fi
-    cat <<EOF
-User=${user}
-Group=${group}
-UMask=${umask}
+    bound_by="${REMOTE_ALPHA_TEST_VAULT_BOUND_BY:-}"
+    dropins="${SERVICE_DROPIN_TEST_DROPINS:-}"
+    if loaded; then
+      bound_by="${bound_by}${REMOTE_ALPHA_TEST_VAULT_BOUND_BY_AFTER_RELOAD:-}"
+      dropins="${dropins}${SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD:-}"
+    fi
+    # Like systemd, it shows nothing that it is not asked for.
+    while IFS= read -r line; do
+      case "$asked" in
+        *",${line%%%%=*},"*)
+          if [ "$value_only" = true ]; then
+            line="${line#*=}"
+          fi
+          printf '%%s\n' "$line"
+          ;;
+      esac
+    done <<EOF
+Restart=on-failure
+RestartUSec=100ms
+MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
+DropInPaths=${dropins}
+BoundBy=${bound_by}
+PropagatesStopTo=${REMOTE_ALPHA_TEST_VAULT_PROPAGATES_STOP_TO:-}
+User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}
+Group=${REMOTE_ALPHA_TEST_SYSTEMD_GROUP-${group}}
+UMask=${REMOTE_ALPHA_TEST_SYSTEMD_UMASK-${umask}}
 ExecStart={ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=${REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE:-active}
@@ -279,11 +330,23 @@ EOF
     ;;
 esac
 exit 1
-`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, serviceDropinPID, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
+[ "$*" = '-c %%U:%%G /proc/%s' ] || exec /usr/bin/stat "$@"
+if [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT+x}" ]; then
+  echo "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT}"
+  [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT}" ]
+  exit
+fi
+cat "${0%%/*}/vault-process-account" 2>/dev/null || echo root:root
+`, serviceDropinPID))
 
 	// The stand-in takes the URL only from --url and refuses any argument that
 	// is not a known option or its value.
 	writeExecutable(t, dir, "curl", `#!/bin/bash
+if [ -e "${0%/*}/vault-process-starts" ]; then
+  mv "${0%/*}/vault-process-starts" "${0%/*}/vault-process-account"
+fi
 if [ -n "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH:-}" ]; then
   { printf '%s\n' "$@"; echo "end of call"; } >> "${REMOTE_ALPHA_TEST_CURL_ARGS_LOG_PATH}"
 fi
@@ -738,7 +801,7 @@ remote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflig
 		t.Fatalf("expected rollback notes, got %+v", backup)
 	}
 	postChecks := nestedMap(t, summary, "post_apply_checks")
-	for _, name := range []string{"vault_health", "es_health", "es_contract"} {
+	for _, name := range []string{"vault_process", "vault_health", "es_health", "es_contract"} {
 		check := jsonMap(t, postChecks[name])
 		if check["status"] != "pass" {
 			t.Fatalf("expected %s pass, got %+v", name, check)
