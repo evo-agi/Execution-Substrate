@@ -163,7 +163,7 @@ case $name in
     fi
     [[ $(cat "$fake/units/es.service/ActiveState") == active ]] || { echo "connection refused"; exit 7; }
     [[ "$*" == "-q --noproxy * --proto =https -sS -m 10 -w \n%{http_code}\n --cacert /tls/ca.pem --cert /tls/op.pem --key /tls/op-key.pem https://127.0.0.1:8445/health" ]] ||
-      { echo "unexpected curl $*"; exit 2; }
+      { echo "unexpected curl $*"; exit 100; }
     cat "$fake/health"
     printf '\n%s\n' "$(cat "$fake/health-code")"
     ends health ;;

@@ -1,7 +1,9 @@
 package scripts_test
 
 import (
+	"bytes"
 	"encoding/hex"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,6 +90,35 @@ func writeClientRequest(t *testing.T, ws clientStubWorkspace, name string, body 
 		t.Fatal(err)
 	}
 	return path
+}
+
+type splitClientRun struct {
+	stdout   string
+	stderr   string
+	exitCode int
+}
+
+func runClientScriptSplit(t *testing.T, ws clientStubWorkspace, bash string, script string, args []string, extra map[string]string) splitClientRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(extra)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run %s: %v", script, err)
+		}
+		exitCode = exitErr.ExitCode()
+	}
+	return splitClientRun{stdout: stdout.String(), stderr: stderr.String(), exitCode: exitCode}
 }
 
 // wantRequests checks the requests a helper made, in order, and that each
@@ -209,29 +240,44 @@ func runClientHelpers(t *testing.T, bash string) {
 		ws := newClientStubWorkspace(t)
 		run := ws.run(t, bash, "scripts/10_health_check.sh", nil, healthEnv)
 		ws.wantRequests(t, run, "GET /health", "GET /health", "GET /health", "GET /health")
+		for _, call := range run.calls {
+			if !call.FailWithBody {
+				t.Errorf("%s %s did not pass --fail-with-body", call.Method, call.Path)
+			}
+		}
 		wantOutput(t, run, "execution: status=ok ready=true", "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)")
 	})
 	t.Run("10_health_check_refuses_other_health_answers", func(t *testing.T) {
 		for _, tc := range []struct {
-			name       string
-			status     string
-			setBody    bool
-			body       string
-			omitStatus bool
-			curlExit   string
-			curlStderr string
-			bodyHex    string
+			name        string
+			status      string
+			setBody     bool
+			body        string
+			omitStatus  bool
+			curlExit    string
+			curlStderr  string
+			bodyHex     string
+			wantLine    string
+			wantLiteral string
 		}{
 			{name: "201 with a ready answer", status: "201"},
 			{name: "302 with a ready answer", status: "302"},
 			{name: "503 with a ready answer", status: "503"},
 			{name: "200 not ready", status: "200", setBody: true, body: `{"status":"ok","ready":false}`},
 			{name: "200 with an empty answer", status: "200", setBody: true, body: ""},
-			{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok"},
-			{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"ok","ready":true}]`},
+			{name: "200 with an answer that is not JSON", status: "200", setBody: true, body: "ok",
+				wantLine: "artifact-registry: health answer is not valid JSON"},
+			{name: "200 with a JSON list", status: "200", setBody: true, body: `[{"status":"ok","ready":true}]`,
+				wantLine: "artifact-registry: health answer is not a JSON object"},
 			{name: "200 with ready as a string", status: "200", setBody: true, body: `{"status":"ok","ready":"true"}`},
 			{name: "200 without a status", status: "200", setBody: true, body: "{\"status\":\"ok\",\n\"ready\":true}", omitStatus: true},
-			{name: "200 with a ready answer that is not valid UTF-8", status: "200", bodyHex: hex.EncodeToString([]byte("{\"status\":\"ok\",\"ready\":true,\"service\":\"exec" + string([]byte{0xff}) + "\"}"))},
+			{name: "200 with an answer that is not JSON and keeps its white space", status: "200", setBody: true,
+				body:        " \tnot json \n\n  with space\t \n\n",
+				wantLine:    "artifact-registry: health answer is not valid JSON",
+				wantLiteral: " \tnot json \n\n  with space\t \n\n"},
+			{name: "200 with a ready answer that is not valid UTF-8", status: "200",
+				bodyHex:  hex.EncodeToString([]byte("{\"status\":\"ok\",\"ready\":true,\"detail\":\"BROKEN-BYTES-MARKER" + string([]byte{0xff}) + "\"}")),
+				wantLine: "artifact-registry: health answer is not valid UTF-8"},
 			{name: "curl fails", status: "200", curlExit: "7"},
 			{name: "200 with a ready answer cut off by curl", status: "200", curlExit: "18", curlStderr: "curl: (18) transfer closed with 1 bytes remaining to read"},
 		} {
@@ -265,17 +311,25 @@ func runClientHelpers(t *testing.T, bash string) {
 				if run.exitCode == 0 {
 					t.Fatalf("health check accepted %s:\n%s", tc.name, run.output)
 				}
+				if strings.Contains(run.output, "Traceback") {
+					t.Fatalf("%s printed a Python traceback:\n%s", tc.name, run.output)
+				}
 				if tc.status != "200" {
 					wantOutput(t, run, "HTTP "+tc.status)
 				}
 				if tc.omitStatus {
 					wantOutput(t, run, "status missing")
 				}
-				if tc.bodyHex != "" {
-					wantOutput(t, run, "not valid UTF-8")
-					if strings.Contains(run.output, "Traceback") {
-						t.Fatalf("invalid UTF-8 printed a Python traceback:\n%s", run.output)
+				if tc.wantLine != "" {
+					if got := strings.Count(run.output, tc.wantLine); got != 1 {
+						t.Fatalf("%s refusal %q appeared %d times, want once:\n%s", tc.name, tc.wantLine, got, run.output)
 					}
+				}
+				if tc.wantLiteral != "" && !strings.Contains(run.output, tc.wantLiteral) {
+					t.Fatalf("%s lost the body %q:\n%s", tc.name, tc.wantLiteral, run.output)
+				}
+				if tc.bodyHex != "" && (strings.Contains(run.output, "BROKEN-BYTES-MARKER") || strings.Contains(run.output, "\xff")) {
+					t.Fatalf("invalid UTF-8 printed broken bytes: %q", run.output)
 				}
 				if tc.curlExit != "" {
 					wantOutput(t, run, "health request failed for")
@@ -287,6 +341,62 @@ func runClientHelpers(t *testing.T, bash string) {
 					}
 				}
 			})
+		}
+	})
+	t.Run("10_health_check_prints_a_not_ready_answer_on_stderr", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		env := map[string]string{
+			"STUB_HEALTH_STATUS": "200",
+			"STUB_HEALTH_BODY":   `{"status":"ok","ready":false,"detail":"NOT-READY-ANSWER"}`,
+		}
+		for name, value := range healthEnv {
+			env[name] = value
+		}
+		run := runClientScriptSplit(t, ws, bash, "scripts/10_health_check.sh", nil, env)
+		if run.exitCode == 0 {
+			t.Fatalf("health check accepted a not-ready answer:\n%s%s", run.stdout, run.stderr)
+		}
+		for _, want := range []string{
+			"artifact-registry: status=ok ready=false",
+			`"detail": "NOT-READY-ANSWER"`,
+		} {
+			if !strings.Contains(run.stderr, want) {
+				t.Errorf("stderr lacks %q:\n%s", want, run.stderr)
+			}
+		}
+		if strings.Contains(run.stdout, "NOT-READY-ANSWER") {
+			t.Fatalf("the answer was printed on stdout:\n%s", run.stdout)
+		}
+		if strings.Contains(run.stderr, "Traceback") {
+			t.Fatalf("the answer printed a Python traceback:\n%s", run.stderr)
+		}
+	})
+	t.Run("bringup_curl_status_stripping_keeps_the_body", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		body := " \t{\"status\": \"ok\"}\n\n  keep\t \n\n"
+		answerPath := filepath.Join(ws.dir, "answer.body")
+		cmd := exec.Command(bash, "-c",
+			`source scripts/internal/bringup.sh; `+
+				`curl_tls_get_to_file "$BRINGUP_BODY_PATH" "https://es.stub.test:8445/health" "" || exit $?; `+
+				`printf '%s\n' "$CURL_TLS_GET_TO_FILE_STATUS"`)
+		cmd.Dir = executionSubstrateRepoRoot
+		cmd.Env = ws.env(map[string]string{"STUB_HEALTH_BODY": body, "BRINGUP_BODY_PATH": answerPath})
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("curl_tls_get_to_file: %v\n%s", err, output)
+		}
+		if got := strings.TrimSpace(string(output)); got != "200" {
+			t.Fatalf("curl_tls_get_to_file status %q, want 200", got)
+		}
+		got, err := os.ReadFile(answerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != body {
+			t.Fatalf("body after status removal %q, want %q", got, body)
 		}
 	})
 	t.Run("10_health_check_refuses_the_retired_names", func(t *testing.T) {

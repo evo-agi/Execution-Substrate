@@ -255,7 +255,9 @@ done
 `
 
 // serviceFakeCurl stands for the box's services as root's curl sees them. It
-// refuses to run unless -q comes first and logs the unit asked and the path.
+// refuses to run unless -q comes first, refuses -k, --insecure and
+// redirecting options by naming them and exiting 100, and logs the unit asked
+// and the path.
 // port-<port> names the unit that listens there. As on the box, ARS and EGS
 // each have a CA of their own: they take ES's certificate for them only, and
 // their certificates hold a name, not the address, so the request must be for
@@ -274,6 +276,14 @@ s=%q
 root=%q
 service=%q
 old_commit=%q
+for arg in "$@"; do
+  case "$arg" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $arg" >&2
+      exit 100
+      ;;
+  esac
+done
 if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >&2; exit 99; fi
 url="${@: -1}"
 wformat="" ca="" cert="" key="" connect="" prev=""

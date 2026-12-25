@@ -288,7 +288,8 @@ for sig in TERM HUP INT QUIT KILL; do
 done
 `
 
-// The fake curl refuses to run unless -q comes first, logs the URL, and
+// The fake curl refuses to run unless -q comes first, refuses -k, --insecure
+// and redirecting options by naming them and exiting 100, logs the URL, and
 // answers 503 with unhealthy in the state folder, with
 // unhealthy-after-es-start-1 between the first and the second start of es,
 // and for as many requests after the first start of es as slow-es-polls
@@ -303,6 +304,14 @@ done
 const rotationFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
+for arg in "$@"; do
+  case "$arg" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $arg" >&2
+      exit 100
+      ;;
+  esac
+done
 if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >&2; exit 99; fi
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"

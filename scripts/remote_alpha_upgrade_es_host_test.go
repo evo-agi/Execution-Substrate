@@ -229,6 +229,14 @@ esac
 const fakeCurl = `#!/usr/bin/env bash
 set -u
 s="$FAKE_STATE"
+for arg in "$@"; do
+  case "$arg" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $arg" >&2
+      exit 100
+      ;;
+  esac
+done
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
 nomad="127.0.0.1:${FAKE_NOMAD_PORT:-4646}"

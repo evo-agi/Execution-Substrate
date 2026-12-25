@@ -299,6 +299,14 @@ exit 1
 	// each ended by a unit separator (\037), the call by a record separator
 	// (\036). REMOTE_ALPHA_TEST_CONTRACT_FAILURE=true fails the contract probe.
 	writeExecutable(t, dir, "curl", `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $arg" >&2
+      exit 100
+      ;;
+  esac
+done
 url=""
 write_out=""
 previous=""

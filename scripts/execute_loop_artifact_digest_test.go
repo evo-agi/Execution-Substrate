@@ -43,6 +43,9 @@ url = None
 index = 0
 while index < len(args):
     arg = args[index]
+    if arg in ("-k", "--insecure", "-L", "--location", "--location-trusted"):
+        sys.stderr.write("stand-in curl refuses argument: " + arg + "\n")
+        raise SystemExit(100)
     if arg in ("--output", "--write-out", "-X", "--data", "--cacert", "--cert", "--key", "--resolve", "-H", "--connect-timeout", "--max-time"):
         value = args[index + 1]
         if arg == "--output":
@@ -72,7 +75,9 @@ while index < len(args):
 
 path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
+    call = {"method": method, "path": path, "body": body, "cert": cert, "key": key}
+    call.update({"connect_timeout": connect_timeout, "max_time": max_time, "fail_with_body": fail_with_body})
+    log.write(json.dumps(call) + "\n")
 
 def wait_for_release(marker_env, release_env):
     marker = os.environ.get(marker_env)
@@ -204,6 +209,7 @@ type stubCurlCall struct {
 	Key            string         `json:"key"`
 	ConnectTimeout string         `json:"connect_timeout"`
 	MaxTime        string         `json:"max_time"`
+	FailWithBody   bool           `json:"fail_with_body"`
 }
 
 type clientScriptRun struct {
