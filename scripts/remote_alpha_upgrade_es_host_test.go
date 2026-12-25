@@ -1782,14 +1782,238 @@ spec.loader.exec_module(m)
 			if len(dirs) != 1 {
 				t.Fatalf("want one backup directory, found %v", dirs)
 			}
-			want := "remote alpha ES upgrade refused: apply failed; result unchanged; summary " +
-				filepath.Join(dirs[0], "summary.json") + "\n"
-			if stderr.String() != want {
-				t.Fatalf("stderr %q, want %q", stderr.String(), want)
+			wantPrefix := "remote alpha ES upgrade refused: apply failed: "
+			wantSuffix := "; result unchanged; summary " + filepath.Join(dirs[0], "summary.json") + "\n"
+			if !strings.HasPrefix(stderr.String(), wantPrefix) || !strings.HasSuffix(stderr.String(), wantSuffix) ||
+				!strings.Contains(stderr.String(), tc.failure) || strings.Count(stderr.String(), "\n") != 1 {
+				t.Fatalf("stderr %q, want one line between %q and %q naming %q", stderr.String(), wantPrefix, wantSuffix, tc.failure)
 			}
 			_, summary := readSummary(t, h)
 			if summary["result"] != "unchanged" || !strings.Contains(fmt.Sprint(summary["failure"]), tc.failure) {
 				t.Fatalf("summary result %v, failure %v", summary["result"], summary["failure"])
+			}
+			assertRestored(t, before, h.snapshot())
+			if calls := h.calls("systemctl st"); len(calls) != 0 {
+				t.Fatalf("apply started or stopped a service before it failed: %v", calls)
+			}
+		})
+	}
+}
+
+const upgradeEarlyDriverPrelude = `import importlib.util, json, os, signal, sys, time
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+`
+
+// A backup that fails while it copies a file, or a signal that arrives while
+// it is made, leaves the host unchanged: one refusal line names the reason and
+// the partial backup folder, and summary.json records the result "unchanged".
+// When the summary cannot be written either, the line says that nothing on the
+// host was changed.
+func TestRemoteAlphaUpgradeESBackupFailureWritesUnchangedSummary(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{
+		"/etc/execution-substrate/es.json",
+		"/usr/local/lib/execution-substrate/bin/es",
+		"/usr/local/bin/es-runtime-support",
+		"/etc/nomad.d/nomad.hcl",
+	}
+	largest := 0
+	largestBytes := int64(0)
+	probe := newUpgradeHost(t, helper)
+	for index, rel := range paths {
+		st, err := os.Stat(probe.path(strings.TrimPrefix(rel, "/")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 || st.Size() > largestBytes {
+			largest = index
+			largestBytes = st.Size()
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		index        int
+		summaryFails bool
+		wantSummary  bool
+	}{
+		{"the first file", 0, false, true},
+		{"the largest file", largest, false, true},
+		{"the summary cannot be written", 0, true, false},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			before := h.snapshot()
+			copyName := fmt.Sprintf("%02d-%s", tc.index, filepath.Base(paths[tc.index]))
+			target := "/files/" + copyName
+			patch := fmt.Sprintf(`
+real_open = m.os.open
+in_backup = [False]
+real_backup = m.backup_host
+def mark_backup(backup_dir):
+    in_backup[0] = True
+    try:
+        return real_backup(backup_dir)
+    finally:
+        in_backup[0] = False
+m.backup_host = mark_backup
+def fail_open(path, *args, **kwargs):
+    if in_backup[0] and os.fsdecode(path).endswith(%q):
+        raise OSError(28, "No space left on device")
+    return real_open(path, *args, **kwargs)
+m.os.open = fail_open
+`, target)
+			if tc.summaryFails {
+				patch += `
+def fail_summary(path, report):
+    raise OSError(28, "No space left on device")
+m.write_summary = fail_summary
+`
+			}
+			driver := upgradeEarlyDriverPrelude + patch + "\nsys.exit(m.main(sys.argv[2:]))\n"
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", driver, repoPath(upgradeESPython),
+				"--host-root", h.root, "apply", "--payload", h.payload, "--commit", h.commit)
+			cmd.Dir = h.state
+			cmd.Env = h.environ()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("apply driver: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			dirs := backupDirs(t, h)
+			if len(dirs) != 1 {
+				t.Fatalf("want one backup directory, found %v", dirs)
+			}
+			partial := dirs[0]
+			line := stderr.String()
+			wantPrefix := "remote alpha ES upgrade refused: apply failed: "
+			wantMiddle := "; result unchanged; the backup folder " + partial + " is partial; "
+			if !strings.HasPrefix(line, wantPrefix) || !strings.Contains(line, "No space left on device") ||
+				!strings.Contains(line, wantMiddle) || strings.Count(line, "\n") != 1 {
+				t.Fatalf("stderr %q, want one line naming the reason and partial folder %s", line, partial)
+			}
+			if _, err := os.Stat(filepath.Join(partial, "files")); err != nil {
+				t.Fatalf("the partial backup folder holds no files folder: %v", err)
+			}
+			report := printedReport(t, "apply output", stdout.String())
+			if report["result"] != "unchanged" || report["backup_partial"] != true ||
+				!strings.Contains(fmt.Sprint(report["failure"]), "No space left on device") {
+				t.Fatalf("printed report %v", report)
+			}
+			if tc.wantSummary {
+				wantSuffix := "; summary " + filepath.Join(partial, "summary.json") + "\n"
+				if !strings.HasSuffix(line, wantSuffix) {
+					t.Fatalf("stderr %q, want suffix %q", line, wantSuffix)
+				}
+				_, summary := readSummary(t, h)
+				if summary["result"] != "unchanged" || summary["backup_partial"] != true ||
+					!strings.Contains(fmt.Sprint(summary["failure"]), "No space left on device") {
+					t.Fatalf("summary %v", summary)
+				}
+			} else {
+				if !strings.Contains(line, "summary.json could not be written") ||
+					!strings.HasSuffix(line, "; nothing on the host was changed\n") {
+					t.Fatalf("stderr %q, want the summary failure and that nothing was changed", line)
+				}
+				if _, err := os.Stat(filepath.Join(partial, "summary.json")); !os.IsNotExist(err) {
+					t.Fatalf("summary.json exists (%v), want none", err)
+				}
+			}
+			assertRestored(t, before, h.snapshot())
+			if calls := h.calls("systemctl st"); len(calls) != 0 {
+				t.Fatalf("apply started or stopped a service before it failed: %v", calls)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaUpgradeESSignalDuringBackupWritesUnchangedSummary(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGHUP", syscall.SIGHUP},
+		{"SIGINT", syscall.SIGINT},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			before := h.snapshot()
+			marker := filepath.Join(h.state, "backup-started")
+			driver := upgradeEarlyDriverPrelude + fmt.Sprintf(`
+marker = %q
+real_open = m.os.open
+in_backup = [False]
+real_backup = m.backup_host
+def mark_backup(backup_dir):
+    in_backup[0] = True
+    try:
+        return real_backup(backup_dir)
+    finally:
+        in_backup[0] = False
+m.backup_host = mark_backup
+def wait_open(path, *args, **kwargs):
+    if in_backup[0] and os.fsdecode(path).endswith("/files/00-es.json"):
+        fd = real_open(path, *args, **kwargs)
+        with open(marker, "w") as handle:
+            handle.write("ready\n")
+        while True:
+            time.sleep(1)
+        return fd
+    return real_open(path, *args, **kwargs)
+m.os.open = wait_open
+`, marker) + "\nsys.exit(m.main(sys.argv[2:]))\n"
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", driver, repoPath(upgradeESPython),
+				"--host-root", h.root, "apply", "--payload", h.payload, "--commit", h.commit)
+			cmd.Dir = h.state
+			cmd.Env = h.environ()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			esRulesWaitForFile(t, cmd, marker, &stdout, &stderr)
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.Wait()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("apply driver: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			dirs := backupDirs(t, h)
+			if len(dirs) != 1 {
+				t.Fatalf("want one backup directory, found %v", dirs)
+			}
+			partial := dirs[0]
+			line := stderr.String()
+			reason := fmt.Sprintf("Interrupted('signal %d')", int(tc.sig))
+			wantPrefix := "remote alpha ES upgrade refused: apply failed: " + reason +
+				"; result unchanged; the backup folder " + partial + " is partial; summary " +
+				filepath.Join(partial, "summary.json") + "\n"
+			if line != wantPrefix {
+				t.Fatalf("stderr %q, want %q", line, wantPrefix)
+			}
+			_, summary := readSummary(t, h)
+			if summary["result"] != "unchanged" || summary["backup_partial"] != true ||
+				!strings.Contains(fmt.Sprint(summary["failure"]), reason) {
+				t.Fatalf("summary %v", summary)
 			}
 			assertRestored(t, before, h.snapshot())
 			if calls := h.calls("systemctl st"); len(calls) != 0 {

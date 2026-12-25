@@ -1939,6 +1939,44 @@ func TestRemoteAlphaESBinaryDeploymentStageFailedRunNamesTheResultAndReport(t *t
 	}
 }
 
+// A failed interactive apply prints its result and report line before the
+// visible clean-up on the host: a clean-up whose connection drops is still
+// said, and the run keeps exit status 1 without losing the result line.
+func TestRemoteAlphaESBinaryDeploymentStageApplyFailureKeepsResultLineWhenCleanupFails(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	env := h.env(
+		"FAKE_REMOTE_APPLY_EXIT=1",
+		"FAKE_SSH_FAIL_ON_SCRIPT=The interactive batch removes the root-owned staging folder itself",
+	)
+	shellBody := cleanupRecordStageShellBody("", " --apply", "result-before-cleanup", " --interactive-sudo", outputDir)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	resultLine := "remote alpha ES binary deployment: apply result is blocker; report: " +
+		filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
+	stderrText := string(stderr)
+	resultAt := strings.Index(stderrText, resultLine)
+	cleanupAt := strings.Index(stderrText, "simulated ssh failure: connection closed")
+	if resultAt < 0 || cleanupAt < 0 || resultAt > cleanupAt {
+		t.Fatalf("stderr does not print the result before the failed cleanup:\n%s", stderrText)
+	}
+	if !strings.Contains(stderrText, cleanupRecordCouldNotRunPrefix+"ds@m75q-test: ") {
+		t.Fatalf("the failed cleanup was not said:\n%s", stderrText)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["wrapper_tooling_error"] != true {
+		t.Fatalf("the failed cleanup did not set wrapper_tooling_error: %v", record)
+	}
+}
+
 // A noninteractive run that sudo refuses to start records the refused sudo
 // as a refused password, not a helper that ran, and says the refusal once.
 func TestRemoteAlphaESBinaryDeploymentStageNoninteractiveSudoRefusalIsRecorded(t *testing.T) {

@@ -6816,7 +6816,9 @@ The required operator flow for this binary-deployment surface is:
    When the check report is a blocker, or a fetched apply summary ends with
    the apply's exit status not `0`, the wrapper prints one stderr line with
    the result and the report's path; the report and the helper staging record
-   stay in the output folder.
+   stay in the output folder. That line comes before any visible clean-up of
+   the run, so a clean-up that cannot run does not keep it from being printed;
+   the exit status stays `1` for a failed apply.
    `systemctl restart` returns before ES listens, so after the restart apply
    probes `/health` once a second until ES answers it as ready: HTTP 200
    with `"status": "healthy"` and `"ready": true`, the rule ES applies to a
@@ -8734,7 +8736,15 @@ binary deployment ("Remote ES Binary Deployment Surface").
 
 Every command runs in a process group of its own. When a command times out
 or a signal interrupts it, its whole group is ended and drained before
-anything else happens, so no child of it keeps changing the host. If any step
+anything else happens, so no child of it keeps changing the host. Making the
+backup is before that point: if it fails, or `apply` gets `SIGTERM`, `SIGHUP`
+or `SIGINT` while it makes it, nothing on the host has changed. `apply` prints
+its report and writes `summary.json` with the result `unchanged` and the
+reason into the partial backup folder, and exits 1 with one line that names
+the reason, the partial backup folder and the summary; when that summary
+cannot be written, the line says that nothing on the host was changed. A
+failure after the backup and before ES stops ends the same way, with
+`unchanged`. If any step
 after the backup fails, or `apply` gets `SIGTERM`, `SIGHUP` or `SIGINT`, it
 ignores further signals and rolls back: it verifies the whole backup (every
 copy's SHA-256, and that `created.json` names only `/etc/nomad.d/tls`)
@@ -9750,12 +9760,16 @@ its size limit in the backup folder under the file's name with
 `.replaced-apply` before its extension (`ars.replaced-apply.json` for
 `ars.json`, `ars.replaced-apply` for the binary), names each such file and its
 copy under `replaced_files_kept` in the report and on standard error, and puts
-the backup back all the same. A file that is gone, or that cannot be read as
-a regular file within that limit, is named under `replaced_files_kept` with
-`copy` null and `problem` (`"it was gone"` for a deleted file, or the
-refusal's text) and on standard error without a copy, and the rollback goes
-on without a copy of it. A copy that cannot be written ends the rollback as
-`rollback_failed` with the changed file left in place.
+the backup back all the same. A file that still holds what the backup holds,
+or that is absent where the backup had no file (as when apply's write failed
+before it changed the file), is not a change by somebody else: the rollback
+puts the backup back without a copy and without naming it. A file that is
+gone, or that cannot be read as a regular file within that limit, is named
+under `replaced_files_kept` with `copy` null and `problem` (`"it was gone"`
+for a deleted file, or the refusal's text) and on standard error without a
+copy, and the rollback goes on without a copy of it. A copy that cannot be
+written ends the rollback as `rollback_failed` with the changed file left in
+place.
 
 The rollback removes the upgrade's temporary files. Before it changes the
 first file it writes each copy it will put back to a new file next to the file
@@ -9846,7 +9860,8 @@ read why one stays down in its journal. After `upgraded` and `rolled_back` the
 last lines name each service that asks the upgraded one and is not ready, or
 whose answer cannot be read. The report has the failure and each step's
 outcome. It is printed before `summary.json` is written, and a summary that
-cannot be written is said on its own line.
+cannot be written is said on its own line. One that ran before and is not
+active now is named so, with its state.
 
 A `SIGKILL`, a crash or a power loss can stop `apply` where nothing can
 roll back. `check` and `apply` then name the unfinished upgrade, its backup
@@ -9883,12 +9898,18 @@ its start, the binding that the user identity helper's `allow` writes. So it
 refuses the backup of an earlier upgrade, and a backup whose `apply` changed a
 file that was changed again since, or AGS's after any change of `ags.json`: by
 the user identity helper's `allow` or `revoke`, by the signing key rotation,
-or by hand. When that backup's upgrade or rollback did not finish, the refusal
-and `check` say how to go on: note what changed in the file, put the backup's
-copy back by hand, roll back again, and then make that change again.
-`rollback` refuses while another backup folder of the same service is
-unfinished, and names that folder as the one to roll back first; nothing is
-changed by such a refusal. It refuses a backup whose last result is
+or by hand. When a later finished backup of the same service recorded one of
+those files as changed, the refusal names that later backup and the
+`rollback --service <service> --backup-dir <dir>` command that rolls it back
+first; the steps for a change by hand stay for the other case, and when both
+hold the later backup comes first. When that backup's upgrade or rollback did
+not finish, the refusal and `check` say how to go on: note what changed in the
+file, put the backup's copy back by hand, roll back again, and then make that
+change again. `rollback` refuses while a later backup folder of the same
+service is unfinished, and names that folder as the one to roll back first; a
+rollback of the later of two unfinished backups is not refused because of the
+earlier one; nothing is changed by such a refusal. It refuses a backup whose
+last result is
 `rolled_back`, `rolled_back_unhealthy`
 or `rolled_back_reboot`. It refuses to roll any of the three back while ARS's
 record or a marker names a failed sync, while ARS's run mark is there and its

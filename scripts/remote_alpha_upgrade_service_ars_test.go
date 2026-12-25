@@ -875,7 +875,7 @@ func TestARSUpgradeSaysWhenADependentThatRanBeforeDoesNotRunNow(t *testing.T) {
 	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	const (
 		notReady = "ES is not ready. It was not ready before either, so this run did not wait for it\n"
-		wasDown  = "ES ran before and does not run now\n"
+		wasDown  = "ES ran before and does not run now (failed)\n"
 	)
 	for _, tc := range []struct {
 		name    string
@@ -892,6 +892,11 @@ func TestARSUpgradeSaysWhenADependentThatRanBeforeDoesNotRunNow(t *testing.T) {
 				h.mark("unhealthy-es", "")
 				h.mark("down-es-at-restart-1", "failed")
 			}, nil, true, false, wasDown},
+		{"ran before and is still activating",
+			func(h *agsHost) {
+				h.mark("unhealthy-es", "")
+				h.mark("down-es-at-restart-1", "activating")
+			}, nil, true, false, "ES ran before and does not run now (activating)\n"},
 		{"did not run before and runs now, not ready",
 			func(h *agsHost) { h.mark("inactive-es", "") },
 			func(h *agsHost) {

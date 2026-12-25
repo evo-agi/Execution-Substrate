@@ -1242,7 +1242,7 @@ def ready_dependents(seen):
 def say_what_was_down(seen, before):
     """After a run that succeeded: name each dependent that is not ready, or
     of which that cannot be read. The run did not require it. One whose unit
-    ran before and does not run now is named so."""
+    ran before and is not active now is named so, with its state."""
     ran = running_dependents(before.get("dependents", {}))
     for name, state in seen.get("dependents", {}).items():
         if state["ready"]:
@@ -1251,8 +1251,8 @@ def say_what_was_down(seen, before):
         if problem:
             say(problem, sys.stderr)
             continue
-        if name in ran and is_down(state):
-            say(f"{LABELS[name]} ran before and does not run now", sys.stderr)
+        if name in ran and state["unit"] != "active":
+            say(f"{LABELS[name]} ran before and does not run now ({state['unit']})", sys.stderr)
         else:
             say(f"{LABELS[name]} is not ready. It was not ready before either, so this run did not wait for it",
                 sys.stderr)
@@ -2374,13 +2374,14 @@ def changed_entries(entries):
     return [(entry, copy) for entry, copy in entries if entry["sha256"] != entry["new_sha256"]]
 
 
-def stale_problems(entries):
-    """Files that changed since the apply that made the backup: a rollback
-    restores a backup only over the files that apply wrote, or over its own
-    copies. So no rollback puts back a config that another tool changed
-    since: the user identity helper's allow, for one, which a rollback would
-    otherwise undo while the user CA it installed stays trusted. A file apply
-    left alone may change, but not a config the older build may then refuse."""
+def stale_entries(entries):
+    """[(entry, why)] for the files that changed since the apply that made
+    the backup: a rollback restores a backup only over the files that apply
+    wrote, or over its own copies. So no rollback puts back a config that
+    another tool changed since: the user identity helper's allow, for one,
+    which a rollback would otherwise undo while the user CA it installed
+    stays trusted. A file apply left alone may change, but not a config the
+    older build may then refuse."""
     judged = [entry for entry, _ in changed_entries(entries)]
     if SERVICE.older_can_refuse_config:
         judged = [entry for entry, _ in entries if entry in judged or entry["path"] == SERVICE.config]
@@ -2389,11 +2390,50 @@ def stale_problems(entries):
         try:
             now = digest_of(host_bytes(entry["path"]))
         except Refusal as exc:
-            problems.append(str(exc))
+            problems.append((entry, str(exc)))
             continue
         if now not in (entry["sha256"], entry["new_sha256"]):
-            problems.append(f"{entry['path']} is neither what this backup's apply wrote nor what it replaced")
+            problems.append((entry, f"{entry['path']} is neither what this backup's apply wrote nor what it replaced"))
     return problems
+
+
+def stale_problems(entries):
+    return [problem for _, problem in stale_entries(entries)]
+
+
+def later_changed_backup(name, paths, current_path=None):
+    """The latest finished backup later than name whose apply changed one of
+    paths, or None."""
+    wanted = set(paths)
+    current = backup_order(name, current_path)
+    later = None
+    for other_name, other_path in backup_entries():
+        order = backup_order(other_name, other_path)
+        if order <= current:
+            continue
+        shown = os.path.join(SERVICE.backup_root, other_name)
+        try:
+            result, unfinished = last_outcome(other_path, shown)
+            if result is None or unfinished or result in ("rolled_back", "rolled_back_unhealthy", "rolled_back_reboot"):
+                continue
+            other_entries, _ = read_backup(other_path)
+        except (Refusal, OSError):
+            continue
+        changed = {entry["path"] for entry, _ in changed_entries(other_entries)}
+        if not (changed & wanted):
+            continue
+        if later is None or order > later[0]:
+            later = (order, other_name, other_path)
+    return None if later is None else (later[1], later[2])
+
+
+def later_backup_guidance(name, paths, current_path=None):
+    later = later_changed_backup(name, paths, current_path)
+    if later is None:
+        return None
+    shown = os.path.join(SERVICE.backup_root, later[0])
+    return (f"a later backup of this service recorded one of these files as changed, so roll it back first: "
+            f"{shown}; `rollback --service {SERVICE.name} --backup-dir {shown}`")
 
 
 def backup_entries():
@@ -2427,13 +2467,36 @@ def last_outcome(path, shown):
     return (latest or {}).get("result"), unfinished
 
 
-def unfinished_problems(skip=None):
+def backup_order(name, path=None):
+    """The name a backup folder sorts by: its UTC time and commit, without
+    the .incomplete- prefix of a backup still being made. A later backup
+    made in the same second is ordered by when its manifest or folder was
+    written."""
+    base = name.removeprefix(INCOMPLETE_PREFIX)
+    stamp = base.partition("-")[0]
+    if path is None:
+        path = host(os.path.join(SERVICE.backup_root, name))
+    try:
+        modified = os.lstat(os.path.join(path, BACKUP_MANIFEST)).st_mtime_ns
+    except OSError:
+        try:
+            modified = os.lstat(path).st_mtime_ns
+        except OSError:
+            modified = 0
+    return stamp, modified, base
+
+
+def unfinished_problems(skip=None, later_than=None):
     """An apply or rollback that a SIGKILL, a crash or a lost record left
     without an end, or a rollback that could not put everything back. skip
-    names the backup folder a rollback was given, which it may finish."""
+    names the backup folder a rollback was given, which it may finish;
+    later_than names it too, so only backups later than that one are
+    named: a rollback puts newer files back before older ones."""
     problems = []
     for name, path in backup_entries():
         if name == skip:
+            continue
+        if later_than is not None and backup_order(name, path) <= backup_order(later_than):
             continue
         shown = os.path.join(SERVICE.backup_root, name)
         if name.startswith(INCOMPLETE_PREFIX):
@@ -2459,9 +2522,9 @@ def unfinished_problems(skip=None):
 
 
 def refuse_unfinished_others(name):
-    """Refuse a rollback of backup folder name while any other backup folder
+    """Refuse a rollback of backup folder name while a later backup folder
     of this service is unfinished: that one is rolled back first."""
-    others = unfinished_problems(name)
+    others = unfinished_problems(name, later_than=name)
     if others:
         raise Refusal("another backup of this service is unfinished, so roll it back first: " + "; ".join(others) +
                       "; nothing was changed")
@@ -2480,12 +2543,16 @@ def rollback_advice(path, shown, does, or_settle=False):
     offer a rollback that refuses that backup."""
     settle = f"once the host is settled by hand, move {shown} out of {SERVICE.backup_root}"
     try:
-        stale = stale_problems(read_backup(path)[0])
+        stale = stale_entries(read_backup(path)[0])
     except Refusal as exc:
         return f"a rollback cannot read that backup ({exc}); {settle}"
     rollback = f"`rollback --service {SERVICE.name} --backup-dir {shown}` {does}" + (f", or, {settle}" if or_settle else "")
     if stale:
-        return f"{'; '.join(stale)}, so a rollback refuses it: {by_hand(shown)}; {rollback}"
+        guidance = later_backup_guidance(os.path.basename(os.path.normpath(path)),
+                                         [entry["path"] for entry, _ in stale], path)
+        if guidance:
+            return f"{'; '.join(problem for _, problem in stale)}, so a rollback refuses it: {guidance}; {rollback}"
+        return f"{'; '.join(problem for _, problem in stale)}, so a rollback refuses it: {by_hand(shown)}; {rollback}"
     return rollback
 
 
@@ -2741,11 +2808,12 @@ def replaced_copy_name(path):
     return f"{stem}.replaced-apply{extension}"
 
 
-def keep_changed_file(report, entry, expected, backup_dir, note):
+def keep_changed_file(report, entry, expected, backed_up, backup_dir, note):
     """Before apply's own rollback puts back the file entry names, keep in
-    backup_dir a copy of what the path holds now when it differs from
-    expected, or name in report and note a file that is gone or cannot be
-    read. Returns whether a copy was kept."""
+    backup_dir a copy of what the path holds now when it differs from what
+    apply wrote and from what the backup holds (None where it had no file),
+    or name in report and note a file that is gone or cannot be read.
+    Returns whether a copy was kept."""
     path = entry["path"]
 
     def unkept(problem):
@@ -2758,6 +2826,8 @@ def keep_changed_file(report, entry, expected, backup_dir, note):
         try:
             os.lstat(host(path))
         except FileNotFoundError:
+            if backed_up is None:
+                return False
             report.setdefault("replaced_files_kept", []).append(
                 {"path": path, "copy": None, "problem": "it was gone"})
             note(f"{path} was gone when the rollback put it back")
@@ -2766,7 +2836,7 @@ def keep_changed_file(report, entry, expected, backup_dir, note):
     except (Refusal, OSError) as exc:
         unkept(str(exc))
         return False
-    if data == expected:
+    if data == expected or data == backed_up:
         return False
     kept = os.path.join(backup_dir, replaced_copy_name(path))
     try:
@@ -3115,7 +3185,7 @@ def cmd_apply(args):
         report["failure"] = str(failure)
 
         def keep_changed(entry):
-            keep_changed_file(report, entry, new_data[entry["path"]], backup_dir, log)
+            keep_changed_file(report, entry, new_data[entry["path"]], state["data"][entry["path"]], backup_dir, log)
 
         try:
             entries = [(dict(state["files"][path], new_sha256=sha256_hex(new_data[path])), state["data"][path])
@@ -3164,9 +3234,13 @@ def cmd_rollback(args):
         return
     lock_root()
     entries, ready = read_backup(backup_dir)
-    problems = stale_problems(entries)
+    stale = stale_entries(entries)
+    problems = [problem for _, problem in stale]
     entries = changed_entries(entries)
     if problems:
+        guidance = later_backup_guidance(name, [entry["path"] for entry, _ in stale], backup_dir)
+        if guidance:
+            raise Refusal("; ".join(problems) + "; " + guidance)
         result, unfinished = last_outcome(backup_dir, backup_dir)
         if not os.path.lexists(os.path.join(backup_dir, SUMMARY)) and \
                 not os.path.lexists(os.path.join(backup_dir, ROLLBACK_RECORD)):

@@ -541,6 +541,75 @@ exec "$0.real" "$@"
 	})
 }
 
+// When apply's write fails, the file still holds what the backup holds (or is
+// absent where the backup had no file), so apply's own rollback puts the
+// backup back without a word about somebody else's change, even when the
+// backup folder takes no more data.
+func TestServiceUpgradeApplyRollbackIgnoresAFailedWrite(t *testing.T) {
+	t.Parallel()
+	agsChecker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
+	arsChecker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
+	for _, tc := range []struct {
+		name    string
+		service string
+		checker string
+		failAt  string
+		blocked string
+	}{
+		{"AGS program", "ags", agsChecker, "temp-written:ags", "ags.replaced-apply"},
+		{"AGS config", "ags", agsChecker, "temp-written:ags.json", "ags.replaced-apply.json"},
+		{"ARS program", "ars", arsChecker, "temp-written:ars", "ars.replaced-apply"},
+		{"ARS config", "ars", arsChecker, "temp-written:ars.json", "ars.replaced-apply.json"},
+		{"ARS drop-in that was not there", "ars", arsChecker, "temp-written:20-runtime-directory.conf",
+			"20-runtime-directory.replaced-apply.conf"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHostOf(t, tc.service, tc.checker)
+			oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
+			h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT="+tc.failAt)
+			resume := h.pausedRun("backup-copied", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+			incomplete, err := filepath.Glob(filepath.Join(h.path(h.backupRoot()), ".incomplete-*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(incomplete) != 1 {
+				t.Fatalf("incomplete backups %v, want one", incomplete)
+			}
+			blocker := filepath.Join(incomplete[0], tc.blocked)
+			if err := os.Mkdir(blocker, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(blocker, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			out, code := resume()
+			if code != 1 {
+				t.Fatalf("apply: exit %d\n%s", code, out)
+			}
+			summary := h.record(h.onlyBackup(), "summary.json")
+			if summary["result"] != "rolled_back" || !strings.Contains(fmt.Sprint(summary["failure"]), "No space left on device") {
+				t.Fatalf("apply: result %v failure %v\n%s", summary["result"], summary["failure"], out)
+			}
+			if kept, ok := summary["replaced_files_kept"]; ok {
+				t.Fatalf("the report names kept files %v, want none", kept)
+			}
+			for _, phrase := range []string{"changed after apply wrote it", "was gone when the rollback put it back"} {
+				if strings.Contains(out, phrase) {
+					t.Fatalf("apply said %q after a failed write:\n%s", phrase, out)
+				}
+			}
+			if !bytes.Equal(h.read(h.config()), oldConfig) || !bytes.Equal(h.read(h.binary()), oldBinary) {
+				t.Fatalf("the files are not back")
+			}
+			if tc.service == "ars" && h.there(arsUpgradeDropIn) {
+				t.Fatalf("the drop-in that was not there is still there")
+			}
+		})
+	}
+}
+
 // A file that cannot be put back stops the ones after it, and ARS is restarted
 // only with both the binary and ars.json back.
 func TestARSUpgradeRollbackStopsAtAFileThatDoesNotGoBack(t *testing.T) {
@@ -955,6 +1024,163 @@ func TestServiceUpgradeRollbackAdviceKeepsALaterChange(t *testing.T) {
 	requireSameTree(t, "a refused rollback", before, h.tree())
 }
 
+// Rolling back an earlier upgrade after a later one finished names the later
+// backup and tells the operator to roll it back first, also when a file was
+// changed by hand too: the later backup comes first.
+func TestServiceUpgradeRollbackNamesALaterFinishedBackup(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
+	laterUpgrade := func(t *testing.T, h *agsHost) string {
+		t.Helper()
+		older := h.onlyBackup()
+		later := stampedBinary("ags", "go1.26.12", arsLaterCommit, "false")
+		h.writePayload(map[string][]byte{
+			"ags":            later,
+			"agsconfigcheck": h.payloadBytes("agsconfigcheck"),
+		}, map[string]any{"commit": arsLaterCommit})
+		report, stderr, code := h.run("apply", "--payload", h.payload, "--commit", arsLaterCommit)
+		if code != 0 || h.report(report, stderr, code)["result"] != "upgraded" {
+			t.Fatalf("second apply: exit %d\nstdout %s\nstderr %s", code, report, stderr)
+		}
+		dirs := h.backupDirs()
+		if len(dirs) != 2 {
+			t.Fatalf("backup folders %v, want two", dirs)
+		}
+		for _, dir := range dirs {
+			if dir != older {
+				return dir
+			}
+		}
+		t.Fatalf("backup folders %v have no other than %s", dirs, older)
+		return ""
+	}
+	guidance := func(shown string) string {
+		return "a later backup of this service recorded one of these files as changed, so roll it back first: " +
+			shown + "; `rollback --service ags --backup-dir " + shown + "`"
+	}
+	t.Run("the later backup first", func(t *testing.T) {
+		t.Parallel()
+		h := newAGSHost(t, checker)
+		oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
+		h.upgrade()
+		older := h.onlyBackup()
+		firstConfig, firstBinary := h.read(h.config()), h.read(h.binary())
+		laterDir := laterUpgrade(t, h)
+		olderStamp := strings.SplitN(filepath.Base(older), "-", 2)[0]
+		laterSuffix := strings.SplitN(filepath.Base(laterDir), "-", 2)[1]
+		renamed := filepath.Join(filepath.Dir(laterDir), olderStamp+"-"+laterSuffix)
+		if renamed != laterDir {
+			if err := os.Rename(laterDir, renamed); err != nil {
+				t.Fatal(err)
+			}
+			laterDir = renamed
+		}
+		now := time.Now()
+		if err := os.Chtimes(filepath.Join(older, "manifest.json"), now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(laterDir, "manifest.json"), now, now); err != nil {
+			t.Fatal(err)
+		}
+		shown := strings.TrimPrefix(laterDir, h.root)
+		before := h.tree()
+		_, stderr, code := h.rollback(older)
+		if code != 1 || !strings.Contains(stderr, " refused: ") || !strings.Contains(stderr, guidance(shown)) {
+			t.Fatalf("rollback of the older backup: exit %d\n%s", code, stderr)
+		}
+		requireSameTree(t, "a refused rollback", before, h.tree())
+		report, stderr, code := h.rollback(laterDir)
+		if code != 0 || report["result"] != "rolled_back" {
+			t.Fatalf("rollback of the later backup: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		if !bytes.Equal(h.read(h.config()), firstConfig) || !bytes.Equal(h.read(h.binary()), firstBinary) {
+			t.Fatalf("the later backup's rollback did not put the first upgrade's files back")
+		}
+		report, stderr, code = h.rollback(older)
+		if code != 0 || report["result"] != "rolled_back" {
+			t.Fatalf("rollback of the older backup after the later one: exit %d result %v\n%s",
+				code, report["result"], stderr)
+		}
+		if !bytes.Equal(h.read(h.config()), oldConfig) || !bytes.Equal(h.read(h.binary()), oldBinary) {
+			t.Fatalf("the older backup's files are not back")
+		}
+	})
+	t.Run("a hand change too puts the later backup first", func(t *testing.T) {
+		t.Parallel()
+		h := newAGSHost(t, checker)
+		h.upgrade()
+		older := h.onlyBackup()
+		laterDir := laterUpgrade(t, h)
+		shown := strings.TrimPrefix(laterDir, h.root)
+		h.write(h.config(), append(h.read(h.config()), '\n'), 0o640)
+		before := h.tree()
+		_, stderr, code := h.rollback(older)
+		if code != 1 || !strings.Contains(stderr, guidance(shown)) {
+			t.Fatalf("rollback of the older backup: exit %d\n%s", code, stderr)
+		}
+		if strings.Contains(stderr, "note what changed in each such file") {
+			t.Fatalf("the refusal gave the steps for a change by hand before the later backup:\n%s", stderr)
+		}
+		requireSameTree(t, "a refused rollback", before, h.tree())
+	})
+	t.Run("a later backup that did not change the hand-changed file", func(t *testing.T) {
+		t.Parallel()
+		h := newAGSHost(t, checker)
+		h.upgrade()
+		older := h.onlyBackup()
+		laterDir := laterUpgrade(t, h)
+		shownLater := strings.TrimPrefix(laterDir, h.root)
+		h.write(h.binary(), boxAGSBuild, 0o755)
+		h.write(h.config(), append(h.read(h.config()), '\n'), 0o640)
+		_, stderr, code := h.rollback(older)
+		if code != 1 || !strings.Contains(stderr, "note what changed in each such file") {
+			t.Fatalf("rollback of the older backup: exit %d\n%s", code, stderr)
+		}
+		if strings.Contains(stderr, guidance(shownLater)) {
+			t.Fatalf("the refusal named a later backup that changed none of the stale files:\n%s", stderr)
+		}
+	})
+	t.Run("check names the later backup first too", func(t *testing.T) {
+		t.Parallel()
+		h := newAGSHost(t, checker)
+		h.upgrade()
+		older := h.onlyBackup()
+		laterDir := laterUpgrade(t, h)
+		shown := strings.TrimPrefix(laterDir, h.root)
+		if err := os.Remove(filepath.Join(older, "summary.json")); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := h.run("check", "--payload", h.payload, "--commit", arsLaterCommit)
+		if code != 1 {
+			t.Fatalf("check: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+		}
+		problems := strings.Join(problemsOf(h.report(stdout, stderr, code)), "\n")
+		if !strings.Contains(problems, guidance(shown)) {
+			t.Fatalf("check problems do not name the later backup first:\n%s", problems)
+		}
+	})
+	t.Run("a later backup that was rolled back", func(t *testing.T) {
+		t.Parallel()
+		h := newAGSHost(t, checker)
+		h.upgrade()
+		older := h.onlyBackup()
+		laterDir := laterUpgrade(t, h)
+		shown := strings.TrimPrefix(laterDir, h.root)
+		report, stderr, code := h.rollback(laterDir)
+		if code != 0 || report["result"] != "rolled_back" {
+			t.Fatalf("rollback of the later backup: exit %d result %v\n%s", code, report["result"], stderr)
+		}
+		h.write(h.binary(), []byte("a binary put there by hand\n"), 0o755)
+		_, stderr, code = h.rollback(older)
+		if code != 1 || !strings.Contains(stderr, "note what changed in each such file") {
+			t.Fatalf("rollback of the older backup: exit %d\n%s", code, stderr)
+		}
+		if strings.Contains(stderr, guidance(shown)) {
+			t.Fatalf("the refusal named a later backup that was rolled back:\n%s", stderr)
+		}
+	})
+}
+
 // A rollback refuses an older backup while another backup of the same service
 // is unfinished, names that backup as the one to roll back first, and changes
 // nothing; rolling that one back first lets the older one go back.
@@ -1039,6 +1265,15 @@ func TestServiceUpgradeRollbackRefusesWhileAnotherBackupIsUnfinished(t *testing.
 					incompleteCode, incompleteReport, incompleteStderr, incompleteWant)
 			}
 			requireSameTree(t, "a refused incomplete rollback", incompleteBefore, h.tree())
+			for _, dir := range []string{secondIncomplete, firstIncomplete} {
+				report, stderr, code := h.rollback(dir)
+				if code != 0 || report["result"] != "removed_incomplete_backup" {
+					t.Fatalf("rollback of %s: exit %d result %v\n%s", dir, code, report["result"], stderr)
+				}
+				if _, statErr := os.Stat(dir); !os.IsNotExist(statErr) {
+					t.Fatalf("%s is still there after its rollback: %v", dir, statErr)
+				}
+			}
 		})
 	}
 }

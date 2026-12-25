@@ -3002,7 +3002,6 @@ done' \
     return 1
   }
   REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
-  remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" != "0" ]]; then
     local apply_result apply_summary_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"
     apply_result="$(
@@ -3018,8 +3017,10 @@ done' \
     fi
     printf 'remote alpha ES binary deployment: apply result is %s; report: %s\n' \
       "${apply_result:-unknown}" "${apply_summary_path}" >&2
+    remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || true
     return 1
   fi
+  remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1
 }
 
 remote_alpha_deploy_es_binaries_main() {

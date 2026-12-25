@@ -2112,31 +2112,47 @@ def cmd_apply(args):
         say(json.dumps(report, indent=2, sort_keys=True))
         return
     prov = load_payload(args.payload, args.commit)
-    backup_dir = os.path.join(backup_root_ready(),
-                              time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + args.commit[:12])
-    backup_host(backup_dir)
-    report["backup_dir"] = backup_dir
-    summary_path = os.path.join(backup_dir, "summary.json")
-    log("backup written to " + backup_dir)
-    try:
-        stage_dir = stage_payload(args.payload, prov, os.path.join(backup_dir, "payload"))
-        data, _ = read_regular_file(host(ES_CONFIG))
-        config = json.loads(data)
-    except Exception as exc:  # noqa: BLE001 - every failure before es stops leaves the host unchanged
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, raise_interrupted)
+    backup_dir = None
+    summary_path = None
+    backed_up = False
+    forward_started = False
+    failure = None
+
+    def unchanged_refusal(exc):
         report["result"] = "unchanged"
         report["failure"] = repr(exc)
-        where, _ = report_and_record(report, summary_path)
-        raise Refusal(f"apply failed; result {report['result']}; {where}") from None
+        partial = ""
+        if backup_dir is not None and not backed_up:
+            report["backup_partial"] = True
+            partial = f"; the backup folder {backup_dir} is partial"
+        if summary_path is not None:
+            where, recorded = report_and_record(report, summary_path)
+        else:
+            say(json.dumps(report, indent=2, sort_keys=True))
+            where, recorded = "summary.json could not be written (no backup folder)", False
+        unchanged = "" if recorded else "; nothing on the host was changed"
+        return Refusal(f"apply failed: {exc!r}; result {report['result']}{partial}; {where}{unchanged}")
 
-    # From here on, any failure or interruption puts the backup back. The
+    # From here on, any failure or interruption puts the backup back. Making
+    # the backup is before that: its failure leaves the host unchanged. The
     # handler raises once at most (it sets every signal aside first), and the
     # outer try catches the one case the inner except cannot: that first
     # signal landing while another failure is being caught.
-    failure = None
-    for signum in INTERRUPT_SIGNALS:
-        signal.signal(signum, raise_interrupted)
     try:
         try:
+            backup_dir = os.path.join(backup_root_ready(),
+                                      time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + args.commit[:12])
+            report["backup_dir"] = backup_dir
+            summary_path = os.path.join(backup_dir, "summary.json")
+            backup_host(backup_dir)
+            backed_up = True
+            log("backup written to " + backup_dir)
+            stage_dir = stage_payload(args.payload, prov, os.path.join(backup_dir, "payload"))
+            data, _ = read_regular_file(host(ES_CONFIG))
+            config = json.loads(data)
+            forward_started = True
             stop_service("es")
             log("es stopped")
             pin = apply_nomad_tls(log)
@@ -2148,9 +2164,13 @@ def cmd_apply(args):
             report["result"] = "applied"
             ignore_interrupts()
         except BaseException as exc:  # noqa: BLE001 - every failure after the backup rolls back
-            failure = exc
             ignore_interrupts()
+            if not forward_started:
+                raise unchanged_refusal(exc) from None
+            failure = exc
     except Interrupted as exc:
+        if not forward_started:
+            raise unchanged_refusal(exc) from None
         failure = failure if failure is not None else exc
     if failure is not None:
         log(f"apply failed: {failure!r}; rolling back")

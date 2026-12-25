@@ -1457,7 +1457,7 @@ os.chmod(full, 0o640)
 def run():
     report = {}
     notes = []
-    kept = upgrade.keep_changed_file(report, {"path": path}, b"apply", os.path.dirname(full), notes.append)
+    kept = upgrade.keep_changed_file(report, {"path": path}, b"apply", None, os.path.dirname(full), notes.append)
     return {"kept": kept, "report": report, "notes": notes}
 
 def with_lstat_error():
