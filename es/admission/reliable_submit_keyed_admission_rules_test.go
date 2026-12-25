@@ -6,7 +6,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -32,6 +31,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 func TestOperationalPolicyCopyAndEqualityRefuseUnnameableSets(t *testing.T) {
@@ -2605,8 +2605,7 @@ func keyedAdmissionRuleResignEvidence(t *testing.T, f *operationalFixture, recor
 	if err != nil {
 		t.Fatal(err)
 	}
-	record.Seal = evidence.NewSeal(canonical, verifier.KeyID, verifier.Algorithm,
-		base64.StdEncoding.EncodeToString(ed25519.Sign(ed25519.PrivateKey(f.signerPrivateKey), canonical)))
+	record.Seal = evidencetest.Seal(t, canonical, verifier.KeyID, ed25519.PrivateKey(f.signerPrivateKey))
 	if err := record.Validate(); err != nil {
 		t.Fatal(err)
 	}
