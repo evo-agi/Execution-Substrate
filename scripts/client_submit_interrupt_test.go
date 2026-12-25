@@ -74,6 +74,32 @@ trap 'signal_before_command "${BASH_COMMAND}"' DEBUG
 	return path
 }
 
+// signalBeforeExitHandler returns a BASH_ENV file that wraps the script's
+// EXIT trap so a signal goes to the script just before finalize runs. Bash 5
+// does not run a DEBUG trap inside an EXIT trap, so the command-prefix
+// stand-in cannot reach that moment there.
+func signalBeforeExitHandler(t *testing.T, ws clientStubWorkspace, sig syscall.Signal) string {
+	t.Helper()
+	path := filepath.Join(ws.dir, "signal-before-exit-handler.sh")
+	script := fmt.Sprintf(`signal_before_exit_handler() {
+  : > %[1]q
+  kill -%[2]d "$$"
+  return "$1"
+}
+trap() {
+  if [[ "$*" == "finalize EXIT" ]]; then
+    builtin trap 'signal_before_exit_handler "$?"; finalize' EXIT
+    return
+  fi
+  builtin trap "$@"
+}
+`, filepath.Join(ws.dir, "signaled"), int(sig))
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // runUntilSignaled runs a client helper as the leader of its own process group
 // and checks that sig, which a stand-in sends, ends it.
 func (ws clientStubWorkspace) runUntilSignaled(t *testing.T, script string, args []string, extra map[string]string, sig syscall.Signal) clientScriptRun {
@@ -102,48 +128,6 @@ func (ws clientStubWorkspace) runUntilSignaled(t *testing.T, script string, args
 		t.Fatalf("%s: %v; want termination by %s:\n%s", script, err, sig, output)
 	}
 	run := clientScriptRun{output: string(output), exitCode: exitErr.ExitCode(), calls: readStubCurlCalls(t, ws.log)}
-	if base, ok := extra["WORKDIR_BASE"]; ok {
-		entries, err := os.ReadDir(base)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, entry := range entries {
-			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
-		}
-	}
-	return run
-}
-
-// runUntilSignalOrExit runs a client helper as the leader of its own process
-// group and accepts a signal that ends it or a run that reaches a normal
-// nonzero exit.
-func (ws clientStubWorkspace) runUntilSignalOrExit(t *testing.T, script string, args []string, extra map[string]string) clientScriptRun {
-	t.Helper()
-	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	const limit = 60 * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", append([]string{repoPath(script)}, args...)...)
-	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = ws.env(extra)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = limit
-	output, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("%s did not end within %s (%v):\n%s", script, limit, err, output)
-	}
-	run := clientScriptRun{output: string(output)}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			t.Fatalf("%s: %v:\n%s", script, err, output)
-		}
-		run.exitCode = exitErr.ExitCode()
-	}
-	run.calls = readStubCurlCalls(t, ws.log)
 	if base, ok := extra["WORKDIR_BASE"]; ok {
 		entries, err := os.ReadDir(base)
 		if err != nil {
@@ -222,8 +206,6 @@ type submitSignalCase struct {
 	// When it is not empty, the signal came after ES accepted the submit, so
 	// the output must carry this accepted-run follow-up instead of a report.
 	acceptedRunID string
-	// The signal may leave the script to reach its normal nonzero exit.
-	allowExit bool
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -236,9 +218,6 @@ func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script stri
 		extra["BASH_ENV"] = signalBeforeScriptCommand(t, ws, tc.before, tc.signal)
 	} else {
 		installSignalingCommand(t, ws, tc.command, tc.nth, tc.signal)
-	}
-	if tc.allowExit {
-		return ws.runUntilSignalOrExit(t, script, args, extra)
 	}
 	return ws.runUntilSignaled(t, script, args, extra, tc.signal)
 }
@@ -1091,12 +1070,21 @@ func TestExecuteLoopWritesSummaryWhenSignalHitsCommandSubstitution(t *testing.T)
 	}
 }
 
-// A signal between the recorded failure's exit 1 and the first line of the
-// exit handler must leave one summary with the recorded failure and end the
-// script with a nonzero status. Bash may end the script by the signal or let
-// the exit handler run to its end and exit 1.
+// A signal just before the script's exit handler runs must not lose the
+// summary that the recorded failure path wrote before its exit 1. The signal
+// arrives when the wrapped EXIT trap starts, before finalize runs. The
+// stand-in wraps `trap finalize EXIT` because bash 5 does not run a DEBUG trap
+// inside an EXIT trap, so signalBeforeScriptCommand cannot reach that moment
+// there.
 func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T) {
 	const statusNotFoundBody = `{"success":false,"error":"execution was not found","code":"execution_not_found"}`
+	loop, err := os.ReadFile(repoPath("scripts/60_execute_loop.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(loop), "\ntrap finalize EXIT\n") {
+		t.Fatal("the exit-handler stand-in wraps `trap finalize EXIT`, which the loop no longer sets")
+	}
 	for _, signal := range []struct {
 		name string
 		sig  syscall.Signal
@@ -1110,23 +1098,20 @@ func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T
 			t.Parallel()
 			ws := newClientStubWorkspace(t)
 			isolateMktemp(t, ws)
+			spec := executeLoopSpec(t, t.TempDir(), false)
 			extra := map[string]string{
 				"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
 				"AGS_URL":            "",
 				"STUB_STATUS_STATUS": "404",
 				"STUB_STATUS_BODY":   statusNotFoundBody,
+				"BASH_ENV":           signalBeforeExitHandler(t, ws, signal.sig),
 			}
-			tc := submitSignalCase{
-				before:    "local exit_code=$?",
-				signal:    signal.sig,
-				allowExit: true,
-			}
-			run := tc.run(
+			run := ws.runUntilSignaled(
 				t,
-				ws,
 				"scripts/60_execute_loop.sh",
-				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				[]string{"--artifact-digest", stubRunDigest, spec},
 				extra,
+				signal.sig,
 			)
 			if _, err := os.Stat(filepath.Join(ws.dir, "signaled")); err != nil {
 				t.Fatalf("the signal was not sent before the exit handler: %v\n%s", err, run.output)
