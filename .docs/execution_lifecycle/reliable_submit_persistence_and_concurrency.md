@@ -191,12 +191,16 @@ bytes as stored, and on ext4 a second write to the same place can be lost
 without an error. A log goes on behind the place of the failed COMMIT, so a
 power loss could take away every later COMMIT. A database that already has a
 write-ahead log is moved out of it when the store opens it, and is not opened
-while another connection keeps the log. The same holds for each later use of a
-connection, because another program can turn the log on meanwhile. A connection
-that has read a log keeps it in use as long as it is open. So ES closes a
-connection that it refuses instead of giving it back to the pool, and the last
-statement on the connection that a custody keeps open is the one that leaves the
-log.
+while another connection keeps the log. Each later write on a connection is
+refused when another program has turned the log on meanwhile. A connection that
+is already idle in the pool still answers its first read: the check reads the
+journal mode that connection has used so far, and only the read itself finds
+the log. That read keeps the log in use as long as the connection is open; a
+later use of the connection is refused. The pool closes a connection that has
+been idle for one second, so an idle connection does not keep a log in use
+after the program that turned it on ends. So ES closes a connection that it
+refuses instead of giving it back to the pool, and the last statement on the
+connection that a custody keeps open is the one that leaves the log.
 
 The rollback journal costs waiting and time. A COMMIT waits for open reads, and
 a new read waits for a COMMIT, each for at most `busy_timeout`. A COMMIT that

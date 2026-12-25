@@ -96,6 +96,7 @@ func openSQLiteClaimStore(ctx context.Context, opts sqliteClaimStoreOptions) (*s
 	}
 	db.SetMaxOpenConns(maxOpenConns)
 	db.SetMaxIdleConns(maxOpenConns)
+	db.SetConnMaxIdleTime(sqliteIdleConnTimeout)
 
 	store := &sqliteClaimStore{db: db, path: cleanPath, dsn: dsn,
 		migrationCommit: opts.migrationCommit, beforeMigrationCommit: opts.beforeMigrationCommit,
@@ -116,6 +117,7 @@ func openSQLiteClaimStore(ctx context.Context, opts sqliteClaimStoreOptions) (*s
 		}
 		fresh.SetMaxOpenConns(maxOpenConns)
 		fresh.SetMaxIdleConns(maxOpenConns)
+		fresh.SetConnMaxIdleTime(sqliteIdleConnTimeout)
 		store.db = fresh
 		verifyErr := store.verifyMigrationRecovery(ctx)
 		if ctx.Err() != nil {

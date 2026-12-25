@@ -1,12 +1,22 @@
 package reliablesubmit
 
-import "crypto/sha256"
+import (
+	"crypto/sha256"
+	"time"
+)
 
 const (
 	sqliteClaimStoreApplicationID = 1163088467
 	sqliteClaimStoreSchemaVersion = 7
 	sqliteDefaultBusyTimeoutMS    = 5000
 	sqliteDefaultMaxOpenConns     = 4
+	// sqliteIdleConnTimeout is how long an unused connection may stay in a
+	// pool. A connection that has read a write-ahead log keeps the log in use
+	// while it is open, so another ES process cannot leave the log until this
+	// connection closes. One second releases that log soon after the program
+	// that turned it on ends, without a later use of the store; a connection
+	// that a write or custody still uses is not idle and stays open.
+	sqliteIdleConnTimeout = time.Second
 )
 
 type sqliteMigration struct {

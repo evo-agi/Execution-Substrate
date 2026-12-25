@@ -15058,6 +15058,15 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			"never uses it", "empties it now and then"},
 		{claimStorePersistenceDoc, "OpenedWithItsLog", "A database that already has a write-ahead log is moved out of it when the store opens it, and is not opened while another connection keeps the log.",
 			"is not opened while another connection keeps the log", "keeps the log while another connection uses it"},
+		{claimStorePersistenceDoc, "WriteRefusedIdleReadAnswered",
+			"Each later write on a connection is refused when another program has turned the log on meanwhile. " +
+				"A connection that is already idle in the pool still answers its first read: the check reads the journal " +
+				"mode that connection has used so far, and only the read itself finds the log.",
+			"still answers its first read", "also refuses its first read"},
+		{claimStorePersistenceDoc, "IdleConnectionClosed",
+			"The pool closes a connection that has been idle for one second, " +
+				"so an idle connection does not keep a log in use after the program that turned it on ends.",
+			"one second", "five seconds"},
 		{claimStorePersistenceDoc, "LeftoverJournalKept", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",
 			"empties", "ignores"},
 		{claimStorePersistenceDoc, "LeftoverJournalEmptiedTooEarly", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",

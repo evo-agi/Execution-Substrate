@@ -311,6 +311,247 @@ func TestSQLiteClaimStoreLeavesWriteAheadLogging(t *testing.T) {
 	}
 }
 
+// waitForSQLiteIdleClose waits until the pool has closed an idle connection
+// beyond the given count. The wait is bounded far above the idle timeout and
+// the cleaner's interval.
+func waitForSQLiteIdleClose(store *sqliteClaimStore, baseline int64) bool {
+	limit := time.Now().Add(10 * time.Second)
+	for store.db.Stats().MaxIdleTimeClosed <= baseline {
+		if time.Now().After(limit) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
+}
+
+// An idle connection that read a write-ahead log keeps the log in use after
+// the program that turned it on has ended, so another store cannot write
+// again. The pool closes that idle connection, and the first store works
+// again without anybody closing or using the second store.
+func TestSQLiteClaimStoreGoesOnAfterAnIdleConnectionThatReadALogCloses(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	first := f.c.base.sqliteStore()
+	second, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: f.path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := second.close(); err != nil {
+			t.Errorf("close the second store: %v", err)
+		}
+	}()
+	if stats := second.db.Stats(); stats.Idle != 1 || stats.OpenConnections != 1 {
+		t.Fatalf("control: the second store has no idle connection: %+v", stats)
+	}
+	baseline := second.db.Stats().MaxIdleTimeClosed
+	other, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.SetMaxOpenConns(1)
+	var mode string
+	if err := other.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("control: the other program cannot turn the log on: %q %v", mode, err)
+	}
+	if _, err := other.Exec("UPDATE reliable_submit_key_registry SET state=2 WHERE purpose=2"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := second.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil || got.revision != initialClaimRevision || !got.claim.Equal(f.base.claim) {
+		t.Fatalf("the first read on the idle connection: revision=%d err=%v", got.revision, err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := worksAgain(first); err == nil {
+		t.Fatal("control: the first store writes while the idle connection keeps the log in use")
+	} else {
+		t.Logf("the first store refuses while the idle connection keeps the log in use: %v", err)
+	}
+	if !waitForSQLiteIdleClose(second, baseline) {
+		t.Fatalf("the pool did not close the idle connection: %+v", second.db.Stats())
+	}
+	if err := worksAgain(first); err != nil {
+		t.Fatalf("the first store still refuses after its idle connection closed: %v", err)
+	}
+}
+
+// A connection that a write still uses is not idle, so the idle timeout must
+// not close it in the middle of a long writer turn.
+func TestSQLiteClaimStoreKeepsALongWriterTurnAcrossTheIdleTimeout(t *testing.T) {
+	ctx := context.Background()
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "long-writer.sqlite3"))
+	defer func() {
+		if err := store.close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+	record, descriptor := syntheticReplayRecordFixture(t)
+	registerSyntheticRecordKeys(t, store, descriptor)
+	idle := make([]*sql.Conn, 0, 2)
+	for range 2 {
+		conn, err := store.checkedConn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle = append(idle, conn)
+	}
+	for _, conn := range idle {
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stats := store.db.Stats(); stats.Idle != 2 {
+		t.Fatalf("control: the store has %d idle connections, want 2", stats.Idle)
+	}
+	baseline := store.db.Stats().MaxIdleTimeClosed
+	sawIdleClose := false
+	store.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
+		if !waitForSQLiteIdleClose(store, baseline) {
+			return errors.New("an idle connection did not close during the writer turn")
+		}
+		sawIdleClose = true
+		var count int
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM reliable_submit_claims").Scan(&count); err != nil {
+			return err
+		}
+		return commit(ctx, conn)
+	}
+	result, err := store.establishClaim(ctx, establishClaimCommand{record: record})
+	store.claimCommit = nil
+	if err != nil || !result.created || !result.record.equal(record) || !sawIdleClose {
+		t.Fatalf("the writer turn across the idle timeout: created=%t sawClose=%t err=%v", result.created, sawIdleClose, err)
+	}
+	if got, err := store.loadClaim(ctx, loadClaimQuery{claim: record.claim}); err != nil || !got.equal(record) {
+		t.Fatalf("the committed record after the long turn: %+v %v", got, err)
+	}
+}
+
+// The other long-lived pools of the store also close their idle connections:
+// the pool opened again after a migration check, and the provisioned
+// operational pool.
+func TestSQLiteClaimStorePoolsCloseTheirIdleConnections(t *testing.T) {
+	ctx := context.Background()
+	t.Run("fresh after migration check", func(t *testing.T) {
+		path := fixtureMigrationPath(t, "recovery-pool")
+		store, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: path,
+			migrationCommit: func(ctx context.Context, conn *sql.Conn) error {
+				if err := commit(ctx, conn); err != nil {
+					return err
+				}
+				return errClaimStoreCommitUnknown
+			},
+		})
+		if err != nil || store == nil || !store.migrationRecoveredNew {
+			t.Fatalf("the recovery store: %v", err)
+		}
+		defer func() {
+			if err := store.close(); err != nil {
+				t.Errorf("close the recovery store: %v", err)
+			}
+		}()
+		if stats := store.db.Stats(); stats.Idle != 1 {
+			t.Fatalf("control: the recovery pool has no idle connection: %+v", stats)
+		}
+		baseline := store.db.Stats().MaxIdleTimeClosed
+		if !waitForSQLiteIdleClose(store, baseline) {
+			t.Fatalf("the recovery pool did not close its idle connection: %+v", store.db.Stats())
+		}
+	})
+	t.Run("operational", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		store := f.c.base.sqliteStore()
+		baseline := store.db.Stats().MaxIdleTimeClosed
+		conn, err := store.checkedConn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if stats := store.db.Stats(); stats.Idle == 0 {
+			t.Fatalf("control: the operational pool has no idle connection: %+v", stats)
+		}
+		if !waitForSQLiteIdleClose(store, baseline) {
+			t.Fatalf("the operational pool did not close its idle connection: %+v", store.db.Stats())
+		}
+	})
+}
+
+// A later write on a checked connection is refused after another program turns
+// the write-ahead log on, while the first read on a connection already idle in
+// the pool is still answered.
+func TestSQLiteClaimStoreRefusesALaterWriteButAnswersTheFirstReadOnAnIdleConnection(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if f.establish(f.base) != OperationalApplied {
+		t.Fatal("establish")
+	}
+	reader, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: f.path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := reader.close(); err != nil {
+			t.Errorf("close the reader: %v", err)
+		}
+	}()
+	// This test holds an idle connection across the log turn, not an idle
+	// timeout; the timeout has its own test.
+	reader.db.SetConnMaxIdleTime(time.Minute)
+	writer, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: f.path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := writer.close(); err != nil {
+			t.Errorf("close the writer: %v", err)
+		}
+	}()
+	writerConn, err := writer.checkedConn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats := reader.db.Stats(); stats.OpenConnections != 1 || stats.Idle != 1 {
+		t.Fatalf("control: the reader has no single idle connection: %+v", stats)
+	}
+	other, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.SetMaxOpenConns(1)
+	var mode string
+	if err := other.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("control: the other program cannot turn the log on: %q %v", mode, err)
+	}
+	if _, err := other.Exec("UPDATE reliable_submit_key_registry SET state=2 WHERE purpose=2"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := reader.loadClaim(ctx, loadClaimQuery{claim: f.base.claim})
+	if err != nil || got.revision != initialClaimRevision || !got.claim.Equal(f.base.claim) {
+		t.Fatalf("the first read on the idle connection: revision=%d err=%v", got.revision, err)
+	}
+	if stats := reader.db.Stats(); stats.OpenConnections != 1 || stats.Idle != 1 {
+		t.Fatalf("the first read did not use the idle connection: %+v", stats)
+	}
+	err = beginImmediate(ctx, writerConn)
+	requireDurableRefusal(t, "a later write on a checked connection", err, errClaimStoreUnavailable)
+	if err := writerConn.PingContext(ctx); !errors.Is(err, sql.ErrConnDone) && !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("the refused connection is still in use: %v", err)
+	}
+	if err := writerConn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) && !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("close the refused connection: %v", err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // otherWriterPath makes TestOperationalCustodyKeepsTheLockOfAnotherCustody the
 // other process, which tries to write in the database at this path.
 const otherWriterPath = "RELIABLE_SUBMIT_SQLITE_OTHER_WRITER_PATH"
@@ -688,14 +929,29 @@ func logFromAnotherProgram(t *testing.T, path string) (turnOn func() bool, other
 	}, other
 }
 
-// worksAgain reports whether the store gives a connection out again. Each
-// refusal may cost one connection of the pool that has read the log.
+// worksAgain reports whether the store begins a write again. Each refusal may
+// cost one connection of the pool that has read the log.
 func worksAgain(store *sqliteClaimStore) error {
+	ctx := context.Background()
 	var err error
 	for range sqliteDefaultMaxOpenConns + 1 {
 		var conn *sql.Conn
-		if conn, err = store.checkedConn(context.Background()); err == nil {
-			return conn.Close()
+		if conn, err = store.checkedConn(ctx); err != nil {
+			continue
+		}
+		err = beginImmediate(ctx, conn)
+		if err == nil {
+			err = rollbackNow(conn)
+			if err != nil {
+				_ = discardUncertainSQLiteConn(conn)
+			}
+		}
+		closeErr := conn.Close()
+		if err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			return nil
 		}
 	}
 	return err
