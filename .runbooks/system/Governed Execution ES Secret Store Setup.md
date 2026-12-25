@@ -277,6 +277,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `<service> can use Vault, as the user <name>: …` | a wrong name in `ACCOUNTS` (step 3), or a folder above the files that this user cannot enter |
 | `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, "When to use `--new-store`" |
 | `AGS and EGS could not sign with their new keys, so they would not start: …` (step 13) | nothing was stopped or changed. The rest of the line says why, in the words of this table. If Vault is sealed, open it with the first command of step 7. Then run step 13 again |
+| `apply failed: …; result rolled_back_unhealthy; the secret store does not sign for AGS and EGS: …` (step 13) | Vault was closed or changed while the script ran. The old configurations are back, but AGS, EGS and ES do not run. The rest of the line says why, in the words of this table. If Vault is sealed, do step 7, which also starts the services. Then run step 13 again |
 | `<service>.json would get <key> again, the key that the rotation with the backup <folder> replaced: …` (step 13) | this Vault is an earlier one that has no newer key for the service: do step 12, then step 13 again |
 
 One more line comes from another script. `scripts/remote_alpha_host_firewall.sh --probe` still expects that a container can reach Vault, so it prints `FAIL vault` and `FAIL host to Vault source: unknown` once the new Vault runs. That is as it should be: containers cannot reach the new Vault. Every other line of the probe has to say `PASS`.

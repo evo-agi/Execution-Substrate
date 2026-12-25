@@ -8974,13 +8974,15 @@ not do.
   `configure` writes the way to the store and the service's signing keys, is
   not such a file of root's that nobody else can write, or names a key that is
   not finished;
-- the store does not sign with both keys that AGS and EGS would get, when each
-  service's user logs in and asks for it: for example because the store is
-  sealed. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so
+- the store does not sign with both keys that AGS and EGS would get, when the
+  user that each service's unit names logs in and asks for it: for example
+  because the store is sealed. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so
   `apply` finds it before it stops a service;
 - AGS or EGS would get a key that an earlier rotation replaced, as the configs
   in the backups show. That is so after a way back to an earlier store, and
   `check` names the command that makes another key;
+- a backup's copy of `ags.json` or `egs.json` is there but does not say which
+  key the service had, for example because it is damaged;
 - AGS or EGS signs with a key that is not in that file, and `--new-store` is
   not given;
 - AGS or EGS signs with a key that is in that file, and the file has another
@@ -9098,7 +9100,10 @@ back, a restarted unit sees another file or a config no longer holds its
 copy, or the index lacks records of the copy after the restarts; for the
 index the failure names the copy and the index it replaced, which is kept), with
 the failure and each step's outcome; `apply` exits 1 on any but
-the first. The report is printed before `summary.json` is written, so a
+the first. While the store is sealed, AGS and EGS that sign through it start
+with neither the new nor the old configs. So after `rolled_back_unhealthy` the
+store is asked once more whether it signs, and if it does not, the message says
+why. The report is printed before `summary.json` is written, so a
 summary that cannot be written is said on its own line without hiding the
 result; `check` then names that backup as unfinished until the printed
 report is saved there.

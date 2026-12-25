@@ -47,6 +47,8 @@ const (
 //     here, as ARS reads its index when it starts;
 //   - execstart-<unit>: show prints this file instead of the unit's usual
 //     ExecStart;
+//   - user-<unit>: show says that the unit runs as this user, not as one named
+//     like the unit;
 //   - fail-<verb>-<unit>-once and fail-<verb>-<unit>-always: the job fails,
 //     and leaves the unit as systemd would: running after a failed stop,
 //     stopped after a failed start or restart;
@@ -148,6 +150,7 @@ case "$1" in
       elif [[ -e "$s/mainpid-$u" ]]; then echo "MainPID=$(cat "$s/mainpid-$u")"
       elif [[ -e "$s/inactive-$u" ]]; then echo MainPID=0
       else echo "MainPID=$(main_pid "$u")"; fi
+    elif [[ "${4:-}" == User ]]; then echo "User=$(cat "$s/user-$u" 2>/dev/null || echo "$u")"
     elif [[ -e "$s/execstart-$u" ]]; then cat "$s/execstart-$u"; else
       echo "ExecStart={ path=/usr/local/lib/execution-substrate/bin/$u ; argv[]=/usr/local/lib/execution-substrate/bin/$u -config /etc/execution-substrate/$u.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
     fi ;;

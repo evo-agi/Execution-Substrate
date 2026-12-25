@@ -20,12 +20,18 @@ func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
 
 	const notStart = "AGS and EGS could not sign with their new keys, so they would not start: "
 	for name, host := range map[string]struct {
-		arrange func(h *rotationHost)
-		options []string
+		arrange  func(h *rotationHost)
+		options  []string
+		accounts string
 	}{
-		"keys in the store":    {func(*rotationHost) {}, nil},
-		"keys in the files":    {func(h *rotationHost) { h.keysInConfigs() }, nil},
-		"keys of an old store": {func(h *rotationHost) { h.newStore("ags", "egs") }, []string{"--new-store"}},
+		"keys in the store":    {func(*rotationHost) {}, nil, "--account ags=ags --account egs=egs"},
+		"keys in the files":    {func(h *rotationHost) { h.keysInConfigs() }, nil, "--account ags=ags --account egs=egs"},
+		"keys of an old store": {func(h *rotationHost) { h.newStore("ags", "egs") }, []string{"--new-store"}, "--account ags=ags --account egs=egs"},
+		// systemd says "User=" for a unit that names none.
+		"services with other users": {func(h *rotationHost) {
+			h.markWith("user-ags", "sealer")
+			h.markWith("user-egs", "")
+		}, nil, "--account ags=sealer --account egs=root"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -43,7 +49,7 @@ func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
 				}
 			}
 			for _, call := range h.calls("vault_setup") {
-				if call != "vault_setup check --newest-signing-keys" {
+				if call != "vault_setup check --newest-signing-keys "+host.accounts {
 					t.Errorf("the rotation runs %q", call)
 				}
 			}
@@ -69,7 +75,10 @@ func TestSigningKeyRotationTriesTheKeysInVault(t *testing.T) {
 		line += "'" + strings.ReplaceAll(word, "'", `'\''`) + "' "
 	}
 	h := newRotationHost(t)
-	script := fmt.Sprintf("#!/usr/bin/env bash\ncd '%s' && exec %s\"$@\" --account 'ags=%s' --account 'egs=%s'\n", v.folder, line, v.accounts["ags"], v.accounts["egs"])
+	for _, role := range []string{"ags", "egs"} {
+		h.markWith("user-"+role, v.accounts[role])
+	}
+	script := fmt.Sprintf("#!/usr/bin/env bash\ncd '%s' && exec %s\"$@\"\n", v.folder, line)
 	if err := os.WriteFile(filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -126,6 +135,94 @@ func TestSigningKeyRotationTakesNoKeyBackThatItReplaced(t *testing.T) {
 	stdout, stderr, code = h.run("apply", "--new-store")
 	if report := h.report(stdout, stderr, code); code != 0 || report["result"] != "rotated" {
 		t.Fatalf("apply --new-store with new keys exit %d problems %v\nstderr %s", code, report["problems"], stderr)
+	}
+}
+
+// TestSigningKeyRotationNamesACopyThatDoesNotSayWhichKeyItHolds: such a copy
+// could be the one of the key that a service would get again.
+func TestSigningKeyRotationNamesACopyThatDoesNotSayWhichKeyItHolds(t *testing.T) {
+	t.Parallel()
+
+	h := newRotationHost(t)
+	backup := "/" + rotationBackupRoot + "/" + filepath.Base(h.apply()["backup_dir"].(string))
+	h.makeNextKeys()
+	h.requireReady()
+	if err := os.Remove(filepath.Join(h.state, "calls.log")); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"ags", "egs"} {
+		file := backup + "/" + role + ".json"
+		whole := mustRead(t, h.path(file))
+		for content, why := range map[string]string{
+			whole[:len(whole)/2]:                  file + " ",
+			"{}":                                  file + " names no signing key; ",
+			`{"signer": null}`:                    file + " names no signing key; ",
+			`{"signer": {"key_id": "ags-local"}}`: file + " names no signing key; ",
+		} {
+			if err := os.WriteFile(h.path(file), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, command := range []string{"check", "apply"} {
+				h.refuses("cannot tell which key the rotation with the backup "+backup+" took from "+strings.ToUpper(role)+": "+why, command)
+				h.refuses("; put that file right, or move "+backup+" out of /"+rotationBackupRoot, command)
+			}
+		}
+		if err := os.WriteFile(h.path(file), []byte(whole), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.requireReady()
+}
+
+// TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown: a store that is
+// sealed after the keys were tried keeps AGS and EGS from starting, also with
+// the configs that a rollback puts back.
+func TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown(t *testing.T) {
+	// Not parallel: it gives the services 1 second so the wait that must give up ends.
+	const fault = "result rolled_back_unhealthy; the secret store does not sign for AGS and EGS: "
+	for name, test := range map[string]struct {
+		seal func(h *rotationHost)
+		want string
+	}{
+		"sealed": {func(h *rotationHost) {
+			h.markWith("store-says", "[fail] Vault is open: it is sealed: run unseal\n")
+		}, fault + "Vault is open: it is sealed: run unseal"},
+		"not to be asked": {func(h *rotationHost) {
+			if err := os.Remove(filepath.Join(h.bin, "vault_setup.sh")); err != nil {
+				t.Fatal(err)
+			}
+		}, fault + "cannot run "},
+		"open": {func(*rotationHost) {}, "result rolled_back_unhealthy"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, command := range []string{"apply", "rollback"} {
+				h := newRotationHost(t)
+				before := h.snapshot()
+				run := func(seal func()) (string, string, int) { return h.runPausedAt("inspected", seal, "apply") }
+				if command == "rollback" {
+					backup := h.apply()["backup_dir"].(string)
+					run = func(seal func()) (string, string, int) {
+						seal()
+						return h.run("rollback", "--backup-dir", backup)
+					}
+				}
+				h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
+				stdout, stderr, code := run(func() {
+					test.seal(h)
+					h.mark("fail-restart-egs-always")
+				})
+				report := h.report(stdout, stderr, code)
+				if code != 1 || !strings.Contains(stderr, test.want) || strings.Contains(stderr, "does not sign") != (name != "open") {
+					t.Errorf("%s exit %d, stderr %s\nwant %q", command, code, stderr, test.want)
+				}
+				if got := fmt.Sprint(report["store_fault"]); (got == "") != (name == "open") {
+					t.Errorf("%s: the report's store_fault is %q", command, got)
+				}
+				if !sameAfterRollback(t, h.snapshot(), before) {
+					t.Errorf("%s did not put the configs and the index back", command)
+				}
+			}
+		})
 	}
 }
 

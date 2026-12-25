@@ -53,7 +53,9 @@ AGS and EGS listen only once the store has signed with the key their config
 names, so both answering after the restart shows that the new keys work. A
 store that is sealed or does not take their login would show only then, with
 the services stopped. So check and apply have `scripts/vault_setup.sh check
---newest-signing-keys` try both keys first, as the users ags and egs.
+--newest-signing-keys` try both keys first, as the users that the units name.
+When the services do not come back after a rollback, it is asked again, and the
+message says what it says.
 
 After `scripts/vault_setup.sh init` has made a new store, AGS and EGS name keys
 that it does not have. They cannot sign any more, and after a restart they,
@@ -625,18 +627,25 @@ def systemctl(*args, check=True):
     return proc.stdout.decode(errors="replace")
 
 
-def store_problems():
-    """Why AGS or EGS could not sign with the newest key of each, or []."""
+def unit_user(unit):
+    """The user that unit's service runs as."""
+    lines = systemctl("show", f"{unit}.service", "-p", "User").splitlines()
+    return next((line[len("User="):] for line in lines if line.startswith("User=")), "") or "root"
+
+
+def store_fault():
+    """Why AGS or EGS could not sign with the newest key of each, in the words
+    of vault_setup.sh, or ''."""
     script = program("VAULT_SETUP", None if test_mode() else os.path.join(SCRIPTS_DIR, "vault_setup.sh"))
     if script is None:
         raise Refusal("a test has to name what stands in for scripts/vault_setup.sh")
-    proc = run([script, "check", "--newest-signing-keys"], timeout=STORE_TRY_SECONDS)
+    accounts = [word for role, _ in STORE_SETTINGS for word in ("--account", f"{role}={unit_user(role)}")]
+    proc = run([script, "check", "--newest-signing-keys", *accounts], timeout=STORE_TRY_SECONDS)
     if proc.returncode == 0:
-        return []
+        return ""
     said = (proc.stdout + proc.stderr).decode(errors="replace").splitlines()
     wrong = [line.removeprefix("[fail] ") for line in said if line.startswith(("[fail] ", "vault setup: "))]
-    return ["AGS and EGS could not sign with their new keys, so they would not start: "
-            + ("; ".join(wrong) or f"scripts/vault_setup.sh ended with status {proc.returncode}")[:1000]]
+    return ("; ".join(wrong) or f"scripts/vault_setup.sh ended with status {proc.returncode}")[:1000]
 
 
 def units_active():
@@ -1309,14 +1318,20 @@ def given_up_problems(new):
     problems = []
     for role, signer in new.items():
         for name, path in backup_entries():
+            shown = os.path.join(BACKUP_ROOT, name)
             try:
-                data, _ = read_regular_file(os.path.join(path, f"{role}.json"))
-                before = parse_strict(data, name)["signer"]["public_key_hex"]
-            except (Refusal, KeyError, TypeError):
-                continue  # unfinished_problems and rollback judge the backup itself
+                config = recorded(path, f"{role}.json", shown)
+                if config is None:
+                    continue  # deleted, as the page allows for a copy with a private key
+                before = config["signer"]["public_key_hex"]
+            except (Refusal, KeyError, TypeError) as exc:
+                problems.append(f"cannot tell which key the rotation with the backup {shown} took from {role.upper()}: "
+                                + (str(exc) if isinstance(exc, Refusal) else f"{shown}/{role}.json names no signing key")
+                                + f"; put that file right, or move {shown} out of {BACKUP_ROOT}")
+                continue
             if before == signer["public_key_hex"]:
                 problems.append(f"{role}.json would get {signer['key_name']} again, the key that the rotation with the "
-                                f"backup {os.path.join(BACKUP_ROOT, name)} replaced: make another with "
+                                f"backup {shown} replaced: make another with "
                                 f"`scripts/vault_setup.sh configure --new-signing-key {role}`")
                 break
     return problems
@@ -1463,7 +1478,10 @@ def inspect(mode, new_store):
             report["new"] = new
             if len(new) == len(STORE_SETTINGS):
                 try:
-                    problems += given_up_problems(new) + store_problems()
+                    problems += given_up_problems(new)
+                    fault = store_fault()
+                    if fault:
+                        problems.append(f"AGS and EGS could not sign with their new keys, so they would not start: {fault}")
                 except Refusal as exc:
                     problems.append(str(exc))
             if new_store and not elsewhere:
@@ -2006,6 +2024,18 @@ def restore(report, docs, configs, index, leftovers, keep):
         report["rollback_failure"] = "; ".join(problems)
         return
     report["result"] = "rolled_back" if ok and services_ok else "rolled_back_unhealthy"
+    if report["result"] == "rolled_back_unhealthy":
+        # AGS and EGS do not start while the store is sealed, whichever keys
+        # their configs name.
+        try:
+            report["store_fault"] = store_fault()
+        except Exception as exc:  # noqa: BLE001 - recorded in the result
+            report["store_fault"] = str(exc)
+
+
+def result_text(report):
+    fault = report.get("store_fault")
+    return f"result {report['result']}" + (f"; the secret store does not sign for AGS and EGS: {fault}" if fault else "")
 
 
 def restore_config(entry, copy):
@@ -2232,7 +2262,7 @@ def cmd_apply(args):
             report["rollback_failure"] = str(exc)
         problem = finish(report, backup_dir, SUMMARY)
         tail = f"; {problem}" if problem else f"; summary {os.path.join(backup_dir, SUMMARY)}"
-        raise Failed(f"apply failed: {failure}; result {report['result']}{tail}")
+        raise Failed(f"apply failed: {failure}; {result_text(report)}{tail}")
     problem = finish(report, backup_dir, SUMMARY)
     if problem:
         raise Failed(problem)
@@ -2336,7 +2366,7 @@ def cmd_rollback(args):
         report["rollback_failure"] = str(exc)
     problem = finish(report, backup_dir, ROLLBACK_RECORD)
     if report["result"] != "rolled_back":
-        raise Failed(f"rollback result {report['result']}" + (f"; {problem}" if problem else ""))
+        raise Failed(f"rollback {result_text(report)}" + (f"; {problem}" if problem else ""))
     if problem:
         raise Failed(problem)
 
