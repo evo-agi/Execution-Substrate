@@ -42,6 +42,9 @@ const (
 	trustCategory         = "trust / evidence / admission failure"
 	substrateCategory     = "substrate failure (Docker / Nomad / runtime availability)"
 	authCategory          = "caller authorization / credential failure"
+	temporaryFileCategory = "local temporary file failure"
+	temporaryFileExitCode = 125
+	temporaryFileError    = "temporary_file_error"
 )
 
 const (
@@ -55,6 +58,84 @@ const logsUnavailableAdvice = "The run has not started yet or its logs are gone:
 // command of its category and the runbook that holds the failure matrix.
 func clientFailureAdviceEnd(categoryKey string) string {
 	return " Run scripts/70_diagnostics.sh --category " + categoryKey + " to collect the bounded diagnostics bundle. See \"" + repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md") + "\" for the troubleshooting matrix."
+}
+
+func temporaryFileNextStep(phase string) string {
+	return "No request was sent. Free space in the temporary folder named in the message, " +
+		"or set TMPDIR to a writable folder with free space before retrying " + phase + "." + clientFailureAdviceEnd("input")
+}
+
+func temporaryFileFailureReport(phase string, folder string) string {
+	return phase + ": failed\nfailure category: " + temporaryFileCategory + "\n" +
+		"message: cannot create a temporary file in " + folder + "\n" +
+		"next: " + temporaryFileNextStep(phase) + "\n"
+}
+
+func bashPrintfQAll(t *testing.T, values ...string) []string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	script := `for value in "$@"; do printf '%q\n' "$value"; done`
+	command := exec.CommandContext(ctx, "bash", append([]string{"-c", script, "bash"}, values...)...)
+	command.Dir = executionSubstrateRepoRoot
+	output, err := command.Output()
+	if err != nil {
+		t.Fatalf("bash printf %%q: %v\n%s", err, output)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(output), "\n"), "\n")
+	if len(lines) != len(values) {
+		t.Fatalf("bash printf %%q printed %d lines, want %d:\n%s", len(lines), len(values), output)
+	}
+	return lines
+}
+
+func clientRequestLine(t *testing.T, ws clientStubWorkspace, method string, url string, bodyPath string) string {
+	t.Helper()
+	cert := filepath.Join(ws.dir, "caller-cert.pem")
+	key := filepath.Join(ws.dir, "caller-key.pem")
+	values := []string{filepath.Join(ws.dir, "ca.pem"), cert, key, method}
+	if bodyPath != "" {
+		values = append(values, "Content-Type: application/json", bodyPath, url)
+	} else {
+		values = append(values, url)
+	}
+	quoted := bashPrintfQAll(t, values...)
+	line := "+ curl --silent --show-error --cacert " + quoted[0] + " --cert " + quoted[1] + " --key " + quoted[2] + " -X " + quoted[3]
+	index := 4
+	if bodyPath != "" {
+		line += " -H " + quoted[index] + " --data @" + quoted[index+1]
+		index += 2
+	}
+	return line + " " + quoted[index] + "\n"
+}
+
+func installRefusingMktemp(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	script := "#!/bin/sh\nprintf 'stand-in mktemp: refused\\n' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func temporaryFolderForTest(t *testing.T, ws clientStubWorkspace, unwritable bool) string {
+	t.Helper()
+	folder := filepath.Join(ws.dir, "missing-tmp")
+	if !unwritable {
+		return folder
+	}
+	folder = filepath.Join(ws.dir, "unwritable-tmp")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(folder, 0o700); err != nil {
+			t.Errorf("restore mode of %s: %v", folder, err)
+		}
+	})
+	if err := os.Chmod(folder, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	return folder
 }
 
 func writeClientFailureTextFile(t *testing.T, name string, text string) string {
@@ -738,6 +819,8 @@ done`
 			want = authCategory
 		case 51, 60, 77:
 			want = inputCategory
+		case temporaryFileExitCode:
+			want = temporaryFileCategory
 		}
 		if got := lines[curlExit-1]; got != want {
 			t.Errorf("curl exit %d: category %q, want %q", curlExit, got, want)
@@ -3042,53 +3125,435 @@ func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
 }
 
 func TestMissingTemporaryFolderFailsBeforeSubmit(t *testing.T) {
-	ws := newClientStubWorkspace(t)
-	isolateMktemp(t, ws)
-	missing := filepath.Join(ws.dir, "missing-tmp")
-	run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
-		"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
-		"TMPDIR":      missing,
-	})
-	if run.exitCode != 7 {
-		t.Fatalf("exit code %d, want 7:\n%s", run.exitCode, run.output)
-	}
-	if len(run.calls) != 0 {
-		t.Fatalf("made requests %v without a temporary folder:\n%s", stubCallPaths(run.calls), run.output)
-	}
-	wantLine := "client_run_request: cannot create a temporary file in " + missing
-	if got := strings.Count(run.output, wantLine); got != 1 {
-		t.Fatalf("output has %d clear temporary-folder lines, want 1:\n%s", got, run.output)
-	}
-	for _, wrong := range []string{"No such file or directory", "Bad file descriptor", "mktemp:"} {
-		if strings.Contains(run.output, wrong) {
-			t.Errorf("output contains raw error %q:\n%s", wrong, run.output)
-		}
-	}
-	for _, wrong := range []string{"No answer to submit arrived", "may have started this run"} {
-		if strings.Contains(run.output, wrong) {
-			t.Errorf("output says submit may have started without a request:\n%s", run.output)
-		}
-	}
-	if next := clientFailureNextStep(t, run.output); !strings.Contains(next, "before retrying submit.") {
-		t.Errorf("next step is not the ordinary retry path: %s", next)
-	}
-	wantNoLeftoverTempFiles(t, ws.dir)
-
-	ws60 := newClientStubWorkspace(t)
-	spec := executeLoopSpec(t, t.TempDir(), false)
-	run60 := ws60.run(t, "bash", "scripts/60_execute_loop.sh",
-		[]string{"--artifact-digest", stubRunDigest, spec},
-		map[string]string{
-			"WORKDIR_BASE": filepath.Join(ws60.dir, "workdirs"),
-			"AGS_URL":      "",
-			"TMPDIR":       filepath.Join(ws60.dir, "missing-tmp"),
+	for _, tc := range []struct {
+		name       string
+		unwritable bool
+		temporary  string
+	}{
+		{"missing TMPDIR", false, "missing-tmp"},
+		{"unwritable TMPDIR", true, "unwritable-tmp"},
+	} {
+		t.Run("40_submit "+tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			submitPath := writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)
+			tmpdir := temporaryFolderForTest(t, ws, tc.unwritable)
+			run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+				"SUBMIT_JSON": submitPath,
+				"TMPDIR":      tmpdir,
+			})
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v without a temporary folder:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			want := clientRequestLine(t, ws, "POST", "https://es.stub.test:8445/v1/executions:submit", submitPath) +
+				"client_run_request: cannot create a temporary file in " + tmpdir + "\n" +
+				temporaryFileFailureReport("submit", tmpdir)
+			if run.output != want {
+				t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+			}
+			for _, wrong := range []string{"No such file or directory", "Bad file descriptor", "mktemp:", "may have started this run", "01_bringup.sh check"} {
+				if strings.Contains(run.output, wrong) {
+					t.Errorf("output contains %q:\n%s", wrong, run.output)
+				}
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
 		})
-	if run60.exitCode != 1 || len(run60.calls) != 0 {
-		t.Fatalf("loop exit %d with requests %v, want exit 1 and none:\n%s", run60.exitCode, stubCallPaths(run60.calls), run60.output)
+		t.Run("60_execute_loop "+tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			tmpdir := temporaryFolderForTest(t, ws, tc.unwritable)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":      "",
+					"TMPDIR":       tmpdir,
+				})
+			if run.exitCode != temporaryFileExitCode || len(run.calls) != 0 {
+				t.Fatalf("loop exit %d with requests %v, want exit %d and none:\n%s", run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, run.output)
+			}
+			if len(run.workdirs) != 1 {
+				t.Fatalf("expected one workdir, found %v:\n%s", run.workdirs, run.output)
+			}
+			want := "workdir=" + run.workdirs[0] + "\n" +
+				"publish: skipped artifact_digest=" + stubRunDigest + "\n" +
+				"client_run_request: cannot create a temporary file in " + tmpdir + "\n" +
+				temporaryFileFailureReport("prepare", tmpdir)
+			if run.output != want {
+				t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.OK ||
+				summary.FailedPhase != "prepare" ||
+				summary.FailureCategory != temporaryFileCategory ||
+				summary.Message != "cannot create a temporary file in "+tmpdir ||
+				summary.ErrorCode != temporaryFileError ||
+				summary.HTTPStatus != nil ||
+				summary.NextStep != temporaryFileNextStep("prepare") {
+				t.Fatalf("summary %+v, want a temporary-file failure before prepare", summary)
+			}
+			for _, wrong := range []string{"may have started this run", "01_bringup.sh check"} {
+				if strings.Contains(run.output, wrong) || strings.Contains(summary.NextStep, wrong) {
+					t.Errorf("output or summary contains %q:\n%s", wrong, run.output)
+				}
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
 	}
-	if !strings.Contains(run60.output, "cannot create a temporary file in "+filepath.Join(ws60.dir, "missing-tmp")) ||
-		strings.Contains(run60.output, "may have started this run") {
-		t.Fatalf("loop did not report the missing temporary folder cleanly:\n%s", run60.output)
+
+	const detail = "curl: (7) Failed to connect to es.stub.test port 8445: Connection refused"
+	readinessNext := "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying submit." +
+		clientFailureAdviceEnd("readiness")
+	t.Run("40_submit real could not connect", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		submitPath := writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           submitPath,
+			"STUB_SUBMIT_CURL_EXIT": "7",
+			"STUB_SUBMIT_STDERR":    detail + "\n",
+		})
+		if run.exitCode != 7 {
+			t.Fatalf("exit code %d, want 7:\n%s", run.exitCode, run.output)
+		}
+		if len(run.calls) != 1 {
+			t.Fatalf("made requests %v, want one submit request:\n%s", stubCallPaths(run.calls), run.output)
+		}
+		want := clientRequestLine(t, ws, "POST", "https://es.stub.test:8445/v1/executions:submit", submitPath) +
+			"submit: failed\nfailure category: " + readinessCategory + "\nmessage: " + detail + "\nnext: " + readinessNext + "\ncurl stderr:\n" + detail + "\n"
+		if run.output != want {
+			t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("60_execute_loop real could not connect", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{
+				"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":               "",
+				"STUB_SUBMIT_CURL_EXIT": "7",
+				"STUB_SUBMIT_STDERR":    detail + "\n",
+			})
+		if run.exitCode != 1 {
+			t.Fatalf("loop exit %d, want 1:\n%s", run.exitCode, run.output)
+		}
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:prepare\nPOST /v1/executions:submit" {
+			t.Fatalf("requests\n  %s\nwant prepare then submit\n%s", got, run.output)
+		}
+		if len(run.workdirs) != 1 {
+			t.Fatalf("expected one workdir, found %v:\n%s", run.workdirs, run.output)
+		}
+		want := "workdir=" + run.workdirs[0] + "\n" +
+			"publish: skipped artifact_digest=" + stubRunDigest + "\n" +
+			"prepare: success\nsubmit: failed\nfailure category: " + readinessCategory + "\n" +
+			"message: " + detail + "\nnext: " + readinessNext + "\ncurl stderr:\n" + detail + "\n"
+		if run.output != want {
+			t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+		}
+		summary := readExecuteLoopSummary(t, run)
+		if summary.FailedPhase != "submit" ||
+			summary.FailureCategory != readinessCategory ||
+			summary.Message != detail ||
+			summary.ErrorCode != "curl_error" ||
+			summary.HTTPStatus != nil ||
+			summary.NextStep != readinessNext {
+			t.Fatalf("summary %+v, want the old curl connect failure", summary)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+}
+
+func TestClientFailureTemporaryFileCreationInEveryHelper(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		script string
+		phase  string
+		args   func(*testing.T, clientStubWorkspace) []string
+		extra  func(*testing.T, clientStubWorkspace) map[string]string
+	}{
+		{
+			name:   "20_publish",
+			script: "scripts/20_publish.sh",
+			phase:  "publish",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+		},
+		{
+			name:   "30_prepare",
+			script: "scripts/30_prepare.sh",
+			phase:  "prepare",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+		},
+		{
+			name:   "40_submit",
+			script: "scripts/40_submit.sh",
+			phase:  "submit",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			},
+		},
+		{
+			name:   "50_lifecycle",
+			script: "scripts/50_lifecycle.sh",
+			phase:  "lifecycle",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			},
+		},
+		{
+			name:   "60_execute_loop",
+			script: "scripts/60_execute_loop.sh",
+			phase:  "internal",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"AGS_URL": ""}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			installRefusingMktemp(t, ws)
+			var args []string
+			if tc.args != nil {
+				args = tc.args(t, ws)
+			}
+			run := ws.run(t, "bash", tc.script, args, tc.extra(t, ws))
+			want := temporaryFileFailureReport(tc.phase, ws.dir)
+			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
+				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
+					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		script     string
+		phase      string
+		requestURL string
+		bodyKey    string
+		extra      func(*testing.T, clientStubWorkspace) map[string]string
+	}{
+		{
+			name:       "20_publish",
+			script:     "scripts/20_publish.sh",
+			phase:      "publish",
+			requestURL: "https://ags.stub.test:8444/v1/artifacts:publish",
+			bodyKey:    "publish.json",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+		},
+		{
+			name:       "30_prepare",
+			script:     "scripts/30_prepare.sh",
+			phase:      "prepare",
+			requestURL: "https://es.stub.test:8445/v1/executions:prepare",
+			bodyKey:    "prepare.json",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+		},
+		{
+			name:   "50_lifecycle",
+			script: "scripts/50_lifecycle.sh",
+			phase:  "lifecycle",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			tmpdir := filepath.Join(ws.dir, "missing-tmp")
+			extra := tc.extra(t, ws)
+			extra["TMPDIR"] = tmpdir
+			run := ws.run(t, "bash", tc.script, nil, extra)
+			want := ""
+			if tc.bodyKey != "" {
+				want += clientRequestLine(t, ws, "POST", tc.requestURL, filepath.Join(ws.dir, tc.bodyKey))
+			}
+			want += "client_run_request: cannot create a temporary file in " + tmpdir + "\n" +
+				temporaryFileFailureReport(tc.phase, tmpdir)
+			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
+				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
+					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestClientFailureTemporaryFileTransportClassification(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing-tmp"))
+	folder := os.Getenv("TMPDIR")
+	stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: (7) should not appear\n")
+	output, err := runClientFailuresFunction(t, "client_report_transport_failure", "submit",
+		strconv.Itoa(temporaryFileExitCode), stderrPath, "https://es.stub.test:8445/v1/executions:submit")
+	if err != nil {
+		t.Fatalf("report: %v\n%s", err, output)
+	}
+	want := "submit: failed\nfailure category: " + temporaryFileCategory + "\n" +
+		"message: cannot create a temporary file in " + folder + "\n" +
+		"next: " + temporaryFileNextStep("submit")
+	if output != want {
+		t.Errorf("report\ngot:\n%s\nwant:\n%s", output, want)
+	}
+	category, err := runClientFailuresFunction(t, "client_next_step_for_transport_failure", "submit",
+		strconv.Itoa(temporaryFileExitCode), "failed", readinessCategory)
+	if err != nil {
+		t.Fatalf("next step: %v\n%s", err, category)
+	}
+	if category != temporaryFileNextStep("submit") {
+		t.Errorf("next step %q, want %q", category, temporaryFileNextStep("submit"))
+	}
+	for _, wrong := range []string{
+		"may have started this run", "01_bringup.sh check", "restore service health",
+		"curl failed for", "should not appear", "curl stderr:",
+	} {
+		if strings.Contains(output, wrong) || strings.Contains(category, wrong) {
+			t.Errorf("temporary-file failure says %q:\n%s\n%s", wrong, output, category)
+		}
+	}
+	if out, err := runClientFailuresFunction(t, "client_transport_failure_may_have_started_submit", "submit",
+		strconv.Itoa(temporaryFileExitCode), ""); err == nil || out != "" {
+		t.Errorf("temporary-file failure may have started submit: %q (err %v)", out, err)
+	}
+	direct, err := runClientFailuresFunction(t, "client_report_temporary_file_failure", "submit")
+	if err != nil {
+		t.Fatalf("direct temporary-file report: %v\n%s", err, direct)
+	}
+	if wantDirect := strings.TrimSpace(temporaryFileFailureReport("submit", folder)); direct != wantDirect {
+		t.Errorf("direct report\ngot:\n%s\nwant:\n%s", direct, wantDirect)
+	}
+	after, err := runClientFailuresFunction(t, "client_next_step_for_transport_failure_after_accept",
+		"execution", strconv.Itoa(temporaryFileExitCode), temporaryFileCategory, "run-0123456789abcdef", "false")
+	if err != nil {
+		t.Fatalf("after-accept next step: %v\n%s", err, after)
+	}
+	wantAfter := "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh. " +
+		"No request was sent. Free space in the temporary folder named in the message, or set TMPDIR to a writable folder with free space." +
+		clientFailureAdviceEnd("input")
+	if after != wantAfter || strings.Contains(after, "retry") {
+		t.Errorf("after-accept next step\ngot:\n%s\nwant:\n%s", after, wantAfter)
+	}
+}
+
+func TestClientFailureTemporaryFileCategoryAcceptsItsAliasesAndLabel(t *testing.T) {
+	for _, alias := range []string{
+		"temp-file", "temp_file", "temporary-file", "temporary_file",
+		"local temporary file failure", "Local Temporary File Failure", " local temporary file failure ",
+	} {
+		got, err := runClientFailuresFunction(t, "client_normalize_category", alias)
+		if err != nil || got != temporaryFileCategory {
+			t.Errorf("alias %q: %q %v, want %q", alias, got, err, temporaryFileCategory)
+		}
+		key, err := runClientFailuresFunction(t, "client_category_key", alias)
+		if err != nil || key != "input" {
+			t.Errorf("alias %q: key %q %v, want input", alias, key, err)
+		}
+	}
+}
+
+func TestClientFailureTemporaryWorkFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, clientStubWorkspace) string
+	}{
+		{
+			name: "TMPDIR below a file",
+			setup: func(t *testing.T, ws clientStubWorkspace) string {
+				blocked := filepath.Join(ws.dir, "not-a-dir")
+				if err := os.WriteFile(blocked, []byte("blocked\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(blocked, "missing-tmp")
+			},
+		},
+		{
+			name: "unwritable TMPDIR",
+			setup: func(t *testing.T, ws clientStubWorkspace) string {
+				return temporaryFolderForTest(t, ws, true)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			tmpdir := tc.setup(t, ws)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"AGS_URL": "",
+					"TMPDIR":  tmpdir,
+				})
+			want := temporaryFileFailureReport("internal", tmpdir)
+			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
+				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
+					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestClientFailureTemporaryCancellationFileInLifecycle(t *testing.T) {
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, failOn := range []int{5, 6} {
+		t.Run("mktemp_call_"+strconv.Itoa(failOn), func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			countPath := filepath.Join(ws.dir, "mktemp-count")
+			script := "#!/bin/sh\n" +
+				"if [ \"$#\" -eq 0 ]; then\n" +
+				"  count=0\n" +
+				"  if [ -f \"${MKTEMP_COUNT}\" ]; then count=\"$(cat \"${MKTEMP_COUNT}\")\"; fi\n" +
+				"  count=$((count + 1))\n" +
+				"  printf '%s\\n' \"${count}\" > \"${MKTEMP_COUNT}\"\n" +
+				"  if [ \"${count}\" -ge " + strconv.Itoa(failOn) + " ]; then\n" +
+				"    printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"    exit 1\n" +
+				"  fi\n" +
+				"  exec " + realMktemp + " \"" + filepath.Join(ws.dir, "tmp.XXXXXXXXXX") + "\"\n" +
+				"fi\n" +
+				"exec " + realMktemp + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
+				"RUN_ID":       "run-0123456789abcdef",
+				"DO_CANCEL":    "1",
+				"MKTEMP_COUNT": countPath,
+			})
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			wantCalls := "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs"
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+				t.Fatalf("requests\n  %s\nwant status and logs only\n%s", got, run.output)
+			}
+			wantReport := temporaryFileFailureReport("cancel", ws.dir)
+			if !strings.HasSuffix(run.output, wantReport) {
+				t.Errorf("output does not end with the cancellation report:\n%s\nwant suffix:\n%s", run.output, wantReport)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
 	}
 }
 

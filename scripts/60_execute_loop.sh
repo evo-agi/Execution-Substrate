@@ -395,10 +395,16 @@ write_phase_transport_error() {
   local category
   local next_step
   local detail
+  local error_code="curl_error"
+  local failure_exit=1
 
   category="$(client_subshell_prepare; client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
   detail="$(client_subshell_prepare; client_trimmed_file "${stderr_path}")"
-  if [[ -z "${detail}" ]]; then
+  if client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
+    detail="$(client_subshell_prepare; client_temporary_file_failure_message)"
+    error_code="temporary_file_error"
+    failure_exit="${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
+  elif [[ -z "${detail}" ]]; then
     detail="curl failed for ${url}"
   fi
   if [[ -n "${RUN_ID}" ]]; then
@@ -408,14 +414,14 @@ write_phase_transport_error() {
     next_step="$(client_subshell_prepare; client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
   fi
 
-  record_failure "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
+  record_failure "${phase}" "${detail}" "${error_code}" "" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
   fi
   write_summary
-  exit 1
+  exit "${failure_exit}"
 }
 
 fail_local_phase() {

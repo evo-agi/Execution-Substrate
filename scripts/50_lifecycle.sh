@@ -31,15 +31,19 @@ client_validate_run_id_or_die "lifecycle" "${RUN_ID}"
 client_validate_integer_setting "lifecycle" "TIMEOUT_SECONDS" "${TIMEOUT_SECONDS}" 0 604800
 client_validate_integer_setting "lifecycle" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600
 
-status_path="$(mktemp)"
-logs_path="$(mktemp)"
-status_stderr="$(mktemp)"
-logs_stderr="$(mktemp)"
+status_path=""
+logs_path=""
+status_stderr=""
+logs_stderr=""
 cancel_path=""
 cancel_stderr=""
 trap 'trap "" INT TERM HUP PIPE; rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"; client_cleanup_request_status_files' EXIT
 # A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
 trap '' PIPE
+client_create_temporary_file "lifecycle" status_path
+client_create_temporary_file "lifecycle" logs_path
+client_create_temporary_file "lifecycle" status_stderr
+client_create_temporary_file "lifecycle" logs_stderr
 
 status_url="${ES_URL}/v1/executions/${RUN_ID}/status"
 logs_url="${ES_URL}/v1/executions/${RUN_ID}/logs"
@@ -186,8 +190,8 @@ if [[ "${terminal_state}" == "true" ]]; then
 fi
 
 if [[ "${DO_CANCEL}" == "1" ]]; then
-  cancel_path="$(mktemp)"
-  cancel_stderr="$(mktemp)"
+  client_create_temporary_file "cancel" cancel_path
+  client_create_temporary_file "cancel" cancel_stderr
   cancel_http=""
   if client_run_request POST "${cancel_url}" "" "${cancel_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${cancel_stderr}" cancel_http; then
     :

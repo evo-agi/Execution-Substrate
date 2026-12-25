@@ -27,12 +27,12 @@ client_require_readable_file_or_die "${PHASE}" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "${PHASE}" "CALLER_KEY" "${CALLER_KEY}"
 client_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
 
-tmp_response="$(client_subshell_prepare; mktemp)"
-tmp_stderr="$(client_subshell_prepare; mktemp)"
 # "true" from just before submit is sent until the outcome is recorded: the
 # accepted run ID, or the failure report. An end in between without a failure
 # report, as when a signal ends curl before it reaches this script, must not
 # leave the caller without a word about the run.
+tmp_response=""
+tmp_stderr=""
 SUBMIT_IN_FLIGHT="false"
 submit_status=""
 ACCEPTED_RUN_ID=""
@@ -99,6 +99,9 @@ write_stdout_line() {
 write_stdout_payload() {
   client_print_payload "$1" | cat 2>/dev/null
 }
+
+client_create_temporary_file "${PHASE}" tmp_response
+client_create_temporary_file "${PHASE}" tmp_stderr
 
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 

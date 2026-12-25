@@ -27,11 +27,13 @@ client_require_readable_file_or_die "${PHASE}" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "${PHASE}" "CALLER_KEY" "${CALLER_KEY}"
 client_require_json_file_or_die "${PHASE}" "PREPARE_JSON" "${PREPARE_JSON}"
 
-tmp_response="$(mktemp)"
-tmp_stderr="$(mktemp)"
+tmp_response=""
+tmp_stderr=""
 trap 'trap "" INT TERM HUP PIPE; rm -f "${tmp_response}" "${tmp_stderr}"; client_cleanup_request_status_files' EXIT
 # A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
 trap '' PIPE
+client_create_temporary_file "${PHASE}" tmp_response
+client_create_temporary_file "${PHASE}" tmp_stderr
 
 client_print_request_line POST "${PREPARE_URL}" "${PREPARE_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 

@@ -1197,8 +1197,15 @@ Operator helper ownership in the current slice:
   - execution failure after successful submit
   - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
+  - local temporary file failure (a temporary file could not be created before a request was sent; the helper exits `125`)
 - `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`,
   which means that only the script's own output could not be written; it is no category of a service.
+- `scripts/20_publish.sh`, `scripts/30_prepare.sh`, `scripts/40_submit.sh`, `scripts/50_lifecycle.sh`
+  and `scripts/60_execute_loop.sh` report a temporary file that cannot be created as
+  `local temporary file failure`: they exit `125`, which is neither a curl exit code nor another
+  exit code these scripts use, and send no request. `summary.json` of `scripts/60_execute_loop.sh`
+  records `temporary_file_error` as `error_code` for that failure when its work folder exists;
+  when the work folder itself cannot be made, the helper prints the same report without a summary.
 - after ES accepts a submit, each failure report of `scripts/60_execute_loop.sh` starts its
   stderr `next:` line and `summary.json` `next_step` with the accepted-run follow-up sentence,
   or the ended-run sentence once the run has ended, and puts the category's repair advice

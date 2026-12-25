@@ -833,8 +833,8 @@ echo 20260102T030405Z
 	}
 }
 
-// With no TMPDIR either, a helper asks for a folder in /tmp. It stops when it
-// gets none.
+// With no TMPDIR either, a helper asks for a folder in /tmp. When it cannot
+// make that folder it stops with the temporary-file cause and sends no request.
 func TestClientHelpersStopWithoutAnOutputFolder(t *testing.T) {
 	const mktemp = `#!/bin/sh
 case "$*" in
@@ -850,14 +850,10 @@ exec mktemp "$@"
 				t.Fatal(err)
 			}
 			run := ws.run(t, "bash", tool.script, tool.args(t), map[string]string{"TMPDIR": ""})
-			// macOS has /tmp behind a link, and the helpers use the real path.
-			tmp, err := filepath.EvalSymlinks("/tmp")
-			if err != nil {
-				t.Fatal(err)
-			}
-			asked := regexp.MustCompile(`stand-in mktemp: no folder for -d ` + regexp.QuoteMeta(tmp) + `/` + tool.prefix + tool.name + `-[0-9]{8}T[0-9]{6}Z-XXXXXX\n$`)
-			if run.exitCode == 0 || !asked.MatchString(run.output) || len(run.calls) != 0 {
-				t.Fatalf("exit code %d after requests %v, want a stop at the folder and no request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
+			want := temporaryFileFailureReport(tool.phase, "/tmp")
+			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
+				t.Fatalf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
+					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
 			}
 		})
 	}

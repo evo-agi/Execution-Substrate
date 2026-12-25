@@ -6,6 +6,11 @@
 CLIENT_CONNECT_TIMEOUT_SECONDS=10
 CLIENT_MAX_TIME_SECONDS=300
 
+# A temporary file that cannot be created is not curl's "could not connect"
+# (exit 7). Curl's documented exit codes stop at 100 and these helpers use 1,
+# 22, 23, 129, 130 and 143, so 125 is unused by both.
+CLIENT_TEMPORARY_FILE_EXIT_CODE=125
+
 # client_subshell_prepare is the first command in a command
 # substitution. A subshell killed by a signal that came to the whole process
 # group can send that signal to the group once more, which races with the
@@ -89,6 +94,10 @@ client_category_policy() {
   printf '%s\n' "admission policy refusal"
 }
 
+client_category_temporary_file() {
+  printf '%s\n' "local temporary file failure"
+}
+
 client_normalize_category() {
   local raw=$1
   local normalized
@@ -119,6 +128,9 @@ client_normalize_category() {
       ;;
     policy|admission-policy|admission_policy|"admission policy refusal")
       client_category_policy
+      ;;
+    temporary-file|temporary_file|temp-file|temp_file|"local temporary file failure")
+      client_category_temporary_file
       ;;
     *)
       return 1
@@ -155,6 +167,9 @@ client_category_key() {
       ;;
     "$(client_subshell_prepare; client_category_policy)")
       printf '%s\n' "policy"
+      ;;
+    "$(client_subshell_prepare; client_category_temporary_file)")
+      printf '%s\n' "input"
       ;;
     *)
       return 1
@@ -254,6 +269,11 @@ client_next_step_for_category() {
       ;;
     "$(client_subshell_prepare; client_category_policy)")
       printf '%s\n' "ES admission policy does not permit this run as requested${policy_retry}. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
+      ;;
+    "$(client_subshell_prepare; client_category_temporary_file)")
+      printf '%s%s\n' \
+        "No request was sent. Free space in the temporary folder named in the message, " \
+        "or set TMPDIR to a writable folder with free space${retry_tail} ${diagnostics} ${reference}"
       ;;
     *)
       if [[ "${include_retry}" == "true" ]]; then
@@ -746,7 +766,7 @@ client_run_request_run() {
       kill -HUP "$$"
     fi
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
-    return 7
+    return "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
   fi
   client_default_signals HUP
   if [[ "${client_request_hup}" == "true" ]]; then
@@ -786,6 +806,12 @@ client_cleanup_request_status_files() {
   rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".* 2>/dev/null || true
 }
 
+client_transport_failure_is_temporary_file_failure() {
+  local curl_exit=$1
+
+  [[ "${curl_exit}" == "${CLIENT_TEMPORARY_FILE_EXIT_CODE}" ]]
+}
+
 client_transport_failure_is_certificate_verify_failure() {
   local curl_exit=$1
 
@@ -802,6 +828,10 @@ client_category_for_transport_failure() {
   local stderr_path=$2
   local detail
 
+  if client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
+    client_category_temporary_file
+    return 0
+  fi
   detail="$(client_subshell_prepare; client_trimmed_file "${stderr_path}")"
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
     client_category_input
@@ -957,6 +987,9 @@ client_transport_failure_may_have_started_submit() {
   if [[ "${phase}" != "submit" ]]; then
     return 1
   fi
+  if client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
+    return 1
+  fi
   case "${curl_exit}" in
     5|6|7|35|51|58|60|77)
       return 1
@@ -1015,6 +1048,12 @@ client_next_step_for_transport_failure() {
 
   suffix="$(client_subshell_prepare; client_transport_failure_advice_suffix "${curl_exit}")"
 
+  if client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
+    cause="$(client_subshell_prepare; client_category_temporary_file)"
+    advice="$(client_subshell_prepare; client_next_step_for_category "${cause}" "${phase}")"
+    printf '%s%s\n' "${advice}" "${suffix}"
+    return 0
+  fi
   if [[ "${phase}" == "submit" ]]; then
     case "${curl_exit}" in
       18|23)
@@ -1061,6 +1100,44 @@ client_print_failure_report() {
   CLIENT_FAILURE_REPORTED="true"
 }
 
+client_temporary_file_failure_message() {
+  local folder=${1:-${TMPDIR:-/tmp}}
+
+  printf 'cannot create a temporary file in %s\n' "${folder}"
+}
+
+client_report_temporary_file_failure() {
+  local phase=$1
+  local folder=${2:-${TMPDIR:-/tmp}}
+  local category
+  local message
+  local next_step
+
+  category="$(client_subshell_prepare; client_category_temporary_file)"
+  message="$(client_subshell_prepare; client_temporary_file_failure_message "${folder}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}")"
+  client_report_local_failure "${phase}" "${category}" "${message}" "${next_step}"
+}
+
+client_exit_temporary_file_failure() {
+  local phase=$1
+  local folder=${2:-${TMPDIR:-/tmp}}
+
+  client_report_temporary_file_failure "${phase}" "${folder}"
+  exit "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
+}
+
+client_create_temporary_file() {
+  local phase=$1
+  local variable=$2
+  local path
+
+  if ! path="$(client_subshell_prepare; mktemp 2>/dev/null)"; then
+    client_exit_temporary_file_failure "${phase}"
+  fi
+  printf -v "${variable}" '%s' "${path}"
+}
+
 client_report_transport_failure() {
   local phase=$1
   local curl_exit=$2
@@ -1071,13 +1148,15 @@ client_report_transport_failure() {
   local next_step
 
   detail="$(client_subshell_prepare; client_trimmed_file "${stderr_path}")"
-  if [[ -z "${detail}" ]]; then
+  if client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
+    detail="$(client_subshell_prepare; client_temporary_file_failure_message)"
+  elif [[ -z "${detail}" ]]; then
     detail="curl failed for ${url}"
   fi
   category="$(client_subshell_prepare; client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
   next_step="$(client_subshell_prepare; client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
-  if [[ -s "${stderr_path}" ]]; then
+  if [[ -s "${stderr_path}" ]] && ! client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
   fi
@@ -1190,8 +1269,11 @@ client_make_output_folder_or_die() {
   local checked
   local check_status
   local next_step
+  local created
 
-  (umask 077 && mkdir -p -- "${base}") || exit 1
+  if ! (umask 077 && mkdir -p -- "${base}") 2>/dev/null; then
+    client_exit_temporary_file_failure "${phase}" "${base}"
+  fi
   # The answer is BASE's real path with a slash at the end: a link on the way
   # that somebody changes later leads nowhere else.
   if checked="$(client_subshell_prepare; python3 -I - "${base}" <<'PY'
@@ -1244,7 +1326,10 @@ PY
     client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${checked:-cannot check the output folder ${base}}" "${next_step}"
     exit 1
   fi
-  mktemp -d "${checked}${name}-XXXXXX"
+  if ! created="$(client_subshell_prepare; mktemp -d "${checked}${name}-XXXXXX" 2>/dev/null)"; then
+    client_exit_temporary_file_failure "${phase}" "${base}"
+  fi
+  printf '%s\n' "${created}"
 }
 
 client_validate_integer_setting() {
