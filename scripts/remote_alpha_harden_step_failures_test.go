@@ -230,6 +230,12 @@ python3() {
   if [[ "${caller}" != *_ensure_user ]]; then
     hardening_test_step "${caller}" "${step}" || return 1
   fi
+  # The largest file, in KiB, that the program for the summary can write. Bash
+  # 3.2 has made the file for its here document by now.
+  if [[ -n "${HARDENING_TEST_SUMMARY_LIMIT:-}" && "${caller}" == *_write_summary ]]; then
+    (ulimit -f "${HARDENING_TEST_SUMMARY_LIMIT}" && command python3 "$@")
+    return
+  fi
   command python3 "$@"
 }
 chown() {
@@ -1329,8 +1335,7 @@ func TestRemoteAlphaESConfigTLSPrepRemovesOnlyItsOwnSummary(t *testing.T) {
 func TestRemoteAlphaESConfigTLSPrepLeavesNoPartOfASummary(t *testing.T) {
 	t.Parallel()
 	host := newHardeningToolHost(t, "es")
-	// Room for each file of the run but the summary, which is the longest.
-	output, err := host.run(t, "HARDENING_TEST_AT_RESTART=ulimit -f 8")
+	output, err := host.run(t, "HARDENING_TEST_SUMMARY_LIMIT=1")
 	if err == nil || !strings.Contains(output, "File too large") {
 		t.Errorf("the tool ended with %v, want a write that fails; output:\n%s", err, output)
 	}
