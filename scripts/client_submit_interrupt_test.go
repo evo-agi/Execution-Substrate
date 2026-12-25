@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -163,6 +164,29 @@ func (want submitReport) lines() string {
 
 var submitReportStart = regexp.MustCompile(`(?m)^submit: failed$`)
 
+// runningBashMajorVersion asks the bash that the helper tests run for its
+// major version once.
+func runningBashMajorVersion(t *testing.T) int {
+	t.Helper()
+	const limit = 60 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-c", `printf '%s' "${BASH_VERSINFO[0]}"`)
+	cmd.Dir = executionSubstrateRepoRoot
+	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		t.Fatalf("bash BASH_VERSINFO within %s: %v", limit, ctx.Err())
+	}
+	if err != nil {
+		t.Fatalf("bash BASH_VERSINFO: %v", err)
+	}
+	version, err := strconv.Atoi(strings.TrimSpace(string(output)))
+	if err != nil {
+		t.Fatalf("bash BASH_VERSINFO[0] %q: %v", output, err)
+	}
+	return version
+}
+
 // wantSubmitReport checks that the output holds want in full, and no other
 // failure report. With cutShort the signal ended a first report before its
 // last line, so want comes after it.
@@ -206,6 +230,9 @@ type submitSignalCase struct {
 	// When it is not empty, the signal came after ES accepted the submit, so
 	// the output must carry this accepted-run follow-up instead of a report.
 	acceptedRunID string
+	// On bash older than 4, the handler runs after the line that reads the
+	// run ID, so this case ends with this accepted-run follow-up.
+	oldBashAcceptedRunID string
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -324,6 +351,7 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 }
 
 func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
+	bashMajor := runningBashMajorVersion(t)
 	for _, tc := range []submitSignalCase{
 		{name: "curl_ended_by_SIGTERM_first", curl: curlEnds("143"), command: "python3", nth: 1, signal: syscall.SIGTERM, want: noAnswerReport()},
 		{name: "curl_ended_by_SIGINT_first", curl: curlEnds("130"), command: "python3", nth: 2, signal: syscall.SIGINT, want: noAnswerReport()},
@@ -339,7 +367,15 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 			want:   unhandledAnswerReport("202"),
 			saved:  `{"run_id":"run-0123456789abcdef"}`,
 		},
-		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{
+			name:                 "accepted_run_id_not_read",
+			curl:                 curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			command:              "python3",
+			nth:                  1,
+			signal:               syscall.SIGTERM,
+			want:                 unhandledAnswerReport("202"),
+			oldBashAcceptedRunID: "run-0123456789abcdef",
+		},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_reported", curl: curlAnswers("202", `{}`), command: "python3", nth: 2, signal: syscall.SIGTERM, want: missingRunIDReport()},
 		{
@@ -360,11 +396,15 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 				"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
 				"SUBMIT_RESPONSE": responsePath,
 			})
-			if tc.acceptedRunID != "" {
+			acceptedRunID := tc.acceptedRunID
+			if tc.oldBashAcceptedRunID != "" && bashMajor < 4 {
+				acceptedRunID = tc.oldBashAcceptedRunID
+			}
+			if acceptedRunID != "" {
 				if submitReportStart.MatchString(run.output) {
 					t.Errorf("accepted signal printed a failure report:\n%s", run.output)
 				}
-				wantLine := "submit: " + acceptedRunOutcomeNextStep(tc.acceptedRunID)
+				wantLine := "submit: " + acceptedRunOutcomeNextStep(acceptedRunID)
 				if !strings.Contains(run.output, wantLine+"\n") {
 					t.Errorf("output lacks accepted follow-up %q:\n%s", wantLine, run.output)
 				}
@@ -718,7 +758,7 @@ func TestSubmitSignalAfterAcceptedAlwaysEndsWithRunIDAndFollowUp(t *testing.T) {
 		prefix string
 		skip   int
 	}{
-		{"signal_trap", "trap 'trap - INT", 1},
+		{"signal_trap", "trap 'trap - INT", 2},
 		{"accepted_run_id", `ACCEPTED_RUN_ID="${run_id}"`, 0},
 		{"submit_in_flight_false", `SUBMIT_IN_FLIGHT="false"`, 1},
 		{"accepted_line", `write_stdout_line "submit: accepted"`, 0},

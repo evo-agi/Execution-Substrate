@@ -23,26 +23,43 @@ import (
 func TestClientHelpersTrapSignalsOnlyInTheBashOfMacOS(t *testing.T) {
 	const script = `source "$1" || exit 1
 folder=$2
+export PATH="$folder:$PATH"
 CA_CERT=ca.pem
 stub_exit=0
 exec 5>&1
-state() { echo "[$1]" >&5; trap -p >&5; }
+state() {
+  trap - DEBUG
+  echo "[$1]" >&5
+  trap -p >&5
+  trap 'debug_hook "${BASH_COMMAND}"' DEBUG
+}
+debug_hook() {
+  if [[ "${BASH_COMMAND}" == "/bin/sh -c "* ]]; then
+    trap - DEBUG
+    echo "[during curl]" >&5
+    trap -p >&5
+    trap 'debug_hook "${BASH_COMMAND}"' DEBUG
+  fi
+}
+trap 'debug_hook "${BASH_COMMAND}"' DEBUG
 rm() {
   if [[ "$*" == *client-run-request-status* ]]; then
     state "before curl"
   fi
   command rm "$@"
 }
-curl() { state "during curl"; printf 200; return "${stub_exit}"; }
 request() {
   local answer=""
   client_run_request GET https://es.stub.test/ "" "${folder}/response" "" cert.pem key.pem "${folder}/stderr" answer || echo "exit $?"
 }
+export STUB_CURL_EXIT
 echo "${BASH_VERSINFO[0]}"
 state "sourced"
+STUB_CURL_EXIT=0
 request
 state "after curl"
 stub_exit=52
+STUB_CURL_EXIT=52
 request
 state "after a failed curl"
 TMPDIR="${folder}/missing"
@@ -52,8 +69,15 @@ state "without a temporary folder"`
 	if runtime.GOOS == "darwin" {
 		bash = "/bin/bash"
 	}
-	cmd := exec.Command(bash, "-c", script, "client-signal-traps-test", repoPath("scripts/internal/client_failures.sh"), t.TempDir())
+	folder := t.TempDir()
+	curlStandIn := "#!/bin/sh\nprintf '200'\nexit \"${STUB_CURL_EXIT:-0}\"\n"
+	if err := os.WriteFile(filepath.Join(folder, "curl"), []byte(curlStandIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, "-c", script, "client-signal-traps-test", repoPath("scripts/internal/client_failures.sh"), folder)
 	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = environmentWithValues(os.Environ(),
+		"PATH="+folder+string(os.PathListSeparator)+os.Getenv("PATH"))
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("bash: %v\n%s", err, output)

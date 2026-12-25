@@ -785,8 +785,9 @@ client_run_request_run() {
   # a command substitution is parsed. No command substitution runs while this
   # trap is set.
   trap 'client_request_hup="true"' HUP
+  trap 'trap - INT; kill -INT "$$"' INT
   if ! { mktemp "${client_request_status_template}" > "${client_request_status_file}"; } 2>/dev/null; then
-    client_default_signals HUP
+    client_default_signals INT HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
     fi
@@ -797,7 +798,7 @@ client_run_request_run() {
     return "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
   fi
   IFS= read -r client_request_status_path < "${client_request_status_file}" || client_request_status_path=""
-  client_default_signals HUP
+  client_default_signals INT HUP
   if [[ "${client_request_hup}" == "true" ]]; then
     kill -HUP "$$"
   fi
@@ -805,10 +806,6 @@ client_run_request_run() {
   exec 4<"${client_request_status_path}"
   rm -f "${client_request_status_path}" "${client_request_status_file}"
   local client_request_pid_file="${CLIENT_TEMPORARY_FOLDER}/request.pid"
-  local client_curl_is_function="false"
-  if [[ "$(client_subshell_prepare; type -t curl 2>/dev/null)" == "function" ]]; then
-    client_curl_is_function="true"
-  fi
   trap 'trap - INT; kill -INT "$$"' INT
   # No trap for these two while curl runs: bash would wait for curl to end
   # before it runs one.
@@ -816,12 +813,8 @@ client_run_request_run() {
   set +e
   rm -f "${client_request_pid_file}" 2>/dev/null || true
   CLIENT_REQUEST_PID_FILE="${client_request_pid_file}"
-  if [[ "${client_curl_is_function}" == "true" ]]; then
-    curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
-  else
-    /bin/sh -c 'set -e; printf "%s\n" "$$" > "$1"; shift; exec curl "$@"' \
-      client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
-  fi
+  /bin/sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; shift; exec curl "$@"' \
+    client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
   rm -f "${client_request_pid_file}" 2>/dev/null || true
   CLIENT_REQUEST_PID_FILE=""
@@ -889,7 +882,7 @@ client_ensure_temporary_folder() {
   if [[ -n "${CLIENT_TEMPORARY_FOLDER:-}" ]]; then
     return 0
   fi
-  if ! created="$(client_subshell_prepare; mktemp -d "${TMPDIR:-/tmp}/tmp.$$.XXXXXXXXXX" 2>/dev/null)"; then
+  if ! created="$(client_subshell_prepare; mktemp -d "${TMPDIR:-/tmp}/execution-substrate-client.$$.XXXXXXXXXX" 2>/dev/null)"; then
     return 1
   fi
   CLIENT_TEMPORARY_FOLDER="${created}"
@@ -904,7 +897,7 @@ client_remove_temporary_folder() {
     rm -rf -- "${CLIENT_TEMPORARY_FOLDER}" 2>/dev/null || true
     CLIENT_TEMPORARY_FOLDER=""
   fi
-  rm -rf -- "${TMPDIR:-/tmp}/tmp.$$".* 2>/dev/null || true
+  rm -rf -- "${TMPDIR:-/tmp}/execution-substrate-client.$$".* 2>/dev/null || true
   return 0
 }
 
