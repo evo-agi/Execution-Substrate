@@ -450,6 +450,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesStageArgumentRefusalsAndDefau
 		writeExecutable(t, fakeBin, "date", "#!/bin/sh\necho 20261224T000000Z\n")
 		writeExecutable(t, fakeBin, "printenv", "#!/bin/sh\nexit 1\n")
 		writeExecutable(t, fakeBin, "mkdir", "#!/bin/sh\nexec /bin/mkdir \"$@\"\n")
+		writeExecutable(t, fakeBin, "rm", "#!/bin/sh\nexec /bin/rm \"$@\"\n")
 		writeExecutable(t, fakeBin, "dirname", "#!/bin/sh\nexec /usr/bin/dirname \"$@\"\n")
 		outputDir := filepath.Join(tmp, "output")
 		body := fmt.Sprintf(`remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id no-python --output-dir %q
@@ -2332,6 +2333,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesStageNoninteractiveSudoPrefli
 	writeExecutable(t, fakeBin, "sudo", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 1\n", sudoLog))
 	writeExecutable(t, fakeBin, "ssh", `#!/bin/sh
 shift
+eval "set -- $*"
 exec "$@"
 `)
 	body := `

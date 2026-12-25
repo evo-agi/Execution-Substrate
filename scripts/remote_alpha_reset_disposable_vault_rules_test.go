@@ -81,17 +81,66 @@ func buildResetVaultRulesEnv(t *testing.T, fakeBin string, extra ...string) []st
 	return env
 }
 
+func resetVaultRulesShellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func resetVaultRulesFakeBin(env []string) string {
+	path := ""
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "PATH=") {
+			path = strings.TrimPrefix(entry, "PATH=")
+		}
+	}
+	for _, dir := range filepath.SplitList(path) {
+		data, err := os.ReadFile(filepath.Join(dir, "vault"))
+		if err == nil && strings.Contains(string(data), "# reset-vault-rules-standin") {
+			return dir
+		}
+	}
+	return ""
+}
+
+func writeResetVaultRulesVaultSettings(t *testing.T, env []string) {
+	t.Helper()
+	fakeBin := resetVaultRulesFakeBin(env)
+	if fakeBin == "" {
+		return
+	}
+	var settings strings.Builder
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if key != "RESET_RULES_CALLS" && !strings.HasPrefix(key, "RESET_RULES_VAULT_") {
+			continue
+		}
+		settings.WriteString(key)
+		settings.WriteString("=")
+		settings.WriteString(resetVaultRulesShellQuote(value))
+		settings.WriteString("\n")
+	}
+	path := filepath.Join(fakeBin, "vault.settings")
+	if err := os.WriteFile(path, []byte(settings.String()), 0o600); err != nil {
+		t.Fatalf("write vault stand-in settings: %v", err)
+	}
+}
+
 // setupResetVaultRulesFakeBin writes portable stand-ins for the commands the
 // reset helper runs. Every call appends to RESET_RULES_CALLS.
 func setupResetVaultRulesFakeBin(t *testing.T) string {
 	t.Helper()
 	fakeBin := t.TempDir()
+	settingsPath := resetVaultRulesShellQuote(filepath.Join(fakeBin, "vault.settings"))
+	stoppedPath := resetVaultRulesShellQuote(filepath.Join(fakeBin, "vault-service-stopped"))
+	otherPath := resetVaultRulesShellQuote(filepath.Join(fakeBin, "vault-other"))
 	writeExecutable(t, fakeBin, "find", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, fakeBin, "sleep", `#!/bin/sh
 printf 'sleep %s\n' "$*" >> "$RESET_RULES_CALLS"
 exit 0
 `)
-	writeExecutable(t, fakeBin, "systemctl", `#!/bin/sh
+	systemctlScript := `#!/bin/sh
 printf 'systemctl %s\n' "$*" >> "$RESET_RULES_CALLS"
 if [ -n "${RESET_RULES_SYSTEMCTL_FAIL-}" ]; then
     exit 1
@@ -107,8 +156,14 @@ if [ "$1" = "show" ]; then
     value=$(printenv "$key" || true)
     printf '%s\n' "$value"
 fi
+case "$1" in
+    start) rm -f __STOPPED__ ;;
+    stop) : > __STOPPED__ ;;
+esac
 exit 0
-`)
+`
+	systemctlScript = strings.ReplaceAll(systemctlScript, "__STOPPED__", stoppedPath)
+	writeExecutable(t, fakeBin, "systemctl", systemctlScript)
 	writeExecutable(t, fakeBin, "pgrep", `#!/bin/sh
 printf 'pgrep %s\n' "$*" >> "$RESET_RULES_CALLS"
 if [ -n "${RESET_RULES_PGREP_FINDS-}" ]; then
@@ -116,12 +171,18 @@ if [ -n "${RESET_RULES_PGREP_FINDS-}" ]; then
 fi
 exit 1
 `)
-	writeExecutable(t, fakeBin, "vault", `#!/bin/sh
+	vaultScript := `#!/bin/sh
+# reset-vault-rules-standin
+. __SETTINGS__ 2>/dev/null || true
+RESET_RULES_CALLS="${RESET_RULES_CALLS:-/dev/null}"
 printf 'vault %s\n' "$*" >> "$RESET_RULES_CALLS"
 printf 'vault-env addr=%s\n' "${VAULT_ADDR-<unset>}" >> "$RESET_RULES_CALLS"
 printf 'vault-env cacert=%s\n' "${VAULT_CACERT-<unset>}" >> "$RESET_RULES_CALLS"
 printf 'vault-env skip=%s\n' "${VAULT_SKIP_VERIFY-<unset>}" >> "$RESET_RULES_CALLS"
 printf 'vault-env token=%s\n' "${VAULT_TOKEN-<unset>}" >> "$RESET_RULES_CALLS"
+if [ -e __STOPPED__ ] && [ ! -e __OTHER__ ]; then
+    exit 1
+fi
 if [ "$1" = "status" ]; then
     count_file="${RESET_RULES_VAULT_STATUS_COUNT:-$RESET_RULES_CALLS.status-count}"
     count=0
@@ -131,7 +192,7 @@ if [ "$1" = "status" ]; then
     count=$((count + 1))
     printf '%s' "$count" > "$count_file"
     key="RESET_RULES_VAULT_STATUS_${count}"
-    response=$(printenv "$key" || true)
+    eval "response=\${$key-}"
     if [ -z "$response" ]; then
         response="${RESET_RULES_VAULT_STATUS_DEFAULT-}"
     fi
@@ -161,7 +222,11 @@ if [ "$1" = "operator" ] && [ "$2" = "unseal" ]; then
     exit 0
 fi
 exit 0
-`)
+`
+	vaultScript = strings.ReplaceAll(vaultScript, "__SETTINGS__", settingsPath)
+	vaultScript = strings.ReplaceAll(vaultScript, "__STOPPED__", stoppedPath)
+	vaultScript = strings.ReplaceAll(vaultScript, "__OTHER__", otherPath)
+	writeExecutable(t, fakeBin, "vault", vaultScript)
 	writeExecutable(t, fakeBin, "sudo", `#!/bin/sh
 printf 'sudo %s\n' "$*" >> "$RESET_RULES_CALLS"
 if [ "$1" = "-n" ]; then
@@ -229,6 +294,7 @@ func runResetVaultRulesCommand(t *testing.T, name string, args []string, dir str
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	writeResetVaultRulesVaultSettings(t, env)
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		t.Fatalf("command %s timed out", name)
@@ -251,7 +317,11 @@ func buildResetVaultRulesShellFunctions(env []string) string {
 			return ""
 		}
 	}
-	return `find() {
+	stoppedPath := ""
+	if fakeBin := resetVaultRulesFakeBin(env); fakeBin != "" {
+		stoppedPath = resetVaultRulesShellQuote(filepath.Join(fakeBin, "vault-service-stopped"))
+	}
+	functions := `find() {
     return 0
 }
 sleep() {
@@ -275,6 +345,11 @@ systemctl() {
         value="${!key-}"
         printf '%s\n' "${value}"
     fi
+    if [[ "$1" = "start" ]]; then
+        rm -f __STOPPED__
+    elif [[ "$1" = "stop" ]]; then
+        : > __STOPPED__
+    fi
     return 0
 }
 pgrep() {
@@ -283,53 +358,6 @@ pgrep() {
         return 0
     fi
     return 1
-}
-vault() {
-    printf 'vault %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
-    printf 'vault-env addr=%s\n' "${VAULT_ADDR-<unset>}" >> "${RESET_RULES_CALLS:-/dev/null}"
-    printf 'vault-env cacert=%s\n' "${VAULT_CACERT-<unset>}" >> "${RESET_RULES_CALLS:-/dev/null}"
-    printf 'vault-env skip=%s\n' "${VAULT_SKIP_VERIFY-<unset>}" >> "${RESET_RULES_CALLS:-/dev/null}"
-    printf 'vault-env token=%s\n' "${VAULT_TOKEN-<unset>}" >> "${RESET_RULES_CALLS:-/dev/null}"
-    if [[ "$1" = "status" ]]; then
-        local count_file count key response
-        count_file="${RESET_RULES_VAULT_STATUS_COUNT:-${RESET_RULES_CALLS:-/dev/null}.status-count}"
-        count=0
-        if [[ -f "$count_file" ]]; then
-            IFS= read -r count < "$count_file" || count=0
-        fi
-        count=$((count + 1))
-        printf '%s\n' "$count" > "$count_file"
-        key="RESET_RULES_VAULT_STATUS_${count}"
-        response="${!key-}"
-        if [[ -z "$response" ]]; then
-            response="${RESET_RULES_VAULT_STATUS_DEFAULT-}"
-        fi
-        if [[ -n "${RESET_RULES_VAULT_STATUS_STDERR-}" ]]; then
-            printf '%s\n' "${RESET_RULES_VAULT_STATUS_STDERR}" >&2
-        fi
-        if [[ "$response" = "__FAIL__" ]]; then
-            return 2
-        fi
-        if [[ "$response" = "__EMPTY__" ]]; then
-            return 0
-        fi
-        printf '%s\n' "$response"
-        return 0
-    fi
-    if [[ "$1" = "operator" && "$2" = "init" ]]; then
-        if [[ -n "${RESET_RULES_VAULT_INIT_FAIL-}" ]]; then
-            return 1
-        fi
-        printf '%s\n' "${RESET_RULES_VAULT_INIT_OUTPUT-}"
-        return 0
-    fi
-    if [[ "$1" = "operator" && "$2" = "unseal" ]]; then
-        if [[ -n "${RESET_RULES_VAULT_UNSEAL_FAIL-}" ]]; then
-            return 1
-        fi
-        return 0
-    fi
-    return 0
 }
 sudo() {
     printf 'sudo %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
@@ -390,6 +418,7 @@ date() {
     return 0
 }
 `
+	return strings.ReplaceAll(functions, "__STOPPED__", stoppedPath)
 }
 
 func runResetVaultRulesShell(t *testing.T, helper, program, stdin string, env []string) (string, string, int) {
@@ -1146,49 +1175,86 @@ func TestResetVaultRulesVaultEnvPrefix(t *testing.T) {
 	t.Parallel()
 	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
-	fakeBin := setupResetVaultRulesFakeBin(t)
 	ca := filepath.Join(base, "ca.pem")
 	if err := os.WriteFile(ca, []byte("ca\n"), 0o644); err != nil {
 		t.Fatalf("write ca: %v", err)
 	}
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
 	program := `vault_env_prefix "$ADDR" "$CACERT"
-/bin/sh -c 'printf "ADDR=%s\n" "${VAULT_ADDR-<unset>}"
-printf "CACERT=%s\n" "${VAULT_CACERT-<unset>}"
-printf "SKIP=%s\n" "${VAULT_SKIP_VERIFY-<unset>}"
-printf "TOKEN=%s\n" "${VAULT_TOKEN-<unset>}"'`
-	env := buildResetVaultRulesEnv(t, fakeBin,
-		"HOME="+filepath.Join(base, "home"),
-		"RESET_RULES_CALLS="+filepath.Join(base, "calls"),
-	)
-	env = append(env, "ADDR=https://vault.test:8200", "CACERT="+ca, "VAULT_SKIP_VERIFY=true", "VAULT_TOKEN=ambient-token")
-	stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
-	want := "ADDR=https://vault.test:8200\nCACERT=" + ca + "\nSKIP=<unset>\nTOKEN=<unset>\n"
-	if code != 0 || stdout != want {
-		t.Fatalf("with readable CA: exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, want)
+printf 'ADDR=%s\n' "${VAULT_ADDR-<unset>}"
+printf 'CACERT=%s\n' "${VAULT_CACERT-<unset>}"
+vault_cli status >/dev/null`
+	type row struct {
+		name, addr, cacert, wantProblem string
 	}
-	env = append(env[:len(env)-4], "ADDR=https://vault.test:8200", "CACERT=", "VAULT_SKIP_VERIFY=false", "VAULT_TOKEN=ambient-token")
-	stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", env)
-	want = "ADDR=https://vault.test:8200\nCACERT=<unset>\nSKIP=false\nTOKEN=<unset>\n"
-	if code != 0 || stdout != want {
-		t.Fatalf("with operator skip-verify: exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, want)
+	noCAProblem := "found no CA file to check Vault's certificate with, so nothing was sent to Vault; " +
+		"run remote_alpha_reset_disposable_vault.sh on the host with --vault-cacert <file>"
+	cannotReadProblem := func(path string) string {
+		return me.Username + " cannot read a CA file at " + path + " to check Vault's certificate with, " +
+			"so nothing was sent to Vault; run remote_alpha_reset_disposable_vault.sh on the host with --vault-cacert <file>"
 	}
-	env = append(env[:len(env)-4], "ADDR=https://vault.test:8200", "CACERT=")
-	stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", env)
-	want = "ADDR=https://vault.test:8200\nCACERT=<unset>\nSKIP=true\nTOKEN=<unset>\n"
-	if code != 0 || stdout != want {
-		t.Fatalf("without CA: exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, want)
+	notHTTPSProblem := func(addr string) string {
+		return "the Vault address " + addr + " does not start with https://, " +
+			"so Vault's certificate cannot be checked and nothing was sent to it; " +
+			"run remote_alpha_reset_disposable_vault.sh on the host with --vault-addr https://<host>:<port>"
+	}
+	rows := []row{
+		{name: "readable CA", addr: "https://vault.test:8200", cacert: ca},
+		{name: "no CA", addr: "https://vault.test:8200", wantProblem: noCAProblem},
+		{name: "missing CA", addr: "https://vault.test:8200", cacert: ca + ".gone", wantProblem: cannotReadProblem(ca + ".gone")},
+		{name: "not https", addr: "http://vault.test:8200", cacert: ca, wantProblem: notHTTPSProblem("http://vault.test:8200")},
 	}
 	if os.Geteuid() != 0 {
 		unreadable := filepath.Join(base, "unreadable-ca.pem")
 		if err := os.WriteFile(unreadable, []byte("ca\n"), 0o000); err != nil {
 			t.Fatalf("write unreadable ca: %v", err)
 		}
-		env = append(env[:len(env)-4], "ADDR=https://vault.test:8200", "CACERT="+unreadable)
-		stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", env)
-		want = "ADDR=https://vault.test:8200\nCACERT=<unset>\nSKIP=true\nTOKEN=<unset>\n"
-		if code != 0 || stdout != want {
-			t.Fatalf("with unreadable CA: exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, want)
-		}
+		rows = append(rows, row{name: "unreadable CA", addr: "https://vault.test:8200", cacert: unreadable,
+			wantProblem: cannotReadProblem(unreadable)})
+	}
+	for _, tc := range rows {
+		t.Run(strings.ReplaceAll(tc.name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			fakeBin := setupResetVaultRulesFakeBin(t)
+			calls := filepath.Join(t.TempDir(), "calls")
+			env := buildResetVaultRulesEnv(t, fakeBin,
+				"HOME="+filepath.Join(base, "home"),
+				"RESET_RULES_CALLS="+calls,
+				"ADDR="+tc.addr,
+				"CACERT="+tc.cacert,
+				"VAULT_SKIP_VERIFY=true",
+				"VAULT_TOKEN=ambient-token",
+			)
+			stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
+			if tc.wantProblem != "" {
+				if code != 1 || stdout != "" || stderr != "[ERROR] "+tc.wantProblem+"\n" {
+					t.Fatalf("refusal: exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, tc.wantProblem)
+				}
+				if log := readResetVaultRulesCalls(t, calls); log != "" {
+					t.Fatalf("refusal ran Vault CLI:\n%s", log)
+				}
+				return
+			}
+			want := "ADDR=https://vault.test:8200\nCACERT=" + ca + "\n"
+			if code != 0 || stdout != want || stderr != "" {
+				t.Fatalf("with readable CA: exit=%d stdout=%q stderr=%q, want %q", code, stdout, stderr, want)
+			}
+			log := readResetVaultRulesCalls(t, calls)
+			for _, wantLine := range []string{
+				"vault status\n",
+				"vault-env addr=https://vault.test:8200\n",
+				"vault-env cacert=" + ca + "\n",
+				"vault-env skip=<unset>\n",
+				"vault-env token=<unset>\n",
+			} {
+				if !strings.Contains(log, wantLine) {
+					t.Fatalf("Vault CLI log missing %q:\n%s", wantLine, log)
+				}
+			}
+		})
 	}
 }
 
@@ -1328,10 +1394,16 @@ func TestResetVaultRulesVaultStatusJSONAndFields(t *testing.T) {
 	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
 	calls := filepath.Join(base, "calls")
+	ca := filepath.Join(base, "ca.pem")
+	if err := os.WriteFile(ca, []byte("ca\n"), 0o644); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
 	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
 		"RESET_RULES_CALLS="+calls,
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
+		"VAULT_ADDR=https://status.test:8200",
+		"VAULT_CACERT="+ca,
 		`RESET_RULES_VAULT_STATUS_1={"initialized":true,"sealed":false,"note":"ok"}`,
 		"RESET_RULES_VAULT_STATUS_STDERR=status-noise",
 	)
@@ -1379,13 +1451,18 @@ func TestResetVaultRulesPrintVaultStatusUsesSummaryEvidence(t *testing.T) {
 	if err := os.WriteFile(summary, []byte(content), 0o600); err != nil {
 		t.Fatalf("write summary: %v", err)
 	}
+	ca := filepath.Join(base, "ca.pem")
+	if err := os.WriteFile(ca, []byte("ca\n"), 0o644); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
 	program := `VAULT_WORKLOAD_AUTH_SUMMARY_PATH=` + strconv.Quote(summary) + `
-VAULT_ADDR=https://status.test:8200
 print_vault_status`
 	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
 		"RESET_RULES_CALLS="+filepath.Join(base, "calls"),
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
+		"VAULT_ADDR=https://status.test:8200",
+		"VAULT_CACERT="+ca,
 		"RESET_RULES_VAULT_STATUS_DEFAULT=__FAIL__",
 	)
 	stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
@@ -1406,20 +1483,24 @@ print_vault_status`
 		t.Fatalf("write partial summary: %v", err)
 	}
 	program = `VAULT_WORKLOAD_AUTH_SUMMARY_PATH=` + strconv.Quote(partial) + `
-VAULT_ADDR=https://status.test:8200
 print_vault_status || true`
 	stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", env)
 	if code != 0 || !strings.Contains(stderr, "sealed=true") {
 		t.Fatalf("partial summary evidence: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
+	availableCa := filepath.Join(base, "available-ca.pem")
+	if err := os.WriteFile(availableCa, []byte("ca\n"), 0o644); err != nil {
+		t.Fatalf("write available ca: %v", err)
+	}
 	availableEnv := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
 		"RESET_RULES_CALLS="+filepath.Join(base, "calls-available"),
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
+		"VAULT_ADDR=https://status.test:8200",
+		"VAULT_CACERT="+availableCa,
 		`RESET_RULES_VAULT_STATUS_DEFAULT={"initialized":true,"sealed":false}`,
 	)
-	program = `VAULT_ADDR=https://status.test:8200
-print_vault_status`
+	program = `print_vault_status`
 	stdout, stderr, code = runResetVaultRulesShell(t, helper, program, "", availableEnv)
 	if code != 0 || !strings.Contains(stdout, "initialized=true sealed=false") {
 		t.Fatalf("available status: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -1486,20 +1567,30 @@ func TestResetVaultRulesWaitForVaultStatusLimits(t *testing.T) {
 	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
 	base := mustResetVaultRulesTempDir(t)
 	calls := filepath.Join(base, "calls")
+	ca := filepath.Join(base, "ca.pem")
+	if err := os.WriteFile(ca, []byte("ca\n"), 0o644); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
 	env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
 		"HOME="+filepath.Join(base, "home"),
 		"RESET_RULES_CALLS="+calls,
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
+		"VAULT_ADDR=https://wait.test:8200",
+		"VAULT_CACERT="+ca,
 		"RESET_RULES_VAULT_STATUS_DEFAULT=__FAIL__",
 	)
-	program := `VAULT_ADDR=https://wait.test:8200
-wait_for_vault_status`
+	program := `wait_for_vault_status`
 	stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
 	if code != 1 || stdout != "" {
 		t.Fatalf("wait failure: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	if !strings.Contains(stderr, "Vault CLI did not become reachable at https://wait.test:8200") {
 		t.Fatalf("wait refusal missing address: %q", stderr)
+	}
+	noAnswer := "Vault CLI did not become reachable at https://wait.test:8200; if Vault runs there, check that its certificate names that address " +
+		"and was signed by the CA in " + ca + ", or give the right one with --vault-cacert <file>"
+	if !strings.Contains(stderr, noAnswer) {
+		t.Fatalf("wait refusal missing CA message %q: %q", noAnswer, stderr)
 	}
 	log := readResetVaultRulesCalls(t, calls)
 	if got := strings.Count(log, "vault status -format=json\n"); got != 30 {
@@ -1513,6 +1604,8 @@ wait_for_vault_status`
 		"HOME="+filepath.Join(base, "home"),
 		"RESET_RULES_CALLS="+calls2,
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
+		"VAULT_ADDR=https://wait.test:8200",
+		"VAULT_CACERT="+ca,
 		"RESET_RULES_VAULT_STATUS_DEFAULT=__FAIL__",
 		`RESET_RULES_VAULT_STATUS_2={"initialized":true,"sealed":false}`,
 	)
@@ -1615,6 +1708,9 @@ func TestResetVaultRulesUnsealOnlyActiveVault(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Mode: unseal-only",
+		"Vault unit: vault.service",
+		"Vault config path: " + f.config,
+		"Vault CLI address: https://mode-vault.test:8200",
 		"vault.service is already active",
 		"Vault already reports sealed=false; no unseal prompt needed.",
 		"Vault sealed=false verified.",
@@ -1666,6 +1762,9 @@ func TestResetVaultRulesUnsealOnlyInactiveStartsAndUnseals(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Mode: unseal-only",
+		"Vault unit: vault.service",
+		"Vault config path: " + f.config,
+		"Vault CLI address: https://mode-vault.test:8200",
 		"Starting vault.service because current state is inactive",
 		"Vault initialized=true sealed=true",
 		"Vault sealed=false verified.",
@@ -1675,8 +1774,14 @@ func TestResetVaultRulesUnsealOnlyInactiveStartsAndUnseals(t *testing.T) {
 			t.Fatalf("unseal-only output missing %q:\n%s", want, stdout)
 		}
 	}
-	if !strings.Contains(stderr, "Press Enter to run vault operator unseal interactively") {
-		t.Fatalf("unseal-only did not prompt before unseal:\n%s", stderr)
+	for _, want := range []string{
+		"The next command prompts for the existing unseal key interactively.",
+		"Do not pass the unseal key as a command-line argument, paste it into chat, or store it in shell history.",
+		"Press Enter to run vault operator unseal interactively",
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("unseal-only stderr missing %q:\n%s", want, stderr)
+		}
 	}
 	log := readResetVaultRulesCalls(t, f.calls)
 	if got := countResetVaultRulesLine(log, "systemctl start vault.service"); got != 1 {
@@ -1719,7 +1824,9 @@ func TestResetVaultRulesUnsealOnlyRefusals(t *testing.T) {
 			`RESET_RULES_VAULT_STATUS_DEFAULT={"initialized":false,"sealed":true}`,
 		)
 		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--unseal-only"}, "require_tty() { :; }", "\n", env)
-		if code != 1 || !strings.Contains(stderr, "Vault is not initialized; --unseal-only will not run init") {
+		notInitialized := "Vault is not initialized, and anyone who reaches it can initialize it; " +
+			"run --execute-reset, or stop Vault with: sudo systemctl stop vault.service"
+		if code != 1 || !strings.Contains(stderr, notInitialized) {
 			t.Fatalf("initialized false: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 		log := readResetVaultRulesCalls(t, f.calls)
@@ -1904,7 +2011,9 @@ func TestResetVaultRulesExecuteResetCompletesAndPreservesBackup(t *testing.T) {
 	for _, want := range []string{
 		"Vault unit: vault.service",
 		"Vault service user/group: " + f.username + ":" + f.group,
+		"Vault config path: " + f.config,
 		"Vault raft path to move: " + f.raft,
+		"Starting vault.service",
 		"Vault sealed=false verified.",
 		"Old raft storage backup: " + backup,
 		"Post-unseal workload-auth checker skipped",
@@ -1916,12 +2025,30 @@ func TestResetVaultRulesExecuteResetCompletesAndPreservesBackup(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Confirm destructive reset for disposable Remote Alpha Vault.",
-		"Press Enter to run vault operator init interactively",
+		"DESTRUCTIVE DISPOSABLE REMOTE ALPHA VAULT RESET",
+		"This will stop vault.service, move the existing Vault raft storage aside, and initialize a new Vault.",
+		"All existing Vault data in this disposable Alpha storage will become unavailable unless restored from the timestamped backup.",
+		"Codex must not run this mode. Only the operator should run it in an interactive SSH terminal.",
+		"The reset now runs through to vault operator init, which prints the new unseal key and root token to this terminal.",
+		"Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager.",
+		"Press Enter to run the reset and vault operator init, or Ctrl-C to stop with no changes.",
+		"Store the newly printed unseal key and root token in your private password manager now.",
+		"Do not put either value in repo files, .out, logs, support bundles, retained bundles, shell history, or prompts.",
 		"Press Enter after the secret material has been stored privately",
+		"The next command prompts for the unseal key interactively. Do not pass the key as a command-line argument.",
 		"Press Enter to run vault operator unseal interactively",
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("execute reset prompt missing %q:\n%s", want, stderr)
+		}
+	}
+	readiness := strings.Index(stderr, "Press Enter to run the reset and vault operator init, or Ctrl-C to stop with no changes.")
+	for _, warning := range []string{
+		"The reset now runs through to vault operator init, which prints the new unseal key and root token to this terminal.",
+		"Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager.",
+	} {
+		if at := strings.Index(stderr, warning); at < 0 || at > readiness {
+			t.Fatalf("warning %q did not precede the readiness prompt:\n%s", warning, stderr)
 		}
 	}
 	info, err := os.Lstat(f.raft)
@@ -1984,8 +2111,10 @@ func TestResetVaultRulesExecuteResetCompletesAndPreservesBackup(t *testing.T) {
 		}
 		position += 1 + next
 	}
-	if got := strings.Count(log, "vault status -format=json\n"); got != 2 {
-		t.Fatalf("execute reset made %d status calls, want 2:\n%s", got, log)
+	// One status call while Vault is stopped, one after the start, one after
+	// the unseal.
+	if got := strings.Count(log, "vault status -format=json\n"); got != 3 {
+		t.Fatalf("execute reset made %d status calls, want 3:\n%s", got, log)
 	}
 	if !strings.Contains(log, "vault-env addr=https://mode-vault.test:8200") || !strings.Contains(log, "vault-env cacert="+f.ca) {
 		t.Fatalf("execute reset Vault CLI missing config address or CA:\n%s", log)
@@ -2122,7 +2251,7 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 			t.Fatalf("write sentinel: %v", err)
 		}
 		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--execute-reset"}, "require_tty() { :; }",
-			"RESET DISPOSABLE REMOTE ALPHA VAULT\n", f.env)
+			"RESET DISPOSABLE REMOTE ALPHA VAULT\n\n", f.env)
 		if code != 1 || !strings.Contains(stderr, "backup path already exists: "+backup) {
 			t.Fatalf("existing backup: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
@@ -2308,12 +2437,21 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("init prompt EOF: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
-		if !strings.Contains(stderr, "Press Enter to run vault operator init interactively") {
-			t.Fatalf("init prompt missing:\n%s", stderr)
+		if !strings.Contains(stderr, "Press Enter to run the reset and vault operator init, or Ctrl-C to stop with no changes.") {
+			t.Fatalf("readiness prompt missing:\n%s", stderr)
 		}
 		log := readResetVaultRulesCalls(t, f.calls)
-		if strings.Contains(log, "vault operator init") || strings.Contains(log, "vault operator unseal") {
-			t.Fatalf("init ran without enter:\n%s", log)
+		for _, forbidden := range []string{"systemctl stop", "systemctl start", "date ", "python3", "vault operator"} {
+			if strings.Contains(log, forbidden) {
+				t.Fatalf("reset ran %q without enter:\n%s", forbidden, log)
+			}
+		}
+		if got := mustRead(t, f.oldFile); got != "old raft bytes\n" {
+			t.Fatalf("readiness prompt EOF changed raft data: %q", got)
+		}
+		backup := f.raft + ".remote-alpha-reset-backup-20260102T030405Z"
+		if _, err := os.Lstat(backup); !os.IsNotExist(err) {
+			t.Fatalf("readiness prompt EOF created backup: %v", err)
 		}
 	})
 	t.Run("store prompt waits for enter", func(t *testing.T) {
@@ -2365,7 +2503,7 @@ confirm() {
   rm -rf "$RESET_RULES_RAFT_TO_REPLACE"
   printf 'changed\n' > "$RESET_RULES_RAFT_TO_REPLACE"
 }`
-		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--execute-reset"}, overrides, "", env)
+		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--execute-reset"}, overrides, "\n", env)
 		if code != 1 || !strings.Contains(stderr, "Vault raft path is not an existing directory: "+f.raft) {
 			t.Fatalf("post-confirm change: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
