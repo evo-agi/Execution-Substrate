@@ -575,15 +575,36 @@ remove_walk_files
 exec 3>&-
 rm -f -- "$list"
 list=
-# A runtime record that is neither empty nor the 4096 spaces ARS fills it with,
-# or a marker of a failed sync, starts ARS with its writes stopped, unless the
-# host rebooted since. So can the run mark of an ARS that did not end in order.
-# Such an ARS never writes the index and serves the one it finds, so the check
-# leaves the index alone. Otherwise ARS writes it again when it starts.
-record_size=$(wc -c < "$runtime/ars-sync-state") && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c) || exit 1
+# A runtime record that is neither empty nor the 4096 spaces an earlier version
+# filled it with, nor a clean record carrying its run ID, or a marker of a
+# failed sync, starts ARS with its writes stopped, unless the host rebooted
+# since. So can the run mark of an ARS that did not end in order. Such an ARS
+# never writes the index and serves the one it finds, so the check leaves the
+# index alone. Otherwise ARS writes it again when it starts.
+record_size=$(wc -c < "$runtime/ars-sync-state" | tr -d ' ') && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c | tr -d ' ') || exit 1
 case $record_size:$record_text in
   0:0 | 4096:0) ;;
-  *) exit 0 ;;
+  *)
+    [ "$record_size" -eq 4096 ] || exit 0
+    record_json=$(tr -d ' ' < "$runtime/ars-sync-state") || exit 1
+    prefix='{"id":"'
+    suffix='","boot_id":"'
+    case $record_json in
+      "$prefix"*"$suffix"*'"}') ;;
+      *) exit 0 ;;
+    esac
+    rest=${record_json#"$prefix"}
+    id=${rest%%"$suffix"*}
+    rest=${rest#*"$suffix"}
+    boot=${rest%??}
+    [ ${#id} -eq 32 ] || exit 0
+    case $id in
+      *[!0-9a-f]*) exit 0 ;;
+    esac
+    case $boot in
+      *[!0-9a-f-]*) exit 0 ;;
+    esac
+    ;;
 esac
 for e in "$root/.ars-sync-failed" "$dir/.ars-sync-failed" "$root/.ars-running"; do
   [ ! -e "$e" ] || exit 0

@@ -82,8 +82,16 @@ func onRecordWrite(n int, matches func(page []byte) bool, act func(write func([]
 	}
 }
 
-func isMark(page []byte) bool    { return bytes.Contains(page, []byte(`"sync_under_way":`)) }
-func isBlank(page []byte) bool   { return bytes.Equal(page, blankRuntimeRecord()) }
+func isMark(page []byte) bool { return bytes.Contains(page, []byte(`"sync_under_way":`)) }
+
+func isBlank(page []byte) bool {
+	if bytes.Equal(page, blankRuntimeRecord()) {
+		return true
+	}
+	var marker syncFailureMarker
+	return json.Unmarshal(page, &marker) == nil && marker.clean()
+}
+
 func isFailure(page []byte) bool { return !isMark(page) && !isBlank(page) }
 
 var killPoints = map[string]killPoint{
@@ -358,7 +366,7 @@ func TestEverySyncIsMarkedWhileItRuns(t *testing.T) {
 			t.Fatalf("%s: marks = %+v, want %d", name, marks, c.syncs)
 		}
 		for i, mark := range marks {
-			want := syncFailureMarker{BootID: bootA, SyncUnderWay: (*syncs)[i].name, FailedRegistration: c.registration}
+			want := syncFailureMarker{ID: recordRunID, BootID: bootA, SyncUnderWay: (*syncs)[i].name, FailedRegistration: c.registration}
 			if mark != want {
 				t.Fatalf("%s: mark of sync %d = %+v, want %+v", name, i+1, mark, want)
 			}
@@ -478,6 +486,9 @@ func TestARuntimeRecordCutShortAtAnyByteIsNotTakenForClean(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := writeRuntimeRecordAt(t, runtimeDir, record)
+		if err := os.Remove(filepath.Join(storageRoot, runMarkName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
 		if err := restartARS(t, runtimeDir, storageRoot); err != nil {
 			t.Fatal(err)
 		}
@@ -899,5 +910,54 @@ func firstOf(channel <-chan error) error {
 		return err
 	default:
 		return nil
+	}
+}
+
+// The runtime record carries ARS's run ID at every byte of an overwrite in
+// place, and a cut write never makes a record with a mark or a failure read
+// as clean. The record starts with the run ID and the boot ID, which every
+// write of one ARS process shares, so any mix of the old and new records
+// holds them whole.
+func TestTheRunIDIsInTheRuntimeRecordAtEveryByteOfACutWrite(t *testing.T) {
+	const runID = "0123456789abcdef0123456789abcdef"
+	useBootID(t, bootA)
+	captureLog(t)
+	clearSyncFailure(t)
+	clean := cleanRuntimeRecord(runID, bootA)
+	mark := runtimeRecordPage(syncFailureMarker{ID: runID, BootID: bootA, SyncUnderWay: "/index", FailedRegistration: registrationA})
+	failure := runtimeRecordPage(syncFailureMarker{ID: runID, BootID: bootA, Error: "sync /index: input/output error", FailedRegistration: registrationA})
+	prefix := []byte(`{"id":"` + runID + `","boot_id":"` + bootA + `"`)
+	trimmed := func(page []byte) int { return len(bytes.TrimRight(page, " ")) }
+	for name, c := range map[string]struct{ before, after []byte }{
+		"the mark over a clean record":    {clean, mark},
+		"the clean record over a mark":    {mark, clean},
+		"the failure over a mark":         {mark, failure},
+		"the failure over a clean record": {clean, failure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runtimeDir, storageRoot := t.TempDir(), t.TempDir()
+			recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+			beforeTrimmed := trimmed(c.before)
+			for cut := 0; cut <= max(beforeTrimmed, trimmed(c.after)); cut++ {
+				record := append(append([]byte(nil), c.after[:cut]...), c.before[cut:]...)
+				if !bytes.HasPrefix(record, prefix) {
+					t.Fatalf("%d bytes written: record = %q, want it to hold the run ID %s and boot ID %s", cut, record[:min(len(record), len(prefix)+32)], runID, bootA)
+				}
+				must(t, os.MkdirAll(runtimeDir, 0o700))
+				writeRuntimeRecordAt(t, runtimeDir, record)
+				writeRunMarkWithIDAt(t, storageRoot, bootA, recordPath, runID)
+				if err := restartARS(t, runtimeDir, storageRoot); err != nil {
+					t.Fatal(err)
+				}
+				wantClean := (bytes.Equal(c.before, clean) && bytes.Equal(record, c.before)) ||
+					(bytes.Equal(c.after, clean) && bytes.Equal(record, c.after))
+				wantStopped := !wantClean
+				stopped := SyncFailure() != nil
+				if stopped != wantStopped {
+					t.Fatalf("%d bytes written: SyncFailure() = %v, want stopped %v", cut, SyncFailure(), wantStopped)
+				}
+				finishARS()
+			}
+		})
 	}
 }

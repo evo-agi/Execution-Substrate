@@ -306,11 +306,14 @@ SYNC_WAIT_SECONDS = 30
 # too, so each names the boot it was left in (ars/store/durable.go; the same
 # test holds the two together).
 FAILED_SYNC_MARKER = ".ars-sync-failed"
-# The mark ARS keeps in its storage root while it runs, and its key for the
-# record the mark goes with. An ARS that ends in order removes the mark; one
-# that is killed leaves it (ars/store/durable.go, the same test).
+# The mark ARS keeps in its storage root while it runs, its key for the
+# record the mark goes with, and its key for the run ID that it writes into
+# both the mark and that record. An ARS that ends in order removes the mark;
+# one that is killed leaves it (ars/store/durable.go, the same test).
 RUN_MARK = ".ars-running"
 RUN_MARK_RECORD = "runtime_record"
+RUN_ID = "id"
+RUN_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -1619,14 +1622,31 @@ def open_runtime_dir():
                       "made it, and remove it") from None
 
 
+def valid_run_id(value):
+    """Whether value has the form of the run ID ARS writes."""
+    return isinstance(value, str) and RUN_ID_PATTERN.fullmatch(value) is not None
+
+
+def record_run_id(data):
+    """The run ID value that ARS's runtime record bytes data hold, or ""."""
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError, TypeError):
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    return doc.get(RUN_ID)
+
+
 def runtime_record():
     """(state, bytes, file) of ARS's record in its runtime folder. "blank": no
-    sync is under way and none has failed since the host started. "none": the
-    record, or the folder, is not there, or the record is empty, as before a
-    build that keeps one first runs. "under way": it names a sync that is.
-    "changing": ARS is writing it. "failed": anything else, since ARS stops
-    its writes for that too. file tells the file that holds the record from
-    any other, and is None for "none".
+    sync is under way and none has failed since the host started, either the
+    4096 spaces of an earlier version or a clean record with its run ID.
+    "none": the record, or the folder, is not there, or the record is empty,
+    as before a build that keeps one first runs. "under way": it names a sync
+    that is. "changing": ARS is writing it. "failed": anything else, since ARS
+    stops its writes for that too. file tells the file that holds the record
+    from any other, and is None for "none".
 
     ARS overwrites the record in place, so one read can hold the start of a
     sync's name and the end of the failure ARS writes over it, and look like
@@ -1665,7 +1685,13 @@ def runtime_record():
         doc = json.loads(data)
     except (ValueError, RecursionError):
         return "changing", data, file
-    return "under way" if isinstance(doc, dict) and doc.get(SYNC_UNDER_WAY) else "failed", data, file
+    if not isinstance(doc, dict):
+        return "failed", data, file
+    if doc.get(SYNC_UNDER_WAY):
+        return "under way", data, file
+    if valid_run_id(doc.get(RUN_ID)) and not doc.get("error") and not doc.get("failed_registration"):
+        return "blank", data, file
+    return "failed", data, file
 
 
 # The folders marker_folders found at the run's first look, None before it.
@@ -1761,7 +1787,7 @@ def run_mark():
     return (path, *left_behind(path, empty="none"))
 
 
-def lost_record(mark, state):
+def lost_record(mark, state, data=None):
     """What is wrong when an ARS that did not end in order left its run mark
     (mark, from run_mark) and its record is gone (state, from runtime_record),
     or None. Only the record knew whether ARS was killed in a sync, and a sync
@@ -1772,13 +1798,29 @@ def lost_record(mark, state):
     is there, so an ARS that starts between the looks shows no mark yet.
 
     As in ARS, a mark that names no record, or that ARS may not have written,
-    counts whatever the record holds."""
+    counts whatever the record holds. A mark with a run ID needs the record to
+    carry that same run ID; a record with another ID, or with none while the
+    mark names one, counts as lost. A mark of an earlier version, without a run
+    ID, goes by the older rule whatever the record holds."""
     path, when, content = mark or (None, "none", {})
     record = f"{ARS.runtime_dir}/{RUNTIME_RECORD}"
+    if not isinstance(content, dict):
+        content = {}
     named = content.get(RUN_MARK_RECORD)
     if not isinstance(named, str):
         named = ""
-    if when == "none" or named and (when == "earlier boot" or state != "none" and named == record):
+    mark_id = content.get(RUN_ID)
+    has_id = valid_run_id(mark_id)
+    if when == "none":
+        return None
+    if mark_id not in (None, "") and not has_id:
+        return (f"{ARS.label} may not have ended in order, and {path}, which it leaves then, is not a run mark "
+                f"{ARS.label} wrote, so {ARS.label} must not write again before the host reboots and that file is "
+                "removed after it")
+    if named and when == "earlier boot":
+        return None
+    id_mismatch = has_id and record_run_id(data) != mark_id
+    if named and state != "none" and named == record and not id_mismatch:
         return None
     if when == "unknown" or not named:
         return (f"{ARS.label} may not have ended in order, and {path}, which it leaves then, does not tell in which "
@@ -1788,8 +1830,38 @@ def lost_record(mark, state):
         return (f"{path} says that {ARS.label} keeps its record of its syncs in {named}, not in {record}, so a sync may "
                 f"have failed unseen, and {ARS.label} must not write again before storage.runtime_dir in {ARS.config} "
                 f"is {ARS.runtime_dir} and the host reboots")
+    if id_mismatch and state != "none":
+        return (f"{ARS.label} did not end in order ({path} is there), and {record} does not carry the run ID "
+                f"{path} names ({mark_id}), so a sync may have failed unseen, and {ARS.label} must not write again "
+                "before the host reboots")
     return (f"{ARS.label} did not end in order ({path} is there), and {record} is gone, so a sync may have failed "
             f"unseen, and {ARS.label} must not write again before the host reboots")
+
+
+def run_mark_id(mark):
+    """The run ID of mark (from run_mark), or "" for one of an earlier version
+    or a mark of an earlier boot."""
+    if not mark:
+        return ""
+    _, when, content = mark
+    if when == "earlier boot" or not isinstance(content, dict):
+        return ""
+    run_id = content.get(RUN_ID)
+    return run_id if valid_run_id(run_id) else ""
+
+
+def mark_does_not_match_record(mark, state, data):
+    """Whether mark carries a run ID and the record it names is not its own:
+    the record is missing or empty, at another path, or holds another ID."""
+    mark_id = run_mark_id(mark)
+    if not mark_id:
+        return False
+    _, _, content = mark
+    named = content.get(RUN_MARK_RECORD)
+    record = f"{ARS.runtime_dir}/{RUNTIME_RECORD}"
+    if isinstance(named, str) and named != record:
+        return True
+    return record_run_id(data) != mark_id
 
 
 def failed_sync(kept=None):
@@ -1810,7 +1882,9 @@ def failed_sync(kept=None):
 
     A rollback may have kept ARS stopped (hold_until_reboot) for a record that
     is gone since, ARS may have left markers beside one (left_marker), and an
-    ARS that was killed leaves its run mark (lost_record)."""
+    ARS that was killed leaves its run mark (lost_record). A run mark with a
+    run ID that the record does not carry counts as a lost record too, whatever
+    the record otherwise holds."""
     deadline = time.monotonic() + wait_seconds(SYNC_WAIT_SECONDS)
     first = None
     while True:
@@ -1819,17 +1893,18 @@ def failed_sync(kept=None):
         test_point("run-mark-read")
         state, data, file = runtime_record()
         test_point("record-read")
-        if state == "failed":
+        wrong_record = mark_does_not_match_record(mark, state, data)
+        if state == "failed" and not wrong_record:
             return (f"{ARS.label} recorded a failed sync in {ARS.runtime_dir}/{RUNTIME_RECORD} and must not write "
                     "again before the host reboots")
         if kept not in (None, file):
             return (f"{ARS.runtime_dir}/{RUNTIME_RECORD} went away or was replaced, so a sync of {ARS.label} may have "
                     f"failed unseen, and {ARS.label} must not write again before the host reboots")
-        if state in ("none", "blank") or (state == "under way" and first not in (None, data)):
+        if wrong_record or state in ("none", "blank") or (state == "under way" and first not in (None, data)):
             if os.path.lexists(host(ARS.hold)):
                 return (f"a rollback keeps {ARS.label} stopped ({ARS.hold}), since a sync of it may have failed, and "
                         f"{ARS.label} must not write again before the host reboots")
-            return left_marker() or lost_record(mark, state)
+            return left_marker() or lost_record(mark, state, data)
         if time.monotonic() >= deadline:
             return (f"{ARS.label} did not end the sync that {ARS.runtime_dir}/{RUNTIME_RECORD} names, so it may have "
                     f"failed, and {ARS.label} must not write again before the host reboots")
@@ -1847,6 +1922,25 @@ def failed_sync_problems():
         return [str(exc)]
     found = failed_sync()
     return [found + ": reboot the host first"] if found else []
+
+
+def clean_record_with_run_id():
+    """Whether ARS's runtime record is a clean record carrying its run ID."""
+    state, data, _ = runtime_record()
+    return state == "blank" and valid_run_id(record_run_id(data))
+
+
+def clean_run_id_problem():
+    """What is wrong when a rollback stops ARS and leaves this clean record
+    with a run ID, and the build it goes back to may be one without run IDs,
+    or None. The script cannot tell from a backup build's bytes or revision
+    which build has run IDs, so every rollback treats the build it goes back
+    to as one that may be without them."""
+    if not clean_record_with_run_id():
+        return None
+    return (f"{SERVICE.label} left a clean record with its run ID in {SERVICE.runtime_dir}/{RUNTIME_RECORD}, which a "
+            f"build without run IDs takes for a failed sync, so {SERVICE.label} must not write again before the host "
+            "reboots")
 
 
 def runtime_dir_problems(running=False):
@@ -2699,6 +2793,10 @@ def hold_after_failed_sync(report, steps, kept=None):
     if "failed_sync" in report:
         return True
     note_failed_sync(report, kept)
+    if "failed_sync" not in report:
+        problem = clean_run_id_problem()
+        if problem:
+            report["failed_sync"] = problem
     return "failed_sync" not in report or take_step(steps, f"keep {SERVICE.name} stopped until the host reboots",
                                                     hold_until_reboot, True)
 

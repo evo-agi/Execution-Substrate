@@ -71,7 +71,7 @@ func clearSyncFailure(t *testing.T) {
 	forgetRecords := func() {
 		firstSyncFailure.Store(nil)
 		markerDirs, runMarkPath = nil, ""
-		recordBootID, pendingRegistration, withheldRegistrations = "", "", nil
+		recordBootID, recordRunID, pendingRegistration, withheldRegistrations = "", "", "", nil
 		if runtimeRecord != nil {
 			_ = runtimeRecord.Close()
 		}
@@ -137,6 +137,9 @@ func readRuntimeRecord(t *testing.T, dir string) (syncFailureMarker, bool) {
 	var marker syncFailureMarker
 	if err := json.Unmarshal(data, &marker); err != nil {
 		t.Fatalf("runtime record in %s: %v", dir, err)
+	}
+	if marker.clean() {
+		return marker, false
 	}
 	return marker, true
 }
@@ -1252,8 +1255,8 @@ func TestTheRuntimeRecordAloneKeepsWritesStopped(t *testing.T) {
 // leaves a failed sync that no record names. A restart in the same boot is
 // stopped all the same where the record is missing, by the run mark that the
 // failed process left. Where someone put another record in its place that
-// looks filled by ARS, the restart writes again: ARS cannot tell it from the
-// lost one.
+// looks filled by ARS, the run mark still stops the restart: the record it
+// names held another run ID, or none.
 func TestAFailureNothingRecordedStopsARestartUnlessTheRecordWasReplaced(t *testing.T) {
 	useBootID(t, bootA)
 	remove := func(t *testing.T, recordPath string) {
@@ -1273,9 +1276,9 @@ func TestAFailureNothingRecordedStopsARestartUnlessTheRecordWasReplaced(t *testi
 		stops      bool
 	}{
 		"removed before the sync":  {remove, false, true},
-		"replaced before the sync": {replace, false, false},
+		"replaced before the sync": {replace, false, true},
 		"removed during the sync":  {remove, true, true},
-		"replaced during the sync": {replace, true, false},
+		"replaced during the sync": {replace, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runtimeDir, storageRoot := t.TempDir(), t.TempDir()
@@ -1315,12 +1318,6 @@ func TestAFailureNothingRecordedStopsARestartUnlessTheRecordWasReplaced(t *testi
 			}
 			if err := restartARS(t, runtimeDir, storageRoot); err != nil {
 				t.Fatal(err)
-			}
-			if !c.stops {
-				if err := SyncFailure(); err != nil {
-					t.Fatalf("SyncFailure() after a restart = %v; this test pins that nothing holds the stop then", err)
-				}
-				return
 			}
 			var lost EarlierSyncInterruptedError
 			if err := SyncFailure(); !errors.As(err, &lost) || lost.LostRecord != recordPath {
@@ -1667,10 +1664,11 @@ func TestARuntimeRecordThatIsNotARSsKeepsWritesStopped(t *testing.T) {
 		content []byte
 		reason  string
 	}{
-		"short":    {[]byte("x"), " is not a record ARS wrote"},
-		"long":     {long, " is not a record ARS wrote"},
-		"not JSON": {notJSON, " is not a marker ARS wrote"},
-		"unpadded": {unpadded, " is not a record ARS wrote"},
+		"short":      {[]byte("x"), " is not a record ARS wrote"},
+		"long":       {long, " is not a record ARS wrote"},
+		"not JSON":   {notJSON, " is not a marker ARS wrote"},
+		"bad run ID": {runtimeRecordPage(syncFailureMarker{ID: "not-hex", BootID: bootA, Error: "e"}), " is not a marker ARS wrote"},
+		"unpadded":   {unpadded, " is not a record ARS wrote"},
 	} {
 		content := c.content
 		runtimeDir := t.TempDir()
