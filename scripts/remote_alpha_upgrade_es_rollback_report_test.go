@@ -602,6 +602,7 @@ for name in ("a", "b", "c"):
     os.makedirs(os.path.join(root, name, "dir"))
     with open(os.path.join(root, name, "dir", "keep"), "w") as handle:
         handle.write("keep")
+    open(os.path.join(root, name, "nomad.hcl"), "w").close()  # never an empty folder
 real_rmtree = m.shutil.rmtree
 failed_path = os.path.join(root, "b", "dir")
 def rmtree(path, *args, **kwargs):
@@ -646,6 +647,7 @@ for name in ("a", "b", "c"):
     os.makedirs(os.path.join(root, name, "dir"))
     with open(os.path.join(root, name, "dir", "keep"), "w") as handle:
         handle.write("keep")
+    open(os.path.join(root, name, "nomad.hcl"), "w").close()  # never an empty folder
 m.write_new_file(os.path.join(backup, "created.json"), json.dumps(paths) + "\n")
 starts = []
 m.stop_service = lambda name: None
@@ -698,6 +700,94 @@ print(json.dumps({"answer": answer, "starts": len(starts), "restored_data": rest
 			t.Fatalf("exists %v, want [false true false]", exists)
 		}
 	})
+}
+
+// A created path counts as gone only when it is gone. Every other answer is a
+// failed removal, after which Nomad and ES stay stopped.
+func TestRemoteAlphaUpgradeESRemoveCreatedBelievesOnlyAGonePath(t *testing.T) {
+	got := esRulesProbe[map[string]map[string]any](t, `
+import errno, json, os, shutil
+real_lstat, real_listdir, real_fsync, real_rmtree = os.lstat, os.listdir, os.fsync, shutil.rmtree
+# Each row: is the path there, and what each question or step answers instead
+# of the truth ("hides": the list leaves the path out; "empty": it names nothing;
+# "nothing": the removal reports success and does nothing).
+rows = {
+    "there": (True, {}),
+    "gone": (False, {}),
+    "folder gone": (None, {}),
+    "hidden from the look": (True, {"look": errno.ENOENT}),
+    "hidden from the list": (True, {"list": "hides"}),
+    "look refused": (True, {"look": errno.EACCES}),
+    "look finds nothing, list refused": (True, {"look": errno.ENOENT, "list": errno.EACCES}),
+    "look and list find nothing": (True, {"look": errno.ENOENT, "list": errno.ENOENT}),
+    "look finds nothing, list empty": (True, {"look": errno.ENOENT, "list": "empty"}),
+    "removal does nothing": (True, {"removal": "nothing"}),
+    "removal does nothing, list empty": (True, {"removal": "nothing", "list": "empty"}),
+    "flush fails": (True, {"flush": errno.EIO}),
+}
+answer = {}
+for number, (row, (there, false)) in enumerate(rows.items()):
+    m.HOST_ROOT = os.path.abspath(str(number))
+    target = m.host(m.NOMAD_TLS_DIR)
+    folder, name = os.path.split(target)
+    if there is None:
+        os.mkdir(m.HOST_ROOT)
+    else:
+        os.makedirs(os.path.join(folder, name + ".old"))  # a neighbour never counts
+    if there:
+        os.mkdir(target)
+        open(os.path.join(target, "key.pem"), "w").close()
+    flushed = []
+    def lstat(path, *args, **kwargs):
+        if "look" in false and path == target:
+            raise OSError(false["look"], os.strerror(false["look"]), path)
+        return real_lstat(path, *args, **kwargs)
+    def listdir(path="."):
+        if "list" in false and path == folder:
+            if false["list"] == "empty":
+                return []
+            if false["list"] != "hides":
+                raise OSError(false["list"], os.strerror(false["list"]), path)
+            return [entry for entry in real_listdir(path) if entry != name]
+        return real_listdir(path)
+    def fsync(fd):
+        if "flush" in false:
+            raise OSError(false["flush"], os.strerror(false["flush"]), folder)
+        real_fsync(fd)
+        flushed.append(os.path.samestat(os.fstat(fd), os.stat(folder)) and not os.path.exists(target))
+    def rmtree(path, *args, **kwargs):
+        if false.get("removal") != "nothing":
+            real_rmtree(path, *args, **kwargs)
+    os.lstat, os.listdir, os.fsync, shutil.rmtree = lstat, listdir, fsync, rmtree
+    try:
+        result = m.remove_created([m.NOMAD_TLS_DIR])
+    finally:
+        os.lstat, os.listdir, os.fsync, shutil.rmtree = real_lstat, real_listdir, real_fsync, real_rmtree
+    errors = [failed["error"].replace(m.HOST_ROOT, "") for failed in result["failed"]]
+    answer[row] = {"removed": result["removed"], "errors": errors, "there": os.path.exists(target), "flushed gone": flushed}
+print(json.dumps(answer))
+`)
+	for row, want := range map[string]string{
+		"there":                            "map[errors:[] flushed gone:[true] removed:[/etc/nomad.d/tls] there:false]",
+		"gone":                             "map[errors:[] flushed gone:[true] removed:[] there:false]",
+		"folder gone":                      "map[errors:[[Errno 2] No such file or directory: '/etc/nomad.d'] flushed gone:[] removed:[] there:false]",
+		"hidden from the look":             "map[errors:[no such file, although its folder lists it] flushed gone:[false] removed:[] there:true]",
+		"hidden from the list":             "map[errors:[] flushed gone:[true] removed:[/etc/nomad.d/tls] there:false]",
+		"look refused":                     "map[errors:[[Errno 13] Permission denied: '/etc/nomad.d/tls'] flushed gone:[] removed:[] there:true]",
+		"look finds nothing, list refused": "map[errors:[[Errno 13] Permission denied: '/etc/nomad.d'] flushed gone:[false] removed:[] there:true]",
+		"look and list find nothing":       "map[errors:[[Errno 2] No such file or directory: '/etc/nomad.d'] flushed gone:[false] removed:[] there:true]",
+		"look finds nothing, list empty":   "map[errors:[its folder lists nothing, not even nomad.hcl] flushed gone:[false] removed:[] there:true]",
+		"removal does nothing":             "map[errors:[removed, although its folder still lists it] flushed gone:[false] removed:[] there:true]",
+		"removal does nothing, list empty": "map[errors:[its folder lists nothing, not even nomad.hcl] flushed gone:[false] removed:[] there:true]",
+		"flush fails":                      "map[errors:[[Errno 5] Input/output error: '/etc/nomad.d'] flushed gone:[] removed:[] there:false]",
+	} {
+		if result := fmt.Sprint(got[row]); result != want {
+			t.Errorf("%s: %s, want %s", row, result, want)
+		}
+	}
+	if len(got) != 12 {
+		t.Errorf("%d rows ran, want 12", len(got))
+	}
 }
 
 func TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback(t *testing.T) {
