@@ -154,7 +154,7 @@ var secretStoreRules = []string{
 	"- A service keeps what it read in memory and does not read it again. A changed secret needs a restart of the service.",
 	"- Each signature asks the store. While the store is unavailable, what needs a signature fails, and what does not goes on.",
 	"- A caller gets that answer also when the store says nothing. A service waits for a signature only as long as it can still answer: four fifths of the time that `http.write_timeout_seconds` leaves for the request, also when `timeout_seconds` is longer.",
-	"- `GET /health` of AGS and EGS has the signer check its key, but not for each request. All requests share one check at a time, and what it found is given out until a second after it ended. So health requests cannot fill the store with work, and an answer can be that much behind the store.",
+	"- `GET /health` of AGS and EGS has the signer check its key, but not once for each request. One check is made at a time, and at most four begin in a second. All requests that came since the last one began share the next. So health requests cannot fill the store with work, and each answer comes from a check that began after its request came.",
 	"- The service logs each request to the store like every other outgoing request ([observability](observability.md)), with the name of the secret or key and without any value.",
 	"| auth method `cert/` | one role for each service, named after `role`. It trusts the CA of that service's login certificate |",
 	"| the tokens of each role | batch tokens that live 60 seconds at most, without Vault's policy `default`, and taken only from the host of the service |",

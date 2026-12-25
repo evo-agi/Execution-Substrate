@@ -31,7 +31,6 @@ func TestEGSAnswersWhileTheSecretStoreSaysNothing(t *testing.T) {
 		addresses[name] = startTestApp(t, fixture, cfg).Addr()
 	}
 	fixture.store.SetSilent()
-	time.Sleep(sharedcheck.Kept)
 
 	t.Run("requests", func(t *testing.T) {
 		for name, address := range addresses {
@@ -91,7 +90,7 @@ func TestManyHealthRequestsCostEGSFewSignatures(t *testing.T) {
 		})
 	}
 	group.Wait()
-	most := 1 + int(time.Since(begun)/sharedcheck.Kept)
+	most := 1 + int(time.Since(begun)/sharedcheck.Interval)
 	if made := fixture.store.Signatures() - before; made > most {
 		t.Fatalf("200 health requests in %v cost %d signatures, want at most %d", time.Since(begun), made, most)
 	}

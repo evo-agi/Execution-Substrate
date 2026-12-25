@@ -63,7 +63,6 @@ func TestAGSAnswersWhileTheSecretStoreSaysNothing(t *testing.T) {
 	}
 	blobs := countBlobs(t, stack.rootDir)
 	stack.fixture.agsStore.SetSilent()
-	time.Sleep(sharedcheck.Kept)
 
 	t.Run("requests", func(t *testing.T) {
 		for _, service := range services {
@@ -168,7 +167,7 @@ func TestManyHealthRequestsCostAGSFewSignatures(t *testing.T) {
 		})
 	}
 	group.Wait()
-	most := 1 + int(time.Since(begun)/sharedcheck.Kept)
+	most := 1 + int(time.Since(begun)/sharedcheck.Interval)
 	if made := stack.fixture.agsStore.Signatures() - before; made > most {
 		t.Fatalf("200 health requests in %v cost %d signatures, want at most %d", time.Since(begun), made, most)
 	}

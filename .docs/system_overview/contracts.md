@@ -1336,9 +1336,9 @@ Its signed `trust_model` shape:
   given, and an answer ES refuses there refuses it with 503
   `trust_model_unavailable`; either way ES registers no job with Nomad.
   `GET /health` asks the same way and reports the trust model loaded only
-  when an admission would have accepted the answer. Requests for it share one
-  such read at a time, and what it found is given out until a second after it
-  ended.
+  when an admission would have accepted the answer. Requests for it share such
+  reads: one is made at a time, at most four begin in a second, and each
+  request gets the answer of one that began after the request came.
 - Trust floor: ES keeps its trust floor in its installation database
   (`.docs/system_overview/configuration.md`, ES, "state"): the highest
   sequence it has seen, with the digest of the lists it saw under it. Every

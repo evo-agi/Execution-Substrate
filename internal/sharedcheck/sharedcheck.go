@@ -13,36 +13,41 @@ import (
 	"time"
 )
 
-// Kept is how long the finding of a check is given out after the check ended.
-const Kept = time.Second
+// Interval is the shortest time from the begin of one check to that of the
+// next.
+const Interval = 250 * time.Millisecond
 
 // Check makes one check at a time. Its methods can be called from several
 // goroutines at once.
 type Check[T any] struct {
 	run func(ctx context.Context) T
 
-	mu     sync.Mutex
-	newest *finding[T]
+	mu sync.Mutex
+	// newest is the check that began last, and next the one that has yet to
+	// begin, which callers can still join.
+	newest, next *finding[T]
 }
 
-// finding is one check. Its other fields are set before done is closed.
+// finding is one check. value is set before done is closed.
 type finding[T any] struct {
+	began time.Time
 	done  chan struct{}
 	value T
-	ended time.Time
 }
 
 // New returns a Check that calls run. The ctx of run has the values of the
-// caller that started it, and does not end when that caller goes, because
-// others may wait for the same check. So run has to end by itself.
+// caller that waited longest for this check, and does not end when that caller
+// goes, because others wait for the same check. So run has to end by itself.
 func New[T any](run func(ctx context.Context) T) *Check[T] { return &Check[T]{run: run} }
 
-// Do returns what the check that is being made finds, or what one found that
-// ended less than Kept ago. When there is neither, it makes one. A caller that
-// waits for the check of another gets the zero value when its ctx ends first.
+// Do returns what a check found that began after the call of Do, so it never
+// gives out what was true only before. The check begins when the one before it
+// has ended and Interval has passed since that one began. Everybody who calls
+// Do until then gets what it finds. A caller that joins a check gets the zero
+// value when its ctx ends first.
 func (c *Check[T]) Do(ctx context.Context) T {
 	c.mu.Lock()
-	if check := c.newest; check != nil && !check.old() {
+	if check := c.next; check != nil {
 		c.mu.Unlock()
 		select {
 		case <-check.done:
@@ -52,25 +57,20 @@ func (c *Check[T]) Do(ctx context.Context) T {
 			return none
 		}
 	}
-	check := &finding[T]{done: make(chan struct{})}
-	c.newest = check
+	check, before := &finding[T]{done: make(chan struct{})}, c.newest
+	c.next = check
 	c.mu.Unlock()
 
 	// Also after a panic of run, or the others would wait for ever.
-	defer func() {
-		check.ended = time.Now()
-		close(check.done)
-	}()
+	defer close(check.done)
+	if before != nil {
+		<-before.done
+		time.Sleep(time.Until(before.began.Add(Interval)))
+	}
+	c.mu.Lock()
+	check.began = time.Now()
+	c.newest, c.next = check, nil
+	c.mu.Unlock()
 	check.value = c.run(context.WithoutCancel(ctx))
 	return check.value
-}
-
-// old reports whether the check ended, and that Kept ago or longer.
-func (f *finding[T]) old() bool {
-	select {
-	case <-f.done:
-		return time.Since(f.ended) >= Kept
-	default:
-		return false
-	}
 }

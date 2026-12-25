@@ -63,6 +63,7 @@ For outbound HTTP requests:
 - the outbound `traceparent` must be derived from the current inbound request context
 - `traceparent` must propagate across internal service-to-service calls
 - `traceparent` must not be propagated to external systems unless that propagation is explicitly allowed by contract
+- `GET /health` requests of AGS, EGS, or ES that share one check share its outbound calls too: these carry the `trace_id` of the request that waited longest for the check
 
 Services must not invent parallel propagation formats or service-specific trace headers for primary correlation.
 

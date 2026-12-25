@@ -74,6 +74,9 @@ func TestSigningKeysInTheStoreAreDocumented(t *testing.T) {
 			"Once they are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.",
 			"Roll back only while the box runs binaries that accept the old configs, so after the move to the store, put the old binaries back first: otherwise the rollback ends `rolled_back_unhealthy` with the services down.",
 		}},
+		{".docs/system_overview/observability.md", "- the caller propagates `traceparent`", "Services must not invent parallel propagation formats", []string{
+			"- `GET /health` requests of AGS, EGS, or ES that share one check share its outbound calls too: these carry the `trace_id` of the request that waited longest for the check",
+		}},
 		{".docs/system_overview/observability.md", "AGS and EGS log one more event when they get no signature", "", []string{
 			"it carries the `error`, one line that says which operation failed and what to do, and nothing that the store sent (`.docs/system_overview/secret_store.md`, section 3). Their callers read only that there is no signature, and whether another try can work.",
 		}},

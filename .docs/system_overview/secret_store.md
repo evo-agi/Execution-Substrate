@@ -141,10 +141,11 @@ other users: they can neither read nor write it.
   for a signature only as long as it can still answer: four fifths of the time
   that `http.write_timeout_seconds` leaves for the request, also when
   `timeout_seconds` is longer.
-- `GET /health` of AGS and EGS has the signer check its key, but not for each
-  request. All requests share one check at a time, and what it found is given
-  out until a second after it ended. So health requests cannot fill the store
-  with work, and an answer can be that much behind the store.
+- `GET /health` of AGS and EGS has the signer check its key, but not once for
+  each request. One check is made at a time, and at most four begin in a
+  second. All requests that came since the last one began share the next. So
+  health requests cannot fill the store with work, and each answer comes from a
+  check that began after its request came.
 - The service logs each request to the store like every other outgoing request
   ([observability](observability.md)), with the name of the secret or key and
   without any value.

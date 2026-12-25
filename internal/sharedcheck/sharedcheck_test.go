@@ -23,10 +23,39 @@ func (c *counter) run(context.Context) int {
 	return made
 }
 
-func TestManyCallersShareOneCheck(t *testing.T) {
+// Whoever asks while a check is being made gets what the next one finds, so
+// nobody is told what was true only before they asked.
+func TestAnAnswerIsFromACheckThatBeganAfterTheQuestion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		state := "before"
+		check := sharedcheck.New(func(context.Context) string {
+			seen := state
+			time.Sleep(3 * time.Second)
+			return seen
+		})
+		first := make(chan string, 1)
+		go func() { first <- check.Do(t.Context()) }()
+		synctest.Wait()
+		state = "after"
+		if got := check.Do(t.Context()); got != "after" {
+			t.Errorf("a caller got what was true %s its question", got)
+		}
+		if got := <-first; got != "before" {
+			t.Errorf("the first caller got %q", got)
+		}
+		state = "at the end"
+		if got := check.Do(t.Context()); got != "at the end" {
+			t.Errorf("right after a check, a caller got what was true %s", got)
+		}
+	})
+}
+
+func TestCallersShareTheNextCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		counter := &counter{takes: 3 * time.Second}
 		check := sharedcheck.New(counter.run)
+		go check.Do(t.Context())
+		synctest.Wait()
 		found := make(chan int, 100)
 		for i := range 100 {
 			go func() {
@@ -35,39 +64,50 @@ func TestManyCallersShareOneCheck(t *testing.T) {
 			}()
 		}
 		for range 100 {
-			if got := <-found; got != 1 {
-				t.Fatalf("a caller got what check %d found, want the first", got)
+			if got := <-found; got != 2 {
+				t.Fatalf("a caller got what check %d found, want the second", got)
 			}
 		}
-		if counter.made != 1 {
-			t.Fatalf("100 callers made %d checks, want 1", counter.made)
+		if counter.made != 2 {
+			t.Fatalf("101 callers made %d checks, want 2", counter.made)
 		}
 	})
 }
 
-func TestAFindingIsKeptForASecondAfterItsCheckEnded(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		check := sharedcheck.New((&counter{takes: 5 * time.Second}).run)
-		for _, step := range []struct {
-			wait time.Duration
-			want int
-		}{
-			{0, 1},
-			{time.Second - time.Nanosecond, 1},
-			{time.Nanosecond, 2},
-			{time.Hour, 3},
-		} {
-			time.Sleep(step.wait)
-			if got := check.Do(t.Context()); got != step.want {
-				t.Fatalf("%v later a caller got what check %d found, want %d", step.wait, got, step.want)
-			}
-		}
-	})
+func TestChecksBeginAtMostEveryInterval(t *testing.T) {
+	for _, step := range []struct {
+		name               string
+		takes, later, want time.Duration
+	}{
+		{"asked again at once", time.Millisecond, 0, sharedcheck.Interval},
+		{"asked again a little later", time.Millisecond, sharedcheck.Interval / 2, sharedcheck.Interval},
+		{"asked again after the interval", time.Millisecond, sharedcheck.Interval, sharedcheck.Interval + time.Millisecond},
+		{"after a check that took longer", time.Second, 0, time.Second},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var began []time.Time
+				check := sharedcheck.New(func(context.Context) bool {
+					began = append(began, time.Now())
+					time.Sleep(step.takes)
+					return true
+				})
+				asked := time.Now()
+				check.Do(t.Context())
+				time.Sleep(step.later)
+				check.Do(t.Context())
+				if len(began) != 2 || began[0] != asked || began[1].Sub(began[0]) != step.want {
+					t.Fatalf("checks began at %v, want the first at once and the second %v later", began, step.want)
+				}
+			})
+		})
+	}
 }
 
-// The caller that starts a check can go away, and the others still get what
-// it finds. The check has the values of that caller's context.
-func TestACheckGoesOnWithoutTheCallerThatStartedIt(t *testing.T) {
+// The caller that makes a check can go away, before it begins or while it is
+// made, and the others still get what it finds. The check has the values of
+// that caller's context.
+func TestACheckGoesOnWithoutTheCallerThatMakesIt(t *testing.T) {
 	type key struct{}
 	synctest.Test(t, func(t *testing.T) {
 		check := sharedcheck.New(func(ctx context.Context) string {
@@ -78,12 +118,17 @@ func TestACheckGoesOnWithoutTheCallerThatStartedIt(t *testing.T) {
 				return "the check ended with its caller"
 			}
 		})
-		ctx, leave := context.WithCancel(context.WithValue(t.Context(), key{}, "of the first caller"))
-		go check.Do(ctx)
-		synctest.Wait()
-		leave()
-		if got := check.Do(t.Context()); got != "of the first caller" {
-			t.Fatalf("the second caller got %q", got)
+		for _, leaves := range []time.Duration{0, 3 * time.Second} {
+			go check.Do(context.WithValue(t.Context(), key{}, "of the check before"))
+			synctest.Wait()
+			ctx, leave := context.WithCancel(context.WithValue(t.Context(), key{}, "of the caller that left"))
+			go check.Do(ctx)
+			synctest.Wait()
+			time.AfterFunc(leaves, leave)
+			if got := check.Do(context.WithValue(t.Context(), key{}, "of the caller that stayed")); got != "of the caller that left" {
+				t.Fatalf("the caller that stayed got %q", got)
+			}
+			time.Sleep(sharedcheck.Interval)
 		}
 	})
 }
@@ -93,27 +138,33 @@ func TestACallerDoesNotWaitLongerThanItsContext(t *testing.T) {
 		check := sharedcheck.New((&counter{takes: time.Minute}).run)
 		go check.Do(t.Context())
 		synctest.Wait()
+		go check.Do(t.Context())
+		synctest.Wait()
 		ctx, stop := context.WithTimeout(t.Context(), time.Second)
 		defer stop()
 		begun := time.Now()
 		if got := check.Do(ctx); got != 0 || time.Since(begun) != time.Second {
 			t.Errorf("got %d after %v, want nothing after a second", got, time.Since(begun))
 		}
-		time.Sleep(time.Minute)
+		time.Sleep(2 * time.Minute)
 	})
 }
 
 // net/http goes on after a panic in a handler, so a check has to as well.
 func TestACheckThatPanicsHoldsUpNobody(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		panics := true
-		check := sharedcheck.New(func(context.Context) bool {
+		made := 0
+		check := sharedcheck.New(func(context.Context) int {
+			made++
+			this := made
 			time.Sleep(time.Second)
-			if panics {
+			if this == 2 {
 				panic("a fault in the check")
 			}
-			return true
+			return this
 		})
+		go check.Do(t.Context())
+		synctest.Wait()
 		var group sync.WaitGroup
 		group.Go(func() {
 			defer func() {
@@ -124,14 +175,12 @@ func TestACheckThatPanicsHoldsUpNobody(t *testing.T) {
 			check.Do(t.Context())
 		})
 		synctest.Wait()
-		if check.Do(t.Context()) {
-			t.Error("a caller that waited for the check was told that it went well")
+		if got := check.Do(t.Context()); got != 0 {
+			t.Errorf("a caller that waited for the check that panicked got %d", got)
 		}
 		group.Wait()
-		panics = false
-		time.Sleep(sharedcheck.Kept)
-		if !check.Do(t.Context()) {
-			t.Error("no check after the one that panicked")
+		if got := check.Do(t.Context()); got != 3 {
+			t.Errorf("after the check that panicked a caller got what check %d found, want the third", got)
 		}
 	})
 }

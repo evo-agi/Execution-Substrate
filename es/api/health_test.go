@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"execution-substrate/es/admission"
-	"execution-substrate/internal/sharedcheck"
 )
 
 // checkingLifecycleService makes a health check that check describes.
@@ -26,7 +25,7 @@ func (s checkingLifecycleService) Health(ctx context.Context) admission.HealthSn
 
 // GET /health needs no caller that ES knows, and each check has EGS sign a
 // trust model. So requests that come together share one check, also when the
-// one that started it goes.
+// one that makes it goes. None gets what was found before it came.
 func TestHealthRequestsShareOneCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		checks := 0
@@ -46,8 +45,10 @@ func TestHealthRequestsShareOneCheck(t *testing.T) {
 		}
 		const healthy = `{"status":"healthy","ready":true,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"loaded"}}}` + "\n"
 
-		first, leave := context.WithCancel(t.Context())
-		go ask(first)
+		go ask(t.Context())
+		synctest.Wait()
+		second, leave := context.WithCancel(t.Context())
+		go ask(second)
 		synctest.Wait()
 		leave()
 		var group sync.WaitGroup
@@ -59,13 +60,41 @@ func TestHealthRequestsShareOneCheck(t *testing.T) {
 			})
 		}
 		group.Wait()
-		if checks != 1 {
-			t.Fatalf("51 requests at once made %d checks, want 1", checks)
+		if checks != 2 {
+			t.Fatalf("51 requests that came during one check made %d more, want 1", checks-1)
 		}
-		time.Sleep(sharedcheck.Kept)
-		if got := ask(t.Context()); got != healthy || checks != 2 {
-			t.Fatalf("a request a second later got %s after %d checks, want a second check", got, checks)
+		if got := ask(t.Context()); got != healthy || checks != 3 {
+			t.Fatalf("a request after them got %s after %d checks, want a third check", got, checks)
 		}
+	})
+}
+
+// While a dependency says nothing, a request can wait for a check that began
+// before it came, and then for its own. All get what their check found before
+// the server closes the connection.
+func TestHealthRequestsThatWaitForOneAnotherAllGetAnAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const writeTimeout = 5 * time.Second
+		handler := NewServer(checkingLifecycleService{check: func(ctx context.Context) admission.HealthSnapshot {
+			<-ctx.Done()
+			return admission.HealthSnapshot{ArtifactRegistryHealthy: true}
+		}}, "bootstrap-ca", nil, func() bool { return true }).Handler()
+		const want = `{"status":"unhealthy","ready":false,"service":"execution","additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","trust_model":"missing"}}}` + "\n"
+		server := &http.Server{WriteTimeout: writeTimeout}
+		var group sync.WaitGroup
+		for i := range 200 {
+			group.Go(func() {
+				time.Sleep(time.Duration(i) * 70 * time.Millisecond)
+				came := time.Now()
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequestWithContext(context.WithValue(t.Context(), http.ServerContextKey, server), http.MethodGet, "/health", nil)
+				handler.ServeHTTP(recorder, request)
+				if took := time.Since(came); recorder.Body.String() != want || took >= writeTimeout {
+					t.Errorf("request %d got %s after %v, want %s in less than %v", i, recorder.Body, took, want, writeTimeout)
+				}
+			})
+		}
+		group.Wait()
 	})
 }
 
