@@ -594,8 +594,9 @@ func TestReplayHydrationOriginalIntentRules(t *testing.T) {
 			return set(13, replayRuleSeq(validMount([]byte(strings.Repeat("d", 257)), []byte(mount), nil)))
 		}},
 		{"mount artifact empty", func() []byte { return set(13, replayRuleSeq(validMount([]byte{}, []byte(mount), nil))) }},
-		{"mount target max", func() []byte {
-			long := "/execution/mounts/" + strings.Repeat("t", 4097-len("/execution/mounts/"))
+		{"mount target over the path limit", func() []byte {
+			part := strings.Repeat("t", 251)
+			long := "/execution/mounts/" + part + "/" + part + "/" + part + "/" + part
 			return set(13, replayRuleSeq(validMount([]byte("d"), []byte(long), nil)))
 		}},
 		{"mount target not normalized", func() []byte {
@@ -1056,6 +1057,18 @@ func TestReplayFormatEncoderPlanFieldLimits(t *testing.T) {
 			planLimit(func(p *resolvedExecutionPlan, n uint64) {
 				p.mounts = []resolvedMountPlan{{artifactDigest: rep("d", int(n))}}
 			})},
+		{"plan mount verified digest max (direct encoder.plan)", "plan.mounts[].verifiedArtifactDigest", 4096,
+			planLimit(func(p *resolvedExecutionPlan, n uint64) {
+				p.mounts = []resolvedMountPlan{{verifiedArtifactDigest: rep("d", int(n))}}
+			})},
+		{"plan mount payload digest max (direct encoder.plan)", "plan.mounts[].payloadDigest", 4096,
+			planLimit(func(p *resolvedExecutionPlan, n uint64) {
+				p.mounts = []resolvedMountPlan{{payloadDigest: rep("d", int(n))}}
+			})},
+		{"plan mount target max (direct encoder.plan)", "plan.mounts[].targetPath", 4096,
+			planLimit(func(p *resolvedExecutionPlan, n uint64) {
+				p.mounts = []resolvedMountPlan{{targetPath: rep("t", int(n))}}
+			})},
 		{"authority profile name max (direct encoder.plan)", "plan.authority.runtimeProfileName", 4096,
 			planLimit(func(p *resolvedExecutionPlan, n uint64) { p.authority.runtimeProfileName = rep("p", int(n)) })},
 		{"authority cli path max (direct encoder.plan)", "plan.authority.codexCredential.cliPath", 4096,
@@ -1147,6 +1160,14 @@ func TestReplayFormatEncoderMaterialFieldLimits(t *testing.T) {
 			identitiesLimit(func(m *bindingMaterialIdentities, n uint64) {
 				m.mounts = []bindingMountMaterialIdentity{{requestedArtifactDigest: rep("d", int(n))}}
 			})},
+		{"identity verified digest max (direct encoder.materialIdentities)", "identities.mounts[].verifiedArtifactDigest", 256,
+			identitiesLimit(func(m *bindingMaterialIdentities, n uint64) {
+				m.mounts = []bindingMountMaterialIdentity{{verifiedArtifactDigest: rep("d", int(n))}}
+			})},
+		{"identity payload digest max (direct encoder.materialIdentities)", "identities.mounts[].payloadDigest", 256,
+			identitiesLimit(func(m *bindingMaterialIdentities, n uint64) {
+				m.mounts = []bindingMountMaterialIdentity{{payloadDigest: rep("d", int(n))}}
+			})},
 		{"identity entries count max (direct encoder.materialIdentities)", "identities.mounts[].entries", 256,
 			identitiesLimit(func(m *bindingMaterialIdentities, n uint64) {
 				entries := make([]bindingEntryMaterialIdentity, int(n))
@@ -1230,6 +1251,14 @@ func TestReplayFormatEncoderOtherFieldLimits(t *testing.T) {
 		{"provenance mount digest max (direct encoder.provenance)", "plan.mounts[].artifactDigest", 256,
 			provenanceLimit(func(r *resolvedExecution, n uint64) {
 				r.plan.mounts = []resolvedMountPlan{{artifactDigest: rep("d", int(n))}}
+			})},
+		{"provenance mount verified digest max (direct encoder.provenance)", "plan.mounts[].verifiedArtifactDigest", 256,
+			provenanceLimit(func(r *resolvedExecution, n uint64) {
+				r.plan.mounts = []resolvedMountPlan{{verifiedArtifactDigest: rep("d", int(n))}}
+			})},
+		{"provenance mount payload digest max (direct encoder.provenance)", "plan.mounts[].payloadDigest", 256,
+			provenanceLimit(func(r *resolvedExecution, n uint64) {
+				r.plan.mounts = []resolvedMountPlan{{payloadDigest: rep("d", int(n))}}
 			})},
 		{"provenance artifact digest max (direct encoder.provenance)", "plan.artifactDigest", 256,
 			provenanceLimit(func(r *resolvedExecution, n uint64) { r.plan.artifactDigest = rep("d", int(n)) })},
@@ -1381,6 +1410,16 @@ func TestReplayHydrationPlanFieldLimits(t *testing.T) {
 		{"plan mount artifact max (direct reader.plan)", "plan.mounts[].artifactDigest", 4096,
 			func(n uint64) []byte {
 				mount := replayRuleObj([]byte(rep("d", int(n))), []byte("d"), []byte("d"), []byte("t"), replayRuleBool(true))
+				return replace(9, replayRuleSeq(mount))
+			}},
+		{"plan mount verified digest max (direct reader.plan)", "plan.mounts[].verifiedArtifactDigest", 4096,
+			func(n uint64) []byte {
+				mount := replayRuleObj([]byte("d"), []byte(rep("d", int(n))), []byte("d"), []byte("t"), replayRuleBool(true))
+				return replace(9, replayRuleSeq(mount))
+			}},
+		{"plan mount payload digest max (direct reader.plan)", "plan.mounts[].payloadDigest", 4096,
+			func(n uint64) []byte {
+				mount := replayRuleObj([]byte("d"), []byte("d"), []byte(rep("d", int(n))), []byte("t"), replayRuleBool(true))
 				return replace(9, replayRuleSeq(mount))
 			}},
 		{"plan mount target max (direct reader.plan)", "plan.mounts[].targetPath", 4096,

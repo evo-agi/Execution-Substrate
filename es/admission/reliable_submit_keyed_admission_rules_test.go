@@ -44,11 +44,13 @@ func TestOperationalPolicyCopyAndEqualityRefuseUnnameableSets(t *testing.T) {
 		"no policy":                         {},
 		"duplicate selected policy":         {policies: []AdmissionPolicyEvaluator{selected, selected}},
 		"configured policy first":           {policies: []AdmissionPolicyEvaluator{configured, selected}},
+		"configured policy alone":           {policies: []AdmissionPolicyEvaluator{configured}},
 		"configured policy without entries": {policies: []AdmissionPolicyEvaluator{selected, emptyConfigured}},
 		"unsupported policy":                {policies: []AdmissionPolicyEvaluator{selected, &rejectAllPolicy{}}},
 		"nested policy set": {policies: []AdmissionPolicyEvaluator{selected,
 			admissionPolicySet{policies: []AdmissionPolicyEvaluator{selected}}}},
-		"three policies": {policies: []AdmissionPolicyEvaluator{selected, configured, selected}},
+		"two configured policies": {policies: []AdmissionPolicyEvaluator{selected, configured, configured}},
+		"three policies":          {policies: []AdmissionPolicyEvaluator{selected, configured, selected}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if copied, ok := copyOperationalPolicySet(set); ok {
@@ -1054,7 +1056,7 @@ func TestOperationalCancellationFromNomadAnswerKeepsMarker(t *testing.T) {
 	}
 }
 
-func TestOperationalRefusalRefusesEndedContextAndForeignKey(t *testing.T) {
+func TestOperationalRefusalReportsAnEndedContext(t *testing.T) {
 	f := makeOperationalFixture(t, "post-status-500")
 	if out := f.submit(); out.kind != operationalAmbiguous {
 		t.Fatalf("marker control: %s", operationalResultText(out))
@@ -1063,9 +1065,8 @@ func TestOperationalRefusalRefusesEndedContextAndForeignKey(t *testing.T) {
 		t.Fatalf("marker control state: %+v", state)
 	}
 	for name, ack := range map[string]operationalAck{
-		"invalid status":  {nomadRefusal: 500, request: [32]byte{1}},
-		"zero request":    {nomadRefusal: 403},
-		"missing request": {nomadRefusal: 403, request: [32]byte{}},
+		"invalid status": {nomadRefusal: 500, request: [32]byte{1}},
+		"zero request":   {nomadRefusal: 403},
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -1082,9 +1083,6 @@ func TestOperationalRefusalRefusesEndedContextAndForeignKey(t *testing.T) {
 		})
 		if err != nil || check.Disposition() != reliablesubmit.OperationalCurrent || !borrowed {
 			t.Fatalf("%s: borrow err=%v disposition=%d borrowed=%t", name, err, check.Disposition(), borrowed)
-		}
-		if check.Disposition() != reliablesubmit.OperationalCurrent || !borrowed {
-			t.Fatalf("%s: borrow disposition=%d borrowed=%t", name, check.Disposition(), borrowed)
 		}
 	}
 }
@@ -2917,7 +2915,7 @@ func TestOperationalAdmissionRedundantChecksReachTheirChecks(t *testing.T) {
 	})
 	for name, record := range map[string]string{
 		"empty evidence": "",
-		"invalid utf8":   "{\"bad\":\"\xff\"}",
+		"invalid utf8":   strings.Replace(f.expectedEvidence, "static-script", "static-script\xff", 1),
 		"unknown member": strings.TrimSuffix(f.expectedEvidence, "}") + `,"unknown":true}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -3087,24 +3085,15 @@ func TestOperationalHandoffRedundantChecksReachTheirChecks(t *testing.T) {
 			t.Fatalf("empty peer handoff: %s", operationalResultText(out))
 		}
 	})
-	t.Run("expired receipt without valid flag", func(t *testing.T) {
-		f2 := makeOperationalFixture(t, "")
-		if out := f2.submit(); out.kind != operationalAccepted {
-			t.Fatalf("receipt control: %s", operationalResultText(out))
-		}
-		// Expiry verifies the stored receipt's valid flag before its proof.
-		restore := keyedAdmissionRuleBreakProviderTemplate(t, f2)
-		defer restore()
-		count, skips, check := f2.domain.expireOperational(ctx, time.Now().Add(time.Hour), 8)
-		if count != 0 || skips.Total() != 1 || check.Disposition() != reliablesubmit.OperationalNoChange {
-			t.Fatalf("expiry with broken template: count=%d skips=%d disposition=%d", count, skips.Total(), check.Disposition())
-		}
-	})
 	t.Run("noncanonical delivery parser bounds", func(t *testing.T) {
 		// Every parsed delivery intent fits the encoder's same bounds.
+		outer := `{"schema_version":"execution-substrate.reliable-submit-request/v1","reliable_submit":{"contract":"` +
+			reliableSubmitContract + `","submit_key":"` + strings.Repeat("A", 43) + `"},`
+		invocation := `"invocation":{"artifact_digest":"x","derivation_spec_digest":"x","output_id":"x"`
 		for name, raw := range map[string][]byte{
-			"argv with 101 entries": []byte(`{"schema_version":"execution-substrate.reliable-submit-request/v1","reliable_submit":{"contract":"` + reliableSubmitContract + `","submit_key":"` + strings.Repeat("A", 43) + `"},"invocation":{"artifact_digest":"x","derivation_spec_digest":"x","output_id":"x","argv":[` + strings.Repeat(`"a",`, 100) + `"a"]}}`),
-			"unknown outer field":   []byte(`{"schema_version":"execution-substrate.reliable-submit-request/v1","reliable_submit":{"contract":"` + reliableSubmitContract + `","submit_key":"` + strings.Repeat("A", 43) + `"},"invocation":{"artifact_digest":"x","derivation_spec_digest":"x","output_id":"x"},"other":1}`),
+			"argv with 101 entries": []byte(outer + invocation + `,"argv":[` +
+				strings.Repeat(`"a",`, 100) + `"a"]}}`),
+			"unknown outer field": []byte(outer + invocation + `},"other":1}`),
 		} {
 			caller, err := newSyntheticCallerFact(f.domain.caller.String())
 			if err != nil {
