@@ -196,11 +196,13 @@ refused when another program has turned the log on meanwhile. A connection that
 is already idle in the pool still answers its first read: the check reads the
 journal mode that connection has used so far, and only the read itself finds
 the log. That read keeps the log in use as long as the connection is open; a
-later use of the connection is refused. The pool closes a connection that has
-been idle for one second, so an idle connection does not keep a log in use
-after the program that turned it on ends. So ES closes a connection that it
-refuses instead of giving it back to the pool, and the last statement on the
-connection that a custody keeps open is the one that leaves the log.
+later use of the connection is refused. `database/sql` looks for idle
+connections at most once a second, so the pool closes a connection between
+about one and two seconds after its last use, and an idle connection does not
+keep a log in use after the program that turned it on ends. So ES closes a
+connection that it refuses instead of giving it back to the pool, and the last
+statement on the connection that a custody keeps open is the one that leaves
+the log.
 
 The rollback journal costs waiting and time. A COMMIT waits for open reads, and
 a new read waits for a COMMIT, each for at most `busy_timeout`. A COMMIT that

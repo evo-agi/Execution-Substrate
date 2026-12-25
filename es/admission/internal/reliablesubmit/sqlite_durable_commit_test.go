@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -250,6 +251,55 @@ func TestSQLiteClaimStoreConnectionSettings(t *testing.T) {
 	defer other.Close()
 	if err := applyAndVerifySQLiteConnectionPragmas(ctx, other); !errors.Is(err, errClaimStoreUnsupported) {
 		t.Fatalf("a database in memory: %v", err)
+	}
+}
+
+// sqlitePoolIdleTimeout reads the pool setting itself, not only the constant
+// that the store passes to it.
+func sqlitePoolIdleTimeout(t *testing.T, db *sql.DB) time.Duration {
+	t.Helper()
+	field := reflect.ValueOf(db).Elem().FieldByName("maxIdleTime")
+	if !field.IsValid() || field.Kind() != reflect.Int64 {
+		t.Fatal("database/sql pool has no maxIdleTime duration field")
+	}
+	return time.Duration(field.Int())
+}
+
+// The idle connection timeout is one second, and every pool that ES opens has
+// that setting. The other idle-connection tests keep their ten-second waits for
+// a busy machine.
+func TestSQLiteClaimStoreIdleConnectionTimeoutIsOneSecond(t *testing.T) {
+	if sqliteIdleConnTimeout != time.Second {
+		t.Fatalf("sqliteIdleConnTimeout = %s, want 1s", sqliteIdleConnTimeout)
+	}
+	check := func(what string, db *sql.DB) {
+		t.Helper()
+		if got := sqlitePoolIdleTimeout(t, db); got != time.Second {
+			t.Fatalf("%s idle timeout = %s, want 1s", what, got)
+		}
+	}
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "idle-timeout.sqlite3"))
+	check("claim store pool", store.db)
+	if err := store.close(); err != nil {
+		t.Fatal(err)
+	}
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	check("operational pool", f.c.base.sqliteStore().db)
+	recovery, err := openSQLiteClaimStore(context.Background(), sqliteClaimStoreOptions{
+		path: fixtureMigrationPath(t, "idle-timeout-recovery-pool"),
+		migrationCommit: func(ctx context.Context, conn *sql.Conn) error {
+			if err := commit(ctx, conn); err != nil {
+				return err
+			}
+			return errClaimStoreCommitUnknown
+		},
+	})
+	if err != nil || recovery == nil || !recovery.migrationRecoveredNew {
+		t.Fatalf("the recovery store: %v", err)
+	}
+	check("recovery pool", recovery.db)
+	if err := recovery.close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1509,4 +1559,220 @@ func TestOperationalEstablishKilledAtEachWriteRecovers(t *testing.T) {
 		}
 	}
 	t.Fatal("establishment did not reach its end within 64 writes")
+}
+
+const (
+	operationalPublishKillRoot  = "RELIABLE_SUBMIT_OPERATIONAL_PUBLISH_KILL_ROOT"
+	operationalPublishKillPoint = "RELIABLE_SUBMIT_OPERATIONAL_PUBLISH_KILL_POINT"
+)
+
+func operationalPublishKillChild(t *testing.T, root string) {
+	t.Helper()
+	point := os.Getenv(operationalPublishKillPoint)
+	ctx := context.Background()
+	c, err := OpenProvisionedOperationalCustody(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := c.base.sqliteStore()
+	token, ok := store.operationalAdmissionHint(ctx)
+	if !ok || !token.Valid() {
+		t.Fatal("child admission token is not enabled")
+	}
+	base, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 231)
+	raw := operationalFixturePayload(t, base, keys, root)
+	switch point {
+	case "before_final_name":
+		// The sealed object is created directly at its final name, so there is
+		// no earlier temporary name; kill before that create call.
+		store.allocatorTest = &replayAllocatorTestHooks{
+			begin: func(context.Context, *sql.Conn) error {
+				killTestProcess()
+				return errClaimStoreUnavailable
+			},
+		}
+	case "before_first_byte":
+		c.base.allocatorAfterCreate = func(fd int) {
+			if err := unix.Fchmod(fd, 0o600); err != nil {
+				t.Fatalf("chmod empty sealed file: %v", err)
+			}
+			killTestProcess()
+		}
+	case "after_partial_write":
+		// The write loop has no callback between its writes; the short-write
+		// fault leaves one byte and returns through no later durable write.
+		c.base.testPublicationFault = replayPublicationWriteShortThenFail
+	case "after_sealed_file":
+		connector := testSQLiteConnector{dsn: store.dsn, exec: func(conn *testSQLiteConn, ctx context.Context, query string,
+			args []driver.NamedValue, next func(context.Context, string, []driver.NamedValue) (driver.Result, error)) (driver.Result, error) {
+			upper := strings.ToUpper(strings.Join(strings.Fields(query), " "))
+			if strings.HasPrefix(upper, "INSERT INTO RELIABLE_SUBMIT_CLAIMS") {
+				killTestProcess()
+			}
+			return next(ctx, query, args)
+		}}
+		oldDB := store.db
+		wrapped := sql.OpenDB(connector)
+		wrapped.SetMaxOpenConns(sqliteDefaultMaxOpenConns)
+		wrapped.SetMaxIdleConns(sqliteDefaultMaxOpenConns)
+		store.db = wrapped
+		defer func() {
+			if closeErr := oldDB.Close(); closeErr != nil {
+				t.Errorf("close old SQLite pool: %v", closeErr)
+			}
+		}()
+	default:
+		t.Fatalf("kill point = %q", point)
+	}
+	check := c.EstablishOperational(ctx, base.claim, base.plan, keys, raw, token)
+	if point == "after_partial_write" {
+		if check.Disposition() != OperationalRefused {
+			t.Fatalf("partial publication returned disposition=%d reason=%d", check.Disposition(), check.Reason())
+		}
+		killTestProcess()
+	}
+	t.Fatalf("child for %s was not killed: disposition=%d reason=%d", point, check.Disposition(), check.Reason())
+}
+
+// The sealed original is created at its final name and then written before the
+// claim commits. A kill before creation, before its first byte, after one
+// partial byte, or after the complete sealed file leaves the store recoverable:
+// it opens again, a retry makes the one claim pointing at a whole sealed file,
+// and a leftover name counts against the shared 32-name limit until removed.
+func TestOperationalEstablishKilledDuringSealedFilePublicationRecovers(t *testing.T) {
+	if root := os.Getenv(operationalPublishKillRoot); root != "" {
+		operationalPublishKillChild(t, root)
+		return
+	}
+	ctx := context.Background()
+	leftovers := map[string]int{
+		"before_final_name":   0,
+		"before_first_byte":   1,
+		"after_partial_write": 1,
+		"after_sealed_file":   1,
+	}
+	for _, point := range []string{"before_final_name", "before_first_byte", "after_partial_write", "after_sealed_file"} {
+		t.Run(point, func(t *testing.T) {
+			root := fixtureReplayRoot(t)
+			f := newOperationalStoreFixture(t, root)
+			base, keys, token := f.base, f.keys, f.token
+			if err := f.c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOperationalEstablishKilledDuringSealedFilePublicationRecovers$", "-test.v")
+			cmd.Env = append(os.Environ(), operationalPublishKillRoot+"="+root, operationalPublishKillPoint+"="+point)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("child for %s was not killed by SIGKILL: %v\n%s", point, err, out)
+			}
+			c, err := OpenProvisionedOperationalCustody(ctx, root)
+			if err != nil {
+				t.Fatalf("after kill at %s: open custody: %v", point, err)
+			}
+			defer func() {
+				if closeErr := c.Close(); closeErr != nil {
+					t.Errorf("after kill at %s: close custody: %v", point, closeErr)
+				}
+			}()
+			db := c.base.sqliteStore().db
+			var integrity string
+			if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+				t.Fatalf("after kill at %s: integrity=%q err=%v", point, integrity, err)
+			}
+			dir := filepath.Join(root, "objects", "v1")
+			entriesBefore, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entriesBefore) != leftovers[point] {
+				t.Fatalf("after kill at %s: objects=%d, want %d", point, len(entriesBefore), leftovers[point])
+			}
+			if point == "before_first_byte" || point == "after_partial_write" || point == "after_sealed_file" {
+				info, err := entriesBefore[0].Info()
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantEmpty, wantOneByte, wantComplete := point == "before_first_byte", point == "after_partial_write", point == "after_sealed_file"
+				if wantEmpty && info.Size() != 0 || wantOneByte && info.Size() != 1 || wantComplete && info.Size() <= 1 {
+					t.Fatalf("after kill at %s: leftover size=%d", point, info.Size())
+				}
+			}
+			before := operationalEstablishCountsAt(t, db, root)
+			if before.claims != 0 || before.grants != 1 || before.objects != leftovers[point] || before.revision != 0 {
+				t.Fatalf("after kill at %s: state=%+v", point, before)
+			}
+			raw := operationalFixturePayload(t, base, keys, root)
+			check := c.EstablishOperational(ctx, base.claim, base.plan, keys, raw, token)
+			if check.Disposition() != OperationalApplied {
+				t.Fatalf("after kill at %s: retry disposition=%d reason=%d", point, check.Disposition(), check.Reason())
+			}
+			after := operationalEstablishCountsAt(t, db, root)
+			if after.claims != 1 || after.revision != 1 || after.objects != before.objects+1 || after.grants != before.grants+1 {
+				t.Fatalf("after kill at %s: retry state=%+v before=%+v", point, after, before)
+			}
+			record, err := c.base.store.loadClaim(ctx, loadClaimQuery{claim: base.claim})
+			if err != nil {
+				t.Fatal(err)
+			}
+			published, err := c.base.checkPublishedRef(ctx, base.claim, base.plan, keys, record.replay)
+			if err != nil || !bytes.Equal(published, raw) {
+				t.Fatalf("after kill at %s: claim does not point at its whole sealed file: %v", point, err)
+			}
+			operationalEstablishBorrowsOriginal(t, c, base, keys, root, 1)
+			if len(entriesBefore) == 1 && record.replay.ref == "objects/v1/"+entriesBefore[0].Name() {
+				t.Fatalf("after kill at %s: retry claim points at the leftover file", point)
+			}
+			if point != "before_first_byte" {
+				return
+			}
+			leftover := entriesBefore[0].Name()
+			entriesAfter, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			used := map[string]bool{}
+			for _, entry := range entriesAfter {
+				used[entry.Name()] = true
+			}
+			for n := 1; len(used) < 32; n++ {
+				name := fmt.Sprintf("%064x", n)
+				if used[name] {
+					continue
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				used[name] = true
+			}
+			other := base
+			other.claim = mustPrivateClaimID(t, base.claim.caller, mustPrivateSubmitKeyRef(t, bytes.Repeat([]byte{0x7d}, 32)))
+			otherRaw := operationalFixturePayload(t, other, keys, root)
+			if got := c.EstablishOperational(ctx, other.claim, other.plan, keys, otherRaw, token).Disposition(); got != OperationalRefused {
+				t.Fatalf("leftover was not counted at the 32-name limit: disposition=%d", got)
+			}
+			entriesAfter, err = os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entriesAfter) != 32 {
+				t.Fatalf("refused capacity attempt changed names: %d", len(entriesAfter))
+			}
+			if err := os.Remove(filepath.Join(dir, leftover)); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.EstablishOperational(ctx, other.claim, other.plan, keys, otherRaw, token).Disposition(); got != OperationalApplied {
+				t.Fatalf("after removing the leftover the request did not apply: disposition=%d", got)
+			}
+			otherRecord, err := c.base.store.loadClaim(ctx, loadClaimQuery{claim: other.claim})
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherPublished, err := c.base.checkPublishedRef(ctx, other.claim, other.plan, keys, otherRecord.replay)
+			if err != nil || !bytes.Equal(otherPublished, otherRaw) {
+				t.Fatalf("claim after removing the leftover does not point at its whole sealed file: %v", err)
+			}
+		})
+	}
 }

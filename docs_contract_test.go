@@ -15064,9 +15064,10 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 				"mode that connection has used so far, and only the read itself finds the log.",
 			"still answers its first read", "also refuses its first read"},
 		{claimStorePersistenceDoc, "IdleConnectionClosed",
-			"The pool closes a connection that has been idle for one second, " +
-				"so an idle connection does not keep a log in use after the program that turned it on ends.",
-			"one second", "five seconds"},
+			"`database/sql` looks for idle connections at most once a second, so the pool closes a connection between " +
+				"about one and two seconds after its last use, and an idle connection does not keep a log in use after " +
+				"the program that turned it on ends.",
+			"between about one and two seconds", "after eight seconds"},
 		{claimStorePersistenceDoc, "LeftoverJournalKept", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",
 			"empties", "ignores"},
 		{claimStorePersistenceDoc, "LeftoverJournalEmptiedTooEarly", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",

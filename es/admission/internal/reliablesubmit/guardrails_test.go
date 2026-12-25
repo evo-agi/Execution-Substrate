@@ -955,13 +955,93 @@ func looksLikeSQLText(text string) bool {
 	return false
 }
 
+type portTypeEnv struct {
+	parent *portTypeEnv
+	args   map[string]ast.Expr
+}
+
+func (e *portTypeEnv) lookup(name string) (ast.Expr, *portTypeEnv, bool) {
+	for current := e; current != nil; current = current.parent {
+		if expr, ok := current.args[name]; ok {
+			return expr, current.parent, true
+		}
+	}
+	return nil, nil, false
+}
+
+func portUnwrapParens(expr ast.Expr) ast.Expr {
+	for {
+		paren, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			return expr
+		}
+		expr = paren.X
+	}
+}
+
+func portIndexArgs(expr ast.Expr) (ast.Expr, []ast.Expr, bool) {
+	switch typed := expr.(type) {
+	case *ast.IndexExpr:
+		return typed.X, []ast.Expr{typed.Index}, true
+	case *ast.IndexListExpr:
+		return typed.X, typed.Indices, true
+	}
+	return expr, nil, false
+}
+
+func portTypeParamFields(fields *ast.FieldList) ([]string, []ast.Expr) {
+	if fields == nil {
+		return nil, nil
+	}
+	var names []string
+	var constraints []ast.Expr
+	for _, field := range fields.List {
+		for _, name := range field.Names {
+			names = append(names, name.Name)
+			constraints = append(constraints, field.Type)
+		}
+	}
+	return names, constraints
+}
+
+func portTypeEnvFor(params []string, args []ast.Expr) *portTypeEnv {
+	if len(params) == 0 || len(params) != len(args) {
+		return nil
+	}
+	bindings := make(map[string]ast.Expr, len(params))
+	for i, name := range params {
+		bindings[name] = args[i]
+	}
+	return &portTypeEnv{args: bindings}
+}
+
+func portIsErrorsNewCall(call *ast.CallExpr) bool {
+	callee, ok := portUnwrapParens(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := callee.X.(*ast.Ident)
+	return ok && pkg.Name == "errors" && callee.Sel.Name == "New"
+}
+
+func portIsBuiltinErrorType(expr ast.Expr) bool {
+	ident, ok := portUnwrapParens(expr).(*ast.Ident)
+	return ok && ident.Name == "error"
+}
+
 // reliableSubmitPortViolations lists what breaks the backend-port boundary:
 // only sqlite-named production files may import database/sql or SQLite; a
 // shared file may use only the allowlisted package-level names declared in
 // sqlite files and OperationalCustody.qualify; no type it names may reach a
-// database/sql handle through an alias or struct field; it may not assert to
-// an interface outside the pure model, use any or an empty interface, declare
-// a package-level function variable, or carry SQLite or SQL text.
+// database/sql handle through an alias or struct field; it refuses these
+// shapes: an assertion, type switch case or conversion to an interface outside
+// the pure model, also through a type parameter's constraint; any or an empty
+// interface; a package-level function variable, including a conversion to a
+// named function type, an indexed generic function value or call, and a
+// generic type that holds a function; a package-level variable whose type is
+// or holds an interface with a method, except error values made with
+// errors.New; and SQLite or SQL text. Each refusal shape has a row in the
+// guard test.
 func reliableSubmitPortViolations(sources map[string]string) []string {
 	var violations []string
 	add := func(format string, args ...any) {
@@ -1004,8 +1084,14 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 	}
 
 	type typeDeclaration struct {
-		file string
-		expr ast.Expr
+		file        string
+		expr        ast.Expr
+		typeParams  []string
+		constraints []ast.Expr
+	}
+	type functionSignature struct {
+		typeParams []string
+		results    []ast.Expr
 	}
 	allTypeDecls := map[string][]typeDeclaration{}
 	fieldTypes := func(fields *ast.FieldList) []ast.Expr {
@@ -1021,8 +1107,8 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 	typeExprs := map[string]ast.Expr{}
 	typeDeclFile := map[string]string{}
 	packageFuncNames := map[string]bool{}
-	packageFunctionResults := map[string][][]ast.Expr{}
-	methodFunctionResults := map[string][][]ast.Expr{}
+	packageFunctionResults := map[string][]functionSignature{}
+	methodFunctionResults := map[string][]functionSignature{}
 	for _, name := range names {
 		file := parsed[name]
 		if file == nil {
@@ -1033,18 +1119,21 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 			if !ok {
 				return true
 			}
+			typeParams, constraints := portTypeParamFields(typeSpec.TypeParams)
 			allTypeDecls[typeSpec.Name.Name] = append(allTypeDecls[typeSpec.Name.Name],
-				typeDeclaration{file: name, expr: typeSpec.Type})
+				typeDeclaration{file: name, expr: typeSpec.Type, typeParams: typeParams, constraints: constraints})
 			return true
 		})
 		for _, decl := range file.Decls {
 			if function, ok := decl.(*ast.FuncDecl); ok {
 				results := fieldTypes(function.Type.Results)
+				typeParams, _ := portTypeParamFields(function.Type.TypeParams)
+				signature := functionSignature{typeParams: typeParams, results: results}
 				if function.Recv == nil || len(function.Recv.List) == 0 {
 					packageFuncNames[function.Name.Name] = true
-					packageFunctionResults[function.Name.Name] = append(packageFunctionResults[function.Name.Name], results)
+					packageFunctionResults[function.Name.Name] = append(packageFunctionResults[function.Name.Name], signature)
 				} else {
-					methodFunctionResults[function.Name.Name] = append(methodFunctionResults[function.Name.Name], results)
+					methodFunctionResults[function.Name.Name] = append(methodFunctionResults[function.Name.Name], signature)
 				}
 			}
 			gen, ok := decl.(*ast.GenDecl)
@@ -1217,21 +1306,187 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		return "", ""
 	}
 
-	var typeExpressionViolation func(ast.Expr) (string, string)
-	typeExpressionViolation = func(expr ast.Expr) (string, string) {
+	type typeExpressionFinding struct {
+		kind, name, throughParam, function string
+	}
+	var interfaceTypeHasMethod func(*ast.InterfaceType, map[string]bool) bool
+	var typeHoldsInterfaceWithMethod func(ast.Expr, map[string]bool, *portTypeEnv, int) bool
+	var typeHoldsGenericInterface func(ast.Expr, []ast.Expr, map[string]bool, *portTypeEnv, int) bool
+	interfaceTypeHasMethod = func(iface *ast.InterfaceType, stack map[string]bool) bool {
+		if iface == nil || iface.Methods == nil {
+			return false
+		}
+		for _, method := range iface.Methods.List {
+			if len(method.Names) > 0 {
+				return true
+			}
+			embedded := portUnwrapParens(method.Type)
+			if _, ok := embedded.(*ast.SelectorExpr); ok {
+				return true
+			}
+			if typeHoldsInterfaceWithMethod(embedded, stack, nil, 0) {
+				return true
+			}
+		}
+		return false
+	}
+	typeHoldsGenericInterface = func(base ast.Expr, args []ast.Expr, stack map[string]bool, env *portTypeEnv, depth int) bool {
+		if depth > 64 {
+			return false
+		}
+		ident, ok := portUnwrapParens(base).(*ast.Ident)
+		if !ok {
+			return false
+		}
+		declarations := allTypeDecls[ident.Name]
+		key := "decl:" + ident.Name
+		if len(declarations) == 0 || stack[key] {
+			return false
+		}
+		stack[key] = true
+		defer delete(stack, key)
+		for _, declaration := range declarations {
+			if len(declaration.typeParams) != len(args) {
+				continue
+			}
+			bindings := make(map[string]ast.Expr, len(args))
+			for i, param := range declaration.typeParams {
+				bindings[param] = args[i]
+			}
+			child := &portTypeEnv{parent: env, args: bindings}
+			if typeHoldsInterfaceWithMethod(declaration.expr, stack, child, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	typeHoldsInterfaceWithMethod = func(expr ast.Expr, stack map[string]bool, env *portTypeEnv, depth int) bool {
+		if depth > 64 {
+			return false
+		}
+		fieldsHold := func(fields *ast.FieldList) bool {
+			if fields == nil {
+				return false
+			}
+			for _, field := range fields.List {
+				if typeHoldsInterfaceWithMethod(field.Type, stack, env, depth) {
+					return true
+				}
+			}
+			return false
+		}
 		switch typed := expr.(type) {
 		case *ast.ParenExpr:
-			return typeExpressionViolation(typed.X)
+			return typeHoldsInterfaceWithMethod(typed.X, stack, env, depth)
+		case *ast.StarExpr:
+			return typeHoldsInterfaceWithMethod(typed.X, stack, env, depth)
+		case *ast.ArrayType:
+			return typeHoldsInterfaceWithMethod(typed.Elt, stack, env, depth)
+		case *ast.MapType:
+			return typeHoldsInterfaceWithMethod(typed.Key, stack, env, depth) ||
+				typeHoldsInterfaceWithMethod(typed.Value, stack, env, depth)
+		case *ast.ChanType:
+			return typeHoldsInterfaceWithMethod(typed.Value, stack, env, depth)
+		case *ast.Ellipsis:
+			return typeHoldsInterfaceWithMethod(typed.Elt, stack, env, depth)
+		case *ast.FuncType:
+			return fieldsHold(typed.Params) || fieldsHold(typed.Results)
+		case *ast.StructType:
+			return fieldsHold(typed.Fields)
 		case *ast.InterfaceType:
-			return "unnamed", ""
+			return interfaceTypeHasMethod(typed, stack)
+		case *ast.IndexExpr:
+			return typeHoldsGenericInterface(typed.X, []ast.Expr{typed.Index}, stack, env, depth)
+		case *ast.IndexListExpr:
+			return typeHoldsGenericInterface(typed.X, typed.Indices, stack, env, depth)
+		case *ast.Ident:
+			if arg, argEnv, ok := env.lookup(typed.Name); ok {
+				return typeHoldsInterfaceWithMethod(arg, stack, argEnv, depth+1)
+			}
+			if typed.Name == "error" {
+				return true
+			}
+			declarations := allTypeDecls[typed.Name]
+			key := "decl:" + typed.Name
+			if len(declarations) == 0 || stack[key] {
+				return false
+			}
+			stack[key] = true
+			defer delete(stack, key)
+			for _, declaration := range declarations {
+				if typeHoldsInterfaceWithMethod(declaration.expr, stack, env, depth) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	type typeParameterBinding struct {
+		constraint ast.Expr
+		function   string
+	}
+	var underlyingMethodInterfaceViolation func(ast.Expr, map[string]bool) (string, string)
+	underlyingMethodInterfaceViolation = func(expr ast.Expr, stack map[string]bool) (string, string) {
+		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return underlyingMethodInterfaceViolation(typed.X, stack)
+		case *ast.InterfaceType:
+			if interfaceTypeHasMethod(typed, stack) {
+				return "interface", ""
+			}
+			return "", ""
 		case *ast.SelectorExpr:
 			return "qualified", ""
 		case *ast.Ident:
+			declarations := allTypeDecls[typed.Name]
+			key := "decl:" + typed.Name
+			if len(declarations) == 0 || stack[key] {
+				return "", ""
+			}
+			stack[key] = true
+			defer delete(stack, key)
+			for _, declaration := range declarations {
+				if declaration.file == "model.go" {
+					continue
+				}
+				if kind, _ := underlyingMethodInterfaceViolation(declaration.expr, stack); kind != "" {
+					return kind, typed.Name
+				}
+			}
+		}
+		return "", ""
+	}
+	var constraintViolation func(string, map[string]typeParameterBinding, map[string]bool) (string, string)
+	constraintViolation = func(param string, scope map[string]typeParameterBinding, seen map[string]bool) (string, string) {
+		if seen[param] {
+			return "", ""
+		}
+		binding, ok := scope[param]
+		if !ok {
+			return "", ""
+		}
+		seen[param] = true
+		switch typed := portUnwrapParens(binding.constraint).(type) {
+		case *ast.InterfaceType:
+			if interfaceTypeHasMethod(typed, map[string]bool{}) {
+				return "unnamed", ""
+			}
+			return "", ""
+		case *ast.SelectorExpr:
+			return "qualified", ""
+		case *ast.Ident:
+			if typed.Name == "error" {
+				return "named", "error"
+			}
+			if _, ok := scope[typed.Name]; ok {
+				return constraintViolation(typed.Name, scope, seen)
+			}
 			for _, declaration := range allTypeDecls[typed.Name] {
 				if declaration.file == "model.go" {
 					continue
 				}
-				kind, _ := underlyingTypeViolation(declaration.expr, map[string]bool{typed.Name: true})
+				kind, _ := underlyingMethodInterfaceViolation(declaration.expr,
+					map[string]bool{"decl:" + typed.Name: true})
 				switch kind {
 				case "interface":
 					return "named", typed.Name
@@ -1242,32 +1497,107 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		}
 		return "", ""
 	}
-
-	var typeHoldsFunction func(ast.Expr, map[string]bool) bool
-	typeHoldsFunction = func(expr ast.Expr, stack map[string]bool) bool {
+	var typeExpressionViolation func(ast.Expr, map[string]typeParameterBinding) typeExpressionFinding
+	typeExpressionViolation = func(expr ast.Expr, scope map[string]typeParameterBinding) typeExpressionFinding {
 		switch typed := expr.(type) {
 		case *ast.ParenExpr:
-			return typeHoldsFunction(typed.X, stack)
+			return typeExpressionViolation(typed.X, scope)
+		case *ast.InterfaceType:
+			return typeExpressionFinding{kind: "unnamed"}
+		case *ast.SelectorExpr:
+			return typeExpressionFinding{kind: "qualified"}
+		case *ast.Ident:
+			if binding, ok := scope[typed.Name]; ok {
+				kind, name := constraintViolation(typed.Name, scope, map[string]bool{})
+				if kind != "" {
+					return typeExpressionFinding{kind: kind, name: name, throughParam: typed.Name, function: binding.function}
+				}
+				return typeExpressionFinding{}
+			}
+			if typed.Name == "error" {
+				return typeExpressionFinding{kind: "named", name: "error"}
+			}
+			for _, declaration := range allTypeDecls[typed.Name] {
+				if declaration.file == "model.go" {
+					continue
+				}
+				kind, _ := underlyingTypeViolation(declaration.expr, map[string]bool{typed.Name: true})
+				switch kind {
+				case "interface":
+					return typeExpressionFinding{kind: "named", name: typed.Name}
+				case "qualified":
+					return typeExpressionFinding{kind: "qualified", name: typed.Name}
+				}
+			}
+		}
+		return typeExpressionFinding{}
+	}
+
+	var typeHoldsFunction func(ast.Expr, map[string]bool, *portTypeEnv, int) bool
+	var typeHoldsGenericType func(ast.Expr, []ast.Expr, map[string]bool, *portTypeEnv, int) bool
+	typeHoldsGenericType = func(base ast.Expr, args []ast.Expr, stack map[string]bool, env *portTypeEnv, depth int) bool {
+		if depth > 64 {
+			return false
+		}
+		ident, ok := portUnwrapParens(base).(*ast.Ident)
+		if !ok {
+			return false
+		}
+		declarations := allTypeDecls[ident.Name]
+		if len(declarations) == 0 || stack[ident.Name] {
+			return false
+		}
+		stack[ident.Name] = true
+		defer delete(stack, ident.Name)
+		for _, declaration := range declarations {
+			if len(declaration.typeParams) != len(args) {
+				continue
+			}
+			bindings := make(map[string]ast.Expr, len(args))
+			for i, param := range declaration.typeParams {
+				bindings[param] = args[i]
+			}
+			child := &portTypeEnv{parent: env, args: bindings}
+			if typeHoldsFunction(declaration.expr, stack, child, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	typeHoldsFunction = func(expr ast.Expr, stack map[string]bool, env *portTypeEnv, depth int) bool {
+		if depth > 64 {
+			return false
+		}
+		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return typeHoldsFunction(typed.X, stack, env, depth)
 		case *ast.FuncType:
 			return true
 		case *ast.StarExpr:
-			return typeHoldsFunction(typed.X, stack)
+			return typeHoldsFunction(typed.X, stack, env, depth)
 		case *ast.ArrayType:
-			return typeHoldsFunction(typed.Elt, stack)
+			return typeHoldsFunction(typed.Elt, stack, env, depth)
 		case *ast.MapType:
-			return typeHoldsFunction(typed.Key, stack) || typeHoldsFunction(typed.Value, stack)
+			return typeHoldsFunction(typed.Key, stack, env, depth) || typeHoldsFunction(typed.Value, stack, env, depth)
 		case *ast.ChanType:
-			return typeHoldsFunction(typed.Value, stack)
+			return typeHoldsFunction(typed.Value, stack, env, depth)
 		case *ast.StructType:
 			if typed.Fields == nil {
 				return false
 			}
 			for _, field := range typed.Fields.List {
-				if typeHoldsFunction(field.Type, stack) {
+				if typeHoldsFunction(field.Type, stack, env, depth) {
 					return true
 				}
 			}
+		case *ast.IndexExpr:
+			return typeHoldsGenericType(typed.X, []ast.Expr{typed.Index}, stack, env, depth)
+		case *ast.IndexListExpr:
+			return typeHoldsGenericType(typed.X, typed.Indices, stack, env, depth)
 		case *ast.Ident:
+			if arg, argEnv, ok := env.lookup(typed.Name); ok {
+				return typeHoldsFunction(arg, stack, argEnv, depth+1)
+			}
 			declarations := allTypeDecls[typed.Name]
 			if len(declarations) == 0 || stack[typed.Name] {
 				return false
@@ -1275,7 +1605,7 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 			stack[typed.Name] = true
 			defer delete(stack, typed.Name)
 			for _, declaration := range declarations {
-				if typeHoldsFunction(declaration.expr, stack) {
+				if typeHoldsFunction(declaration.expr, stack, env, depth) {
 					return true
 				}
 			}
@@ -1283,13 +1613,13 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		return false
 	}
 
-	var resultsHoldFunction func(*ast.FieldList) bool
-	resultsHoldFunction = func(fields *ast.FieldList) bool {
+	var resultsHoldFunction func(*ast.FieldList, *portTypeEnv) bool
+	resultsHoldFunction = func(fields *ast.FieldList, env *portTypeEnv) bool {
 		if fields == nil {
 			return false
 		}
 		for _, field := range fields.List {
-			if typeHoldsFunction(field.Type, map[string]bool{}) {
+			if typeHoldsFunction(field.Type, map[string]bool{}, env, 0) {
 				return true
 			}
 		}
@@ -1299,51 +1629,68 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 	var callHoldsFunction func(*ast.CallExpr, map[string]bool) bool
 	var valueHoldsFunction func(ast.Expr, map[string]bool) bool
 	callHoldsFunction = func(call *ast.CallExpr, stack map[string]bool) bool {
-		fun := call.Fun
-		for {
-			paren, ok := fun.(*ast.ParenExpr)
-			if !ok {
-				break
-			}
-			fun = paren.X
+		fun := portUnwrapParens(call.Fun)
+		var typeArgs []ast.Expr
+		if base, args, ok := portIndexArgs(fun); ok {
+			fun = portUnwrapParens(base)
+			typeArgs = args
 		}
 		switch callee := fun.(type) {
 		case *ast.FuncLit:
-			return resultsHoldFunction(callee.Type.Results)
+			return resultsHoldFunction(callee.Type.Results, nil)
 		case *ast.Ident:
 			switch callee.Name {
 			case "new", "make":
-				if len(call.Args) > 0 && typeHoldsFunction(call.Args[0], map[string]bool{}) {
+				if len(call.Args) > 0 && typeHoldsFunction(call.Args[0], map[string]bool{}, nil, 0) {
 					return true
 				}
 				return false
 			case "append":
 				for _, argument := range call.Args {
-					if valueHoldsFunction(argument, stack) || typeHoldsFunction(argument, map[string]bool{}) {
+					if valueHoldsFunction(argument, stack) || typeHoldsFunction(argument, map[string]bool{}, nil, 0) {
 						return true
 					}
 				}
 				return false
 			}
-			for _, resultTypes := range packageFunctionResults[callee.Name] {
-				for _, resultType := range resultTypes {
-					if typeHoldsFunction(resultType, map[string]bool{}) {
+			for _, signature := range packageFunctionResults[callee.Name] {
+				env := portTypeEnvFor(signature.typeParams, typeArgs)
+				for _, resultType := range signature.results {
+					if typeHoldsFunction(resultType, map[string]bool{}, env, 0) {
+						return true
+					}
+				}
+			}
+			for _, declaration := range allTypeDecls[callee.Name] {
+				if len(typeArgs) > 0 {
+					if len(declaration.typeParams) != len(typeArgs) {
+						continue
+					}
+					bindings := make(map[string]ast.Expr, len(typeArgs))
+					for i, param := range declaration.typeParams {
+						bindings[param] = typeArgs[i]
+					}
+					if typeHoldsFunction(declaration.expr, map[string]bool{}, &portTypeEnv{args: bindings}, 0) {
+						return true
+					}
+				} else if len(declaration.typeParams) == 0 {
+					if typeHoldsFunction(declaration.expr, map[string]bool{}, nil, 0) {
 						return true
 					}
 				}
 			}
 			return false
 		case *ast.SelectorExpr:
-			for _, resultTypes := range methodFunctionResults[callee.Sel.Name] {
-				for _, resultType := range resultTypes {
-					if typeHoldsFunction(resultType, map[string]bool{}) {
+			for _, signature := range methodFunctionResults[callee.Sel.Name] {
+				for _, resultType := range signature.results {
+					if typeHoldsFunction(resultType, map[string]bool{}, nil, 0) {
 						return true
 					}
 				}
 			}
 			return false
 		case *ast.ArrayType, *ast.MapType, *ast.StructType, *ast.FuncType, *ast.ChanType, *ast.StarExpr:
-			return typeHoldsFunction(callee, map[string]bool{})
+			return typeHoldsFunction(callee, map[string]bool{}, nil, 0)
 		}
 		return false
 	}
@@ -1354,7 +1701,7 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 		case *ast.FuncLit:
 			return true
 		case *ast.CompositeLit:
-			if typed.Type != nil && typeHoldsFunction(typed.Type, map[string]bool{}) {
+			if typed.Type != nil && typeHoldsFunction(typed.Type, map[string]bool{}, nil, 0) {
 				return true
 			}
 			for _, element := range typed.Elts {
@@ -1386,8 +1733,160 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 			}
 		case *ast.CallExpr:
 			return callHoldsFunction(typed, stack)
+		case *ast.IndexExpr:
+			return valueHoldsFunction(typed.X, stack)
+		case *ast.IndexListExpr:
+			return valueHoldsFunction(typed.X, stack)
 		}
 		return false
+	}
+
+	var callHoldsInterfaceWithMethod func(*ast.CallExpr, map[string]bool) bool
+	var valueHoldsInterfaceWithMethod func(ast.Expr, map[string]bool) bool
+	callHoldsInterfaceWithMethod = func(call *ast.CallExpr, stack map[string]bool) bool {
+		if portIsErrorsNewCall(call) {
+			return false
+		}
+		fun := portUnwrapParens(call.Fun)
+		var typeArgs []ast.Expr
+		if base, args, ok := portIndexArgs(fun); ok {
+			fun = portUnwrapParens(base)
+			typeArgs = args
+		}
+		switch callee := fun.(type) {
+		case *ast.Ident:
+			switch callee.Name {
+			case "new", "make":
+				if len(call.Args) > 0 && typeHoldsInterfaceWithMethod(call.Args[0], map[string]bool{}, nil, 0) {
+					return true
+				}
+				return false
+			}
+			for _, signature := range packageFunctionResults[callee.Name] {
+				env := portTypeEnvFor(signature.typeParams, typeArgs)
+				for _, resultType := range signature.results {
+					if typeHoldsInterfaceWithMethod(resultType, map[string]bool{}, env, 0) {
+						return true
+					}
+				}
+			}
+			for _, declaration := range allTypeDecls[callee.Name] {
+				if len(typeArgs) > 0 {
+					if len(declaration.typeParams) != len(typeArgs) {
+						continue
+					}
+					bindings := make(map[string]ast.Expr, len(typeArgs))
+					for i, param := range declaration.typeParams {
+						bindings[param] = typeArgs[i]
+					}
+					if typeHoldsInterfaceWithMethod(declaration.expr, map[string]bool{}, &portTypeEnv{args: bindings}, 0) {
+						return true
+					}
+				} else if len(declaration.typeParams) == 0 {
+					if typeHoldsInterfaceWithMethod(declaration.expr, map[string]bool{}, nil, 0) {
+						return true
+					}
+				}
+			}
+			return false
+		case *ast.SelectorExpr:
+			for _, signature := range methodFunctionResults[callee.Sel.Name] {
+				for _, resultType := range signature.results {
+					if typeHoldsInterfaceWithMethod(resultType, map[string]bool{}, nil, 0) {
+						return true
+					}
+				}
+			}
+			return false
+		case *ast.InterfaceType:
+			return interfaceTypeHasMethod(callee, map[string]bool{})
+		case *ast.ArrayType, *ast.MapType, *ast.StructType, *ast.FuncType, *ast.ChanType, *ast.StarExpr:
+			return typeHoldsInterfaceWithMethod(callee, map[string]bool{}, nil, 0)
+		}
+		return false
+	}
+	valueHoldsInterfaceWithMethod = func(expr ast.Expr, stack map[string]bool) bool {
+		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			return valueHoldsInterfaceWithMethod(typed.X, stack)
+		case *ast.CallExpr:
+			return callHoldsInterfaceWithMethod(typed, stack)
+		case *ast.CompositeLit:
+			if typed.Type != nil && typeHoldsInterfaceWithMethod(typed.Type, map[string]bool{}, nil, 0) {
+				return true
+			}
+			for _, element := range typed.Elts {
+				if valueHoldsInterfaceWithMethod(element, stack) {
+					return true
+				}
+			}
+		case *ast.KeyValueExpr:
+			return valueHoldsInterfaceWithMethod(typed.Key, stack) || valueHoldsInterfaceWithMethod(typed.Value, stack)
+		case *ast.UnaryExpr:
+			return valueHoldsInterfaceWithMethod(typed.X, stack)
+		case *ast.IndexExpr:
+			return valueHoldsInterfaceWithMethod(typed.X, stack)
+		case *ast.IndexListExpr:
+			return valueHoldsInterfaceWithMethod(typed.X, stack)
+		}
+		return false
+	}
+
+	typeFindingText := func(base string, finding typeExpressionFinding) string {
+		if finding.throughParam == "" {
+			return base
+		}
+		return fmt.Sprintf("%s through type parameter %s in %s", base, finding.throughParam, finding.function)
+	}
+	scopeForStack := func(stack []ast.Node) map[string]typeParameterBinding {
+		scope := map[string]typeParameterBinding{}
+		for i := len(stack) - 1; i >= 0; i-- {
+			function, ok := stack[i].(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			names, constraints := portTypeParamFields(function.Type.TypeParams)
+			for index, param := range names {
+				if _, exists := scope[param]; !exists {
+					scope[param] = typeParameterBinding{constraint: constraints[index], function: function.Name.Name}
+				}
+			}
+			if function.Recv == nil || len(function.Recv.List) != 1 {
+				continue
+			}
+			receiver := portUnwrapParens(function.Recv.List[0].Type)
+			for {
+				star, ok := receiver.(*ast.StarExpr)
+				if !ok {
+					break
+				}
+				receiver = portUnwrapParens(star.X)
+			}
+			base, args, ok := portIndexArgs(receiver)
+			if !ok {
+				continue
+			}
+			baseIdent, ok := portUnwrapParens(base).(*ast.Ident)
+			if !ok {
+				continue
+			}
+			for _, declaration := range allTypeDecls[baseIdent.Name] {
+				if len(declaration.typeParams) == 0 || len(declaration.typeParams) != len(args) {
+					continue
+				}
+				for index, arg := range args {
+					argIdent, ok := portUnwrapParens(arg).(*ast.Ident)
+					if !ok {
+						continue
+					}
+					if _, exists := scope[argIdent.Name]; !exists {
+						scope[argIdent.Name] = typeParameterBinding{constraint: declaration.constraints[index], function: function.Name.Name}
+					}
+				}
+				break
+			}
+		}
+		return scope
 	}
 
 	for _, name := range names {
@@ -1408,7 +1907,7 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				if !ok {
 					continue
 				}
-				holdsFunction := valueSpec.Type != nil && typeHoldsFunction(valueSpec.Type, map[string]bool{})
+				holdsFunction := valueSpec.Type != nil && typeHoldsFunction(valueSpec.Type, map[string]bool{}, nil, 0)
 				if !holdsFunction {
 					for _, value := range valueSpec.Values {
 						if valueHoldsFunction(value, map[string]bool{}) {
@@ -1417,34 +1916,65 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 						}
 					}
 				}
-				if !holdsFunction {
-					continue
+				if holdsFunction {
+					for _, identifier := range valueSpec.Names {
+						add("%s: must not declare package-level function variable %s", name, identifier.Name)
+					}
 				}
-				for _, identifier := range valueSpec.Names {
-					add("%s: must not declare package-level function variable %s", name, identifier.Name)
+				holdsInterface := valueSpec.Type != nil &&
+					typeHoldsInterfaceWithMethod(valueSpec.Type, map[string]bool{}, nil, 0)
+				if holdsInterface && portIsBuiltinErrorType(valueSpec.Type) && len(valueSpec.Values) > 0 {
+					allErrorsNew := true
+					for _, value := range valueSpec.Values {
+						call, ok := portUnwrapParens(value).(*ast.CallExpr)
+						if !ok || !portIsErrorsNewCall(call) {
+							allErrorsNew = false
+							break
+						}
+					}
+					if allErrorsNew {
+						holdsInterface = false
+					}
+				}
+				if !holdsInterface {
+					for _, value := range valueSpec.Values {
+						if valueHoldsInterfaceWithMethod(value, map[string]bool{}) {
+							holdsInterface = true
+							break
+						}
+					}
+				}
+				if holdsInterface {
+					for _, identifier := range valueSpec.Names {
+						add("%s: must not declare package-level interface variable %s", name, identifier.Name)
+					}
 				}
 			}
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
 			switch typed := node.(type) {
 			case *ast.TypeSwitchStmt:
 				if typed.Body == nil {
 					return true
 				}
+				scope := scopeForStack(stack)
 				for _, statement := range typed.Body.List {
 					clause, ok := statement.(*ast.CaseClause)
 					if !ok {
 						continue
 					}
 					for _, caseType := range clause.List {
-						kind, typeName := typeExpressionViolation(caseType)
-						switch kind {
+						finding := typeExpressionViolation(caseType, scope)
+						switch finding.kind {
 						case "unnamed":
-							add("%s: must not use a type switch case with an unnamed interface", name)
+							add("%s: must not use a type switch case %s", name,
+								typeFindingText("with an unnamed interface", finding))
 						case "named":
-							add("%s: must not use a type switch case with interface %s", name, typeName)
+							add("%s: must not use a type switch case %s", name,
+								typeFindingText("with interface "+finding.name, finding))
 						case "qualified":
-							add("%s: must not use a type switch case with a qualified type", name)
+							add("%s: must not use a type switch case %s", name,
+								typeFindingText("with a qualified type", finding))
 						}
 					}
 				}
@@ -1452,14 +1982,46 @@ func reliableSubmitPortViolations(sources map[string]string) []string {
 				if typed.Type == nil {
 					return true
 				}
-				kind, assertedName := typeExpressionViolation(typed.Type)
-				switch kind {
+				finding := typeExpressionViolation(typed.Type, scopeForStack(stack))
+				switch finding.kind {
 				case "unnamed":
-					add("%s: must not use a type assertion to an unnamed interface", name)
+					add("%s: must not use a type assertion %s", name,
+						typeFindingText("to an unnamed interface", finding))
 				case "named":
-					add("%s: must not use a type assertion to interface %s", name, assertedName)
+					add("%s: must not use a type assertion %s", name,
+						typeFindingText("to interface "+finding.name, finding))
 				case "qualified":
-					add("%s: must not use a type assertion to a qualified type", name)
+					add("%s: must not use a type assertion %s", name,
+						typeFindingText("to a qualified type", finding))
+				}
+			case *ast.CallExpr:
+				callee := portUnwrapParens(typed.Fun)
+				scope := scopeForStack(stack)
+				check := false
+				switch calleeTyped := callee.(type) {
+				case *ast.InterfaceType:
+					check = true
+				case *ast.Ident:
+					if _, ok := scope[calleeTyped.Name]; ok {
+						check = true
+					}
+					if _, ok := typeExprs[calleeTyped.Name]; ok && !packageFuncNames[calleeTyped.Name] {
+						check = true
+					}
+				}
+				if check {
+					finding := typeExpressionViolation(callee, scope)
+					switch finding.kind {
+					case "unnamed":
+						add("%s: must not use a type conversion %s", name,
+							typeFindingText("to an unnamed interface", finding))
+					case "named":
+						add("%s: must not use a type conversion %s", name,
+							typeFindingText("to interface "+finding.name, finding))
+					case "qualified":
+						add("%s: must not use a type conversion %s", name,
+							typeFindingText("to a qualified type", finding))
+					}
 				}
 			case *ast.InterfaceType:
 				if typed.Methods == nil || len(typed.Methods.List) == 0 {
@@ -1798,13 +2360,118 @@ func TestReliableSubmitPortBackendGuardRejectsSQLiteShapes(t *testing.T) {
 			sources["operational_handoff.go"] += "\ntype zzParenN (interface{ zzRaw() int })\n\n" +
 				"func zzTypeAssertionParenDeclared(s claimStore) {\n\t_, _ = s.(zzParenN)\n}\n"
 		}, "operational_handoff.go: must not use a type assertion to interface zzParenN"},
+		{"named_function_type_conversion", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzFuncType func(int) int\n\n" +
+				"func zzStep(n int) int { return n }\n\n" +
+				"var zzOp = zzFuncType(zzStep)\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"generic_function_value_one_type_argument", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzPick[T ~int](n T) T { return n }\n\n" +
+				"var zzOp = zzPick[int]\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"generic_function_value_two_type_arguments", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzPickPair[T ~int, U ~int](n T, m U) (T, U) { return n, m }\n\n" +
+				"var zzOp = zzPickPair[int, int]\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"generic_function_call_one_type_argument", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzMake[T ~int]() func(T) T { return func(n T) T { return n } }\n\n" +
+				"var zzOp = zzMake[int]()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"generic_function_call_two_type_arguments", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzMakePair[T ~int, U ~int]() func(T, U) (T, U) {\n" +
+				"\treturn func(a T, b U) (T, U) { return a, b }\n}\n\n" +
+				"var zzOp = zzMakePair[int, int]()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"interface_variable", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"var zzOp zzDoer\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_variable_embedded_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"type zzEmbeddedDoer interface{ zzDoer }\n\n" +
+				"var zzOp zzEmbeddedDoer\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_variable_inferred_conversion", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"var zzOp = zzDoer(nil)\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_holder_struct", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"type zzDoerHolder struct{ doer zzDoer }\n\n" +
+				"var zzOp zzDoerHolder\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_holder_map", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"var zzOp map[string]zzDoer\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_holder_inferred_composite", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"var zzOp = map[string]zzDoer{}\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_holder_generic_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzDoer interface{ zzDo() error }\n\n" +
+				"type zzGenericDoerHolder[T zzDoer] struct{ value T }\n\n" +
+				"var zzOp zzGenericDoerHolder[zzDoer]\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"interface_variable_error_without_value", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzOp error\n"
+		}, "operational_handoff.go: must not declare package-level interface variable zzOp"},
+		{"type_parameter_assertion_unnamed_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzAsk[T interface{ zzRaw() int }](s claimStore) { _, _ = s.(T) }\n"
+		}, "operational_handoff.go: must not use a type assertion to an unnamed interface through type parameter T in zzAsk"},
+		{"type_parameter_assertion_named_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzAssertDoer interface{ zzRaw() int }\n\n" +
+				"func zzAskNamed[T zzAssertDoer](s claimStore) { _, _ = s.(T) }\n"
+		}, "operational_handoff.go: must not use a type assertion to interface zzAssertDoer through type parameter T in zzAskNamed"},
+		{"type_parameter_switch_named_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzParamDoer interface{ zzRaw() int }\n\n" +
+				"func zzAskSwitch[T zzParamDoer](s claimStore) { switch s.(type) { case T: } }\n"
+		}, "operational_handoff.go: must not use a type switch case with interface zzParamDoer through type parameter T in zzAskSwitch"},
+		{"type_parameter_conversion_unnamed_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzConvertParam[T interface{ zzRaw() int }](v T) { _ = T(v) }\n"
+		}, "operational_handoff.go: must not use a type conversion to an unnamed interface through type parameter T in zzConvertParam"},
+		{"type_parameter_assertion_error_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzAskError[T error](s claimStore) { _, _ = s.(T) }\n"
+		}, "operational_handoff.go: must not use a type assertion to interface error through type parameter T in zzAskError"},
+		{"generic_function_type_parameter_result", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzIdentity[T ~func() int]() T {\n" +
+				"\tvar zero T\n\treturn zero\n}\n\n" +
+				"var zzOp = zzIdentity[func() int]()\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"generic_type_function_holder", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzFuncBox[T ~func() int] struct{ fn T }\n\n" +
+				"var zzOp zzFuncBox[func() int]\n"
+		}, "operational_handoff.go: must not declare package-level function variable zzOp"},
+		{"conversion_to_named_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzConvertDoer interface{ zzRaw() int }\n\n" +
+				"type zzConvertImpl struct{}\n\n" +
+				"func (zzConvertImpl) zzRaw() int { return 0 }\n\n" +
+				"func zzConvert() { _ = zzConvertDoer(zzConvertImpl{}) }\n"
+		}, "operational_handoff.go: must not use a type conversion to interface zzConvertDoer"},
+		{"method_receiver_type_parameter_assertion", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzGenericAsk[T interface{ zzRaw() int }] struct{}\n\n" +
+				"func (zzGenericAsk[T]) zzAskParam(s claimStore) { _, _ = s.(T) }\n"
+		}, "operational_handoff.go: must not use a type assertion to an unnamed interface through type parameter T in zzAskParam"},
+		{"type_assertion_builtin_error", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzAssertError(s claimStore) { _, _ = s.(error) }\n"
+		}, "operational_handoff.go: must not use a type assertion to interface error"},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			sources := copySources()
 			row.edit(sources)
 			violations := reliableSubmitPortViolations(sources)
-			if !strings.Contains(strings.Join(violations, "\n"), row.want) {
+			t.Logf("violations: %q", violations)
+			matched := slices.Contains(violations, row.want)
+			if !matched && strings.HasSuffix(row.want, "parse source:") {
+				for _, violation := range violations {
+					if strings.HasPrefix(violation, row.want) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
 				t.Fatalf("violations = %q, want %q", violations, row.want)
 			}
 		})
@@ -1828,6 +2495,51 @@ func TestReliableSubmitPortBackendGuardRejectsSQLiteShapes(t *testing.T) {
 		}},
 		{"package_variable_call_returning_non_function", func(sources map[string]string) {
 			sources["operational_handoff.go"] += "\nfunc zzMakeInt() int { return 1 }\n\nvar zzAllowed = zzMakeInt()\n"
+		}},
+		{"conversion_to_named_nonfunction_type", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzCount int\n\n" +
+				"func zzStepCount(n int) int { return n }\n\n" +
+				"var zzAllowed = zzCount(zzStepCount(1))\n"
+		}},
+		{"generic_value_type_not_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzGenericBox[T ~int] struct{ value T }\n\n" +
+				"var zzAllowed zzGenericBox[int]\n"
+		}},
+		{"generic_call_returning_non_function", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzGenericIdentity[T ~int](n T) T { return n }\n\n" +
+				"var zzAllowed = zzGenericIdentity[int](1)\n"
+		}},
+		// The shared files need package-level error sentinels made with
+		// errors.New; the guard allows that shape and no other interface
+		// variable.
+		{"errors_new_variable", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzAllowed = errors.New(\"allowed\")\n"
+		}},
+		{"errors_new_typed_variable", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nvar zzAllowedError error = errors.New(\"allowed\")\n"
+		}},
+		{"concrete_type_variable", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzPlain struct{ value int }\n\n" +
+				"var zzAllowed zzPlain\n"
+		}},
+		{"type_parameter_non_interface_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzAskNumber[T ~int](s claimStore) { _, _ = s.(T) }\n"
+		}},
+		{"type_parameter_interface_type_set_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzAskNumberInterface[T interface{ ~int }](s claimStore) { _, _ = s.(T) }\n"
+		}},
+		{"type_parameter_concrete_conversion", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzConvertNumber[T ~int](v T) { _ = T(v) }\n"
+		}},
+		{"type_parameter_named_model_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzAskModel[T PreAssignmentPhase](s claimStore) { _, _ = s.(T) }\n"
+		}},
+		{"conversion_to_model_interface", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\nfunc zzConvertModel(s claimStore) { _ = PreAssignmentPhase(s) }\n"
+		}},
+		{"method_receiver_concrete_constraint", func(sources map[string]string) {
+			sources["operational_handoff.go"] += "\ntype zzGenericNumber[T ~int] struct{}\n\n" +
+				"func (zzGenericNumber[T]) zzAskNumber(s claimStore) { _, _ = s.(T) }\n"
 		}},
 	}
 	for _, row := range passing {

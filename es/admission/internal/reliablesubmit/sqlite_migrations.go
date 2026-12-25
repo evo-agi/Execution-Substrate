@@ -11,7 +11,9 @@ const (
 	sqliteDefaultBusyTimeoutMS    = 5000
 	sqliteDefaultMaxOpenConns     = 4
 	// sqliteIdleConnTimeout is how long an unused connection may stay in a
-	// pool. A connection that has read a write-ahead log keeps the log in use
+	// pool. database/sql looks for idle connections at most once a second, so
+	// a connection closes between about one and two seconds after its last
+	// use. A connection that has read a write-ahead log keeps the log in use
 	// while it is open, so another ES process cannot leave the log until this
 	// connection closes. One second releases that log soon after the program
 	// that turned it on ends, without a later use of the store; a connection
