@@ -378,14 +378,21 @@ func TestStagingCustodyRulesTreeWriterCloseReportsCloseFailure(t *testing.T) {
 
 // openProcessDescriptorCount counts every open descriptor of the process, also
 // those that belong to no staging root. openCustodyTestDescriptorCount counts
-// only what one custody holds.
+// only what one custody holds. It reads names only: os.ReadDir also looks at each
+// entry, and macOS refuses that for a descriptor such as the one with which Go
+// waits for the network.
 func openProcessDescriptorCount(t *testing.T) int {
 	t.Helper()
-	entries, err := os.ReadDir(descriptorInventoryDirectoryForTest())
+	directory, err := os.Open(descriptorInventoryDirectoryForTest())
 	if err != nil {
-		t.Fatalf("read descriptor inventory: %v", err)
+		t.Fatal(err)
 	}
-	return len(entries)
+	names, readErr := directory.Readdirnames(-1)
+	closeErr := directory.Close()
+	if readErr != nil || closeErr != nil {
+		t.Fatalf("read descriptor inventory: read=%v close=%v", readErr, closeErr)
+	}
+	return len(names)
 }
 
 func TestStagingCustodyRulesDescriptorsAreReleasedOnSuccessAndRefusal(t *testing.T) {
