@@ -3,8 +3,6 @@ package admission
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -24,7 +22,7 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -2298,7 +2296,7 @@ func resignPreparedArtifactFixture(t *testing.T, fixture *preparedArtifactFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.evidence.Seal = evidence.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
+	fixture.evidence.Seal = evidencetest.Seal(t, canonical, fixture.keyID, fixture.privateKey)
 	fixture.discovery.Evidence.Digest = digestBytes(servedJSONDocument(t, fixture.evidence))
 }
 
