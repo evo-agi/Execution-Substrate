@@ -308,10 +308,9 @@ func (n ruleNames) kindOfFact(about cedarast.IsNode, name types.String) (kind, e
 			}
 		}
 		if len(some) > 0 && len(some) < len(all) {
-			these := strings.Join(some, " and ")
-			return "", fmt.Errorf("context.%s is there only for %s: write a rule of its own for %s", name, these, these)
+			return "", fmt.Errorf("context.%[1]s is there only for %[2]s: write a rule of its own for %[2]s", name, joined(some))
 		}
-		whose = "for " + strings.Join(all, " and ") + ", context"
+		whose = "for " + joined(all) + ", context"
 	} else {
 		entity, err := n.kindOf(about)
 		if err != nil {
@@ -333,6 +332,8 @@ func (n ruleNames) kindOfFact(about cedarast.IsNode, name types.String) (kind, e
 	}
 	return aValue, nil
 }
+
+func joined(actions []string) string { return strings.Join(actions, " and ") }
 
 // isPackageOfTheRequest says whether part is a package that ES gives Cedar the
 // facts of. Of any other, such as one that the rule writes out by its digest,

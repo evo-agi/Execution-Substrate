@@ -70,6 +70,8 @@ func TestLoadRulesRefusesAQuestionAboutANameESNeverGives(t *testing.T) {
 		`@id("a") permit (principal, action == ES::Action::"run", resource) unless { context has timeout && context.timeout > 3600 };`, `for run, context has no "timeout": it has `+runFacts)
 	requireRefused(t, "a fact that neither action has", ruleFor(`unless { context has target_path }`, "run", "use_network"),
 		`for run and use_network, context has no "target_path": it has `+runFacts)
+	requireRefused(t, "a misspelled fact in a rule for two actions", ruleFor(`unless { context has lane }`, "mount", "use_network"),
+		`for mount and use_network, context has no "lane": it has `+runFacts)
 	requireRefused(t, "a misspelled attribute of the package that runs", ruleFor(`unless { context.package has publsher }`, "mount"),
 		`ES::Package has no "publsher": it has artifact_type, publisher`)
 }
@@ -116,6 +118,15 @@ func TestLoadRulesRefusesAFactThatOnlySomeOfTheActionsHave(t *testing.T) {
 			if _, err := LoadRules(ruleFor("unless { context has "+string(name)+" }", rule...)); (err == nil) != everyActionHasIt {
 				t.Errorf("context has %s in a rule for %q: %v, want a rule that loads: %t", name, rule, err, everyActionHasIt)
 			}
+		}
+	}
+}
+
+// Cedar's parser refuses these too. isCodeESTakes does not rely on it.
+func TestIsCodeESTakesNoCodeThatIsNone(t *testing.T) {
+	for _, text := range []string{"", "u", "u{", "u{}", "u{e9 }", "u{100000000}", "u{ffffffffffffffffff}"} {
+		if isCodeESTakes(text) {
+			t.Errorf("ES takes \\%s", text)
 		}
 	}
 }

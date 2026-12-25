@@ -231,9 +231,14 @@ func TestLoadRulesRefusesACodeForAPlainCharacter(t *testing.T) {
 		}
 	}
 	for _, code := range []string{
-		`\u{2_a}`, `\u{0_2_a_}`, `\u{2a_}`, `\u{e_9}`, `\u{e9_}`, `\u{_e9}`, `\u{+e9}`, `\u{}`, `\u{0}`, `\u{e9`, `\ue9`, `\u2a`, `\U{e9}`, `\X2a`, `\xe9`, `\x`, `\u`, `\a`, `\/`, `\ `,
+		`\u{2_a}`, `\u{0_2_a_}`, `\u{2a_}`, `\u{e_9}`, `\u{e9_}`, `\u{_e9}`, `\u{+e9}`, `\u{}`, `\u{0}`, `\u{e9`, `\ue9`, `\u2a`, `\xe9`,
 	} {
 		require(code)
+	}
+	for c := ' '; c <= '~'; c++ {
+		if !strings.ContainsRune(`"\*'nrt0`, c) {
+			require(`\` + string(c))
+		}
 	}
 
 	// Each code that ES takes stands for what it says.
