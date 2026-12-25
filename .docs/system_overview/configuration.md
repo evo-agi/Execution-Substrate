@@ -1215,6 +1215,16 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   `provision` also waits up to 30 s for Nomad to name a leader before it
   bootstraps. ES's own requests and the observer token's readiness requests
   rely on TLS (and, for ES, the pin) alone.
+- **Bring-up's own Nomad**: full-profile `scripts/01_bringup.sh up` starts
+  its Nomad twice. The first start is only for provisioning: a second config
+  file sets `verify_https_client = true`, so Nomad answers only HTTPS clients
+  with a certificate, and bring-up makes one for that start alone, in
+  `nomad-provisioning` under `BRINGUP_DIR` (owner only). When the tokens are
+  in place, bring-up stops that Nomad, removes the folder and starts Nomad
+  from `NOMAD_CONFIG` as it is. When provisioning fails, it stops Nomad and
+  does not start it again. `scripts/06_start_nomad.sh` run by hand does
+  neither: it starts Nomad from `NOMAD_CONFIG` as it is and provisions
+  nothing.
 - **ES token** (`nomad.token_file`): a client token with only policy
   `es-submit-v1` (`submit-job`, `read-job`, `read-logs` in namespace
   `es-submit-v1`). It cannot read nodes or the agent, write policies or

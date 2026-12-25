@@ -49,8 +49,8 @@ var bringUpFullProfileSteps = []bringUpFullProfileStep{
 	{"wait_for_service_ready", []string{`"execution-governance"`}, "- starts EGS and AGS"},
 	{"start_managed_service", []string{`"ags"`, `"${SCRIPT_DIR}/04_start_ags.sh"`}, "- starts EGS and AGS"},
 	{"wait_for_service_ready", []string{`"artifact-governance"`}, "- starts EGS and AGS"},
-	{"start_managed_service", []string{`"nomad"`, `"${SCRIPT_DIR}/06_start_nomad.sh"`}, "- starts Nomad from `NOMAD_CONFIG`"},
 	{"provision_bringup_nomad_acl", nil, "- starts Nomad from `NOMAD_CONFIG`"},
+	{"start_managed_service", []string{`"nomad"`, `"${SCRIPT_DIR}/06_start_nomad.sh"`}, "- starts Nomad from `NOMAD_CONFIG`"},
 	{"wait_for_nomad_ready", nil, "- starts Nomad from `NOMAD_CONFIG`"},
 	{"start_managed_service", []string{`"es"`, `"${SCRIPT_DIR}/05_start_es.sh"`}, "- starts ES and waits"},
 	{"wait_for_service_ready", []string{`"execution"`}, "- starts ES and waits"},
@@ -302,6 +302,21 @@ func TestBringUpRunbookListsTheFullProfileInTheScriptsOrder(t *testing.T) {
 
 // TestBringUpOrderCheckRefusesEachDrift moves one step at a time, in the
 // script or in the runbook, and wants the check to refuse each move.
+// TestBringUpDocsSayWhenItsNomadAnswers: es/app's tests hold what the
+// sentences say (bringup_nomad_provisioning_test.go).
+func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
+	assertContainsAll(t, "bring-up's own Nomad", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
+		"full-profile `scripts/01_bringup.sh up` starts its Nomad twice.",
+		"a second config file sets `verify_https_client = true`, so Nomad answers only HTTPS clients with a certificate, and bring-up makes one for that start alone, in `nomad-provisioning` under `BRINGUP_DIR` (owner only).",
+		"When the tokens are in place, bring-up stops that Nomad, removes the folder and starts Nomad from `NOMAD_CONFIG` as it is.",
+		"When provisioning fails, it stops Nomad and does not start it again.",
+		"`scripts/06_start_nomad.sh` run by hand does neither: it starts Nomad from `NOMAD_CONFIG` as it is and provisions nothing.",
+	)
+	assertContainsAll(t, "the full profile's Nomad", compactText(mustRead(t, bringUpRunbookPath)),
+		"In the first start Nomad answers only bring-up, which provisions its access control and so writes the token file ES reads (`nomad.token_file`); then bring-up stops it and starts it for its clients.",
+	)
+}
+
 func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 	script := mustRead(t, bringUpScriptPath)
 	runbook := mustRead(t, bringUpRunbookPath)

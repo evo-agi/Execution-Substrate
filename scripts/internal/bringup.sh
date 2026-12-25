@@ -645,13 +645,16 @@ check_nomad_ready_once() {
   return "${status}"
 }
 
+# wait_for_nomad_leader <seconds> [curl option...]: wait until Nomad names a
+# leader, asking with the given curl options.
 wait_for_nomad_leader() {
-  local timeout_seconds=${1:-30}
+  local timeout_seconds=$1
   local deadline=$((SECONDS + timeout_seconds))
   local leader=""
+  shift
 
   while ((SECONDS < deadline)); do
-    if leader="$(nomad_curl --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+    if leader="$(nomad_curl "$@" --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
       return 0
     fi
     sleep 1
@@ -681,6 +684,34 @@ PY
 # use it.
 bringup_nomad_acl_dir() {
   printf '%s/nomad-acl\n' "${BRINGUP_DIR:-$(bringup_repo_root)/.tmp/bringup}"
+}
+
+# write_nomad_provisioning_files <folder>: make the folder (owner only) for the
+# start in which bring-up provisions Nomad's ACLs. With its nomad.json as
+# NOMAD_PROVISIONING_CONFIG, 06_start_nomad.sh starts a Nomad that answers only
+# HTTPS clients with a certificate, and client.pem with client-key.pem is one.
+# Its CA is made for this start alone, and the CA's key is removed at once.
+write_nomad_provisioning_files() {
+  local dir=$1
+
+  if ! (
+    umask 077 &&
+      rm -rf "${dir}" &&
+      mkdir -p "${dir}" &&
+      { cat "${NOMAD_CACERT}" && echo; } >"${dir}/ca.pem" &&
+      cd "${dir}" &&
+      nomad tls ca create -days 1 >/dev/null &&
+      nomad tls cert create -cli -days 1 >/dev/null &&
+      rm nomad-agent-ca-key.pem &&
+      cat nomad-agent-ca.pem >>ca.pem &&
+      mv global-cli-nomad.pem client.pem &&
+      mv global-cli-nomad-key.pem client-key.pem &&
+      python3 -I -c 'import json, sys; print(json.dumps({"tls": {"ca_file": sys.argv[1], "verify_https_client": True}}))' \
+        "${PWD}/ca.pem" >nomad.json
+  ); then
+    echo "nomad: could not make the certificate that provisioning Nomad's ACLs needs in ${dir}" >&2
+    return 1
+  fi
 }
 
 default_bringup_nomad_token_file() {

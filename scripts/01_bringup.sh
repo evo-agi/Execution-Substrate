@@ -63,6 +63,7 @@ Notes:
   full-profile up starts Nomad before ES: NOMAD_CONFIG must enable ACLs, and bring-up bootstraps
   them once (management token in BRINGUP_DIR/nomad-acl/management-token, owner only) and writes
   ES's token before ES starts, because ES refuses to start without it
+  it does this in a start of its own, in which Nomad answers only bring-up, and then starts Nomad again
   full-profile up's Nomad must encrypt its gossip: before it starts, put a keyring (mode 0600, a
   JSON list holding one key from nomad operator gossip keyring generate) at server/serf.keyring
   in the data_dir that NOMAD_CONFIG names
@@ -147,9 +148,12 @@ require_bringup_check_env() {
 # Managed-local Nomad enforces ACLs like every supported Nomad. Bring-up
 # bootstraps them once, keeps the management token under BRINGUP_DIR (owner
 # only), writes ES's client token where es.json's nomad.token_file names it,
-# and reads Nomad with a read-only observer token.
+# and reads Nomad with a read-only observer token. It does so in a start of
+# its own, in which Nomad answers only bring-up, and stops that Nomad; cmd_up
+# then starts Nomad for everybody.
 provision_bringup_nomad_acl() {
   local acl_dir
+  local provisioning_dir="${BRINGUP_DIR}/nomad-provisioning"
   local es_token_file
   local es_owner
 
@@ -167,12 +171,17 @@ provision_bringup_nomad_acl() {
   if [[ ! -d "$(dirname "${es_token_file}")" ]]; then
     (umask g-w,o-w && mkdir -p -m 0700 "$(dirname "${es_token_file}")") || return 1
   fi
-  wait_for_nomad_leader "${READY_TIMEOUT_SECONDS}" || return 1
+  write_nomad_provisioning_files "${provisioning_dir}" || return 1
+  NOMAD_PROVISIONING_CONFIG="${provisioning_dir}/nomad.json" start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
+  wait_for_nomad_leader "${READY_TIMEOUT_SECONDS}" \
+    --cert "${provisioning_dir}/client.pem" --key "${provisioning_dir}/client-key.pem" || return 1
   # This profile started Nomad itself, as the current user.
   if ! python3 -I "$(nomad_acl_tool)" provision \
     --addr "${NOMAD_ADDR}" \
     --ca-file "${NOMAD_CACERT}" \
     --nomad-uid "$(id -u)" \
+    --client-cert "${provisioning_dir}/client.pem" \
+    --client-key "${provisioning_dir}/client-key.pem" \
     --management-token-file "${acl_dir}/management-token" \
     --es-token-file "${es_token_file}" \
     --es-token-owner "${es_owner}" \
@@ -181,6 +190,8 @@ provision_bringup_nomad_acl() {
     echo "nomad: ACL provisioning failed; if this Nomad's data directory was reset, remove ${acl_dir} and rerun" >&2
     return 1
   fi
+  stop_managed_service "nomad"
+  rm -rf "${provisioning_dir}"
   export NOMAD_TOKEN_FILE="${NOMAD_TOKEN_FILE:-${acl_dir}/observer-token}"
 }
 
@@ -337,11 +348,11 @@ cmd_up() {
   start_managed_service "ags" "${SCRIPT_DIR}/04_start_ags.sh"
   wait_for_service_ready "artifact-governance" "${AGS_URL}" "$(resolve_value AGS_RESOLVE)" "${READY_TIMEOUT_SECONDS}"
 
-  # ES loads its Nomad token at startup, so in the full profile Nomad starts,
-  # and its ACLs are provisioned, before ES.
+  # ES loads its Nomad token at startup, so in the full profile Nomad's ACLs
+  # are provisioned, and Nomad starts, before ES.
   if [[ "${PROFILE}" == "full" ]]; then
-    start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
     provision_bringup_nomad_acl
+    start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
     wait_for_nomad_ready "${READY_TIMEOUT_SECONDS}"
   fi
 

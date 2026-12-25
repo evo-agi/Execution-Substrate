@@ -35,6 +35,12 @@ EOF
   NOMAD_ARGS+=("-config=${override_path}")
 fi
 
+# Bring-up sets this for the start in which it provisions Nomad's ACLs
+# (write_nomad_provisioning_files). It comes last: Nomad's last config wins.
+if [[ -n "${NOMAD_PROVISIONING_CONFIG:-}" ]]; then
+  NOMAD_ARGS+=("-config=${NOMAD_PROVISIONING_CONFIG}")
+fi
+
 printf '+ '
 printf '%q ' nomad "${NOMAD_ARGS[@]}"
 printf '\n'
