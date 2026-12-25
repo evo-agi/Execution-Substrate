@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -230,25 +231,53 @@ func TestUnresolvableDirectoryRunsNoTest(t *testing.T) {
 	if err := os.Symlink(file, filepath.Join(base, "file-link")); err != nil {
 		t.Fatal(err)
 	}
+	blockedParent := filepath.Join(base, "blocked")
+	if err := os.Mkdir(blockedParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blockedDir := filepath.Join(blockedParent, "tmp")
+	if err := os.Mkdir(blockedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blockedParent, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(blockedParent, 0o700); err != nil {
+			t.Errorf("restore mode of %s: %v", blockedParent, err)
+		}
+	})
+	blockedSkip := ""
+	if _, err := os.Stat(blockedDir); err == nil {
+		blockedSkip = "the test user can stat a folder inside a parent with mode 000"
+	} else if !errors.Is(err, fs.ErrPermission) {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name   string
 		tmpdir string
 		reason string
+		skip   string
 	}{
-		{"missing directory", filepath.Join(base, "missing"), "no such file or directory"},
-		{"relative path", "relative/tmp", "is not an absolute path"},
-		{"regular file", file, "is not a directory"},
-		{"dangling symbolic link", filepath.Join(base, "dangling"), "no such file or directory"},
-		{"symbolic link to a file", filepath.Join(base, "file-link"), "is not a directory"},
+		{"missing directory", filepath.Join(base, "missing"), "no such file or directory", ""},
+		{"relative path", "relative/tmp", "is not an absolute path", ""},
+		{"regular file", file, "is not a directory", ""},
+		{"dangling symbolic link", filepath.Join(base, "dangling"), "no such file or directory", ""},
+		{"symbolic link to a file", filepath.Join(base, "file-link"), "is not a directory", ""},
+		{"unreadable folder", blockedDir, "permission denied", blockedSkip},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip != "" {
+				t.Skip(tc.skip)
+			}
 			reportPath := filepath.Join(physicalTempDir(t), "report.json")
 			output, err := runChild(t, childEnvironment("TMPDIR="+tc.tmpdir, childReportVariable+"="+reportPath))
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != testtmpdir.ExitResolveFailed {
 				t.Fatalf("child exit: %v, want exit status %d\n%s", err, testtmpdir.ExitResolveFailed, output)
 			}
+			t.Logf("child with TMPDIR %q exited %d: %s", tc.tmpdir, exitErr.ExitCode(), output)
 			if !strings.Contains("\n"+output, "\ntesttmpdir: ") || !strings.Contains(output, strconv.Quote(tc.tmpdir)) || !strings.Contains(output, tc.reason) {
 				t.Fatalf("child did not name the directory %q and the reason %q:\n%s", tc.tmpdir, tc.reason, output)
 			}
@@ -260,6 +289,51 @@ func TestUnresolvableDirectoryRunsNoTest(t *testing.T) {
 			}
 		})
 	}
+	t.Run("removed directory whose name another folder took", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("this row needs Linux /proc/self/fd")
+		}
+		base := physicalTempDir(t)
+		removed := filepath.Join(base, "removed")
+		if err := os.Mkdir(removed, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		held, err := os.Open(removed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := held.Close(); err != nil {
+				t.Errorf("close removed directory: %v", err)
+			}
+		}()
+		if err := os.Remove(removed); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(removed+" (deleted)", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reportPath := filepath.Join(physicalTempDir(t), "report.json")
+		command := exec.Command(os.Args[0], "-test.run=^TestResolvedDirectoryReachesEveryTestAndChild$", "-test.count=1", "-test.v")
+		command.Env = childEnvironment("TMPDIR=/proc/self/fd/3", childReportVariable+"="+reportPath)
+		command.ExtraFiles = []*os.File{held}
+		output, err := command.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != testtmpdir.ExitResolveFailed {
+			t.Fatalf("child exit: %v, want exit status %d\n%s", err, testtmpdir.ExitResolveFailed, output)
+		}
+		t.Logf("child with a removed directory exited %d: %s", exitErr.ExitCode(), output)
+		text := string(output)
+		if !strings.Contains(text, "is not the directory") || !strings.Contains(text, strconv.Quote("/proc/self/fd/3")) {
+			t.Fatalf("child did not name /proc/self/fd/3 and the replaced directory:\n%s", output)
+		}
+		if strings.Contains(text, "=== RUN") {
+			t.Fatalf("child ran a test:\n%s", output)
+		}
+		if _, err := os.Lstat(reportPath); !os.IsNotExist(err) {
+			t.Fatalf("child wrote a report: %v", err)
+		}
+	})
 }
 
 // writeUmaskReport makes a folder with os.Mkdir(..., 0o777) and a file made

@@ -171,14 +171,6 @@ func hasOverlappingRuntimeMountTargets(targets []string) bool {
 	return false
 }
 
-func stagedRuntimeMountTargets(mounts []stagedRuntimeMount) []string {
-	targets := make([]string, 0, len(mounts))
-	for _, mount := range mounts {
-		targets = append(targets, mount.targetPath)
-	}
-	return targets
-}
-
 func resolvedRuntimeMountTargets(mounts []resolvedMountPlan) []string {
 	targets := make([]string, 0, len(mounts))
 	for _, mount := range mounts {
@@ -282,7 +274,7 @@ func materializeValidatedRuntimeMounts(ctx context.Context, custody *stagingCust
 		}
 		if err := materializeValidatedMountEntries(ctx, custody, mountContentsRelative, archive.entries); err != nil {
 			if ctx.Err() != nil {
-				return nil, requestEndedSubmissionError(ctx)
+				return nil, requestEndedSubmissionError(ctx, nil)
 			}
 			return nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, err.Error())
 		}

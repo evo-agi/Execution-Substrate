@@ -139,3 +139,162 @@ func TestLoadRejectsUnknownAndWronglyTypedFields(t *testing.T) {
 		t.Errorf("Load with a string port = %v, want a decode error", err)
 	}
 }
+
+// Load reports the error of os.Open when the config path does not exist.
+func TestLoadReportsAFailedOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing file", filepath.Join(t.TempDir(), "missing.json")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(tc.path)
+			if err == nil || !strings.HasPrefix(err.Error(), "open config:") {
+				t.Fatalf("Load(%q) = %v, want an error starting with open config:", tc.path, err)
+			}
+			t.Logf("Load refused a missing config: %v", err)
+		})
+	}
+}
+
+// Load refuses a second document and a single closing brace after the first
+// document, while white space after it loads the config.
+func TestLoadChecksForDataAfterTheDocument(t *testing.T) {
+	complete, err := json.Marshal(validJSONConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := validTestConfig()
+	want.HTTP.ReadTimeoutSeconds, want.HTTP.WriteTimeoutSeconds, want.HTTP.ShutdownTimeoutSeconds = 11, 22, 33
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		wantErr string
+	}{
+		{
+			name:    "second document",
+			payload: append(append([]byte{}, complete...), []byte("{}")...),
+			wantErr: "decode config: trailing data after first JSON document",
+		},
+		{
+			name:    "single closing brace",
+			payload: append(append([]byte{}, complete...), '}'),
+			wantErr: "decode config: trailing data after first JSON document",
+		},
+		{
+			name:    "white space only",
+			payload: append(append([]byte{}, complete...), []byte(" \t\n\r")...),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ars.json")
+			if err := os.WriteFile(path, tc.payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Load(path)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("Load() = %v, want %q", err, tc.wantErr)
+				}
+				t.Logf("Load refused data after the document: %v", err)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() with trailing white space = %v, want nil", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("Load() with trailing white space = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Load returns the refusal of Validate for a config that decodes and has one
+// invalid setting.
+func TestLoadReturnsTheValidationRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]any)
+		want string
+	}{
+		{
+			name: "empty storage root dir",
+			edit: func(doc map[string]any) {
+				doc["storage"].(map[string]any)["root_dir"] = ""
+			},
+			want: "storage.root_dir is required",
+		},
+		{
+			name: "empty storage runtime dir",
+			edit: func(doc map[string]any) {
+				doc["storage"].(map[string]any)["runtime_dir"] = " \t"
+			},
+			want: "storage.runtime_dir is required",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := validJSONConfig()
+			tc.edit(doc)
+			_, err := Load(writeJSONConfig(t, doc))
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("Load() = %v, want %q", err, tc.want)
+			}
+			t.Logf("Load returned the validation refusal: %v", err)
+		})
+	}
+}
+
+// authorization.allowed_spiffe_path_prefixes is checked with the shared
+// caller-allowlist rule, and each refused entry is named by its field and
+// index.
+func TestValidateRejectsAnEntryOfTheAuthorizationAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prefixes []string
+		want     string
+	}{
+		{
+			name:     "too broad prefix",
+			prefixes: []string{"service"},
+			want:     "authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must have at least 2 path segments",
+		},
+		{
+			name:     "prefix with a leading slash",
+			prefixes: []string{"/operator/local"},
+			want:     "authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must be the path of a SPIFFE ID",
+		},
+		{
+			name:     "workload prefix",
+			prefixes: []string{"workload/codex-agent"},
+			want:     `authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must not start with the segment "workload"`,
+		},
+		{
+			name:     "second entry is too broad",
+			prefixes: []string{"operator/local", "service"},
+			want:     "authorization.allowed_spiffe_path_prefixes[1]: callerallowlist: a path prefix must have at least 2 path segments",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Authorization.AllowedSPIFFEPathPrefixes = tc.prefixes
+			err := cfg.Validate()
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
+			}
+			t.Logf("Validate refused the authorization allowlist: %v", err)
+		})
+	}
+}
+
+// The refusal of an out-of-range http.port carries the whole bound message.
+func TestValidatePortRefusalMessageIsExact(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.HTTP.Port = 65536
+	err := cfg.Validate()
+	const want = "http.port must be between 0 and 65535"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Validate() = %v, want %q", err, want)
+	}
+	t.Logf("Validate refused port 65536: %v", err)
+}

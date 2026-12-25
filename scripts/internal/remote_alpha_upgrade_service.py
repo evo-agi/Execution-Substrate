@@ -3147,6 +3147,7 @@ def go_build_info(blob):
     if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
         modinfo = modinfo[16:-16]
     try:
+        version = version.decode("utf-8")
         lines = modinfo.decode("utf-8").splitlines()
         main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
         pairs = [line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t")]
@@ -3155,7 +3156,7 @@ def go_build_info(blob):
         raise Refusal("the Go build info is not readable") from None
     if len(settings) != len(pairs):
         raise Refusal("the Go build info repeats a build setting")
-    return version.decode("utf-8"), main, settings
+    return version, main, settings
 
 
 def build_stamp(blob, what):
@@ -3776,11 +3777,17 @@ def blob_problem(path, mode, oid):
         return "is missing"
     except OSError:
         return "differs from the commit"
-    with os.fdopen(fd, "rb") as handle:
-        st = os.fstat(handle.fileno())
+    try:
+        st = os.fstat(fd)
         if mode not in (b"100644", b"100755") or not stat.S_ISREG(st.st_mode) or \
                 bool(st.st_mode & stat.S_IXUSR) != (mode == b"100755"):
             return "differs from the commit"
+        handle = os.fdopen(fd, "rb")
+        fd = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    with handle:
         data = handle.read()
     digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % len(data) + data)
     return None if digest.hexdigest() == oid else "differs from the commit"
