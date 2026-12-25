@@ -110,7 +110,7 @@ func TestTheOwnersRulesSeeTheRunThatStarts(t *testing.T) {
 					rules := rulesOf(f.trustRecheckFixture)
 					test.change(&rules)
 					f.policy(rules.text())
-					job := f.recordJob()
+					job := recordJobs(f.service)
 					_, refusal := f.run(operation)
 					want := test.refusal
 					if operation == OperationPrepare && want == refusedMount {
@@ -138,61 +138,65 @@ func TestTheOwnersRulesSeeTheRunThatStarts(t *testing.T) {
 
 // A caller gets no more than the rules permit by naming no limits. What the run
 // then gets is up to its runtime profile, so this asks about each profile that ES
-// has. A profile without a row fails here until somebody adds one.
+// has. A profile that is not listed here fails the test until somebody adds it.
 func TestTheOwnersRulesJudgeTheLimitsOfARunThatNamesNone(t *testing.T) {
-	selectProfile := map[string]func(*decisionFixture){
-		runtimeProfileDefaultStaticScript: func(*decisionFixture) {},
-		runtimeProfileControlPlaneNormalShell: func(f *decisionFixture) {
+	runs := map[string]func(*testing.T) (*Service, PrepareRequest){
+		runtimeProfileDefaultStaticScript: func(t *testing.T) (*Service, PrepareRequest) {
+			f := newTrustRecheckFixture(t)
+			return f.service, f.request
+		},
+		runtimeProfileControlPlaneNormalShell: func(t *testing.T) (*Service, PrepareRequest) {
+			f := newTrustRecheckFixture(t)
 			f.service.cfg.Execution.RuntimeProfiles = controlPlaneNormalShellProfileExecutionConfig().RuntimeProfiles
 			f.request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell}
+			return f.service, f.request
 		},
 	}
 	for _, profile := range producerRuntimeProfileDeclarations(esconfig.Config{}, true) {
 		t.Run(profile.Name, func(t *testing.T) {
-			choose := selectProfile[profile.Name]
-			if choose == nil {
-				t.Fatalf("this test does not say how a run gets the profile %s: add it, because the rules have to judge the limits that such a run gets", profile.Name)
+			newRun := runs[profile.Name]
+			if newRun == nil {
+				t.Fatalf("list here how a run gets the profile %s: the rules have to judge the limits that such a run gets", profile.Name)
 			}
-			// submit starts a run that names no limits under rules, and returns
-			// the limits of its job: MHz, MB and seconds.
-			submit := func(rules string) (got [3]int, refusal *Error) {
+			// submit starts a run that names no limits, under one rule for runs,
+			// and returns the limits of its job.
+			submit := func(condition string) (jobLimits, *Error) {
 				t.Helper()
-				f := newDecisionFixture(t)
-				choose(f)
-				if f.request.Resources != nil || f.request.TimeoutSeconds != 0 {
-					t.Fatalf("control: the request names limits: %+v", f.request)
+				service, request := newRun(t)
+				if request.Resources != nil || request.TimeoutSeconds != 0 {
+					t.Fatalf("control: the request names limits: %+v", request)
 				}
-				f.policy(rules + ownerpolicytest.Rule("the-rest", "", ownerpolicy.EffectMount, ownerpolicy.EffectUseNetwork))
-				jobs := f.recordJob()
-				_, refusal = f.run(OperationSubmit)
-				if refusal == nil {
-					got = jobs.limits(t)
-				} else if len(jobs.bodies) != 0 {
-					t.Fatalf("ES refused the run and sent %d jobs", len(jobs.bodies))
+				service.ownerPolicy = testOwnerPolicy(t, ownerpolicytest.Rule("runs", condition, ownerpolicy.EffectRun)+
+					ownerpolicytest.Rule("the-rest", "", ownerpolicy.EffectMount, ownerpolicy.EffectUseNetwork))
+				jobs := recordJobs(service)
+				if _, refusal := service.Submit(testCallerContext(), request); refusal != nil {
+					if len(jobs.bodies) != 0 {
+						t.Fatalf("ES refused the run and sent %d jobs", len(jobs.bodies))
+					}
+					return jobLimits{}, refusal
 				}
-				return got, refusal
+				return jobs.limits(t), nil
 			}
-			limits, refusal := submit(ownerpolicytest.Rule("any", "", ownerpolicy.EffectRun))
-			if refusal != nil || limits[0] < 1 || limits[1] < 1 {
-				t.Fatalf("control: a run under a rule without a limit gets %v: %+v", limits, refusal)
+			limits, refusal := submit("")
+			if refusal != nil || limits.cpu < 1 || limits.memoryMB < 1 {
+				t.Fatalf("control: a run under a rule without a limit gets %+v: %+v", limits, refusal)
 			}
-			// A run without a time limit gets more time than any rule on it permits.
+			// A run without a time limit gets more time than a rule on it permits.
 			enoughTime, lessTime := "!(context has timeout_seconds)", "context has timeout_seconds"
-			if limits[2] != 0 {
-				enoughTime = fmt.Sprintf("context has timeout_seconds && context.timeout_seconds <= %d", limits[2])
-				lessTime = fmt.Sprintf("context has timeout_seconds && context.timeout_seconds < %d", limits[2])
+			if limits.seconds != 0 {
+				enoughTime = fmt.Sprintf("context has timeout_seconds && context.timeout_seconds <= %d", limits.seconds)
+				lessTime = fmt.Sprintf("context has timeout_seconds && context.timeout_seconds < %d", limits.seconds)
 			}
-			exact := fmt.Sprintf("context.cpu_mhz <= %d && context.memory_mb <= %d && %s", limits[0], limits[1], enoughTime)
-			if got, refusal := submit(ownerpolicytest.Rule("exact", exact, ownerpolicy.EffectRun)); refusal != nil || got != limits {
-				t.Errorf("a rule that permits just what the run gets: %v %+v, want %v", got, refusal, limits)
+			enough := fmt.Sprintf("context.cpu_mhz <= %d && context.memory_mb <= %d && %s", limits.cpu, limits.memoryMB, enoughTime)
+			if got, refusal := submit(enough); refusal != nil || got != limits {
+				t.Errorf("under a rule that permits just what the run gets: %+v %+v, want %+v", got, refusal, limits)
 			}
-			for _, below := range []string{fmt.Sprintf("context.cpu_mhz < %d", limits[0]), fmt.Sprintf("context.memory_mb < %d", limits[1]), lessTime} {
-				_, refusal := submit(ownerpolicytest.Rule("below", below, ownerpolicy.EffectRun))
-				if refusal == nil {
-					t.Errorf("a run that gets %v started under a rule for %s", limits, below)
-					continue
+			for _, less := range []string{fmt.Sprintf("context.cpu_mhz < %d", limits.cpu), fmt.Sprintf("context.memory_mb < %d", limits.memoryMB), lessTime} {
+				if got, refusal := submit(less); refusal == nil {
+					t.Errorf("a run started with %+v under a rule for %s", got, less)
+				} else {
+					assertAdmissionError(t, refusal, http.StatusForbidden, codeOwnerPolicyRefused)
 				}
-				assertAdmissionError(t, refusal, http.StatusForbidden, codeOwnerPolicyRefused)
 			}
 		})
 	}
@@ -201,10 +205,10 @@ func TestTheOwnersRulesJudgeTheLimitsOfARunThatNamesNone(t *testing.T) {
 // recordedJobs keeps each job that ES sends to Nomad.
 type recordedJobs struct{ bodies [][]byte }
 
-func (f *decisionFixture) recordJob() *recordedJobs {
+func recordJobs(service *Service) *recordedJobs {
 	jobs := &recordedJobs{}
-	next := f.service.nomadClient.client.Transport
-	f.service.nomadClient.client.Transport = resolvedPlanRoundTripper(func(request *http.Request) (*http.Response, error) {
+	next := service.nomadClient.client.Transport
+	service.nomadClient.client.Transport = resolvedPlanRoundTripper(func(request *http.Request) (*http.Response, error) {
 		if request.Method == http.MethodPost && request.URL.Path == "/v1/jobs" {
 			body, err := io.ReadAll(request.Body)
 			if err != nil {
@@ -227,8 +231,8 @@ func (j *recordedJobs) requireStarted(t *testing.T, rules exactRules) {
 	if strings.HasSuffix(rules.timeout, "== 77") {
 		seconds = 77
 	}
-	if got, want := j.limits(t), [3]int{rules.cpu, rules.memoryMB, seconds}; got != want {
-		t.Fatalf("the job gets %v (MHz, MB, seconds), and the rules were told %v", got, want)
+	if got, want := j.limits(t), (jobLimits{rules.cpu, rules.memoryMB, seconds}); got != want {
+		t.Fatalf("the job gets %+v, and the rules were told %+v", got, want)
 	}
 	var targets []string
 	for _, mount := range task.Config.Mount {
@@ -267,9 +271,11 @@ func (j *recordedJobs) task(t *testing.T) recordedTask {
 	return sent.Job.TaskGroups[0].Tasks[0]
 }
 
-// limits returns the limits of the one job that ES sent: MHz, MB and seconds, 0
-// for no time limit.
-func (j *recordedJobs) limits(t *testing.T) [3]int {
+// jobLimits are the limits of a job. seconds is 0 for a job without a time limit.
+type jobLimits struct{ cpu, memoryMB, seconds int }
+
+// limits returns the limits of the one job that ES sent.
+func (j *recordedJobs) limits(t *testing.T) jobLimits {
 	t.Helper()
 	task := j.task(t)
 	at := slices.Index(task.Config.Args, "--timeout-seconds")
@@ -280,7 +286,7 @@ func (j *recordedJobs) limits(t *testing.T) [3]int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return [3]int{task.Resources.CPU, task.Resources.MemoryMB, seconds}
+	return jobLimits{task.Resources.CPU, task.Resources.MemoryMB, seconds}
 }
 
 // The workload grants come before the owner's rules, and the rules before the
