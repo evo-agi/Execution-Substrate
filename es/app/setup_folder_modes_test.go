@@ -100,6 +100,7 @@ echo reached`,
 				command.Env = auditControlledScriptEnv(t,
 					"SUPPORTED_LOCAL_PROOF_DIR="+filepath.Join(workspace, "proof"),
 					"ES_CONFIG="+config, "ARS_CONFIG="+arsConfig, "BRINGUP_DIR="+filepath.Join(workspace, "bringup"),
+					"NOMAD_CONFIG="+filepath.Join(workspace, "nomad.hcl"),
 				)
 				output, err := command.CombinedOutput()
 				if err != nil || string(output) != "reached\n" {

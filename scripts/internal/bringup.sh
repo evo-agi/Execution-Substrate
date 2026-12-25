@@ -688,9 +688,12 @@ bringup_nomad_acl_dir() {
 
 # write_nomad_provisioning_files <folder>: make the folder (owner only) for the
 # start in which bring-up provisions Nomad's ACLs. With its nomad.json as
-# NOMAD_PROVISIONING_CONFIG, 06_start_nomad.sh starts a Nomad that answers only
-# HTTPS clients with a certificate, and client.pem with client-key.pem is one.
-# Its CA is made for this start alone, and the CA's key is removed at once.
+# NOMAD_PROVISIONING_CONFIG, 06_start_nomad.sh starts a Nomad that takes HTTP
+# and RPC only over TLS and only from clients with a certificate of the CA in
+# ca.pem. That CA is made for this start alone and signs client.pem only; its
+# key is removed at once. Nomad's own CA is not in ca.pem, so Nomad's node
+# registers in the next start. To Nomad an empty config file is a valid one, so
+# nomad.json appears whole.
 write_nomad_provisioning_files() {
   local dir=$1
 
@@ -698,16 +701,16 @@ write_nomad_provisioning_files() {
     umask 077 &&
       rm -rf "${dir}" &&
       mkdir -p "${dir}" &&
-      { cat "${NOMAD_CACERT}" && echo; } >"${dir}/ca.pem" &&
       cd "${dir}" &&
       nomad tls ca create -days 1 >/dev/null &&
-      nomad tls cert create -cli -days 1 >/dev/null &&
+      nomad tls cert create -cli -region global -days 1 >/dev/null &&
       rm nomad-agent-ca-key.pem &&
-      cat nomad-agent-ca.pem >>ca.pem &&
+      mv nomad-agent-ca.pem ca.pem &&
       mv global-cli-nomad.pem client.pem &&
       mv global-cli-nomad-key.pem client-key.pem &&
-      python3 -I -c 'import json, sys; print(json.dumps({"tls": {"ca_file": sys.argv[1], "verify_https_client": True}}))' \
-        "${PWD}/ca.pem" >nomad.json
+      python3 -I -c 'import json, sys; print(json.dumps({"tls": {"http": True, "rpc": True, "ca_file": sys.argv[1], "verify_https_client": True}}))' \
+        "${PWD}/ca.pem" >nomad.json.new &&
+      mv nomad.json.new nomad.json
   ); then
     echo "nomad: could not make the certificate that provisioning Nomad's ACLs needs in ${dir}" >&2
     return 1

@@ -300,15 +300,16 @@ func TestBringUpRunbookListsTheFullProfileInTheScriptsOrder(t *testing.T) {
 	}
 }
 
-// TestBringUpOrderCheckRefusesEachDrift moves one step at a time, in the
-// script or in the runbook, and wants the check to refuse each move.
 // TestBringUpDocsSayWhenItsNomadAnswers: es/app's tests hold what the
 // sentences say (bringup_nomad_provisioning_test.go).
 func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
 	assertContainsAll(t, "bring-up's own Nomad", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
 		"full-profile `scripts/01_bringup.sh up` starts its Nomad twice.",
-		"a second config file sets `verify_https_client = true`, so Nomad answers only HTTPS clients with a certificate, and bring-up makes one for that start alone, in `nomad-provisioning` under `BRINGUP_DIR` (owner only).",
-		"When the tokens are in place, bring-up stops that Nomad, removes the folder and starts Nomad from `NOMAD_CONFIG` as it is.",
+		"one more config file, which comes last, switches TLS on for HTTP and RPC, sets `verify_https_client = true` and names a CA that bring-up makes for that start alone.",
+		"So Nomad answers only a client with a certificate from that CA, and bring-up has the only one, in `nomad-provisioning` under `BRINGUP_DIR` (owner only).",
+		"`NOMAD_CONFIG` must not name `rpc_upgrade_mode`, which no later file can switch off.",
+		"When another Nomad already runs at `NOMAD_ADDR`, bring-up stops and leaves that one as it is.",
+		"When the tokens are in place, bring-up stops the Nomad it started, removes the folder and starts Nomad from `NOMAD_CONFIG` as it is.",
 		"When provisioning fails, it stops Nomad and does not start it again.",
 		"`scripts/06_start_nomad.sh` run by hand does neither: it starts Nomad from `NOMAD_CONFIG` as it is and provisions nothing.",
 	)
@@ -317,6 +318,8 @@ func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
 	)
 }
 
+// TestBringUpOrderCheckRefusesEachDrift moves one step at a time, in the
+// script or in the runbook, and wants the check to refuse each move.
 func TestBringUpOrderCheckRefusesEachDrift(t *testing.T) {
 	script := mustRead(t, bringUpScriptPath)
 	runbook := mustRead(t, bringUpRunbookPath)

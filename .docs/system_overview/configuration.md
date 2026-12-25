@@ -1216,15 +1216,19 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   bootstraps. ES's own requests and the observer token's readiness requests
   rely on TLS (and, for ES, the pin) alone.
 - **Bring-up's own Nomad**: full-profile `scripts/01_bringup.sh up` starts
-  its Nomad twice. The first start is only for provisioning: a second config
-  file sets `verify_https_client = true`, so Nomad answers only HTTPS clients
-  with a certificate, and bring-up makes one for that start alone, in
-  `nomad-provisioning` under `BRINGUP_DIR` (owner only). When the tokens are
-  in place, bring-up stops that Nomad, removes the folder and starts Nomad
-  from `NOMAD_CONFIG` as it is. When provisioning fails, it stops Nomad and
-  does not start it again. `scripts/06_start_nomad.sh` run by hand does
-  neither: it starts Nomad from `NOMAD_CONFIG` as it is and provisions
-  nothing.
+  its Nomad twice. The first start is only for provisioning: one more config
+  file, which comes last, switches TLS on for HTTP and RPC, sets
+  `verify_https_client = true` and names a CA that bring-up makes for that
+  start alone. So Nomad answers only a client with a certificate from that
+  CA, and bring-up has the only one, in `nomad-provisioning` under
+  `BRINGUP_DIR` (owner only). `NOMAD_CONFIG` must not name
+  `rpc_upgrade_mode`, which no later file can switch off. When another Nomad
+  already runs at `NOMAD_ADDR`, bring-up stops and leaves that one as it is.
+  When the tokens are in place, bring-up stops the Nomad it started, removes
+  the folder and starts Nomad from `NOMAD_CONFIG` as it is. When
+  provisioning fails, it stops Nomad and does not start it again.
+  `scripts/06_start_nomad.sh` run by hand does neither: it starts Nomad from
+  `NOMAD_CONFIG` as it is and provisions nothing.
 - **ES token** (`nomad.token_file`): a client token with only policy
   `es-submit-v1` (`submit-job`, `read-job`, `read-logs` in namespace
   `es-submit-v1`). It cannot read nodes or the agent, write policies or

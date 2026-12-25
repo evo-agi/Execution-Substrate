@@ -154,6 +154,7 @@ require_bringup_check_env() {
 provision_bringup_nomad_acl() {
   local acl_dir
   local provisioning_dir="${BRINGUP_DIR}/nomad-provisioning"
+  local refused=0
   local es_token_file
   local es_owner
 
@@ -171,10 +172,23 @@ provision_bringup_nomad_acl() {
   if [[ ! -d "$(dirname "${es_token_file}")" ]]; then
     (umask g-w,o-w && mkdir -p -m 0700 "$(dirname "${es_token_file}")") || return 1
   fi
+  # A later config file cannot turn this setting off again, and with it Nomad
+  # also takes RPC without TLS.
+  if LC_ALL=C grep -qsi 'rpc_upgrade_mode' "${NOMAD_CONFIG}"; then
+    echo "nomad: remove rpc_upgrade_mode from ${NOMAD_CONFIG} and rerun" >&2
+    return 1
+  fi
   write_nomad_provisioning_files "${provisioning_dir}" || return 1
   NOMAD_PROVISIONING_CONFIG="${provisioning_dir}/nomad.json" start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
   wait_for_nomad_leader "${READY_TIMEOUT_SECONDS}" \
     --cert "${provisioning_dir}/client.pem" --key "${provisioning_dir}/client-key.pem" || return 1
+  # The Nomad started above refuses a client without a certificate. One that
+  # answers it, or lets it wait (curl's 28), was already running there.
+  nomad_curl --silent --output /dev/null "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null || refused=$?
+  if ((refused == 0 || refused == 28)); then
+    echo "nomad: another Nomad already answers at ${NOMAD_ADDR}; stop it and rerun" >&2
+    return 1
+  fi
   # This profile started Nomad itself, as the current user.
   if ! python3 -I "$(nomad_acl_tool)" provision \
     --addr "${NOMAD_ADDR}" \
