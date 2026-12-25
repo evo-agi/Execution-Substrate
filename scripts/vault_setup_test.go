@@ -2269,22 +2269,22 @@ func TestVaultSetupTriesTheNewestSigningKeys(t *testing.T) {
 		requireLines(t, try(t), 1, open, "[fail] ags's settings: "+h.path("etc/secret-store/ags.json")+" is missing or damaged: run configure", egsGood)
 		h.write(t, "etc/secret-store/ags.json", settings)
 	})
-	t.Run("a login key that the service cannot read", func(t *testing.T) {
-		if os.Getuid() != 0 {
-			t.Skip("needs root: the service has to be another user than the check")
-		}
-		key := h.path("etc/secret-store/ags-key.pem")
-		if err := os.Chmod(key, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if run := try(t); run.code != 1 || !strings.Contains(run.output, "[fail] ags can sign with ags-signing-2, as the user "+ags+": ") || !strings.Contains(run.output, egsGood) {
-			t.Errorf("exit status %d:\n%s", run.code, run.output)
-		}
-		if err := os.Chmod(key, 0o640); err != nil {
-			t.Fatal(err)
-		}
-		requireLines(t, try(t), 0, open, agsGood, egsGood)
-	})
+	if os.Geteuid() == 0 {
+		// Only as root is the service another user than the check.
+		t.Run("a login key that the service cannot read", func(t *testing.T) {
+			key := h.path("etc/secret-store/ags-key.pem")
+			if err := os.Chmod(key, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if run := try(t); run.code != 1 || !strings.Contains(run.output, "[fail] ags can sign with ags-signing-2, as the user "+ags+": ") || !strings.Contains(run.output, egsGood) {
+				t.Errorf("exit status %d:\n%s", run.code, run.output)
+			}
+			if err := os.Chmod(key, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			requireLines(t, try(t), 0, open, agsGood, egsGood)
+		})
+	}
 	t.Run("a login that Vault does not take", func(t *testing.T) {
 		root := h.root(t)
 		role := root.call(t, http.MethodGet, "auth/cert/certs/egs", nil)["data"].(map[string]any)
