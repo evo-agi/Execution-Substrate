@@ -146,10 +146,6 @@ func (l executionPackageLayout) mountStageDir(index int) string {
 	return filepath.Join(l.mountsStageRootDir, fmt.Sprintf("%02d", index))
 }
 
-func (l executionPackageLayout) mountArchivePath(index int) string {
-	return filepath.Join(l.mountStageDir(index), executionPayloadArchiveName)
-}
-
 func (l executionPackageLayout) mountContentsDir(index int) string {
 	return filepath.Join(l.mountStageDir(index), "contents")
 }
@@ -164,10 +160,6 @@ func (l executionPackageLayout) workloadTLSBundleStagePath() string {
 
 func (l executionPackageLayout) workloadVaultCACertRuntimePath() string {
 	return pathJoin(l.runtimePlatformDir, executionWorkloadVaultCAName)
-}
-
-func (l executionPackageLayout) workloadTLSBundleRuntimePath() string {
-	return pathJoin(l.runtimePlatformDir, executionWorkloadTLSBundleName)
 }
 
 func (l executionPackageLayout) stageWorkloadVaultTrustMaterial(custody *stagingCustody, material resolvedTrustMaterial) (stagedWorkloadTrustMaterial, error) {

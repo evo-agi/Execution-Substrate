@@ -1077,6 +1077,25 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			after:   requireTestIndexUntouched,
 		},
 		{
+			// A sync of the new index copy that fails is refused before the
+			// rename: the old index stays, and the copy is removed.
+			name: "index whose new copy cannot be synced refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal:     "ARS storage check failed: ARS cannot sync the new index file before it replaces the old one (",
+			refusalTail: "Operation not permitted",
+			refusalTailFor: func(storage, index string) string {
+				return ") as " + callerUser + ": " + index + ". ARS syncs a new copy of the index before it renames " +
+					"that copy over the index, so the old index is still in place; the storage device or file system " +
+					"refused the sync"
+			},
+			arrange: func(t *testing.T, storage, index string) {
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			checkRefusesCalls: []string{"fsync", "fdatasync", "syncfs"},
+			after:             requireTestIndexUntouched,
+		},
+		{
 			// The identity owns the index, so the sticky rule lets it replace
 			// it (C24 of the audit). But anyone could put a record of a failed
 			// sync beside the index, so the check of ARS's paths refuses the
@@ -1280,12 +1299,12 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		}
 	}
 
-	// An ARS whose writes are stopped never writes the index, so nothing
-	// would sync a copy the check put in its place. The check passes, so that
-	// this ARS still serves reads, but leaves the index alone. It takes a
-	// record for one that stops ARS as ARS does (OpenSyncFailureRecords in
-	// ars/store/durable.go): anything but an empty one or 4096 spaces. The run
-	// mark of an ARS that did not end in order can stop ARS too.
+	// An ARS whose writes are stopped never writes the index and serves the
+	// one it finds, so the check passes, so that this ARS still serves reads,
+	// but leaves the index alone. It takes a record for one that stops ARS as
+	// ARS does (OpenSyncFailureRecords in ars/store/durable.go): anything but
+	// an empty one or 4096 spaces. The run mark of an ARS that did not end in
+	// order can stop ARS too.
 	for name, stop := range map[string]struct {
 		record string
 		marker func(storage, index string) string
@@ -2499,6 +2518,299 @@ func TestARSStorageCheckHandsOverARecordWithItsMark(t *testing.T) {
 		t.Fatalf("runtime record after the check = %q (%v), want the mark kept", got, err)
 	}
 	requireTestIndexUntouched(t, storage, index, before)
+}
+
+// testARSStorageCheckProbe is a workspace in which the ARS storage check runs
+// with a stand-in docker that runs the probe locally, and stand-in sync, mv
+// and flock tools that record what the probe did instead of using Docker.
+type testARSStorageCheckProbe struct {
+	storage  string
+	index    string
+	indexDir string
+	config   string
+	eventLog string
+	snapshot string
+	identity string
+	content  string
+	env      []string
+	before   testIndexSnapshot
+}
+
+func newTestARSStorageCheckProbe(t *testing.T, syncFail bool, extraEnv ...string) testARSStorageCheckProbe {
+	t.Helper()
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage := filepath.Join(workspace, "ars-storage")
+	indexDir := filepath.Join(workspace, "ars-index")
+	index := filepath.Join(indexDir, "index.json")
+	runtime := filepath.Join(workspace, "ars-runtime")
+	if err := os.MkdirAll(storage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "{\"old\":true}\n"
+	if err := os.WriteFile(index, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(index, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(workspace, "ars.json")
+	settings := map[string]any{
+		"storage": map[string]any{
+			"root_dir":    storage,
+			"index_file":  index,
+			"runtime_dir": runtime,
+		},
+	}
+	configData, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, configData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(workspace, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(workspace, "snapshot")
+	if err := os.Mkdir(snapshot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	eventLog := filepath.Join(workspace, "events")
+	realMv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realWc, err := exec.LookPath("wc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeShell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOperatorTestExecutable(t, bin, "docker", `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-c" ]; then
+    shift
+    break
+  fi
+  shift
+done
+[ "$#" -ge 2 ] || exit 97
+probe=$1
+shift
+[ "$1" = "ars-storage-probe" ] || exit 97
+exec "$TEST_PROBE_SHELL" -c "$probe" "$@"
+`)
+	writeOperatorTestExecutable(t, bin, "flock", "#!/bin/sh\nexit 0\n")
+	writeOperatorTestExecutable(t, bin, "mktemp", `#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "-p" ] && [ "$3" = "/" ]; then
+  shift 3
+  exec "$TEST_REAL_MKTEMP" -u -p "$TEST_SYNC_SNAPSHOT" "$@"
+fi
+exec "$TEST_REAL_MKTEMP" "$@"
+`)
+	writeOperatorTestExecutable(t, bin, "wc", `#!/bin/sh
+out=$("$TEST_REAL_WC" "$@") || exit $?
+printf '%s\n' "$out" | tr -d ' '
+`)
+	writeOperatorTestExecutable(t, bin, "sync", `#!/bin/sh
+path=
+for arg in "$@"; do
+  if [ "$arg" = "--" ]; then
+    continue
+  fi
+  path=$arg
+done
+printf 'sync %s\n' "$path" >> "$TEST_EVENT_LOG"
+if [ -n "${TEST_SYNC_FAIL:-}" ]; then
+  if [ -z "${TEST_SYNC_FAIL_QUIET:-}" ]; then
+    printf 'sync: %s: synthetic input/output error\n' "$path" >&2
+  fi
+  exit 1
+fi
+cat -- "$path" > "$TEST_SYNC_SNAPSHOT/copy-content-at-sync" || exit 97
+ln -- "$path" "$TEST_SYNC_SNAPSHOT/copy-at-sync" || exit 97
+ln -- "$TEST_INDEX" "$TEST_SYNC_SNAPSHOT/index-at-sync" || exit 97
+`)
+	writeOperatorTestExecutable(t, bin, "mv", `#!/bin/sh
+printf 'mv %s\n' "$*" >> "$TEST_EVENT_LOG"
+exec "$TEST_REAL_MV" "$@"
+`)
+	identity := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	env := []string{
+		"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
+		"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
+		"CONTROL_PLANE_IMAGE=" + testStorageCheckImage,
+		"TEST_EVENT_LOG=" + eventLog,
+		"TEST_SYNC_SNAPSHOT=" + snapshot,
+		"TEST_INDEX=" + index,
+		"TEST_REAL_MV=" + realMv,
+		"TEST_REAL_MKTEMP=" + realMktemp,
+		"TEST_REAL_WC=" + realWc,
+		"TEST_PROBE_SHELL=" + probeShell,
+	}
+	if syncFail {
+		env = append(env, "TEST_SYNC_FAIL=1")
+	}
+	env = append(env, extraEnv...)
+	return testARSStorageCheckProbe{
+		storage:  storage,
+		index:    index,
+		indexDir: indexDir,
+		config:   config,
+		eventLog: eventLog,
+		snapshot: snapshot,
+		identity: identity,
+		content:  content,
+		env:      env,
+		before:   snapshotTestIndex(t, index),
+	}
+}
+
+func (probe testARSStorageCheckProbe) run(t *testing.T) (string, error) {
+	t.Helper()
+	const body = `source "$1/scripts/internal/bringup.sh" && source "$1/scripts/internal/control_plane.sh" && ` +
+		`verify_ars_storage_for_operator "$2" "$3"`
+	command := exec.Command("/bin/bash", "-c", body, "verify", executionPlatformRepoRoot(t), probe.config, probe.identity)
+	command.Env = auditControlledScriptEnv(t, probe.env...)
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+func readTestToolEvents(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"), nil
+}
+
+// TestARSStorageCheckSyncsIndexCopyBeforeRenaming requires the check to write
+// the new index copy, sync that copy, and only then rename it over the index.
+// The stand-in tools record the order; at the sync, the old index is still in
+// place and the copy already holds the index content.
+func TestARSStorageCheckSyncsIndexCopyBeforeRenaming(t *testing.T) {
+	probe := newTestARSStorageCheckProbe(t, false)
+	beforeInfo, err := os.Lstat(probe.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := probe.run(t)
+	if err != nil {
+		t.Fatalf("the storage check failed: %v: %s", err, output)
+	}
+	events, err := readTestToolEvents(probe.eventLog)
+	if err != nil {
+		t.Fatalf("read the storage check's tool calls: %v: %s", err, output)
+	}
+	if len(events) != 2 {
+		t.Fatalf("the storage check's tool calls = %q, want a sync and a rename: %s", events, output)
+	}
+	const syncPrefix = "sync "
+	if !strings.HasPrefix(events[0], syncPrefix) {
+		t.Fatalf("first tool call = %q, want a sync first: %s", events[0], output)
+	}
+	temp := strings.TrimPrefix(events[0], syncPrefix)
+	if !strings.HasPrefix(temp, filepath.Join(probe.indexDir, ".artifact-index-check.")) {
+		t.Fatalf("the synced path = %q, want a new index copy: %s", temp, output)
+	}
+	wantRename := "mv -f -- " + temp + " " + probe.index
+	if events[1] != wantRename {
+		t.Fatalf("second tool call = %q, want %q: %s", events[1], wantRename, output)
+	}
+	copyAtSync, err := os.Lstat(filepath.Join(probe.snapshot, "copy-at-sync"))
+	if err != nil {
+		t.Fatalf("the new index copy at sync time: %v", err)
+	}
+	if os.SameFile(beforeInfo, copyAtSync) {
+		t.Fatalf("the check synced the old index instead of a new copy")
+	}
+	indexAtSync, err := os.Lstat(filepath.Join(probe.snapshot, "index-at-sync"))
+	if err != nil {
+		t.Fatalf("the index at sync time: %v", err)
+	}
+	if !os.SameFile(beforeInfo, indexAtSync) {
+		t.Fatalf("the index was renamed before the sync of the new copy")
+	}
+	contentAtSync, err := os.ReadFile(filepath.Join(probe.snapshot, "copy-content-at-sync"))
+	if err != nil {
+		t.Fatalf("read the copied index content at sync time: %v", err)
+	}
+	if string(contentAtSync) != probe.content {
+		t.Fatalf("copied index content at sync time = %q, want %q", contentAtSync, probe.content)
+	}
+	requireTestIndexRewrittenLikeARS(t, probe.storage, probe.index, probe.before)
+}
+
+// TestARSStorageCheckFailedIndexSyncLeavesOldIndex requires a failed sync of
+// the new index copy to be refused with its cause, to leave the old index in
+// place, to remove the copy, and to attempt no rename.
+func TestARSStorageCheckFailedIndexSyncLeavesOldIndex(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		quiet bool
+	}{
+		{name: "error text from sync"},
+		{name: "exit status when sync says nothing", quiet: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var extraEnv []string
+			if row.quiet {
+				extraEnv = append(extraEnv, "TEST_SYNC_FAIL_QUIET=1")
+			}
+			probe := newTestARSStorageCheckProbe(t, true, extraEnv...)
+			output, err := probe.run(t)
+			if err == nil {
+				t.Fatalf("the storage check passed although the sync of the new index copy failed: %s", output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("the refused storage check ended with %v, want exit status 1: %s", err, output)
+			}
+			events, err := readTestToolEvents(probe.eventLog)
+			if err != nil {
+				t.Fatalf("read the storage check's tool calls: %v: %s", err, output)
+			}
+			if len(events) != 1 || !strings.HasPrefix(events[0], "sync ") {
+				t.Fatalf("the storage check's tool calls = %q, want only the failed sync: %s", events, output)
+			}
+			temp := strings.TrimPrefix(events[0], "sync ")
+			if !strings.HasPrefix(temp, filepath.Join(probe.indexDir, ".artifact-index-check.")) {
+				t.Fatalf("the synced path = %q, want a new index copy: %s", temp, output)
+			}
+			cause := fmt.Sprintf("sync: %s: synthetic input/output error", temp)
+			if row.quiet {
+				cause = "exit status 1"
+			}
+			want := fmt.Sprintf(
+				"ARS storage check failed: ARS cannot sync the new index file before it replaces the old one (%s) as %s: %s. "+
+					"ARS syncs a new copy of the index before it renames that copy over the index, so the old index is still in place; "+
+					"the storage device or file system refused the sync",
+				cause, probe.identity, probe.index)
+			if strings.TrimSpace(output) != want {
+				t.Fatalf("refusal = %q, want %q", output, want)
+			}
+			requireTestIndexUntouched(t, probe.storage, probe.index, probe.before)
+		})
+	}
 }
 
 // TestARSStorageCheckInterruptedRepeatedlyStillWaitsForItsProbe interrupts the
