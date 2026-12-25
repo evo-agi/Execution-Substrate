@@ -565,19 +565,8 @@ if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nod
     raise SystemExit(1)
 
 
-def node_display_name(node):
-    for key in ("Name", "ID"):
-        value = node.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return "unknown"
-
-
-def detail_unavailable_reason(error):
-    if isinstance(error, urllib.error.HTTPError):
-        return f"HTTP {error.code}"
-    reason = getattr(error, "reason", error)
-    text = " ".join(str(reason).split())
+def bounded_display_text(value):
+    text = value.strip()
     shown = []
     length = 0
     for character in text:
@@ -586,8 +575,25 @@ def detail_unavailable_reason(error):
             break
         shown.append(piece)
         length += len(piece)
+    return "".join(shown)
+
+
+def node_display_name(node):
+    for key in ("Name", "ID"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return bounded_display_text(value)
+    return "unknown"
+
+
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    shown = bounded_display_text(text)
     if shown:
-        return "".join(shown)
+        return shown
     return type(error).__name__
 
 
@@ -688,7 +694,8 @@ for node in ready_nodes:
         reasons.append(f"{node_name}=cpu.totalcompute:{cpu_total_compute}")
         continue
     if docker.get("Healthy") is not True:
-        reasons.append(f"{node_name}=docker:{docker.get('HealthDescription') or 'unhealthy'}")
+        description = bounded_display_text(str(docker.get("HealthDescription") or "unhealthy"))
+        reasons.append(f"{node_name}=docker:{description or 'unhealthy'}")
         continue
     # ES's jobs (network mode none, or bridge, and no Nomad network block)
     # need a host-mode network on the node; without one, every plan fails
@@ -751,7 +758,11 @@ if not schedulable:
     raise SystemExit(1)
 
 details = ", ".join(f"{name}:cpu.totalcompute={cpu}" for name, cpu in schedulable)
-print(f"nomad: leader={leader} mode=non-dev ready_nodes={len(ready_nodes)} schedulable_nodes={len(schedulable)} {details}")
+leader_display = bounded_display_text(leader)
+print(
+    f"nomad: leader={leader_display} mode=non-dev ready_nodes={len(ready_nodes)} "
+    f"schedulable_nodes={len(schedulable)} {details}"
+)
 PY
 }
 
