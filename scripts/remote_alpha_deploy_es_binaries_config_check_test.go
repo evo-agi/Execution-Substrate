@@ -1609,7 +1609,8 @@ func TestRemoteAlphaESBinaryDeploymentRemovesTheConfigCheckFolderOnAFailedCheckA
 		fixture := setupESBinaryDeploymentFixture(t, tmpDir)
 		setupFakeESBinaryDeploymentCommands(t, fakeBin, fixture)
 		marker := filepath.Join(tmpDir, "checker-started")
-		checker := fmt.Sprintf("#!/bin/sh\n: > %q\nwhile :\ndo sleep 1\ndone\n", marker)
+		checker := fmt.Sprintf("#!/bin/sh\n: > %q\nend=$(( $(date +%%s) + 110 ))\n"+
+			"while [ \"$(date +%%s)\" -lt \"$end\" ]\ndo sleep 1\ndone\n", marker)
 		if err := os.WriteFile(filepath.Join(fixture.PayloadDir, "esconfigcheck"), []byte(checker), 0o755); err != nil {
 			t.Fatal(err)
 		}
