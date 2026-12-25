@@ -72,6 +72,9 @@ case "$1" in
       echo `+serviceDropinPID+`
       exit 0
     fi
+    if [ "$4" = DropInPaths ]; then
+      exit 0
+    fi
     case "$service" in
       ags.service)
         cat <<'EOF'

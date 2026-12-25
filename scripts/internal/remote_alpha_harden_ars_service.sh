@@ -953,26 +953,36 @@ except OSError as exc:
 PY
 }
 
-# systemd runs what the files in the drop-in folder say as root. While the folder
-# and each entry in it are root's alone, nobody else can change them later in the
-# run.
+# systemd runs what a drop-in says as root, and reads more than one folder for
+# them. While the folder of each drop-in and each entry in it are root's alone,
+# nobody else can change them later in the run.
 remote_alpha_ars_hardening_refuse_foreign_dropins() {
-  local folder="${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" foreign="" advice=""
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" shown="" folders="" folder="" foreign="" advice=""
 
-  [[ -e "${folder}" || -L "${folder}" ]] || return 0
-  # EUID is root in production, and the test user in tests.
-  if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
-    echo "cannot look through the systemd drop-in folder ${folder}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  # systemctl shows the paths as words of a shell.
+  if ! shown="$(systemctl show "${unit}" -p DropInPaths --value)" ||
+    ! folders="$(python3 -I -c 'import os, shlex, sys; print("\n".join(dict.fromkeys(map(os.path.dirname, [sys.argv[1], *shlex.split(sys.argv[2])]))))' \
+      "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}/" "${shown}")"; then
+    echo "cannot ask systemd for the drop-ins of ${unit}; ${unit} was not restarted" >&2
     return 1
   fi
-  foreign="${foreign%%$'\n'*}"
-  case "${foreign}" in
-    "") return 0 ;;
-    "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
-    *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
-  esac
-  echo "${foreign} is a link, belongs to another account than root, or can be written by others, and systemd runs what ${advice}, and run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
-  return 1
+  while IFS= read -r folder; do
+    [[ -e "${folder}" || -L "${folder}" ]] || continue
+    # EUID is root in production, and the test user in tests.
+    if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
+      echo "cannot look through the systemd drop-in folder ${folder}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    foreign="${foreign%%$'\n'*}"
+    case "${foreign}" in
+      "") continue ;;
+      "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
+      *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
+    esac
+    printf '%q is a link, belongs to another account than root, or can be written by others, and systemd runs what %s, and run this tool again; %s was not restarted\n' \
+      "${foreign}" "${advice}" "${unit}" >&2
+    return 1
+  done <<<"${folders}"
 }
 
 # systemd takes the service's account from this file, so the file gets its name
@@ -1012,6 +1022,12 @@ remote_alpha_ars_hardening_refuse_bound_units() {
     return 1
   fi
   for name in ${bound}; do
+    # systemctl shows a name with a backslash in quotes, with the backslash
+    # doubled.
+    if [[ "${name}" == \"*\" ]]; then
+      name="${name:1:${#name}-2}"
+      name="${name//\\\\/\\}"
+    fi
     case "$(systemctl show "${name}" -p ActiveState --value)" in
       inactive | failed) ;;
       *)
@@ -1025,6 +1041,35 @@ remote_alpha_ars_hardening_refuse_bound_units() {
   return 1
 }
 
+# A unit that needs ARS can end when ARS does. When systemd starts it again at
+# once, it starts ARS with it, and that cancels the stop of ARS.
+remote_alpha_ars_hardening_refuse_restarting_units() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" delay="" quick="" command="systemctl stop"
+
+  # Without --full, systemctl cuts a long name.
+  if ! needing="$(systemctl list-dependencies --reverse --all --plain --full "${unit}")"; then
+    echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  # The first line is ARS itself.
+  while read -r name; do
+    if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
+      echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
+      continue
+    fi
+    # Less than a second.
+    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
+    quick="${quick} ${name} (RestartSec=${delay#*=})"
+    command="${command} $(printf '%q' "${name}")"
+  done < <(tail -n +2 <<<"${needing}")
+  [[ -n "${quick}" ]] || return 0
+  echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
+  return 1
+}
+
 # ARS writes files as its old account until it ends, so its state changes
 # hands while it is stopped. A plain stop would stop every unit that needs ARS;
 # this one leaves them to the restart, which restarts them. A signal must not
@@ -1034,8 +1079,13 @@ remote_alpha_ars_hardening_restart_with_own_state() {
   local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" status=0
 
   trap '' HUP INT TERM
-  systemctl stop --job-mode=ignore-dependencies "${unit}" || status=1
+  if ! systemctl stop --job-mode=ignore-dependencies "${unit}"; then
+    echo "cannot stop ${unit}; if a unit that needs it started it again, stop that unit and run this tool again" >&2
+    status=1
+  fi
   remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || status=1
+  # systemd refuses a start soon after a few others. This forgets the others.
+  systemctl reset-failed "${unit}" || true
   systemctl restart "${unit}" || status=1
   trap - HUP INT TERM
   return "${status}"
@@ -1681,6 +1731,7 @@ remote_alpha_ars_hardening_main() {
   # Before the first change.
   remote_alpha_ars_hardening_refuse_foreign_dropins || return 1
   remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
 
   remote_alpha_ars_hardening_ensure_group || return 1
   remote_alpha_ars_hardening_ensure_user || return 1
@@ -1721,7 +1772,9 @@ remote_alpha_ars_hardening_main() {
     return 1
   fi
   # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ars_hardening_refuse_foreign_dropins || return 1
   remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 

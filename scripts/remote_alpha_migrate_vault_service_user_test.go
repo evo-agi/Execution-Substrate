@@ -229,6 +229,8 @@ require_backup_ok() {
   fi
 }
 
+loaded() { grep -qs daemon-reload "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}"; }
+`+serviceOtherUnits+`
 case "$1" in
   daemon-reload)
     require_backup_ok
@@ -250,7 +252,7 @@ case "$1" in
     echo "$account" > "${0%%/*}/vault-process-starts"
     exit 0
     ;;
-  stop|start)
+  stop|start|reset-failed)
     require_backup_ok
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl $*" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
@@ -260,13 +262,15 @@ case "$1" in
   is-active|is-enabled)
     exit 0
     ;;
+  list-dependencies)
+    [ "$*" = "list-dependencies --reverse --all --plain --full vault.service" ] || exit 1
+    list_needing vault.service
+    exit 0
+    ;;
   show)
     service_name="$2"
     if [ "$service_name" != "vault" ] && [ "$service_name" != "vault.service" ]; then
-      # The name of another unit ends with its state.
-      [ "$3 $4" = "--property=ActiveState --value" ] || exit 1
-      name="${service_name%%.*}"
-      printf '%%s\n' "${name##*-}"
+      show_other "$@"
       exit 0
     fi
     asked=""
@@ -292,8 +296,10 @@ case "$1" in
       fi
     fi
     bound_by="${REMOTE_ALPHA_TEST_VAULT_BOUND_BY:-}"
-    if grep -qs daemon-reload "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}"; then
+    dropins="${SERVICE_DROPIN_TEST_DROPINS:-}"
+    if loaded; then
       bound_by="${bound_by}${REMOTE_ALPHA_TEST_VAULT_BOUND_BY_AFTER_RELOAD:-}"
+      dropins="${dropins}${SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD:-}"
     fi
     # Like systemd, it shows nothing that it is not asked for.
     while IFS= read -r line; do
@@ -306,7 +312,10 @@ case "$1" in
           ;;
       esac
     done <<EOF
+Restart=on-failure
+RestartUSec=100ms
 MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
+DropInPaths=${dropins}
 BoundBy=${bound_by}
 PropagatesStopTo=${REMOTE_ALPHA_TEST_VAULT_PROPAGATES_STOP_TO:-}
 User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}

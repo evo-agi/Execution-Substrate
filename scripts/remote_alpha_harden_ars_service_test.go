@@ -66,7 +66,11 @@ exit 2
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
 `+serviceConfigLockHeldAtRestart(arsConfigPath)+`case "$1" in
-  daemon-reload|stop|restart|enable)
+  daemon-reload|stop|reset-failed|restart|enable)
+    exit 0
+    ;;
+  list-dependencies)
+    echo ars.service
     exit 0
     ;;
   is-active)
@@ -81,7 +85,7 @@ exit 2
       echo `+serviceDropinPID+`
       exit 0
     fi
-    if [ "$4" = BoundBy ]; then
+    if [ "$4" = BoundBy ] || [ "$4" = DropInPaths ]; then
       exit 0
     fi
     case "$service" in

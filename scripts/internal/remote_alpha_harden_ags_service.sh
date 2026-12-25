@@ -603,26 +603,36 @@ remote_alpha_ags_hardening_apply_permissions() {
   done
 }
 
-# systemd runs what the files in the drop-in folder say as root. While the folder
-# and each entry in it are root's alone, nobody else can change them later in the
-# run.
+# systemd runs what a drop-in says as root, and reads more than one folder for
+# them. While the folder of each drop-in and each entry in it are root's alone,
+# nobody else can change them later in the run.
 remote_alpha_ags_hardening_refuse_foreign_dropins() {
-  local folder="${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" foreign="" advice=""
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" shown="" folders="" folder="" foreign="" advice=""
 
-  [[ -e "${folder}" || -L "${folder}" ]] || return 0
-  # EUID is root in production, and the test user in tests.
-  if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
-    echo "cannot look through the systemd drop-in folder ${folder}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  # systemctl shows the paths as words of a shell.
+  if ! shown="$(systemctl show "${unit}" -p DropInPaths --value)" ||
+    ! folders="$(python3 -I -c 'import os, shlex, sys; print("\n".join(dict.fromkeys(map(os.path.dirname, [sys.argv[1], *shlex.split(sys.argv[2])]))))' \
+      "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}/" "${shown}")"; then
+    echo "cannot ask systemd for the drop-ins of ${unit}; ${unit} was not restarted" >&2
     return 1
   fi
-  foreign="${foreign%%$'\n'*}"
-  case "${foreign}" in
-    "") return 0 ;;
-    "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
-    *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
-  esac
-  echo "${foreign} is a link, belongs to another account than root, or can be written by others, and systemd runs what ${advice}, and run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
-  return 1
+  while IFS= read -r folder; do
+    [[ -e "${folder}" || -L "${folder}" ]] || continue
+    # EUID is root in production, and the test user in tests.
+    if ! foreign="$(find "${folder}" -maxdepth 1 \( -type l -o ! -uid "${EUID}" -o -perm -020 -o -perm -002 \) -print)"; then
+      echo "cannot look through the systemd drop-in folder ${folder}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    foreign="${foreign%%$'\n'*}"
+    case "${foreign}" in
+      "") continue ;;
+      "${folder}") advice="the files in it say as root; read them, then make it a folder of root's that only root can write" ;;
+      *) advice="it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it" ;;
+    esac
+    printf '%q is a link, belongs to another account than root, or can be written by others, and systemd runs what %s, and run this tool again; %s was not restarted\n' \
+      "${foreign}" "${advice}" "${unit}" >&2
+    return 1
+  done <<<"${folders}"
 }
 
 # systemd takes the service's account from this file, so the file gets its name
@@ -1166,6 +1176,8 @@ remote_alpha_ags_hardening_main() {
     echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
+  # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ags_hardening_refuse_foreign_dropins || return 1
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 

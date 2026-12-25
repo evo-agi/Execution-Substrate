@@ -1565,7 +1565,11 @@ def plan_summary():
     if account_status["classification"] == "blocker":
         blockers.append({"name": "service_account", "summary": account_status["summary"]})
 
-    for name, problem in (("service_dropin", dropin_problem(service_dropin_path)), ("bound_units", bound_units_problem())):
+    for name, problem in (
+        ("service_dropin", dropin_problem(service_dropin_path)),
+        ("bound_units", bound_units_problem()),
+        ("restarting_units", restarting_units_problem()),
+    ):
         if problem:
             blockers.append({"name": name, "summary": problem})
 
@@ -1787,11 +1791,7 @@ def open_to_others(path):
     return statmod.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or bool(info.st_mode & 0o022)
 
 
-def dropin_problem(dropin_path):
-    # systemd runs what the files in this folder say as root, and this tool goes
-    # by its own one. While the folder and each entry in it are root's alone,
-    # nobody else can change them later in the run.
-    folder, own_name = os.path.split(dropin_path)
+def dropin_folder_problem(folder):
     why = "is a link, belongs to another account than root, or can be written by others, and systemd runs what"
     try:
         if not os.path.lexists(folder):
@@ -1804,16 +1804,29 @@ def dropin_problem(dropin_path):
         for name in sorted(os.listdir(folder)):
             path = os.path.join(folder, name)
             if open_to_others(path):
-                # Without its own drop-in, this tool could take a Vault that ran
-                # as vault for one that never did.
-                removal = "" if name == own_name else ", or remove it"
+                # Not "or remove it": without a file that gives Vault its
+                # account, this tool could take a Vault that ran as vault for
+                # one that never did.
                 return (
                     f"{path} {why} it says as root; read it, then replace it with a new file of root's that says only "
-                    f"what you want{removal}, and run this tool again"
+                    "what you want, and run this tool again"
                 )
     except OSError as exc:
         return f"cannot look through the systemd drop-in folder {folder}: {exc.strerror}"
     return ""
+
+
+def dropin_problem(dropin_path):
+    # systemd runs what a drop-in says as root, and reads more than one folder
+    # for them. While the folder of each drop-in and each entry in it are
+    # root's alone, nobody else can change them later in the run.
+    unit = f"{SERVICE_NAME}.service"
+    proc = run_command(["systemctl", "show", unit, "--property=DropInPaths", "--value"])
+    if proc.returncode != 0:
+        return f"cannot ask systemd for the drop-ins of {unit}: {command_problem(proc)}"
+    # systemctl shows the paths as words of a shell.
+    folders = dict.fromkeys(os.path.dirname(path) for path in [dropin_path, *shlex.split(proc.stdout)])
+    return next(filter(None, map(dropin_folder_problem, folders)), "")
 
 
 def sync_folder(folder):
@@ -1914,7 +1927,8 @@ def bound_units_problem():
     if proc.returncode != 0:
         return f"cannot ask systemd which units stop with {unit}: {command_problem(proc)}"
     running = []
-    for bound in proc.stdout.split():
+    # systemctl shows the names as words of a shell.
+    for bound in shlex.split(proc.stdout):
         state = run_command(["systemctl", "show", bound, "--property=ActiveState", "--value"]).stdout.strip()
         if state not in ("inactive", "failed"):
             running.append(bound)
@@ -1927,8 +1941,45 @@ def bound_units_problem():
     )
 
 
-def start_vault(mode):
-    run_simple_command(["systemctl", mode, f"{SERVICE_NAME}.service"], f"cannot {mode} {SERVICE_NAME}.service")
+def restarting_units_problem():
+    # A unit that needs Vault can end when Vault does. When systemd starts it
+    # again at once, it starts Vault with it, and that cancels the stop of
+    # Vault.
+    unit = f"{SERVICE_NAME}.service"
+    # Without --full, systemctl cuts a long name.
+    proc = run_command(["systemctl", "list-dependencies", "--reverse", "--all", "--plain", "--full", unit])
+    if proc.returncode != 0:
+        return f"cannot ask systemd which units need {unit}: {command_problem(proc)}"
+    quick = {}
+    # The first line is Vault itself.
+    for needing in proc.stdout.split()[1:]:
+        proc = run_command(["systemctl", "show", needing, "--property=ActiveState,Restart,RestartUSec"])
+        if proc.returncode != 0:
+            return f"cannot ask systemd when it restarts {needing}: {command_problem(proc)}"
+        shown = proc.stdout.splitlines()
+        if {"ActiveState=inactive", "ActiveState=failed", "Restart=no"}.intersection(shown):
+            continue
+        # Less than a second.
+        delay = re.search(r"^RestartUSec=(0|[0-9.]+[mu]s)$", proc.stdout, re.MULTILINE)
+        if delay:
+            quick[needing] = delay.group(1)
+    if not quick:
+        return ""
+    return (
+        f"systemd restarts these units at once when they end, and starts {unit} with them: "
+        f"{' '.join(f'{needing} (RestartSec={delay})' for needing, delay in quick.items())}; "
+        f"stop them with: {shlex.join(['systemctl', 'stop', *quick])}; run this tool again; "
+        "then start them and what stopped with them"
+    )
+
+
+def restart_vault():
+    # Also when Vault is stopped: systemd passes a restart on to the units that
+    # need Vault, such as one that unseals it, and a start not.
+    unit = f"{SERVICE_NAME}.service"
+    # systemd refuses a start soon after a few others. This forgets the others.
+    run_command(["systemctl", "reset-failed", unit])
+    run_simple_command(["systemctl", "restart", unit], f"cannot restart {unit}")
 
 
 def switch_vault_account(preflight_summary, storage_path):
@@ -1958,9 +2009,9 @@ def switch_vault_account(preflight_summary, storage_path):
             load_dropin(dropin_path)
             # systemd knows only now of what changed on disk since its last
             # reload.
-            bound_problem = bound_units_problem()
-            if bound_problem:
-                raise RuntimeError(bound_problem)
+            problem = dropin_problem(dropin_path) or bound_units_problem() or restarting_units_problem()
+            if problem:
+                raise RuntimeError(problem)
             # Vault writes files as its old account until it ends, so they
             # change hands while it is stopped. A plain stop would stop every
             # unit that needs Vault; this one leaves them to the restart,
@@ -1968,7 +2019,7 @@ def switch_vault_account(preflight_summary, storage_path):
             stopping = True
             run_simple_command(
                 ["systemctl", "stop", "--job-mode=ignore-dependencies", f"{SERVICE_NAME}.service"],
-                f"cannot stop {SERVICE_NAME}.service",
+                f"cannot stop {SERVICE_NAME}.service; if a unit that needs it started it again, stop that unit and run this tool again",
             )
             for apply in (False, True):
                 change_paths(targets, account, keep_existing, apply)
@@ -1977,11 +2028,11 @@ def switch_vault_account(preflight_summary, storage_path):
             if not stopping:
                 raise RuntimeError(f"{problem}; {SERVICE_NAME}.service was not restarted") from exc
             try:
-                start_vault("start")
+                restart_vault()
             except RuntimeError as start_exc:
                 raise RuntimeError(f"{problem}; {start_exc}") from exc
             raise RuntimeError(f"{problem}; {SERVICE_NAME}.service runs without the change") from exc
-        start_vault("restart")
+        restart_vault()
 
 
 def probe_process_account():
@@ -2372,7 +2423,12 @@ try:
             if vault_config is not None:
                 vault_health_url, vault_cacert, vault_health_problem = vault_health_target(vault_config)
             service_dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path") or ""
-            problem = vault_health_problem or dropin_problem(service_dropin_path) or bound_units_problem()
+            problem = (
+                vault_health_problem
+                or dropin_problem(service_dropin_path)
+                or bound_units_problem()
+                or restarting_units_problem()
+            )
             if problem:
                 summary = build_blocked_apply_summary(preflight_summary, f"{problem}; nothing was changed")
                 exit_code = 1

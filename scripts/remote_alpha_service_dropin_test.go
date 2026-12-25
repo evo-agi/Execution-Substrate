@@ -32,6 +32,64 @@ var serviceDropinHelpers = []serviceDropinHelper{
 // serviceDropinPID is the service's main process in the stand-ins.
 const serviceDropinPID = "4242"
 
+// serviceOtherUnits are shell functions of a stand-in for systemctl that knows
+// loaded, which tells whether systemd reloaded. Each unit that needs the service
+// has a line in SERVICE_DROPIN_TEST_NEEDING, or in the other one when systemd
+// knows it only after the reload: its name, which ends with its state, and its
+// Restart= and RestartSec=, if it has them.
+const serviceOtherUnits = `
+needing() {
+  cat <<EOF
+$SERVICE_DROPIN_TEST_NEEDING
+EOF
+  if loaded; then
+    cat <<EOF
+$SERVICE_DROPIN_TEST_NEEDING_AFTER_RELOAD
+EOF
+  fi
+}
+list_needing() {
+  echo "$1"
+  needing | sed '/^$/d; s/ .*//; s/^/  /'
+}
+unit_settings() {
+  needing | while read -r unit restart delay; do
+    if [ "$unit" = "$1" ] && [ "$restart" ]; then
+      echo "Restart=$restart"
+      echo "RestartUSec=$delay"
+    fi
+  done
+  case "$1" in
+    # systemd shows a name in quotes, and knows no unit of that name.
+    *'"'*) echo ActiveState=inactive ;;
+    *)
+      sed 's/.*-\([a-z]*\)[.][a-z]*$/ActiveState=\1/' <<EOF
+$1
+EOF
+      ;;
+  esac
+}
+show_other() {
+  # Like systemd, it shows what it is asked for, in an order of its own.
+  unit_settings "$2" | while IFS== read -r name value; do
+    case "$* " in *[\ =,]"$name"[\ ,]*) ;; *) continue ;; esac
+    case "$*" in *--value*) echo "$value" ;; *) echo "$name=$value" ;; esac
+  done
+}
+`
+
+// systemctlWords is how systemd shows a list of paths.
+func systemctlWords(paths ...string) string {
+	words := make([]string, len(paths))
+	for i, path := range paths {
+		words[i] = path
+		if strings.ContainsAny(path, ` \"`) {
+			words[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(path) + `"`
+		}
+	}
+	return strings.Join(words, " ")
+}
+
 // serviceDropinHost is a stand-in for the host of one helper. Its systemctl
 // writes down each call that changes something, with the drop-in's mode and
 // content at that moment, and ARS's helper also writes down when the state
@@ -56,16 +114,25 @@ func newServiceDropinHost(t *testing.T, helper serviceDropinHelper) *serviceDrop
 setting() {
   sed -n "s/^$1=//p" %[3]q | tail -n 1
 }
+loaded() { [ -e %[3]q ]; }
+`+serviceOtherUnits+`
 case "$*" in
   "show %[4]s.service -p "*)
     # Like systemd, it shows what it is asked for, in an order of its own.
-    for name in BoundBy PropagatesStopTo MainPID UMask User Group; do
+    for name in Restart RestartUSec BoundBy PropagatesStopTo ActiveState DropInPaths MainPID UMask User Group; do
       case "$* " in *" -p $name "*) ;; *) continue ;; esac
       case $name in
         BoundBy)
           value=$SERVICE_DROPIN_TEST_BOUND_BY
-          [ ! -e %[3]q ] || value=$value$SERVICE_DROPIN_TEST_BOUND_BY_AFTER_RELOAD
+          ! loaded || value=$value$SERVICE_DROPIN_TEST_BOUND_BY_AFTER_RELOAD
           ;;
+        DropInPaths)
+          value=$SERVICE_DROPIN_TEST_DROPINS
+          ! loaded || value=$value$SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD
+          ;;
+        Restart) value=on-failure ;;
+        RestartUSec) value=100ms ;;
+        ActiveState) value=active ;;
         PropagatesStopTo) value=$SERVICE_DROPIN_TEST_PROPAGATES_STOP_TO ;;
         MainPID) value=${SERVICE_DROPIN_TEST_MAIN_PID-%[5]s} ;;
         *) value=$(setting "$name") ;;
@@ -73,12 +140,9 @@ case "$*" in
       case "$* " in *" --value "*) printf '%%s\n' "$value" ;; *) printf '%%s\n' "$name=$value" ;; esac
     done
     ;;
-  "show "*" -p ActiveState --value")
-    # The name of another unit ends with its state.
-    name=${2%%.*}
-    printf '%%s\n' "${name##*-}"
-    ;;
-  daemon-reload | enable* | stop* | restart* | start*)
+  "show "*) show_other "$@" ;;
+  "list-dependencies --reverse --all --plain --full %[4]s.service") list_needing %[4]s.service ;;
+  daemon-reload | enable* | stop* | reset-failed* | restart* | start*)
     {
       printf '%%s, %%s\n' "$*" "$(ls -ld %[1]q 2>&1 | cut -c1-10)"
       cat %[1]q
@@ -118,7 +182,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_dropins | %[1]s_refuse_bound_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_dropins | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -171,7 +235,7 @@ func (h *serviceDropinHost) restarted() []string {
 	unit, dropin := h.helper.service+".service", ", -rw-r--r--\n"+h.helper.dropin
 	calls := []string{"daemon-reload" + dropin, "enable " + unit + dropin}
 	if h.helper.service == "ars" {
-		calls = append(calls, "stop --job-mode=ignore-dependencies "+unit+dropin, "state\n")
+		calls = append(calls, "stop --job-mode=ignore-dependencies "+unit+dropin, "state\n", "reset-failed "+unit+dropin)
 	}
 	return append(calls, "restart "+unit+dropin)
 }
@@ -393,8 +457,9 @@ var serviceDropinFolders = []struct {
 	{name: "a link to nothing at the folder", entry: ".", link: "nothing", refused: true},
 }
 
-// serviceDropinRefusal is what a tool says about the path. The Vault migration
-// goes by its own drop-in, so it does not say to remove that one.
+// serviceDropinRefusal is what a tool says about the path. By a drop-in with
+// Vault's account the migration knows a Vault that ran as vault, so it does not
+// say to remove one.
 func serviceDropinRefusal(path string, folder, keep bool) string {
 	text := path + " is a link, belongs to another account than root, or can be written by others, and systemd runs what "
 	switch {
@@ -405,6 +470,18 @@ func serviceDropinRefusal(path string, folder, keep bool) string {
 	default:
 		return text + "it says as root; read it, then replace it with a new file of root's that says only what you want, or remove it, and run this tool again"
 	}
+}
+
+// bashQuoted quotes a path as a helper's bash does.
+func bashQuoted(t *testing.T, path string) string {
+	t.Helper()
+	cmd := exec.Command("/bin/bash", "-c", `printf %q "$1"`, "bash", path)
+	cmd.Dir = t.TempDir()
+	quoted, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(quoted)
 }
 
 // makeServiceDropinFolder makes the folder with the entry and returns the
@@ -488,13 +565,7 @@ exec %q "$@"
 					h.requireSystemctl(t, h.restarted()...)
 					return
 				}
-				if want := serviceDropinRefusal(path, tc.entry == ".", false) + "; " + helper.service + ".service was not restarted\n"; err == nil || output != want {
-					t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
-				}
-				h.requireLog(t)
-				if after := folderTree(t, filepath.Dir(h.folder)); after != before {
-					t.Errorf("the helper changed files, from\n%sto\n%s", before, after)
-				}
+				h.requireRefusal(t, before, output, err, serviceDropinRefusal(bashQuoted(t, path), tc.entry == ".", false))
 			})
 		}
 		t.Run("two files that a group can write, "+helper.service, func(t *testing.T) {
@@ -502,7 +573,7 @@ exec %q "$@"
 			var want []string
 			for _, entry := range []string{"50-other.conf", "60-other.conf"} {
 				path := makeServiceDropinFolder(t, h.folder, entry, 0o664, "")
-				want = append(want, serviceDropinRefusal(path, false, false)+"; "+helper.service+".service was not restarted\n")
+				want = append(want, serviceDropinRefusal(bashQuoted(t, path), false, false)+"; "+helper.service+".service was not restarted\n")
 			}
 			// The message is one line, about either of the two.
 			if output, err := h.main(t); err == nil || !slices.Contains(want, output) {
@@ -521,6 +592,113 @@ exec %q "$@"
 				t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
 			}
 			h.requireLog(t)
+		})
+	}
+}
+
+// requireRefusal checks that the helper said what it refuses, and changed
+// nothing since before.
+func (h *serviceDropinHost) requireRefusal(t *testing.T, before, output string, err error, want string) {
+	t.Helper()
+	if want += "; " + h.helper.service + ".service was not restarted\n"; err == nil || output != want {
+		t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
+	}
+	h.requireLog(t)
+	if after := folderTree(t, filepath.Dir(h.folder)); after != before {
+		t.Errorf("the helper changed files, from\n%sto\n%s", before, after)
+	}
+}
+
+// requireLateRefusal checks that the helper refused what systemd showed only
+// after the reload.
+func (h *serviceDropinHost) requireLateRefusal(t *testing.T, output string, err error, want string) {
+	t.Helper()
+	if want += "; " + h.helper.service + ".service was not restarted\n"; err == nil || output != want {
+		t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
+	}
+	h.requireSystemctl(t, "daemon-reload, -rw-r--r--\n"+h.helper.dropin)
+}
+
+// serviceOtherDropins are drop-ins of the service in other folders than the
+// tool's own.
+var serviceOtherDropins = []struct {
+	name string
+	// files are the drop-ins that systemd shows, and open is what everyone can
+	// write.
+	files []string
+	open  string
+	// late says that systemd shows them only after the reload, and gone that
+	// they are not there any more.
+	late, gone bool
+}{
+	{name: "files that only root writes", files: []string{"run/x.service.d/50-other.conf", "service.d/50-all.conf"}},
+	{name: "a file that everyone can write", files: []string{"run/x.service.d/50-other.conf"}, open: "run/x.service.d/50-other.conf"},
+	{name: "another file in the folder that everyone can write", files: []string{"run/x.service.d/50-other.conf"}, open: "run/x.service.d/60-new.conf"},
+	{name: "a folder that everyone can write", files: []string{"run/x.service.d/50-other.conf"}, open: "run/x.service.d"},
+	{name: "a file in the last folder that everyone can write", files: []string{"run/x.service.d/50-other.conf", "service.d/50-all.conf"}, open: "service.d/50-all.conf"},
+	{name: "a file with a blank in its name", files: []string{"run/x.service.d/50 other.conf"}, open: "run/x.service.d/50 other.conf"},
+	{name: "a file with a terminal code in its name", files: []string{"run/x.service.d/50-other.conf"}, open: "run/x.service.d/60-\x1b[2K.conf"},
+	{name: "a folder with a backslash in its name", files: []string{`run/x\x2dy.service.d/50-other.conf`}, open: `run/x\x2dy.service.d/50-other.conf`},
+	{name: "a file that systemd knows only after the reload", files: []string{"run/x.service.d/50-other.conf"}, open: "run/x.service.d/50-other.conf", late: true},
+	{name: "files that are gone", files: []string{"run/x.service.d/50-other.conf"}, gone: true},
+}
+
+// makeServiceOtherDropins makes the files below root. It returns the list that
+// systemd shows, and the path of the open one.
+func makeServiceOtherDropins(t *testing.T, root string, files []string, open string, gone bool) (string, string) {
+	t.Helper()
+	var paths []string
+	for _, file := range files {
+		path := filepath.Join(root, file)
+		paths = append(paths, path)
+		if !gone {
+			makeServiceDropinFolder(t, filepath.Dir(path), filepath.Base(path), 0o644, "")
+		}
+	}
+	if open == "" {
+		return systemctlWords(paths...), ""
+	}
+	path := filepath.Join(root, open)
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		rootPathChmod(t, 0o757, path)
+	} else {
+		makeServiceDropinFolder(t, filepath.Dir(path), filepath.Base(path), 0o646, "")
+	}
+	return systemctlWords(paths...), path
+}
+
+// systemd reads drop-ins from more folders, and says which.
+func TestRemoteAlphaServiceDropinsElsewhereAreRootsAlone(t *testing.T) {
+	for _, helper := range serviceDropinHelpers {
+		for _, tc := range serviceOtherDropins {
+			t.Run(tc.name+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				shown, open := makeServiceOtherDropins(t, filepath.Dir(h.folder), tc.files, tc.open, tc.gone)
+				before := folderTree(t, filepath.Dir(h.folder))
+				env := "SERVICE_DROPIN_TEST_DROPINS="
+				if tc.late {
+					env = "SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD="
+				}
+				output, err := h.main(t, env+shown)
+				want := serviceDropinRefusal(bashQuoted(t, open), filepath.Ext(open) == ".d", false)
+				switch {
+				case tc.late:
+					h.requireLateRefusal(t, output, err, want)
+				case tc.open != "":
+					h.requireRefusal(t, before, output, err, want)
+				default:
+					if err != nil {
+						t.Errorf("the helper failed: %v\n%s", err, output)
+					}
+					h.requireSystemctl(t, h.restarted()...)
+				}
+			})
+		}
+		t.Run("systemd does not tell them, "+helper.service, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			before := folderTree(t, filepath.Dir(h.folder))
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=show "+helper.service+".service -p DropInPaths --value")
+			h.requireRefusal(t, before, output, err, "cannot ask systemd for the drop-ins of "+helper.service+".service")
 		})
 	}
 }
@@ -554,7 +732,8 @@ func folderTree(t *testing.T, folder string) string {
 // stopped alone. The name of each ends with its state.
 var serviceBoundUnits = []struct {
 	name string
-	// boundBy, afterReload and stopTo are what systemd shows.
+	// boundBy, afterReload and stopTo are what systemd shows. It shows a name
+	// with a backslash in quotes, with the backslash doubled.
 	boundBy, afterReload, stopTo string
 	// running are those that would stay stopped.
 	running []string
@@ -566,7 +745,7 @@ var serviceBoundUnits = []struct {
 	{name: "several units", boundBy: "a-active.service b-inactive.service c-active.timer", stopTo: "d-active.service e-failed.service", running: []string{"a-active.service", "c-active.timer", "d-active.service"}},
 	{name: "a unit that the service passes its stop on to", stopTo: "a-active.service", running: []string{"a-active.service"}},
 	{name: "a unit whose state systemd does not tell", boundBy: "a-.service", running: []string{"a-.service"}},
-	{name: "a unit with a backslash in its name", boundBy: `srv\x2da-active.mount`, running: []string{`srv\x2da-active.mount`}},
+	{name: "a unit with a backslash in its name", boundBy: `"srv\\x2da-active.mount"`, running: []string{`srv\x2da-active.mount`}},
 	{name: "a unit that systemd knows only after the reload", afterReload: "a-active.service", running: []string{"a-active.service"}},
 }
 
@@ -596,28 +775,94 @@ func TestRemoteAlphaARSHardeningRefusesWhileAUnitIsBoundToARS(t *testing.T) {
 				h.requireSystemctl(t, h.restarted()...)
 				return
 			}
-			if want := serviceBoundRefusal("ars", tc.running, quote) + "; ars.service was not restarted\n"; err == nil || output != want {
-				t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
-			}
+			want := serviceBoundRefusal("ars", tc.running, quote)
 			if tc.afterReload != "" {
-				h.requireSystemctl(t, "daemon-reload, -rw-r--r--\n"+helper.dropin)
+				h.requireLateRefusal(t, output, err, want)
 				return
 			}
-			h.requireLog(t)
-			if after := folderTree(t, filepath.Dir(h.folder)); after != before {
-				t.Errorf("the helper changed files, from\n%sto\n%s", before, after)
-			}
+			h.requireRefusal(t, before, output, err, want)
 		})
 	}
 
 	t.Run("systemd does not tell the units", func(t *testing.T) {
 		h := newServiceDropinHost(t, helper)
-		output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=show")
-		if want := "cannot ask systemd which units stop with ars.service; ars.service was not restarted\n"; err == nil || output != want {
-			t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
-		}
-		h.requireLog(t)
+		before := folderTree(t, filepath.Dir(h.folder))
+		output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=show ars.service -p BoundBy -p PropagatesStopTo --value")
+		h.requireRefusal(t, before, output, err, "cannot ask systemd which units stop with ars.service")
 	})
+}
+
+// serviceRestartingUnits are units that need a service that is stopped alone.
+// One that systemd starts again within a second starts the service with it.
+var serviceRestartingUnits = []struct {
+	name string
+	// needing and afterReload are lines for serviceOtherUnits.
+	needing, afterReload string
+	// quick are the units to stop, each with its delay.
+	quick [][2]string
+}{
+	{name: "a unit that systemd restarts", needing: "a-active.service on-failure 100ms", quick: [][2]string{{"a-active.service", "100ms"}}},
+	{name: "a unit that systemd restarts without a delay", needing: "a-active.service always 0", quick: [][2]string{{"a-active.service", "0"}}},
+	{name: "a unit that systemd restarts after microseconds", needing: "a-active.service always 500us", quick: [][2]string{{"a-active.service", "500us"}}},
+	{name: "a unit that systemd restarts after a broken number", needing: "a-active.service always 2.500ms", quick: [][2]string{{"a-active.service", "2.500ms"}}},
+	{name: "a unit that systemd is about to restart", needing: "a-activating.service on-failure 100ms", quick: [][2]string{{"a-activating.service", "100ms"}}},
+	{name: "a unit that systemd restarts after a second", needing: "a-active.service always 1s"},
+	{name: "a unit that systemd restarts later", needing: "a-active.service always 1.500000s\nb-active.service always 1min 100ms\nc-active.service always infinity"},
+	{name: "a unit that systemd does not restart", needing: "a-active.service no 100ms"},
+	{name: "a unit that systemd cannot restart", needing: "a-active.target"},
+	{name: "units that do not run", needing: "a-inactive.service always 100ms\nb-failed.service always 100ms"},
+	{
+		name:    "several units",
+		needing: "a-active.service always 5s\nb-active.service always 100ms\nc-active.target\nd-active.service on-failure 0\ne-active.service no 100ms",
+		quick:   [][2]string{{"b-active.service", "100ms"}, {"d-active.service", "0"}},
+	},
+	{name: "a unit with a backslash in its name", needing: `app\x2da-active.service always 100ms`, quick: [][2]string{{`app\x2da-active.service`, "100ms"}}},
+	{name: "a unit that systemd knows only after the reload", afterReload: "a-active.service always 100ms", quick: [][2]string{{"a-active.service", "100ms"}}},
+}
+
+// serviceRestartingRefusal is what a tool says about the units. quote quotes a
+// name for the shell.
+func serviceRestartingRefusal(service string, units [][2]string, quote func(string) string) string {
+	text, command := "systemd restarts these units at once when they end, and starts "+service+".service with them:", "systemctl stop"
+	for _, unit := range units {
+		text += " " + unit[0] + " (RestartSec=" + unit[1] + ")"
+		command += " " + quote(unit[0])
+	}
+	return text + "; stop them with: " + command + "; run this tool again; then start them and what stopped with them"
+}
+
+func TestRemoteAlphaARSHardeningRefusesWhileAUnitWouldStartARS(t *testing.T) {
+	helper := serviceDropinHelpers[0]
+	for _, tc := range serviceRestartingUnits {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			before := folderTree(t, filepath.Dir(h.folder))
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_NEEDING="+tc.needing, "SERVICE_DROPIN_TEST_NEEDING_AFTER_RELOAD="+tc.afterReload)
+			want := serviceRestartingRefusal("ars", tc.quick, func(unit string) string { return strings.ReplaceAll(unit, `\`, `\\`) })
+			switch {
+			case tc.quick == nil:
+				if err != nil {
+					t.Errorf("the helper failed: %v\n%s", err, output)
+				}
+				h.requireSystemctl(t, h.restarted()...)
+			case tc.afterReload != "":
+				h.requireLateRefusal(t, output, err, want)
+			default:
+				h.requireRefusal(t, before, output, err, want)
+			}
+		})
+	}
+	for name, tc := range map[string]struct{ call, want string }{
+		"systemd does not tell the units":   {"list-dependencies", "cannot ask systemd which units need ars.service"},
+		"systemd does not tell their delay": {"show a-active.service -p ActiveState -p Restart -p RestartUSec", "cannot ask systemd when it restarts a-active.service"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			before := folderTree(t, filepath.Dir(h.folder))
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_NEEDING=a-active.service no 100ms", "SERVICE_DROPIN_TEST_FAIL="+tc.call)
+			h.requireRefusal(t, before, output, err, tc.want)
+		})
+	}
 }
 
 // Only ARS keeps files. It writes them as its old account until it ends, so
@@ -627,9 +872,15 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 	for _, tc := range []struct {
 		name, env string
 		ok        bool
+		// says is in the output.
+		says string
 	}{
 		{name: "all is well", ok: true},
-		{name: "ARS does not stop", env: "SERVICE_DROPIN_TEST_FAIL=stop"},
+		{
+			name: "ARS does not stop", env: "SERVICE_DROPIN_TEST_FAIL=stop",
+			says: "cannot stop ars.service; if a unit that needs it started it again, stop that unit and run this tool again\n",
+		},
+		{name: "systemd does not forget the starts before", env: "SERVICE_DROPIN_TEST_FAIL=reset-failed", ok: true},
 		{name: "ARS does not start", env: "SERVICE_DROPIN_TEST_FAIL=restart"},
 		{name: "its state is refused", env: "SERVICE_DROPIN_TEST_FAIL_STATE=2"},
 	} {
@@ -637,7 +888,7 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
 			output, err := h.main(t, tc.env)
 			h.requireSystemctl(t, h.restarted()...)
-			if (err == nil) != tc.ok || !tc.ok && !strings.Contains(output, "ARS hardening finished with validation failures; see ") {
+			if (err == nil) != tc.ok || !strings.Contains(output, tc.says) || !tc.ok && !strings.Contains(output, "ARS hardening finished with validation failures; see ") {
 				t.Errorf("the helper ended with %v and said %q", err, output)
 			}
 		})
@@ -785,7 +1036,7 @@ func TestRemoteAlphaVaultServiceDropinIsWholeBeforeTheRestart(t *testing.T) {
 		notUsed     = "systemd does not take the account of vault.service from %[2]s, find the file that overrides it with: systemctl cat vault.service, then run this tool again; vault.service was not restarted"
 		process     = "the main process of vault.service runs as %s, not as vault:vault; read its unit with: systemctl cat vault.service"
 	)
-	restart := []string{"systemctl daemon-reload", "systemctl stop --job-mode=ignore-dependencies vault.service", "systemctl restart vault.service"}
+	restart := []string{"systemctl daemon-reload", "systemctl stop --job-mode=ignore-dependencies vault.service", "systemctl reset-failed vault.service", "systemctl restart vault.service"}
 	// systemd loads what was there before.
 	undone := []string{"systemctl daemon-reload", "systemctl daemon-reload"}
 	none := func(*testing.T, string, vaultServiceUserMigrationFixture) {}
@@ -998,7 +1249,7 @@ func TestRemoteAlphaVaultServiceDropinFolderIsRootsAlone(t *testing.T) {
 				newVaultStorageOwners(t, f.fakeBin).giveToOther(t, path)
 			}
 			if tc.refused {
-				f.refuses(t, ready, "service_dropin", serviceDropinRefusal(path, tc.entry == ".", tc.entry == "10-account.conf"))
+				f.refuses(t, ready, "service_dropin", serviceDropinRefusal(path, tc.entry == ".", true))
 				return
 			}
 			summary, output, err := f.apply(t)
@@ -1007,6 +1258,14 @@ func TestRemoteAlphaVaultServiceDropinFolderIsRootsAlone(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a file that a group can write, after the tool's own drop-in", func(t *testing.T) {
+		f := newVaultMigrationFixture(t)
+		f.mustBeReady(t)
+		ready := mustRead(t, f.preflight)
+		makeServiceDropinFolder(t, f.ServiceDropInDir, "10-account.conf", 0o644, "")
+		path := makeServiceDropinFolder(t, f.ServiceDropInDir, "50-other.conf", 0o664, "")
+		f.refuses(t, ready, "service_dropin", serviceDropinRefusal(path, false, true))
+	})
 	t.Run("nobody can tell what is in the folder", func(t *testing.T) {
 		f := newVaultMigrationFixture(t)
 		f.mustBeReady(t)
@@ -1023,51 +1282,108 @@ os.listdir = listdir`)
 	})
 }
 
-func TestRemoteAlphaVaultMigrationRefusesWhileAUnitIsBoundToVault(t *testing.T) {
-	quote := func(unit string) string {
-		if strings.Contains(unit, `\`) {
-			return "'" + unit + "'"
-		}
-		return unit
+func TestRemoteAlphaVaultServiceDropinsElsewhereAreRootsAlone(t *testing.T) {
+	for _, tc := range serviceOtherDropins {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			shown, open := makeServiceOtherDropins(t, filepath.Dir(f.ServiceDropInDir), tc.files, tc.open, tc.gone)
+			env := "SERVICE_DROPIN_TEST_DROPINS="
+			if tc.late {
+				env = "SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD="
+			}
+			want := ""
+			if tc.open != "" {
+				want = serviceDropinRefusal(open, filepath.Ext(open) == ".d", true)
+			}
+			f.passesOrRefuses(t, "service_dropin", want, tc.late, env+shown)
+		})
 	}
+	t.Run("systemd does not tell them", func(t *testing.T) {
+		f := newVaultMigrationFixture(t)
+		f.mustBeReady(t)
+		vaultSystemctlFirst(t, f.fakeBin, `case "$*" in *DropInPaths*) echo 'systemctl: no' >&2; exit 1 ;; esac`)
+		f.passesOrRefuses(t, "service_dropin", "cannot ask systemd for the drop-ins of vault.service: systemctl: no", false)
+	})
+}
+
+// passesOrRefuses checks a migration that restarts Vault, or that says what it
+// wants: before any change, or late, which is after the reload.
+func (f vaultMigrationFixture) passesOrRefuses(t *testing.T, blocker, want string, late bool, env ...string) {
+	t.Helper()
+	if want != "" && !late {
+		if err := os.MkdirAll(f.ServiceDropInDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.refuses(t, mustRead(t, f.preflight), blocker, want, env...)
+		return
+	}
+	summary, output, err := f.apply(t, env...)
+	result, calls := nestedMap(t, summary, "result"), vaultSystemctlCalls(t, f.mutations)
+	if want == "" {
+		if err != nil || !slices.Equal(calls, []string{"daemon-reload", "stop --job-mode=ignore-dependencies vault.service", "reset-failed vault.service", "restart vault.service"}) {
+			t.Errorf("the migration ended with %v and %v, and systemctl was called with %q\n%s", err, result, calls, output)
+		}
+		return
+	}
+	if err == nil || result["summary"] != want+"; vault.service was not restarted" || !slices.Equal(calls, []string{"daemon-reload", "daemon-reload"}) {
+		t.Errorf("the migration ended with %v and %v, and systemctl was called with %q; want a failure that says %q", err, result, calls, want)
+	}
+	requireFolderHolds(t, f.ServiceDropInDir)
+}
+
+// vaultUnitQuote quotes a unit's name for the shell as the migration does.
+func vaultUnitQuote(unit string) string {
+	if strings.Contains(unit, `\`) {
+		return "'" + unit + "'"
+	}
+	return unit
+}
+
+func TestRemoteAlphaVaultMigrationRefusesWhileAUnitWouldStartVault(t *testing.T) {
+	for _, tc := range serviceRestartingUnits {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			want := ""
+			if tc.quick != nil {
+				want = serviceRestartingRefusal("vault", tc.quick, vaultUnitQuote)
+			}
+			f.passesOrRefuses(t, "restarting_units", want, tc.afterReload != "", "SERVICE_DROPIN_TEST_NEEDING="+tc.needing, "SERVICE_DROPIN_TEST_NEEDING_AFTER_RELOAD="+tc.afterReload)
+		})
+	}
+	for name, tc := range map[string]struct{ call, want string }{
+		"systemd does not tell the units":   {"list-dependencies*", "cannot ask systemd which units need vault.service: systemctl: no"},
+		"systemd does not tell their delay": {"*RestartUSec*", "cannot ask systemd when it restarts a-active.service: systemctl: no"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			vaultSystemctlFirst(t, f.fakeBin, `case "$*" in `+tc.call+`) echo 'systemctl: no' >&2; exit 1 ;; esac`)
+			f.passesOrRefuses(t, "restarting_units", tc.want, false, "SERVICE_DROPIN_TEST_NEEDING=a-active.service no 100ms")
+		})
+	}
+}
+
+func TestRemoteAlphaVaultMigrationRefusesWhileAUnitIsBoundToVault(t *testing.T) {
 	for _, tc := range serviceBoundUnits {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newVaultMigrationFixture(t)
 			f.mustBeReady(t)
-			ready := mustRead(t, f.preflight)
 			env := []string{"REMOTE_ALPHA_TEST_VAULT_BOUND_BY=" + tc.boundBy, "REMOTE_ALPHA_TEST_VAULT_BOUND_BY_AFTER_RELOAD=" + tc.afterReload, "REMOTE_ALPHA_TEST_VAULT_PROPAGATES_STOP_TO=" + tc.stopTo}
-			want := serviceBoundRefusal("vault", tc.running, quote)
-			if tc.running != nil && tc.afterReload == "" {
-				if err := os.Mkdir(f.ServiceDropInDir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				f.refuses(t, ready, "bound_units", want, env...)
-				return
+			want := ""
+			if tc.running != nil {
+				want = serviceBoundRefusal("vault", tc.running, vaultUnitQuote)
 			}
-			summary, output, err := f.apply(t, env...)
-			result, calls := nestedMap(t, summary, "result"), vaultSystemctlCalls(t, f.mutations)
-			if tc.running == nil {
-				if err != nil || !slices.Equal(calls, []string{"daemon-reload", "stop --job-mode=ignore-dependencies vault.service", "restart vault.service"}) {
-					t.Errorf("the migration ended with %v and %v, and systemctl was called with %q\n%s", err, result, calls, output)
-				}
-				return
-			}
-			if err == nil || result["summary"] != want+"; vault.service was not restarted" || !slices.Equal(calls, []string{"daemon-reload", "daemon-reload"}) {
-				t.Errorf("the migration ended with %v and %v, and systemctl was called with %q; want a failure that says %q", err, result, calls, want)
-			}
-			requireFolderHolds(t, f.ServiceDropInDir)
+			f.passesOrRefuses(t, "bound_units", want, tc.afterReload != "", env...)
 		})
 	}
 
 	t.Run("systemd does not tell the units", func(t *testing.T) {
 		f := newVaultMigrationFixture(t)
 		f.mustBeReady(t)
-		ready := mustRead(t, f.preflight)
-		if err := os.Mkdir(f.ServiceDropInDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
 		vaultSystemctlFirst(t, f.fakeBin, `case "$*" in *BoundBy*) echo 'systemctl: no' >&2; exit 1 ;; esac`)
-		f.refuses(t, ready, "bound_units", "cannot ask systemd which units stop with vault.service: systemctl: no")
+		f.passesOrRefuses(t, "bound_units", "cannot ask systemd which units stop with vault.service: systemctl: no", false)
 	})
 }
 

@@ -127,7 +127,7 @@ func vaultForeignFiles(storage string, n int) string {
 func TestRemoteAlphaVaultStorageChangesHandsWhileVaultIsStopped(t *testing.T) {
 	const (
 		reload, stop = "daemon-reload", "stop --job-mode=ignore-dependencies vault.service"
-		start        = "start vault.service"
+		reset        = "reset-failed vault.service"
 		restart      = "restart vault.service"
 		allThere     = "finds 3 files of another account"
 		pipeThere    = "Vault storage: %[1]s/zz-pipe is not a directory or a regular file; no path was changed"
@@ -153,20 +153,20 @@ func TestRemoteAlphaVaultStorageChangesHandsWhileVaultIsStopped(t *testing.T) {
 		undone bool
 		calls  []string
 	}{
-		{name: "Vault writes until it is stopped", calls: []string{reload, allThere, stop, restart}},
+		{name: "Vault writes until it is stopped", calls: []string{reload, allThere, stop, reset, restart}},
 		{
 			name: "a file of another account is there after the restart", first: "if [ \"$1\" = restart ]; then %[2]s; fi\n",
-			want: "%[3]s", left: 1, calls: []string{reload, allThere, stop, restart},
+			want: "%[3]s", left: 1, calls: []string{reload, allThere, stop, reset, restart},
 		},
 		{
 			name: "the storage is refused", first: pipe, left: 5, undone: true,
 			want:  pipeThere + "; vault.service runs without the change",
-			calls: []string{reload, allThere, stop, reload, start},
+			calls: []string{reload, allThere, stop, reload, reset, restart},
 		},
 		{
-			name: "the storage is refused, and Vault does not start", first: pipe + fails(start), left: 5, undone: true,
-			want:  pipeThere + "; cannot start vault.service: systemctl: no",
-			calls: []string{reload, allThere, stop, reload},
+			name: "the storage is refused, and Vault does not start", first: pipe + fails(restart), left: 5, undone: true,
+			want:  pipeThere + "; cannot restart vault.service: systemctl: no",
+			calls: []string{reload, allThere, stop, reload, reset},
 		},
 		{
 			name: "the disk fails before the last file", left: 1, undone: true,
@@ -178,17 +178,19 @@ def fchown_all_but_one(fd, uid, gid, change=os.fchown):
 os.fchown = fchown_all_but_one`,
 			want: "[Errno 5] Input/output error; some Vault paths may already have changed, compare them with snapshot-manifest.json in the backup; " +
 				"vault.service runs without the change",
-			calls: []string{reload, allThere, stop, reload, start},
+			calls: []string{reload, allThere, stop, reload, reset, restart},
 		},
 		{
 			name: "Vault does not stop", first: fails(stop), left: 4, undone: true,
-			want:  "cannot stop vault.service: systemctl: no; vault.service runs without the change",
-			calls: []string{reload, allThere, reload, start},
+			want: "cannot stop vault.service; if a unit that needs it started it again, stop that unit and run this tool again: systemctl: no; " +
+				"vault.service runs without the change",
+			calls: []string{reload, allThere, reload, reset, restart},
 		},
 		{
 			name: "Vault does not start", first: fails(restart), want: "cannot restart vault.service: systemctl: no",
-			calls: []string{reload, allThere, stop},
+			calls: []string{reload, allThere, stop, reset},
 		},
+		{name: "systemd does not forget the starts before", first: fails(reset), calls: []string{reload, allThere, stop, restart}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -393,7 +395,7 @@ func TestRemoteAlphaVaultMigrationKilledWhileVaultIsStopped(t *testing.T) {
 	if summary, output, err := f.apply(t); err != nil {
 		t.Errorf("the migration failed: %v, %v\n%s", err, summary["result"], output)
 	}
-	requireCalls("daemon-reload", stop, "daemon-reload", stop, "restart vault.service")
+	requireCalls("daemon-reload", stop, "daemon-reload", stop, "reset-failed vault.service", "restart vault.service")
 }
 
 // Another drop-in can make the unit root's again. Vault's own drop-in still
@@ -453,7 +455,7 @@ func TestRemoteAlphaVaultMigrationEndsOnASignalOnceVaultRuns(t *testing.T) {
 			if err == nil {
 				t.Errorf("the migration went on after the signal:\n%s", output)
 			}
-			if got, want := vaultSystemctlCalls(t, f.mutations), []string{"daemon-reload", "stop --job-mode=ignore-dependencies vault.service", "restart vault.service"}; !slices.Equal(got, want) {
+			if got, want := vaultSystemctlCalls(t, f.mutations), []string{"daemon-reload", "stop --job-mode=ignore-dependencies vault.service", "reset-failed vault.service", "restart vault.service"}; !slices.Equal(got, want) {
 				t.Errorf("systemctl was called with %q, want %q", got, want)
 			}
 			if _, err := os.Lstat(f.summary); !os.IsNotExist(err) {
