@@ -78,9 +78,11 @@ func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
 	for _, line := range strings.Split(source, "\n") {
 		trimmed := strings.TrimSpace(line)
 		switch {
-		case strings.HasPrefix(trimmed, "vault operator init"):
+		case strings.HasPrefix(trimmed, "vault "):
+			t.Fatalf("the Vault CLI runs only through vault_cli, got %q", trimmed)
+		case strings.HasPrefix(trimmed, "vault_cli operator init"):
 			initCommands = append(initCommands, trimmed)
-		case strings.HasPrefix(trimmed, "vault operator unseal"):
+		case strings.HasPrefix(trimmed, "vault_cli operator unseal"):
 			unsealCommands = append(unsealCommands, trimmed)
 		}
 	}
@@ -88,7 +90,7 @@ func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
 		t.Fatal("reset helper has no static vault operator init invocation")
 	}
 	for _, command := range initCommands {
-		if command != "vault operator init -key-shares=1 -key-threshold=1" {
+		if command != "vault_cli operator init -key-shares=1 -key-threshold=1" {
 			t.Fatalf("vault operator init must not carry key/token material, got %q", command)
 		}
 	}
@@ -96,7 +98,7 @@ func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
 		t.Fatal("reset helper has no static vault operator unseal invocation")
 	}
 	for _, command := range unsealCommands {
-		if command != "vault operator unseal" {
+		if command != "vault_cli operator unseal" {
 			t.Fatalf("vault operator unseal must not carry key/token material, got %q", command)
 		}
 	}

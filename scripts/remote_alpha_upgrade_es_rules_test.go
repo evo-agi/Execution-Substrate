@@ -1019,6 +1019,22 @@ print(json.dumps(answer))
 		}
 	})
 
+	t.Run("any error in the question for the leader is reported", func(t *testing.T) {
+		got := esRulesProbe[map[string]any](t, `
+def leader(addr):
+    raise Exception("not text")
+m.nomad_leader_named = leader
+m.service_health = lambda: {"https://es/health": "ready"}
+m.services_answer = lambda: ({name: "active" for name in m.SERVICES}, None)
+state = m.host_state()
+print(json.dumps({"error": state.get("error"), "problem": m.state_problem(state)}))
+`)
+		want := "the host's state could not be read in full (nomad: not text)"
+		if got["error"] != "nomad: not text" || got["problem"] != want {
+			t.Fatalf("host_state after a leader answer that can't be read: %v, want the problem %q", got, want)
+		}
+	})
+
 	t.Run("a failed wait keeps readable state and its error", func(t *testing.T) {
 		got := esRulesProbe[struct {
 			OK    bool           `json:"ok"`
@@ -1450,7 +1466,8 @@ try:
     manifest_error = "accepted"
 except m.Refusal as exc:
     manifest_error = str(exc)
-os.mkdir("host")
+os.makedirs("host/etc/nomad.d")
+open("host/etc/nomad.d/nomad.hcl", "w").close()
 m.HOST_ROOT = os.path.abspath("host")
 answer = m.remove_created([m.NOMAD_TLS_DIR])
 print(json.dumps({"manifest_error": manifest_error, "removed": answer["removed"], "failed": answer["failed"]}))
@@ -3017,6 +3034,7 @@ path = os.path.join(root, "etc/nomad.d/tls")
 os.makedirs(os.path.dirname(path))
 with open(path, "w") as handle:
     handle.write("x")
+open(os.path.join(root, "etc/nomad.d/nomad.hcl"), "w").close()
 m.HOST_ROOT = root
 answer = m.remove_created([m.NOMAD_TLS_DIR])
 print(json.dumps({"removed": answer["removed"], "failed": answer["failed"], "exists": os.path.exists(path)}))
