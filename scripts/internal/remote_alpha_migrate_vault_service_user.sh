@@ -1926,7 +1926,28 @@ def unit_names(names, searched):
     return names
 
 
-def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
+def more_than_wanted_by(path):
+    """The first line below [Install] in a unit file or a drop-in that is not
+    WantedBy= with names of targets only, or ""."""
+    try:
+        with open(path, "rb") as file:
+            # systemd ends a line at each of these.
+            lines = re.split(rb"[\n\r\0]", file.read())
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    install = False
+    for line in lines:
+        line = line.strip(b" \t")
+        if line[:1] == b"[" and line[-1:] == b"]" or line == b"\xef\xbb\xbf[Install]":
+            install = line.endswith(b"[Install]")
+        elif install and line and line[:1] not in (b"#", b";"):
+            setting, _, targets = line.partition(b"=")
+            if setting.strip() != b"WantedBy" or not all(re.fullmatch(rb"[\w:.@%-]+\.target", target) for target in targets.split()):
+                return os.fsdecode(line)
+    return ""
+
+
+def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     says = dict(line.split("=", 1) for line in shown.split("\n") if "=" in line)
     # systemctl shows a list as words of a shell.
     names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
@@ -1973,10 +1994,19 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
         if found == folder:
             return f"{why}the files in it say as root; read them, then make it a folder of root's that only root can write, and run this tool again"
         return f"{why}it says as root; read it, then replace it with a new file of root's that says only what you want{or_remove_it}, and run this tool again"
+    if enables:
+        entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
+        for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
+            line = more_than_wanted_by(path)
+            if line:
+                return (
+                    f"{shell_word(path)} says {shell_word(line)} below [Install], and this tool enables {unit} only when nothing but "
+                    "WantedBy= with targets is there; take that line out, and run this tool again"
+                )
     return ""
 
 
-def unit_file_problem(unit, shown, searched, own_folder, or_remove_it=""):
+def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enables=False):
     """What is wrong with the files that make up the unit, or "".
 
     systemd runs as root what the unit file and the drop-ins say, and looks for
@@ -1985,9 +2015,14 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it=""):
 
     shown is what systemctl show prints for Names, FragmentPath and DropInPaths
     of the unit, and searched for the UnitPath of systemd itself. own_folder is
-    where the tool writes its drop-in."""
+    where the tool writes its drop-in.
+
+    enables says that the tool enables the unit. systemctl enable does what the
+    unit's files say below [Install]. Alias= gives the unit another name there,
+    for which systemd takes files too, and RequiredBy= makes another unit need
+    it. A start with a target changes nothing in what the tool has looked at."""
     try:
-        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it)
+        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables)
     except OSError as exc:
         return f"cannot look at {shell_word(exc.filename)}: {exc.strerror}"
     except ValueError as exc:

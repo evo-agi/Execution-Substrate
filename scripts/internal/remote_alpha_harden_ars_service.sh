@@ -114,30 +114,6 @@ except OSError as exc:
 REMOTE_ALPHA_SAVE_SUMMARY_PY
 }
 
-# Lists the links in systemd's folder $1 and in the folders in it, with a NUL
-# after each.
-remote_alpha_unit_links() {
-  find "$1/." -maxdepth 2 -type l -print0
-}
-
-# Takes back what systemctl enable changed in systemd's folder $1: removes each
-# link that is not in the file $2, the list from before it. systemctl disable
-# would also remove links that root had there before.
-remote_alpha_remove_new_unit_links() {
-  local known="" link="" status=0
-
-  # No path in the lists has two slashes in a row, so these end each one here.
-  while IFS= read -r -d '' link; do
-    known="${known}${link}//"
-  done <"$2"
-  remote_alpha_unit_links "$1" >"$2.now" || return 1
-  while IFS= read -r -d '' link; do
-    [[ "${known}" == *"${link}//"* ]] || rm -- "${link}" || status=1
-  done <"$2.now"
-  systemctl daemon-reload || status=1
-  return "${status}"
-}
-
 # Copy of remote_alpha_take_user_identity_lock from
 # scripts/internal/remote_alpha_user_identity_lock.sh, which explains it;
 # TestRemoteAlphaUserIdentityLockCopiesMatch keeps the two identical.
@@ -1042,6 +1018,7 @@ remote_alpha_ars_hardening_refuse_foreign_unit_files() {
   python3 -I - "${unit}" "${shown}" "${searched}" "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" <<'REMOTE_ALPHA_UNIT_FILES_PY'
 import errno
 import os
+import re
 import shlex
 import stat as statmod
 import sys
@@ -1127,7 +1104,28 @@ def unit_names(names, searched):
     return names
 
 
-def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
+def more_than_wanted_by(path):
+    """The first line below [Install] in a unit file or a drop-in that is not
+    WantedBy= with names of targets only, or ""."""
+    try:
+        with open(path, "rb") as file:
+            # systemd ends a line at each of these.
+            lines = re.split(rb"[\n\r\0]", file.read())
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    install = False
+    for line in lines:
+        line = line.strip(b" \t")
+        if line[:1] == b"[" and line[-1:] == b"]" or line == b"\xef\xbb\xbf[Install]":
+            install = line.endswith(b"[Install]")
+        elif install and line and line[:1] not in (b"#", b";"):
+            setting, _, targets = line.partition(b"=")
+            if setting.strip() != b"WantedBy" or not all(re.fullmatch(rb"[\w:.@%-]+\.target", target) for target in targets.split()):
+                return os.fsdecode(line)
+    return ""
+
+
+def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     says = dict(line.split("=", 1) for line in shown.split("\n") if "=" in line)
     # systemctl shows a list as words of a shell.
     names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
@@ -1174,10 +1172,19 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
         if found == folder:
             return f"{why}the files in it say as root; read them, then make it a folder of root's that only root can write, and run this tool again"
         return f"{why}it says as root; read it, then replace it with a new file of root's that says only what you want{or_remove_it}, and run this tool again"
+    if enables:
+        entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
+        for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
+            line = more_than_wanted_by(path)
+            if line:
+                return (
+                    f"{shell_word(path)} says {shell_word(line)} below [Install], and this tool enables {unit} only when nothing but "
+                    "WantedBy= with targets is there; take that line out, and run this tool again"
+                )
     return ""
 
 
-def unit_file_problem(unit, shown, searched, own_folder, or_remove_it=""):
+def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enables=False):
     """What is wrong with the files that make up the unit, or "".
 
     systemd runs as root what the unit file and the drop-ins say, and looks for
@@ -1186,16 +1193,21 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it=""):
 
     shown is what systemctl show prints for Names, FragmentPath and DropInPaths
     of the unit, and searched for the UnitPath of systemd itself. own_folder is
-    where the tool writes its drop-in."""
+    where the tool writes its drop-in.
+
+    enables says that the tool enables the unit. systemctl enable does what the
+    unit's files say below [Install]. Alias= gives the unit another name there,
+    for which systemd takes files too, and RequiredBy= makes another unit need
+    it. A start with a target changes nothing in what the tool has looked at."""
     try:
-        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it)
+        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables)
     except OSError as exc:
         return f"cannot look at {shell_word(exc.filename)}: {exc.strerror}"
     except ValueError as exc:
         return f"cannot read what systemd says about {unit}: {exc}"
 
 
-problem = unit_file_problem(*sys.argv[1:], or_remove_it=", or remove it")
+problem = unit_file_problem(*sys.argv[1:], or_remove_it=", or remove it", enables=True)
 if problem:
     print(f"{problem}; {sys.argv[1]} was not restarted", file=sys.stderr)
     sys.exit(1)
@@ -1861,24 +1873,6 @@ summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", en
 PY
 }
 
-# Checks what systemd would start after a reload, and reloads it. It looks at the
-# files before that, so that systemd never loads one that is not root's alone,
-# and once more after it, when systemd tells what it has loaded.
-remote_alpha_ars_hardening_check_next_start() {
-  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
-  if ! systemctl daemon-reload; then
-    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
-    return 1
-  fi
-  if ! remote_alpha_ars_hardening_dropin_gives User Group; then
-    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
-    return 1
-  fi
-  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
-  remote_alpha_ars_hardening_refuse_bound_units || return 1
-  remote_alpha_ars_hardening_refuse_restarting_units || return 1
-}
-
 remote_alpha_ars_hardening_main() {
   local source_runtime_meta_path runtime_meta_path ags_runtime_meta_path health_env_meta_path
   local ars_meta_path ags_meta_path egs_meta_path es_meta_path
@@ -1891,7 +1885,6 @@ remote_alpha_ars_hardening_main() {
   local passwordless_sudo_for_ds=""
   local process_account=""
   local overall_ok=true
-  local unit_folder=""
 
   # Nobody else can write to what this makes, whatever the caller's umask.
   umask g-w,o-w
@@ -2002,29 +1995,19 @@ remote_alpha_ars_hardening_main() {
     return 1
   fi
 
-  remote_alpha_ars_hardening_check_next_start || return 1
-
-  # systemctl enable does what [Install] in the unit says. That can give the
-  # service another name, and then systemd takes files for that name too, or
-  # another unit that needs it. systemd loads that only once this helper has
-  # looked at the files, and a signal must not end the helper before.
-  trap '' HUP INT TERM
-  unit_folder="$(dirname "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}")"
-  if ! remote_alpha_unit_links "${unit_folder}" >"${tmpdir}/unit-links"; then
-    echo "cannot list the links in ${unit_folder}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
-  systemctl enable --no-reload "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
-  if ! remote_alpha_ars_hardening_check_next_start; then
-    if remote_alpha_remove_new_unit_links "${unit_folder}" "${tmpdir}/unit-links"; then
-      echo "that is new since systemctl enable did what [Install] in ${REMOTE_ALPHA_SERVICE_NAME}.service says; what it changed was taken back" >&2
-    else
-      echo "that is new since systemctl enable did what [Install] in ${REMOTE_ALPHA_SERVICE_NAME}.service says, and what it changed cannot be taken back; do what the line above says before ${REMOTE_ALPHA_SERVICE_NAME}.service starts again" >&2
-    fi
+  if ! remote_alpha_ars_hardening_dropin_gives User Group; then
+    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
-  trap - HUP INT TERM
-
+  # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
+  systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 
   remote_alpha_ars_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ars_meta_path}"

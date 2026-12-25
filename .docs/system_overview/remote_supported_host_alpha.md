@@ -5737,13 +5737,13 @@ folder that everyone can write passes when it is only above the others, because
 nobody else can replace what root has there.
 
 The three helpers then enable the service, which the Vault migration does not.
-That does what `[Install]` in the unit file says: it can give the service
-another name (`Alias=`), for which systemd takes files too, or another unit
-that needs it (`RequiredBy=`). So before the restart a helper checks once more
-all that it checked after systemd had loaded the drop-in, and the files also
-before systemd loads them. When something is wrong now, it removes the links
-that `systemctl enable` made, says so, and stops: the service is then enabled,
-or not, as it was before.
+`systemctl enable` does what the service's files say below `[Install]`: with
+`Alias=` the service gets another name, for which systemd takes files too, and
+with `RequiredBy=` another unit needs it. So a helper enables only a service
+whose unit file and drop-ins have nothing there but `WantedBy=` with targets,
+because a start with a target changes nothing in what the helper has looked at.
+Each time it looks at these files, it also names the first other line that it
+finds there, and stops. Take that line out, and run the helper again.
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,

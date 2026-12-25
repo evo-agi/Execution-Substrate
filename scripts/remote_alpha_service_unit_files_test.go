@@ -271,3 +271,142 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		})
 	}
 }
+
+// unitFilesProblem is what the look says about a-b.service with ROOT/units and
+// ROOT/more as the folders for units. enables says that the tool enables the
+// unit.
+func unitFilesProblem(t *testing.T, root, dropins string, enables bool) string {
+	t.Helper()
+	run := "print(unit_file_problem(*sys.argv[1:]), end='')\n"
+	if enables {
+		run = "print(unit_file_problem(*sys.argv[1:], enables=True), end='')\n"
+	}
+	cmd := exec.Command("python3", "-I", "-", "a-b.service", "Names=a-b.service c.service\nFragmentPath="+filepath.Join(root, "units", "a-b.service")+"\nDropInPaths="+dropins, filepath.Join(root, "units")+" "+filepath.Join(root, "more"), filepath.Join(root, "own", "a-b.service.d"))
+	cmd.Dir = root
+	cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + "\nimport sys\n" + run)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	return string(output)
+}
+
+// What systemctl enable makes of a line below [Install] is a start with a
+// target, or the look names the line. It reads a file as systemd does.
+func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
+	for _, tc := range []struct{ name, text, line string }{
+		{name: "nothing", text: ""},
+		{name: "no such section", text: "[Unit]\nAlias=d.service\n[Service]\nAlias=d.service\n"},
+		{name: "a line before the first section", text: "Alias=d.service\n[Unit]\n"},
+		{name: "a target", text: "[Service]\nType=exec\n[Install]\nWantedBy=multi-user.target\n"},
+		{name: "several targets", text: "[Install]\n\n# Alias=d.service\n ; Alias=d.service\n \tWantedBy = a-b.target c@d.target\t%p_x:y.z.target \nWantedBy=\nWantedBy=e.target"},
+		{name: "another section after it", text: "[Install]\nWantedBy=a.target\n [Service] \nAlias=d.service\n"},
+
+		{name: "another name", text: "[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "another name, further down", text: "[Install]\nWantedBy=a.target\n[Service]\n[Install]\n \tAlias = d.service \n", line: "Alias = d.service"},
+		{name: "another name, after an empty line", text: "[Install]\n\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "no more names", text: "[Install]\nAlias=\n", line: "Alias="},
+		{name: "a target that needs it", text: "[Install]\nRequiredBy=a.target\n", line: "RequiredBy=a.target"},
+		{name: "a target that keeps it up", text: "[Install]\nUpheldBy=a.target\n", line: "UpheldBy=a.target"},
+		{name: "another unit with it", text: "[Install]\nAlso=d.service\n", line: "Also=d.service"},
+		{name: "an instance", text: "[Install]\nDefaultInstance=d\n", line: "DefaultInstance=d"},
+		{name: "a setting that systemd does not have", text: "[Install]\nWantedby=a.target\n", line: "Wantedby=a.target"},
+		{name: "a service that starts it", text: "[Install]\nWantedBy=d.service\n", line: "WantedBy=d.service"},
+		{name: "a service named like a target", text: "[Install]\nWantedBy=a.target.service\n", line: "WantedBy=a.target.service"},
+		{name: "a unit without a kind", text: "[Install]\nWantedBy=a-target\n", line: "WantedBy=a-target"},
+		{name: "a service that starts it, after a target", text: "[Install]\nWantedBy=a.target d.service\n", line: "WantedBy=a.target d.service"},
+		{name: "a target in quotes", text: "[Install]\nWantedBy=\"a.target\"\n", line: "WantedBy=\"a.target\""},
+		{name: "a line that goes on", text: "[Install]\nWantedBy=a.target \\\n d.service\n", line: "WantedBy=a.target \\"},
+		{name: "a setting whose line goes on", text: "[Install]\nAlias \\\n=d.service\n", line: "Alias \\"},
+		{name: "a section after a line that goes on", text: "[Unit]\nDocumentation=a \\\n[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "lines that end with a carriage return", text: "[Install]\rWantedBy=a.target\rAlias=d.service\r", line: "Alias=d.service"},
+		{name: "lines that end with a zero byte", text: "[Unit]\x00[Install]\x00Alias=d.service", line: "Alias=d.service"},
+		{name: "a byte order mark before the section", text: "\ufeff[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "what systemd does not take as another section", text: "[Install]\n\v[Service]\nAlias=d.service\n", line: "\v[Service]"},
+		{name: "a section without its end", text: "[Install]\n[Service\nAlias=d.service\n", line: "[Service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			makeUnitFiles(t, root, []string{"units/a-b.service 644"})
+			path := filepath.Join(root, "units", "a-b.service")
+			if err := os.WriteFile(path, []byte(tc.text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			if tc.line != "" {
+				want = serviceInstallRefusal("a-b.service", path, tc.line)
+			}
+			if got := unitFilesProblem(t, root, "", true); got != want {
+				t.Errorf("the look says %q, want %q", got, want)
+			}
+			if got := unitFilesProblem(t, root, "", false); got != "" {
+				t.Errorf("the look for a tool that does not enable the unit says %q", got)
+			}
+		})
+	}
+}
+
+// Each file that systemd takes for the unit can have an [Install] section.
+func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		// shown says that systemd has loaded the file as a drop-in.
+		shown, passes bool
+	}{
+		{name: "the unit", file: "units/a-b.service"},
+		{name: "the unit by another name", file: "units/c.service"},
+		{name: "a drop-in", file: "units/a-b.service.d/50-other.conf"},
+		{name: "a drop-in with a blank in its name", file: "units/a-b.service.d/50 other.conf"},
+		{name: "a drop-in by another name", file: "units/c.service.d/50-other.conf"},
+		{name: "a drop-in by the beginning of the name", file: "units/a-.service.d/50-other.conf"},
+		{name: "a drop-in of all services", file: "units/service.d/50-other.conf"},
+		{name: "a drop-in elsewhere", file: "far/x.service.d/50-other.conf", shown: true},
+		{name: "a drop-in next to the tool's own", file: "own/a-b.service.d/50-other.conf"},
+		{name: "a file in the folder that is no drop-in", file: "units/a-b.service.d/50-other.conf.old", passes: true},
+		{name: "another unit", file: "units/d.service", passes: true},
+		{name: "a drop-in of another unit", file: "units/d.service.d/50-other.conf", passes: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			makeUnitFiles(t, root, []string{"units/a-b.service 644", tc.file + " 644"})
+			path, dropins, want := filepath.Join(root, tc.file), "", ""
+			if err := os.WriteFile(path, []byte("[Install]\nAlias=e.service\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.shown {
+				dropins = path
+			}
+			if !tc.passes {
+				want = serviceInstallRefusal("a-b.service", path, "Alias=e.service")
+			}
+			if got := unitFilesProblem(t, root, dropins, true); got != want {
+				t.Errorf("the look says %q, want %q", got, want)
+			}
+		})
+	}
+	t.Run("a file where systemd looks for a folder of units", func(t *testing.T) {
+		root := t.TempDir()
+		makeUnitFiles(t, root, []string{"units/a-b.service 644", "more 644"})
+		if got := unitFilesProblem(t, root, "", true); got != "" {
+			t.Errorf("the look says %q", got)
+		}
+	})
+	t.Run("a drop-in that cannot be read", func(t *testing.T) {
+		root := t.TempDir()
+		makeUnitFiles(t, root, []string{"units/a-b.service 644", "units/a-b.service.d/50-other.conf/ 755"})
+		if got, want := unitFilesProblem(t, root, "", true), "cannot look at "+filepath.Join(root, "units/a-b.service.d/50-other.conf")+": Is a directory"; got != want {
+			t.Errorf("the look says %q, want %q", got, want)
+		}
+	})
+	t.Run("a file that a group can write is named first", func(t *testing.T) {
+		root := t.TempDir()
+		makeUnitFiles(t, root, []string{"units/a-b.service 664"})
+		path := filepath.Join(root, "units", "a-b.service")
+		if err := os.WriteFile(path, []byte("[Install]\nAlias=e.service\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := unitFilesProblem(t, root, "", true), path+" belongs to another account than root, or can be written by others, "; !strings.HasPrefix(got, want) {
+			t.Errorf("the look says %q, want %q", got, want)
+		}
+	})
+}
