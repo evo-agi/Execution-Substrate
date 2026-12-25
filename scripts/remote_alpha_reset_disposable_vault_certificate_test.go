@@ -177,7 +177,8 @@ case "$*" in
     if [ -e "$CALLS.stopping" ]; then echo deactivating
     elif [ -e "$CALLS.up" ] || [ "${ACTIVE_STATE-active}" = active ]; then state up
     else echo "$ACTIVE_STATE"; fi ;;
-  *--property=Id*) echo "${UNIT_ID-vault.service}" ;;
+  # systemd says the name once in a run. Later it gives no answer.
+  *--property=Id*) [ ! -e "$CALLS.id" ] || exit 1; : >"$CALLS.id"; echo "${UNIT_ID-vault.service}" ;;
   *--property=MainPID*) echo 4711 ;;
   # An enabled unit that has stopped keeps the name of its last start.
   *--property=InvocationID*) [ -n "${NO_INVOCATION-}" ] || echo "start$(cat "$CALLS.up" 2>/dev/null)" ;;
@@ -309,6 +310,7 @@ sleep() { SECONDS=$((SECONDS + $1 + ${SLOWER_LOOK:-0})); ends wait; }
 QUESTIONS=0
 read() { builtin read "$@" || return; QUESTIONS=$((QUESTIONS + 1)); local command="AT_QUESTION_$QUESTIONS"; eval "${!command}"; }
 echo "$$" >"$CALLS.helper"
+rm -f "$CALLS.id"
 if [[ -n "$AT_STOP" ]]; then
   body="$(declare -f stop_started_vault)"
   eval "stop_started_vault() { [[ -e \"\$CALLS.at-stop\" ]] || { : >\"\$CALLS.at-stop\"; $AT_STOP; }; ${body#*\{}"
@@ -923,14 +925,15 @@ func TestRemoteAlphaResetDisposableVaultKeepsAnInitializedVaultAfterASignal(t *t
 }
 
 // Each unit has a guard of its own, whatever alias of it the operator gives.
-// So a run for another Vault does not take back the guard of this one.
+// So a run for another Vault does not take back the guard of this one. The
+// stand-in for systemctl gives the unit's name only once in a run, and the helper
+// has to find its guard again all the same.
 func TestRemoteAlphaResetDisposableVaultNamesTheGuardAfterTheUnit(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct{ given, id, unit, guard string }{
 		"another unit":              {"vault2", "vault2.service", "vault2.service", "vault2"},
 		"an alias":                  {"hashicorp-vault.service", "vault.service", "hashicorp-vault.service", "vault"},
-		"systemd does not say it":   {"vault2", "", "vault2.service", "vault2"},
 		"an instance of a template": {"vault@2", "vault@2.service", "vault@2.service", "vault@2"},
 	} {
 		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
@@ -940,6 +943,27 @@ func TestRemoteAlphaResetDisposableVaultNamesTheGuardAfterTheUnit(t *testing.T) 
 			want := strings.NewReplacer("reset-guard-vault", "reset-guard-"+tc.guard, "vault.service", tc.unit).Replace(vaultResetStart + h.status() + vaultResetWhose + h.checked("status -format=json") + vaultResetGuardOff)
 			if !ok || !strings.HasPrefix(calls, want) {
 				t.Fatalf("got ok=%v and the commands\n%s\nwant first\n%s\n%s", ok, calls, want, output)
+			}
+		})
+	}
+
+	t.Run("an_alias_whose_start_is_undone", func(t *testing.T) {
+		t.Parallel()
+		h := newVaultResetHost(t)
+		h.mark(t, ".down", "")
+		output, ok, calls := h.run(t, nil, "--unseal-only", "--vault-cacert", h.ca, "--service-name", "hashicorp-vault")
+		if want := "systemctl stop hashicorp-vault.service\n" + vaultResetGuardOff; ok || !strings.HasSuffix(calls, want) {
+			t.Fatalf("got ok=%v and the commands\n%s\nwant last\n%s\n%s", ok, calls, want, output)
+		}
+	})
+
+	for _, mode := range []string{"--unseal-only", "--execute-reset"} {
+		t.Run("no_answer/"+mode, func(t *testing.T) {
+			t.Parallel()
+			h := newVaultResetHost(t)
+			output, ok, calls := h.run(t, []string{"UNIT_ID="}, mode, "--vault-cacert", h.ca, "--service-name", "hashicorp-vault")
+			if want := "[ERROR] systemd does not answer about hashicorp-vault.service, so nothing was changed; run this helper again\n"; ok || output != want || calls != "" {
+				t.Fatalf("got ok=%v, the commands %q and\n%s\nwant no command and\n%s", ok, calls, output, want)
 			}
 		})
 	}
@@ -1241,7 +1265,7 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"when Vault runs, ask it for its status before the confirmation of `--execute-reset`, and refuse when no answer comes with that address and CA file.",
 		"When another Vault still answers there once the service has stopped, move nothing and leave the service stopped",
 		"Ask the operator to be ready for the new key and token before the stop, and ask nothing between the start and the init, because anyone who reaches a Vault that is not initialized can initialize it. Only `sudo` may still ask for a password there, on a host where it does so every time",
-		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of a timer from zero again when it reloads. It asks again when the stop fails, as it does while systemd re-executes itself. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault",
+		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of a timer from zero again when it reloads. It asks again when the stop fails, as it does while systemd re-executes itself. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault. The helper asks systemd once for the name of the unit, before it changes anything, and refuses without an answer",
 		"do the same when `--unseal-only` starts Vault, until Vault has said that it is initialized. Then take back that service also when an earlier run has left it",
 		"let one `--execute-reset` or `--unseal-only` at a time run on the host, and refuse while another one has not ended, also when that one waits for the operator, is suspended or has lost its connection: it could stop Vault later, or take back what stops the new Vault of the other. A run locks the folder `/run/systemd/system` from its beginning to its end. Every account on the host can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system` shows the process",
 		"never end well while systemd still stops Vault, or has stopped it: say so after the init, before the operator stores the key, and again as the last thing, before asking for the key",

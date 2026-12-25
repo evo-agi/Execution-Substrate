@@ -7529,7 +7529,8 @@ Required behavior for this helper:
   reloads. It asks again when the stop fails, as it does while systemd
   re-executes itself. Each Vault unit has its own service, for example
   `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
-  start Vault
+  start Vault. The helper asks systemd once for the name of the unit, before it
+  changes anything, and refuses without an answer
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
   initialized. Then take back that service also when an earlier run has left it
 - let one `--execute-reset` or `--unseal-only` at a time run on the host, and

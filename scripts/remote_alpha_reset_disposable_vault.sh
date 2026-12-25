@@ -27,6 +27,8 @@ RAFT_BACKUP_PATH=""
 # the helper has called that off; see start_vault. Vault gets 90 seconds to
 # start (systemd's default) and 60 to answer.
 VAULT_GUARD_SECONDS=180
+# Set by name_vault_guard: the name of the service that does it.
+VAULT_GUARD=""
 # What a run of this helper locks, so that there is one at a time on the host.
 # Every account can read it, and it is there wherever systemd runs.
 VAULT_RUN_LOCK=/run/systemd/system
@@ -185,13 +187,16 @@ systemctl_property() {
   systemctl show "${unit}" --property="${prop}" --value --no-pager 2>/dev/null || true
 }
 
-# The name of the service that stops the Vault unit; see start_vault. Each unit
-# has its own, whatever alias the operator gave, so that a run for another unit
-# does not take it back.
-vault_guard() {
+# Name the service that stops the Vault unit; see start_vault. Each unit has its
+# own, whatever alias the operator gave, so that a run for another unit does not
+# take it back. Once, before anything changes, because systemd may give no answer
+# later: under a second name keep_vault would not find the guard, and the run
+# would end well although the guard still stops Vault.
+name_vault_guard() {
   local id
   id="$(systemctl_property Id)"
-  printf 'remote-alpha-vault-reset-guard-%s' "${id:-$(unit_name)}"
+  [[ -n "${id}" ]] || die "systemd does not answer about $(unit_name), so nothing was changed; run this helper again"
+  VAULT_GUARD="remote-alpha-vault-reset-guard-${id}"
 }
 
 service_user_group() {
@@ -1011,7 +1016,7 @@ start_vault() {
     systemctl stop "${unit}"
     echo "[ERROR] ${unit} took more than ${seconds} seconds to start" >&2
     exit 1
-  ' bash "$(vault_guard)" "${VAULT_GUARD_SECONDS}" "$(unit_name)"
+  ' bash "${VAULT_GUARD}" "${VAULT_GUARD_SECONDS}" "$(unit_name)"
   wait_for_vault_status
 }
 
@@ -1021,14 +1026,12 @@ start_vault() {
 # to stop it just before.
 keep_vault() {
   local report=$1
-  local guard
   trap - EXIT HUP INT QUIT TERM
-  guard="$(vault_guard)"
-  [[ "$(systemctl_property ActiveState "${guard}")" == "inactive" ]] || sudo systemctl stop "${guard}" || true
-  if [[ "$(systemctl_property ActiveState "${guard}")" != "inactive" ]]; then
-    "${report}" "systemd stops $(unit_name) within ${VAULT_GUARD_SECONDS} seconds; call that off with: sudo systemctl stop ${guard}, then run --unseal-only"
+  [[ "$(systemctl_property ActiveState "${VAULT_GUARD}")" == "inactive" ]] || sudo systemctl stop "${VAULT_GUARD}" || true
+  if [[ "$(systemctl_property ActiveState "${VAULT_GUARD}")" != "inactive" ]]; then
+    "${report}" "systemd stops $(unit_name) within ${VAULT_GUARD_SECONDS} seconds; call that off with: sudo systemctl stop ${VAULT_GUARD}, then run --unseal-only"
   elif [[ "$(systemctl_property ActiveState)" != "active" ]]; then
-    "${report}" "$(unit_name) does not stay up, probably because ${guard} has stopped it; run --unseal-only"
+    "${report}" "$(unit_name) does not stay up, probably because ${VAULT_GUARD} has stopped it; run --unseal-only"
   fi
 }
 
@@ -1042,7 +1045,7 @@ stop_started_vault() {
   # sudo may ask for a password now, so say first what it is for.
   warn "Stopping $(unit_name) again: it may not be initialized, and then anyone who reaches it can initialize it" || true
   sudo systemctl stop "$(unit_name)" || die "$(unit_name) may still run; stop it with: sudo systemctl stop $(unit_name)"
-  sudo systemctl stop "$(vault_guard)" 2>/dev/null || true
+  sudo systemctl stop "${VAULT_GUARD}" 2>/dev/null || true
   die "$(unit_name) was stopped again${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}; run --execute-reset again}"
 }
 
@@ -1070,6 +1073,7 @@ run_unseal_only() {
   require_command python3
   require_command sudo
   take_run_lock
+  name_vault_guard
 
   ensure_config_path
   addr="$(detect_vault_addr yes)"
@@ -1127,6 +1131,7 @@ run_execute_reset() {
   require_command sudo
   require_command pgrep
   take_run_lock
+  name_vault_guard
 
   ensure_config_path
   [[ -n "${VAULT_CONFIG_PATH}" ]] || die "could not detect Vault config path from systemd; supply --vault-config-path"
