@@ -872,6 +872,8 @@ STORE_ID = "remote-alpha"
 KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
+ES_GROUP = "es"
+ES_UMASK = "0027"
 SERVICES = ("ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
@@ -1186,11 +1188,15 @@ def services_active():
 
 
 def es_unit_problems():
-    proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])
+    proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "Group", "-p", "UMask", "-p", "ExecStart"])
     props = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
     problems = []
     if props.get("User") != ES_USER:
         problems.append(f"es.service runs as {props.get('User')!r}, not {ES_USER}")
+    if props.get("Group") != ES_GROUP:
+        problems.append(f"es.service runs in group {props.get('Group')!r}, not {ES_GROUP}")
+    if props.get("UMask") != ES_UMASK:
+        problems.append(f"es.service has UMask {props.get('UMask')!r}, not {ES_UMASK}")
     if ES_EXEC_START not in props.get("ExecStart", ""):
         problems.append(f"es.service does not start {ES_BINARY} with {ES_CONFIG}")
     return problems

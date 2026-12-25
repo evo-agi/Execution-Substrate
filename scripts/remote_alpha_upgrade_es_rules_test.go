@@ -3032,6 +3032,8 @@ then
 elif [[ "$1" == "show" ]]
 then
     printf 'User=es\n'
+    printf 'Group=es\n'
+    printf 'UMask=0027\n'
     printf 'ExecStart=argv[]=/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json ;\n'
 elif [[ "$1" == "stop" ]]
 then

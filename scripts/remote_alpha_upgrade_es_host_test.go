@@ -179,9 +179,18 @@ case "$1" in
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
   show)
-    printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)"
-    printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
-      "$(cat "$s/es-argv" 2>/dev/null || echo '/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json')" ;;
+    shift 2
+    while [[ $# -ge 2 ]]; do
+      case "$2" in
+        User) printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)" ;;
+        Group) printf 'Group=%s\n' "$(cat "$s/es-group" 2>/dev/null || echo es)" ;;
+        UMask) printf 'UMask=%s\n' "$(cat "$s/es-umask" 2>/dev/null || echo 0027)" ;;
+        ExecStart)
+          printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
+            "$(cat "$s/es-argv" 2>/dev/null || echo '/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json')" ;;
+      esac
+      shift 2
+    done ;;
   stop)
     # fail-stop-<unit> holds how many stops still succeed; after those, the
     # stop fails and the unit keeps running.
@@ -1194,6 +1203,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		// Services and Nomad.
 		{"a service is down", func(h *upgradeHost) { h.mark("inactive-vault", "") }, "services", "not every service is active"},
 		{"es.service runs ES as root", func(h *upgradeHost) { h.mark("es-user", "root") }, "es_unit", "runs as 'root'"},
+		{"es.service runs ES in another group", func(h *upgradeHost) { h.mark("es-group", "root") }, "es_unit", "runs in group 'root'"},
+		{"es.service names no group", func(h *upgradeHost) { h.mark("es-group", "") }, "es_unit", "runs in group ''"},
+		{"es.service uses another UMask", func(h *upgradeHost) { h.mark("es-umask", "0077") }, "es_unit", "has UMask '0077'"},
+		{"es.service names no UMask", func(h *upgradeHost) { h.mark("es-umask", "") }, "es_unit", "has UMask ''"},
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
 		}, "es_unit", "does not start"},
@@ -1264,15 +1277,18 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				t.Fatalf("check exited %d: %s", code, stderr)
 			}
 			found := false
+			matched := ""
 			for _, b := range report["blockers"].([]any) {
 				blocker := b.(map[string]any)
 				if blocker["scope"] == tc.scope && strings.Contains(blocker["summary"].(string), tc.says) {
 					found = true
+					matched = blocker["summary"].(string)
 				}
 			}
 			if !found {
 				t.Fatalf("no %s blocker saying %q in %v", tc.scope, tc.says, report["blockers"])
 			}
+			t.Logf("%s blocker: %s", tc.scope, matched)
 			assertRestored(t, before, h.snapshot())
 			onlyReads(t, h, "a refused check")
 

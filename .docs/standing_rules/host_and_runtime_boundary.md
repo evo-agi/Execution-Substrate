@@ -51,7 +51,8 @@ unrelated current EGS hardening v2 schema remains current.
   service posture and its existing host-local summary/evidence shape.
 - ES config/TLS prep is applied and productized for the live host.
 - A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
-  The ES upgrade refuses a host where the service runs as another user.
+  The ES upgrade checks all three and refuses a host where the service's user,
+  group or `UMask` differs.
   Archived v1 files may record that an earlier host had prepared ES writable
   roots and passed bounded checks. Those records are no proof that a given
   host is ready and give no permission to change a host. The retired routes
@@ -106,7 +107,8 @@ unrelated current EGS hardening v2 schema remains current.
 boundary closeout`.
 
 A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
-The ES upgrade refuses a host where the service runs as another user.
+The ES upgrade checks all three and refuses a host where the service's user,
+group or `UMask` differs.
 Archived v1 records cover the prior long-lived `es.service` service-user
 change to `User=es`, `Group=es`, `UMask=0027`. They are no proof that a given
 host is ready. They give no permission to change a host, and the retired

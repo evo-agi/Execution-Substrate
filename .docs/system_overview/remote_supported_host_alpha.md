@@ -96,7 +96,8 @@ Remote Supported-Host Alpha is the current host/operator reading of
 Milestone 1: Least-Privilege Runtime/Security Boundary Closeout.
 
 A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
-The ES upgrade refuses a host where the service runs as another user.
+The ES upgrade checks all three and refuses a host where the service's user,
+group or `UMask` differs.
 Archived v1 evidence records bounded checks from an earlier hardening
 exercise. Those records are no proof that a given host is ready.
 
