@@ -4747,7 +4747,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("glob reliable-submit package files: %v", err)
 	}
-	if got, want := len(reliableSubmitFiles), 50; got != want {
+	if got, want := len(reliableSubmitFiles), 51; got != want {
 		t.Fatalf("reliable-submit package inventory has %d files: %v", got, reliableSubmitFiles)
 	}
 	assertContainsAll(t, "reliable-submit package current file set", strings.Join(reliableSubmitFiles, " "),
@@ -4801,6 +4801,7 @@ func TestReliableSubmitPersistenceAndConcurrencyADRDocsContract(t *testing.T) {
 		"es/admission/internal/reliablesubmit/sqlite_replay_shape.go",
 		"es/admission/internal/reliablesubmit/sqlite_replay_shape_test.go",
 		"es/admission/internal/reliablesubmit/testtmpdir_main_test.go",
+		"es/admission/internal/reliablesubmit/operational_admission_rules_test.go",
 	)
 
 	submitSource := mustRead(t, "es/admission/submit.go")
