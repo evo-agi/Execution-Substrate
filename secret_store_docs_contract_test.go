@@ -134,7 +134,7 @@ var secretStoreRules = []string{
 	"- An error never repeats what the store sent, or what sent something in its place. It names the operation with its secret, key or role, and gives the HTTP status where the words do not already say what the store answered.",
 	"- When the caller gives up before the answer is there, the error says that. It is of none of the three kinds, because it says nothing about the store. A time limit of the caller that runs out counts as \"did not answer in time\".",
 	"**A service signs a short statement, not a document.** The statement says what kind of document it is about and holds the document's SHA-256.",
-	"The statements of AGS and EGS are defined in the change that moves their keys into the store. Until then both sign whole documents with the keys in their configuration files.",
+	"AGS and EGS sign the statements of the [contracts](contracts.md), section 3, \"Signed statements\", still with the keys in their configuration files.",
 	"A service does not call `Sign` itself. It uses the interface's signer, which is made for one key name and one public key. The signer returns a signature only when it verifies under that public key.",
 	"it signs a fixed text that is neither JSON, as all documents of the services are, nor a statement about a document. So that signature can never pass for one of theirs.",
 	"| `type` | the kind of store. Only `vault` |",
