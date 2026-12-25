@@ -8359,7 +8359,10 @@ Modes:
   checks the drop-in and reloads sshd. Existing sessions stay. The rollback
   timer is the service `es-host-firewall-rollback`, which sleeps and then rolls
   back. It is no timer of systemd, because systemd counts the time of such a
-  timer from zero again when it reloads
+  timer from zero again when it reloads. While systemd re-executes itself, it
+  answers nobody: so the rollback asks up to ten times for the reload of sshd,
+  and without an answer `--apply` restores the state from before, and
+  `--confirm` installs nothing
 - `--confirm`: only from an SSH connection opened after `--apply` and with
   the same settings; installs the ruleset and unit, keeps the drop-in and
   cancels the timer. When the rollback has already begun, it lets the rollback

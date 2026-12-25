@@ -1232,6 +1232,10 @@ func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
 	marker := filepath.Join(runDir, "unconfirmed")
 	write()
 	scriptPath := filepath.Join(runDir, "rollback.sh")
@@ -1240,7 +1244,11 @@ func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
 		"# Restores the state from before es-host-firewall --apply.",
 		"'" + nftPath + "' -f '" + filepath.Join(runDir, "rollback.nft") + "'",
 		"'" + rmPath + "' -f '" + dropIn + "'",
-		"if '" + systemctlPath + "' is-active --quiet 'ssh.service'; then '" + systemctlPath + "' reload 'ssh.service'; fi",
+		"tries=1",
+		"until state=$('" + systemctlPath + "' show -p ActiveState --value 'ssh.service') && case \"$state\" in active | reloading) '" + systemctlPath + "' reload 'ssh.service' ;; esac; do",
+		"  [ \"$tries\" -lt 10 ] || break",
+		"  tries=$((tries + 1)); '" + sleepPath + "' 1",
+		"done",
 		"'" + rmPath + "' -f '" + marker + "'",
 		"",
 	}, "\n")
@@ -1255,6 +1263,59 @@ func TestRemoteAlphaHostFirewallRollbackScript(t *testing.T) {
 	want = strings.Replace(want, "'"+rmPath+"' -f '"+dropIn+"'", "'"+cpPath+"' -p '"+filepath.Join(runDir, "sshd-previous.conf")+"' '"+dropIn+"'", 1)
 	if got := mustRead(t, scriptPath); got != want {
 		t.Fatalf("rollback script with previous drop-in:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// While systemd re-executes itself, systemctl fails. Without the reload sshd goes
+// on with the unconfirmed drop-in, so the rollback asks again. When systemd never
+// answers, it ends all the same.
+func TestRemoteAlphaHostFirewallRollbackAsksAgainForTheReload(t *testing.T) {
+	t.Parallel()
+	const (
+		show   = "show -p ActiveState --value ssh.service\n"
+		reload = "reload ssh.service\n"
+		pause  = "sleep 1\n"
+	)
+	for name, tc := range map[string]struct {
+		state string
+		// noAnswer and failedReloads say how often systemctl fails first.
+		noAnswer, failedReloads int
+		want                    string
+	}{
+		"sshd runs":                          {"active", 0, 0, show + reload},
+		"sshd reloads already":               {"reloading", 0, 0, show + reload},
+		"sshd does not run":                  {"inactive", 0, 0, show},
+		"systemd does not answer at first":   {"active", 2, 0, show + pause + show + pause + show + reload},
+		"systemd does not answer the reload": {"active", 0, 1, show + reload + pause + show + reload},
+		"systemd never answers":              {"active", 99, 0, strings.Repeat(show+pause, 9) + show},
+	} {
+		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			fakeBin, runDir := t.TempDir(), t.TempDir()
+			said := filepath.Join(runDir, "said")
+			writeExecutable(t, fakeBin, "nft", "#!/bin/sh\n")
+			writeExecutable(t, fakeBin, "sleep", fmt.Sprintf("#!/bin/sh\necho \"sleep $*\" >>%q\n", said))
+			writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/sh
+echo "$*" >>%[1]q
+case "$1" in
+  show) [ "$(grep -c show %[1]q)" -gt %[2]d ] && echo %[3]s ;;
+  reload) [ "$(grep -c reload %[1]q)" -gt %[4]d ] ;;
+esac
+`, said, tc.noAnswer, tc.state, tc.failedReloads))
+			marker := filepath.Join(runDir, "unconfirmed")
+			writeFile(t, marker, nil, 0o600)
+			internal := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh")
+			cmd := exec.Command("/bin/bash", "-c", fmt.Sprintf("set -euo pipefail\nsource %q\nremote_alpha_host_firewall_defaults\nremote_alpha_host_firewall_write_rollback_script %[2]q\nexec /bin/sh %[2]q/rollback.sh\n", internal, runDir))
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = hostFirewallBaseEnv(t, fakeBin, "REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR="+runDir)
+			output, err := cmd.CombinedOutput()
+			if got := readIfExists(said); err != nil || got != tc.want {
+				t.Fatalf("got %q (%v, %s), want %q", got, err, output, tc.want)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("the rollback must remove the unconfirmed marker, stat err=%v", err)
+			}
+		})
 	}
 }
 
@@ -1510,7 +1571,10 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // FAKE_NFT_LOAD_FAIL makes nft refuse to load a ruleset of this script,
 // FAKE_SYSTEMD_RUN_FAIL makes systemd-run fail, and FAKE_SYSTEMD_RUN_NO_TIMER
 // makes it succeed without a rollback service. FAKE_SYSTEMCTL_RESTART_DRIFT
-// changes the loaded rules after a successful unit restart.
+// changes the loaded rules after a successful unit restart. sshd runs, unless
+// FAKE_SYSTEMCTL_SSHD_STATE says something else. As while systemd re-executes
+// itself, systemctl does not say it with FAKE_SYSTEMCTL_SSHD_NO_ANSWER, and fails
+// from the first stop on with FAKE_SYSTEMCTL_SILENT_FROM_STOP.
 func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	t.Helper()
 	fakeBin := t.TempDir()
@@ -1521,6 +1585,8 @@ func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	// FAKE_CHOWN_FAIL makes chown fail, as for a file system that refuses it.
 	writeExecutable(t, fakeBin, "chown", "#!/bin/sh\n[ -n \"${FAKE_CHOWN_FAIL:-}\" ] && { echo \"chown: Operation not permitted\" >&2; exit 1; }\nexit 0\n")
 	writeExecutable(t, fakeBin, "sshd", hostFirewallFakeSSHD)
+	// The rollback pauses between two tries to reload sshd.
+	writeExecutable(t, fakeBin, "sleep", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, fakeBin, "nft", fmt.Sprintf(`#!/bin/bash
 state=%q
 echo "nft $*" >>%q
@@ -1555,8 +1621,16 @@ echo active >%q/timer
 state=%q
 echo "systemctl $*" >>%q
 case "$1" in
-  show) [[ "$*" == "show -p ActiveState --value es-host-firewall-rollback.service" ]] || exit 1; cat "$state/timer" 2>/dev/null || echo inactive ;;
-  stop) [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" || "$2" != es-host-firewall-rollback.service ]] && exit 1; echo inactive >"$state/timer" ;;
+  show)
+    [[ -e "$state/silent" ]] && exit 1
+    case "$*" in
+      "show -p ActiveState --value es-host-firewall-rollback.service") cat "$state/timer" 2>/dev/null || echo inactive ;;
+      "show -p ActiveState --value ssh.service") [[ -z "${FAKE_SYSTEMCTL_SSHD_NO_ANSWER:-}" ]] && echo "${FAKE_SYSTEMCTL_SSHD_STATE:-active}" ;;
+      *) exit 1 ;;
+    esac ;;
+  stop)
+    [[ -n "${FAKE_SYSTEMCTL_SILENT_FROM_STOP:-}" ]] && { touch "$state/silent"; exit 1; }
+    [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" || "$2" != es-host-firewall-rollback.service ]] && exit 1; echo inactive >"$state/timer" ;;
   is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]]; fi ;;
   enable) touch "$state/enabled" ;;
   disable) rm -f "$state/enabled" ;;
@@ -1819,7 +1893,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	assertContainsAll(t, "rollback script", rollbackScript,
 		"-f '"+filepath.Join(root, "run", "rollback.nft")+"'",
 		"-f '"+dropIn+"'",
-		"is-active --quiet 'ssh.service'",
+		"show -p ActiveState --value 'ssh.service'",
 		"reload 'ssh.service'",
 	)
 	sshdIndex := strings.Index(calls, "systemctl reload ssh.service")
@@ -1926,6 +2000,13 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	}
 	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env...), "FAKE_SYSTEMCTL_STOP_FAIL=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "could not stop the rollback timer; it will restore the previous rules. Nothing was installed") {
 		t.Fatalf("confirm with failing timer stop: exit %d: %s", code, stderr)
+	}
+	// Nothing says then that the timer is stopped.
+	if _, stderr, code := runHostFirewall(t, append(append([]string{}, env...), "FAKE_SYSTEMCTL_SILENT_FROM_STOP=1"), "--confirm"); code != 1 || !strings.Contains(stderr, "could not stop the rollback timer; it will restore the previous rules. Nothing was installed") {
+		t.Fatalf("confirm when systemd does not answer: exit %d: %s", code, stderr)
+	}
+	if err := os.Remove(filepath.Join(state, "silent")); err != nil {
+		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(runDir, "sshd-previous.conf"), []byte("previous\n"), 0o600)
 	if err := os.WriteFile(filepath.Join(state, "calls.log"), nil, 0o644); err != nil {
@@ -2559,16 +2640,16 @@ func TestRemoteAlphaHostFirewallNFTablesWarningNeedsEnabledUnitAndFlushingFile(t
 
 // TestRemoteAlphaHostFirewallApplyRestoresAfterAFailedDropInInstall: when
 // --apply cannot install the sshd drop-in (a flush of the temporary file or
-// of the directory fails, or chown fails), or sshd does not reload with it, it
-// stops the timer and runs rollback.sh: the previous drop-in is back, no tables
-// stay loaded, no temporary file or unconfirmed marker stays, and the next --plan
-// passes.
+// of the directory fails, or chown fails), or sshd does not reload with it, or
+// systemd does not say whether sshd runs, it stops the timer and runs rollback.sh:
+// the previous drop-in is back, no tables stay loaded, no temporary file or
+// unconfirmed marker stays, and the next --plan passes.
 func TestRemoteAlphaHostFirewallApplyRestoresAfterAFailedDropInInstall(t *testing.T) {
 	t.Parallel()
 	const notInstalled = "could not install the sshd drop-in"
 	for failure, want := range map[string]string{
 		"FAKE_SYNC_FAIL": notInstalled, "FAKE_SYNC_FAIL_DIRS": notInstalled, "FAKE_CHOWN_FAIL": notInstalled,
-		"FAKE_SYSTEMCTL_RELOAD_FAIL": "sshd did not reload",
+		"FAKE_SYSTEMCTL_RELOAD_FAIL": "sshd did not reload", "FAKE_SYSTEMCTL_SSHD_NO_ANSWER": "sshd did not reload",
 	} {
 		t.Run(strings.ToLower(failure), func(t *testing.T) {
 			t.Parallel()
@@ -2616,6 +2697,31 @@ func TestRemoteAlphaHostFirewallApplyRestoresAfterAFailedDropInInstall(t *testin
 			}
 			if stdout, _, code := runHostFirewall(t, env, "--plan"); code != 0 {
 				t.Fatalf("plan after the failed apply: exit %d\n%s", code, stdout)
+			}
+		})
+	}
+}
+
+// --apply reloads only an sshd that runs: another one reads the drop-in at its
+// start.
+func TestRemoteAlphaHostFirewallApplyReloadsOnlyAnSSHDThatRuns(t *testing.T) {
+	t.Parallel()
+	for sshdState, want := range map[string]int{"active": 1, "reloading": 1, "inactive": 0, "failed": 0} {
+		t.Run(sshdState, func(t *testing.T) {
+			t.Parallel()
+			fakeBin, state := hostFirewallFakes(t, "0 0 10.0.0.10:22 10.0.0.30:50000\n")
+			root := t.TempDir()
+			runDir := filepath.Join(root, "run")
+			if err := os.Mkdir(runDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hostFirewallRun(t, hostFirewallBaseEnv(t, fakeBin,
+				"REMOTE_ALPHA_HOST_FIREWALL_STATE_DIR="+filepath.Join(root, "state"),
+				"REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR="+runDir,
+				"FAKE_SYSTEMCTL_SSHD_STATE="+sshdState,
+			), "--apply")
+			if calls := readCalls(t, state); strings.Count(calls, "systemctl reload ssh.service\n") != want {
+				t.Fatalf("got the commands\n%s\nwant %d reloads of sshd", calls, want)
 			}
 		})
 	}
@@ -3360,7 +3466,7 @@ echo active >%q/timer
 	writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/bash
 state=%[1]q
 case "$1" in
-  show) cat "$state/timer" 2>/dev/null || echo inactive ;;
+  show) if [[ "$*" == *es-host-firewall-rollback.service ]]; then cat "$state/timer" 2>/dev/null || echo inactive; else echo active; fi ;;
   stop) echo inactive >"$state/timer" ;;
   is-enabled) [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]] ;;
   enable) touch "$state/enabled" ;;
@@ -3589,7 +3695,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"`PasswordAuthentication no`, `KbdInteractiveAuthentication no`, `X11Forwarding no`, then `Match Address <SSH_PASSWORD_SOURCES>`",
 		"a `Match` block in an included file ends at the end of that file",
 		"`ROLLBACK_SECONDS`, default 180",
-		"The rollback timer is the service `es-host-firewall-rollback`, which sleeps and then rolls back. It is no timer of systemd, because systemd counts the time of such a timer from zero again when it reloads",
+		"The rollback timer is the service `es-host-firewall-rollback`, which sleeps and then rolls back. It is no timer of systemd, because systemd counts the time of such a timer from zero again when it reloads. While systemd re-executes itself, it answers nobody: so the rollback asks up to ten times for the reload of sshd, and without an answer `--apply` restores the state from before, and `--confirm` installs nothing",
 		"When the rollback has already begun, it lets the rollback finish and installs nothing.",
 		"`REMOTE_ALPHA_HOST_FIREWALL_CONFIRM_WITHOUT_NEW_SSH=1`",
 		"Vault must see the box's own connections from `VAULT_ADDRESS`",

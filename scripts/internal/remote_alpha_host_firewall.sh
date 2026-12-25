@@ -381,10 +381,17 @@ remote_alpha_host_firewall_live_listing() {
   done
 }
 
-# A rollback is pending while its transient service runs: it waits, or it rolls
-# back right now. See remote_alpha_host_firewall_apply.
+# The state of the transient service that rolls back; see
+# remote_alpha_host_firewall_apply. "inactive" when there is none, nothing when
+# systemd does not answer, as while it re-executes itself.
+remote_alpha_host_firewall_rollback_state() {
+  systemctl show -p ActiveState --value "${remote_alpha_host_firewall_rollback_unit}.service" 2>/dev/null || true
+}
+
+# A rollback is pending while its service runs: it waits, or it rolls back right
+# now.
 remote_alpha_host_firewall_rollback_pending() {
-  [[ "$(systemctl show -p ActiveState --value "${remote_alpha_host_firewall_rollback_unit}.service" 2>/dev/null)" == "active" ]]
+  [[ "$(remote_alpha_host_firewall_rollback_state)" == "active" ]]
 }
 
 # --apply writes this marker before it arms the timer; --confirm, rollback.sh
@@ -506,10 +513,14 @@ remote_alpha_host_firewall_sshd_other_matches() {
   done
 }
 
+# Fails also when systemd does not say whether sshd runs, as while it re-executes
+# itself: sshd may then go on with the configuration that it has read.
 remote_alpha_host_firewall_sshd_reload() {
-  if systemctl is-active --quiet "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" 2>/dev/null; then
-    systemctl reload "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}"
-  fi
+  local state
+  state=$(systemctl show -p ActiveState --value "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}") || return 1
+  case "${state}" in
+    active | reloading) systemctl reload "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" ;;
+  esac
 }
 
 # The sshd part of the checks: render the drop-in to SSHD_CANDIDATE and
@@ -662,14 +673,17 @@ remote_alpha_host_firewall_plan() {
 # Write RUN_DIR/rollback.sh: it restores the rules loaded before --apply
 # and the sshd drop-in as it was before --apply, then reloads sshd. Tool
 # paths are resolved now, so the transient service does not depend on its
-# PATH.
+# PATH. systemctl fails while systemd re-executes itself, and without the reload
+# sshd goes on with the unconfirmed drop-in. So the script asks again, ten times
+# in all.
 remote_alpha_host_firewall_write_rollback_script() {
   local run_dir=$1
-  local nft_path systemctl_path cp_path rm_path drop_in service
+  local nft_path systemctl_path cp_path rm_path sleep_path drop_in service
   nft_path=$(command -v nft)
   systemctl_path=$(command -v systemctl)
   cp_path=$(command -v cp)
   rm_path=$(command -v rm)
+  sleep_path=$(command -v sleep)
   drop_in="${REMOTE_ALPHA_HOST_FIREWALL_SSHD_DROP_IN}"
   service="${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}"
   {
@@ -681,7 +695,10 @@ remote_alpha_host_firewall_write_rollback_script() {
     else
       printf "'%s' -f '%s'\n" "${rm_path}" "${drop_in}"
     fi
-    printf "if '%s' is-active --quiet '%s'; then '%s' reload '%s'; fi\n" "${systemctl_path}" "${service}" "${systemctl_path}" "${service}"
+    printf 'tries=1\n'
+    printf "until state=\$('%s' show -p ActiveState --value '%s') && case \"\$state\" in active | reloading) '%s' reload '%s' ;; esac; do\n" \
+      "${systemctl_path}" "${service}" "${systemctl_path}" "${service}"
+    printf "  [ \"\$tries\" -lt 10 ] || break\n  tries=\$((tries + 1)); '%s' 1\ndone\n" "${sleep_path}"
     printf "'%s' -f '%s'\n" "${rm_path}" "$(remote_alpha_host_firewall_unconfirmed_marker)"
   } >"${run_dir}/rollback.sh"
   chmod 0700 "${run_dir}/rollback.sh"
@@ -857,7 +874,7 @@ remote_alpha_host_firewall_confirm() {
   # Stop the timer first, so it cannot fire half way through the install.
   # From here on a failure restores the previous rules itself.
   systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
-  if remote_alpha_host_firewall_rollback_pending; then
+  if [[ "$(remote_alpha_host_firewall_rollback_state)" != "inactive" ]]; then
     rm -rf "${work}"
     remote_alpha_host_firewall_die "could not stop the rollback timer; it will restore the previous rules. Nothing was installed"
     return 1
