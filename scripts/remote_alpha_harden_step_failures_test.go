@@ -19,10 +19,21 @@ import (
 // what the tool did with the list below.
 
 // hardeningToolSteps holds, in order, every command in the functions named in
-// hardeningToolFunctions, and what main then does with systemd. DIR is the
-// folder of the test's host.
+// hardeningToolFunctions, and what main does with systemd. After the restart
+// the tool only reads. DIR is the folder of the test's host.
 var hardeningToolSteps = map[string][]string{
 	"ags": {
+		"verify_runtime_paths: read runtime.json binary_path",
+		"verify_runtime_paths: read runtime.json config_path",
+		"verify_runtime_paths: read runtime.json tls.cert_file",
+		"verify_runtime_paths: read runtime.json tls.key_file",
+		"verify_runtime_paths: read runtime.json tls.client_ca_file",
+		"verify_runtime_paths: read runtime.json artifact_registry.client_cert_file",
+		"verify_runtime_paths: read runtime.json artifact_registry.client_key_file",
+		"verify_runtime_paths: read runtime.json artifact_registry.root_ca_file",
+		"verify_runtime_paths: read health-env.json ca_cert",
+		"verify_runtime_paths: read health-env.json operator_cert",
+		"verify_runtime_paths: read health-env.json operator_key",
 		"apply_permissions: read config_path",
 		"apply_permissions: read tls.cert_file",
 		"apply_permissions: read tls.key_file",
@@ -48,13 +59,26 @@ var hardeningToolSteps = map[string][]string{
 		"apply_permissions: chown root:ags DIR/tls/ars-ca.pem",
 		"apply_permissions: chmod 0640 DIR/tls/ars-ca.pem",
 		"write_dropin: mkdir -p DIR/ags.service.d",
+		"dropin_content: cat",
 		"write_dropin: cat",
 		"write_dropin: chmod 0644 DIR/ags.service.d/10-account.conf",
 		"main: systemctl daemon-reload",
 		"main: systemctl enable ags.service",
 		"main: systemctl restart ags.service",
+		"dropin_content: cat",
 	},
 	"ars": {
+		"verify_runtime_paths: read source-runtime.json binary_path",
+		"verify_runtime_paths: read source-runtime.json config_path",
+		"verify_runtime_paths: read source-runtime.json tls.cert_file",
+		"verify_runtime_paths: read source-runtime.json tls.key_file",
+		"verify_runtime_paths: read source-runtime.json tls.client_ca_file",
+		"verify_runtime_paths: read source-runtime.json storage.root_dir",
+		"verify_runtime_paths: read source-runtime.json storage.index_file",
+		"verify_runtime_paths: read ags-runtime.json config_path",
+		"verify_runtime_paths: read health-env.json ca_cert",
+		"verify_runtime_paths: read health-env.json operator_cert",
+		"verify_runtime_paths: read health-env.json operator_key",
 		"prepare_tls_material: read tls.cert_file",
 		"prepare_tls_material: read tls.key_file",
 		"prepare_tls_material: read tls.client_ca_file",
@@ -73,13 +97,25 @@ var hardeningToolSteps = map[string][]string{
 		"apply_state_permissions: getent group ars",
 		"apply_state_permissions: python3 state",
 		"write_dropin: mkdir -p DIR/ars.service.d",
+		"dropin_content: cat",
 		"write_dropin: cat",
 		"write_dropin: chmod 0644 DIR/ars.service.d/10-account.conf",
 		"main: systemctl daemon-reload",
 		"main: systemctl enable ars.service",
 		"main: systemctl restart ars.service",
+		"dropin_content: cat",
 	},
 	"egs": {
+		"verify_runtime_paths: read source-runtime.json binary_path",
+		"verify_runtime_paths: read source-runtime.json config_path",
+		"verify_runtime_paths: read source-runtime.json tls.cert_file",
+		"verify_runtime_paths: read source-runtime.json tls.key_file",
+		"verify_runtime_paths: read source-runtime.json tls.client_ca_file",
+		"verify_runtime_paths: read ags-runtime.json config_path",
+		"verify_runtime_paths: read es-runtime.json config_path",
+		"verify_runtime_paths: read health-env.json ca_cert",
+		"verify_runtime_paths: read health-env.json operator_cert",
+		"verify_runtime_paths: read health-env.json operator_key",
 		"ensure_user: mktemp",
 		"prepare_tls_material: read tls.cert_file",
 		"prepare_tls_material: read tls.key_file",
@@ -93,13 +129,29 @@ var hardeningToolSteps = map[string][]string{
 		"rewrite_config: python3 egs.json",
 		"rewrite_config: write DIR/egs.json",
 		"write_dropin: mkdir -p DIR/egs.service.d",
+		"dropin_content: cat",
 		"write_dropin: cat",
 		"write_dropin: chmod 0644 DIR/egs.service.d/10-account.conf",
 		"main: systemctl daemon-reload",
 		"main: systemctl enable egs.service",
 		"main: systemctl restart egs.service",
+		"dropin_content: cat",
 	},
 	"es": {
+		"verify_runtime_paths: read source-runtime.json binary_path",
+		"verify_runtime_paths: read source-runtime.json config_path",
+		"verify_runtime_paths: read source-runtime.json tls.cert_file",
+		"verify_runtime_paths: read source-runtime.json tls.key_file",
+		"verify_runtime_paths: read source-runtime.json tls.client_ca_file",
+		"verify_runtime_paths: read source-runtime.json artifact_registry.client_cert_file",
+		"verify_runtime_paths: read source-runtime.json artifact_registry.client_key_file",
+		"verify_runtime_paths: read source-runtime.json artifact_registry.root_ca_file",
+		"verify_runtime_paths: read source-runtime.json execution_governance.client_cert_file",
+		"verify_runtime_paths: read source-runtime.json execution_governance.client_key_file",
+		"verify_runtime_paths: read source-runtime.json execution_governance.root_ca_file",
+		"verify_runtime_paths: read health-env.json ca_cert",
+		"verify_runtime_paths: read health-env.json operator_cert",
+		"verify_runtime_paths: read health-env.json operator_key",
 		"create_backup_snapshot: read the time",
 		"create_backup_snapshot: python3 backup-root",
 		"create_backup_snapshot: copy es.json",
@@ -136,10 +188,10 @@ var hardeningToolSteps = map[string][]string{
 // hardeningToolFunctions are the functions whose commands the tests watch.
 // main is watched for systemctl only.
 var hardeningToolFunctions = map[string][]string{
-	"ags": {"apply_permissions", "write_dropin"},
-	"ars": {"prepare_tls_material", "rewrite_config", "apply_state_permissions", "write_dropin"},
-	"egs": {"ensure_user", "prepare_tls_material", "rewrite_config", "write_dropin"},
-	"es":  {"create_backup_snapshot", "ensure_user", "prepare_tls_material", "rewrite_config"},
+	"ags": {"verify_runtime_paths", "apply_permissions", "dropin_content", "write_dropin"},
+	"ars": {"verify_runtime_paths", "prepare_tls_material", "rewrite_config", "apply_state_permissions", "dropin_content", "write_dropin"},
+	"egs": {"verify_runtime_paths", "ensure_user", "prepare_tls_material", "rewrite_config", "dropin_content", "write_dropin"},
+	"es":  {"verify_runtime_paths", "create_backup_snapshot", "ensure_user", "prepare_tls_material", "rewrite_config"},
 }
 
 // hardeningToolStandIns are shell functions, so that they see which function
@@ -170,6 +222,10 @@ python3() {
     *_render_rewritten_config) caller="${FUNCNAME[2]}" ;;
     remote_alpha_write_service_file) caller="${FUNCNAME[2]}"; step="write $3" ;;
   esac
+  # This one reads the settings of more than one service.
+  if [[ "${caller}" == *_verify_runtime_paths ]]; then
+    step="read ${3##*/} $4"
+  fi
   # ensure_user takes a failed read for an account that is not narrow enough.
   if [[ "${caller}" != *_ensure_user ]]; then
     hardening_test_step "${caller}" "${step}" || return 1
@@ -238,6 +294,7 @@ systemctl() {
   # What the restart changes about the service, as a sed program.
   if [[ "$1 ${2:-}" == "show ${REMOTE_ALPHA_SERVICE_NAME}.service" ]]; then
     command systemctl "$@" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
+    [[ -z "${HARDENING_TEST_UNIT_UNREADABLE:-}" ]]
     return
   fi
   command systemctl "$@"
@@ -445,7 +502,7 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 			host.files = append(host.files, hardeningToolFile{"tls_files", filepath.Join(tlsDir, name), group, "0640"})
 		}
 		// The summary of an earlier run.
-		write(`{"result": {"status": "pass", "ok": true}}`, 0o644, "summary.json")
+		write(`{"schema_version": "execution-substrate.remote-alpha.es-config-tls-prep-summary.v1", "result": {"status": "pass", "ok": true}}`, 0o644, "summary.json")
 		setupFakeESConfigTLSPrepCommands(t, bin, unit, config, binary, agsBinary, agsConfig, at("fake-ars"), at("ars.json"), at("fake-egs"), at("egs.json"), "es", "ds adm", nil)
 		// This one only writes down that it was called.
 		if err := os.Remove(filepath.Join(bin, "chmod")); err != nil {
@@ -486,6 +543,7 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 		"HARDENING_TEST_STEPS="+host.steps,
 		"HARDENING_TEST_OWNERS="+owners,
 		"REMOTE_ALPHA_TEST_BACKUP_ROOT="+at("backup-root"),
+		"TMPDIR="+t.TempDir(),
 	)
 	return host
 }
@@ -514,6 +572,12 @@ func (host *hardeningToolHost) stepsDone(t *testing.T) []string {
 	}
 	done := strings.ReplaceAll(string(recorded), host.dir, "DIR")
 	return strings.Split(strings.TrimSuffix(done, "\n"), "\n")
+}
+
+// dropInNotWritten is what the tool says after a failed write of the drop-in,
+// which leaves an incomplete file behind.
+func (host *hardeningToolHost) dropInNotWritten() string {
+	return fmt.Sprintf("cannot write %[1]s; %[2]s.service was not restarted, but the file may be incomplete, and systemd may then start the service as root: remove the cause and run this tool again before the service or the host restarts\n", host.dropIn, host.service)
 }
 
 // requireStopped checks that the tool failed, did nothing after the given
@@ -651,6 +715,20 @@ func (host *hardeningToolHost) requireOwnershipCheck(t *testing.T, files []harde
 	}
 }
 
+// requireAccount checks which account the summary gives the service.
+func (host *hardeningToolHost) requireAccount(t *testing.T, user, group string) {
+	t.Helper()
+	summary := readJSONFile(t, host.summary)
+	for name, got := range map[string]map[string]any{
+		"service":                 nestedMap(t, summary, "service"),
+		"ownership_model.account": nestedMap(t, nestedMap(t, summary, "ownership_model"), "account"),
+	} {
+		if got["user"] != user || got["group"] != group {
+			t.Errorf("%s has the account %v:%v, want %s:%s", name, got["user"], got["group"], user, group)
+		}
+	}
+}
+
 // forEachHardeningTool runs a test once for each of the four tools.
 func forEachHardeningTool(t *testing.T, test func(t *testing.T, service string)) {
 	t.Helper()
@@ -678,6 +756,13 @@ func TestRemoteAlphaHardeningToolStepsAndSummary(t *testing.T) {
 		}
 		host.requireOwnershipCheck(t, host.files)
 		host.requireResult(t, true)
+		if service == "es" {
+			return
+		}
+		host.requireAccount(t, service, service)
+		if got := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), "systemd_dropin"); got["status"] != "pass" {
+			t.Errorf("validation.systemd_dropin is %v, want a pass", got)
+		}
 	})
 }
 
@@ -687,7 +772,7 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 		for index, step := range hardeningToolSteps[service] {
 			function, command, _ := strings.Cut(step, ": ")
 			if function == "main" && command != "systemctl daemon-reload" {
-				continue
+				break
 			}
 			t.Run(step, func(t *testing.T) {
 				t.Parallel()
@@ -702,6 +787,9 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 				if function == "apply_permissions" {
 					want = append(want, "cannot set the owner and mode of every AGS config and TLS file; ags.service was not restarted")
 				}
+				if function == "write_dropin" || function == "dropin_content" {
+					want = append(want, host.dropInNotWritten())
+				}
 				assertContainsAll(t, "output", output, want...)
 				// The account is not at fault when there is no room to check it.
 				if step == "ensure_user: mktemp" && strings.Contains(output, "not acceptably narrow") {
@@ -709,6 +797,21 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("a TLS file is missing", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			missing := filepath.Join(host.dir, "tls", service+"-server-cert.pem")
+			if err := os.Remove(missing); err != nil {
+				t.Fatal(err)
+			}
+			output, err := host.run(t)
+			reads := slices.IndexFunc(hardeningToolSteps[service], func(step string) bool {
+				return !strings.HasPrefix(step, "verify_runtime_paths: ")
+			})
+			host.requireStopped(t, output, err, hardeningToolSteps[service][:reads])
+			assertContainsAll(t, "output", output, "tls.cert_file", missing)
+		})
 
 		if service == "es" {
 			return
@@ -720,10 +823,9 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 				t.Fatal(err)
 			}
 			output, err := host.run(t)
-			mkdir := slices.IndexFunc(hardeningToolSteps[service], func(step string) bool {
-				return strings.HasPrefix(step, "write_dropin: mkdir")
-			})
-			host.requireStopped(t, output, err, hardeningToolSteps[service][:mkdir+1])
+			before := slices.Index(hardeningToolSteps[service], "write_dropin: cat")
+			host.requireStopped(t, output, err, hardeningToolSteps[service][:before])
+			assertContainsAll(t, "output", output, host.dropInNotWritten())
 		})
 	})
 }
@@ -778,23 +880,44 @@ func TestRemoteAlphaHardeningSummaryShowsWhatTheFilesHave(t *testing.T) {
 		if service == "es" {
 			return
 		}
-		t.Run("the drop-in has other settings", func(t *testing.T) {
-			t.Parallel()
-			host := newHardeningToolHost(t, service)
-			dropIn, umask := `[Service]\nUser=user1\nGroup=group2\n`, "<nil>"
-			if service != "ags" {
-				dropIn, umask = dropIn+`UMask=0033\n`, "0033"
-			}
-			output, err := host.run(t, fmt.Sprintf("HARDENING_TEST_AT_RESTART=printf '%s' >%q", dropIn, host.dropIn))
-			if err != nil {
-				t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
-			}
-			model := host.ownershipModel(t)
-			want := fmt.Sprintf("systemd_dropin %s user=user1 group=group2 umask=%s", host.dropIn, umask)
-			if got := model[len(model)-1]; got != want {
-				t.Errorf("the summary says %s, want %s", got, want)
-			}
-		})
+		whole, umask := fmt.Sprintf("[Service]\nUser=%[1]s\nGroup=%[1]s\n", service), ""
+		if service != "ags" {
+			whole, umask = whole+"UMask=0027\n", "0027"
+		}
+		for _, dropIn := range []struct{ name, content, user, group, umask string }{
+			{"gives the service to root", "[Service]\nUser=root\nGroup=wheel\nUMask=0000\n", "root", "wheel", "0000"},
+			{"has one more line", whole + "ExecStartPre=/bin/true\n", service, service, umask},
+			{"is not UTF-8", "[Service]\nUser=\xff\n", "\ufffd", "", ""},
+			{"is gone", "", "", "", ""},
+		} {
+			t.Run("the drop-in "+dropIn.name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				changed := filepath.Join(host.dir, "changed.conf")
+				if err := os.WriteFile(changed, []byte(dropIn.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				atRestart := fmt.Sprintf("mv %q %q", changed, host.dropIn)
+				if dropIn.name == "is gone" {
+					atRestart = fmt.Sprintf("rm %q", host.dropIn)
+				}
+				output, err := host.run(t, "HARDENING_TEST_AT_RESTART="+atRestart)
+				host.requireFailedChecks(t, output, err)
+				assertContainsAll(t, "output", output, host.dropIn+" is not as this tool wrote it, and systemd uses it at the next start of "+service+".service; find out what changed it and run this tool again\n")
+				want := map[string]any{"path": host.dropIn, "user": dropIn.user, "group": dropIn.group, "umask": dropIn.umask}
+				if service == "ags" {
+					delete(want, "umask")
+				}
+				summary := readJSONFile(t, host.summary)
+				if got := nestedMap(t, nestedMap(t, summary, "ownership_model"), "systemd_dropin"); !maps.Equal(got, want) {
+					t.Errorf("ownership_model.systemd_dropin is %v, want %v", got, want)
+				}
+				want["umask"], want["status"] = dropIn.umask, "fail"
+				if got := nestedMap(t, nestedMap(t, summary, "validation"), "systemd_dropin"); !maps.Equal(got, want) {
+					t.Errorf("validation.systemd_dropin is %v, want %v", got, want)
+				}
+			})
+		}
 	})
 }
 
@@ -875,21 +998,54 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 		}
 		check("the service is not active", "es.service is not active",
 			"HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^ActiveState=.*/ActiveState=failed/'")
-		for _, field := range []string{"User", "Group"} {
-			check("the service has another "+strings.ToLower(field), "es.service does not resolve to root(default) after its restart",
-				fmt.Sprintf("HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^%[1]s=.*/%[1]s=other/'", field))
-		}
-		for check, address := range hardeningToolHealthChecks[service] {
-			t.Run("the health check fails/"+check, func(t *testing.T) {
+		for _, account := range []struct {
+			name, change, unreadable string
+			// user and group are what the summary shows, and says is what the tool
+			// prints. The ES preparation names a blocker instead.
+			user, group, says string
+		}{
+			{"the service has another user", "s/^User=.*/User=other/", "", "other", service, "systemd gives %[1]s.service the account other:%[1]s instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
+			{"the service has another group", "s/^Group=.*/Group=other/", "", service, "other", "systemd gives %[1]s.service the account %[1]s:other instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
+			{"the service runs as root", "s/^User=.*/User=/; s/^Group=.*/Group=/", "", "root(default)", "root(default)", "systemd gives %[1]s.service the account root(default):root(default) instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
+			{"the service cannot be read", "", "yes", "", "", "cannot read from systemd which account %s.service has\n"},
+			{"the service's account is not shown", "/^User=/d; /^Group=/d", "", "", "", "cannot read from systemd which account %s.service has\n"},
+		} {
+			// That is how ES runs here.
+			if service == "es" && account.user == "root(default)" {
+				continue
+			}
+			t.Run(account.name, func(t *testing.T) {
 				t.Parallel()
 				host := newHardeningToolHost(t, service)
-				output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+address, `HARDENING_TEST_ANSWER={"status": "degraded", "ready": false}\n200`)
+				output, err := host.run(t, fmt.Sprintf("HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='%s'; HARDENING_TEST_UNIT_UNREADABLE=%s", account.change, account.unreadable))
+				if service == "es" {
+					blockers := []any{"es.service does not resolve to root(default) after its restart"}
+					if account.unreadable != "" {
+						blockers = append([]any{"es.service is not active"}, blockers...)
+					}
+					host.requireFailedChecks(t, output, err, blockers...)
+					return
+				}
+				host.requireFailedChecks(t, output, err)
+				host.requireAccount(t, account.user, account.group)
+				assertContainsAll(t, "output", output, fmt.Sprintf(account.says, service))
+			})
+		}
+		healthCheckFails := func(name, check, answer string) {
+			t.Run(name+"/"+check, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+hardeningToolHealthChecks[service][check], "HARDENING_TEST_ANSWER="+answer+`\n200`)
 				host.requireFailedChecks(t, output, err, "current ES /health probe did not pass")
 				if got := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), check); got["status"] != "fail" {
 					t.Errorf("validation.%s is %v, want a failure", check, got)
 				}
 			})
 		}
+		for check := range hardeningToolHealthChecks[service] {
+			healthCheckFails("the health check fails", check, `{"status": "degraded", "ready": false}`)
+		}
+		healthCheckFails("the health answer is very deep JSON", hardeningToolDependencyCheck(service), strings.Repeat("[", 100_000))
 		for _, probe := range hardeningToolProbes[service] {
 			t.Run("the answer is not JSON/"+probe.check, func(t *testing.T) {
 				t.Parallel()
@@ -923,6 +1079,19 @@ var hardeningToolHealthChecks = map[string]map[string]string{
 	"es":  {"local_es_health": ":8445/health"},
 }
 
+// hardeningToolDependencyCheck names a health check of the tool that also
+// records what the service says about the artifact registry. One program does all
+// health checks of a tool.
+func hardeningToolDependencyCheck(service string) string {
+	switch service {
+	case "ags":
+		return "local_health"
+	case "es":
+		return "local_es_health"
+	}
+	return "local_ags_health"
+}
+
 // hardeningToolProbes are the probes whose answer has to be a JSON object, by
 // their name in the summary's validation. The health probes have
 // healthProbeStatusCases.
@@ -948,6 +1117,7 @@ func TestRemoteAlphaHardeningProbesRecordAnswersOfAnyForm(t *testing.T) {
 		{"not UTF-8", `{"service": "\0377"}`, notAnObject},
 		{"null", "null", notAnObject},
 		{"a list", `[{"published": true}]`, notAnObject},
+		{"a very deep list", strings.Repeat("[", 100_000), notAnObject},
 		{"an empty object", "{}", ""},
 		{"governed_execution is text", `{"schema_version": "execution-substrate.producer-contract/v1", "service": "execution", "governed_execution": "on"}`, ""},
 		{"governed_execution is a list", `{"schema_version": "execution-substrate.producer-contract/v1", "service": "execution", "governed_execution": ["on"]}`, ""},
@@ -983,6 +1153,92 @@ func TestRemoteAlphaHardeningProbesRecordAnswersOfAnyForm(t *testing.T) {
 	}
 }
 
+// The summary has to stay readable whatever a service answers, so it takes text
+// from an answer and nothing else: NaN is not JSON, and a deep list can end the
+// program that writes the summary.
+func TestRemoteAlphaHardeningSummaryTakesOnlyTextFromAnAnswer(t *testing.T) {
+	t.Parallel()
+	deep := strings.Repeat("[", 900) + strings.Repeat("]", 900)
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		check := func(name, address, answer string, want map[string]any, blockers ...any) {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+address, "HARDENING_TEST_ANSWER="+answer)
+				if want["status"] == "fail" {
+					host.requireFailedChecks(t, output, err, blockers...)
+				} else if err != nil {
+					t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
+				}
+				got := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), name)
+				delete(got, "url")
+				if !maps.Equal(got, want) {
+					t.Errorf("validation.%s is %v, want %v", name, got, want)
+				}
+			})
+		}
+		health := hardeningToolDependencyCheck(service)
+		check(health, hardeningToolHealthChecks[service][health],
+			`{"status": "healthy", "ready": true, "service": NaN, "additional_properties": {"dependencies": {"artifact_registry": `+deep+`}}}\n200`,
+			map[string]any{"status": "pass", "ready": true, "service": "", "dependency_artifact_registry": ""})
+		for _, probe := range hardeningToolProbes[service] {
+			if probe.function == "publish_probe_meta" {
+				check(probe.check, probe.address, `{"published": true, "artifact_digest": `+deep+`}`,
+					map[string]any{"status": "pass", "published": true, "artifact_digest": ""})
+				continue
+			}
+			check(probe.check, probe.address, `{"schema_version": NaN, "service": `+deep+`, "governed_execution": {"contract": -Infinity, "enabled": 1e999}}`,
+				map[string]any{"status": "fail", "schema_version": "", "service": "", "governed_execution_contract": "", "governed_execution_enabled": false},
+				"current ES producer-contract probe did not pass")
+		}
+	})
+}
+
+// A stopped tool can run again once the cause is gone, whatever it had done.
+func TestRemoteAlphaHardeningToolRunsAgainAfterAStop(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		host := newHardeningToolHost(t, service)
+		// The first command after the tool's last change.
+		failing := "main: systemctl daemon-reload"
+		if service == "es" {
+			failing = "main: systemctl restart es.service"
+		}
+		if output, err := host.run(t, "HARDENING_TEST_FAIL="+failing); err == nil {
+			t.Fatalf("the first run did not fail and printed:\n%s", output)
+		}
+		if err := os.Remove(host.steps); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := host.run(t); err != nil {
+			t.Fatalf("the second run ended with %v and printed:\n%s", err, output)
+		}
+		if done := host.stepsDone(t); len(done) != len(hardeningToolSteps[service]) {
+			t.Errorf("the second run did:\n%s\nwant all of its steps", strings.Join(done, "\n"))
+		}
+		if got, want := host.ownershipModel(t), host.wantOwnershipModel(host.files); !slices.Equal(got, want) {
+			t.Errorf("the summary says:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		host.requireResult(t, true)
+	})
+}
+
+// The exit status belongs to the verdict in the summary, so a temporary folder
+// that stays behind is a warning.
+func TestRemoteAlphaHardeningExitStatusIsNotTheCleanups(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		host := newHardeningToolHost(t, service)
+		host.body = "rm() { return 1; }\n" + host.body
+		output, err := host.run(t)
+		if err != nil {
+			t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
+		}
+		host.requireResult(t, true)
+		assertContainsAll(t, "output", output, "cannot remove the temporary folder /", ", remove it by hand\n")
+	})
+}
+
 // Check-only changes nothing, so it leaves the summary of an earlier run alone,
 // and its report shows the files as they are.
 func TestRemoteAlphaESConfigTLSPrepCheckOnlyShowsWhatTheFilesHave(t *testing.T) {
@@ -1012,16 +1268,126 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyShowsWhatTheFilesHave(t *testing.T) 
 	}
 }
 
-func TestRemoteAlphaESConfigTLSPrepStopsWhenAnEarlierSummaryStays(t *testing.T) {
+// The ES preparation removes the summary of an earlier run before it has a
+// backup of anything, so it must not take another file for one.
+func TestRemoteAlphaESConfigTLSPrepRemovesOnlyItsOwnSummary(t *testing.T) {
+	t.Parallel()
+	for _, file := range []struct{ name, content string }{
+		{"another tool's summary", `{"schema_version": "execution-substrate.remote-alpha.ags-service-hardening-summary.v1"}`},
+		{"JSON without a schema", `{"result": {"status": "pass", "ok": true}}`},
+		{"a schema that is not text", `{"schema_version": 1}`},
+		{"a list", `["execution-substrate.remote-alpha.es-config-tls-prep-summary.v1"]`},
+		{"very deep JSON", strings.Repeat("[", 100_000)},
+		{"text", "execution-substrate.remote-alpha.es-config-tls-prep-summary.v1\n"},
+		{"an empty file", ""},
+		{"the config of ES", ""},
+		{"a link to a summary", ""},
+		{"a folder", ""},
+	} {
+		t.Run(file.name, func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, "es")
+			kept, config := host.summary, filepath.Join(host.dir, "es.json")
+			var err error
+			switch file.name {
+			case "the config of ES":
+				kept = config
+			case "a link to a summary":
+				kept = filepath.Join(host.dir, "elsewhere.json")
+				err = errors.Join(os.Rename(host.summary, kept), os.Symlink(kept, host.summary))
+			case "a folder":
+				kept = filepath.Join(host.summary, "file")
+				err = errors.Join(os.Remove(host.summary), os.Mkdir(host.summary, 0o755), os.WriteFile(kept, nil, 0o600))
+			default:
+				err = os.WriteFile(kept, []byte(file.content), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept == config {
+				host.summary = config
+			}
+			before := mustRead(t, kept)
+			output, err := host.run(t, "REMOTE_ALPHA_SUMMARY_PATH="+host.summary)
+			if steps := host.stepsDone(t); err == nil || len(steps) != 0 {
+				t.Errorf("the tool ended with %v and did %q, want it to fail before its first step", err, steps)
+			}
+			if want := host.summary + " is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away\n"; output != want {
+				t.Errorf("the tool printed:\n%swant:\n%s", output, want)
+			}
+			if _, err := os.Lstat(host.summary); err != nil {
+				t.Error(err)
+			}
+			if after := mustRead(t, kept); after != before {
+				t.Errorf("the tool changed the file to:\n%s", after)
+			}
+		})
+	}
+}
+
+// A summary that is cut off would not be one that the next run may remove.
+func TestRemoteAlphaESConfigTLSPrepLeavesNoPartOfASummary(t *testing.T) {
 	t.Parallel()
 	host := newHardeningToolHost(t, "es")
-	if err := errors.Join(os.Remove(host.summary), os.Mkdir(host.summary, 0o755)); err != nil {
+	// Room for each file of the run but the summary, which is the longest.
+	output, err := host.run(t, "HARDENING_TEST_AT_RESTART=ulimit -f 8")
+	if err == nil || !strings.Contains(output, "File too large") {
+		t.Errorf("the tool ended with %v, want a write that fails; output:\n%s", err, output)
+	}
+	left, err := filepath.Glob(filepath.Join(host.dir, "*summary.json*"))
+	hidden, hiddenErr := filepath.Glob(filepath.Join(host.dir, ".summary.json*"))
+	if err := errors.Join(err, hiddenErr); err != nil {
 		t.Fatal(err)
 	}
-	output, err := host.run(t)
-	if steps := host.stepsDone(t); err == nil || len(steps) != 0 {
-		t.Errorf("the tool ended with %v and did %q, want it to fail before its first step; output:\n%s", err, steps, output)
+	if left = append(left, hidden...); len(left) != 0 {
+		t.Errorf("the tool left %q", left)
 	}
+}
+
+// The backup and the plan record how ES ran before the change, so the tool
+// stops when it cannot read that.
+func TestRemoteAlphaESConfigTLSPrepStopsWhenItCannotReadTheService(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"", " --check-only"} {
+		for name, env := range map[string]string{
+			"systemctl fails":        "HARDENING_TEST_UNIT_UNREADABLE=yes",
+			"systemctl has no state": "HARDENING_TEST_UNIT_CHANGE=/^ActiveState=/d",
+		} {
+			t.Run(name+mode, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, "es")
+				if err := os.Remove(host.summary); err != nil {
+					t.Fatal(err)
+				}
+				host.body = strings.TrimSuffix(host.body, "\n") + mode + "\n"
+				output, err := host.run(t, env)
+				first := slices.Index(hardeningToolSteps["es"], "create_backup_snapshot: read the time")
+				host.requireStopped(t, output, err, hardeningToolSteps["es"][:first])
+				if want := "cannot read the state of es.service from systemd; ES was not changed\n"; output != want {
+					t.Errorf("the tool printed:\n%swant:\n%s", output, want)
+				}
+			})
+		}
+	}
+}
+
+// The exit status follows result.ok, so a summary that cannot be read back is
+// not a pass.
+func TestRemoteAlphaESConfigTLSPrepFailsWhenItCannotReadItsSummary(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	main := host.prefix + "main\n"
+	host.body = strings.TrimSuffix(host.body, main) + `
+eval "original_$(declare -f remote_alpha_es_config_tls_prep_json_field)"
+remote_alpha_es_config_tls_prep_json_field() {
+  [[ "$1" != "${REMOTE_ALPHA_SUMMARY_PATH}" ]] && original_remote_alpha_es_config_tls_prep_json_field "$@"
+}
+` + main
+	output, err := host.run(t)
+	if err == nil {
+		t.Errorf("the tool passed; output:\n%s", output)
+	}
+	host.requireResult(t, true)
 }
 
 // A new config that changes more than the TLS paths is a failure of its own.
@@ -1051,6 +1417,10 @@ func TestRemoteAlphaHardeningProgramCopiesMatch(t *testing.T) {
 	}{
 		{"ownership", "actual_owner == expected_owner and actual_mode == expected_mode",
 			map[string]string{"ags": "ownership_meta", "ars": "state_ownership_meta", "egs": "ownership_meta"}},
+		{"drop-in", `settings.get("UMask", "")`,
+			map[string]string{"ags": "dropin_meta", "ars": "dropin_meta", "egs": "dropin_meta"}},
+		{"service", `value or "root(default)"`,
+			map[string]string{"ags": "service_meta", "ars": "service_meta", "egs": "service_meta"}},
 		{"publish probe", `payload.get("published") is True`,
 			map[string]string{"ags": "publish_probe_meta", "ars": "publish_probe_meta", "egs": "publish_probe_meta"}},
 		{"contract probe", `governed.get("enabled") is not True`,
@@ -1063,7 +1433,9 @@ func TestRemoteAlphaHardeningProgramCopiesMatch(t *testing.T) {
 				tool = "prepare_es_config_tls"
 			}
 			script := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_"+tool+".sh"))
-			body := docSection(t, script, "\n"+hardeningToolPrefix(service)+program.functions[service]+"() {\n", "\n}\n")
+			// The function ends before the next line that begins with the prefix.
+			_, body, _ := strings.Cut(script, "\n"+hardeningToolPrefix(service)+program.functions[service]+"() {\n")
+			body, _, _ = strings.Cut(body, "\n"+hardeningToolPrefix(service))
 			var source string
 			for _, part := range strings.Split(body, "<<'PY'")[1:] {
 				if part, _, _ = strings.Cut(part, "\nPY\n"); strings.Contains(part, program.holds) {

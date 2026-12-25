@@ -880,22 +880,22 @@ remote_alpha_egs_hardening_verify_runtime_paths() {
     "tls.cert_file" \
     "tls.key_file" \
     "tls.client_ca_file"; do
-    value="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
 
-  value="$(remote_alpha_egs_hardening_json_field "${ags_runtime_meta_path}" "config_path" 2>/dev/null || true)"
+  value="$(remote_alpha_egs_hardening_json_field "${ags_runtime_meta_path}" "config_path")" || return 1
   if [[ -n "${value}" ]]; then
     paths+=("ags.config_path:${value}")
   fi
-  value="$(remote_alpha_egs_hardening_json_field "${es_runtime_meta_path}" "config_path" 2>/dev/null || true)"
+  value="$(remote_alpha_egs_hardening_json_field "${es_runtime_meta_path}" "config_path")" || return 1
   if [[ -n "${value}" ]]; then
     paths+=("es.config_path:${value}")
   fi
 
   for field in "ca_cert" "operator_cert" "operator_key"; do
-    value="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
@@ -1020,16 +1020,52 @@ PY
   remote_alpha_write_service_file "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <<<"${rendered}" || return 1
 }
 
-remote_alpha_egs_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
-
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF || return 1
+remote_alpha_egs_hardening_dropin_content() {
+  cat <<EOF
 [Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}
 UMask=0027
 EOF
+}
+
+remote_alpha_egs_hardening_write_dropin() {
+  local content=""
+
+  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  content="$(remote_alpha_egs_hardening_dropin_content)" || return 1
+  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<<"${content}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
+}
+
+# The settings that the drop-in file has now. Only the file that write_dropin
+# wrote passes, whole and with nothing added. The AGS, ARS and EGS hardening
+# carry the same program; TestRemoteAlphaHardeningProgramCopiesMatch keeps the
+# three identical.
+remote_alpha_egs_hardening_dropin_meta() {
+  python3 -I - "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "$(remote_alpha_egs_hardening_dropin_content)" <<'PY'
+import json
+import pathlib
+import sys
+
+path, written = sys.argv[1:]
+try:
+    content = pathlib.Path(path).read_bytes()
+except OSError:
+    content = b""
+settings = dict(
+    line.split("=", 1)
+    for line in content.decode("utf-8", errors="replace").splitlines()
+    if "=" in line
+)
+print(json.dumps({
+    "path": path,
+    "user": settings.get("User", ""),
+    "group": settings.get("Group", ""),
+    "umask": settings.get("UMask", ""),
+    "status": "pass" if content == f"{written}\n".encode() else "fail",
+}, sort_keys=True))
+PY
 }
 
 remote_alpha_egs_hardening_service_meta() {
@@ -1039,8 +1075,13 @@ remote_alpha_egs_hardening_service_meta() {
     unit_name="${unit_name}.service"
   fi
 
+  # A read that fails gives no account, so that it never looks like a service
+  # that runs as root by default.
+  local shown=""
+  shown="$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null)" || shown=""
+
   python3 -I - "${service_name}" \
-    "$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null || true)" \
+    "${shown}" \
     "$(remote_alpha_egs_hardening_systemctl_state is-enabled "${unit_name}")" <<'PY'
 import json
 import sys
@@ -1058,8 +1099,8 @@ values = {
     "active": False,
     "enabled": enabled,
     "sub_state": "",
-    "effective_user": "root(default)",
-    "effective_group": "root(default)",
+    "effective_user": "",
+    "effective_group": "",
 }
 
 for raw in show_output.splitlines():
@@ -1070,8 +1111,10 @@ for raw in show_output.splitlines():
     value = value.strip()
     if key == "User":
         values["user"] = value
+        values["effective_user"] = value or "root(default)"
     elif key == "Group":
         values["group"] = value
+        values["effective_group"] = value or "root(default)"
     elif key == "ExecStart":
         values["exec_start"] = value
     elif key == "FragmentPath":
@@ -1080,11 +1123,6 @@ for raw in show_output.splitlines():
         values["active"] = value == "active"
     elif key == "SubState":
         values["sub_state"] = value
-
-if values["user"]:
-    values["effective_user"] = values["user"]
-if values["group"]:
-    values["effective_group"] = values["group"]
 
 print(json.dumps(values, sort_keys=True))
 PY
@@ -1174,6 +1212,12 @@ import json
 import pathlib
 import sys
 
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
 raw = pathlib.Path(sys.argv[2]).read_bytes()
 body_bytes, _, code_bytes = raw.rpartition(b"\n")
 try:
@@ -1200,7 +1244,7 @@ except UnicodeDecodeError:
     raise SystemExit(1)
 try:
     payload = json.loads(body)
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 if not isinstance(payload, dict):
     payload = {}
@@ -1213,10 +1257,10 @@ result = {
     "status": "pass" if payload.get("ready") is True and payload.get("status") == "healthy" else "fail",
     "url": sys.argv[1],
     "ready": payload.get("ready") is True,
-    "service": payload.get("service", ""),
+    "service": text(payload.get("service")),
 }
 if dependency_field:
-    result[f"dependency_{dependency_field}"] = dependencies.get(dependency_field, "")
+    result[f"dependency_{dependency_field}"] = text(dependencies.get(dependency_field))
 print(json.dumps(result, sort_keys=True))
 PY
   return 0
@@ -1313,11 +1357,17 @@ import json
 import pathlib
 import sys
 
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
 # An answer of another form fails this check, and must not end the program: the
 # summary has to say what failed.
 try:
     payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 error = ""
 if not isinstance(payload, dict):
@@ -1329,7 +1379,7 @@ print(json.dumps({
     "status": status,
     "url": sys.argv[1],
     "published": published,
-    "artifact_digest": payload.get("artifact_digest", ""),
+    "artifact_digest": text(payload.get("artifact_digest")),
     **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
@@ -1386,11 +1436,17 @@ import json
 import pathlib
 import sys
 
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
 # An answer of another form fails this check, and must not end the program: the
 # summary has to say what failed.
 try:
     payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 status = "pass"
 error = ""
@@ -1411,10 +1467,10 @@ if governed.get("enabled") is not True:
 print(json.dumps({
     "status": status,
     "url": sys.argv[1],
-    "schema_version": payload.get("schema_version", ""),
-    "service": payload.get("service", ""),
-    "governed_execution_contract": governed.get("contract", ""),
-    "governed_execution_enabled": governed.get("enabled"),
+    "schema_version": text(payload.get("schema_version")),
+    "service": text(payload.get("service")),
+    "governed_execution_contract": text(governed.get("contract")),
+    "governed_execution_enabled": governed.get("enabled") is True,
     **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
@@ -1492,7 +1548,8 @@ remote_alpha_egs_hardening_write_summary() {
   local service_account_meta_path=${13}
   local ds_not_in_docker_group=${14}
   local passwordless_sudo_for_ds=${15}
-  local overall_ok=${16}
+  local dropin_meta_path=${16}
+  local overall_ok=${17}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1509,9 +1566,7 @@ remote_alpha_egs_hardening_write_summary() {
     "${service_account_meta_path}" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${REMOTE_ALPHA_SERVICE_USER}" \
-    "${REMOTE_ALPHA_SERVICE_GROUP}" \
-    "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
+    "${dropin_meta_path}" \
     "${remote_alpha_egs_hardening_summary_schema_version}" \
     "${overall_ok}" <<'PY'
 import ipaddress
@@ -1536,11 +1591,9 @@ ownership = json.loads(pathlib.Path(sys.argv[12]).read_text(encoding="utf-8"))
 service_account = json.loads(pathlib.Path(sys.argv[13]).read_text(encoding="utf-8"))
 ds_not_in_docker_group = sys.argv[14]
 passwordless_sudo_for_ds = sys.argv[15]
-service_user = sys.argv[16]
-service_group = sys.argv[17]
-dropin_path = sys.argv[18]
-schema_version = sys.argv[19]
-overall_ok = sys.argv[20] == "true"
+dropin = json.loads(pathlib.Path(sys.argv[16]).read_text(encoding="utf-8"))
+schema_version = sys.argv[17]
+overall_ok = sys.argv[18] == "true"
 
 
 def url_host(url: str) -> str:
@@ -1610,11 +1663,9 @@ config_file, tls_directory, *tls_files = [
     {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
     for item in ownership["items"]
 ]
-dropin = dict(
-    line.split("=", 1)
-    for line in pathlib.Path(dropin_path).read_text(encoding="utf-8").splitlines()
-    if "=" in line
-)
+# The account that systemd gives the service, which another unit file can set too.
+service_user = egs_meta["effective_user"]
+service_group = egs_meta["effective_group"]
 
 summary = {
     "schema_version": schema_version,
@@ -1665,10 +1716,10 @@ summary = {
             "paths": runtime["local_state_paths"],
         },
         "systemd_dropin": {
-            "path": dropin_path,
-            "user": dropin.get("User", ""),
-            "group": dropin.get("Group", ""),
-            "umask": dropin.get("UMask", ""),
+            "path": dropin["path"],
+            "user": dropin["user"],
+            "group": dropin["group"],
+            "umask": dropin["umask"],
         },
     },
     "validation": {
@@ -1679,6 +1730,7 @@ summary = {
         "local_es_contract_probe": es_contract,
         "service_account_narrowness": service_account,
         "ownership": ownership,
+        "systemd_dropin": dropin,
         "ags_service_posture": ags_meta,
         "ars_service_posture": ars_meta,
         "es_service_posture": es_meta,
@@ -1747,6 +1799,7 @@ remote_alpha_egs_hardening_main() {
   local tmpdir=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
+  local service_account=""
   local overall_ok=true
 
   remote_alpha_egs_hardening_require_pinned_slice_inputs || return 1
@@ -1774,7 +1827,8 @@ remote_alpha_egs_hardening_main() {
   remote_alpha_egs_hardening_require_command stat || return 1
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  # The exit status tells how the run went, not whether this cleanup worked.
+  trap "rm -rf -- '${tmpdir}' || echo 'cannot remove the temporary folder ${tmpdir}, remove it by hand' >&2" EXIT
 
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
   runtime_meta_path="${tmpdir}/runtime.json"
@@ -1857,7 +1911,10 @@ remote_alpha_egs_hardening_main() {
     return 1
   fi
 
-  remote_alpha_egs_hardening_write_dropin || return 1
+  if ! remote_alpha_egs_hardening_write_dropin; then
+    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted, but the file may be incomplete, and systemd may then start the service as root: remove the cause and run this tool again before the service or the host restarts" >&2
+    return 1
+  fi
 
   systemctl daemon-reload
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
@@ -1868,10 +1925,12 @@ remote_alpha_egs_hardening_main() {
   remote_alpha_egs_hardening_service_meta "ars" >"${ars_meta_path}"
   remote_alpha_egs_hardening_service_meta "es" >"${es_meta_path}"
 
-  if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_user" 2>/dev/null || true)" != "${REMOTE_ALPHA_SERVICE_USER}" ]]; then
+  service_account="$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_user"):$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_group")" || service_account=":"
+  if [[ "${service_account}" == ":" ]]; then
+    echo "cannot read from systemd which account ${REMOTE_ALPHA_SERVICE_NAME}.service has" >&2
     overall_ok=false
-  fi
-  if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "effective_group" 2>/dev/null || true)" != "${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
+  elif [[ "${service_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
+    echo "systemd gives ${REMOTE_ALPHA_SERVICE_NAME}.service the account ${service_account} instead of ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; find the file that says so with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     overall_ok=false
   fi
   if [[ "$(remote_alpha_egs_hardening_json_field "${egs_meta_path}" "active" 2>/dev/null || true)" != "true" ]]; then
@@ -1966,6 +2025,12 @@ remote_alpha_egs_hardening_main() {
     overall_ok=false
   fi
 
+  remote_alpha_egs_hardening_dropin_meta >"${tmpdir}/dropin.json"
+  if [[ "$(remote_alpha_egs_hardening_json_field "${tmpdir}/dropin.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    echo "${REMOTE_ALPHA_SERVICE_DROPIN_PATH} is not as this tool wrote it, and systemd uses it at the next start of ${REMOTE_ALPHA_SERVICE_NAME}.service; find out what changed it and run this tool again" >&2
+    overall_ok=false
+  fi
+
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   remote_alpha_egs_hardening_write_summary \
     "${REMOTE_ALPHA_SUMMARY_PATH}" \
@@ -1983,6 +2048,7 @@ remote_alpha_egs_hardening_main() {
     "${service_account_meta_path}" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
+    "${tmpdir}/dropin.json" \
     "${overall_ok}"
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
