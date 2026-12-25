@@ -182,7 +182,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_dropins | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_dropins | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -929,10 +929,12 @@ func TestRemoteAlphaServiceDropinFailureLeavesNoOlderSummary(t *testing.T) {
 		t.Run(helper.service, func(t *testing.T) {
 			h := newServiceDropinHost(t, helper)
 			summary := filepath.Join(filepath.Dir(h.folder), "summary.json")
-			if err := os.WriteFile(summary, []byte("{\"status\":\"pass\"}\n"), 0o644); err != nil {
+			if err := os.WriteFile(summary, []byte(`{"schema_version": "execution-substrate.remote-alpha.`+helper.service+`-service-hardening-summary.v0", "status": "pass"}`), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=daemon-reload"); err == nil {
+			output, err := h.main(t, "SERVICE_DROPIN_TEST_FAIL=daemon-reload")
+			h.requireSystemctl(t, "daemon-reload, -rw-r--r--\n"+helper.dropin)
+			if err == nil {
 				t.Fatalf("the helper went on without its drop-in:\n%s", output)
 			}
 			if _, err := os.Lstat(summary); !os.IsNotExist(err) {

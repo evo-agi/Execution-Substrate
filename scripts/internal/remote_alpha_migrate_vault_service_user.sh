@@ -71,6 +71,36 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Removes the summary of an earlier run, so that a run that stops early leaves
+# none behind. It takes a file for one by its schema_version, whose last part
+# may differ. Any other file stays, because --summary-path can name a config by
+# mistake.
+remote_alpha_remove_earlier_summary() {
+  python3 -I - "$1" "${2%.v*}.v" <<'REMOTE_ALPHA_EARLIER_SUMMARY_PY'
+import json
+import os
+import stat
+import sys
+
+path, schema = sys.argv[1:]
+try:
+    earlier = None
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        with open(path, "rb") as file:
+            earlier = json.load(file)
+except FileNotFoundError:
+    sys.exit()
+except (ValueError, RecursionError):
+    pass
+except OSError as exc:
+    sys.exit(f"cannot read {path}: {exc.strerror}; nothing was changed")
+version = earlier.get("schema_version") if isinstance(earlier, dict) else None
+if not isinstance(version, str) or not version.startswith(schema):
+    sys.exit(f"{path} is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away")
+os.unlink(path)
+REMOTE_ALPHA_EARLIER_SUMMARY_PY
+}
+
 remote_alpha_migrate_vault_service_user_defaults() {
   REMOTE_ALPHA_OPERATION_MODE="check_only"
   REMOTE_ALPHA_SERVICE_NAME="${REMOTE_ALPHA_SERVICE_NAME:-vault}"
@@ -345,8 +375,7 @@ remote_alpha_migrate_vault_service_user_main() {
   fi
   remote_alpha_migrate_vault_service_user_require_command python3 || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
-  # A run that stops early leaves no summary of an earlier run behind.
-  rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
+  remote_alpha_remove_earlier_summary "${REMOTE_ALPHA_SUMMARY_PATH}" "${remote_alpha_migrate_vault_service_user_summary_schema_version}" || return 1
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
     remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_PRECHECK_PATH}")" || return 1
     remote_alpha_prepare_output_dir "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" || return 1

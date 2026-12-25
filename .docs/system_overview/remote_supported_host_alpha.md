@@ -5725,7 +5725,10 @@ new or not and whatever the caller's umask is.
 The helpers do not set a umask of their own: the summary folder that they
 create must stay readable for the accounts that read it. Each of the four
 removes the summary of an earlier run when it starts, so a run that stops early
-leaves none that says it passed.
+leaves none that says it passed. It knows such a summary by its
+`schema_version`. When `--summary-path` names any other file, such as a config,
+that file stays, and the tool stops before it changes anything. Give another
+path then, or move that file away.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it
