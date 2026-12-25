@@ -1,0 +1,590 @@
+package scripts_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const nomadACLDeadlineDriver = `import importlib.util, sys
+spec = importlib.util.spec_from_file_location("nomad_acl", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+mod.HTTP_TIMEOUT_SECONDS = float(sys.argv[2])
+# The socket owner check has its own tests; this test exercises the request deadline.
+mod.require_nomads_socket = lambda sock, nomad_uid, base: None
+sys.exit(mod.main(sys.argv[3:]))
+`
+
+const userIdentityCallServiceDriver = `import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ra_user_identity", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+with open(sys.argv[2], encoding="utf-8") as layout_file:
+    layout = mod.Layout(**json.load(layout_file))
+result = mod.call_service(
+    layout, sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+)
+print(json.dumps(result, sort_keys=True))
+`
+
+type hostToolDeadlineSlowAnswer struct {
+	head        string
+	body        []byte
+	trickleHead bool
+	after       []byte
+}
+
+func hostToolDeadlineHTTPResponse(status, contentType string, body []byte) (string, []byte) {
+	head := fmt.Sprintf(
+		"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		status,
+		contentType,
+		len(body),
+	)
+	return head, body
+}
+
+func hostToolDeadlinePaddedJSON(raw string, size int) []byte {
+	return []byte(raw + strings.Repeat(" ", size-len(raw)))
+}
+
+func hostToolDeadlineHostPort(t *testing.T, address string) (string, string) {
+	t.Helper()
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(address, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return host, port
+}
+
+func startSlowTLSAnswerServer(
+	t *testing.T,
+	material NomadCheckTimeLimitTLSMaterial,
+	answer hostToolDeadlineSlowAnswer,
+	delay time.Duration,
+) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsListener := tls.NewListener(listener, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{material.Certificate},
+	})
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	var conns []net.Conn
+	var wg sync.WaitGroup
+	var connections atomic.Int32
+	t.Cleanup(func() {
+		close(stop)
+		_ = tlsListener.Close()
+		mu.Lock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	writeSlow := func(conn net.Conn, data []byte) bool {
+		for _, value := range data {
+			if _, err := conn.Write([]byte{value}); err != nil {
+				return false
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-stop:
+				timer.Stop()
+				return false
+			case <-timer.C:
+			}
+		}
+		return true
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := tlsListener.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+			index := connections.Add(1)
+			wg.Add(1)
+			go func(client net.Conn, index int32) {
+				defer wg.Done()
+				defer client.Close()
+				_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+				reader := bufio.NewReader(client)
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+				}
+				if index > 1 && answer.after != nil {
+					_, _ = client.Write(answer.after)
+					return
+				}
+				if answer.trickleHead {
+					if writeSlow(client, []byte(answer.head)) {
+						_, _ = client.Write(answer.body)
+					}
+					return
+				}
+				if _, err := client.Write([]byte(answer.head)); err != nil {
+					return
+				}
+				writeSlow(client, answer.body)
+			}(conn, index)
+		}
+	}()
+	return "https://" + listener.Addr().String()
+}
+
+func runNomadACLWithDeadline(t *testing.T, timeout string, args ...string) (string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	commandArgs := []string{
+		"-I",
+		"-c",
+		nomadACLDeadlineDriver,
+		repoPath("scripts/internal/nomad_acl.py"),
+		timeout,
+	}
+	commandArgs = append(commandArgs, args...)
+	command := exec.CommandContext(ctx, "python3", commandArgs...)
+	command.Dir = executionSubstrateRepoRoot
+	command.Env = []string{"PATH=" + os.Getenv("PATH")}
+	command.WaitDelay = 5 * time.Second
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("python timed out: %v\n%s", ctx.Err(), output)
+	}
+	if err == nil {
+		return string(output), 0
+	}
+	exitError, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("run python: %v\n%s", err, output)
+	}
+	return string(output), exitError.ExitCode()
+}
+
+func TestNomadACLRequestDeadlineEndsSlowAnswers(t *testing.T) {
+	const limit = 2 * time.Second
+	tokenDir := t.TempDir()
+	if err := os.Chmod(tokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(tokenDir, "es-token")
+	if err := os.WriteFile(tokenPath, []byte("5e5f0c1d-2b3a-4c4d-8e9f-a0b1c2d3e4f5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := hostToolDeadlinePaddedJSON(`{"AccessorID":"anonymous"}`, 120)
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	after := []byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	for _, row := range []struct {
+		name        string
+		trickleHead bool
+		status      string
+	}{
+		{name: "head at once then body one byte at a time", trickleHead: false, status: "200 OK"},
+		{name: "head one byte at a time", trickleHead: true, status: "200 OK"},
+		{name: "error answer body one byte at a time", trickleHead: false, status: "500 Internal Server Error"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			head, payload := hostToolDeadlineHTTPResponse(row.status, "application/json", body)
+			address := startSlowTLSAnswerServer(t, material, hostToolDeadlineSlowAnswer{
+				head:        head,
+				body:        payload,
+				trickleHead: row.trickleHead,
+				after:       after,
+			}, 100*time.Millisecond)
+			start := time.Now()
+			output, code := runNomadACLWithDeadline(
+				t,
+				strconv.FormatFloat(limit.Seconds(), 'f', -1, 64),
+				"check",
+				"--addr",
+				address,
+				"--ca-file",
+				material.CAFile,
+				"--es-token-file",
+				tokenPath,
+				"--nomad-uid",
+				strconv.Itoa(os.Geteuid()),
+			)
+			elapsed := time.Since(start)
+			want := fmt.Sprintf("nomad acl: refused: nomad is unreachable at %s: timed out", address)
+			if code != 1 || strings.TrimSpace(output) != want {
+				t.Fatalf("%s: code=%d output=%q, want exit 1 with %q", row.name, code, output, want)
+			}
+			if elapsed >= 4*limit {
+				t.Fatalf("%s: helper held for %s, want less than %s", row.name, elapsed, 4*limit)
+			}
+		})
+	}
+}
+
+func runRuntimeSecurityBoundaryFakeHostWithin(
+	t *testing.T,
+	host runtimeSecurityBoundaryFakeHost,
+	dataDir string,
+	timeout time.Duration,
+	extraEnv []string,
+	args ...string,
+) (string, string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_runtime_security_boundary_check.sh")
+	command := exec.CommandContext(ctx, "/bin/bash", append([]string{scriptPath}, args...)...)
+	command.Dir = executionSubstrateRepoRoot
+	command.Env = runtimeSecurityBoundaryFakeHostEnvironment(t, host.binDir, dataDir, extraEnv...)
+	command.WaitDelay = 5 * time.Second
+	var stdout, stderr strings.Builder
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("checker timed out: %v\nstdout=%s\nstderr=%s", ctx.Err(), stdout.String(), stderr.String())
+	}
+	if err == nil {
+		return stdout.String(), stderr.String(), 0
+	}
+	exitError, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("run checker: %v", err)
+	}
+	return stdout.String(), stderr.String(), exitError.ExitCode()
+}
+
+func TestRuntimeSecurityBoundaryNomadAnswerDeadline(t *testing.T) {
+	const limit = 2 * time.Second
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	args := []string{"--config-path", configPath, "--workload-zone-config-path", workloadPath}
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	raw := `{"config":{"Datacenter":"dc1","Server":{"Enabled":true}},` +
+		`"member":{"name":"nomad-one","addr":"127.0.0.1"},"Pad":"` + strings.Repeat("x", 60) + `"}`
+	body := []byte(raw)
+	after := []byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	for _, row := range []struct {
+		name        string
+		trickleHead bool
+	}{
+		{name: "head at once then body one byte at a time", trickleHead: false},
+		{name: "head one byte at a time", trickleHead: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			head, payload := hostToolDeadlineHTTPResponse("200 OK", "application/json", body)
+			address := startSlowTLSAnswerServer(t, material, hostToolDeadlineSlowAnswer{
+				head:        head,
+				body:        payload,
+				trickleHead: row.trickleHead,
+				after:       after,
+			}, 100*time.Millisecond)
+			_, port := hostToolDeadlineHostPort(t, address)
+			extraEnv := []string{
+				"NOMAD_CACERT=" + material.CAFile,
+				"FAKE_NOMAD_PORT=" + port,
+				"FAKE_NOMAD_TIMEOUT_SECONDS=" + strconv.FormatFloat(limit.Seconds(), 'f', -1, 64),
+			}
+			start := time.Now()
+			stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostWithin(
+				t, host, dataDir, 60*time.Second, extraEnv, args...,
+			)
+			elapsed := time.Since(start)
+			if code != 1 {
+				t.Fatalf("%s: code=%d stderr=%q, want exit 1", row.name, code, stderr)
+			}
+			parsed := parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+			nomad := mustJSONMapField(t, mustJSONMapField(t, parsed, "runtime_chain"), "nomad")
+			apiError := fmt.Sprint(nomad["api_error"])
+			if !strings.Contains(strings.ToLower(apiError), "timed out") ||
+				nomad["agent_api_observed"] != false ||
+				nomad["node_api_observed"] != false {
+				t.Fatalf(
+					"%s: api_error=%q agent_observed=%v node_observed=%v, want timed out before any observation",
+					row.name,
+					apiError,
+					nomad["agent_api_observed"],
+					nomad["node_api_observed"],
+				)
+			}
+			if elapsed >= 4*limit {
+				t.Fatalf("%s: checker held for %s, want less than %s", row.name, elapsed, 4*limit)
+			}
+		})
+	}
+}
+
+func TestRuntimeSecurityBoundaryNomadAnswerSizeLimit(t *testing.T) {
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	args := []string{"--config-path", configPath, "--workload-zone-config-path", workloadPath}
+	const maxAnswerBytes = 16 * 1024 * 1024
+	oversized := bytes.Repeat([]byte(" "), maxAnswerBytes+1)
+	caPath, port := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(
+		func(writer http.ResponseWriter, request *http.Request) {
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write(oversized)
+		},
+	), "tls13")
+	extraEnv := []string{
+		"NOMAD_CACERT=" + caPath,
+		"FAKE_NOMAD_PORT=" + port,
+		"FAKE_NOMAD_TIMEOUT_SECONDS=60",
+	}
+	stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostWithin(
+		t, host, dataDir, 60*time.Second, extraEnv, args...,
+	)
+	if code != 1 {
+		t.Fatalf("oversized Nomad answer: code=%d stderr=%q, want exit 1", code, stderr)
+	}
+	parsed := parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+	nomad := mustJSONMapField(t, mustJSONMapField(t, parsed, "runtime_chain"), "nomad")
+	apiError := fmt.Sprint(nomad["api_error"])
+	if apiError != "answer is larger than 16 MiB" ||
+		nomad["agent_api_observed"] != false ||
+		nomad["node_api_observed"] != false {
+		t.Fatalf(
+			"oversized Nomad answer: api_error=%q agent_observed=%v node_observed=%v, want size refusal",
+			apiError,
+			nomad["agent_api_observed"],
+			nomad["node_api_observed"],
+		)
+	}
+}
+
+func hostToolDeadlineLayout(t *testing.T, timeout time.Duration) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"request_timeout_seconds": timeout.Seconds()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "layout.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func hostToolDeadlineClientPair(t *testing.T, material NomadCheckTimeLimitTLSMaterial) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "client.pem")
+	keyFile := filepath.Join(dir, "client-key.pem")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: material.Certificate.Certificate[0]})
+	keyDER, err := x509.MarshalPKCS8PrivateKey(material.Certificate.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+type hostToolDeadlineUserIdentityResult struct {
+	Outcome string `json:"outcome"`
+	Status  int    `json:"status"`
+	Detail  string `json:"detail"`
+}
+
+func runUserIdentityCallService(
+	t *testing.T,
+	layoutPath string,
+	host string,
+	port string,
+	service string,
+	certFile string,
+	keyFile string,
+	serverCA string,
+) hostToolDeadlineUserIdentityResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(
+		ctx,
+		"python3",
+		"-I",
+		"-c",
+		userIdentityCallServiceDriver,
+		userIdentityModule,
+		layoutPath,
+		host,
+		port,
+		service,
+		certFile,
+		keyFile,
+		serverCA,
+	)
+	command.Dir = executionSubstrateRepoRoot
+	command.Env = []string{"PATH=" + os.Getenv("PATH")}
+	command.WaitDelay = 5 * time.Second
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("python timed out: %v\n%s", ctx.Err(), output)
+	}
+	if err != nil {
+		t.Fatalf("user identity call failed: %v\n%s", err, output)
+	}
+	var result hostToolDeadlineUserIdentityResult
+	if err := json.Unmarshal(output, &result); err != nil {
+		t.Fatalf("decode call result: %v\n%s", err, output)
+	}
+	return result
+}
+
+func TestUserIdentityServiceCallDeadline(t *testing.T) {
+	const limit = 2 * time.Second
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	certFile, keyFile := hostToolDeadlineClientPair(t, material)
+	layoutPath := hostToolDeadlineLayout(t, limit)
+	body := hostToolDeadlinePaddedJSON(`{}`, 120)
+	for _, row := range []struct {
+		name        string
+		trickleHead bool
+	}{
+		{name: "head at once then body one byte at a time", trickleHead: false},
+		{name: "head one byte at a time", trickleHead: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			head, payload := hostToolDeadlineHTTPResponse("200 OK", "application/json", body)
+			address := startSlowTLSAnswerServer(t, material, hostToolDeadlineSlowAnswer{
+				head:        head,
+				body:        payload,
+				trickleHead: row.trickleHead,
+			}, 100*time.Millisecond)
+			host, port := hostToolDeadlineHostPort(t, address)
+			start := time.Now()
+			result := runUserIdentityCallService(
+				t, layoutPath, host, port, "es", certFile, keyFile, material.CAFile,
+			)
+			elapsed := time.Since(start)
+			wantDetail := fmt.Sprintf("cannot connect to %s:%s: timed out", host, port)
+			if result.Outcome != "unreachable" || result.Status != 0 || result.Detail != wantDetail {
+				t.Fatalf(
+					"%s: result=%+v, want outcome unreachable, status 0, detail %q",
+					row.name,
+					result,
+					wantDetail,
+				)
+			}
+			if elapsed >= 4*limit {
+				t.Fatalf("%s: helper held for %s, want less than %s", row.name, elapsed, 4*limit)
+			}
+		})
+	}
+}
+
+func TestUserIdentityServiceCallRefusesOversizedAnswer(t *testing.T) {
+	const maxResponseBytes = 64 * 1024
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	certFile, keyFile := hostToolDeadlineClientPair(t, material)
+	layoutPath := hostToolDeadlineLayout(t, 10*time.Second)
+	oversized := bytes.Repeat([]byte("x"), maxResponseBytes+1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+		_, _ = writer.Write(oversized)
+	}))
+	server.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{material.Certificate},
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	host, port := hostToolDeadlineHostPort(t, server.URL)
+	result := runUserIdentityCallService(
+		t, layoutPath, host, port, "es", certFile, keyFile, material.CAFile,
+	)
+	wantDetail := fmt.Sprintf("cannot connect to %s:%s: answer is larger than 64 KiB", host, port)
+	if result.Outcome != "unreachable" || result.Status != 0 || result.Detail != wantDetail {
+		t.Fatalf(
+			"oversized answer: result=%+v, want outcome unreachable, status 0, detail %q",
+			result,
+			wantDetail,
+		)
+	}
+}
+
+func TestHostToolRequestDeadlinesKeepTheirFormerLimits(t *testing.T) {
+	for _, row := range []struct {
+		path    string
+		pattern string
+		former  float64
+	}{
+		{
+			path:    "scripts/internal/nomad_acl.py",
+			pattern: `(?m)^HTTP_TIMEOUT_SECONDS = ([0-9.]+)$`,
+			former:  10,
+		},
+		{
+			path:    "scripts/internal/remote_alpha_runtime_security_boundary_check.sh",
+			pattern: `(?m)^HTTP_TIMEOUT_SECONDS = ([0-9.]+)$`,
+			former:  3,
+		},
+		{
+			path:    "scripts/internal/remote_alpha_user_identity.py",
+			pattern: `(?m)^    request_timeout_seconds: float = ([0-9.]+)$`,
+			former:  15,
+		},
+	} {
+		t.Run(row.path, func(t *testing.T) {
+			text := string(mustRead(t, repoPath(row.path)))
+			matches := regexp.MustCompile(row.pattern).FindAllStringSubmatch(text, -1)
+			if len(matches) != 1 {
+				t.Fatalf("%s: found %d deadline definitions, want 1", row.path, len(matches))
+			}
+			seconds, err := strconv.ParseFloat(matches[0][1], 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if seconds < row.former {
+				t.Fatalf(
+					"%s: deadline %v s is shorter than the former %v s timeout",
+					row.path,
+					seconds,
+					row.former,
+				)
+			}
+		})
+	}
+}
