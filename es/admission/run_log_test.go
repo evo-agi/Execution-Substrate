@@ -215,6 +215,10 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 			if string(allowed.Payload) != want || allowed.Complete != test.complete {
 				t.Fatalf("with incomplete logs allowed: %d bytes, complete = %t, want %d, %t", len(allowed.Payload), allowed.Complete, len(want), test.complete)
 			}
+			// An incomplete log does not say that the run goes on.
+			if ended := allowed.OutcomeEvidence.ProviderTerminalObserved; ended == nil || *ended != (test.taskState == "dead") {
+				t.Fatalf("the answer says that the run has ended = %v, and Nomad's task is %s", ended, test.taskState)
+			}
 			if test.refusal != nil {
 				if got.Payload != nil || got.Complete {
 					t.Fatalf("a refused log came back: %d bytes, complete = %t", len(got.Payload), got.Complete)
