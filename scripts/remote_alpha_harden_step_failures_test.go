@@ -1670,7 +1670,7 @@ func TestRemoteAlphaHardeningExitStatusIsNotTheCleanups(t *testing.T) {
 		host := newHardeningToolHost(t, service)
 		host.body = `rm() { [[ "$1" != "-rf" ]] && command rm "$@"; }` + "\n" + host.body
 		// The warning has to name the folder as it is, whatever is in its name.
-		writeTempFolderCleanupMktemp(t, host.dir)
+		writeTempFolderCleanupMktemp(t, filepath.Join(host.dir, "bin"))
 		tmpDir := makeTempFolderPath(t, t.TempDir(), `it's a "folder" $(false)`)
 		output, err := host.run(t, "TMPDIR="+tmpDir)
 		if err != nil {
