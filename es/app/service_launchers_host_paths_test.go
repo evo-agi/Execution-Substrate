@@ -77,6 +77,10 @@ func TestLaunchersCheckServicePathsOnTheHost(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				dockerfile := filepath.Join(workspace, "Dockerfile")
+				if err := os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 				_, config := at("the config file")
 				if err := os.WriteFile(config, data, 0o600); err != nil {
 					t.Fatal(err)
@@ -109,6 +113,7 @@ exit 97
 					"BRINGUP_DIR="+filepath.Join(workspace, "bringup"),
 					"CONTROL_PLANE_IMAGE=execution-substrate/control-plane:fixture",
 					"CONTROL_PLANE_IMAGE_BUILD=never", "CONTROL_PLANE_TARGETARCH=amd64",
+					"CONTROL_PLANE_DOCKERFILE="+dockerfile,
 				)
 				output, err := command.CombinedOutput()
 				called, readErr := os.ReadFile(events)

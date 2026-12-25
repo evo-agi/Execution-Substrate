@@ -959,7 +959,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/remote_alpha_operator.sh":                                10,
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
 	"scripts/remote_alpha_upgrade_service.sh":                         2,
-	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
+	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         1,
 
 	"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": 1,
 }

@@ -249,7 +249,7 @@ else:
 // The summary writes a temporary file beside the old summary and puts it in
 // place with os.replace. A failure before os.replace removes the temporary
 // file, keeps the old summary and its mode, and still reports the error with
-// the same exit code. A failure after os.replace still reports the error.
+// the same exit code.
 func TestRemoteAlphaRuntimeIdentityHelperSummaryRemovesTemporaryFileOnFailure(t *testing.T) {
 	t.Parallel()
 
@@ -288,12 +288,12 @@ def failing_replace(*args, **kwargs):
 
 os.replace = failing_replace
 `
-	const chmodAfterReplaceFailure = `
+	const chmodBeforeReplaceFailure = `
 real_chmod = os.chmod
 
 
 def failing_chmod(path, mode, *args, **kwargs):
-    if os.fspath(path) == os.environ["REMOTE_ALPHA_RUNTIME_IDENTITY_HELPER_OUTPUT"]:
+    if ".tmp." in os.fspath(path):
         raise OSError(errno.EIO, "synthetic chmod failure")
     return real_chmod(path, mode, *args, **kwargs)
 
@@ -302,11 +302,10 @@ os.chmod = failing_chmod
 `
 	for _, tc := range []struct {
 		name, prelude, says string
-		replaced            bool
 	}{
 		{name: "the write fails", prelude: writeFailure, says: "synthetic write failure"},
 		{name: "os.replace fails", prelude: replaceFailure, says: "synthetic replace failure"},
-		{name: "the chmod after os.replace fails", prelude: chmodAfterReplaceFailure, says: "synthetic chmod failure", replaced: true},
+		{name: "the chmod before os.replace fails", prelude: chmodBeforeReplaceFailure, says: "synthetic chmod failure"},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -351,20 +350,57 @@ os.chmod = failing_chmod
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tc.replaced {
-				info, err := os.Lstat(output)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if string(data) != old || info.Mode().Perm() != 0o640 {
-					t.Fatalf("the old summary is now %q with mode %04o, want %q with mode 0640", data, info.Mode().Perm(), old)
-				}
-				return
+			info, err := os.Lstat(output)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if string(data) == old || !strings.Contains(string(data), "execution-substrate.remote-runtime-identity-helper-summary") {
-				t.Fatalf("the summary is %q, want the generated summary", data)
+			if string(data) != old || info.Mode().Perm() != 0o640 {
+				t.Fatalf("the old summary is now %q with mode %04o, want %q with mode 0640", data, info.Mode().Perm(), old)
 			}
 		})
+	}
+}
+
+// The script sets umask 077, so its temporary file needs the chmod before
+// os.replace for the summary to be readable by others than its owner.
+func TestRemoteAlphaRuntimeIdentityHelperSummaryWritesMode0644(t *testing.T) {
+	t.Parallel()
+
+	base := remoteAlphaOutputDirTempDir(t)
+	bin := runtimeIdentityHelperSummaryFakeBin(t)
+	runtimeIdentityHelperSummaryPython(t, bin, "")
+	output := filepath.Join(base, "summary.json")
+	cmd := exec.Command("/bin/bash", repoPath("scripts/remote_alpha_runtime_identity_helper_summary.sh"),
+		"--output", output,
+		"--runtime-support-path", filepath.Join(bin, "es-runtime-support"),
+		"--spire-agent-socket-path", filepath.Join(base, "agent.sock"),
+		"--spire-server-socket-path", filepath.Join(base, "server.sock"),
+	)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = envWithPath(bin, "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		if exitErr.ExitCode() != 1 || !strings.Contains(stderr.String(), "did not pass all checks") {
+			t.Fatalf("status %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+		}
+	} else if err != nil {
+		t.Fatalf("status %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	info, err := os.Lstat(output)
+	if err != nil {
+		t.Fatalf("no summary written: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("summary mode = %04o, want 0644", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "execution-substrate.remote-runtime-identity-helper-summary") {
+		t.Fatalf("the summary is %q, want the generated summary", data)
 	}
 }
 
