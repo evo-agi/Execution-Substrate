@@ -541,6 +541,12 @@ value with control characters escaped; for one absent, null, or empty it says
 send no request with that value. The next step for curl exit `52`, `55` or `56` always ends
 with "If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts."
 
+After ES has accepted a submit, each failure report of `scripts/60_execute_loop.sh` starts its
+`next:` line and `summary.json` `next_step` with `ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=<run id> scripts/50_lifecycle.sh.`, or with
+`The run has ended. Do not submit it again. See how it ended with RUN_ID=<run id> scripts/50_lifecycle.sh.` once the run has ended, and puts the category's repair advice after that without a retry instruction.
+`scripts/40_submit.sh` ends after an accepted submit with the run ID and the follow-up sentence on stdout or stderr, and its exit handler refuses a folder in `SUBMIT_RESPONSE` with `submit: could not save the response to ...` like its normal path.
+After its output work folder is made, `scripts/60_execute_loop.sh` writes `summary.json` when SIGINT, SIGTERM or SIGHUP stops it, whether the signal goes to the script alone or to its whole process group.
+
 Staging inspection guidance in this slice:
 
 - staging may exist after any post-claim Submit return, including a partial or ambiguous failure that did not return a receipt

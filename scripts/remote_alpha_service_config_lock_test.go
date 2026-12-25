@@ -160,6 +160,15 @@ func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
 		{"    proc = run([\"curl\", \"-sS\", url],\n        timeout=5)\n", 1, false},
 		{"    proc = run([program(\"CURL\", CURL), \"-sS\",\n                \"-m\", \"10\", url])\n", 1, true},
 		{"  # curl waits\n  tool_require_command curl || return 1\nCURL = \"/usr/bin/curl\"\n  curl_args=()\n", 0, false},
+		{"  curl --silent --max-time 0 \"${url}\"\n", 1, false},
+		{"  curl --silent -m 0 \"${url}\"\n", 1, false},
+		{"  curl --silent -m 20 \"${url}\"\n", 1, true},
+		{"    proc = run([\"curl\", \"-sS\", \"-m\", \"0\", url])\n", 1, false},
+		{"  \"${curl_bin}\" --silent --max-time 20 \"${url}\"\n", 1, true},
+		{"  \"${curl_cmd[@]}\" --silent \"${url}\"\n", 1, false},
+		{"  if ! \"${MyCurlBin}\" --silent --max-time 20 \"${url}\"; then\n", 1, true},
+		{"  curl_bin=/usr/bin/curl\n", 0, false},
+		{"  curl_cmd=(curl --silent --max-time 20 \"${url}\")\n", 0, false},
 	} {
 		got := curlCalls(tc.text)
 		if len(got) != tc.calls || tc.calls == 1 && curlTimeLimit.MatchString(got[0]) != tc.limited {
@@ -169,9 +178,13 @@ func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
 }
 
 var (
-	curlWord      = regexp.MustCompile(`\b(?:curl|CURL)\b`)
-	curlNoCall    = regexp.MustCompile(`^\s*#|_require_command curl\b|^CURL = |"""curl's options`)
-	curlTimeLimit = regexp.MustCompile(`--max-time [0-9]+\b|"-m", (?:"[0-9]+"|str\(timeout\))`)
+	curlWord         = regexp.MustCompile(`\b(?:curl|CURL)\b`)
+	curlVariableCall = regexp.MustCompile(`(?i)(?:^|&&|\|\||[;&|])\s*` +
+		`(?:(?:if|elif|then|else|do|while|until|exec|time|command)\s+)*!?\s*` +
+		`["']?\$\{?[A-Za-z0-9_]*curl[A-Za-z0-9_]*(?:\[[@*]\])?\}?["']?`)
+	curlAssignment = regexp.MustCompile(`(?i)^\s*(?:(?:local|declare|readonly|export|typeset)(?:\s+-[A-Za-z]+)*\s+)?[A-Za-z0-9_]*curl[A-Za-z0-9_]*\s*\+?=`)
+	curlNoCall     = regexp.MustCompile(`^\s*#|_require_command curl\b|^CURL = |"""curl's options`)
+	curlTimeLimit  = regexp.MustCompile(`--max-time [1-9][0-9]*\b|(?:^|\s)-m [1-9][0-9]*\b|"-m", (?:"[1-9][0-9]*"|str\(timeout\))`)
 )
 
 // curlCalls returns the statements of a shell or Python script that run curl:
@@ -180,15 +193,21 @@ var (
 func curlCalls(text string) []string {
 	var calls []string
 	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		if !curlWord.MatchString(line) || curlNoCall.MatchString(line) {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if curlNoCall.MatchString(line) || curlAssignment.MatchString(line) {
+			continue
+		}
+		if !curlWord.MatchString(line) && !curlVariableCall.MatchString(line) {
 			continue
 		}
 		call := line
-		for next := i + 1; next < len(lines) && (strings.HasSuffix(call, "\\") || strings.Count(call, "[") > strings.Count(call, "]")); next++ {
+		next := i + 1
+		for ; next < len(lines) && (strings.HasSuffix(call, "\\") || strings.Count(call, "[") > strings.Count(call, "]")); next++ {
 			call += "\n" + lines[next]
 		}
 		calls = append(calls, call)
+		i = next - 1
 	}
 	return calls
 }
@@ -439,6 +458,8 @@ func serviceConfigLockShell(t *testing.T, body string, args ...string) *exec.Cmd
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, "/bin/bash", append([]string{"-c", "set -euo pipefail\numask 022\nsource " + repoPath(serviceConfigLockDefinitionPath) + "\n" + body, "lock-test"}, args...)...)
 	cmd.Dir = t.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	return cmd
 }

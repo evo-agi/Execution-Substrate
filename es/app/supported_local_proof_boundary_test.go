@@ -32,7 +32,7 @@ func runProofPython(t *testing.T, helper string, input []byte, args ...string) (
 
 func runProofPythonWithEnv(t *testing.T, helper string, input []byte, env []string, args ...string) ([]byte, error) {
 	t.Helper()
-	command := exec.Command("python3", append([]string{proofBoundaryHelper(t, helper)}, args...)...)
+	command := exec.Command("python3", append([]string{"-B", proofBoundaryHelper(t, helper)}, args...)...)
 	command.Dir = executionPlatformRepoRoot(t)
 	command.Stdin = bytes.NewReader(input)
 	command.Env = append(append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1"), env...)

@@ -165,7 +165,7 @@ func (n *nomadHarness) provisionACL(rootDir string) string {
 	managementFile := filepath.Join(aclDir, "management-token")
 	esTokenFile := filepath.Join(aclDir, "es-token")
 	observerTokenFile := filepath.Join(aclDir, "observer-token")
-	command := exec.Command("python3", "-I", nomadACLToolPath(), "provision",
+	command := exec.Command("python3", "-I", "-B", nomadACLToolPath(), "provision",
 		"--addr", n.addr,
 		"--ca-file", n.tls.caFile,
 		"--nomad-uid", strconv.Itoa(os.Geteuid()),
@@ -426,7 +426,7 @@ func TestRealNomadRefusesJobsWithoutTheESToken(t *testing.T) {
 		t.Fatalf("ES token could not stop its job: HTTP %d %s", status, body)
 	}
 
-	check := exec.Command("python3", "-I", nomadACLToolPath(), "check", "--addr", harness.addr, "--ca-file", harness.tls.caFile, "--nomad-uid", strconv.Itoa(os.Geteuid()), "--es-token-file", harness.esTokenFile, "--observer-token-file", harness.observerTokenFile)
+	check := exec.Command("python3", "-I", "-B", nomadACLToolPath(), "check", "--addr", harness.addr, "--ca-file", harness.tls.caFile, "--nomad-uid", strconv.Itoa(os.Geteuid()), "--es-token-file", harness.esTokenFile, "--observer-token-file", harness.observerTokenFile)
 	if output, err := check.CombinedOutput(); err != nil {
 		t.Fatalf("nomad_acl.py check failed on the provisioned Nomad: %v output=%s", err, output)
 	}
@@ -501,7 +501,7 @@ func runNomadACLTool(t *testing.T, args ...string) (string, error) {
 	if len(args) > 0 && slices.Contains([]string{"provision", "check", "placement"}, args[0]) && !slices.Contains(args, "--nomad-uid") {
 		args = append([]string{args[0], "--nomad-uid", strconv.Itoa(os.Geteuid())}, args[1:]...)
 	}
-	command := exec.Command("python3", append([]string{"-I", nomadACLToolPath()}, args...)...)
+	command := exec.Command("python3", append([]string{"-I", "-B", nomadACLToolPath()}, args...)...)
 	output, err := command.CombinedOutput()
 	return string(output), err
 }
@@ -910,7 +910,7 @@ func TestSupportedLocalProofNodeDetailsSendTheObserverToken(t *testing.T) {
 	tokenFile := writeFakeNomadObserverTokenFile(t, workspace)
 	project := func(tokenEnv string) (string, []byte, error) {
 		path := filepath.Join(t.TempDir(), "node-details-safe.json")
-		command := exec.Command("python3", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "supported_local_proof_projection.py"),
+		command := exec.Command("python3", "-I", "-B", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "supported_local_proof_projection.py"),
 			"fetch-node-details", server.URL, path)
 		command.Env = []string{"PATH=" + os.Getenv("PATH"), "PYTHONDONTWRITEBYTECODE=1", "NOMAD_CACERT=" + nomadTLS.caFile}
 		if tokenEnv != "" {

@@ -85,8 +85,12 @@ copy_bringup_log() {
 
   dest_path="$(bundle_path "logs/${service}.log")"
   if [[ -r "${source_path}" ]]; then
-    cp "${source_path}" "${dest_path}"
-    record_component "log:${service}" "collected" "optional" "${dest_path}"
+    if cp "${source_path}" "${dest_path}" 2>/dev/null; then
+      record_component "log:${service}" "collected" "optional" "${dest_path}"
+      return 0
+    fi
+    printf 'bring-up log could not be copied: %s\n' "${source_path}" >"${dest_path}.missing"
+    record_component "log:${service}" "failed" "optional" "${dest_path}.missing"
     return 0
   fi
 

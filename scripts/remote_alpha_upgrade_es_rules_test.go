@@ -89,7 +89,7 @@ func esRulesWaitForFile(t *testing.T, cmd *exec.Cmd, path string, stdout, stderr
 			t.Fatal(err)
 		}
 		if time.Now().After(deadline) {
-			if killErr := cmd.Process.Kill(); killErr != nil {
+			if killErr := killESRulesProbe(cmd); killErr != nil {
 				t.Fatalf("kill after missing %s: %v\n%s\n%s", path, killErr, stdout.String(), stderr.String())
 			}
 			t.Fatalf("timed out waiting for %s\n%s\n%s", path, stdout.String(), stderr.String())
@@ -114,6 +114,13 @@ func esRulesWaitForProcessGone(t *testing.T, pid int) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func killESRulesProbe(cmd *exec.Cmd) error {
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return cmd.Process.Kill()
 }
 
 const esRulesStatPrelude = `
@@ -167,7 +174,7 @@ func esRulesRunPythonWithin(t *testing.T, timeout time.Duration, args ...string)
 	cmd := exec.CommandContext(
 		ctx,
 		"python3",
-		append([]string{"-I", repoPath(upgradeESPython), "--host-root", hostRoot}, args...)...,
+		append([]string{"-I", "-B", repoPath(upgradeESPython), "--host-root", hostRoot}, args...)...,
 	)
 	cmd.Dir = t.TempDir()
 	var stdout, stderr bytes.Buffer
@@ -1325,7 +1332,7 @@ os.environ["ES_UPGRADE_TEST_WAIT_SECONDS"] = "1"
 m.HOST_ROOT = "/"
 started = time.monotonic()
 try:
-    m.run([sys.executable, "-I", "-c", "import time\ntime.sleep(120)"], timeout=0.5)
+    m.run([sys.executable, "-I", "-c", "import sys, time\ntime.sleep(110)\nsys.stderr.write(\"stand-in command timed out\\n\")\nsys.exit(1)"], timeout=0.5)
     timeout_result = "returned"
     timeout_error = ""
 except m.Refusal as exc:
@@ -1364,17 +1371,20 @@ print(json.dumps({
 func TestRemoteAlphaUpgradeESRulesRunEndsDescendantsAfterANormalExit(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	child := filepath.Join(t.TempDir(), "child.sh")
-	script := "#!/bin/sh\necho $$ > \"$1\"\nexec sleep 120\n"
+	script := "#!/bin/sh\necho $$ > \"$1\"\nsleep 110\necho \"stand-in child timed out\" >&2\nexit 1\n"
 	if err := os.WriteFile(child, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	runner := filepath.Join(t.TempDir(), "runner.sh")
 	runnerScript := "#!/bin/sh\n" +
 		"( \"$1\" \"$2\" ) >/dev/null 2>&1 &\n" +
-		"while [ ! -s \"$2\" ]\n" +
+		"i=0\n" +
+		"while [ ! -s \"$2\" ] && [ \"$i\" -lt 11000 ]\n" +
 		"do\n" +
 		"    sleep 0.01\n" +
+		"    i=$((i + 1))\n" +
 		"done\n" +
+		"[ -s \"$2\" ] || { echo 'stand-in runner timed out waiting for its pid file' >&2; exit 1; }\n" +
 		"exit 0\n"
 	if err := os.WriteFile(runner, []byte(runnerScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -1955,8 +1965,12 @@ m.say = lambda *a, **k: None
 def restore(d, log):
     with open(sys.argv[2], "w") as handle:
         handle.write("restoring")
-    while not os.path.exists(sys.argv[3]):
+    deadline = time.monotonic() + 110
+    while not os.path.exists(sys.argv[3]) and time.monotonic() < deadline:
         time.sleep(0.01)
+    if not os.path.exists(sys.argv[3]):
+        sys.stderr.write("stand-in rollback restore timed out\n")
+        sys.exit(1)
     return {"restored": [], "absent_at_backup": []}
 
 m.restore_host = restore
@@ -1977,9 +1991,15 @@ print(json.dumps(m.main(["--host-root", sys.argv[4], "rollback", "--backup-dir",
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		})
 		deadline := time.Now().Add(60 * time.Second)
 		for {
 			_, err := os.Stat(marker)
@@ -1990,7 +2010,7 @@ print(json.dumps(m.main(["--host-root", sys.argv[4], "rollback", "--backup-dir",
 				t.Fatal(err)
 			}
 			if time.Now().After(deadline) {
-				if killErr := cmd.Process.Kill(); killErr != nil {
+				if killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); killErr != nil {
 					t.Fatalf("kill after missing marker: %v\n%s\n%s", killErr, stdout.String(), stderr.String())
 				}
 				t.Fatalf("rollback never reached restore:\n%s\n%s", stdout.String(), stderr.String())
@@ -3066,10 +3086,16 @@ then
         if [[ -e "$s/stopped-es-once" ]]
         then
             touch "$s/rollback-stop-es"
-            while [[ ! -e "$s/release-rollback" ]]
+            deadline=$((SECONDS + 110))
+            while [[ ! -e "$s/release-rollback" ]] && (( SECONDS < deadline ))
             do
                 sleep 0.01
             done
+            if [[ ! -e "$s/release-rollback" ]]
+            then
+                echo "fake systemctl timed out waiting for the rollback release" >&2
+                exit 1
+            fi
         else
             touch "$s/stopped-es-once"
         fi
@@ -3103,12 +3129,14 @@ fi
 	}
 	before := h.snapshot()
 	cmd := h.command("apply", "--payload", h.payload, "--commit", h.commit)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 	marker := filepath.Join(h.state, "rollback-stop-es")
 	esRulesWaitForFile(t, cmd, marker, &stdout, &stderr)
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -3146,10 +3174,14 @@ handler() {
 }
 trap 'handler' TERM
 echo $$ > "$pidfile"
-while true
+i=0
+while [ "$i" -lt 1100 ]
 do
     sleep 0.1
+    i=$((i + 1))
 done
+echo "stand-in child timed out" >&2
+exit 1
 `
 	if err := os.WriteFile(child, []byte(childScript), 0o755); err != nil {
 		t.Fatal(err)
@@ -3184,12 +3216,21 @@ with open(sys.argv[5], "w") as handle:
 		resultFile,
 	)
 	cmd.Dir = t.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+		}
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	})
 	esRulesWaitForFile(t, cmd, pidFile, &stdout, &stderr)
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)

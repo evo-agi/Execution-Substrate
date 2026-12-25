@@ -31,7 +31,7 @@ func TestProofCodexShimAcquiresCredentialAndMutatesWorkspace(t *testing.T) {
 		t.Fatalf("stat proof Codex shim: %v", err)
 	}
 
-	versionOutput, err := exec.Command("python3", shimPath, "--version").CombinedOutput()
+	versionOutput, err := exec.Command("python3", "-B", shimPath, "--version").CombinedOutput()
 	if err != nil {
 		t.Fatalf("run proof Codex shim --version: %v output=%s", err, string(versionOutput))
 	}
@@ -51,7 +51,7 @@ func TestProofCodexShimAcquiresCredentialAndMutatesWorkspace(t *testing.T) {
 
 	prompt := "Apply the Execution Substrate supported-local normal-shell proof mutation.\n"
 	finalPath := filepath.Join(workspace, "final-message.txt")
-	command := exec.Command("python3", shimPath, "exec", "--cwd", workspace, "--output-last-message", finalPath, "-")
+	command := exec.Command("python3", "-B", shimPath, "exec", "--cwd", workspace, "--output-last-message", finalPath, "-")
 	command.Stdin = strings.NewReader(prompt)
 	command.Env = append(os.Environ(),
 		"EXEC_CODEX_CREDENTIAL_SOURCE=workload_vault",
@@ -229,7 +229,7 @@ module = importlib.util.module_from_spec(spec)
 loader.exec_module(module)
 sys.stdout.write(module.workspace_diff(pathlib.Path(sys.argv[2])))
 `
-	command := exec.Command("python3", "-c", snippet, entrypointPath, workspace)
+	command := exec.Command("python3", "-B", "-c", snippet, entrypointPath, workspace)
 	command.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 	output, err := command.CombinedOutput()
 	if err != nil {

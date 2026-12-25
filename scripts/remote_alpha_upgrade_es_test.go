@@ -24,7 +24,7 @@ func runUpgradeESPython(t *testing.T, args ...string) (string, string, int) {
 	if err := os.Mkdir(filepath.Join(hostRoot, "run"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("python3", append([]string{"-I", repoPath(upgradeESPython), "--host-root", hostRoot}, args...)...)
+	cmd := exec.Command("python3", append([]string{"-I", "-B", repoPath(upgradeESPython), "--host-root", hostRoot}, args...)...)
 	cmd.Dir = t.TempDir()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

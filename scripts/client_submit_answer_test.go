@@ -548,6 +548,9 @@ func TestSubmitAnswerWithRunIDIsAcceptedByBothScripts(t *testing.T) {
 		t.Fatalf("40_submit exit code %d signaled %t, want 0:\n%s", run40.exitCode, run40.signaled, run40.output())
 	}
 	requireNoTraceback(t, "40_submit", run40)
+	if run40.stderr != "" {
+		t.Fatalf("40_submit wrote stderr for an accepted run:\n%s", run40.stderr)
+	}
 	for _, want := range []string{
 		"submit: accepted\n",
 		"RUN_ID=run-0123456789abcdef\n",

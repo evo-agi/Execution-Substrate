@@ -382,8 +382,10 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 		wantText  string
 		callerCmd bool
 	}
+	const fifoCSRRefusalRow = "FIFO at CSR path is refused without blocking"
+	timeouts := map[string]time.Duration{fifoCSRRefusalRow: 60 * time.Second}
 	cases := []ruleRefusal{
-		{"FIFO at CSR path is refused without blocking", func(t *testing.T, b *userIdentityBox) []string {
+		{fifoCSRRefusalRow, func(t *testing.T, b *userIdentityBox) []string {
 			fifo := filepath.Join(b.root, "named.fifo")
 			mustRuleOK(t, syscall.Mkfifo(fifo, 0o600))
 			return []string{"issue", "--name", "bob", "--csr", fifo, "--out", filepath.Join(b.root, "bob.crt"), "--apply"}
@@ -635,7 +637,12 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			beforeBox, beforeCallers := b.snapshot(), userIdentityDirDigest(t, b.callers)
 			b.clearSystemctlLog()
 			var run userIdentityRun
-			if tc.callerCmd {
+			if timeout := timeouts[tc.name]; timeout > 0 {
+				run = b.runWithin(timeout, tc.callerCmd, args...)
+				if run.timedOut {
+					t.Fatalf("the tool waited for the pipe for %s without refusing the FIFO at the CSR path", timeout)
+				}
+			} else if tc.callerCmd {
 				run = b.caller(args...)
 			} else {
 				run = b.box(args...)

@@ -6,6 +6,18 @@
 CLIENT_CONNECT_TIMEOUT_SECONDS=10
 CLIENT_MAX_TIME_SECONDS=300
 
+# client_subshell_prepare is the first command in a command
+# substitution. A subshell killed by a signal that came to the whole process
+# group can send that signal to the group once more, which races with the
+# owner script's exit handler. These traps end only the subshell, with the
+# exit status the shell uses for that signal, and leave the owner script's
+# own signal disposition unchanged.
+client_subshell_prepare() {
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
 # "true" once client_print_failure_report has printed a whole report, so an EXIT
 # trap knows whether the caller still has to be told.
 CLIENT_FAILURE_REPORTED="false"
@@ -41,8 +53,8 @@ if (( BASH_VERSINFO[0] < 4 )); then
   client_default_signals INT TERM HUP
 fi
 
-CLIENT_FAILURES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CLIENT_FAILURES_REPO_ROOT="$(cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
+CLIENT_FAILURES_DIR="$(client_subshell_prepare; cd "$(client_subshell_prepare; dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLIENT_FAILURES_REPO_ROOT="$(client_subshell_prepare; cd "${CLIENT_FAILURES_DIR}/../.." && pwd)"
 CLIENT_TROUBLESHOOTING_RUNBOOK="${CLIENT_FAILURES_REPO_ROOT}/.runbooks/system/Governed Execution ES System Bring-Up.md"
 
 client_category_auth() {
@@ -81,7 +93,7 @@ client_normalize_category() {
   local raw=$1
   local normalized
 
-  normalized="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  normalized="$(client_subshell_prepare; printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
 
   case "${normalized}" in
     auth|authorization|credential|credentials|"caller authorization / credential failure")
@@ -117,31 +129,31 @@ client_normalize_category() {
 client_category_key() {
   local canonical
 
-  canonical="$(client_normalize_category "$1")" || return 1
+  canonical="$(client_subshell_prepare; client_normalize_category "$1")" || return 1
 
   case "${canonical}" in
-    "$(client_category_auth)")
+    "$(client_subshell_prepare; client_category_auth)")
       printf '%s\n' "auth"
       ;;
-    "$(client_category_trust)")
+    "$(client_subshell_prepare; client_category_trust)")
       printf '%s\n' "trust"
       ;;
-    "$(client_category_runtime_config)")
+    "$(client_subshell_prepare; client_category_runtime_config)")
       printf '%s\n' "runtime-config"
       ;;
-    "$(client_category_readiness)")
+    "$(client_subshell_prepare; client_category_readiness)")
       printf '%s\n' "readiness"
       ;;
-    "$(client_category_substrate)")
+    "$(client_subshell_prepare; client_category_substrate)")
       printf '%s\n' "substrate"
       ;;
-    "$(client_category_execution)")
+    "$(client_subshell_prepare; client_category_execution)")
       printf '%s\n' "execution"
       ;;
-    "$(client_category_input)")
+    "$(client_subshell_prepare; client_category_input)")
       printf '%s\n' "input"
       ;;
-    "$(client_category_policy)")
+    "$(client_subshell_prepare; client_category_policy)")
       printf '%s\n' "policy"
       ;;
     *)
@@ -153,7 +165,7 @@ client_category_key() {
 client_diagnostics_command_for_category() {
   local category_key
 
-  category_key="$(client_category_key "$1")" || return 1
+  category_key="$(client_subshell_prepare; client_category_key "$1")" || return 1
   printf '%s\n' "scripts/70_diagnostics.sh --category ${category_key}"
 }
 
@@ -161,13 +173,13 @@ client_diagnostics_instruction_for_category() {
   local canonical
   local command
 
-  canonical="$(client_normalize_category "$1")" || return 1
-  if [[ "${canonical}" == "$(client_category_execution)" ]]; then
+  canonical="$(client_subshell_prepare; client_normalize_category "$1")" || return 1
+  if [[ "${canonical}" == "$(client_subshell_prepare; client_category_execution)" ]]; then
     printf '%s\n' "Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id, or scripts/70_diagnostics.sh --category execution otherwise, to collect the bounded diagnostics bundle."
     return 0
   fi
 
-  command="$(client_diagnostics_command_for_category "${canonical}")" || return 1
+  command="$(client_subshell_prepare; client_diagnostics_command_for_category "${canonical}")" || return 1
   printf '%s\n' "Run ${command} to collect the bounded diagnostics bundle."
 }
 
@@ -183,55 +195,137 @@ client_next_step_for_category() {
   # curl certificate-verify causes curl_certificate_verify and
   # curl_certificate_verify_60.
   local cause=${3:-}
+  # "false" leaves out every retry instruction: a run that ES accepted goes
+  # on, so its next step follows the run instead of asking for the request
+  # again.
+  local include_retry=${4:-true}
+  local retry_tail="."
+  local auth_retry="."
+  local policy_retry=""
+  local certificate_retry=""
   local certificate_verify_note=""
   local reference
   local diagnostics
 
-  reference="$(client_troubleshooting_reference)"
-  diagnostics="$(client_diagnostics_instruction_for_category "${category}" 2>/dev/null || true)"
+  if [[ "${include_retry}" == "true" ]]; then
+    retry_tail=" before retrying ${phase}."
+    auth_retry=", then retry ${phase}."
+    policy_retry=", so retrying ${phase} unchanged is refused again"
+    certificate_retry=" Retry ${phase} once the certificate verifies."
+  fi
+
+  reference="$(client_subshell_prepare; client_troubleshooting_reference)"
+  diagnostics="$(client_subshell_prepare; client_diagnostics_instruction_for_category "${category}" 2>/dev/null || true)"
 
   case "${category}" in
-    "$(client_category_auth)")
-      printf '%s\n' "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes), then retry ${phase}. ${diagnostics} ${reference}"
+    "$(client_subshell_prepare; client_category_auth)")
+      printf '%s\n' "Verify CALLER_CERT and CALLER_KEY are your caller identity's certificate and key, and that AGS or ES allows that identity (authorization.allowed_spiffe_path_prefixes)${auth_retry} ${diagnostics} ${reference}"
       ;;
-    "$(client_category_trust)")
-      printf '%s\n' "Check the published artifact, aggregate evidence, and EGS trust inputs before retrying ${phase}. ${diagnostics} ${reference}"
+    "$(client_subshell_prepare; client_category_trust)")
+      printf '%s\n' "Check the published artifact, aggregate evidence, and EGS trust inputs${retry_tail} ${diagnostics} ${reference}"
       ;;
-    "$(client_category_runtime_config)")
+    "$(client_subshell_prepare; client_category_runtime_config)")
       printf '%s\n' "Re-run scripts/01_bringup.sh check, then confirm ES_CONFIG.runtime_config.workload_zone_vault_config_ref.digest points at a readable ARS JSON blob. ${diagnostics} ${reference}"
       ;;
-    "$(client_category_readiness)")
+    "$(client_subshell_prepare; client_category_readiness)")
       if [[ "${cause}" == "logs_unavailable" ]]; then
         printf '%s\n' "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended. ${diagnostics} ${reference}"
       elif [[ "${cause}" == "result_unavailable" ]]; then
         printf '%s\n' "ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. ${diagnostics} ${reference}"
       else
-        printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state before retrying ${phase}. ${diagnostics} ${reference}"
+        printf '%s\n' "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state${retry_tail} ${diagnostics} ${reference}"
       fi
       ;;
-    "$(client_category_substrate)")
-      printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
+    "$(client_subshell_prepare; client_category_substrate)")
+      printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config${retry_tail} ${diagnostics} ${reference}"
       ;;
-    "$(client_category_execution)")
+    "$(client_subshell_prepare; client_category_execution)")
       printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
       ;;
-    "$(client_category_input)")
+    "$(client_subshell_prepare; client_category_input)")
       if [[ "${cause}" == "curl_certificate_verify" || "${cause}" == "curl_certificate_verify_60" ]]; then
         if [[ "${cause}" == "curl_certificate_verify_60" ]]; then
           certificate_verify_note=" If curl names no reason, also check that your own CALLER_CERT has not expired."
         fi
-        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note} Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+        printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note}${certificate_retry} ${diagnostics} ${reference}"
       else
-        printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
+        printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values${retry_tail} For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
       fi
       ;;
-    "$(client_category_policy)")
-      printf '%s\n' "ES admission policy does not permit this run as requested, so retrying ${phase} unchanged is refused again. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
+    "$(client_subshell_prepare; client_category_policy)")
+      printf '%s\n' "ES admission policy does not permit this run as requested${policy_retry}. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
       ;;
     *)
-      printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
+      if [[ "${include_retry}" == "true" ]]; then
+        printf '%s\n' "Inspect the response below and retry once the underlying issue is clear. ${diagnostics} ${reference}"
+      else
+        printf '%s\n' "Inspect the response below once the underlying issue is clear. ${diagnostics} ${reference}"
+      fi
       ;;
   esac
+}
+
+client_accepted_run_next_step() {
+  local run_id=$1
+  printf '%s\n' "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${run_id} scripts/50_lifecycle.sh."
+}
+
+client_ended_run_next_step() {
+  local run_id=$1
+  printf '%s\n' "The run has ended. Do not submit it again. See how it ended with RUN_ID=${run_id} scripts/50_lifecycle.sh."
+}
+
+client_run_outcome_next_step() {
+  local run_id=$1
+  local terminal=$2
+  if [[ "${terminal}" == "true" ]]; then
+    client_ended_run_next_step "${run_id}"
+  else
+    client_accepted_run_next_step "${run_id}"
+  fi
+}
+
+client_next_step_for_run_after_accept() {
+  local run_id=$1
+  local terminal=$2
+  local category=$3
+  local phase=$4
+  local cause=${5:-}
+  local lead
+  local advice
+
+  lead="$(client_subshell_prepare; client_run_outcome_next_step "${run_id}" "${terminal}")"
+  advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "${cause}" "false")"
+  printf '%s %s\n' "${lead}" "${advice}"
+}
+
+client_next_step_for_http_failure_after_accept() {
+  local phase=$1
+  local status=$2
+  local code=$3
+  local category=$4
+  local run_id=$5
+  local terminal=$6
+
+  client_next_step_for_run_after_accept "${run_id}" "${terminal}" "${category}" "${phase}" "${code}"
+}
+
+client_next_step_for_transport_failure_after_accept() {
+  local phase=$1
+  local curl_exit=$2
+  local category=$3
+  local run_id=$4
+  local terminal=$5
+  local cause=""
+  local suffix=""
+  local lead
+  local advice
+
+  suffix="$(client_subshell_prepare; client_transport_failure_advice_suffix "${curl_exit}")"
+  cause="$(client_subshell_prepare; client_transport_failure_certificate_verify_cause "${curl_exit}")"
+  lead="$(client_subshell_prepare; client_run_outcome_next_step "${run_id}" "${terminal}")"
+  advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "${cause}" "false")"
+  printf '%s %s%s\n' "${lead}" "${advice}" "${suffix}"
 }
 
 client_submit_ambiguity_next_step() {
@@ -240,8 +334,8 @@ client_submit_ambiguity_next_step() {
   local reference
   local diagnostics
 
-  reference="$(client_troubleshooting_reference)"
-  diagnostics="$(client_diagnostics_instruction_for_category "${category}" 2>/dev/null || true)"
+  reference="$(client_subshell_prepare; client_troubleshooting_reference)"
+  diagnostics="$(client_subshell_prepare; client_diagnostics_instruction_for_category "${category}" 2>/dev/null || true)"
   printf '%s\n' "${lead} Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first. ${diagnostics} ${reference}"
 }
 
@@ -271,6 +365,22 @@ client_interrupted_submit_next_step() {
   else
     client_submit_ambiguity_next_step "$1" "No answer to submit arrived, so ES may have started this run."
   fi
+}
+
+client_print_submit_response_save_failure() {
+  printf 'submit: could not save the response to %s\n' "$1" >&2 || true
+}
+
+client_print_accepted_run_follow_up() {
+  local run_id=$1
+  local next_step
+
+  next_step="$(client_subshell_prepare; client_accepted_run_next_step "${run_id}")"
+  printf 'submit: %s\n' "${next_step}" >&2 || true
+}
+
+client_print_accepted_run_save_failure() {
+  printf 'submit: could not save the response to %s; the run goes on. Follow it with RUN_ID=%s scripts/50_lifecycle.sh.\n' "$1" "$2" >&2 || true
 }
 
 client_trimmed_file() {
@@ -379,7 +489,7 @@ client_publish_response_artifact_digest() {
   local display
   local value
 
-  if extracted="$(python3 -I - <<'PY' "$path"
+  if extracted="$(client_subshell_prepare; python3 -I - <<'PY' "$path"
 import json
 import pathlib
 import sys
@@ -461,7 +571,7 @@ client_submit_response_run_id() {
   local extracted
   local run_id
 
-  if ! extracted="$(python3 -I - <<'PY' "$path"
+  if ! extracted="$(client_subshell_prepare; python3 -I - <<'PY' "$path"
 import json
 import pathlib
 import sys
@@ -552,7 +662,43 @@ client_print_request_line() {
   printf '%q\n' "${url}"
 }
 
+# client_run_request_status_name_is_valid NAME prints why NAME cannot hold
+# the HTTP status and returns 1 when it cannot.
+client_run_request_status_name_is_valid() {
+  local name=$1
+  local declaration
+  local flags
+
+  if ! (LC_ALL=C; [[ "${name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]); then
+    printf 'client_run_request: status variable name is invalid: %s\n' "${name:-<empty>}" >&2
+    return 1
+  fi
+  if declaration="$(client_subshell_prepare; declare -p "${name}" 2>/dev/null)"; then
+    flags="${declaration#declare -}"
+    flags="${flags%% *}"
+    case "${flags}" in
+      *r*)
+        printf 'client_run_request: status variable name is read-only: %s\n' "${name}" >&2
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+# client_run_request fills the caller's variable named by $9 with the HTTP
+# status. The wrapper declares no variable of its own, so any name the caller
+# uses, including a local of the calling function such as http_status, is
+# filled in the caller's scope.
 client_run_request() {
+  if ! client_run_request_status_name_is_valid "${9:-}"; then
+    return 2
+  fi
+  client_run_request_run "$@" || return $?
+  printf -v "$9" '%s' "${CLIENT_RUN_REQUEST_HTTP_STATUS}"
+}
+
+client_run_request_run() {
   local method=$1
   local url=$2
   local body_path=$3
@@ -561,7 +707,6 @@ client_run_request() {
   local cert=$6
   local key=$7
   local stderr_path=$8
-  local status_var=$9
 
   local -a args
   args=(
@@ -586,10 +731,16 @@ client_run_request() {
 
   local client_request_status_path
   local client_request_hup="false"
+  local client_request_errexit_was_on="false"
   local http_status=""
   local curl_exit=0
+  case "$-" in
+    *e*)
+      client_request_errexit_was_on="true"
+      ;;
+  esac
   trap 'client_request_hup="true"' HUP
-  if ! client_request_status_path="$(mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
+  if ! client_request_status_path="$(client_subshell_prepare; mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
     client_default_signals HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
@@ -614,7 +765,11 @@ client_run_request() {
   IFS= read -r -u 4 http_status
   exec 3>&-
   exec 4<&-
-  set -e
+  if [[ "${client_request_errexit_was_on}" == "true" ]]; then
+    set -e
+  else
+    set +e
+  fi
   client_default_signals INT TERM HUP
 
   if (( curl_exit != 0 )); then
@@ -624,7 +779,7 @@ client_run_request() {
     return 23
   fi
 
-  printf -v "${status_var}" '%s' "${http_status}"
+  CLIENT_RUN_REQUEST_HTTP_STATUS="${http_status}"
 }
 
 client_cleanup_request_status_files() {
@@ -647,7 +802,7 @@ client_category_for_transport_failure() {
   local stderr_path=$2
   local detail
 
-  detail="$(client_trimmed_file "${stderr_path}")"
+  detail="$(client_subshell_prepare; client_trimmed_file "${stderr_path}")"
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
     client_category_input
     return 0
@@ -781,7 +936,7 @@ client_transport_failure_has_certificate_tls_alert() {
     55|56) ;;
     *) return 1 ;;
   esac
-  normalized="$(printf '%s' "${detail}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  normalized="$(client_subshell_prepare; printf '%s' "${detail}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
   case "${normalized}" in
     *alert*)
       case "${normalized}" in
@@ -826,45 +981,62 @@ client_next_step_for_http_failure() {
   client_next_step_for_category "${category}" "${phase}" "${code}"
 }
 
+client_transport_failure_advice_suffix() {
+  local curl_exit=$1
+
+  case "${curl_exit}" in
+    52|55|56)
+      printf ' If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts.'
+      ;;
+  esac
+}
+
+client_transport_failure_certificate_verify_cause() {
+  local curl_exit=$1
+
+  if ! client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
+    return 0
+  fi
+  if [[ "${curl_exit}" == "60" ]]; then
+    printf 'curl_certificate_verify_60'
+  else
+    printf 'curl_certificate_verify'
+  fi
+}
+
 client_next_step_for_transport_failure() {
   local phase=$1
   local curl_exit=$2
   local detail=$3
   local category=$4
   local advice
-  local suffix=""
+  local suffix
+  local cause
 
-  case "${curl_exit}" in
-    52|55|56)
-      suffix=" If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts."
-      ;;
-  esac
+  suffix="$(client_subshell_prepare; client_transport_failure_advice_suffix "${curl_exit}")"
 
   if [[ "${phase}" == "submit" ]]; then
     case "${curl_exit}" in
       18|23)
         local partial_answer="The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
-        advice="$(client_submit_ambiguity_next_step "${category}" "${partial_answer}")"
+        advice="$(client_subshell_prepare; client_submit_ambiguity_next_step "${category}" "${partial_answer}")"
         printf '%s%s\n' "${advice}" "${suffix}"
         return 0
         ;;
     esac
   fi
   if client_transport_failure_may_have_started_submit "${phase}" "${curl_exit}" "${detail}"; then
-    advice="$(client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
+    advice="$(client_subshell_prepare; client_submit_ambiguity_next_step "${category}" "No answer to submit arrived, so ES may have started this run.")"
     printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
-    if [[ "${curl_exit}" == "60" ]]; then
-      advice="$(client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify_60")"
-    else
-      advice="$(client_next_step_for_category "${category}" "${phase}" "curl_certificate_verify")"
-    fi
+    cause="$(client_subshell_prepare; client_transport_failure_certificate_verify_cause "${curl_exit}")"
+    advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "${cause}")"
     printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
-  advice="$(client_next_step_for_category "${category}" "${phase}")"
+  advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}")"
   printf '%s%s\n' "${advice}" "${suffix}"
 }
 
@@ -898,12 +1070,12 @@ client_report_transport_failure() {
   local category
   local next_step
 
-  detail="$(client_trimmed_file "${stderr_path}")"
+  detail="$(client_subshell_prepare; client_trimmed_file "${stderr_path}")"
   if [[ -z "${detail}" ]]; then
     detail="curl failed for ${url}"
   fi
-  category="$(client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
-  next_step="$(client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
+  category="$(client_subshell_prepare; client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
@@ -921,15 +1093,15 @@ client_report_http_failure() {
   local category
   local next_step
 
-  code="$(client_response_error_code "${response_path}")"
-  message="$(client_response_error_message "${response_path}")"
-  body="$(client_trimmed_file "${response_path}")"
+  code="$(client_subshell_prepare; client_response_error_code "${response_path}")"
+  message="$(client_subshell_prepare; client_response_error_message "${response_path}")"
+  body="$(client_subshell_prepare; client_trimmed_file "${response_path}")"
   if [[ -z "${message}" ]]; then
     message="unexpected HTTP ${status} response"
   fi
 
-  category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
-  next_step="$(client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
+  category="$(client_subshell_prepare; client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
@@ -942,7 +1114,7 @@ client_report_local_failure() {
   local next_step=${4:-}
 
   if [[ -z "${next_step}" ]]; then
-    next_step="$(client_next_step_for_category "${category}" "${phase}")"
+    next_step="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}")"
   fi
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}"
 }
@@ -952,7 +1124,7 @@ client_require_env_or_die() {
   local name=$2
 
   if [[ -z "${!name:-}" ]]; then
-    client_report_local_failure "${phase}" "$(client_category_input)" "${name} is required"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${name} is required"
     exit 1
   fi
 }
@@ -963,7 +1135,7 @@ client_require_readable_file_or_die() {
   local path=$3
 
   if [[ ! -r "${path}" ]]; then
-    client_report_local_failure "${phase}" "$(client_category_input)" "${label} must point to a readable file: ${path}"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${label} must point to a readable file: ${path}"
     exit 1
   fi
 }
@@ -983,7 +1155,7 @@ import sys
 json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 PY
   then
-    client_report_local_failure "${phase}" "$(client_category_input)" "${label} must contain valid JSON: ${path}"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${label} must contain valid JSON: ${path}"
     exit 1
   fi
 }
@@ -993,7 +1165,7 @@ client_validate_run_id_or_die() {
   local run_id=$2
 
   if ! client_run_id_is_valid "${run_id}"; then
-    client_report_local_failure "${phase}" "$(client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
     exit 1
   fi
 }
@@ -1007,16 +1179,22 @@ client_validate_run_id_or_die() {
 # helper sends requests from it. So each of these folders must belong to the
 # caller, to root or to the user who ran sudo, and may be writable by its group
 # or by others only when it is sticky, as /tmp is.
+#
+# A folder that belongs to the overflow user, or a refusal of /, means the
+# caller cannot tell accounts apart in a sandbox, so the next step says to run
+# outside it rather than to change the folder.
 client_make_output_folder_or_die() {
   local phase=$1
   local base=$2
   local name=$3
   local checked
+  local check_status
+  local next_step
 
   (umask 077 && mkdir -p -- "${base}") || exit 1
   # The answer is BASE's real path with a slash at the end: a link on the way
   # that somebody changes later leads nowhere else.
-  if ! checked="$(python3 -I - "${base}" <<'PY'
+  if checked="$(client_subshell_prepare; python3 -I - "${base}" <<'PY'
 import os
 import pathlib
 import stat
@@ -1026,6 +1204,12 @@ base = pathlib.Path(os.path.realpath(sys.argv[1]))
 trusted = {0, os.geteuid()}
 if os.environ.get("SUDO_UID", "").isdigit():
     trusted.add(int(os.environ["SUDO_UID"]))
+overflow = None
+try:
+    with open("/proc/sys/kernel/overflowuid", encoding="ascii") as file:
+        overflow = int(file.read().strip())
+except (OSError, ValueError):
+    pass
 # From / down: in a folder that passed, no other account can replace a folder
 # that passes next, so each one stays where it was looked at. The path has no
 # link in it, so a link here was put in since then and is refused.
@@ -1044,11 +1228,20 @@ for path in [*reversed(base.parents), base]:
         problem = "can be changed by its group"
     if problem:
         print(f"the output folder {base} is refused: {path} {problem}")
+        if str(path) == "/" or info.st_uid == overflow:
+            sys.exit(2)
         sys.exit(1)
 print(os.path.join(base, ""))
 PY
   )"; then
-    client_report_local_failure "${phase}" "$(client_category_input)" "${checked:-cannot check the output folder ${base}}" "Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    :
+  else
+    check_status=$?
+    next_step="Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    if [[ ${check_status} -eq 2 ]]; then
+      next_step="The script cannot tell accounts apart in this sandbox, so run it outside the sandbox and retry."
+    fi
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${checked:-cannot check the output folder ${base}}" "${next_step}"
     exit 1
   fi
   mktemp -d "${checked}${name}-XXXXXX"
@@ -1066,6 +1259,6 @@ client_validate_integer_setting() {
     return 0
   fi
   message="${name} must be a whole number from ${min} to ${max}: ${value}"
-  client_report_local_failure "${phase}" "$(client_category_input)" "${message}"
+  client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${message}"
   exit 1
 }
