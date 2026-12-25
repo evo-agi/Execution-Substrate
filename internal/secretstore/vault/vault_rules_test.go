@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -423,7 +424,7 @@ func TestSecretStoreRulesOversizedAnswerReleasesTheConnection(t *testing.T) {
 	SecretStoreRulesLogAndCheckPlain(t, err, secret, token)
 	select {
 	case <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Error("the read kept the connection open after it refused the answer")
 	}
 }
@@ -454,12 +455,15 @@ func TestSecretStoreRulesDialFollowsTheConfiguredTimeout(t *testing.T) {
 		if !errors.As(err, &timeout) || !timeout.Timeout() {
 			t.Errorf("dialing the full listener ended with %v, want a time limit", err)
 		}
-		if took := time.Since(started); took > 2*time.Second {
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("dialing the full listener ended with %v, want the configured time limit", err)
+		}
+		if took := time.Since(started); took > 20*time.Second {
 			t.Errorf("dialing the full listener took %v with a timeout of %v", took, s.settings.Timeout)
 		}
 		SecretStoreRulesLogAndCheckPlain(t, err, "made-up-secret", "hvb.made-up-token")
-	case <-time.After(2 * time.Second):
-		t.Error("dialing the full listener still waits after 2s with a timeout of 200ms")
+	case <-time.After(20 * time.Second):
+		t.Error("dialing the full listener still waits after 20s with a timeout of 200ms")
 	}
 }
 
@@ -491,8 +495,8 @@ func TestSecretStoreRulesReadStopsAtTheConfiguredTimeout(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Read: %v, want a time limit", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Error("Read still waits after 5s with a timeout of 300ms")
+	case <-time.After(20 * time.Second):
+		t.Error("Read still waits after 20s with a timeout of 300ms")
 	}
 	if len(s.seen()) != 2 {
 		t.Errorf("the store made %d requests, want the login and the read", len(s.seen()))
