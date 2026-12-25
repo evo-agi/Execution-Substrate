@@ -313,6 +313,13 @@ remote_alpha_deploy_es_binaries_parse_host_args() {
         REMOTE_ALPHA_SUMMARY_DIR="$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")"
         shift 2
         ;;
+      --helper-started-permit)
+        if [[ -z "${2:-}" ]]; then
+          echo "--helper-started-permit needs a path" >&2
+          return 2
+        fi
+        shift 2
+        ;;
       --help|-h)
         REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP="true"
         remote_alpha_deploy_es_binaries_usage
@@ -1195,7 +1202,32 @@ main()
 PY
 }
 
+remote_alpha_deploy_es_binaries_take_start_permit() {
+  local permit_path=""
+  local have_permit="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --helper-started-permit)
+        if [[ -z "${2:-}" ]]; then
+          echo "--helper-started-permit needs a path" >&2
+          return 2
+        fi
+        permit_path="$2"
+        have_permit="true"
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  if [[ "${have_permit}" == "true" ]]; then
+    rmdir -- "${permit_path}" || return 1
+  fi
+}
+
 remote_alpha_deploy_es_binaries_host_main() {
+  remote_alpha_deploy_es_binaries_take_start_permit "$@" || return $?
   remote_alpha_deploy_es_binaries_require_pinned_slice_inputs || return 1
   remote_alpha_deploy_es_binaries_defaults
   remote_alpha_deploy_es_binaries_parse_host_args "$@" || return $?
@@ -1556,15 +1588,15 @@ mkdir -p -- "${upload_root}/scripts/internal" "${upload_root}/payload"' \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}"
 }
 
-# The artifact folder of an interactive run also gets one permit for each run
-# of the helper (stage_helper_start_state).
+# The artifact folder gets one permit for each run of the helper. A batch
+# passes the permit to the helper, which takes it away as it starts; when a
+# batch fails (stage_helper_start_state) a permit still there shows that the
+# helper did not start, and the wrapper takes it away so a late batch cannot
+# start it later.
 remote_alpha_deploy_es_binaries_stage_remote_prepare_artifact_root() {
-  set -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}"
-  if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-    set -- "$@" \
-      "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}" \
-      "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
-  fi
+  set -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch \
     'set -euo pipefail
 rm -rf -- "$1"
@@ -1638,13 +1670,13 @@ exit 4' \
   esac
 }
 
-# Whether an interactive batch that ended with BATCH_STATUS started root's
-# helper: started, not_started, or unknown (the host does not show it). The
-# batch removes the empty folder PERMIT_PATH right before it starts the
-# helper, and stops if it cannot. After a failed batch this removes it too.
-# Only one of the two can, so once this says not_started, a batch that still
-# runs on the host after its connection broke cannot start the helper any
-# more, and neither can it once the cleanup has removed the artifact folder.
+# Whether a batch that ended with BATCH_STATUS started root's helper:
+# started, not_started, or unknown (the host does not show it). The helper
+# removes the empty folder PERMIT_PATH as it starts (an interactive batch
+# removes it right before it starts the helper). After a failed batch this
+# removes it too. Only one can, so once this says not_started, a batch that
+# still runs on the host after its connection broke cannot start the helper
+# any more, and neither can it once the cleanup has removed the artifact folder.
 remote_alpha_deploy_es_binaries_stage_helper_start_state() {
   local batch_status=$1
   local permit_path=$2
@@ -2155,33 +2187,20 @@ PY
 
 remote_alpha_deploy_es_binaries_stage_run_remote_check_only() {
   local output_path=$1
-  local script stderr_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/check-helper-stderr.txt"
+  local script
   script="$(cat <<EOF
 set -euo pipefail
 staged_wrapper=\$1
-stderr_path=\$2
-sudo -n -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+permit_path=\$2
+sudo -n true || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 status=0
-sudo -n "\${staged_wrapper}" --check-only 2>"\${stderr_path}" || status=\$?
-cat -- "\${stderr_path}" >&2 || true
-refused=false
-if [[ "\${status}" == "1" ]]; then
-  while IFS= read -r line || [[ -n "\${line}" ]]; do
-    if [[ "\${line}" == sudo:* ]]; then
-      refused=true
-      break
-    fi
-  done <"\${stderr_path}"
-fi
-unlink "\${stderr_path}" 2>/dev/null || true
-if [[ "\${refused}" == "true" ]]; then
-  exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
-fi
+sudo -n "\${staged_wrapper}" --check-only --helper-started-permit "\${permit_path}" || status=\$?
 exit "\${status}"
 EOF
 )"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" "${stderr_path}" >"${output_path}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}" >"${output_path}"
 }
 
 remote_alpha_deploy_es_binaries_stage_validate_check_report() {
@@ -2248,28 +2267,17 @@ PY
 }
 
 remote_alpha_deploy_es_binaries_stage_run_remote_apply() {
-  local script stderr_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}/apply-helper-stderr.txt"
+  local script
   script="$(cat <<EOF
 set -euo pipefail
 staged_wrapper=\$1
 summary_path=\$2
 apply_stdout=\$3
-stderr_path=\$4
-sudo -n -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+permit_path=\$4
+sudo -n true || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 status=0
-sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}" 2>"\${stderr_path}" || status=\$?
-cat -- "\${stderr_path}" >&2 || true
-refused=false
-if [[ "\${status}" == "1" ]]; then
-  while IFS= read -r line || [[ -n "\${line}" ]]; do
-    if [[ "\${line}" == sudo:* ]]; then
-      refused=true
-      break
-    fi
-  done <"\${stderr_path}"
-fi
-unlink "\${stderr_path}" 2>/dev/null || true
-if [[ "\${refused}" == "true" ]]; then
+sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" --helper-started-permit "\${permit_path}" >"\${apply_stdout}" || status=\$?
+if [[ "\${status}" == "1" && -e "\${permit_path}" && ! -s "\${apply_stdout}" ]]; then
   exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 fi
 exit "\${status}"
@@ -2279,7 +2287,7 @@ EOF
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}" \
-    "${stderr_path}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
 }
 
 remote_alpha_deploy_es_binaries_stage_run_interactive_apply_sequence() {
@@ -2785,10 +2793,27 @@ done' \
     remote_alpha_deploy_es_binaries_stage_run_remote_check_only "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}"
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=$?
     set -e
-    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=""
-      remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused for root-owned staged ES binary deployment execution"
-      return 1
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}" != "0" ]]; then
+      local check_start_state="started"
+      if [[ ! -s "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}" ]]; then
+        check_start_state="$(
+          remote_alpha_deploy_es_binaries_stage_helper_start_state \
+            "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}" \
+            "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}"
+        )"
+      fi
+      if [[ "${check_start_state}" == "not_started" ]]; then
+        local check_batch_status="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=""
+        if [[ "${check_batch_status}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ||
+          "${check_batch_status}" == "1" ]]; then
+          remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused for root-owned staged ES binary deployment execution"
+        else
+          remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error \
+            "the check-only batch ended with exit status ${check_batch_status} before the check-only helper started"
+        fi
+        return 1
+      fi
     fi
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
   fi
@@ -2854,14 +2879,37 @@ done' \
     remote_alpha_deploy_es_binaries_stage_run_remote_apply
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=$?
     set -e
-    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
-      local apply_batch_status="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}"
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=""
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN="false"
-      REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
-      remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused before ES binary deployment apply started"
-      echo "remote alpha ES binary deployment: the apply batch ended with exit status ${apply_batch_status} before apply started; nothing was deployed" >&2
-      return 1
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" != "0" ]]; then
+      local apply_start_state
+      apply_start_state="$(
+        remote_alpha_deploy_es_binaries_stage_helper_start_state \
+          "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" \
+          "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
+      )"
+      local apply_stdout_state="absent"
+      if [[ "${apply_start_state}" == "not_started" ]]; then
+        apply_stdout_state="$(
+          remote_alpha_deploy_es_binaries_stage_remote_file_state \
+            "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}"
+        )"
+      fi
+      if [[ "${apply_start_state}" == "not_started" && "${apply_stdout_state}" == "present" ]]; then
+        apply_start_state="started"
+      fi
+      if [[ "${apply_start_state}" == "not_started" ]]; then
+        local apply_batch_status="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=""
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN="false"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
+        if [[ "${apply_batch_status}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
+          remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused before ES binary deployment apply started"
+        else
+          remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error \
+            "the apply batch ended with exit status ${apply_batch_status} before ES binary deployment apply started"
+        fi
+        echo "remote alpha ES binary deployment: the apply batch ended with exit status ${apply_batch_status} before apply started; nothing was deployed" >&2
+        return 1
+      fi
     fi
   fi
 
