@@ -78,7 +78,7 @@ case "$1" in
   cat) exec cat "$CONFIG.as-root" ;;
   python3) : >"$CALLS.moved"; echo "move raft" >>"$CALLS"; exit 0 ;;
 esac
-exec "$@"
+SUDO_UID=1000 exec "$@"
 `)
 	writeExecutable(t, h.bin, "pgrep", "#!/bin/sh\nexit 1\n")
 	// After the move, the operator presses Ctrl-C at every stop. A command is in
@@ -89,6 +89,7 @@ case "$*" in
   *--property=ActiveState*) echo "${ACTIVE_STATE-inactive}" ;;
   show*) ;;
   *)
+    [ -n "${SUDO_UID-}" ] || { echo "systemctl $* needs sudo"; exit 1; }
     call="systemctl $*"
     trap 'echo "$call" >>"$CALLS"' EXIT
     if [ -e "$CALLS.moved" ]; then
@@ -242,6 +243,12 @@ func TestRemoteAlphaResetDisposableVaultRunsNoVaultCommandWithoutACertificateChe
 		}},
 		{"http address given", func(t *testing.T, h vaultResetHost) ([]string, string) {
 			return []string{"--vault-cacert", h.ca, "--vault-addr", "http://127.0.0.1:8200"}, notHTTPS("http://127.0.0.1:8200")
+		}},
+		{"http address with https in its path", func(t *testing.T, h vaultResetHost) ([]string, string) {
+			return []string{"--vault-cacert", h.ca, "--vault-addr", "http://127.0.0.1:8200/https://"}, notHTTPS("http://127.0.0.1:8200/https://")
+		}},
+		{"address of a scheme that begins with https", func(t *testing.T, h vaultResetHost) ([]string, string) {
+			return []string{"--vault-cacert", h.ca, "--vault-addr", "https+unix://run"}, notHTTPS("https+unix://run")
 		}},
 		{"socket address given", func(t *testing.T, h vaultResetHost) ([]string, string) {
 			return []string{"--vault-cacert", h.ca, "--vault-addr", "unix:///run/vault.sock"}, notHTTPS("unix:///run/vault.sock")
