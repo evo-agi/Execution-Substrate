@@ -84,9 +84,9 @@ func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
 // full-width digit and a superscript digit.
 var clientRunIDNonASCIICharacters = []string{"á", "ä", "٣", "０", "²"}
 
-// The client's run ID check is ES's own pattern (es/admission
+// The client's shared run ID check is ES's own pattern (es/admission
 // executionlocator.go runIDPattern), in the C locale, so the client refuses
-// exactly what ES refuses.
+// exactly what ES refuses in both the answer and RUN_ID of the user.
 func TestClientRunIDCheckUsesESAdmissionsPattern(t *testing.T) {
 	read := func(rel string) string {
 		body, err := os.ReadFile(repoPath(rel))
@@ -95,7 +95,7 @@ func TestClientRunIDCheckUsesESAdmissionsPattern(t *testing.T) {
 		}
 		return string(body)
 	}
-	client := regexp.MustCompile(`(?m)^  if ! \(LC_ALL=C; \[\[ "\$\{run_id\}" =~ (\S+) \]\]\); then$`).FindAllStringSubmatch(read("scripts/internal/client_failures.sh"), -1)
+	client := regexp.MustCompile(`(?m)^  \(LC_ALL=C; \[\[ "\$\{run_id\}" =~ (\S+) \]\]\)$`).FindAllStringSubmatch(read("scripts/internal/client_failures.sh"), -1)
 	es := regexp.MustCompile("(?m)^var runIDPattern = regexp\\.MustCompile\\(`([^`]+)`\\)$").FindAllStringSubmatch(read("es/admission/executionlocator.go"), -1)
 	if len(client) != 1 || len(es) != 1 {
 		t.Fatalf("found %d run ID checks in scripts/internal/client_failures.sh and %d runIDPattern in es/admission/executionlocator.go, want 1 and 1", len(client), len(es))

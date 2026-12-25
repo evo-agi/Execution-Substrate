@@ -35,6 +35,7 @@ tmp_stderr="$(mktemp)"
 # about the run.
 SUBMIT_IN_FLIGHT="false"
 submit_status=""
+submit_response_save_failed="false"
 
 cleanup() {
   local category
@@ -63,6 +64,17 @@ trap cleanup EXIT
 # trap with SIGPIPE before it has removed its temporary files.
 trap '' PIPE
 
+# Bash 3.2 keeps a failed builtin write in its stream buffer, which later
+# command substitutions capture. Printing through cat keeps that buffer out
+# of the script and reports a closed stdout as a nonzero status.
+write_stdout_line() {
+  printf '%s\n' "$1" | cat 2>/dev/null
+}
+
+write_stdout_payload() {
+  client_print_payload "$1" | cat 2>/dev/null
+}
+
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 submit_request_ok="false"
@@ -74,34 +86,81 @@ else
 fi
 if [[ "${submit_request_ok}" != "true" ]]; then
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-    cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null || true
+    if [[ -d "${SUBMIT_RESPONSE}" ]]; then
+      submit_response_save_failed="true"
+    elif ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+      submit_response_save_failed="true"
+    fi
   fi
   client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${SUBMIT_URL}"
+  if [[ -n "${SUBMIT_RESPONSE:-}" && "${submit_response_save_failed}" == "true" ]]; then
+    printf 'submit: could not save the response to %s\n' "${SUBMIT_RESPONSE}" >&2
+  fi
   exit "${curl_exit}"
 fi
 
 if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-  cp "${tmp_response}" "${SUBMIT_RESPONSE}"
-  echo "saved submit response to ${SUBMIT_RESPONSE}"
+  if [[ -d "${SUBMIT_RESPONSE}" ]]; then
+    submit_response_save_failed="true"
+  elif ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+    submit_response_save_failed="true"
+  else
+    write_stdout_line "saved submit response to ${SUBMIT_RESPONSE}" || true
+  fi
 fi
 
 if [[ "${submit_status}" != "202" ]]; then
   client_report_http_failure "${PHASE}" "${submit_status}" "${tmp_response}"
+  if [[ "${submit_response_save_failed}" == "true" ]]; then
+    printf 'submit: could not save the response to %s\n' "${SUBMIT_RESPONSE}" >&2
+  fi
   exit 22
 fi
 
-echo "submit: accepted"
+run_id="$(client_submit_response_run_id "${tmp_response}" 2>/dev/null)" || run_id=""
+if [[ -z "${run_id}" ]]; then
+  failure_category="$(client_category_readiness)"
+  failure_next_step="$(client_next_step_for_missing_run_id "${failure_category}")"
+  client_print_failure_report "${PHASE}" "${failure_category}" "submit response omitted run_id" "${failure_next_step}" "${submit_status}" "invalid_submit_response"
+  printf 'response:\n' >&2
+  client_print_payload "${tmp_response}" >&2
+  if [[ "${submit_response_save_failed}" == "true" ]]; then
+    printf 'submit: could not save the response to %s\n' "${SUBMIT_RESPONSE}" >&2
+  fi
+  exit 1
+fi
+
+accepted_output_failed() {
+  local run_id=$1
+
+  SUBMIT_IN_FLIGHT="false"
+  printf 'submit: ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=%s scripts/50_lifecycle.sh.\n' "${run_id}" >&2
+  exit 1
+}
+
+if ! write_stdout_line "submit: accepted"; then
+  accepted_output_failed "${run_id}"
+fi
 SUBMIT_IN_FLIGHT="false"
-client_print_payload "${tmp_response}"
-printf '\n'
-
-python3 -I - <<'PY' "${tmp_response}"
-import json, pathlib, sys
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text())
-for key in ("run_id", "status"):
-    value = payload.get(key, "")
-    if value:
-        print(f"{key.upper()}={value}")
-PY
-
-echo "note: submit acceptance does not prove runtime success. Use RUN_ID with scripts/50_lifecycle.sh."
+if ! write_stdout_payload "${tmp_response}"; then
+  accepted_output_failed "${run_id}"
+fi
+if ! write_stdout_line ""; then
+  accepted_output_failed "${run_id}"
+fi
+if ! write_stdout_line "RUN_ID=${run_id}"; then
+  accepted_output_failed "${run_id}"
+fi
+submit_response_status="$(client_submit_response_status "${tmp_response}" 2>/dev/null || true)"
+if [[ -n "${submit_response_status}" ]]; then
+  if ! write_stdout_line "STATUS=${submit_response_status}"; then
+    accepted_output_failed "${run_id}"
+  fi
+fi
+if ! write_stdout_line "note: submit acceptance does not prove runtime success. Use RUN_ID with scripts/50_lifecycle.sh."; then
+  accepted_output_failed "${run_id}"
+fi
+if [[ "${submit_response_save_failed}" == "true" ]]; then
+  printf 'submit: could not save the response to %s; the run goes on. Follow it with RUN_ID=%s scripts/50_lifecycle.sh.\n' "${SUBMIT_RESPONSE}" "${run_id}" >&2
+  exit 1
+fi

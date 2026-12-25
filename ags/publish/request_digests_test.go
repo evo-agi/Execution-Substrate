@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -36,10 +37,11 @@ func digestValidationRequest() PublishRequest {
 }
 
 // AGS accepts a labeled SHA-256 digest in each request digest field only in
-// the exact form: a blank before it, a blank after it or a line end after it
-// is refused with the same status, code and message as another malformed
-// digest in that field, before AGS signs anything or contacts ARS, so nothing
-// is read, stored or started for the refused request.
+// the exact form: "sha256:" and 64 lower-case hex digits, with nothing before
+// or after. Upper-case hex digits, a blank before it, a blank after it or a
+// line end after it are refused with the same status, code and message as
+// another malformed digest in that field, before AGS signs anything or
+// contacts ARS, so nothing is read, stored or started for the refused request.
 func TestPublishRefusesPaddedDigests(t *testing.T) {
 	var registryRequests atomic.Int32
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,22 +88,23 @@ func TestPublishRefusesPaddedDigests(t *testing.T) {
 			if registryRequests.Load() != 0 || signer.calls.Load() != 0 {
 				t.Fatalf("malformed %s had effects: registry requests=%d signer calls=%d", field.name, registryRequests.Load(), signer.calls.Load())
 			}
-			for padName, padded := range map[string]string{
-				"blank before":   " " + field.digest,
-				"blank after":    field.digest + " ",
-				"line end after": field.digest + "\n",
+			for variantName, variant := range map[string]string{
+				"upper-case hex digits": "sha256:" + strings.ToUpper(strings.TrimPrefix(field.digest, "sha256:")),
+				"blank before":          " " + field.digest,
+				"blank after":           field.digest + " ",
+				"line end after":        field.digest + "\n",
 			} {
-				t.Run(padName, func(t *testing.T) {
+				t.Run(variantName, func(t *testing.T) {
 					registryRequests.Store(0)
 					signer.calls.Store(0)
 					request := digestValidationRequest()
-					field.set(&request, padded)
+					field.set(&request, variant)
 					_, err := service.Publish(context.Background(), caller, request)
 					if err == nil || *err != *wantErr {
-						t.Fatalf("%s with %s %q: got %+v, want %+v", field.name, padName, padded, err, wantErr)
+						t.Fatalf("%s with %s %q: got %+v, want %+v", field.name, variantName, variant, err, wantErr)
 					}
 					if registryRequests.Load() != 0 || signer.calls.Load() != 0 {
-						t.Fatalf("%s with %s %q had effects: registry requests=%d signer calls=%d", field.name, padName, padded, registryRequests.Load(), signer.calls.Load())
+						t.Fatalf("%s with %s %q had effects: registry requests=%d signer calls=%d", field.name, variantName, variant, registryRequests.Load(), signer.calls.Load())
 					}
 				})
 			}

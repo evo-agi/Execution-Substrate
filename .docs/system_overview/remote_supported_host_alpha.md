@@ -185,6 +185,15 @@ The suggested output artifact name is:
 
 - `runtime-security-boundary-check.json`
 
+The checker prints its summary on standard output, and with `--summary-path`
+also writes it there as mode `0644` after the summary's folder passes the
+shared output-folder rule (`remote_alpha_prepare_output_dir`) before the check
+and again before the write, refusing a path that names a folder or a symbolic
+link. The working copy of the summary lives in a private `mktemp -d` folder
+with mode `0700` under `${TMPDIR:-/tmp}` and is removed when the checker ends,
+including on failure or interrupt, so no working copy stays and no file is
+left behind without `--summary-path`.
+
 Required top-level fields for
 `execution-substrate.remote-alpha.runtime-security-boundary-check.v1` are:
 
