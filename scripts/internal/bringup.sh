@@ -1098,6 +1098,8 @@ import sys
 address_helper = pathlib.Path(sys.argv[1])
 address_spec = importlib.util.spec_from_file_location("workload_zone_vault_address", address_helper)
 address_module = importlib.util.module_from_spec(address_spec)
+# Reading the rule must not leave a __pycache__ folder in the checkout.
+sys.dont_write_bytecode = True
 address_spec.loader.exec_module(address_module)
 validate_address = address_module.validate_workload_zone_vault_address
 trim_go_space = address_module.trim_go_space

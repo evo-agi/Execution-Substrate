@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,5 +174,46 @@ func TestBringupWorkloadZoneVaultAddressMatchesES(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The check reads the address rule from a file beside bringup.sh. Python
+// would keep a compiled copy of it in a __pycache__ folder there, so a health
+// check would leave a file behind in the checkout.
+func TestBringupWorkloadZoneVaultCheckLeavesNoFileBesideTheScripts(t *testing.T) {
+	scripts := filepath.Join(t.TempDir(), "internal")
+	if err := os.CopyFS(scripts, os.DirFS(repoPath("scripts/internal"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(scripts, "__pycache__")); err != nil {
+		t.Fatal(err)
+	}
+	blob := filepath.Join(t.TempDir(), "blob.json")
+	const config = `{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"r","jwt_audience":"vault"}}`
+	if err := os.WriteFile(blob, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names := func() []string {
+		entries, err := os.ReadDir(scripts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, entry := range entries {
+			out = append(out, entry.Name())
+		}
+		return out
+	}
+	before := names()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "bash", "-c", `source "$1/bringup.sh"; workload_zone_vault_blob_summary "$2" sha256:test`,
+		"vault-check", scripts, blob)
+	output, err := command.CombinedOutput()
+	if err != nil || !strings.Contains(string(output), "ready=true") {
+		t.Fatalf("the check of a good blob: %v\n%s", err, output)
+	}
+	if after := names(); !slices.Equal(before, after) {
+		t.Fatalf("the check left something beside the scripts:\nbefore %v\nafter %v", before, after)
 	}
 }
