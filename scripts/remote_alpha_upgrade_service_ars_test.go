@@ -864,6 +864,76 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 	})
 }
 
+// An ES that was not ready before and still is not is named after a run that
+// succeeded. When its unit ran before the run and does not run now, the line
+// says so; in the other three combinations of the unit state before and after
+// it says it was not ready before either.
+func TestARSUpgradeSaysWhenADependentThatRanBeforeDoesNotRunNow(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheck(t, "arsconfigcheck")
+	const (
+		notReady = "ES is not ready. It was not ready before either, so this run did not wait for it\n"
+		wasDown  = "ES ran before and does not run now\n"
+	)
+	for _, tc := range []struct {
+		name    string
+		prepare func(h *agsHost)
+		change  func(h *agsHost)
+		before  bool // whether ES runs before apply
+		after   bool // whether ES runs after apply
+		want    string
+	}{
+		{"ran before and runs now, not ready",
+			func(h *agsHost) { h.mark("unhealthy-es", "") }, nil, true, true, notReady},
+		{"ran before and does not run now",
+			func(h *agsHost) {
+				h.mark("unhealthy-es", "")
+				h.mark("down-es-at-restart-1", "failed")
+			}, nil, true, false, wasDown},
+		{"did not run before and runs now, not ready",
+			func(h *agsHost) { h.mark("inactive-es", "") },
+			func(h *agsHost) {
+				if err := os.Remove(filepath.Join(h.state, "inactive-es")); err != nil {
+					h.t.Fatal(err)
+				}
+				h.mark("unhealthy-es", "")
+			}, false, true, notReady},
+		{"did not run before and does not run now",
+			func(h *agsHost) { h.mark("inactive-es", "") }, nil, false, false, notReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newARSHost(t, checker)
+			tc.prepare(h)
+			if h.runs("es") != tc.before {
+				t.Fatalf("ES runs before apply: %v, want %v", h.runs("es"), tc.before)
+			}
+			var out string
+			var report map[string]any
+			var code int
+			if tc.change == nil {
+				report, out, code = h.apply()
+			} else {
+				resume := h.pausedRun("inspected", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+				tc.change(h)
+				out, code = resume()
+			}
+			if code != 0 {
+				t.Fatalf("apply: exit %d\n%s", code, out)
+			}
+			if h.runs("es") != tc.after {
+				t.Fatalf("ES runs after apply: %v, want %v", h.runs("es"), tc.after)
+			}
+			if !strings.HasSuffix(out, tc.want) {
+				t.Fatalf("apply did not end with %q:\n%s", tc.want, out)
+			}
+			if report != nil && report["result"] != "upgraded" {
+				t.Fatalf("apply result %v", report["result"])
+			}
+		})
+	}
+}
+
 // A service that was ready and that systemd left down, as it leaves an ES that
 // ended too often while ARS was away, is started once when ARS is ready; one
 // that was not ready is left as it is.

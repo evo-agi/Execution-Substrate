@@ -1233,13 +1233,23 @@ def ready_dependents(seen):
     return [name for name, state in seen.items() if state["ready"]]
 
 
-def say_what_was_down(seen):
+def say_what_was_down(seen, before):
     """After a run that succeeded: name each dependent that is not ready, or
-    of which that cannot be read. The run did not require it."""
+    of which that cannot be read. The run did not require it. One whose unit
+    ran before and does not run now is named so."""
+    ran = running_dependents(before.get("dependents", {}))
     for name, state in seen.get("dependents", {}).items():
-        if not state["ready"]:
-            say(cannot_be_asked(name, state) or f"{LABELS[name]} is not ready. It was not ready before either, so this "
-                "run did not wait for it", sys.stderr)
+        if state["ready"]:
+            continue
+        problem = cannot_be_asked(name, state)
+        if problem:
+            say(problem, sys.stderr)
+            continue
+        if name in ran and is_down(state):
+            say(f"{LABELS[name]} ran before and does not run now", sys.stderr)
+        else:
+            say(f"{LABELS[name]} is not ready. It was not ready before either, so this run did not wait for it",
+                sys.stderr)
 
 
 def start_dependent(name):
@@ -2978,7 +2988,7 @@ def cmd_apply(args):
     if problem:
         raise Failed(problem)
     log("summary written to " + os.path.join(backup_dir, SUMMARY))
-    say_what_was_down(report["after"])
+    say_what_was_down(report["after"], report.get("before", {}))
 
 
 def cmd_rollback(args):
@@ -3073,7 +3083,7 @@ def cmd_rollback(args):
         raise Failed(f"rollback {outcome_text(report, backup_dir, ready)}" + (f"; {problem}" if problem else ""))
     if problem:
         raise Failed(problem)
-    say_what_was_down(report["after_rollback"])
+    say_what_was_down(report["after_rollback"], report.get("before", {}))
 
 
 # The build.
