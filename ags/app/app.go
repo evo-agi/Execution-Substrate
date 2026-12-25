@@ -15,7 +15,6 @@ import (
 	"execution-substrate/ags/api"
 	"execution-substrate/ags/config"
 	"execution-substrate/ags/publish"
-	"execution-substrate/internal/pathtrust"
 )
 
 type App struct {
@@ -33,7 +32,7 @@ func New(cfg config.Config) (*App, error) {
 		return nil, err
 	}
 	// Before the first of them is opened (internal/pathtrust).
-	if err := pathtrust.Service("AGS").Check(cfg.TrustedPaths()...); err != nil {
+	if err := cfg.CheckTrustedPaths(); err != nil {
 		return nil, err
 	}
 

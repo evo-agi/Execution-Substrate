@@ -60,7 +60,7 @@ func (h *agsHost) requireNoTemporaryFile() {
 // forget the earlier starts before each restart, whatever the limit is.
 func TestServiceUpgradeRestartsAServiceThatUsedUpItsStarts(t *testing.T) {
 	t.Parallel()
-	arsChecker, egsChecker := buildConfigCheck(t, "arsconfigcheck"), buildConfigCheck(t, "egsconfigcheck")
+	arsChecker, egsChecker := buildConfigCheckBeforePathRule(t, "arsconfigcheck"), buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	for _, service := range []string{"ars", "egs"} {
 		t.Run(service+"/before the upgrade", func(t *testing.T) {
 			t.Parallel()
@@ -103,7 +103,7 @@ func TestServiceUpgradeRestartsAServiceThatUsedUpItsStarts(t *testing.T) {
 // two back and restarts ARS would stop an ARS that ran.
 func TestARSUpgradeRollbackThatCannotWriteChangesNothing(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, point := range []string{"beside-written:ars", "copy-written:ars", "beside-written:ars.json", "copy-written:ars.json"} {
 		_, name, _ := strings.Cut(point, ":")
 		t.Run("rollback/"+point, func(t *testing.T) {
@@ -163,7 +163,7 @@ func TestARSUpgradeRollbackThatCannotWriteChangesNothing(t *testing.T) {
 // unless its mode is another one.
 func TestARSUpgradeRollbackWritesOnlyWhatIsNotBack(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	stopped := func(t *testing.T) (*agsHost, []byte) {
 		h := newARSHost(t, checker)
 		oldConfig := h.read(h.config())
@@ -325,7 +325,7 @@ exec "$0.real" "$@"
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHostOf(t, tc.service, buildConfigCheck(t, tc.service+"configcheck"))
+			h := newHostOf(t, tc.service, buildConfigCheckBeforePathRule(t, tc.service+"configcheck"))
 			oldConfig := h.read(h.config())
 			pauseCurl(h)
 			h.mark(unhealthy(tc.service), "")
@@ -416,7 +416,7 @@ exec "$0.real" "$@"
 	}
 	t.Run("the binary and the config", func(t *testing.T) {
 		t.Parallel()
-		h := newHostOf(t, "ags", buildConfigCheck(t, "agsconfigcheck"))
+		h := newHostOf(t, "ags", buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 		oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
 		pauseCurl(h)
 		h.mark("unhealthy-after-restart-1", "")
@@ -466,7 +466,7 @@ exec "$0.real" "$@"
 	})
 	t.Run("a copy that cannot be kept", func(t *testing.T) {
 		t.Parallel()
-		h := newHostOf(t, "ags", buildConfigCheck(t, "agsconfigcheck"))
+		h := newHostOf(t, "ags", buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 		pauseCurl(h)
 		h.mark("unhealthy-after-restart-1", "")
 		var changed []byte
@@ -500,7 +500,7 @@ exec "$0.real" "$@"
 	})
 	t.Run("a later rollback accepts the backup with the kept copy", func(t *testing.T) {
 		t.Parallel()
-		h := newHostOf(t, "ags", buildConfigCheck(t, "agsconfigcheck"))
+		h := newHostOf(t, "ags", buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 		oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
 		h.mark("proc-root-once-at-restart-ags", t.TempDir())
 		pauseCurl(h)
@@ -545,7 +545,7 @@ exec "$0.real" "$@"
 // only with both the binary and ars.json back.
 func TestARSUpgradeRollbackStopsAtAFileThatDoesNotGoBack(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	// inTheWay puts a folder where a file is, which no rename replaces.
 	inTheWay := func(h *agsHost, rel string) {
 		if err := os.Remove(h.path(rel)); err != nil {
@@ -689,7 +689,7 @@ func TestARSUpgradeRollbackStopsAtAFileThatDoesNotGoBack(t *testing.T) {
 // it and starts it, and is not rolled_back without it.
 func TestServiceUpgradeRollbackBringsBackWhatRanBeforeTheUpgrade(t *testing.T) {
 	t.Parallel()
-	arsChecker, egsChecker := buildConfigCheck(t, "arsconfigcheck"), buildConfigCheck(t, "egsconfigcheck")
+	arsChecker, egsChecker := buildConfigCheckBeforePathRule(t, "arsconfigcheck"), buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	for service, point := range map[string]string{"ars": "temp-written:ars", "egs": "write-summary.json"} {
 		for _, state := range []string{"failed", "inactive"} {
 			for _, comesBack := range []bool{true, false} {
@@ -756,7 +756,7 @@ func TestServiceUpgradeRollbackReadsWhatWasReady(t *testing.T) {
 	}
 	t.Run("ars", func(t *testing.T) {
 		t.Parallel()
-		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 		h.upgrade()
 		for _, tc := range []struct {
 			value any
@@ -783,7 +783,7 @@ func TestServiceUpgradeRollbackReadsWhatWasReady(t *testing.T) {
 	})
 	t.Run("ags", func(t *testing.T) {
 		t.Parallel()
-		h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+		h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 		h.upgrade()
 		if _, there := h.record(h.onlyBackup(), "manifest.json")["ready_dependents"]; there {
 			t.Fatalf("AGS's backup names dependents")
@@ -802,7 +802,7 @@ func TestServiceUpgradeRollbackReadsWhatWasReady(t *testing.T) {
 // stays, whether the upgrade ended or was stopped.
 func TestServiceUpgradeRollbackLeavesWhatTheUpgradeDidNotChange(t *testing.T) {
 	t.Parallel()
-	arsChecker, egsChecker := buildConfigCheck(t, "arsconfigcheck"), buildConfigCheck(t, "egsconfigcheck")
+	arsChecker, egsChecker := buildConfigCheckBeforePathRule(t, "arsconfigcheck"), buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	for _, stopped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("egs.json, the upgrade stopped: %v", stopped), func(t *testing.T) {
 			t.Parallel()
@@ -864,7 +864,7 @@ func TestServiceUpgradeRollbackLeavesWhatTheUpgradeDidNotChange(t *testing.T) {
 	})
 	t.Run("the binary", func(t *testing.T) {
 		t.Parallel()
-		h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+		h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 		oldConfig := h.read(h.config())
 		h.write(h.binary(), newAGSBuild, 0o755)
 		h.upgrade()
@@ -885,7 +885,7 @@ func TestServiceUpgradeRollbackLeavesWhatTheUpgradeDidNotChange(t *testing.T) {
 // into ags.json since, and would then stay down.
 func TestServiceUpgradeRollbackOfAGSRefusesAChangedFile(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	for _, stopped := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the upgrade stopped: %v", stopped), func(t *testing.T) {
 			t.Parallel()
@@ -936,7 +936,7 @@ func TestServiceUpgradeRollbackOfAGSRefusesAChangedFile(t *testing.T) {
 // back, and the advice is to make the later change again, not to lose it.
 func TestServiceUpgradeRollbackAdviceKeepsALaterChange(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.killAt("write-summary.json", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
 	h.write(h.config(), append(h.read(h.config()), '\n'), 0o640)
 	dir := h.onlyBackup()
@@ -963,7 +963,7 @@ func TestServiceUpgradeRollbackRefusesWhileAnotherBackupIsUnfinished(t *testing.
 	for _, service := range []string{"ars", "ags"} {
 		t.Run(service, func(t *testing.T) {
 			t.Parallel()
-			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+			h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 			oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
 			h.upgrade()
 			older := h.onlyBackup()
@@ -1047,7 +1047,7 @@ func TestServiceUpgradeRollbackRefusesWhileAnotherBackupIsUnfinished(t *testing.
 // what to do next, as a rollback of an upgrade that did not finish does.
 func TestServiceUpgradeRollbackOfAFinishedUpgradeSaysWhatToDo(t *testing.T) {
 	t.Parallel()
-	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	changed := bytes.Replace(h.read(h.config()), []byte(`"service/control-plane"`), []byte(`"service/control-plane",
@@ -1072,7 +1072,7 @@ func TestServiceUpgradeRollbackOfAFinishedUpgradeSaysWhatToDo(t *testing.T) {
 // that stayed is named until someone removes it.
 func TestServiceUpgradeLeavesNoCopyOfTheConfig(t *testing.T) {
 	t.Parallel()
-	egsChecker := buildConfigCheck(t, "egsconfigcheck")
+	egsChecker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	folders := func(t *testing.T, h *agsHost) []string {
 		t.Helper()
 		var out []string
@@ -1175,7 +1175,7 @@ func TestServiceUpgradeLeavesNoCopyOfTheConfig(t *testing.T) {
 // or cannot tell: the last line says why.
 func TestServiceUpgradeRollbackThatCannotTellWhatRuns(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	const advice = ": run `systemctl reset-failed egs es`, then `systemctl restart egs`, then `systemctl start es`; if one stays down, `journalctl -u <its name>` says why\n"
 	for _, tc := range []struct {
 		name    string
@@ -1281,7 +1281,7 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 	for _, service := range []string{"ars", "ags", "egs"} {
 		t.Run(service+" waits for the reboot", func(t *testing.T) {
 			t.Parallel()
-			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+			h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 			h.upgrade()
 			dir := h.onlyBackup()
 			if service != "ars" {
@@ -1310,7 +1310,7 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 			}
 		})
 	}
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	t.Run("ES does not start it", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
@@ -1475,7 +1475,7 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 // would start the older build.
 func TestARSUpgradeRT9RollbackStopsARSBeforeItsFilesChange(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for name, record := range map[string]string{"no failed sync": "", "a failed sync": arsFailedSyncRecord} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1505,7 +1505,7 @@ func TestARSUpgradeRT9RollbackStopsARSBeforeItsFilesChange(t *testing.T) {
 // ARS, and its last sync may fail after the look at its record.
 func TestARSUpgradeRT10RollbackDoesNotRestartAnARSThatDidNotStop(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -1533,7 +1533,7 @@ func TestARSUpgradeRT10RollbackDoesNotRestartAnARSThatDidNotStop(t *testing.T) {
 // folder already changed the binary alone; ARS is not restarted then either.
 func TestARSUpgradeRT10RollbackDoesNotGoOnWhenTheSecondStopFails(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, tc := range []struct {
 		name  string
 		later bool
@@ -1629,7 +1629,7 @@ func TestServiceUpgradeWaitsForARSToEndASync(t *testing.T) {
 		for _, service := range services {
 			t.Run(service+", "+tc.name, func(t *testing.T) {
 				t.Parallel()
-				h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+				h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 				h.upgrade()
 				dir := h.onlyBackup()
 				if service != "ars" {
@@ -1679,7 +1679,7 @@ func TestServiceUpgradeWaitsForARSToEndASync(t *testing.T) {
 	}
 	t.Run("a signal ends the wait", func(t *testing.T) {
 		t.Parallel()
-		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 		h.upgrade()
 		h.write(arsRuntimeRecord, []byte(mark), 0o600)
 		h.env = append(h.env, "SERVICE_UPGRADE_TEST_WAIT_SECONDS=60")
@@ -1702,7 +1702,7 @@ func TestARSUpgradeRollbackReadsASyncUnderWay(t *testing.T) {
 	mark := arsMark("/var/lib/ars/blobs")
 	t.Run("the stop kills ARS in a sync", func(t *testing.T) {
 		t.Parallel()
-		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 		oldConfig := h.read(h.config())
 		h.upgrade()
 		dir := h.onlyBackup()
@@ -1722,7 +1722,7 @@ func TestARSUpgradeRollbackReadsASyncUnderWay(t *testing.T) {
 	})
 	t.Run("the ARS that is back syncs", func(t *testing.T) {
 		t.Parallel()
-		h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+		h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 		h.upgrade()
 		h.write(h.binary(), stampedBinary("ars", "go1.26.12", arsLaterCommit, "false"), 0o755)
 		h.dropBackups()
@@ -1841,7 +1841,7 @@ func rollbackWithoutPreserve(t *testing.T, h *agsHost) (report map[string]any, o
 // must not write then either.
 func TestARSUpgradeRT12RollbackNoticesThatTheRecordIsGone(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	mark := arsMark("/var/lib/ars/blobs")
 	upgraded := func(t *testing.T) (h *agsHost, oldConfig []byte) {
 		h = newARSHost(t, checker)
@@ -1969,7 +1969,7 @@ func requireRefusedUntilReboot(t *testing.T, h *agsHost, problem string) {
 // reboot and the older ARS would write.
 func TestARSUpgradeRollbackThatFailsKeepsARSStoppedAfterAFailedSync(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	mark := arsMark("/var/lib/ars/blobs")
 	const stays = "; ars stays stopped until the host reboots (/" + arsHold + "); "
 	t.Run("the first stop fails", func(t *testing.T) {
@@ -2050,7 +2050,7 @@ func TestARSUpgradeRollbackThatFailsKeepsARSStoppedAfterAFailedSync(t *testing.T
 	// Only ARS's own rollback stops ARS. EGS's names the reboot.
 	t.Run("EGS's rollback", func(t *testing.T) {
 		t.Parallel()
-		h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+		h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 		h.upgrade()
 		h.mkdir("run/ars", 0o700)
 		h.mark("calls.log", "")
@@ -2072,7 +2072,7 @@ func TestARSUpgradeRollbackThatFailsKeepsARSStoppedAfterAFailedSync(t *testing.T
 // begins while systemd would remove it.
 func TestARSUpgradeRollbackWantsTheRecordToOutliveARS(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	problem := func(preserve string) string {
 		return "systemd has RuntimeDirectoryPreserve=" + preserve + " for ars.service, so it would remove /run/ars, and the record of a failed sync " +
 			"with it, when the rollback stops ARS: find what sets that with `systemctl cat ars.service`, take it out, run systemctl daemon-reload, reboot the host, " +
@@ -2142,7 +2142,7 @@ func TestServiceUpgradeWaitsForTheRebootWhileARSIsKeptStopped(t *testing.T) {
 	for _, service := range []string{"ars", "ags", "egs"} {
 		t.Run(service, func(t *testing.T) {
 			t.Parallel()
-			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+			h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 			h.upgrade()
 			dir := h.onlyBackup()
 			if err := os.MkdirAll(h.path(filepath.Dir(arsHold)), 0o755); err != nil {

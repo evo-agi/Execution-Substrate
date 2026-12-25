@@ -398,7 +398,7 @@ func serviceUpgradeRulesRunWithStat(t *testing.T, h *agsHost, target, field stri
 
 func TestServiceUpgradeRulesHealthAnswerNeedsHealthyStatusAndBoolReady(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, tc := range []struct {
 		name string
 		body string
@@ -424,7 +424,7 @@ func TestServiceUpgradeRulesHealthAnswerNeedsHealthyStatusAndBoolReady(t *testin
 
 func TestServiceUpgradeRulesConfigAddressRefusesBadShapeAndPortLimits(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, tc := range []struct {
 		name   string
 		change func(map[string]any)
@@ -467,7 +467,7 @@ func TestServiceUpgradeRulesConfigAddressRefusesBadShapeAndPortLimits(t *testing
 
 func TestServiceUpgradeRulesAddsRuntimeDirAsLastStorageField(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	old := h.read(h.config())
 	h.upgrade()
 	now := h.read(h.config())
@@ -479,7 +479,7 @@ func TestServiceUpgradeRulesAddsRuntimeDirAsLastStorageField(t *testing.T) {
 
 func TestServiceUpgradeRulesRefusesWrongTypeStorage(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, value := range []any{[]any{}, "storage", 7} {
 		t.Run(fmt.Sprintf("ServiceUpgradeRules storage %T", value), func(t *testing.T) {
 			t.Parallel()
@@ -497,7 +497,7 @@ func TestServiceUpgradeRulesRefusesWrongTypeStorage(t *testing.T) {
 
 func TestServiceUpgradeRulesEGSBackupNamesItsFilesInRefusal(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	serviceUpgradeRulesEditManifest(t, h, dir, func(manifest map[string]any) {
@@ -513,7 +513,7 @@ func TestServiceUpgradeRulesEGSBackupNamesItsFilesInRefusal(t *testing.T) {
 
 func TestServiceUpgradeRulesTrustModelSequenceComesFromEGSConfig(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	serviceUpgradeRulesEditConfig(t, h, func(doc map[string]any) {
 		doc["publication"].(map[string]any)["update_revision"] = 11
 	})
@@ -527,7 +527,7 @@ func TestServiceUpgradeRulesTrustModelSequenceComesFromEGSConfig(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackRefusesHiddenBackupFolder(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	hidden := filepath.Join(filepath.Dir(dir), ".hidden")
@@ -544,7 +544,7 @@ func TestServiceUpgradeRulesRollbackRefusesHiddenBackupFolder(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackRefusesWritableBackupFolder(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	if err := os.Chmod(dir, 0o755); err != nil {
@@ -560,7 +560,7 @@ func TestServiceUpgradeRulesRollbackRefusesWritableBackupFolder(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackChecksBackupOwnersAndCopy(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	t.Run("ServiceUpgradeRules backup folder owner", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
@@ -674,7 +674,7 @@ func TestServiceUpgradeRulesRollbackChecksBackupOwnersAndCopy(t *testing.T) {
 
 func TestServiceUpgradeRulesApplyReportsSummaryWriteFailure(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=write-summary.json")
 	report, stderr, code := h.apply()
@@ -700,7 +700,7 @@ func TestServiceUpgradeRulesApplyReportsSummaryWriteFailure(t *testing.T) {
 
 func TestServiceUpgradeRulesCheckReportsUnreadableUnfinishedBackup(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	if err := os.Remove(filepath.Join(dir, "summary.json")); err != nil {
@@ -720,7 +720,7 @@ func TestServiceUpgradeRulesCheckReportsUnreadableUnfinishedBackup(t *testing.T)
 
 func TestServiceUpgradeRulesCheckNamesRollbackStartedWithDifferentID(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -741,7 +741,7 @@ func TestServiceUpgradeRulesCheckNamesRollbackStartedWithDifferentID(t *testing.
 
 func TestServiceUpgradeRulesRollbackRecordsSignalAndContinues(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -790,7 +790,7 @@ func TestServiceUpgradeRulesAsksHealthOverHTTPSWithFixedTimeout(t *testing.T) {
 
 func TestServiceUpgradeRulesBackupFolderAndCopiesArePrivate(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	if mode := fileMode(t, dir).Perm(); mode != 0o700 {
@@ -815,7 +815,7 @@ func TestServiceUpgradeRulesBackupFolderAndCopiesArePrivate(t *testing.T) {
 
 func TestServiceUpgradeRulesESDependencyNamesAbsolutePathsAndObjectConfig(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	t.Run("ServiceUpgradeRules relative CA starting with a dot", func(t *testing.T) {
 		t.Parallel()
 		h := newARSHost(t, checker)
@@ -883,7 +883,7 @@ func TestServiceUpgradeRulesSyncWaitLastsThirtySecondsByDefault(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackDoesNotFailWhenServiceHasNoMainProcess(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.upgrade()
 	h.mark("fail-restart-egs-once", "")
@@ -899,7 +899,7 @@ func TestServiceUpgradeRulesRollbackDoesNotFailWhenServiceHasNoMainProcess(t *te
 
 func TestServiceUpgradeRulesRejectsUppercaseBootIDInMarker(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	h.put(arsIndexMarker, syncMarker(strings.ToUpper(earlierBoot)))
@@ -914,7 +914,7 @@ func TestServiceUpgradeRulesRejectsUppercaseBootIDInMarker(t *testing.T) {
 
 func TestServiceUpgradeRulesRunMarkInSameFolderAsStorageRoot(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	serviceUpgradeRulesEditConfig(t, h, func(doc map[string]any) {
 		doc["storage"].(map[string]any)["root_dir"] = "/var/lib/execution-substrate/ars"
 	})
@@ -936,7 +936,7 @@ func TestServiceUpgradeRulesRunMarkInSameFolderAsStorageRoot(t *testing.T) {
 
 func TestServiceUpgradeRulesRefusesIncompleteBackupOwnedByAnotherUser(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.killAt("backup-written", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
 	dir := h.onlyBackup()
 	before := h.tree()
@@ -950,7 +950,7 @@ func TestServiceUpgradeRulesRefusesIncompleteBackupOwnedByAnotherUser(t *testing
 
 func TestServiceUpgradeRulesRollbackFailsWhenReportCannotBeWritten(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -965,7 +965,7 @@ func TestServiceUpgradeRulesRollbackFailsWhenReportCannotBeWritten(t *testing.T)
 
 func TestServiceUpgradeRulesApplyFailureNamesOutcomeAndLostSummary(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.mark("unhealthy-ars-after-restart-1", "")
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=write-summary.json")
 	report, stderr, code := h.apply()
@@ -978,7 +978,7 @@ func TestServiceUpgradeRulesApplyFailureNamesOutcomeAndLostSummary(t *testing.T)
 
 func TestServiceUpgradeRulesApplyOwnRollbackRemovesLeftovers(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.mark("unhealthy-ars-after-restart-1", "")
 	resume := h.pausedRun("backup-written", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
@@ -996,7 +996,7 @@ func TestServiceUpgradeRulesApplyOwnRollbackRemovesLeftovers(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackReportsRestoredBuild(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	report, stderr, code := h.rollback(h.onlyBackup())
 	if code != 0 || report["result"] != "rolled_back" {
@@ -1011,7 +1011,7 @@ func TestServiceUpgradeRulesRollbackReportsRestoredBuild(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackRefusesDoubleRollback(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	if report, stderr, code := h.rollback(dir); code != 0 || report["result"] != "rolled_back" {
@@ -1027,7 +1027,7 @@ func TestServiceUpgradeRulesRollbackRefusesDoubleRollback(t *testing.T) {
 
 func TestServiceUpgradeRulesCheckReportsUnreadableRecords(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	if err := os.WriteFile(filepath.Join(dir, "rollback.json"), []byte("{"), 0o600); err != nil {
@@ -1043,7 +1043,7 @@ func TestServiceUpgradeRulesCheckReportsUnreadableRecords(t *testing.T) {
 
 func TestServiceUpgradeRulesCheckDoesNotCallRolledBackBackupUnfinished(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	if err := os.Remove(filepath.Join(dir, "summary.json")); err != nil {
@@ -1059,7 +1059,7 @@ func TestServiceUpgradeRulesCheckDoesNotCallRolledBackBackupUnfinished(t *testin
 
 func TestServiceUpgradeRulesWaitEndsWhenReadyWithoutWaitingOutLimit(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_WAIT_SECONDS=60")
 	start := time.Now()
 	report, stderr, code := h.apply()
@@ -1074,7 +1074,7 @@ func TestServiceUpgradeRulesWaitEndsWhenReadyWithoutWaitingOutLimit(t *testing.T
 
 func TestServiceUpgradeRulesStartDependentFailureStillWaitsForDependency(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.tool("systemctl.real", fmt.Sprintf(serviceFakeSystemctl, h.state, h.root, agsBoxCommit))
 	h.tool("systemctl", fmt.Sprintf(serviceUpgradeRulesStartFailSystemctl, h.state))
 	h.mark("down-es-at-restart-1", "failed")
@@ -1087,7 +1087,7 @@ func TestServiceUpgradeRulesStartDependentFailureStillWaitsForDependency(t *test
 
 func TestServiceUpgradeRulesFailedRollbackReportsRecordWriteFailure(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	h.mark("fail-stop-ars-once", "")
@@ -1106,7 +1106,7 @@ func TestServiceUpgradeRulesFailedRollbackReportsRecordWriteFailure(t *testing.T
 
 func TestServiceUpgradeRulesApplyRollbackReportsException(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.mark("unhealthy-ars-after-restart-1", "")
 	resume := h.pausedRun("temp-written:ars", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
 	if err := os.RemoveAll(h.path(arsUpgradeDropInDir)); err != nil {
@@ -1120,7 +1120,7 @@ func TestServiceUpgradeRulesApplyRollbackReportsException(t *testing.T) {
 
 func TestServiceUpgradeRulesRollbackReportsUnreadableBackupBuild(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	copyPath := filepath.Join(dir, "ars")
@@ -1141,7 +1141,7 @@ func TestServiceUpgradeRulesRollbackReportsUnreadableBackupBuild(t *testing.T) {
 
 func TestServiceUpgradeRulesMarkerNamedBeforeLostRunMark(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	h.put(arsIndexMarker, syncMarker(thisBoot))
@@ -1160,7 +1160,7 @@ func TestServiceUpgradeRulesMarkerNamedBeforeLostRunMark(t *testing.T) {
 
 func TestServiceUpgradeRulesHoldFailureNamesDropIn(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	h.mark("sync-fails-at-stop", arsFailedSyncRecord)
 	h.mark("ignores-run", "")
@@ -1236,7 +1236,7 @@ func TestServiceUpgradeRulesRunMarkRemovedWhileReadIsNone(t *testing.T) {
 
 func TestServiceUpgradeRulesReportsLostOutput(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	readEnd, writeEnd, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1262,7 +1262,7 @@ func TestServiceUpgradeRulesReportsLostOutput(t *testing.T) {
 
 func TestServiceUpgradeRulesFailedRollbackReportsExceptionAndRecordFailure(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=write-rollback.json")
@@ -1278,7 +1278,7 @@ func TestServiceUpgradeRulesFailedRollbackReportsExceptionAndRecordFailure(t *te
 
 func TestServiceUpgradeRulesWaitPollsOnceASecondNotContinuously(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.mark("unhealthy-es-after-restart-1", "")
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_WAIT_SECONDS=2")
 	if _, _, code := h.apply(); code != 1 {
@@ -1556,7 +1556,7 @@ func serviceUpgradeRulesRunPython(t *testing.T, script string, args ...string) [
 
 func TestServiceUpgradeRulesMarkerInStorageRootStopsRollback(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	h.put(arsBlobMarker, syncMarker(thisBoot))

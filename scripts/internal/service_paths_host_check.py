@@ -402,7 +402,7 @@ def main(args: list[str]) -> int:
             except Refusal as refusal:
                 if path.name != "storage.runtime_dir":
                     raise
-                # ARS says so too (ars/store, RuntimeDirRefused): the record of
+                # ARS says so too (ars/config, Config.CheckTrustedPaths): the record of
                 # a failed or interrupted sync is lost with this folder.
                 raise Refusal(f"{refusal}; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one") from None
     except Refusal as refusal:

@@ -530,7 +530,7 @@ func dependentReady(t *testing.T, seen any, name string) bool {
 
 func TestARSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	before := h.tree()
 	report := h.requireCheck("ready")
 	requireSameTree(t, "check", before, h.tree())
@@ -562,7 +562,7 @@ func TestARSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 
 func TestARSUpgradeApplyAndRollback(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	h := newARSHost(t, checker)
 	oldConfig := h.read(h.config())
 	report := h.upgrade()
@@ -660,7 +660,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 // nothing again. Its rollback puts the drop-in's own copy back.
 func TestARSUpgradeOfALaterBuildChangesOnlyTheBinary(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	later := stampedBinary("ars", "go1.26.12", arsLaterCommit, "false")
 	h.write(h.binary(), later, 0o755)
@@ -686,7 +686,7 @@ func TestARSUpgradeOfALaterBuildChangesOnlyTheBinary(t *testing.T) {
 
 func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	failAt := func(point string) func(h *agsHost) {
 		return func(h *agsHost) { h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT="+point) }
 	}
@@ -765,7 +765,7 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 // refuse: apply could leave it down and not say so.
 func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	const (
 		agsJSON   = "/etc/execution-substrate/ags.json"
 		esJSON    = "/etc/execution-substrate/es.json"
@@ -872,7 +872,7 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 // it says it was not ready before either.
 func TestARSUpgradeSaysWhenADependentThatRanBeforeDoesNotRunNow(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	const (
 		notReady = "ES is not ready. It was not ready before either, so this run did not wait for it\n"
 		wasDown  = "ES ran before and does not run now\n"
@@ -941,7 +941,7 @@ func TestARSUpgradeSaysWhenADependentThatRanBeforeDoesNotRunNow(t *testing.T) {
 // that was not ready is left as it is.
 func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	started := func(seen any) []string { return stringsOf(seen.(map[string]any)["started"]) }
 	for _, state := range []string{"failed", "inactive"} {
 		t.Run("apply and rollback, "+state, func(t *testing.T) {
@@ -1031,7 +1031,7 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 // rolled_back_unhealthy, whether apply made it or the operator.
 func TestARSUpgradeRollbackNamesADependentThatIsNotReadyAgain(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	const want = "ES was ready before and is not now"
 	const arsStartAdvice = "run `systemctl reset-failed ars ags es`, then `systemctl restart ars`, then `systemctl start ags es`; " +
 		"if one stays down, `journalctl -u <its name>` says why"
@@ -1155,7 +1155,7 @@ func TestARSUpgradeRollbackNamesADependentThatIsNotReadyAgain(t *testing.T) {
 
 func TestARSUpgradeAfterAKill(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	killed := func(t *testing.T, h *agsHost, point string, args ...string) {
 		t.Helper()
 		h.env = append(h.env, "SERVICE_UPGRADE_TEST_KILL_AT="+point)
@@ -1239,7 +1239,7 @@ func TestARSUpgradeAfterAKill(t *testing.T) {
 
 func TestARSUpgradeCheckRefuses(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	editConfig := func(h *agsHost, change func(doc map[string]any)) {
 		doc := agsConfigDoc(t, h.read(h.config()))
 		change(doc)
@@ -1412,7 +1412,7 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 // root, so another ID given to ARS makes what this user made another's.
 func TestARSUpgradeCheckRefusesAnotherOwner(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	newHost := func(t *testing.T) (*agsHost, *syscall.Stat_t) {
 		h := newARSHost(t, checker)
 		h.dropIn("20-runtime-directory.conf", arsDropInData)
@@ -1453,7 +1453,7 @@ func TestARSUpgradeCheckRefusesAnotherOwner(t *testing.T) {
 // rollback puts the files back and leaves ARS stopped until then.
 func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	failed := `{"boot_id":"x"}` + strings.Repeat(" ", 4081)
 	const refusal = "ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots: reboot the host first"
 	t.Run("rollback", func(t *testing.T) {
@@ -1600,7 +1600,7 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 // changed.
 func TestARSUpgradeLooksAgainAtTheDropIn(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	byHand := []byte("[Service]\nRuntimeDirectory=by-hand\n")
 	for point, want := range map[string]string{
 		"backup-copied":  "/" + arsUpgradeDropIn + " changed while apply ran; nothing was changed",
@@ -1692,7 +1692,7 @@ func TestARSUpgradeLooksAgainAtTheDropIn(t *testing.T) {
 // without a copy, a SHA-256 and a size.
 func TestARSUpgradeRollbackRefusesABrokenManifest(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	path := filepath.Join(dir, "manifest.json")

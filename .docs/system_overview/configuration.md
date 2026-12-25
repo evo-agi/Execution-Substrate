@@ -136,6 +136,14 @@ can write.
   when sudo asks for no password, because the retained-result key may lie in
   a folder that only root can enter. Without that, the launcher refuses a path
   it cannot see.
+- The tools that install a new build (`scripts/remote_alpha_upgrade_service.sh`
+  for ARS, AGS and EGS, and `scripts/remote_alpha_deploy_es_binaries.sh` for
+  ES) ask the new build's config check program first, which calls the same
+  `Config.CheckTrustedPaths` as the service at its start. It refuses a folder
+  above a trusted path that another account can change, with the service's
+  words, before the tool stops a service or changes a file. It only looks: it
+  makes no folder or file, takes no lock, opens no database and contacts
+  nothing. A build whose check program calls only `config.Load` still works.
 
 What the rule does not cover:
 

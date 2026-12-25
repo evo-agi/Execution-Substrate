@@ -349,10 +349,12 @@ remote_alpha_deploy_es_binaries_python() {
     "${REPO_ROOT}" \
     "$((10#${remote_alpha_deploy_es_binaries_health_wait_seconds}))" \
     "${remote_alpha_deploy_es_binaries_proc_root}" <<'PY'
+import grp
 import hashlib
 import json
 import os
 import pathlib
+import pwd
 import shutil
 import stat as statmod
 import subprocess
@@ -383,6 +385,30 @@ HEALTH_RETRY_SECONDS = 1
 PROBE_TIMEOUT_SECONDS = 10
 PROC_ROOT = sys.argv[13]
 CURRENT_SUPPORTED_SERVICE_IDENTITY = ("es", "es")
+# The pinned slice inputs, so that a test that gives the host's paths a
+# folder of its own is not mistaken for an account that cannot be used. On
+# the box these are the values the host-local helper always uses.
+PINNED_SLICE_PATHS = {
+    "SERVICE_NAME": "es",
+    "BINARY_PATH": "/usr/local/lib/execution-substrate/bin/es",
+    "RUNTIME_SUPPORT_PATH": "/usr/local/bin/es-runtime-support",
+    "CONFIG_PATH": "/etc/execution-substrate/es.json",
+    "HEALTHCHECK_ENV_PATH": "/etc/execution-substrate/healthcheck.env",
+    "SERVICE_UNIT_PATH": "/etc/systemd/system/es.service",
+    "PROC_ROOT": "/proc",
+}
+TEST_MODE = any(
+    value != PINNED_SLICE_PATHS[name]
+    for name, value in (
+        ("SERVICE_NAME", SERVICE_NAME),
+        ("BINARY_PATH", BINARY_PATH),
+        ("RUNTIME_SUPPORT_PATH", RUNTIME_SUPPORT_PATH),
+        ("CONFIG_PATH", CONFIG_PATH),
+        ("HEALTHCHECK_ENV_PATH", HEALTHCHECK_ENV_PATH),
+        ("SERVICE_UNIT_PATH", SERVICE_UNIT_PATH),
+        ("PROC_ROOT", PROC_ROOT),
+    )
+)
 # The config checks the payload carries, built from the same tree as the
 # binaries, and the config each one judges. The new ES refuses an es.json
 # that the running one accepted, such as one that still verifies with the
@@ -394,6 +420,57 @@ CONFIG_CHECKS = (
     ("ags", "agsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "ags.json")),
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
+
+
+class AccountRefusal(Exception):
+    """The config check cannot run as the account its service runs as."""
+
+
+def test_env(name):
+    if not TEST_MODE:
+        return None
+    return os.environ.get("ES_DEPLOY_TEST_" + name) or None
+
+
+def user_id(name):
+    """The uid of a service's account, or None under a test host that names
+    none for it, where the user running the tests stands in for every
+    account."""
+    if TEST_MODE:
+        value = test_env("UID_" + name.upper())
+        if value == "missing":
+            raise AccountRefusal(f"the account {name} does not exist")
+        return int(value) if value else None
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        raise AccountRefusal(f"the account {name} does not exist") from None
+
+
+def group_id(name):
+    """The gid of a service's group, or the test user's group under a test
+    host that names none for it."""
+    if TEST_MODE:
+        value = test_env("GID_" + name.upper())
+        if value == "missing":
+            raise AccountRefusal(f"the group {name} does not exist")
+        return int(value) if value else os.getgid()
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        raise AccountRefusal(f"the group {name} does not exist") from None
+
+
+def checker_account(service):
+    """(uid, gid) of the account the service runs as, which its config check
+    runs as with no other groups, or None under a test host that names no
+    uid for it."""
+    uid = user_id(service)
+    if uid is None:
+        return None
+    if uid == 0:
+        raise AccountRefusal(f"the account {service} is root")
+    return uid, group_id(service)
 
 
 def utc_now():
@@ -827,9 +904,10 @@ def discover_payload():
 
 
 def run_config_checks(payload):
-    """Run each config check of the payload on the config it judges, with an
-    environment of its own. A config the new binary would refuse, and a
-    check that cannot run, are blockers."""
+    """Run each config check of the payload on the config it judges, as the
+    service's account with no other groups, with an environment of its own.
+    A config the new binary would refuse, a check that cannot run, and an
+    account that is missing, root or cannot be used are blockers."""
     results = {}
     for service, checker, config_path in CONFIG_CHECKS:
         fields = {"config_path": config_path, "checker": checker}
@@ -837,8 +915,14 @@ def run_config_checks(payload):
             results[service] = make_status("not_observed", "no payload, so the config check did not run", **fields)
             continue
         try:
+            account = checker_account(service)
+        except AccountRefusal as exc:
+            results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
+            continue
+        as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
+        try:
             proc = subprocess.run([os.fspath(payload["config_checks"][checker]), config_path], capture_output=True, text=True,
-                                  env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=False)
+                                  env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=False, **as_account)
         except (OSError, subprocess.SubprocessError) as exc:
             results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
             continue

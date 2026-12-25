@@ -6754,14 +6754,22 @@ The required operator flow for this binary-deployment surface is:
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
    Check-only and apply both run the payload's three config checks on
-   `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
-   is a thin wrapper around its service's own `config.Load`
-   (`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`),
-   so a config that the ES, AGS or EGS of the payload's tree would refuse at
-   startup, such as one still on the repository's published signing keys
-   (`.docs/system_overview/contracts.md`, section 3B), is the blocker
+   `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first, each
+   as the account its service runs as (`es`, `ags` or `egs`, with no other
+   groups), never as root; an account that is missing, root or cannot be
+   used is the same blocker, and no check falls back to root. Each is a thin
+   wrapper around its service's own `config.Load` and
+   `CheckTrustedPaths` (`scripts/internal/esconfigcheck`,
+   `agsconfigcheck`, `egsconfigcheck`), the same Go code the service calls
+   when it starts, so a config that the ES, AGS or EGS of the payload's tree
+   would refuse at startup, such as one still on the repository's published
+   signing keys (`.docs/system_overview/contracts.md`, section 3B) or a
+   trusted path whose folder another account can change, is the blocker
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
-   then installs nothing and restarts nothing. On the box this puts the
+   then installs nothing and restarts nothing. The check makes no folder or
+   file, takes no lock, opens no database and contacts nothing. A payload
+   whose check program calls only `config.Load`, as an older build's does,
+   still works. On the box this puts the
    signing key rotation ("Remote Signing Key Rotation") before a binary
    deployment from a tree that refuses the published keys. It also stops a
    deployment on an `egs.json` whose `revoked_artifacts` holds a digest in
@@ -8492,10 +8500,9 @@ Scripts:
 - public: `scripts/remote_alpha_upgrade_es.sh`, which runs the Python core
   with `python3 -I -B`
 - internal: `scripts/internal/remote_alpha_upgrade_es.py`
-- config check: `scripts/internal/esconfigcheck`, a Go program that only
-  calls ES's own `config.Load` on a file and reports its answer, so the
-  upgrade accepts exactly the configs the new ES accepts. Tests keep it to
-  that one call.
+- config check: `scripts/internal/esconfigcheck`, a Go program that calls
+  ES's own `config.Load` and `CheckTrustedPaths` on a file and reports
+  their answer. Tests keep it to those two calls.
 - reused: the `nomad_tls` functions of `scripts/70_linux_setup.sh`, which
   issue and check Nomad's TLS material on every supported host,
   `scripts/nomad_acl_setup.sh` and `scripts/internal/nomad_tls_identity.py`,
@@ -9458,11 +9465,15 @@ that passes them. So build only as an account trusted with the service and
 its signing key, from a clone of a reviewed commit, and run `check` and `apply`
 only on such a payload.
 
-The payload's config checker calls the service's own `config.Load` and nothing
-else (a test keeps each that thin). `check` and `apply` run it on the config
-`apply` would write and on the live one as the service's account (`ars`, `ags`
-or `egs`, with no other groups), never as root, so no code of the payload runs
-as root. Each goes into a new root:<service> `0750` folder, removed at once:
+The payload's config checker calls the service's own `config.Load` and the
+service's `CheckTrustedPaths`, the same Go code the service calls when it
+starts, and nothing else (a test keeps each that thin). `check` and `apply`
+run it on the config `apply` would write and on the live one as the service's
+account (`ars`, `ags` or `egs`, with no other groups), never as root, so no
+code of the payload runs as root. It refuses a folder above a trusted path
+that another account can change, with the service's words, before anything is
+stopped or changed; an older build's checker, which calls only `config.Load`,
+still works. Each goes into a new root:<service> `0750` folder, removed at once:
 the config it judges (`0640` root:<service>) under `/run`, a memory file
 system on the box, and the checker (`0750` root:<service>) under
 `/usr/local/lib/execution-substrate`, on the file system the service itself
@@ -9849,7 +9860,9 @@ The tests of what the three services share
 `ags.json` (the example config with `operator`, `service/control-plane`
 and a key of its own) and an AGS binary that carries only Go build info,
 with the rotation's fake `systemctl`, a fake `curl`, and a payload whose
-`agsconfigcheck` is the real one built from the checkout: `check` reporting
+`agsconfigcheck` is a stand-in that answers like an older build's checker,
+which calls only AGS's `config.Load`, while the tests of the folder rule use
+the real one built from the checkout: `check` reporting
 both changes and both verdicts and changing nothing, its two check folders
 in their places with their modes, nothing under `/run` that can run, and
 both removed; the checker run as a stand-in account for `ags` with no other

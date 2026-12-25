@@ -104,7 +104,7 @@ func TestServiceUpgradeReadsTheMarkersOfAFailedSync(t *testing.T) {
 		for place, marker := range map[string]string{"the storage root": arsBlobMarker, "the index's folder": arsIndexMarker} {
 			t.Run(service+" and a marker in "+place, func(t *testing.T) {
 				t.Parallel()
-				h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+				h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 				if service != "ars" {
 					h.write("etc/execution-substrate/ars.json", arsBoxConfig(t), 0o640)
 				}
@@ -126,7 +126,7 @@ func TestServiceUpgradeReadsTheMarkersOfAFailedSync(t *testing.T) {
 // step after ARS restarted with a failed sync: only the reboot lets the rollback go on.
 func TestARSUpgradeRollbackAfterALostRecordNeedsTheReboot(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.put(hostBootID, thisBoot+"\n")
 	h.upgrade()
@@ -163,7 +163,7 @@ func TestARSUpgradeRollbackAfterALostRecordNeedsTheReboot(t *testing.T) {
 // the rollback. The record is blank then, as after a sync that ended well.
 func TestARSUpgradeRollbackSeesAMarkerThatAppearsWhileItRuns(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.put(hostBootID, thisBoot+"\n")
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -196,7 +196,7 @@ func TestARSUpgradeRollbackSeesAMarkerThatAppearsWhileItRuns(t *testing.T) {
 // boot, and not the same one.
 func TestServiceUpgradeWhichMarkersCount(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	marker := func(data string) func(h *agsHost) { return func(h *agsHost) { h.put(arsIndexMarker, data) } }
 	link := func(h *agsHost, target, path string) {
 		h.t.Helper()
@@ -351,7 +351,7 @@ func TestServiceUpgradeReadsTheRunMarkOfAnARSThatWasKilled(t *testing.T) {
 		} {
 			t.Run(service+" and "+name, func(t *testing.T) {
 				t.Parallel()
-				h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+				h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 				if service != "ars" {
 					h.write("etc/execution-substrate/ars.json", arsBoxConfig(t), 0o640)
 				}
@@ -375,7 +375,7 @@ func TestServiceUpgradeReadsTheRunMarkOfAnARSThatWasKilled(t *testing.T) {
 // only when ARS ended in order.
 func TestARSUpgradeRollbackAfterAKilledARSAndAKilledRollback(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, killed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ARS killed %v", killed), func(t *testing.T) {
 			t.Parallel()
@@ -420,7 +420,7 @@ func TestARSUpgradeRollbackAfterAKilledARSAndAKilledRollback(t *testing.T) {
 // take that for a record that is gone.
 func TestServiceUpgradeLetsAnARSStartWhileItLooks(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	for _, point := range []string{"run-mark-read", "record-read"} {
 		t.Run(point, func(t *testing.T) {
 			t.Parallel()
@@ -442,7 +442,7 @@ func TestServiceUpgradeLetsAnARSStartWhileItLooks(t *testing.T) {
 // other while ARS's record is there: its run mark names no boot then.
 func TestARSUpgradeOnAHostThatNamesNoBoot(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	if err := os.Remove(h.path(hostBootID)); err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestARSUpgradeOnAHostThatNamesNoBoot(t *testing.T) {
 // one that ARS may not have written, always.
 func TestServiceUpgradeWhichRunMarksCount(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	blank := strings.Repeat(" ", 4096)
 	const record, other = "/" + arsRuntimeRecord, "/run/other/ars-sync-state"
 	for _, tc := range []struct {

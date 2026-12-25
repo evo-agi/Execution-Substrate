@@ -922,7 +922,7 @@ func TestRemoteAlphaUpgradeESReadsGoBuildInfoLikeGoVersion(t *testing.T) {
 	if err := os.WriteFile(fixture, newESBuild, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, binary := range []string{buildESConfigCheck(t), fixture} {
+	for _, binary := range []string{buildConfigCheckBeforePathRule(t, "esconfigcheck"), fixture} {
 		goVersion := exec.Command("go", "version", "-m", binary)
 		goVersion.Dir = dir
 		out, err := goVersion.Output()
@@ -1028,7 +1028,7 @@ print(json.dumps({"prelock": m.NOMAD_HCL_PRELOCK_SHA256, "locked": m.NOMAD_HCL_L
 }
 
 func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
-	h := newUpgradeHost(t, buildESConfigCheck(t))
+	h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 	before := h.snapshot()
 	report, stderr, code := h.check()
 	if code != 0 {
@@ -1077,7 +1077,7 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	writeESConfig := func(h *upgradeHost, edit func(doc map[string]any)) {
 		var doc map[string]any
 		_ = json.Unmarshal(boxStartESConfig(h.t, "http://127.0.0.1:4646"), &doc)
@@ -1362,7 +1362,7 @@ func foreignOwnedDir(t *testing.T) string {
 }
 
 func TestRemoteAlphaUpgradeESApply(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	h := newUpgradeHost(t, helper)
 	before := h.snapshot()
 	stdout, stderr, code := h.apply()
@@ -1637,7 +1637,7 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	cases := []struct {
 		name    string
 		marker  string
@@ -1802,7 +1802,7 @@ spec.loader.exec_module(m)
 // An interruption while a command runs ends that command's whole process
 // group, grandchildren included, before the rollback starts.
 func TestRemoteAlphaUpgradeESApplyRollsBackWhenInterrupted(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	cases := []struct {
 		name, slow, reached string
 	}{
@@ -1859,7 +1859,7 @@ func TestRemoteAlphaUpgradeESApplyRollsBackWhenInterrupted(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESRollbackFailuresAreReported(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 
 	t.Run("nothing is restored under an ES that will not stop", func(t *testing.T) {
 		h := newUpgradeHost(t, helper)
@@ -2043,7 +2043,7 @@ func TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("curl lookup failed: %v", err)
 	}
-	h := newUpgradeHost(t, buildESConfigCheck(t))
+	h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 	ports := freeLoopbackPorts(t, 3)
 	port := strconv.Itoa(ports[0])
 	plainAddr, httpsAddr := "http://127.0.0.1:"+port, "https://127.0.0.1:"+port
@@ -2550,7 +2550,7 @@ print(json.dumps({"reached": reached, "exit": os.waitstatus_to_exitcode(status)}
 `
 
 func TestRemoteAlphaUpgradeESApplySurvivesALostSession(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	driver := filepath.Join(t.TempDir(), "session.py")
 	if err := os.WriteFile(driver, []byte(ptyDriver), 0o644); err != nil {
 		t.Fatal(err)
@@ -2661,7 +2661,7 @@ with open(out, "w") as handle:
 `
 
 func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	userCA, _, userCAPEM := userIdentityTestCA(t, "Execution Substrate Remote Alpha User CA")
 	runtimeCA, _, runtimeCAPEM := userIdentityTestCA(t, "Remote Alpha Runtime CA")
 	userSHA, runtimeSHA := sha256Hex(userCA.Raw), sha256Hex(runtimeCA.Raw)

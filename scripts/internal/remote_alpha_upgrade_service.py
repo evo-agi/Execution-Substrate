@@ -66,11 +66,14 @@ The payload is read once, verified (root:root, not writable by group or
 others, every SHA-256 as provenance.json says, the service binary's own Go
 build info naming a clean build of the commit), and installed from those
 bytes. The config apply would write is checked by the payload's config
-checker, which calls the service's own config.Load; it runs as the service's
+checker, which calls the service's own config.Load and app.CheckTrustedPaths,
+the same startup check of its trusted paths; it runs as the service's
 account, so no code of the payload runs as root, from a new root:<service>
 0750 folder under /run (a memory file system on the box) that is removed at
 once: ags.json and egs.json hold a private signing key, so no copy of a
-config is written to disk but the backup.
+config is written to disk but the backup. The check refuses a folder above a
+trusted path that another account can change, with the service's words,
+before anything is stopped or changed.
 
 Everything refuses what it does not recognise rather than guess.
 """

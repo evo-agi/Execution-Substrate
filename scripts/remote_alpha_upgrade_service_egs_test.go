@@ -105,7 +105,7 @@ func (h *agsHost) requireOldEGS(config []byte) {
 
 func TestEGSUpgradeMovesTheBinaryAlone(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	oldConfig := h.read(h.config())
 	before := h.tree()
 	report := h.requireCheck("ready")
@@ -168,7 +168,7 @@ func TestEGSUpgradeMovesTheBinaryAlone(t *testing.T) {
 
 func TestEGSUpgradeRollsBackAnEGSWithoutTheTrustModelESNeeds(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	answer := func(change func(answer, model map[string]any)) func(h *agsHost) {
 		return func(h *agsHost) { h.mark("trust-model", egsTrustModel(t, egsBoxTrust(), change)) }
 	}
@@ -233,7 +233,7 @@ func TestEGSUpgradeRollsBackAnEGSWithoutTheTrustModelESNeeds(t *testing.T) {
 // key ID may have spaces around it.
 func TestEGSUpgradeReadsTheTrustListsAsEGSDoes(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	for name, change := range map[string]func(doc map[string]any){
 		"no runtime_trust":    func(doc map[string]any) { delete(doc, "runtime_trust") },
 		"null runtime_trust":  func(doc map[string]any) { doc["runtime_trust"] = nil },
@@ -270,7 +270,7 @@ func TestEGSUpgradeReadsTheTrustListsAsEGSDoes(t *testing.T) {
 // EGS it needs from being installed.
 func TestEGSUpgradeDoesNotRequireAnESThatWasNotReady(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	h.mark("inactive-es", "")
 	report := h.upgrade()
 	if dependentReady(t, report["before"], "es") || dependentReady(t, report["after"], "es") {
@@ -282,7 +282,7 @@ func TestEGSUpgradeDoesNotRequireAnESThatWasNotReady(t *testing.T) {
 // those places is not this service's.
 func TestEGSUpgradeLeavesARSsPlacesAlone(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	h.write("run/ars", []byte("x"), 0o666)
 	h.upgrade()
 	if h.there("etc/systemd") {
@@ -297,7 +297,7 @@ func TestEGSUpgradeLeavesARSsPlacesAlone(t *testing.T) {
 
 func TestEGSUpgradeAfterAKill(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_KILL_AT=write-summary.json")
 	if _, _, code := h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit); code != -1 && code != 137 {
@@ -320,7 +320,7 @@ func TestEGSUpgradeAfterAKill(t *testing.T) {
 // another's.
 func TestServiceUpgradeNamesOneService(t *testing.T) {
 	t.Parallel()
-	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h := newEGSHost(t, buildConfigCheckBeforePathRule(t, "egsconfigcheck"))
 	for _, service := range []string{"es", "nomad", "EGS", ""} {
 		h.service = service
 		stdout, stderr, code := h.run("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
@@ -353,7 +353,7 @@ func TestServiceUpgradeNamesOneService(t *testing.T) {
 func TestServiceUpgradeAsksARSAndEGSAsESDoes(t *testing.T) {
 	t.Parallel()
 	const esJSON = "/etc/execution-substrate/es.json"
-	arsChecker, egsChecker := buildConfigCheck(t, "arsconfigcheck"), buildConfigCheck(t, "egsconfigcheck")
+	arsChecker, egsChecker := buildConfigCheckBeforePathRule(t, "arsconfigcheck"), buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	setting := func(key string, value any) func(h *agsHost) {
 		return func(h *agsHost) {
 			h.editES(func(doc map[string]any) {
@@ -557,7 +557,7 @@ func TestServiceUpgradeTakesTheUserIdentityLock(t *testing.T) {
 	for service := range serviceDependencies {
 		t.Run(service, func(t *testing.T) {
 			t.Parallel()
-			h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+			h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 			h.upgrade()
 			dir := h.onlyBackup()
 			runs := [][]string{
