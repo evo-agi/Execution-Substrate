@@ -765,7 +765,7 @@ func TestResolvedPlanRulesSubmitPlanAndMaterialCaptureWorkloadTrust(t *testing.T
 	if err := os.WriteFile(systemPath, systemContent, 0o600); err != nil {
 		t.Fatalf("write system CA fixture: %v", err)
 	}
-	t.Setenv("SSL_CERT_FILE", systemPath)
+	service.cfg.SystemCABundleFile = systemPath
 	baseHandler := resolvedPlanArtifactHandler(t, fixture, policyPayload, nil)
 	service.arsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/blobs/"+vaultDigest+":json" {
@@ -965,10 +965,9 @@ func TestResolvedPlanRulesCaptureWorkloadTrustMaterialCombinesSourcesAndLimits(t
 	if err := os.WriteFile(systemPath, systemContent, 0o600); err != nil {
 		t.Fatalf("write system CA fixture: %v", err)
 	}
-	t.Setenv("SSL_CERT_FILE", systemPath)
 	captured, captureErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
 		CABundlePEM: "  -----BEGIN CERTIFICATE-----\nvault-ca\n-----END CERTIFICATE-----  ",
-	})
+	}, systemPath)
 	t.Logf("workload trust capture refusal: %v", captureErr)
 	if captureErr != nil {
 		t.Fatalf("capture workload trust: %v", captureErr)
@@ -981,12 +980,33 @@ func TestResolvedPlanRulesCaptureWorkloadTrustMaterialCombinesSourcesAndLimits(t
 	if string(captured.workloadTLSBundleBytes) != string(wantCombined) {
 		t.Fatalf("combined TLS bundle = %q, want %q", captured.workloadTLSBundleBytes, wantCombined)
 	}
+	t.Run("takes the named system CA bundle", func(t *testing.T) {
+		otherPath := filepath.Join(root, "other-system-ca.pem")
+		otherContent := []byte("-----BEGIN CERTIFICATE-----\nother-system-ca\n-----END CERTIFICATE-----\n")
+		if err := os.WriteFile(otherPath, otherContent, 0o600); err != nil {
+			t.Fatalf("write other system CA fixture: %v", err)
+		}
+		t.Setenv("SSL_CERT_FILE", otherPath)
+		named, namedErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
+			CABundlePEM: "  -----BEGIN CERTIFICATE-----\nvault-ca\n-----END CERTIFICATE-----  ",
+		}, systemPath)
+		t.Logf("named system CA refusal: %v", namedErr)
+		if namedErr != nil {
+			t.Fatalf("capture workload trust from named system CA: %v", namedErr)
+		}
+		if string(named.vaultCACertBytes) != string(wantVault) {
+			t.Fatalf("vault CA bytes from named system CA = %q, want %q", named.vaultCACertBytes, wantVault)
+		}
+		if string(named.workloadTLSBundleBytes) != string(wantCombined) {
+			t.Fatalf("combined TLS bundle from named system CA = %q, want %q", named.workloadTLSBundleBytes, wantCombined)
+		}
+	})
 
 	exactVault := strings.Repeat("v", int(maxWorkloadVaultCABytes)-1)
 	if err := os.WriteFile(systemPath, []byte(strings.Repeat("s", int(maxSystemCABundleBytes)-1)), 0o600); err != nil {
 		t.Fatalf("write maximum system CA fixture: %v", err)
 	}
-	atLimit, atLimitErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{CABundlePEM: exactVault})
+	atLimit, atLimitErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{CABundlePEM: exactVault}, systemPath)
 	t.Logf("workload trust exact limit refusal: %v", atLimitErr)
 	if atLimitErr != nil || int64(len(atLimit.vaultCACertBytes)) != maxWorkloadVaultCABytes ||
 		int64(len(atLimit.workloadTLSBundleBytes)) != maxWorkloadTLSBundleBytes {
@@ -995,14 +1015,14 @@ func TestResolvedPlanRulesCaptureWorkloadTrustMaterialCombinesSourcesAndLimits(t
 	}
 	overVault, overVaultErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
 		CABundlePEM: exactVault + "v",
-	})
+	}, systemPath)
 	t.Logf("workload vault CA over limit refusal: %v", overVaultErr)
 	if overVaultErr == nil || len(overVault.vaultCACertBytes) != 0 || len(overVault.workloadTLSBundleBytes) != 0 {
 		t.Fatalf("vault CA over limit accepted: vault=%d combined=%d",
 			len(overVault.vaultCACertBytes), len(overVault.workloadTLSBundleBytes))
 	}
-	t.Setenv("SSL_CERT_FILE", filepath.Join(root, "missing-system-ca.pem"))
-	missingSystem, missingErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{CABundlePEM: exactVault})
+	missingPath := filepath.Join(root, "missing-system-ca.pem")
+	missingSystem, missingErr := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{CABundlePEM: exactVault}, missingPath)
 	t.Logf("missing system CA refusal: %v", missingErr)
 	if missingErr == nil || len(missingSystem.vaultCACertBytes) != 0 || len(missingSystem.workloadTLSBundleBytes) != 0 {
 		t.Fatal("missing system CA was accepted")

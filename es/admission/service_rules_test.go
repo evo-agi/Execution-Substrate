@@ -1041,7 +1041,7 @@ func TestServiceRulesNewServiceRejectsInvalidRuntimeSupportBinary(t *testing.T) 
 		t.Fatal(err)
 	}
 	cfg := newExecutionRootStartupTestConfig(t, stage, results)
-	cfg.Execution.RuntimeSupportBinary = workspace
+	cfg.Execution.RuntimeSupportBinary = physicalTestTempDir(t)
 	service, err := NewService(cfg)
 	if err == nil || service != nil {
 		t.Fatalf("NewService(directory runtime support) = service:%v err:%v, want refusal", service != nil, err)

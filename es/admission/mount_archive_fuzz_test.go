@@ -449,7 +449,7 @@ func mountArchiveFuzzCheckAccepted(
 	if err := custody.ensureDirectory(destinationRoot, governedMountDirMode); err != nil {
 		t.Fatalf("%s accepted archive create destination root: %v", label, err)
 	}
-	if err := materializeValidatedMountEntries(custody, destinationRoot, archive.entries); err != nil {
+	if err := materializeValidatedMountEntries(t.Context(), custody, destinationRoot, archive.entries); err != nil {
 		t.Fatalf("%s accepted archive materialization failed: %v", label, err)
 	}
 	foundFiles := make(map[string][]byte)

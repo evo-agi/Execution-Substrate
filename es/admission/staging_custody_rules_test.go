@@ -31,6 +31,20 @@ func rulesRefuse(t *testing.T, err error, what string) {
 	t.Logf("%s refused: %v", what, err)
 }
 
+func rulesOpenStagingTree(t *testing.T, stagingRootPath string, runID string) (*stagingTree, error) {
+	t.Helper()
+	parent, err := openQualifiedDirectory(stagingRootPath, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := openStagingTreeFromQualifiedRoot(parent, runID)
+	if err != nil {
+		_ = parent.close()
+		return nil, err
+	}
+	return tree, nil
+}
+
 func TestStagingCustodyRulesQualifiedDirectoryClose(t *testing.T) {
 	workspace := physicalTestTempDir(t)
 	child := filepath.Join(workspace, "child")
@@ -58,7 +72,7 @@ func TestStagingCustodyRulesStagingTreeVisibilityOpenAndDescriptors(t *testing.T
 	custody, _ := claimTestStagingCustody(t, stagingRoot, runID)
 	rulesMust(t, custody.writeFile("payload/file", []byte("held"), stableStageFileMode))
 	rulesMust(t, custody.close())
-	tree, err := openStagingTree(stagingRoot, runID)
+	tree, err := rulesOpenStagingTree(t, stagingRoot, runID)
 	rulesMust(t, err)
 	rootDirectory, err := tree.openDirectory("")
 	rulesMust(t, err)
@@ -89,9 +103,15 @@ func TestStagingCustodyRulesTreeAndClaimRefuseEscapingRunID(t *testing.T) {
 	stagingRoot := filepath.Join(workspace, "staging")
 	rulesMust(t, os.Mkdir(stagingRoot, 0o700))
 	rulesMust(t, os.Mkdir(filepath.Join(workspace, "escape"), 0o700))
-	if tree, err := openStagingTree(stagingRoot, "../escape"); err == nil {
+	tree, err := rulesOpenStagingTree(t, stagingRoot, "../escape")
+	if tree != nil {
 		_ = tree.close()
+	}
+	if err == nil {
 		t.Fatal("staging tree accepted a run id escaping the staging root")
+	}
+	if err.Error() != "run id is not a safe staging name" {
+		t.Fatalf("staging tree refused escaping run id for another cause: %v", err)
 	}
 }
 
@@ -593,9 +613,9 @@ func newRulesOperationalStage(t *testing.T, payload, support, vaultCA, bundle []
 	return custody, material, layout.stageRootDir
 }
 
-func rulesMeasureOperationalStage(t *testing.T, custody *stagingCustody, material resolvedExecutionMaterial, run string, links *uint64, sync bool) []byte {
+func rulesMeasureOperationalStage(t *testing.T, custody *stagingCustody, material resolvedExecutionMaterial, run string, sync bool) []byte {
 	t.Helper()
-	out, err := measureOperationalStage(custody, material, [32]byte{1}, run, [32]byte{2}, [32]byte{3}, links, sync)
+	out, err := measureOperationalStage(custody, material, [32]byte{1}, run, [32]byte{2}, [32]byte{3}, sync)
 	rulesMust(t, err)
 	return out
 }
@@ -603,17 +623,13 @@ func rulesMeasureOperationalStage(t *testing.T, custody *stagingCustody, materia
 func TestStagingCustodyRulesOperationalStageMeasurement(t *testing.T) {
 	t.Run("replay keeps recorded parent links", func(t *testing.T) {
 		custody, material, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
-		var links uint64
-		first := rulesMeasureOperationalStage(t, custody, material, custody.runID, &links, true)
-		if links == 0 {
-			t.Fatal("first measurement did not record parent links")
-		}
-		second := rulesMeasureOperationalStage(t, custody, material, custody.runID, &links, false)
+		first := rulesMeasureOperationalStage(t, custody, material, custody.runID, true)
+		second := rulesMeasureOperationalStage(t, custody, material, custody.runID, false)
 		if !bytes.Equal(first, second) {
 			t.Fatal("replay measurement changed stage bytes")
 		}
 		rulesMust(t, os.Mkdir(filepath.Join(filepath.Dir(stageRoot), "sibling"), stableStageDirMode))
-		third := rulesMeasureOperationalStage(t, custody, material, custody.runID, &links, false)
+		third := rulesMeasureOperationalStage(t, custody, material, custody.runID, false)
 		if !bytes.Equal(first, third) {
 			t.Fatal("sibling staging directory changed replay stage bytes")
 		}
@@ -632,8 +648,7 @@ func TestStagingCustodyRulesOperationalStageMeasurement(t *testing.T) {
 			}
 		}
 		t.Cleanup(func() { beforeStagingHandoffValidationForTest = nil })
-		var links uint64
-		_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, &links, true)
+		_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
 		if !errors.Is(err, errPrivateReplayUnavailable) {
 			t.Fatalf("root timestamp change during measurement = %v, want %v", err, errPrivateReplayUnavailable)
 		}
@@ -647,37 +662,71 @@ func TestStagingCustodyRulesOperationalStageMeasurement(t *testing.T) {
 	}{
 		{"wrong run", func(t *testing.T) {
 			custody, material, _ := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
-			var links uint64
-			_, err := measureOperationalStage(custody, material, [32]byte{1}, "run-ffffffffffffffff", [32]byte{2}, [32]byte{3}, &links, true)
+			_, err := measureOperationalStage(custody, material, [32]byte{1}, "run-ffffffffffffffff", [32]byte{2}, [32]byte{3}, true)
 			if !errors.Is(err, errPrivateReplayUnavailable) {
 				t.Fatalf("wrong run measurement = %v, want %v", err, errPrivateReplayUnavailable)
 			}
 		}},
-		{"nil parent links", func(t *testing.T) {
-			custody, material, _ := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
-			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, nil, true)
+		{"shared parent group write refused", func(t *testing.T) {
+			custody, material, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
+			mode := os.FileMode(custody.parentIdentity.Mode&0o7777)&^0o002 | 0o020
+			rulesMust(t, os.Chmod(filepath.Dir(stageRoot), mode))
+			custody.parentIdentity.Mode = (custody.parentIdentity.Mode &^ 0o7777) | uint32(mode)
+			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
+			t.Logf("shared parent group write refusal: %v", err)
 			if !errors.Is(err, errPrivateReplayUnavailable) {
-				t.Fatalf("nil parent links measurement = %v, want %v", err, errPrivateReplayUnavailable)
+				t.Fatalf("shared parent group write measurement = %v, want %v", err, errPrivateReplayUnavailable)
 			}
 		}},
-		{"zero replay links", func(t *testing.T) {
-			custody, material, _ := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
-			links := uint64(0)
-			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, &links, false)
+		{"shared parent other write refused", func(t *testing.T) {
+			custody, material, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
+			mode := os.FileMode(custody.parentIdentity.Mode&0o7777)&^0o020 | 0o002
+			rulesMust(t, os.Chmod(filepath.Dir(stageRoot), mode))
+			custody.parentIdentity.Mode = (custody.parentIdentity.Mode &^ 0o7777) | uint32(mode)
+			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
+			t.Logf("shared parent other write refusal: %v", err)
 			if !errors.Is(err, errPrivateReplayUnavailable) {
-				t.Fatalf("zero-link replay measurement = %v, want %v", err, errPrivateReplayUnavailable)
+				t.Fatalf("shared parent other write measurement = %v, want %v", err, errPrivateReplayUnavailable)
+			}
+		}},
+		{"shared parent recorded mode change refused", func(t *testing.T) {
+			custody, material, _ := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
+			mode := (os.FileMode(custody.parentIdentity.Mode&0o7777) &^ 0o022) ^ 0o040
+			custody.parentIdentity.Mode = (custody.parentIdentity.Mode &^ 0o7777) | uint32(mode)
+			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
+			t.Logf("shared parent recorded mode refusal: %v", err)
+			if !errors.Is(err, errPrivateReplayUnavailable) {
+				t.Fatalf("shared parent recorded mode measurement = %v, want %v", err, errPrivateReplayUnavailable)
+			}
+		}},
+		{"staging parent object differs from anchor refused", func(t *testing.T) {
+			custody, material, _ := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
+			siblingPath := physicalTestTempDir(t)
+			mode := os.FileMode(custody.parentIdentity.Mode & 0o7777)
+			rulesMust(t, os.Chmod(siblingPath, mode))
+			sibling, err := openQualifiedDirectoryExact(siblingPath)
+			rulesMust(t, err)
+			t.Cleanup(func() {
+				if closeErr := sibling.close(); closeErr != nil {
+					t.Errorf("close sibling staging parent: %v", closeErr)
+				}
+			})
+			other := *custody
+			other.stagingRoot = sibling
+			_, err = measureOperationalStage(&other, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
+			t.Logf("staging parent object refusal: %v", err)
+			if !errors.Is(err, errPrivateReplayUnavailable) {
+				t.Fatalf("staging parent object measurement = %v, want %v", err, errPrivateReplayUnavailable)
 			}
 		}},
 		{"one trust half stages no trust file", func(t *testing.T) {
 			custody, material, _ := newRulesOperationalStage(t, []byte("payload"), []byte("support"), []byte("vault"), nil)
-			var links uint64
-			_ = rulesMeasureOperationalStage(t, custody, material, custody.runID, &links, true)
+			_ = rulesMeasureOperationalStage(t, custody, material, custody.runID, true)
 		}},
 		{"exact maximum bytes accepted", func(t *testing.T) {
 			big := bytes.Repeat([]byte("a"), 262144)
 			custody, material, _ := newRulesOperationalStage(t, big, big, big, big)
-			var links uint64
-			_ = rulesMeasureOperationalStage(t, custody, material, custody.runID, &links, true)
+			_ = rulesMeasureOperationalStage(t, custody, material, custody.runID, true)
 		}},
 		{"content change refused", func(t *testing.T) {
 			custody, material, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
@@ -685,8 +734,7 @@ func TestStagingCustodyRulesOperationalStageMeasurement(t *testing.T) {
 			tampered[0] ^= 0xff
 			path := filepath.Join(stageRoot, "payload", "artifact.tar.gz")
 			rulesMust(t, os.WriteFile(path, tampered, retainedResultBundleFileMode))
-			var links uint64
-			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, &links, true)
+			_, err := measureOperationalStage(custody, material, [32]byte{1}, custody.runID, [32]byte{2}, [32]byte{3}, true)
 			if !errors.Is(err, errPrivateReplayUnavailable) {
 				t.Fatalf("tampered stage measurement = %v, want %v", err, errPrivateReplayUnavailable)
 			}
