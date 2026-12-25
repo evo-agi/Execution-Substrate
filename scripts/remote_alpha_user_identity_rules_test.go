@@ -278,6 +278,92 @@ func stripCertExtension(t *testing.T, certDER []byte, targetOID asn1.ObjectIdent
 	})
 }
 
+func ruleSubjectDER(t *testing.T, cn string) []byte {
+	t.Helper()
+	der, err := asn1.Marshal(pkix.Name{CommonName: cn}.ToRDNSequence())
+	mustRuleOK(t, err)
+	return der
+}
+
+func ruleRSAOIDDER() []byte {
+	return derWrap(0x06, []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01})
+}
+
+func ruleRSASigAlgDER() []byte {
+	oid := derWrap(0x06, []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b})
+	return derWrap(0x30, append(oid, 0x05, 0x00))
+}
+
+func ruleCSRDER(t *testing.T, subjectDER, spki, sigAlg []byte) []byte {
+	t.Helper()
+	info := derWrap(0x30, bytes.Join([][]byte{
+		derWrap(0x02, []byte{0x00}),
+		subjectDER,
+		spki,
+		derWrap(0xa0, nil),
+	}, nil))
+	return derWrap(0x30, bytes.Join([][]byte{info, sigAlg, derWrap(0x03, []byte{0x00, 0x01})}, nil))
+}
+
+func ruleRSASPKIDER(t *testing.T, params, modulusBody []byte) []byte {
+	t.Helper()
+	alg := derWrap(0x30, append(ruleRSAOIDDER(), params...))
+	key := derWrap(0x30, append(derWrap(0x02, modulusBody), derWrap(0x02, []byte{0x01, 0x00, 0x01})...))
+	return derWrap(0x30, append(alg, derWrap(0x03, append([]byte{0x00}, key...))...))
+}
+
+func ruleAddCSRTopElement(t *testing.T, csrDER []byte) []byte {
+	t.Helper()
+	var top asn1.RawValue
+	_, err := asn1.Unmarshal(csrDER, &top)
+	mustRuleOK(t, err)
+	body := append(append([]byte(nil), top.Bytes...), derWrap(0x05, nil)...)
+	return derWrap(0x30, body)
+}
+
+func ruleAddCSRInfoElement(t *testing.T, csrDER []byte) []byte {
+	t.Helper()
+	var outer struct {
+		Info, Alg asn1.RawValue
+		Sig       asn1.BitString
+	}
+	_, err := asn1.Unmarshal(csrDER, &outer)
+	mustRuleOK(t, err)
+	body := append(append([]byte(nil), outer.Info.Bytes...), derWrap(0x05, nil)...)
+	outer.Info = asn1.RawValue{FullBytes: derWrap(0x30, body)}
+	out, err := asn1.Marshal(outer)
+	mustRuleOK(t, err)
+	return out
+}
+
+func certDERBody(t *testing.T, certDER []byte) []byte {
+	t.Helper()
+	var top asn1.RawValue
+	_, err := asn1.Unmarshal(certDER, &top)
+	mustRuleOK(t, err)
+	return top.Bytes
+}
+
+func leafWithBasicConstraints(t *testing.T, b *userIdentityBox, value []byte) []byte {
+	t.Helper()
+	return signLeafFromBox(t, b, func(c *x509.Certificate) {
+		c.BasicConstraintsValid = false
+		c.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 19}, Critical: true, Value: value}}
+	})
+}
+
+type ruleRegistry struct {
+	CA         map[string]any   `json:"ca"`
+	RetiredCAs []map[string]any `json:"retired_cas"`
+}
+
+func ruleReadRegistry(t *testing.T, b *userIdentityBox) ruleRegistry {
+	t.Helper()
+	var registry ruleRegistry
+	mustRuleOK(t, json.Unmarshal(mustReadUserIdentityFile(t, b.registryPath()), &registry))
+	return registry
+}
+
 // TestUserIdentityRuleRefusalsOnFilesConfigsAndModes verifies pre-change
 // refusals across box and caller modes: non-regular and oversized files,
 // malformed config/registry structures, permissions, command validation,
@@ -315,12 +401,22 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) { doc["admission_policy"] = map[string]any{"workload_grants": []any{}} })
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "admission_policy.workload_grants is not an object", false},
+		{"non-object admission_policy is refused", func(t *testing.T, b *userIdentityBox) []string {
+			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) { doc["admission_policy"] = []any{} })
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "admission_policy is not an object", false},
 		{"workload grant rules that are not a list are refused", func(t *testing.T, b *userIdentityBox) []string {
 			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
 				doc["admission_policy"] = map[string]any{"workload_grants": map[string]any{"rules": map[string]any{}}}
 			})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "workload_grants.rules is not a list", false},
+		{"workload grant rule that is not an object is refused", func(t *testing.T, b *userIdentityBox) []string {
+			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
+				doc["admission_policy"] = map[string]any{"workload_grants": map[string]any{"rules": []any{"not-an-object"}}}
+			})
+			return []string{"allow", "--name", "claude", "--apply"}
+		}, 1, "is not an object with string principals", false},
 		{"workload grant rule with non-string caller is refused", func(t *testing.T, b *userIdentityBox) []string {
 			handEditUserIdentityConfig(t, b.esConfig, func(doc map[string]any) {
 				doc["admission_policy"] = map[string]any{"workload_grants": map[string]any{"rules": []any{map[string]any{"caller_principal": 42}}}}
@@ -363,6 +459,25 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			b.writeLayout(fields)
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "is missing or not executable", false},
+		{"missing openssl binary is refused for box modes", func(t *testing.T, b *userIdentityBox) []string {
+			fields := b.layoutFields()
+			fields["openssl_bin"] = filepath.Join(b.root, "no-such-openssl-host")
+			b.writeLayout(fields)
+			return []string{"status"}
+		}, 1, "no-such-openssl-host is missing or not executable", false},
+		{"missing openssl binary is refused for caller modes", func(t *testing.T, b *userIdentityBox) []string {
+			fields := b.layoutFields()
+			fields["openssl_bin"] = filepath.Join(b.root, "no-such-openssl-caller")
+			b.writeLayout(fields)
+			return []string{"request", "--name", "bob"}
+		}, 1, "no-such-openssl-caller is missing or not executable", true},
+		{"relative command path is refused", func(t *testing.T, b *userIdentityBox) []string {
+			writeUserIdentityFile(t, filepath.Join(b.root, "relative-openssl"), []byte("#!/bin/sh\n"), 0o755)
+			fields := b.layoutFields()
+			fields["openssl_bin"] = "relative-openssl"
+			b.writeLayout(fields)
+			return []string{"status"}
+		}, 1, "relative-openssl is missing or not executable", false},
 		{"empty bootstrap_issuer_common_name is refused by allow", func(t *testing.T, b *userIdentityBox) []string {
 			handEditUserIdentityConfig(t, b.agsConfig, func(doc map[string]any) { doc["security"].(map[string]any)["bootstrap_issuer_common_name"] = "   " })
 			return []string{"allow", "--name", "claude", "--apply"}
@@ -403,6 +518,15 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			writeRulePEM(t, csrPath, "CERTIFICATE REQUEST", mustRuleCSR(t, mustRuleECKey(t), "bob"))
 			return []string{"issue", "--name", "bob", "--csr", csrPath, "--out", filepath.Join(b.root, "missing-dir", "bob.crt"), "--apply"}
 		}, 1, "is not a directory", false},
+		{"issue refuses --out whose directory is a symlink", func(t *testing.T, b *userIdentityBox) []string {
+			target := filepath.Join(b.root, "out-target")
+			mustRuleOK(t, os.Mkdir(target, 0o700))
+			link := filepath.Join(b.root, "out-link")
+			mustRuleOK(t, os.Symlink(target, link))
+			csrPath := filepath.Join(b.root, "symlink-out.csr")
+			writeRulePEM(t, csrPath, "CERTIFICATE REQUEST", mustRuleCSR(t, mustRuleECKey(t), "bob"))
+			return []string{"issue", "--name", "bob", "--csr", csrPath, "--out", filepath.Join(link, "bob.crt"), "--apply"}
+		}, 1, "is not a directory", false},
 		{"issue refuses a CSR reusing a retired CA public key", func(t *testing.T, b *userIdentityBox) []string {
 			retiredKey := mustRuleECKey(t)
 			pubDER, err := x509.MarshalPKIXPublicKey(&retiredKey.PublicKey)
@@ -417,6 +541,12 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 			})
 			csrPath := filepath.Join(b.root, "retired-key.csr")
 			writeRulePEM(t, csrPath, "CERTIFICATE REQUEST", mustRuleCSR(t, retiredKey, "bob"))
+			return []string{"issue", "--name", "bob", "--csr", csrPath, "--out", filepath.Join(b.root, "bob.crt"), "--apply"}
+		}, 1, "already used by the CA or an earlier certificate", false},
+		{"issue refuses a CSR reusing the current CA key", func(t *testing.T, b *userIdentityBox) []string {
+			caKey := userIdentityPrivateKey(t, filepath.Join(b.userCADir, "ca-key.pem"))
+			csrPath := filepath.Join(b.root, "current-ca-key.csr")
+			writeRulePEM(t, csrPath, "CERTIFICATE REQUEST", mustRuleCSR(t, caKey, "bob"))
 			return []string{"issue", "--name", "bob", "--csr", csrPath, "--out", filepath.Join(b.root, "bob.crt"), "--apply"}
 		}, 1, "already used by the CA or an earlier certificate", false},
 		{"revoke before init-ca refuses", func(t *testing.T, b *userIdentityBox) []string {
@@ -452,6 +582,12 @@ func TestUserIdentityRuleRefusalsOnFilesConfigsAndModes(t *testing.T) {
 		{"check --url refuses when no server CA is installed or passed", func(t *testing.T, _ *userIdentityBox) []string {
 			return []string{"check", "--name", "claude", "--url", "https://127.0.0.1:8443"}
 		}, 1, "no server CA", true},
+		{"check --url accepts a closing slash", func(t *testing.T, _ *userIdentityBox) []string {
+			return []string{"check", "--name", "claude", "--url", "https://127.0.0.1:8443/"}
+		}, 1, "no server CA", true},
+		{"check --url refuses a port that is no number", func(t *testing.T, _ *userIdentityBox) []string {
+			return []string{"check", "--name", "claude", "--url", "https://127.0.0.1:notaport"}
+		}, 2, "--url is not a valid URL", true},
 	}
 
 	for _, address := range []string{
@@ -550,9 +686,17 @@ func TestUserIdentityRuleCSRAndCertificateProfiles(t *testing.T) {
 
 		_, edPriv, err := ed25519.GenerateKey(rand.Reader)
 		mustRuleOK(t, err)
+		mod8192 := make([]byte, 1025)
+		mod8192[0], mod8192[1], mod8192[len(mod8192)-1] = 0x00, 0x80, 0x01
+		csr8192 := ruleCSRDER(t, ruleSubjectDER(t, "bob"), ruleRSASPKIDER(t, []byte{0x05, 0x00}, mod8192), ruleRSASigAlgDER())
+		mod8199 := make([]byte, 1026)
+		mod8199[0], mod8199[1], mod8199[len(mod8199)-1] = 0x00, 0x40, 0x01
+		csr8199 := ruleCSRDER(t, ruleSubjectDER(t, "bob"), ruleRSASPKIDER(t, []byte{0x05, 0x00}, mod8199), ruleRSASigAlgDER())
 		assertCSRRefused(t, b, []derRefusal{
 			{"version != 0", badVersionDER, "CSR version is not 1"},
 			{"RSA key over 8192 bits", hugeRSADER, "3072 to 8192 bits"},
+			{"RSA key of 8199 bits", csr8199, "3072 to 8192 bits"},
+			{"RSA key of 8192 bits passes the size rule", csr8192, "self-signature does not verify"},
 			{"Ed25519 key algorithm", mustRuleCSR(t, edPriv, "bob"), "use RSA or EC"},
 		})
 	})
@@ -574,10 +718,19 @@ func TestUserIdentityRuleCSRAndCertificateProfiles(t *testing.T) {
 			c.KeyUsage = 0
 			c.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 15}, Critical: false, Value: []byte{0x03, 0x02, 0x07, 0x80}}}
 		})
+		caExplicitDER := leafWithBasicConstraints(t, b, derWrap(0x30, []byte{0x01, 0x01, 0x00}))
+		bcExtraValue := derWrap(0x30, bytes.Join([][]byte{
+			derWrap(0x01, []byte{0xff}),
+			derWrap(0x02, []byte{0x00}),
+			derWrap(0x02, []byte{0x00}),
+		}, nil))
+		bcExtraDER := leafWithBasicConstraints(t, b, bcExtraValue)
 		assertLeafInstallRefused(t, b, []derRefusal{
 			{"non-v3 certificate", v2DER, "not an X.509 v3 certificate"},
 			{"non-critical basicConstraints", nonCritBCDER, "basic constraints missing or not critical"},
 			{"non-critical keyUsage", nonCritKUDER, "key usage missing or not critical"},
+			{"basicConstraints cA is not DER TRUE", caExplicitDER, "cA is not DER TRUE"},
+			{"basicConstraints has one element too many", bcExtraDER, "bad BasicConstraints"},
 		})
 	})
 
@@ -658,6 +811,34 @@ func TestUserIdentityRuleCSRAndCertificateProfiles(t *testing.T) {
 			tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 99999, 1}, Value: []byte{0x05, 0x00}}}
 			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
 		}, "unexpected extensions"},
+		{"CA nameConstraints with a minimum", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.PermittedURIDomains, tmpl.PermittedDNSDomainsCritical = nil, false
+			uri := derWrap(0x86, []byte("execution.internal"))
+			minimum := derWrap(0xa0, derWrap(0x02, []byte{0x00}))
+			subtree := derWrap(0x30, append(append([]byte(nil), uri...), minimum...))
+			value := derWrap(0x30, derWrap(0xa0, subtree))
+			tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 30}, Critical: true, Value: value}}
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "GeneralSubtree with minimum or maximum"},
+		{"CA nameConstraints with a maximum", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, caKey *rsa.PrivateKey) ([]byte, []byte) {
+			tmpl := validCATemplate(old)
+			tmpl.PermittedURIDomains, tmpl.PermittedDNSDomainsCritical = nil, false
+			uri := derWrap(0x86, []byte("execution.internal"))
+			maximum := derWrap(0x81, []byte{0x01})
+			subtree := derWrap(0x30, append(append([]byte(nil), uri...), maximum...))
+			value := derWrap(0x30, derWrap(0xa0, subtree))
+			tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 30}, Critical: true, Value: value}}
+			return mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey), nil
+		}, "GeneralSubtree with minimum or maximum"},
+		{"CA with an RSA-4096 key larger than wanted", func(t *testing.T, _ *userIdentityBox, old *x509.Certificate, _ *rsa.PrivateKey) ([]byte, []byte) {
+			largeKey, err := rsa.GenerateKey(rand.Reader, 4096)
+			mustRuleOK(t, err)
+			tmpl := validCATemplate(old)
+			pubDER, err := x509.MarshalPKIXPublicKey(&largeKey.PublicKey)
+			mustRuleOK(t, err)
+			return mustRuleCert(t, tmpl, tmpl, &largeKey.PublicKey, largeKey), pubDER
+		}, "want RSA-3072"},
 	}
 
 	for _, tc := range caCases {
@@ -699,11 +880,30 @@ func TestUserIdentityRuleDEREncodingChecks(t *testing.T) {
 			derWrap(0x30, derWrap(0x06, []byte{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b})),
 			derWrap(0x03, []byte{0x00, 0x01}),
 		}, nil))
+		leadingZeroDER := append([]byte{0x30, 0x82, 0x00, 0x80}, make([]byte, 0x80)...)
+		goodCSR := mustRuleCSR(t, mustRuleECKey(t), "bob")
+		spkiAlg := derWrap(0x30, append(ruleRSAOIDDER(), 0x05, 0x00))
+		unusedBitsSPKI := derWrap(0x30, append(spkiAlg, derWrap(0x03, []byte{0x01})...))
+		unusedBitsCSR := ruleCSRDER(t, ruleSubjectDER(t, "bob"), unusedBitsSPKI, ruleRSASigAlgDER())
+		missingParamsSPKI := ruleRSASPKIDER(t, nil, []byte{0x01})
+		wrongTagParamsSPKI := ruleRSASPKIDER(t, derWrap(0x02, nil), []byte{0x01})
+		nonEmptyNULLParamsSPKI := ruleRSASPKIDER(t, derWrap(0x05, []byte{0x00}), []byte{0x01})
+		paramsCSR := func(spki []byte) []byte {
+			return ruleCSRDER(t, ruleSubjectDER(t, "bob"), spki, ruleRSASigAlgDER())
+		}
 		assertCSRRefused(t, b, []derRefusal{
 			{"indefinite length", []byte{0x30, 0x80, 0x05, 0x00, 0x00, 0x00}, "indefinite length is not DER"},
 			{"non-minimal length", []byte{0x30, 0x81, 0x02, 0x05, 0x00}, "length is not minimally encoded"},
+			{"length with a leading zero byte", leadingZeroDER, "length is not minimally encoded"},
+			{"multi-byte tag", []byte{0x3f, 0x00}, "multi-byte tags are not supported"},
 			{"trailing data", append(append([]byte(nil), csrBlock.Bytes...), 0x05, 0x00), "trailing data after the outer element"},
 			{"non-minimal OID arc", badOIDCSR, "OID arc is not minimally encoded"},
+			{"public key BIT STRING with unused bits", unusedBitsCSR, "public key BIT STRING has unused bits"},
+			{"RSA key with no parameters", paramsCSR(missingParamsSPKI), "RSA key parameters must be NULL"},
+			{"RSA key parameters with a non-NULL tag", paramsCSR(wrongTagParamsSPKI), "RSA key parameters must be NULL"},
+			{"RSA key parameters of NULL with content", paramsCSR(nonEmptyNULLParamsSPKI), "RSA key parameters must be NULL"},
+			{"one extra top-level element", ruleAddCSRTopElement(t, goodCSR), "bad CertificationRequest"},
+			{"one extra CertificationRequestInfo element", ruleAddCSRInfoElement(t, goodCSR), "bad CertificationRequestInfo"},
 		})
 	})
 
@@ -741,12 +941,43 @@ func TestUserIdentityRuleDEREncodingChecks(t *testing.T) {
 			t.Fatal("cannot locate distinct outer signatureAlgorithm OID")
 		}
 		mismatchAlgDER[lastIdx+len(sha256RSA)-1] = 0x0c
+		subjectUniqDER := rewriteCertTBS(t, signLeafFromBox(t, b, nil), func(elem asn1.RawValue) []byte {
+			if elem.Class == asn1.ClassContextSpecific && elem.Tag == 3 {
+				return append([]byte{0x82, 0x02, 0x00, 0xaa}, elem.FullBytes...)
+			}
+			return elem.FullBytes
+		})
+		unknownFieldDER := rewriteCertTBS(t, signLeafFromBox(t, b, nil), func(elem asn1.RawValue) []byte {
+			if elem.Class == asn1.ClassContextSpecific && elem.Tag == 3 {
+				return append(append([]byte(nil), elem.FullBytes...), derWrap(0xa4, []byte{0x05, 0x00})...)
+			}
+			return elem.FullBytes
+		})
+		pastContainerDER := rewriteCertTBS(t, signLeafFromBox(t, b, nil), func(elem asn1.RawValue) []byte {
+			if elem.Class == asn1.ClassUniversal && elem.Tag == asn1.TagSequence && len(elem.Bytes) > 0 && elem.Bytes[0] == 0x17 {
+				return derWrap(0x30, []byte{0x17, 0x20})
+			}
+			return elem.FullBytes
+		})
+		extraCertDER := derWrap(0x30, append(append([]byte(nil), certDERBody(t, signLeafFromBox(t, b, nil))...), derWrap(0x05, nil)...))
+		extraValidityDER := rewriteCertTBS(t, signLeafFromBox(t, b, nil), func(elem asn1.RawValue) []byte {
+			if elem.Class == asn1.ClassUniversal && elem.Tag == asn1.TagSequence && len(elem.Bytes) > 0 && elem.Bytes[0] == 0x17 {
+				body := append(append([]byte(nil), elem.Bytes...), derWrap(0x05, nil)...)
+				return derWrap(0x30, body)
+			}
+			return elem.FullBytes
+		})
 
 		assertLeafInstallRefused(t, b, []derRefusal{
 			{"non-DER-TRUE critical flag", badCritDER, "critical flag is not DER TRUE"},
 			{"duplicate extension", dupExtDER, "duplicate extension"},
 			{"KeyUsage unused bits set", unusedKUDER, "KeyUsage sets unused bits"},
 			{"issuerUniqueID present", uniqDER, "issuer or subject unique IDs are not accepted"},
+			{"subjectUniqueID alone", subjectUniqDER, "issuer or subject unique IDs are not accepted"},
+			{"unknown TBSCertificate field", unknownFieldDER, "bad TBSCertificate field"},
+			{"element runs past its container", pastContainerDER, "element runs past its container"},
+			{"one extra top-level Certificate element", extraCertDER, "bad Certificate"},
+			{"one extra Validity element", extraValidityDER, "bad Validity"},
 			{"signatureAlgorithm mismatch", mismatchAlgDER, "signature algorithm mismatch"},
 		})
 	})
@@ -911,6 +1142,156 @@ func TestUserIdentityRulePermissionsCleanupAndRedaction(t *testing.T) {
 			t.Fatalf("status while lock is held: want ok\n%s", st)
 		}
 	})
+
+	t.Run("init-ca --replace removes its staging directory when openssl fails", func(t *testing.T) {
+		t.Parallel()
+		b := newUserIdentityBox(t)
+		b.mustOK(b.box("init-ca", "--apply"), "init-ca")
+		fakeBin := filepath.Join(b.root, "fail-replace-openssl")
+		script := "#!/usr/bin/python3\n" +
+			"import os, sys\n" +
+			"if sys.argv[1] == 'genrsa':\n" +
+			"    out = sys.argv[sys.argv.index('-out') + 1]\n" +
+			"    open(out, 'wb').write(b'dummy')\n" +
+			"    os.chmod(out, 0o600)\n" +
+			"    sys.exit(0)\n" +
+			"sys.stderr.write('simulated replace failure\\n')\n" +
+			"sys.exit(1)\n"
+		writeUserIdentityFile(t, fakeBin, []byte(script), 0o755)
+		fields := b.layoutFields()
+		fields["openssl_bin"] = fakeBin
+		b.writeLayout(fields)
+		before := b.snapshot()
+		run := b.box("init-ca", "--replace", "--apply")
+		t.Logf("failed init-ca --replace: exit=%d result=%q message=%q", run.code, run.result(), run.message())
+		if run.code != 1 || run.result() != "failed" || !strings.Contains(run.message(), "simulated replace failure") {
+			t.Fatalf("init-ca --replace with failing openssl: %s", run)
+		}
+		entries, err := os.ReadDir(b.userCADir)
+		mustRuleOK(t, err)
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "next") {
+				t.Fatalf("failed init-ca --replace left %s behind", entry.Name())
+			}
+		}
+		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "failed init-ca --replace")
+	})
+
+	t.Run("request removes a partial request.csr when openssl fails", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		fakeBin := filepath.Join(b.root, "partial-csr-openssl")
+		script := "#!/usr/bin/python3\n" +
+			"import os, sys\n" +
+			"if sys.argv[1] == 'genrsa':\n" +
+			"    out = sys.argv[sys.argv.index('-out') + 1]\n" +
+			"    open(out, 'wb').write(b'dummy')\n" +
+			"    os.chmod(out, 0o600)\n" +
+			"    sys.exit(0)\n" +
+			"out = sys.argv[sys.argv.index('-out') + 1]\n" +
+			"open(out, 'wb').write(b'partial csr\\n')\n" +
+			"sys.stderr.write('simulated partial csr failure\\n')\n" +
+			"sys.exit(1)\n"
+		writeUserIdentityFile(t, fakeBin, []byte(script), 0o755)
+		fields := b.layoutFields()
+		fields["openssl_bin"] = fakeBin
+		b.writeLayout(fields)
+		run := b.caller("request", "--name", "bob")
+		t.Logf("partial request failure: exit=%d result=%q message=%q", run.code, run.result(), run.message())
+		if run.code != 1 || run.result() != "failed" || !strings.Contains(run.message(), "simulated partial csr failure") {
+			t.Fatalf("request with partial CSR failure: %s", run)
+		}
+		for _, leftover := range []string{"key.pem", "request.csr", ".request.cnf"} {
+			if _, err := os.Lstat(filepath.Join(b.callerDir("bob"), leftover)); !os.IsNotExist(err) {
+				t.Fatalf("failed request left %s behind: %v", leftover, err)
+			}
+		}
+	})
+
+	t.Run("replaced CA keeps an earlier retirement time", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		b.mustOK(b.box("revoke", "--name", "claude", "--remove-ca", "--apply"), "revoke --remove-ca")
+		const retiredAt = "2020-01-01T00:00:00Z"
+		editUserIdentityFile(t, b.registryPath(), func(s string) string {
+			var registry map[string]any
+			mustRuleOK(t, json.Unmarshal([]byte(s), &registry))
+			registry["ca"].(map[string]any)["retired_at"] = retiredAt
+			out, err := json.MarshalIndent(registry, "", "  ")
+			mustRuleOK(t, err)
+			return string(out) + "\n"
+		})
+		b.mustOK(b.box("init-ca", "--replace", "--apply"), "init-ca --replace")
+		registry := ruleReadRegistry(t, b)
+		if len(registry.RetiredCAs) != 1 {
+			t.Fatalf("replacement recorded %d retired CAs, want 1", len(registry.RetiredCAs))
+		}
+		entry := registry.RetiredCAs[0]
+		if entry["retired_at"] != retiredAt {
+			t.Fatalf("retired CA retired_at = %v, want preserved %s", entry["retired_at"], retiredAt)
+		}
+		if entry["replaced_at"] == nil || entry["replaced_at"] == retiredAt {
+			t.Fatalf("retired CA replaced_at = %v, want the replacement time", entry["replaced_at"])
+		}
+	})
+
+	t.Run("replaced CA marks a CA not previously retired as retired now", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		b.mustOK(b.box("revoke", "--name", "claude", "--apply"), "revoke claude")
+		b.mustOK(b.box("init-ca", "--replace", "--apply"), "init-ca --replace")
+		registry := ruleReadRegistry(t, b)
+		if len(registry.RetiredCAs) != 1 {
+			t.Fatalf("replacement recorded %d retired CAs, want 1", len(registry.RetiredCAs))
+		}
+		entry := registry.RetiredCAs[0]
+		retiredAt, retiredOK := entry["retired_at"].(string)
+		replacedAt, replacedOK := entry["replaced_at"].(string)
+		if !retiredOK || retiredAt == "" || !replacedOK || retiredAt != replacedAt {
+			t.Fatalf("retired_at = %v, replaced_at = %v, want equal non-empty times", entry["retired_at"], entry["replaced_at"])
+		}
+	})
+
+	t.Run("init-ca --replace without --apply leaves a staged replacement untouched", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		b.mustOK(b.box("revoke", "--name", "claude", "--apply"), "revoke claude")
+		next := filepath.Join(b.userCADir, "next")
+		mustRuleOK(t, os.Mkdir(next, 0o700))
+		writeUserIdentityFile(t, filepath.Join(next, "ca-cert.pem"), []byte("dummy"), 0o644)
+		before := b.snapshot()
+		plan := b.mustOK(b.box("init-ca", "--replace"), "init-ca --replace plan over staged next")
+		if plan.result() != "planned" {
+			t.Fatalf("init-ca --replace plan over staged next: %s", plan)
+		}
+		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "planned init-ca --replace over staged next")
+		if _, err := os.Lstat(next); err != nil {
+			t.Fatalf("planned init-ca --replace removed next/: %v", err)
+		}
+	})
+
+	t.Run("init-ca --replace without --apply leaves a committed replacement untouched", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		b.mustOK(b.box("revoke", "--name", "claude", "--apply"), "revoke claude")
+		run := b.boxWithFault("finish-replacement-fails", "init-ca", "--replace", "--apply")
+		if run.code != 1 || run.result() != "failed" || !strings.Contains(run.message(), "run init-ca --replace --apply again to finish") {
+			t.Fatalf("init-ca --replace whose move failed: %s", run)
+		}
+		next := filepath.Join(b.userCADir, "next")
+		if _, err := os.Lstat(next); err != nil {
+			t.Fatalf("failed move left no next/: %v", err)
+		}
+		before := b.snapshot()
+		plan := b.mustOK(b.box("init-ca", "--replace"), "init-ca --replace plan over committed next")
+		if plan.result() != "planned" {
+			t.Fatalf("init-ca --replace plan over committed next: %s", plan)
+		}
+		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "planned finish of committed replacement")
+		if _, err := os.Lstat(next); err != nil {
+			t.Fatalf("planned finish removed next/: %v", err)
+		}
+	})
 }
 
 // TestUserIdentityRuleStatusCheckAndLimits verifies status drift and expiry
@@ -1052,5 +1433,141 @@ func TestUserIdentityRuleStatusCheckAndLimits(t *testing.T) {
 		if pend := b.caller("check", "--name", "claude"); pend.code != 1 || pend.result() != "attention" || !strings.Contains(pend.stdout, "renewal key is pending") {
 			t.Fatalf("check with pending/: want attention naming pending renewal\n%s", pend)
 		}
+	})
+
+	t.Run("issue accepts a CSR file of exactly 16384 bytes", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		der := mustRuleCSR(t, mustRuleECKey(t), "bob")
+		block := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+		if len(block) >= 16*1024 {
+			t.Fatalf("the test CSR is %d bytes, want under 16384", len(block))
+		}
+		csrPath := filepath.Join(b.root, "exact-limit.csr")
+		writeUserIdentityFile(t, csrPath, append(block, bytes.Repeat([]byte(" "), 16*1024-len(block))...), 0o644)
+		out := filepath.Join(b.root, "exact-limit.crt")
+		run := b.box("issue", "--name", "bob", "--csr", csrPath, "--out", out, "--apply")
+		if run.code != 0 || run.result() != "ok" {
+			t.Fatalf("issue with a 16384-byte CSR: %s", run)
+		}
+		if _, err := os.Lstat(out); err != nil {
+			t.Fatalf("issue did not write %s: %v", out, err)
+		}
+	})
+
+	t.Run("issue checks the CA validity threshold", func(t *testing.T) {
+		t.Parallel()
+		setIssueCADays := func(t *testing.T, b *userIdentityBox, days float64) {
+			t.Helper()
+			certPath := filepath.Join(b.userCADir, "ca-cert.pem")
+			old := parseUserIdentityPEMCert(t, mustReadUserIdentityFile(t, certPath))
+			caKey := userIdentityPrivateKey(t, filepath.Join(b.userCADir, "ca-key.pem"))
+			tmpl := validCATemplate(old)
+			tmpl.NotBefore, tmpl.NotAfter = time.Now().Add(-time.Hour), time.Now().Add(time.Duration(days*float64(24*time.Hour)))
+			der := mustRuleCert(t, tmpl, tmpl, &caKey.PublicKey, caKey)
+			writeRulePEM(t, certPath, "CERTIFICATE", der)
+			updateRegistryForCACert(t, b, der, nil)
+		}
+		refuseBox := cloneUserIdentityBox(t, template)
+		setIssueCADays(t, refuseBox, 90.5)
+		refuseCSR := filepath.Join(refuseBox.root, "ca-threshold.csr")
+		writeRulePEM(t, refuseCSR, "CERTIFICATE REQUEST", mustRuleCSR(t, mustRuleECKey(t), "bob"))
+		before := refuseBox.snapshot()
+		run := refuseBox.box("issue", "--name", "bob", "--csr", refuseCSR, "--out", filepath.Join(refuseBox.root, "ca-threshold.crt"), "--apply")
+		t.Logf("issue under CA with 90.5 days: exit=%d result=%q message=%q", run.code, run.result(), run.message())
+		if run.code != 1 || run.result() != "refused" || !strings.Contains(run.message(), "before a 90-day certificate would") {
+			t.Fatalf("issue under CA with 90.5 days left: %s", run)
+		}
+		requireSameUserIdentitySnapshot(t, before, refuseBox.snapshot(), "issue refused for CA validity")
+
+		acceptBox := cloneUserIdentityBox(t, template)
+		setIssueCADays(t, acceptBox, 91.5)
+		acceptCSR := filepath.Join(acceptBox.root, "ca-threshold.csr")
+		writeRulePEM(t, acceptCSR, "CERTIFICATE REQUEST", mustRuleCSR(t, mustRuleECKey(t), "bob"))
+		out := filepath.Join(acceptBox.root, "ca-threshold.crt")
+		accept := acceptBox.box("issue", "--name", "bob", "--csr", acceptCSR, "--out", out, "--apply")
+		if accept.code != 0 || accept.result() != "ok" {
+			t.Fatalf("issue under CA with 91.5 days left: %s", accept)
+		}
+		if _, err := os.Lstat(out); err != nil {
+			t.Fatalf("issue under CA with 91.5 days left did not write %s: %v", out, err)
+		}
+	})
+
+	t.Run("install enforces the 300-second clock skew boundary", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		withinDER := signLeafFromBox(t, b, func(c *x509.Certificate) {
+			c.NotBefore, c.NotAfter = time.Now().Add(200*time.Second), time.Now().Add(60*24*time.Hour)
+		})
+		withinPath := filepath.Join(b.root, "skew-within.crt")
+		writeRulePEM(t, withinPath, "CERTIFICATE", withinDER)
+		b.mustOK(b.caller("install", "--name", "claude", "--cert", withinPath), "install with 200s future notBefore")
+		beyondDER := signLeafFromBox(t, b, func(c *x509.Certificate) {
+			c.NotBefore, c.NotAfter = time.Now().Add(400*time.Second), time.Now().Add(60*24*time.Hour)
+		})
+		beyondPath := filepath.Join(b.root, "skew-beyond.crt")
+		writeRulePEM(t, beyondPath, "CERTIFICATE", beyondDER)
+		before := userIdentityDirDigest(t, b.callerDir("claude"))
+		run := b.caller("install", "--name", "claude", "--cert", beyondPath)
+		t.Logf("skew refusal: exit=%d result=%q message=%q", run.code, run.result(), run.message())
+		if run.code != 1 || run.result() != "refused" || !strings.Contains(run.message(), "not valid now") {
+			t.Fatalf("install with 400s future notBefore: %s", run)
+		}
+		requireSameUserIdentitySnapshot(t, before, userIdentityDirDigest(t, b.callerDir("claude")), "refused clock skew install")
+	})
+
+	t.Run("check enforces the certificate attention threshold", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		setDaysLeft := func(days float64) {
+			der := signLeafFromBox(t, b, func(c *x509.Certificate) {
+				c.NotBefore, c.NotAfter = time.Now().Add(-time.Hour), time.Now().Add(time.Duration(days*float64(24*time.Hour)))
+			})
+			writeRulePEM(t, filepath.Join(b.callerDir("claude"), "cert.pem"), "CERTIFICATE", der)
+		}
+		setDaysLeft(20)
+		if run := b.caller("check", "--name", "claude"); run.code != 0 || run.result() != "ok" {
+			t.Fatalf("check with 20 days left: want ok\n%s", run)
+		}
+		setDaysLeft(14.5)
+		if run := b.caller("check", "--name", "claude"); run.code != 0 || run.result() != "ok" {
+			t.Fatalf("check with 14.5 days left: want ok\n%s", run)
+		}
+		setDaysLeft(13.5)
+		if run := b.caller("check", "--name", "claude"); run.code != 1 || run.result() != "attention" {
+			t.Fatalf("check with 13.5 days left: want attention\n%s", run)
+		}
+	})
+
+	t.Run("status reports a command that exists but cannot be started", func(t *testing.T) {
+		t.Parallel()
+		b := cloneUserIdentityBox(t, template)
+		fields := b.layoutFields()
+		fields["systemctl_bin"] = b.units
+		b.writeLayout(fields)
+		before := b.snapshot()
+		run := b.box("status")
+		t.Logf("status with an unstartable systemctl: exit=%d result=%q message=%q", run.code, run.result(), run.message())
+		if run.code != 1 || run.result() != "attention" || strings.Contains(run.stderr, "Traceback") {
+			t.Fatalf("status with an unstartable systemctl: %s", run)
+		}
+		found := false
+		for _, raw := range run.doc["checks"].([]any) {
+			check, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("status check is not an object: %v", raw)
+			}
+			name, _ := check["name"].(string)
+			state, _ := check["state"].(string)
+			detail, _ := check["detail"].(string)
+			if name == "ags.service" && state == "attention" && strings.Contains(detail, "cannot run "+b.units+":") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("status did not report the unstartable command for ags.service:\n%s", run)
+		}
+		requireSameUserIdentitySnapshot(t, before, b.snapshot(), "status with an unstartable command")
 	})
 }
