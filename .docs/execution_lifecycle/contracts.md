@@ -1341,7 +1341,7 @@ Submit. The private keyed handoff, which has no production caller, completes in
 place the locked root that a stopped attempt at the same run left
 ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 
-Result packaging may call `openStagingTree` to reopen a retained root read-only.
+Result packaging may call `openStagingTreeFromQualifiedRoot` to reopen a retained root read-only.
 That read-only handle exposes only visibility verification, no-follow directory
 opening, and descriptor closure. It exposes no write, unlink, rename, mutation,
 adoption, cleanup, quarantine, or reclamation method. Result publication,

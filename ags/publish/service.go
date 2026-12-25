@@ -718,19 +718,6 @@ func (c *dependencyClient) get(ctx context.Context, path string) (*http.Response
 	return c.client.Do(request)
 }
 
-func decodeJSON(reader io.Reader, target any) error {
-	decoder := json.NewDecoder(reader)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var trailing json.RawMessage
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("trailing data after first JSON document")
-	}
-	return nil
-}
-
 func normalizePolicyDecisions(decisions []PolicyDecision) []PolicyDecision {
 	normalized := append([]PolicyDecision(nil), decisions...)
 	sort.Slice(normalized, func(i, j int) bool {

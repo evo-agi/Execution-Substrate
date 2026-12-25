@@ -232,6 +232,25 @@ func TestPayloadScanBounds(t *testing.T) {
 		_, err := staticScriptPayloadTextForAdmissionPolicy(corpusArchive(t, []testcorpus.Entry{benign, {Name: "late-link", Type: tar.TypeSymlink}}, nil))
 		assertPolicyTextUnavailable(t, err)
 	})
+	t.Run("compressed beyond limit", func(t *testing.T) {
+		padding := make([]byte, maxAdmissionPolicyPayloadBytes+1)
+		state := uint64(0x9e3779b97f4a7c15)
+		for i := range padding {
+			state ^= state << 13
+			state ^= state >> 7
+			state ^= state << 17
+			padding[i] = byte(state)
+		}
+		payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+			staticScriptEntrypointName: []byte(testcorpus.BenignText),
+			"padding":                  padding,
+		})
+		if len(payload) <= maxAdmissionPolicyPayloadBytes {
+			t.Fatalf("control: compressed fixture has only %d bytes", len(payload))
+		}
+		_, err := staticScriptPayloadTextForAdmissionPolicy(payload)
+		assertPolicyTextUnavailable(t, err)
+	})
 }
 
 func corpusArchive(t *testing.T, entries []testcorpus.Entry, trailing []byte) []byte {
