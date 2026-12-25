@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -722,8 +723,13 @@ func TestStartRulesStartAddressAndListenErrors(t *testing.T) {
 	var port int
 	var startErr error
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		port = newStartRulesFreePort(t)
+	port = newStartRulesFreePort(t)
+	address := fmt.Sprintf("127.0.0.1:%d", port)
+	// A parallel test can fork while a closed listener's socket is still open;
+	// the child keeps a copy of the listening socket until exec closes it.
+	const retryInterval = 200 * time.Millisecond
+	deadline := time.Now().Add(10 * time.Second)
+	for {
 		cfg := newStartRulesConfig(t, fixture, storage)
 		cfg.HTTP.Port = port
 		service, err = New(cfg)
@@ -740,12 +746,17 @@ func TestStartRulesStartAddressAndListenErrors(t *testing.T) {
 			t.Fatalf("shutdown failed-start app: %v", shutErr)
 		}
 		cancel()
-		if !strings.Contains(startErr.Error(), "address already in use") {
-			t.Fatalf("Start on configured port: %v", startErr)
+		if !errors.Is(startErr, syscall.EADDRINUSE) {
+			t.Fatalf("Start on configured port %s: %v", address, startErr)
 		}
-	}
-	if startErr != nil {
-		t.Fatalf("Start on configured port: %v", startErr)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("Start on configured port %s: %v", address, startErr)
+		}
+		if remaining > retryInterval {
+			remaining = retryInterval
+		}
+		time.Sleep(remaining)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

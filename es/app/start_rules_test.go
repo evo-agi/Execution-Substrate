@@ -543,9 +543,28 @@ type StartRulesHeldListener struct {
 
 func StartRulesHoldTCP(t *testing.T, addr string) *StartRulesHeldListener {
 	t.Helper()
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
+	// A parallel test can fork while a stopped service's listener is still open;
+	// the child keeps a copy of the listening socket until exec closes it.
+	const retryInterval = 200 * time.Millisecond
+	deadline := time.Now().Add(10 * time.Second)
+	var listener net.Listener
+	for {
+		candidate, err := net.Listen("tcp", addr)
+		if err == nil {
+			listener = candidate
+			break
+		}
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("listen on %s: %v", addr, err)
+		}
+		if remaining > retryInterval {
+			remaining = retryInterval
+		}
+		time.Sleep(remaining)
 	}
 	held := &StartRulesHeldListener{listener: listener, accepted: make(chan struct{})}
 	go func() {
