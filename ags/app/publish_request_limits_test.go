@@ -79,7 +79,7 @@ func postPublish(t *testing.T, fixture *tlsFixture, agsAddr string, body []byte)
 func TestOnePublishRequestCostsAGSABoundedAmountOfMemory(t *testing.T) {
 	fixture := newTLSFixture(t)
 	registry := startScriptedRegistry(t, fixture)
-	ags := startAGSAgainst(t, fixture, registry.addr)
+	ags := startAGSWithTimeLimit(t, fixture, registry.addr, 60)
 
 	skeleton := len(publishRequestAround("", "", ""))
 	room := int(publish.MaxRequestBytes) - skeleton

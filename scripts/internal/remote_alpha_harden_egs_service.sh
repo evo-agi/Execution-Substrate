@@ -1976,6 +1976,7 @@ remote_alpha_egs_hardening_main() {
   local ownership_meta_path
   local service_account_meta_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
   local process_account=""
@@ -2009,7 +2010,8 @@ remote_alpha_egs_hardening_main() {
   remote_alpha_egs_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  printf -v tmpdir_literal '%q' "${tmpdir}"
+  trap "rm -rf -- ${tmpdir_literal}" EXIT
 
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
   runtime_meta_path="${tmpdir}/runtime.json"
