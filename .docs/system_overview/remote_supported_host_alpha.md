@@ -6747,9 +6747,9 @@ The required operator flow for this binary-deployment surface is:
    build provenance (a dirty-worktree build no longer reaches the box: the
    build refuses a checkout whose tracked files differ from the commit, and
    builds the commit itself in a new clone), compare local and live
-   hashes,
-   and report hash differences as `deployment_needed` rather than as a failed
-   host mutation.
+   hashes, owners, groups and modes, and report a hash difference or a wrong
+   owner, group or mode of `es` or `es-runtime-support` as `deployment_needed`
+   rather than as a failed host mutation; the summary names the wrong value.
 3. Use `--apply` only after explicit approval and after the helper reports no
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
@@ -6831,6 +6831,11 @@ The required operator flow for this binary-deployment surface is:
    and it passes only for an ES that runs the payload's `es` and is ready.
    With `--ssh-target --apply` the wrapper runs apply on the host in that
    case too.
+   A binary is already the payload's only when its bytes match the payload
+   and its owner and group are `root:root` with mode `0755`; a wrong owner,
+   group or mode makes apply install both binaries again and restart
+   `es.service` once. The summary's
+   `plan.restart_required_in_apply_mode` equals `plan.deployment_needed`.
    `scripts/remote_alpha_deploy_es_binaries_in_place_test.go` holds the
    running-binary check and the apply with nothing to install.
    `scripts/remote_alpha_deploy_es_binaries_test.go` holds

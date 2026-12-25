@@ -741,7 +741,23 @@ def wait_for_health(url, env_values):
         time.sleep(min(HEALTH_RETRY_SECONDS, max(deadline - time.monotonic(), 0)))
 
 
-def file_payload_status(path, expected_mode):
+def expected_installed_owner():
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except Exception:  # noqa: BLE001
+        return str(os.geteuid())
+
+
+def expected_installed_group():
+    try:
+        import grp
+        return grp.getgrgid(os.getegid()).gr_name
+    except Exception:  # noqa: BLE001
+        return str(os.getegid())
+
+
+def file_payload_status(path, expected_mode, expected_owner=None, expected_group=None):
     meta = stat_path(path)
     payload = {
         "path": os.fspath(path),
@@ -757,8 +773,15 @@ def file_payload_status(path, expected_mode):
     if meta["file_type"] != "regular file":
         return make_status("blocker", f"path is not a regular file: {path}", **payload)
     payload["sha256"] = sha256_file(path)
+    differences = []
+    if expected_owner is not None and meta["owner"] != expected_owner:
+        differences.append(f"owner differs from expected {expected_owner} (found {meta['owner']})")
+    if expected_group is not None and meta["group"] != expected_group:
+        differences.append(f"group differs from expected {expected_group} (found {meta['group']})")
     if meta["mode"] != expected_mode:
-        return make_status("warning", f"path mode differs from expected {expected_mode}: {path}", **payload)
+        differences.append(f"mode differs from expected {expected_mode}")
+    if differences:
+        return make_status("warning", f"path {'; '.join(differences)}: {path}", **payload)
     return make_status("pass", f"file metadata captured for {path}", **payload)
 
 
@@ -840,8 +863,10 @@ def compute_check_summary():
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
     health_env_status = load_healthcheck_env()
-    binary_status = file_payload_status(BINARY_PATH, "0755")
-    runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
+    expected_owner = expected_installed_owner()
+    expected_group = expected_installed_group()
+    binary_status = file_payload_status(BINARY_PATH, "0755", expected_owner, expected_group)
+    runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755", expected_owner, expected_group)
     local_binary_status = None
     local_runtime_status = None
     deployment_needed = False
@@ -873,17 +898,28 @@ def compute_check_summary():
             blockers.append({"scope": scope, "summary": status["summary"]})
 
     if payload is not None and binary_status["classification"] != "blocker" and runtime_status["classification"] != "blocker":
-        deployment_needed = (
+        hash_mismatch = (
             local_binary_status.get("sha256") != binary_status.get("sha256")
             or local_runtime_status.get("sha256") != runtime_status.get("sha256")
         )
+        metadata_differences = []
+        for label, status in [("es", binary_status), ("es-runtime-support", runtime_status)]:
+            if status["classification"] == "warning":
+                metadata_differences.append(
+                    f"{label}: {status['summary']} (owner {status['owner']}, group {status['group']}, mode {status['mode']})"
+                )
+        deployment_needed = hash_mismatch or bool(metadata_differences)
         if deployment_needed:
-            warnings.append(
-                {
-                    "scope": "deployment_needed",
-                    "summary": "live ES/runtime-helper hashes differ from the current repo-owned linux/amd64 payload and binary deployment is needed",
-                }
-            )
+            if metadata_differences:
+                detail = "; ".join(metadata_differences)
+                summary = (
+                    "live ES/runtime-helper does not match the expected installed binary state "
+                    f"(repo-owned linux/amd64 payload, owner {expected_owner}, group {expected_group}, mode 0755) "
+                    f"and binary deployment is needed: {detail}"
+                )
+            else:
+                summary = "live ES/runtime-helper hashes differ from the current repo-owned linux/amd64 payload and binary deployment is needed"
+            warnings.append({"scope": "deployment_needed", "summary": summary})
 
     dirty_worktree = bool(build_provenance.get("dirty_worktree"))
     if dirty_worktree:
@@ -897,7 +933,7 @@ def compute_check_summary():
     plan = {
         "deployment_needed": deployment_needed,
         "apply_ready": not blockers,
-        "restart_required_in_apply_mode": True,
+        "restart_required_in_apply_mode": deployment_needed,
         "service_identity_matches_current_supported_posture": service_status.get("effective_user") == "es"
         and service_status.get("effective_group") == "es",
         "target_paths": [BINARY_PATH, RUNTIME_SUPPORT_PATH],
