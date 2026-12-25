@@ -617,17 +617,6 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 			wantMessage: "execution runtime returned status 404",
 		},
 		{
-			name:   "allocation detail not found",
-			status: http.StatusNotFound,
-			invoke: func(client *nomadClient) *Error {
-				_, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
-				return publicErr
-			},
-			wantStatus:  http.StatusConflict,
-			wantCode:    codeLogsUnavailable,
-			wantMessage: "execution allocation is not ready",
-		},
-		{
 			name:   "allocation detail provider failure",
 			status: http.StatusBadGateway,
 			invoke: func(client *nomadClient) *Error {
@@ -654,6 +643,22 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 				t.Fatalf("non-success body reads=%d closed=%v, want 0/true", probe.reads, probe.closed)
 			}
 		})
+	}
+}
+
+// Nomad answers 404 for an allocation it has already cleaned up. The client
+// reports that as no allocation and no error, and still leaves the body unread.
+func TestNomadGoneAllocationIsNoErrorAndItsBodyIsNotRead(t *testing.T) {
+	const marker = "private-gone-allocation-body"
+	response := fakeNomadResponse(http.StatusNotFound, []byte(marker), int64(len(marker)))
+	probe := response.Body.(*readCloseProbe)
+	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
+	allocation, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
+	if allocation != nil || publicErr != nil {
+		t.Fatalf("gone allocation = %+v err = %+v, want neither", allocation, publicErr)
+	}
+	if probe.reads != 0 || !probe.closed {
+		t.Fatalf("gone allocation body reads=%d closed=%v, want 0/true", probe.reads, probe.closed)
 	}
 }
 
@@ -730,7 +735,7 @@ func TestLifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *testing.T) 
 			return exactResponse
 		})
 		allocation, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
-		if publicErr != nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 9 {
+		if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 9 {
 			t.Fatalf("exact-limit compatible allocation detail failed: allocation=%+v err=%+v", allocation, publicErr)
 		}
 		if !exactProbe.closed {
