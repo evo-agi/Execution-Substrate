@@ -165,8 +165,9 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     certificate's public key. When expected_source_paths is given, the
     input's key paths must equal it exactly, so an es.json with any key this
     upgrade was not written for is refused. A document that already carries
-    exactly these values is returned unchanged with no changes; one that
-    carries other values is refused."""
+    exactly these Nomad values is left as add_workload_grants finds it: it
+    gains today's workload grants if they are missing and is refused if its
+    admission_policy differs; one that carries other values is refused."""
     if not isinstance(doc, dict):
         raise Refusal("es.json is not a JSON object")
     if not valid_spki(spki_sha256):
@@ -822,7 +823,10 @@ def cmd_migrate_config(args):
             expected = [line.strip() for line in handle if line.strip()]
     new_doc, changes = migrate_config(doc, args.spki_sha256, expected)
     if args.output:
-        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            raise Refusal(f"the output file {args.output} already exists; this tool does not replace it") from None
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(render_json(new_doc))
     print(json.dumps({"changes": changes}))
@@ -872,6 +876,8 @@ STORE_ID = "remote-alpha"
 KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
+ES_GROUP = "es"
+ES_UMASK = "0027"
 SERVICES = ("ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
@@ -1186,11 +1192,15 @@ def services_active():
 
 
 def es_unit_problems():
-    proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])
+    proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "Group", "-p", "UMask", "-p", "ExecStart"])
     props = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
     problems = []
     if props.get("User") != ES_USER:
         problems.append(f"es.service runs as {props.get('User')!r}, not {ES_USER}")
+    if props.get("Group") != ES_GROUP:
+        problems.append(f"es.service runs in group {props.get('Group')!r}, not {ES_GROUP}")
+    if props.get("UMask") != ES_UMASK:
+        problems.append(f"es.service has UMask {props.get('UMask')!r}, not {ES_UMASK}")
     if ES_EXEC_START not in props.get("ExecStart", ""):
         problems.append(f"es.service does not start {ES_BINARY} with {ES_CONFIG}")
     return problems
@@ -2090,9 +2100,15 @@ def cmd_apply(args):
     report["backup_dir"] = backup_dir
     summary_path = os.path.join(backup_dir, "summary.json")
     log("backup written to " + backup_dir)
-    stage_dir = stage_payload(args.payload, prov, os.path.join(backup_dir, "payload"))
-    data, _ = read_regular_file(host(ES_CONFIG))
-    config = json.loads(data)
+    try:
+        stage_dir = stage_payload(args.payload, prov, os.path.join(backup_dir, "payload"))
+        data, _ = read_regular_file(host(ES_CONFIG))
+        config = json.loads(data)
+    except Exception as exc:  # noqa: BLE001 - every failure before es stops leaves the host unchanged
+        report["result"] = "unchanged"
+        report["failure"] = repr(exc)
+        where, _ = report_and_record(report, summary_path)
+        raise Refusal(f"apply failed; result {report['result']}; {where}") from None
 
     # From here on, any failure or interruption puts the backup back. The
     # handler raises once at most (it sets every signal aside first), and the

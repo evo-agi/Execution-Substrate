@@ -83,6 +83,16 @@ func serviceUpgradeStorage(t *testing.T, root, rootDir, indexDir string) {
 				t.Fatal(err)
 			}
 			data, err := os.ReadFile(filepath.Join(dir, left))
+			if os.IsPermission(err) {
+				// The upgrade runs as root and reads a mark its user may not.
+				if chmodErr := os.Chmod(filepath.Join(dir, left), info.Mode().Perm()|0o400); chmodErr != nil {
+					t.Fatal(chmodErr)
+				}
+				data, err = os.ReadFile(filepath.Join(dir, left))
+				if restoreErr := os.Chmod(filepath.Join(dir, left), info.Mode().Perm()); restoreErr != nil {
+					t.Fatal(restoreErr)
+				}
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

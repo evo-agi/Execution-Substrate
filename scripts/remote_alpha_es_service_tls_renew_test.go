@@ -504,6 +504,68 @@ func assertRemoteAlphaESCert(t *testing.T, label string, pemBytes []byte, spec r
 	if cert.IsCA != spec.isCA {
 		t.Fatalf("%s: IsCA = %v, want %v", label, cert.IsCA, spec.isCA)
 	}
+	if spec.isCA {
+		for _, row := range []struct{ name, oid string }{
+			{"basic constraints", "2.5.29.19"},
+			{"key usage", "2.5.29.15"},
+		} {
+			critical, found := remoteAlphaESCriticalExtension(cert, row.oid)
+			if !found {
+				t.Fatalf("%s: %s extension is missing", label, row.name)
+			}
+			if !critical {
+				t.Fatalf("%s: %s extension is not critical", label, row.name)
+			}
+		}
+	}
+	now := time.Now().UTC()
+	if cert.NotAfter.Before(now.Add(85*24*time.Hour)) || cert.NotAfter.After(now.Add(95*24*time.Hour)) {
+		t.Fatalf("%s: NotAfter = %v, want 85 to 95 days from now", label, cert.NotAfter)
+	}
+}
+
+func remoteAlphaESCriticalExtension(cert *x509.Certificate, oid string) (bool, bool) {
+	for _, ext := range cert.Extensions {
+		if ext.Id.String() == oid {
+			return ext.Critical, true
+		}
+	}
+	return false, false
+}
+
+func assertRemoteAlphaESCaExtensions(t *testing.T, label string, pemBytes []byte, commonName string) {
+	t.Helper()
+	block, _ := pem.Decode(pemBytes)
+	if block == nil || block.Type != "CERTIFICATE" {
+		t.Fatalf("%s: no certificate PEM", label)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("%s: parse certificate: %v", label, err)
+	}
+	if cert.Subject.CommonName != commonName {
+		t.Fatalf("%s: CN = %q, want %q", label, cert.Subject.CommonName, commonName)
+	}
+	if !cert.BasicConstraintsValid || !cert.IsCA {
+		t.Fatalf("%s: basic constraints do not mark it as a CA", label)
+	}
+	if cert.KeyUsage != x509.KeyUsageCertSign|x509.KeyUsageCRLSign {
+		t.Fatalf("%s: KeyUsage = %v, want keyCertSign and cRLSign only", label, cert.KeyUsage)
+	}
+	basicCritical, basicFound := remoteAlphaESCriticalExtension(cert, "2.5.29.19")
+	if !basicFound {
+		t.Fatalf("%s: basic constraints extension is missing", label)
+	}
+	if !basicCritical {
+		t.Fatalf("%s: basic constraints extension is not critical", label)
+	}
+	keyCritical, keyFound := remoteAlphaESCriticalExtension(cert, "2.5.29.15")
+	if !keyFound {
+		t.Fatalf("%s: key usage extension is missing", label)
+	}
+	if !keyCritical {
+		t.Fatalf("%s: key usage extension is not critical", label)
+	}
 	now := time.Now().UTC()
 	if cert.NotAfter.Before(now.Add(85*24*time.Hour)) || cert.NotAfter.After(now.Add(95*24*time.Hour)) {
 		t.Fatalf("%s: NotAfter = %v, want 85 to 95 days from now", label, cert.NotAfter)
@@ -999,9 +1061,131 @@ esac
 	}
 }
 
+func remoteAlphaESRenewTmpRoot(t *testing.T, f *remoteAlphaESServiceTLSFixture) string {
+	t.Helper()
+	tmpRoot := filepath.Join(f.root, "tmp")
+	if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+		t.Fatalf("mkdir tmpRoot: %v", err)
+	}
+	if err := os.Chmod(tmpRoot, 0o755); err != nil {
+		t.Fatalf("chmod tmpRoot: %v", err)
+	}
+	return tmpRoot
+}
+
+func writeRemoteAlphaESRenewTamperedCAOpenSSL(t *testing.T, f *remoteAlphaESServiceTLSFixture, configPath string, corrupt bool) {
+	t.Helper()
+	realOpenSSL, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatalf("look up openssl: %v", err)
+	}
+	corruptFlag := "no"
+	if corrupt {
+		corruptFlag = "yes"
+	}
+	script := fmt.Sprintf(`#!/bin/bash
+if [ "$1" = "req" ]; then
+  is_x509=0
+  for arg in "$@"; do
+    if [ "$arg" = "-x509" ]; then
+      is_x509=1
+    fi
+  done
+  if [ "$is_x509" = "1" ]; then
+    args=()
+    skipping=0
+    out=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$skipping" = "1" ]; then
+        skipping=0
+        continue
+      fi
+      case "$arg" in
+        -config) skipping=1 ;;
+        *) args+=("$arg") ;;
+      esac
+      if [ "$prev" = "-out" ]; then
+        out=$arg
+      fi
+      prev=$arg
+    done
+    env OPENSSL_CONF=%s %s "${args[@]}" || exit $?
+    if [ %s = "yes" ]; then
+      printf 'not a certificate\n' >"${out}"
+    fi
+    exit 0
+  fi
+fi
+exec %s "$@"
+`, fmt.Sprintf("%q", configPath), fmt.Sprintf("%q", realOpenSSL),
+		fmt.Sprintf("%q", corruptFlag), fmt.Sprintf("%q", realOpenSSL))
+	writeExecutable(t, f.localBin, "openssl", script)
+}
+
+func writeRemoteAlphaESRenewOpenSSLEnvironmentGuard(t *testing.T, binDir, leakLog string) {
+	t.Helper()
+	realOpenSSL, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Fatalf("look up openssl: %v", err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1 $2" in
+  "req "*|"x509 "*)
+    leak=""
+    [ -z "${OPENSSL_CONF+x}" ] || leak="${leak}OPENSSL_CONF "
+    [ -z "${OPENSSL_CONF_INCLUDE+x}" ] || leak="${leak}OPENSSL_CONF_INCLUDE "
+    [ -z "${OPENSSL_MODULES+x}" ] || leak="${leak}OPENSSL_MODULES "
+    [ -z "${OPENSSL_ENGINES+x}" ] || leak="${leak}OPENSSL_ENGINES "
+    [ -z "${RANDFILE+x}" ] || leak="${leak}RANDFILE "
+    [ -z "${HOME+x}" ] || leak="${leak}HOME "
+    if [ -n "${leak}" ]; then
+      echo "${leak}" >>%s
+      exit 97
+    fi
+    ;;
+esac
+exec %s "$@"
+`, fmt.Sprintf("%q", leakLog), fmt.Sprintf("%q", realOpenSSL))
+	writeExecutable(t, binDir, "openssl", script)
+}
+
+func runRemoteAlphaESRenewGenerateMaterial(t *testing.T, env []string, scope string) (string, string, int) {
+	t.Helper()
+	script := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_es_service_tls_renew.sh")
+	function := "remote_alpha_es_service_tls_renew_generate_material"
+	if scope == "execution-governance" {
+		function = "remote_alpha_es_governance_tls_renew_generate_material"
+	}
+	workDir := t.TempDir()
+	cmd := exec.Command("/bin/bash", "-c", `source "$1"; shift
+remote_alpha_es_service_tls_renew_defaults
+if "$@"; then status=0; else status=$?; fi
+if [ "$status" -ne 0 ] && [ -n "${remote_alpha_es_service_tls_renew_generation_error:-}" ]; then
+  echo "${remote_alpha_es_service_tls_renew_generation_error}; no TLS file was changed" >&2
+fi
+exit "$status"`,
+		"es-tls-renew-test", script, function, workDir)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = env
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		return workDir, string(output), 0
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("generate ES renew material: %v\n%s", err, output)
+	}
+	return workDir, string(output), exitErr.ExitCode()
+}
+
 func remoteAlphaESArtifactInstallSpecs(f *remoteAlphaESServiceTLSFixture) []remoteAlphaESInstallSpec {
 	keyUsage := x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
-	ca := &remoteAlphaESCertSpec{commonName: "Remote Alpha Internal Runtime Root CA", isCA: true}
+	ca := &remoteAlphaESCertSpec{
+		commonName: "Remote Alpha Internal Runtime Root CA",
+		keyUsage:   x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		isCA:       true,
+	}
 	server := &remoteAlphaESCertSpec{
 		commonName: "server.artifact-registry.internal",
 		dns:        []string{"server.artifact-registry.internal"},
@@ -1041,7 +1225,11 @@ func remoteAlphaESArtifactInstallSpecs(f *remoteAlphaESServiceTLSFixture) []remo
 
 func remoteAlphaESGovernanceInstallSpecs(f *remoteAlphaESServiceTLSFixture) []remoteAlphaESInstallSpec {
 	keyUsage := x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment
-	ca := &remoteAlphaESCertSpec{commonName: "Remote Alpha Internal EGS Runtime Root CA", isCA: true}
+	ca := &remoteAlphaESCertSpec{
+		commonName: "Remote Alpha Internal EGS Runtime Root CA",
+		keyUsage:   x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		isCA:       true,
+	}
 	server := &remoteAlphaESCertSpec{
 		commonName: "server.execution-governance.internal",
 		dns:        []string{"server.execution-governance.internal"},
@@ -1365,5 +1553,211 @@ func TestRemoteAlphaESServiceTLSRenewInternalReportsOneFailedStep(t *testing.T) 
 			assertRemoteAlphaESInstalled(t, specs, old, f.installLog, backupDir)
 			assertRemoteAlphaNoPrivateKeyBelow(t, tmpRoot)
 		})
+	}
+}
+
+type remoteAlphaESRenewScopeSpec struct {
+	name         string
+	commonName   string
+	setup        func(t *testing.T, expired bool) *remoteAlphaESServiceTLSFixture
+	installSpecs func(*remoteAlphaESServiceTLSFixture) []remoteAlphaESInstallSpec
+}
+
+func remoteAlphaESRenewScopeSpecs() []remoteAlphaESRenewScopeSpec {
+	return []remoteAlphaESRenewScopeSpec{
+		{
+			name:         "artifact-registry",
+			commonName:   "Remote Alpha Internal Runtime Root CA",
+			setup:        setupRemoteAlphaESServiceTLSFixture,
+			installSpecs: remoteAlphaESArtifactInstallSpecs,
+		},
+		{
+			name:         "execution-governance",
+			commonName:   "Remote Alpha Internal EGS Runtime Root CA",
+			setup:        setupRemoteAlphaESGovernanceTLSFixture,
+			installSpecs: remoteAlphaESGovernanceInstallSpecs,
+		},
+	}
+}
+
+func TestRemoteAlphaESServiceTLSRenewCAExtensionsIgnoreOpenSSLConf(t *testing.T) {
+	t.Parallel()
+	configs := []struct {
+		name    string
+		content string
+		missing bool
+	}{
+		{
+			name:    "without v3_ca",
+			content: "[req]\ndistinguished_name = dn\nprompt = yes\n[dn]\nCN = placeholder\n",
+		},
+		{
+			name: "v3_ca CA FALSE",
+			content: "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = yes\n[dn]\nCN = placeholder\n" +
+				"[v3_ca]\nbasicConstraints = CA:FALSE\nkeyUsage = digitalSignature\n",
+		},
+		{
+			name:    "missing path",
+			missing: true,
+		},
+	}
+	for _, scope := range remoteAlphaESRenewScopeSpecs() {
+		scope := scope
+		for _, config := range configs {
+			config := config
+			t.Run(scope.name+"/"+config.name, func(t *testing.T) {
+				t.Parallel()
+				configPath := filepath.Join(t.TempDir(), "openssl.cnf")
+				if !config.missing {
+					if err := os.WriteFile(configPath, []byte(config.content), 0o600); err != nil {
+						t.Fatalf("write config %s: %v", configPath, err)
+					}
+				}
+				env := remoteAlphaEnvWithout(os.Environ(), "OPENSSL_CONF")
+				env = append(env, "OPENSSL_CONF="+configPath)
+				workDir, output, code := runRemoteAlphaESRenewGenerateMaterial(t, env, scope.name)
+				if code != 0 {
+					t.Fatalf("%s/%s: generate material exit %d\n%s", scope.name, config.name, code, output)
+				}
+				assertRemoteAlphaESCaExtensions(t, scope.name+"/"+config.name,
+					[]byte(mustRead(t, filepath.Join(workDir, "runtime-ca.pem"))), scope.commonName)
+			})
+		}
+	}
+}
+
+func TestRemoteAlphaESServiceTLSRenewGenerationDropsCallerOpenSSLEnvironment(t *testing.T) {
+	t.Parallel()
+	for _, scope := range remoteAlphaESRenewScopeSpecs() {
+		scope := scope
+		t.Run(scope.name, func(t *testing.T) {
+			t.Parallel()
+			bin := t.TempDir()
+			leakLog := filepath.Join(t.TempDir(), "openssl-env-leak.log")
+			writeRemoteAlphaESRenewOpenSSLEnvironmentGuard(t, bin, leakLog)
+			env := remoteAlphaEnvWithout(os.Environ(), "PATH")
+			env = append(env, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			for _, key := range []string{"OPENSSL_CONF", "OPENSSL_CONF_INCLUDE", "OPENSSL_MODULES", "OPENSSL_ENGINES", "RANDFILE", "HOME"} {
+				env = remoteAlphaEnvWithout(env, key)
+			}
+			hostile := filepath.Join(t.TempDir(), "caller-openssl")
+			env = append(env,
+				"OPENSSL_CONF="+filepath.Join(hostile, "openssl.cnf"),
+				"OPENSSL_CONF_INCLUDE="+filepath.Join(hostile, "include"),
+				"OPENSSL_MODULES="+filepath.Join(hostile, "modules"),
+				"OPENSSL_ENGINES="+filepath.Join(hostile, "engines"),
+				"RANDFILE="+filepath.Join(hostile, "rand"),
+				"HOME="+filepath.Join(hostile, "home"),
+			)
+			workDir, output, code := runRemoteAlphaESRenewGenerateMaterial(t, env, scope.name)
+			if leak := readIfExists(leakLog); leak != "<missing>" {
+				t.Fatalf("%s: generation openssl inherited caller environment: %s\n%s", scope.name, leak, output)
+			}
+			if code != 0 {
+				t.Fatalf("%s: generate material exit %d\n%s", scope.name, code, output)
+			}
+			assertRemoteAlphaESCaExtensions(t, scope.name,
+				[]byte(mustRead(t, filepath.Join(workDir, "runtime-ca.pem"))), scope.commonName)
+		})
+	}
+}
+
+func TestRemoteAlphaESServiceTLSRenewRefusesNewCACertificateWithWrongExtensions(t *testing.T) {
+	t.Parallel()
+	const head = "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\nprompt = yes\n[dn]\nCN = placeholder\n[v3_ca]\n"
+	rows := []struct {
+		name    string
+		config  string
+		corrupt bool
+		want    string
+	}{
+		{
+			name:   "no extensions",
+			config: "[req]\ndistinguished_name = dn\nprompt = yes\n[dn]\nCN = placeholder\n",
+			want:   "basic constraints are missing; key usage is missing",
+		},
+		{
+			name:   "basic constraints missing",
+			config: head + "keyUsage = critical,keyCertSign,cRLSign\n",
+			want:   "basic constraints are missing",
+		},
+		{
+			name:   "basic constraints not critical",
+			config: head + "basicConstraints = CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
+			want:   "basic constraints are not marked critical",
+		},
+		{
+			name:   "basic constraints not CA TRUE",
+			config: head + "basicConstraints = critical,CA:FALSE\nkeyUsage = critical,keyCertSign,cRLSign\n",
+			want:   "basic constraints are not CA:TRUE",
+		},
+		{
+			name:   "key usage missing",
+			config: head + "basicConstraints = critical,CA:TRUE\n",
+			want:   "key usage is missing",
+		},
+		{
+			name:   "key usage not critical",
+			config: head + "basicConstraints = critical,CA:TRUE\nkeyUsage = keyCertSign,cRLSign\n",
+			want:   "key usage is not marked critical",
+		},
+		{
+			name:   "key usage missing cRLSign",
+			config: head + "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign\n",
+			want:   "key usage is not exactly keyCertSign, cRLSign",
+		},
+		{
+			name:   "key usage missing keyCertSign",
+			config: head + "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,cRLSign\n",
+			want:   "key usage is not exactly keyCertSign, cRLSign",
+		},
+		{
+			name:   "key usage extra",
+			config: head + "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign,digitalSignature\n",
+			want:   "key usage is not exactly keyCertSign, cRLSign",
+		},
+		{
+			name:    "unreadable certificate",
+			config:  head + "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n",
+			corrupt: true,
+			want:    "cannot read the certificate",
+		},
+	}
+	for _, scope := range remoteAlphaESRenewScopeSpecs() {
+		scope := scope
+		for _, row := range rows {
+			row := row
+			t.Run(scope.name+"/"+row.name, func(t *testing.T) {
+				t.Parallel()
+				f := scope.setup(t, true)
+				writeRemoteAlphaESRenewStandin(t, f)
+				configPath := filepath.Join(t.TempDir(), "tampered-ca.cnf")
+				if err := os.WriteFile(configPath, []byte(row.config), 0o600); err != nil {
+					t.Fatalf("write tampered config: %v", err)
+				}
+				writeRemoteAlphaESRenewTamperedCAOpenSSL(t, f, configPath, row.corrupt)
+				tmpRoot := remoteAlphaESRenewTmpRoot(t, f)
+				specs := scope.installSpecs(f)
+				old := remoteAlphaESReadOldFiles(t, specs)
+				env := f.helperEnv(
+					"PATH="+f.localBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+					"REMOTE_ALPHA_TEST_TMP_ROOT="+tmpRoot,
+				)
+				output, code := runRemoteAlphaESServiceTLSRenewInternal(t, env,
+					"--scope", scope.name, "--execute-renew", "--summary-path", f.summary)
+				assertRemoteAlphaRefusalOnce(t, scope.name+"/"+row.name, output, code, 1, row.want)
+				if lines := strings.Split(strings.TrimSpace(output), "\n"); len(lines) != 1 {
+					t.Fatalf("%s/%s: output = %q, want one line", scope.name, row.name, output)
+				}
+				assertContainsAll(t, scope.name+"/"+row.name+" identifies certificate", output,
+					"new CA certificate "+scope.commonName, "; no TLS file was changed")
+				assertContainsNone(t, scope.name+"/"+row.name+" is not an earlier refusal", output,
+					"cannot make the new keys and certificates")
+				assertPathAbsent(t, f.installLog)
+				assertPathAbsent(t, f.systemLog)
+				assertPathAbsent(t, f.curlLog)
+				assertRemoteAlphaESFilesUnchanged(t, specs, old)
+			})
+		}
 	}
 }

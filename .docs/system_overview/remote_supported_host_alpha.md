@@ -96,7 +96,8 @@ Remote Supported-Host Alpha is the current host/operator reading of
 Milestone 1: Least-Privilege Runtime/Security Boundary Closeout.
 
 A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
-The ES upgrade refuses a host where the service runs as another user.
+The ES upgrade checks all three and refuses a host where the service's user,
+group or `UMask` differs.
 Archived v1 evidence records bounded checks from an earlier hardening
 exercise. Those records are no proof that a given host is ready.
 
@@ -6746,21 +6747,29 @@ The required operator flow for this binary-deployment surface is:
    build provenance (a dirty-worktree build no longer reaches the box: the
    build refuses a checkout whose tracked files differ from the commit, and
    builds the commit itself in a new clone), compare local and live
-   hashes,
-   and report hash differences as `deployment_needed` rather than as a failed
-   host mutation.
+   hashes, owners, groups and modes, and report a hash difference or a wrong
+   owner, group or mode of `es` or `es-runtime-support` as `deployment_needed`
+   rather than as a failed host mutation; the summary names the wrong value.
 3. Use `--apply` only after explicit approval and after the helper reports no
    blockers other than `deployment_needed`, with
    `plan.service_identity_matches_current_supported_posture=true`.
    Check-only and apply both run the payload's three config checks on
-   `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first. Each
-   is a thin wrapper around its service's own `config.Load`
-   (`scripts/internal/esconfigcheck`, `agsconfigcheck`, `egsconfigcheck`),
-   so a config that the ES, AGS or EGS of the payload's tree would refuse at
-   startup, such as one still on the repository's published signing keys
-   (`.docs/system_overview/contracts.md`, section 3B), is the blocker
+   `/etc/execution-substrate/es.json`, `ags.json` and `egs.json` first, each
+   as the account its service runs as (`es`, `ags` or `egs`, with no other
+   groups), never as root; an account that is missing, root or cannot be
+   used is the same blocker, and no check falls back to root. Each is a thin
+   wrapper around its service's own `config.Load` and
+   `CheckTrustedPaths` (`scripts/internal/esconfigcheck`,
+   `agsconfigcheck`, `egsconfigcheck`), the same Go code the service calls
+   when it starts, so a config that the ES, AGS or EGS of the payload's tree
+   would refuse at startup, such as one still on the repository's published
+   signing keys (`.docs/system_overview/contracts.md`, section 3B) or a
+   trusted path whose folder another account can change, is the blocker
    `es_config_check`, `ags_config_check` or `egs_config_check`, and apply
-   then installs nothing and restarts nothing. On the box this puts the
+   then installs nothing and restarts nothing. The check makes no folder or
+   file, takes no lock, opens no database and contacts nothing. A payload
+   whose check program calls only `config.Load`, as an older build's does,
+   still works. On the box this puts the
    signing key rotation ("Remote Signing Key Rotation") before a binary
    deployment from a tree that refuses the published keys. It also stops a
    deployment on an `egs.json` whose `revoked_artifacts` holds a digest in
@@ -6801,6 +6810,13 @@ The required operator flow for this binary-deployment surface is:
    works once, and the wrapper takes it away. With or without
    `--interactive-sudo`, a check whose exit status does not fit its report is a
    `wrapper_tooling_error`, and apply does not run.
+   Without `--interactive-sudo`, the check and apply batches also ask `sudo -n`
+   before starting the helper: a refusal is `sudo_unavailable`, the check or
+   apply did not run, and its exit code is `null`.
+   When the check report is a blocker, or a fetched apply summary ends with
+   the apply's exit status not `0`, the wrapper prints one stderr line with
+   the result and the report's path; the report and the helper staging record
+   stay in the output folder.
    `systemctl restart` returns before ES listens, so after the restart apply
    probes `/health` once a second until ES answers it as ready: HTTP 200
    with `"status": "healthy"` and `"ready": true`, the rule ES applies to a
@@ -6830,6 +6846,11 @@ The required operator flow for this binary-deployment surface is:
    and it passes only for an ES that runs the payload's `es` and is ready.
    With `--ssh-target --apply` the wrapper runs apply on the host in that
    case too.
+   A binary is already the payload's only when its bytes match the payload
+   and its owner and group are `root:root` with mode `0755`; a wrong owner,
+   group or mode makes apply install both binaries again and restart
+   `es.service` once. The summary's
+   `plan.restart_required_in_apply_mode` equals `plan.deployment_needed`.
    `scripts/remote_alpha_deploy_es_binaries_in_place_test.go` holds the
    running-binary check and the apply with nothing to install.
    `scripts/remote_alpha_deploy_es_binaries_test.go` holds
@@ -8479,10 +8500,9 @@ Scripts:
 - public: `scripts/remote_alpha_upgrade_es.sh`, which runs the Python core
   with `python3 -I -B`
 - internal: `scripts/internal/remote_alpha_upgrade_es.py`
-- config check: `scripts/internal/esconfigcheck`, a Go program that only
-  calls ES's own `config.Load` on a file and reports its answer, so the
-  upgrade accepts exactly the configs the new ES accepts. Tests keep it to
-  that one call.
+- config check: `scripts/internal/esconfigcheck`, a Go program that calls
+  ES's own `config.Load` and `CheckTrustedPaths` on a file and reports
+  their answer. Tests keep it to those two calls.
 - reused: the `nomad_tls` functions of `scripts/70_linux_setup.sh`, which
   issue and check Nomad's TLS material on every supported host,
   `scripts/nomad_acl_setup.sh` and `scripts/internal/nomad_tls_identity.py`,
@@ -9445,11 +9465,15 @@ that passes them. So build only as an account trusted with the service and
 its signing key, from a clone of a reviewed commit, and run `check` and `apply`
 only on such a payload.
 
-The payload's config checker calls the service's own `config.Load` and nothing
-else (a test keeps each that thin). `check` and `apply` run it on the config
-`apply` would write and on the live one as the service's account (`ars`, `ags`
-or `egs`, with no other groups), never as root, so no code of the payload runs
-as root. Each goes into a new root:<service> `0750` folder, removed at once:
+The payload's config checker calls the service's own `config.Load` and the
+service's `CheckTrustedPaths`, the same Go code the service calls when it
+starts, and nothing else (a test keeps each that thin). `check` and `apply`
+run it on the config `apply` would write and on the live one as the service's
+account (`ars`, `ags` or `egs`, with no other groups), never as root, so no
+code of the payload runs as root. It refuses a folder above a trusted path
+that another account can change, with the service's words, before anything is
+stopped or changed; an older build's checker, which calls only `config.Load`,
+still works. Each goes into a new root:<service> `0750` folder, removed at once:
 the config it judges (`0640` root:<service>) under `/run`, a memory file
 system on the box, and the checker (`0750` root:<service>) under
 `/usr/local/lib/execution-substrate`, on the file system the service itself
@@ -9558,8 +9582,11 @@ the key order is kept. A config that needs no change is not written at all.
   failed unseen. This refuses AGS and EGS too. A mark of an earlier boot is
   none, and so is an empty one, which only a power cut leaves. One that names
   no boot counts when the record is gone, as does any on a host that does not
-  name its own boot; one that cannot be read, that names no record, or that is
-  not ARS's own by its owner or mode, as for the markers, counts whatever the
+  name its own boot; one whose `boot_id` is not text, that names no record,
+  that is not ARS's own by its owner or mode, as for the markers, or that
+  ARS's user may not read (by the owner, group and mode of the mark and of the
+  folders from `/` down to its folder, with an access control list there that
+  the script sees or cannot read counting as unreadable), counts whatever the
   record holds. Reboot the host, and remove such a mark then. An ARS that is
   older than the run mark leaves none;
 - a rollback of ARS keeps it stopped until the host reboots (below), whatever
@@ -9648,6 +9675,18 @@ link, synced, and renamed over the old one.
 From the backup on, any failure puts back the files `apply` wrote. `SIGTERM`,
 `SIGHUP`, `SIGINT` and `SIGQUIT` are recorded while `apply` runs and turn into
 the same rollback at its next step; the rollback does not stop for them.
+Before `apply`'s own rollback puts back a file that something else changed
+since `apply` wrote it, it keeps a copy of a regular file it can read within
+its size limit in the backup folder under the file's name with
+`.replaced-apply` before its extension (`ars.replaced-apply.json` for
+`ars.json`, `ars.replaced-apply` for the binary), names each such file and its
+copy under `replaced_files_kept` in the report and on standard error, and puts
+the backup back all the same. A file that is gone, or that cannot be read as
+a regular file within that limit, is named under `replaced_files_kept` with
+`copy` null and `problem` (`"it was gone"` for a deleted file, or the
+refusal's text) and on standard error without a copy, and the rollback goes
+on without a copy of it. A copy that cannot be written ends the rollback as
+`rollback_failed` with the changed file left in place.
 
 The rollback removes the upgrade's temporary files. Before it changes the
 first file it writes each copy it will put back to a new file next to the file
@@ -9777,8 +9816,11 @@ file that was changed again since, or AGS's after any change of `ags.json`: by
 the user identity helper's `allow` or `revoke`, by the signing key rotation,
 or by hand. When that backup's upgrade or rollback did not finish, the refusal
 and `check` say how to go on: note what changed in the file, put the backup's
-copy back by hand, roll back again, and then make that change again. It
-refuses a backup whose last result is `rolled_back`, `rolled_back_unhealthy`
+copy back by hand, roll back again, and then make that change again.
+`rollback` refuses while another backup folder of the same service is
+unfinished, and names that folder as the one to roll back first; nothing is
+changed by such a refusal. It refuses a backup whose last result is
+`rolled_back`, `rolled_back_unhealthy`
 or `rolled_back_reboot`. It refuses to roll any of the three back while ARS's
 record or a marker names a failed sync, while ARS's run mark is there and its
 record is gone, or while a rollback keeps ARS stopped, whatever they say
@@ -9818,7 +9860,9 @@ The tests of what the three services share
 `ags.json` (the example config with `operator`, `service/control-plane`
 and a key of its own) and an AGS binary that carries only Go build info,
 with the rotation's fake `systemctl`, a fake `curl`, and a payload whose
-`agsconfigcheck` is the real one built from the checkout: `check` reporting
+`agsconfigcheck` is a stand-in that answers like an older build's checker,
+which calls only AGS's `config.Load`, while the tests of the folder rule use
+the real one built from the checkout: `check` reporting
 both changes and both verdicts and changing nothing, its two check folders
 in their places with their modes, nothing under `/run` that can run, and
 both removed; the checker run as a stand-in account for `ags` with no other

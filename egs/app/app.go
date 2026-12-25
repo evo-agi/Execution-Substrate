@@ -16,7 +16,6 @@ import (
 	"execution-substrate/egs/config"
 	"execution-substrate/egs/contract"
 	"execution-substrate/egs/sign"
-	"execution-substrate/internal/pathtrust"
 )
 
 type App struct {
@@ -36,7 +35,7 @@ func New(cfg config.Config) (*App, error) {
 		return nil, err
 	}
 	// Before the first of them is opened (internal/pathtrust).
-	if err := pathtrust.Service("EGS").Check(cfg.TrustedPaths()...); err != nil {
+	if err := cfg.CheckTrustedPaths(); err != nil {
 		return nil, err
 	}
 

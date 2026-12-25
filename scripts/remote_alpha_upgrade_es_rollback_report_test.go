@@ -288,7 +288,7 @@ func restoredEntries(t *testing.T, value any) []map[string]any {
 
 func TestRemoteAlphaUpgradeESRestoreTriesEveryFile(t *testing.T) {
 	t.Run("a middle file that cannot be put back leaves the others back and services stopped", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		before := h.snapshot()
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
@@ -702,7 +702,7 @@ print(json.dumps({"answer": answer, "starts": len(starts), "restored_data": rest
 
 func TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback(t *testing.T) {
 	t.Run("a service that does not stop", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		h.mark("fail-stop-es", "1")
 		summary := applyRollbackFailure(t, h)
@@ -719,7 +719,7 @@ func TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback(t *testing.T) {
 	})
 
 	t.Run("a file that cannot be put back", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
 mkdir -p "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
@@ -758,7 +758,7 @@ printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 	})
 
 	t.Run("a service that does not start", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("placement-fails", "")
 		h.mark("fail-start-es-once", "")
 		summary := applyRollbackFailure(t, h)
@@ -782,7 +782,7 @@ printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 	})
 
 	t.Run("a Nomad without a leader", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		h.mark("leader-starts", "1")
 		summary := applyRollbackFailure(t, h)
@@ -820,7 +820,7 @@ printf keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 	})
 
 	t.Run("the state cannot be read after a failed restore", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
 mkdir -p "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
@@ -856,7 +856,7 @@ rm -f "$FAKE_HOST_ROOT/etc/execution-substrate/healthcheck.env"`)
 	})
 
 	t.Run("a folder stands where es.json belongs", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/etc/execution-substrate/es.json"
 mkdir -p "$FAKE_HOST_ROOT/etc/execution-substrate/es.json"
@@ -886,7 +886,7 @@ printf keep > "$FAKE_HOST_ROOT/etc/execution-substrate/es.json/keep"`)
 	})
 
 	t.Run("the services cannot be read and the health answers can", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		wrapSystemctlForStateRead(t, h)
 		h.env["PYTHONUTF8"] = "1"
 		h.mark("acl-check-fails", "")
@@ -915,7 +915,7 @@ printf keep > "$FAKE_HOST_ROOT/etc/execution-substrate/es.json/keep"`)
 	})
 
 	t.Run("apply after a failed restore reads the health state once without waiting", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		wrapACLSetupCheck(t, h, `: > "$FAKE_STATE/calls.log"
 rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
@@ -993,7 +993,7 @@ func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
 	})
 
 	t.Run("rollback by hand", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1028,7 +1028,7 @@ func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
 	})
 
 	t.Run("rollback by hand when the health state cannot be read", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1067,7 +1067,7 @@ func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
 	})
 
 	t.Run("rollback by hand when a service does not stop", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1099,7 +1099,7 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 	}
 
 	t.Run("rollback exits 1 when the services cannot be read after a good restore", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1135,7 +1135,7 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 	})
 
 	t.Run("apply records rolled_back_unhealthy when the services cannot be read after a good restore", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		wrapSystemctlForStateRead(t, h)
 		h.env["PYTHONUTF8"] = "1"
 		h.mark("acl-check-fails", "")
@@ -1176,7 +1176,7 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 	})
 
 	t.Run("rollback exits 1 when the health answers cannot be read the second time", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1210,7 +1210,7 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 	})
 
 	t.Run("rollback exits 1 when the health answers cannot be read before they are ready", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1279,7 +1279,7 @@ func TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged(t *testing.T) {
 	})
 
 	t.Run("rollback by hand prints and acts as before", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
 		}
@@ -1295,7 +1295,7 @@ func TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged(t *testing.T) {
 	})
 
 	t.Run("apply records the same good rollback", func(t *testing.T) {
-		h := newUpgradeHost(t, buildESConfigCheck(t))
+		h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 		h.mark("acl-check-fails", "")
 		_, stderr, code := h.apply()
 		if code != 1 || !strings.Contains(stderr, "result rolled_back") {
