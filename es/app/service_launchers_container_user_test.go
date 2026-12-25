@@ -2634,10 +2634,18 @@ printf '%s\n' "$out" | tr -d ' '
 	writeOperatorTestExecutable(t, bin, "sync", `#!/bin/sh
 path=
 for arg in "$@"; do
-  if [ "$arg" = "--" ]; then
-    continue
-  fi
-  path=$arg
+  case "$arg" in
+    --)
+      continue
+      ;;
+    -*)
+      printf 'sync: unsupported option: %s\n' "$arg" >&2
+      exit 97
+      ;;
+    *)
+      path=$arg
+      ;;
+  esac
 done
 printf 'sync %s\n' "$path" >> "$TEST_EVENT_LOG"
 if [ -n "${TEST_SYNC_FAIL:-}" ]; then
@@ -2758,6 +2766,19 @@ func TestARSStorageCheckSyncsIndexCopyBeforeRenaming(t *testing.T) {
 		t.Fatalf("copied index content at sync time = %q, want %q", contentAtSync, probe.content)
 	}
 	requireTestIndexRewrittenLikeARS(t, probe.storage, probe.index, probe.before)
+}
+
+// TestARSStorageCheckSyncStandInRefusesOptions requires the storage check's
+// stand-in sync to refuse an option, so it cannot pass for a different command.
+func TestARSStorageCheckSyncStandInRefusesOptions(t *testing.T) {
+	probe := newTestARSStorageCheckProbe(t, false)
+	syncCommand := filepath.Join(filepath.Dir(probe.indexDir), "bin", "sync")
+	command := exec.Command(syncCommand, "-d", "--", probe.index)
+	command.Env = auditControlledScriptEnv(t, probe.env...)
+	output, err := command.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "sync: unsupported option: -d") {
+		t.Fatalf("sync stand-in with -d: err=%v output=%q, want an option refusal", err, output)
+	}
 }
 
 // TestARSStorageCheckFailedIndexSyncLeavesOldIndex requires a failed sync of

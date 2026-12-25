@@ -888,6 +888,8 @@ func TestUserIdentityRuleDEREncodingChecks(t *testing.T) {
 		missingParamsSPKI := ruleRSASPKIDER(t, nil, []byte{0x01})
 		wrongTagParamsSPKI := ruleRSASPKIDER(t, derWrap(0x02, nil), []byte{0x01})
 		nonEmptyNULLParamsSPKI := ruleRSASPKIDER(t, derWrap(0x05, []byte{0x00}), []byte{0x01})
+		extraParamsAfterNULLSPKI := ruleRSASPKIDER(t,
+			append(derWrap(0x05, nil), derWrap(0x02, []byte{0x01})...), []byte{0x01})
 		paramsCSR := func(spki []byte) []byte {
 			return ruleCSRDER(t, ruleSubjectDER(t, "bob"), spki, ruleRSASigAlgDER())
 		}
@@ -902,6 +904,7 @@ func TestUserIdentityRuleDEREncodingChecks(t *testing.T) {
 			{"RSA key with no parameters", paramsCSR(missingParamsSPKI), "RSA key parameters must be NULL"},
 			{"RSA key parameters with a non-NULL tag", paramsCSR(wrongTagParamsSPKI), "RSA key parameters must be NULL"},
 			{"RSA key parameters of NULL with content", paramsCSR(nonEmptyNULLParamsSPKI), "RSA key parameters must be NULL"},
+			{"RSA key with an extra parameter after NULL", paramsCSR(extraParamsAfterNULLSPKI), "RSA key parameters must be NULL"},
 			{"one extra top-level element", ruleAddCSRTopElement(t, goodCSR), "bad CertificationRequest"},
 			{"one extra CertificationRequestInfo element", ruleAddCSRInfoElement(t, goodCSR), "bad CertificationRequestInfo"},
 		})
