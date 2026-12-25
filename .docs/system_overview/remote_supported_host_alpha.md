@@ -10040,13 +10040,16 @@ from a clone that root owns:
   Vault and SPIRE where the host has them, whether ES is ready, and whether
   Nomad can place ES's jobs now; on a host with that layout, whether the running
   Nomad keeps its state where a backup takes it from, and Nomad's version and
-  unit against the pinned release; the window's files and timer against this
-  version, and whether systemd has read them; when the daily updates and the
-  window last succeeded (3 and 8 days are too long ago), and whether apt's daily
-  updates are on; services that still run files an update replaced; whether dpkg
-  was cut off, and packages that no automatic update covers; and a pending
-  reboot. A part that it cannot look at is one more line that asks for
-  attention, and the other parts are reported all the same
+  unit against the pinned release, and whether a file in `/etc/nomad.d` that
+  Nomad reads (`*.hcl` or `*.json` directly in it), that folder, or the unit or
+  one of its drop-ins changed at or after the start of the Nomad that runs (the
+  line names each file); the window's files and timer against this version, and
+  whether systemd has read them; when the daily updates and the window last
+  succeeded (3 and 8 days are too long ago), and whether apt's daily updates are
+  on; services that still run files an update replaced; whether dpkg was cut
+  off, and packages that no automatic update covers; and a pending reboot. A
+  part that it cannot look at is one more line that asks for attention, and the
+  other parts are reported all the same
 - `upgrade-nomad` moves Nomad to the pinned release
 - `rollback-nomad --backup-dir <dir>` puts the Nomad of one backup back
 - `install-window` installs or refreshes the update window, and
@@ -10151,6 +10154,14 @@ this repository, restarts Nomad whenever apt upgrades it, and gives
 `upgrade-nomad` refuses, before it changes anything, when
 
 - the host has another layout (the section above), or no Nomad;
+- a file in `/etc/nomad.d` that Nomad reads, that folder, the unit or one of its
+  drop-ins changed at or after the start of the Nomad that runs. Nomad would
+  read the new file only on its next start, and a rollback uses the same file:
+  restart Nomad once no run is in progress, and see that it comes up. The
+  check uses wall-clock times, from `ExecMainStartTimestamp` as systemd gives
+  it (`--timestamp=unix`) and from each entry's `st_mtime` and `st_ctime`; a
+  file whose time falls in the same second as the start counts as newer, and a
+  clock set back in between can hide a change until Nomad starts again;
 - the Nomad that runs is another program than the one its next start runs,
   because someone replaced the file. A restart would then give Nomad's state to
   the other program without a backup, so `run-window` refuses too, and `check`
@@ -10236,7 +10247,13 @@ last two minutes: Nomad looks at Docker every 30 seconds, and until then it
 answers for the Docker before. It then checks that ES's jobs can be placed, and
 starts ES. A window that finds nothing to do stops nothing, one that has work
 refuses while a run is in progress, and one that finds an upgrade cut off
-refuses and names the rollback.
+refuses and names the rollback. It also refuses, before it stops anything, when
+Nomad has not read a file that changed since it started, but only if this
+window would restart Nomad (Nomad or the container runtime runs files that an
+update replaced, the container runtime started after Nomad, or the window
+installs updates of the container runtime). A window that leaves Nomad alone
+prints the line and goes on: the next start reads the files, and only a restart
+or an upgrade makes a broken file take Nomad down.
 
 A window succeeds only when, at its end, containerd, Docker and Nomad run,
 ES's jobs can be placed, and, on a host that has ES, ES runs, is ready and has
