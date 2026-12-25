@@ -1167,7 +1167,7 @@ else:
     if not own:
         again = f"run the tool that sets up {name}, then this one again"
     if process_account != account:
-        if own or active or unit.get("MainPID") != "0":
+        if active or unit.get("MainPID") != "0":
             faults.append(f"the main process of {name} runs as {process_account or 'no account'}, not as {account}; {again}")
     elif own:
         if umask and process_umask != umask:
@@ -1828,8 +1828,8 @@ summary = {
         "ags_publish_path": ags_publish.get("url", ""),
         "es_health_path": es_health.get("url", ""),
         "es_contract_path": es_contract.get("url", ""),
-        "ags_posture_preserved": ags_meta.get("effective_user") == "ags" and ags_meta.get("effective_group") == "ags",
-        "ars_posture_preserved": ars_meta.get("effective_user") == "ars" and ars_meta.get("effective_group") == "ars",
+        "ags_posture_preserved": ags_meta["status"] == "pass",
+        "ars_posture_preserved": ars_meta["status"] == "pass",
     },
     "security": {
         "ds_not_in_docker_group": ds_not_in_docker_group,

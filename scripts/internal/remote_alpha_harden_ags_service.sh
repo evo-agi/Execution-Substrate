@@ -748,7 +748,7 @@ else:
     if not own:
         again = f"run the tool that sets up {name}, then this one again"
     if process_account != account:
-        if own or active or unit.get("MainPID") != "0":
+        if active or unit.get("MainPID") != "0":
             faults.append(f"the main process of {name} runs as {process_account or 'no account'}, not as {account}; {again}")
     elif own:
         if umask and process_umask != umask:

@@ -931,7 +931,9 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 			if err == nil || strings.Contains(output, " hardening finished ") {
 				t.Errorf("the helper went on after the signal: %v\n%s", err, output)
 			}
-			h.requireSystemctl(t, h.restarted()...)
+			// All but the load after the probes.
+			calls := h.restarted()
+			h.requireSystemctl(t, calls[:len(calls)-1]...)
 		})
 	}
 }

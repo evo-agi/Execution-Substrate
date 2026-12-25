@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -358,12 +359,15 @@ systemctl() {
   if [[ "$1" == "daemon-reload" && -e "${HARDENING_TEST_STEPS}.unit" ]]; then
     HARDENING_TEST_UNIT_CHANGE="$(<"${HARDENING_TEST_STEPS}.unit")"
   fi
-  if [[ "$1 ${2:-}" == "is-enabled ${REMOTE_ALPHA_SERVICE_NAME}.service" && -n "${HARDENING_TEST_ENABLED:-}" ]]; then
+  if [[ "$1 ${2:-}" == "is-enabled ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" && -n "${HARDENING_TEST_ENABLED:-}" ]]; then
     printf '%s\n' "${HARDENING_TEST_ENABLED}"
     return
   fi
   if [[ "$1 ${2:-}" == "show ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" ]]; then
-    command systemctl "$@" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
+    local flags='s/^\(ExecStart\)=\(.*\)ignore_errors=no/\1Ex=\2flags=/p'
+    # Only ExecStartEx shows what stands before the program.
+    [[ "$*" == *" -p ExecStartEx"* ]] || flags=""
+    command systemctl "$@" | sed -n -e p -e "${flags}" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
     [[ -z "${HARDENING_TEST_UNIT_UNREADABLE:-}" ]]
     return
   fi
@@ -1225,9 +1229,9 @@ var hardeningUnitFaults = []struct {
 	stops string
 }{
 	{
-		name: "root as the user and group", change: "s/^User=.*/User=root/; s/^Group=.*/Group=root/",
-		next:    "systemd gives %[1]s.service the account root:root instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n",
-		process: "the main process of %[1]s.service runs as root:root, not as %[1]s:%[1]s; read its unit with: systemctl cat %[1]s.service, then run this tool again\n",
+		name: "root as the user", change: "s/^User=.*/User=root/",
+		next:    "systemd gives %[1]s.service the account root:%[1]s instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n",
+		process: "the main process of %[1]s.service runs as root:%[1]s, not as %[1]s:%[1]s; read its unit with: systemctl cat %[1]s.service, then run this tool again\n",
 		stops:   "systemd does not take the account of %[1]s.service from ",
 	},
 	{
@@ -1254,12 +1258,12 @@ var hardeningUnitFaults = []struct {
 		stops:   "%[1]s.service ExecStart does not contain expected config path ",
 	},
 	{
-		name: "a program with +", change: "s/ignore_errors=no/flags=privileged/",
+		name: "a program with +", change: "s/flags=/flags=privileged/",
 		next:  "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
 		stops: "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
 	},
 	{
-		name: "a program with !", change: "s/ignore_errors=no/flags=ignore-failure no-setuid/",
+		name: "a program with !", change: "s/flags=/flags=ignore-failure no-setuid/",
 		next:  "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
 		stops: "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
 	},
@@ -1294,6 +1298,11 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 				host.requireFailedChecks(t, output, err)
 				assertContainsAll(t, "output", output, text(host, fault.next))
 				assertContainsNone(t, "output", output, "the main process of ")
+				next := service + ":" + service
+				if account, found := strings.CutPrefix(text(host, fault.next), "systemd gives "+service+".service the account "); found {
+					next, _, _ = strings.Cut(account, " ")
+				}
+				host.requireAccounts(t, service+":"+service, next)
 			})
 			if fault.process != "" {
 				t.Run(service+"/at the restart, and right again before the last look/"+fault.name, func(t *testing.T) {
@@ -1311,6 +1320,17 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 						process, _, _ = strings.Cut(account, ",")
 					}
 					host.requireAccounts(t, process, service+":"+service)
+				})
+			}
+			if strings.Contains(fault.stops, "ExecStart") {
+				t.Run(service+"/from the start/"+fault.name, func(t *testing.T) {
+					t.Parallel()
+					host := newHardeningToolHost(t, service)
+					output, err := host.run(t, "HARDENING_TEST_UNIT_CHANGE="+fault.change)
+					// Before the first change.
+					checked := slices.Index(hardeningToolSteps[service], "verify_runtime_paths: read health-env.json operator_key")
+					host.requireStopped(t, output, err, hardeningToolSteps[service][:checked+1])
+					assertContainsAll(t, "output", output, text(host, fault.stops))
 				})
 			}
 			if fault.stops != "" {
@@ -1335,17 +1355,32 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 			// The tool looks at each of them with the same program, so the rarer
 			// faults are tried on ES alone.
 			rarer := other == "es"
-			// requirePosture checks what the summary says about the other service.
-			requirePosture := func(t *testing.T, host *hardeningToolHost, status string, want map[string]any) {
+			// requirePosture checks what the summary says about the other service. Its
+			// fault is the line that the tool printed.
+			requirePosture := func(t *testing.T, host *hardeningToolHost, status, fault string, want map[string]any) {
 				t.Helper()
-				posture := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), other+"_service_posture")
-				if posture["status"] != status {
-					t.Errorf("validation.%s_service_posture is %v, want the status %s", other, posture, status)
+				summary := readJSONFile(t, host.summary)
+				posture := nestedMap(t, nestedMap(t, summary, "validation"), other+"_service_posture")
+				faults := []any{}
+				if fault != "" {
+					faults = append(faults, strings.TrimSuffix(fault, "\n"))
+				}
+				if posture["status"] != status || !reflect.DeepEqual(posture["faults"], faults) {
+					t.Errorf("validation.%s_service_posture is %v, want the status %s and the faults %q", other, posture, status, faults)
 				}
 				for key, value := range want {
 					if posture[key] != value {
 						t.Errorf("validation.%s_service_posture has %s %v, want %v", other, key, posture[key], value)
 					}
+				}
+				// Two of the tools also say so in one word about the services that were
+				// set up before theirs.
+				preserved, said := nestedMap(t, summary, "preserved_remote_path")[other+"_posture_preserved"]
+				if want := service != "ags" && other == "ags" || service == "egs" && other == "ars"; said != want {
+					t.Errorf("preserved_remote_path has %s_posture_preserved: %v, want %v", other, said, want)
+				}
+				if said && preserved != (status == "pass") {
+					t.Errorf("preserved_remote_path.%s_posture_preserved is %v with the status %s", other, preserved, status)
 				}
 			}
 			for i, fault := range hardeningUnitFaults {
@@ -1362,11 +1397,15 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 					if !strings.HasPrefix(output, want) {
 						t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
 					}
-					requirePosture(t, host, "fail", map[string]any{"process_user": other, "process_group": other})
+					_, loaded, refused := strings.Cut(fault.change, "/LoadState=")
+					if loaded = strings.TrimSuffix(loaded, "/"); !refused {
+						loaded = "loaded"
+					}
+					requirePosture(t, host, "fail", want, map[string]any{"process_user": other, "process_group": other, "load_state": loaded})
 				})
 			}
 			for i, process := range []struct{ name, account, runsAs, user, group string }{
-				{"runs as root", "root:root\n", "root:root", "root", "root"},
+				{"runs as root", "root:" + other + "\n", "root:" + other, "root", other},
 				{"runs with another group", other + ":root\n", other + ":root", other, "root"},
 				{"cannot be read", "", "no account", "", ""},
 			} {
@@ -1385,7 +1424,7 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 					if !strings.HasPrefix(output, want) {
 						t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
 					}
-					requirePosture(t, host, "fail", map[string]any{"process_user": process.user, "process_group": process.group, "effective_user": other, "effective_group": other})
+					requirePosture(t, host, "fail", want, map[string]any{"process_user": process.user, "process_group": process.group, "effective_user": other, "effective_group": other})
 				})
 			}
 			for i, state := range []struct{ name, change, fails string }{
@@ -1399,13 +1438,14 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 				t.Run(service+"/"+other+" "+state.name, func(t *testing.T) {
 					t.Parallel()
 					host := newHardeningToolHost(t, service)
-					output, err := host.run(t, "HARDENING_TEST_UNIT="+other, "HARDENING_TEST_UNIT_CHANGE="+state.change)
+					// Whether it starts with the host is its own tool's matter.
+					output, err := host.run(t, "HARDENING_TEST_UNIT="+other, "HARDENING_TEST_UNIT_CHANGE="+state.change, "HARDENING_TEST_ENABLED=disabled")
 					if state.fails == "" {
 						if err != nil {
 							t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
 						}
 						host.requireResult(t, true)
-						requirePosture(t, host, "pass", map[string]any{"active": false, "process_user": "", "process_group": "", "effective_user": other, "effective_group": other})
+						requirePosture(t, host, "pass", "", map[string]any{"active": false, "enabled": false, "process_user": "", "process_group": "", "effective_user": other, "effective_group": other})
 						return
 					}
 					host.requireFailedChecks(t, output, err)
