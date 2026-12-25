@@ -1963,11 +1963,13 @@ func TestConfigValidateRefusesSubmitOnlyFieldsWhenSubmitIsNotConfigured(t *testi
 	}{
 		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = "test_store" }, true},
 		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = " " }, true},
+		{"execution.retained_result_auth.store_id", func(c *Config) { c.Execution.RetainedResultAuth.StoreID = "   " }, true},
 		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = "test_key" }, true},
 		{"execution.retained_result_auth.key_id", func(c *Config) { c.Execution.RetainedResultAuth.KeyID = " " }, true},
 		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = "/external/private/retained-result-auth/key" }, true},
 		{"execution.retained_result_auth.key_file", func(c *Config) { c.Execution.RetainedResultAuth.KeyFile = " " }, true},
 		{"execution.runtime_identity_tmpfs_size", func(c *Config) { c.Execution.RuntimeIdentityTmpfsSize = 2 << 20 }, true},
+		{"execution.runtime_identity_tmpfs_size", func(c *Config) { c.Execution.RuntimeIdentityTmpfsSize = -1 }, true},
 		{"prepare-only without them", func(c *Config) {}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1986,6 +1988,7 @@ func TestConfigValidateRefusesSubmitOnlyFieldsWhenSubmitIsNotConfigured(t *testi
 				}
 				return
 			}
+			t.Logf("Validate() error: %v", err)
 			want := tc.name + refusalSuffix
 			if err == nil || err.Error() != want {
 				t.Fatalf("Validate = %v, want %q", err, want)
