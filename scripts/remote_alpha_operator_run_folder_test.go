@@ -107,6 +107,7 @@ ln -s -- "${stage%/*}/moved" "${stage}"
 			other := filepath.Join(t.TempDir(), "other-folder.log")
 			foreign := filepath.Join(h.remoteRoot, "tmp", "foreign")
 			made := exec.Command("/bin/bash", "-c", remoteAlphaOperatorReplaceStage+`replace_stage "$1" "$2"`, "bash", foreign, other)
+			made.Dir = h.remoteRoot
 			if output, err := made.CombinedOutput(); err != nil {
 				t.Fatalf("make the other folder: %v\n%s", err, output)
 			}
