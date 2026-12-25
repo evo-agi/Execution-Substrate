@@ -50,7 +50,7 @@ type vaultResetHost struct {
 const (
 	vaultResetStop       = "systemctl stop vault.service\n"
 	vaultResetGuardOff   = "systemctl stop remote-alpha-vault-reset-guard-vault.service\n"
-	vaultResetGuard      = "systemd-run --quiet --collect --property=Restart=on-failure --unit=remote-alpha-vault-reset-guard-vault.service sh -c " + vaultResetGuardProgram + " sh 1180 vault.service clock\n"
+	vaultResetGuard      = "systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 --property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM --unit=remote-alpha-vault-reset-guard-vault.service sh -c " + vaultResetGuardProgram + " sh 1180 vault.service clock\n"
 	vaultResetGuardAndUp = vaultResetGuardOff + vaultResetGuard + "systemctl start vault.service\n"
 	vaultResetStart      = vaultResetGuardAndUp + "systemctl is-active --quiet remote-alpha-vault-reset-guard-vault.service\n"
 	vaultResetWhose      = "whose " + vaultResetAddr + " 4711\n"

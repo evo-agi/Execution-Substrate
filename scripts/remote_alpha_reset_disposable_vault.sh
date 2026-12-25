@@ -1000,8 +1000,9 @@ PY
 # because systemd counts the time of a timer from zero again when it reloads. It
 # is told when to stop Vault, not how long to wait, because it may be restarted:
 # needrestart does that after an update of a library, and systemd when it was
-# killed. It asks again when the stop fails, as it does while systemd re-executes
-# itself.
+# killed. For systemd some signals mean an orderly end, so they are named, and
+# there is no limit to how often. It asks again when the stop fails, as it does
+# while systemd re-executes itself.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -1014,7 +1015,8 @@ start_vault() {
     trap "" HUP INT QUIT TERM TSTP
     systemctl stop "${guard}" 2>/dev/null
     IFS=. read -r now _ <"${clock}" || exit
-    systemd-run --quiet --collect --property=Restart=on-failure --unit="${guard}" \
+    systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 \
+      --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --unit="${guard}" \
       sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\"; do sleep 1; done" \
       sh "$((now + seconds))" "${unit}" "${clock}" || exit
     trap - HUP INT QUIT TERM
