@@ -237,7 +237,7 @@ Whoever could write to one of these files may have it open still, and nothing sh
 ssh "$BOX_SSH" "sudo sh -c 'cd /var/lib/execution-substrate-vault && systemctl stop vault && rm -rf copy && cp -a --no-preserve=links data-<time> copy && chmod -R go= copy && mv data-<time> open-<time> && mv copy data-<time>'"
 ```
 
-Then do step 8, which starts Vault and asks for the unseal key. If it names a signing key that is not the same any more, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES reads again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.
+Then do step 8, which starts Vault and asks for the unseal key. If Vault does not accept the key, or if the script says that a signing key is another one or is missing, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES reads again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.
 
 ## Notes
 

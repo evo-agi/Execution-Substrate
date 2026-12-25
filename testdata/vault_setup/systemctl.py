@@ -97,7 +97,7 @@ def main(action, unit):
                 text += handle.read()
         unit["exec"] = (re.findall(r"^ExecStart=(.+)$", text, re.MULTILINE) or [unit["package_exec"]])[-1]
         unit["variables"] = dict(re.findall(r"^Environment=(\w+)=(.*)$", text, re.MULTILINE))
-        unit["settings"] = {name.replace("Sec", "USec"): value for name, value in re.findall(r"^(\w+)=(\w+)$", text, re.MULTILINE)
+        unit["settings"] = {name.replace("Sec", "USec"): value for name, value in re.findall(r"^(\w+)=([\w:]+)$", text, re.MULTILINE)
                             if name not in unit["unknown_settings"]}
     elif action == "show":
         # systemd looks again for drop-ins only in the folders that it knows.
@@ -141,9 +141,8 @@ def main(action, unit):
             ready.bind("")  # the kernel gives it a name
             ready.settimeout(0.1)
             unit["started"] = now()
-            values = {"infinity": resource.RLIM_INFINITY}
-            core = unit["settings"].get("LimitCORE", "infinity")
-            resource.setrlimit(resource.RLIMIT_CORE, [values.get(core) or int(core)] * 2)
+            core = unit["settings"].get("LimitCORE", "infinity").split(":")
+            resource.setrlimit(resource.RLIMIT_CORE, [resource.RLIM_INFINITY if limit == "infinity" else int(limit) for limit in (core[0], core[-1])])
             with open("/proc/self/cgroup", encoding="ascii") as handle:
                 group = FOLDER + "/cgroups" + "".join(re.findall(r"^0::(.*)$", handle.read(), re.MULTILINE))
             os.makedirs(group, exist_ok=True)

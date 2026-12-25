@@ -2077,6 +2077,36 @@ print(tool.listens(place, os.getpid()))
 	}
 }
 
+// An answer that ended early never says that there is nothing. Requests that
+// change something can end without an answer, and an error needs no text.
+func TestVaultSetupReadsNoHalfAnswer(t *testing.T) {
+	t.Parallel()
+	needsLinuxHost(t)
+	command := exec.Command("/usr/bin/python3", "-I", "-c", `
+import importlib.util, io, sys, types
+spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
+sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+tool.ssl = types.SimpleNamespace(create_default_context=lambda **_: None, SSLError=OSError)
+for method, status, text in [("GET", 200, b""), ("GET", 200, b'{"data": {"keys": ["a'), ("GET", 200, b"[]"), ("PUT", 200, b"{"), ("PUT", 204, b""),
+                             ("GET", 200, b'{"a": 1}'), ("GET", 404, b""), ("GET", 503, b"<html>")]:
+    answer = types.SimpleNamespace(status=status, read=io.BytesIO(text).read)
+    connection = types.SimpleNamespace(request=lambda *_: None, getresponse=lambda: answer, close=lambda: None)
+    tool.http.client.HTTPSConnection = lambda *_, **__: connection
+    try:
+        print(*tool.Vault(tool.Layout()).request(method, "sys/x?list=true"))
+    except tool.Failure as exc:
+        print(exc)
+`, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
+	command.Dir = t.TempDir()
+	output, err := command.CombinedOutput()
+	const half = " sys/x cannot be read or is too long: see the runbook\n"
+	want := strings.Repeat("Vault's answer to GET"+half, 3) + "Vault's answer to PUT" + half + "204 {}\n200 {'a': 1}\n404 {}\n503 {}\n"
+	if err != nil || string(output) != want {
+		t.Errorf("%v: %s\nwant %s", err, output, want)
+	}
+}
+
 // Only this tool's drop-in may change what the unit starts, and Vault must have
 // been started that way.
 func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
@@ -2573,6 +2603,7 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 	for line, wanted := range map[string]string{
 		"LimitCORE=infinity":                "with another limit for core dumps",
 		"LimitCORE=1":                       "with another limit for core dumps",
+		"LimitCORE=0:infinity":              "with another limit for core dumps",
 		"MemorySwapMax=infinity":            "with another limit for swap space",
 		"Environment=VAULT_LOG_LEVEL=trace": "with the variable VAULT_LOG_LEVEL",
 		"Environment=GODEBUG=http2server=0": "with the variable GODEBUG",
@@ -2589,6 +2620,12 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 			h.run(t, "check").requireGood(t)
 		})
 	}
+	t.Run("a kernel that has no limit for swap space", func(t *testing.T) {
+		if err := os.RemoveAll(h.path("systemd/cgroups")); err != nil {
+			t.Fatal(err)
+		}
+		h.run(t, "check").requireGood(t)
+	})
 	t.Run("started as another user", func(t *testing.T) {
 		unit := h.unit(t)
 		unit["user"] = "daemon"
