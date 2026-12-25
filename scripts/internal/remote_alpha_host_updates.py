@@ -850,6 +850,67 @@ def docker_is_new_to_nomad():
     return not stopped("nomad") and latest > started("nomad") and time.monotonic() - latest < LOOKED_AGAIN_SECONDS
 
 
+def nomad_start_seconds():
+    """Unix seconds when the Nomad that runs started, or None if it does not
+    run or systemd gives no time. systemd reports a wall-clock time. If the
+    clock was set back between Nomad's start and a change of its files, that
+    change can carry a time before the start and is missed until Nomad starts
+    again; a clock set forward in between can make a file look newer. A file
+    in the same second as the start counts as newer, because a change just
+    before or just after the start in that second cannot be told apart."""
+    if not active("nomad"):
+        return None
+    stamp = systemctl("show", "nomad.service", "-p", "ExecMainStartTimestamp", "--timestamp=unix", "--value").removeprefix("@")
+    try:
+        value = float(stamp)
+    except ValueError:
+        return None
+    # The tool already asks systemd for the unix form, in seconds; a value
+    # large enough to be microseconds is still the same instant.
+    if value > 1e12:
+        value /= 1_000_000
+    return int(value) if value > 0 else None
+
+
+def nomad_unread_files():
+    """The files that Nomad reads, and its folder, whose content or entry
+    changed at or after the start of the Nomad that runs; empty if Nomad does
+    not run."""
+    if (start := nomad_start_seconds()) is None:
+        return []
+    paths = [f"{NOMAD_CONFIG_DIR}/{name}" for name in names_in(NOMAD_CONFIG_DIR) if name.endswith((".hcl", ".json"))]
+    paths.append(NOMAD_CONFIG_DIR)
+    if fragment := unit("nomad", "FragmentPath"):
+        paths.append(fragment)
+    paths += listed(unit("nomad", "DropInPaths"))
+    changed = []
+    for path in dict.fromkeys(paths):
+        try:
+            st = os.stat(host(path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if int(st.st_mtime) >= start or int(st.st_ctime) >= start:
+            changed.append(path)
+    return changed
+
+
+def nomad_unread_message(paths):
+    return f"Nomad has not read its configuration since it changed: {', '.join(map(shown, paths))}; " \
+           f"restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+
+
+def window_restarts_nomad(updates=()):
+    """Whether run-window would restart Nomad in this window: Nomad itself,
+    containerd or Docker runs files that an update replaced, or the window
+    installs updates of containerd or Docker, which start them again and make
+    Nomad look at them again. A restart of Nomad would load configuration
+    that changed since Nomad started, and if that configuration stops Nomad
+    from starting, the rollback uses the same configuration; a window that
+    leaves Nomad alone only prints the line."""
+    return bool(updates) or bool(replaced_files("nomad")) or docker_is_new_to_nomad() \
+        or any(replaced_files(name) for name in ("containerd", "docker"))
+
+
 def prove_nomad(version):
     """The Nomad that runs has this version, is the program that its unit
     starts, and keeps its state where a backup takes it from."""
@@ -1089,6 +1150,8 @@ def cmd_upgrade_nomad(_args):
         raise Refusal("this host has no nomad.service")
     if problem := other_nomad_runs():
         raise Refusal(problem)
+    if unread := nomad_unread_files():
+        raise Refusal(nomad_unread_message(unread))
     now = nomad_version(NOMAD_PROGRAM)
     was, to = dotted(now), dotted(pin["version"])
     if (now, contents_of(NOMAD_UNIT)) == (pin["version"], pin["unit"]):
@@ -1291,6 +1354,10 @@ def cmd_run_window(_args):
             for name in earlier["running"]:
                 start(name)
         updates = held_updates()
+        if unread := nomad_unread_files():
+            if window_restarts_nomad(updates):
+                raise Refusal(nomad_unread_message(unread))
+            say(nomad_unread_message(unread))
         if updates or docker_is_new_to_nomad() or any(replaced_files(name) for name in (*RESTARTED, "es")):
             es = stop_es("run-window")
             if updates:
@@ -1345,7 +1412,7 @@ def cmd_check(_args):
         if not good:
             attention.append(text)
 
-    for part in (check_layout, check_unfinished, check_services, check_nomad, check_window, check_replaced, check_packages, check_reboot):
+    for part in (check_layout, check_unfinished, check_services, check_nomad, check_nomad_config, check_window, check_replaced, check_packages, check_reboot):
         try:
             for good, text in part():
                 line(good, text)
@@ -1404,6 +1471,13 @@ def check_nomad():
         yield True, f"Nomad {version}, the pinned version and unit"
     else:
         yield False, f"Nomad {version}; upgrade-nomad moves it to the pinned {dotted(pin['version'])} and its unit"
+
+
+def check_nomad_config():
+    """Whether the Nomad that runs started before its configuration and unit
+    last changed."""
+    if unread := nomad_unread_files():
+        yield False, nomad_unread_message(unread)
 
 
 def check_window():

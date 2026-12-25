@@ -50,7 +50,7 @@ name=${0##*/}
 fake=$root/fake
 log() { echo "$*" >>"$fake/log"; }
 ends() {
-  if [[ -x "$fake/on/$1" ]]; then "$fake/on/$1"; fi
+  if [[ -x "$fake/on/$1" ]]; then bash "$fake/on/$1"; fi
   if [[ -e "$fake/fails/$1" ]]; then cat "$fake/fails/$1"; exit 1; fi
   exit 0
 }
@@ -80,6 +80,10 @@ started() {
   [[ ! -e $fake/starts ]] || count=$(($(cat "$fake/starts") + 1))
   echo $count >"$fake/starts"
   echo $((1000000000000000 + count * 1000000)) >"$fake/units/$1/ExecMainStartTimestampMonotonic"
+  if [[ $1 == nomad.service ]]; then
+    local before=$(date +%s)
+    while [[ $(date +%s) == $before ]]; do sleep 0.02; done
+  fi
   echo "@$(date +%s)" >"$fake/units/$1/ExecMainStartTimestamp"
   [[ $1 == nomad.service ]] || return 0
   pid=$((4242 + count))
@@ -329,6 +333,11 @@ func (h *updatesHost) nomadRuns(pid, program, data string) {
 		h.link("/proc/"+pid+"/"+name, target)
 	}
 	h.write("/fake/units/nomad.service/MainPID", pid+"\n", 0o644)
+}
+
+func (h *updatesHost) nomadStarted(at int64) {
+	h.t.Helper()
+	h.write("/fake/units/nomad.service/ExecMainStartTimestamp", fmt.Sprintf("@%d\n", at), 0o644)
 }
 
 // link puts a link at a place of the host, over what is there.
@@ -2429,6 +2438,7 @@ func TestHostUpdatesCheck(t *testing.T) {
 		}, "attention  " + strings.TrimSpace(someoneReplacedNomad), false},
 		{"another unit file", func(h *updatesHost) {
 			h.write(nomadUnit, h.read(nomadUnit)+"# local\n", 0o644)
+			h.nomadStarted(time.Now().Unix() + 1)
 		}, "attention  Nomad 2.1.1; upgrade-nomad moves it to the pinned 2.1.1 and its unit", false},
 		{"Nomad is down", func(h *updatesHost) { h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644) },
 			"attention  nomad is failed; start it with: sudo systemctl start nomad", false},
@@ -3274,5 +3284,286 @@ sys.exit(tool.main(["--host-root", root, "upgrade-nomad"]))
 	}
 	if got := h.read(h.backup() + "/result"); !strings.HasPrefix(got, "put back: ") || !strings.Contains(got, "/opt/nomad/data/next") {
 		t.Fatalf("the result is %q", got)
+	}
+}
+
+func wantNomadUnread(t *testing.T, output string, paths ...string) {
+	t.Helper()
+	const before = "Nomad has not read its configuration since it changed: "
+	const after = "; restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+	if strings.Count(output, before) != 1 || !strings.Contains(output, after) {
+		t.Fatalf("the output does not say once that Nomad has not read its configuration: %s", output)
+	}
+	for _, path := range paths {
+		if !strings.Contains(output, path) {
+			t.Fatalf("the output does not name %s: %s", path, output)
+		}
+	}
+}
+
+func wantNomadUnreadRefusal(t *testing.T, output string, paths ...string) {
+	t.Helper()
+	const lead = "host updates: refused, nothing was changed: Nomad has not read its configuration since it changed: "
+	if strings.Count(output, "host updates: refused") != 1 || !strings.HasPrefix(output, lead) {
+		t.Fatalf("the output is not the refusal for unread Nomad configuration: %s", output)
+	}
+	wantNomadUnread(t, output, paths...)
+}
+
+func TestHostUpdatesSaysWhenNomadHasNotReadItsConfiguration(t *testing.T) {
+	t.Parallel()
+	const config = "/etc/nomad.d/nomad.hcl"
+	for _, test := range []struct {
+		name    string
+		prepare func(h *updatesHost)
+		want    []string
+		code    int
+	}{
+		{"unchanged host", func(h *updatesHost) {}, nil, 0},
+		{"a newer configuration file", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+		}, []string{config, "/etc/nomad.d"}, 1},
+		{"a newer unit", func(h *updatesHost) {
+			h.write(nomadUnit, h.read(nomadUnit), 0o644)
+		}, []string{nomadUnit}, 1},
+		{"a configuration file in the start's second", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			info, err := os.Stat(h.path(config))
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.nomadStarted(info.ModTime().Unix())
+		}, []string{config}, 1},
+		{"a start in microseconds", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			info, err := os.Stat(h.path(config))
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			stamp := fmt.Sprintf("@%d\n", info.ModTime().Unix()*1_000_000)
+			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", stamp, 0o644)
+		}, []string{config}, 1},
+		{"a zero start time", func(h *updatesHost) {
+			h.nomadStarted(0)
+		}, nil, 0},
+		{"a host that does not say when Nomad started", func(h *updatesHost) {
+			if err := os.Remove(h.path("/fake/units/nomad.service/ExecMainStartTimestamp")); err != nil {
+				h.t.Fatal(err)
+			}
+		}, nil, 0},
+		{"a start time that is not a time", func(h *updatesHost) {
+			h.write("/fake/units/nomad.service/ExecMainStartTimestamp", "not a time\n", 0o644)
+		}, nil, 0},
+		{"a configuration file whose content time is old", func(h *updatesHost) {
+			start := time.Now().Unix()
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(h.path(config), old, old); err != nil {
+				h.t.Fatal(err)
+			}
+			h.nomadStarted(start)
+		}, []string{config}, 1},
+		{"a configuration file whose time is ahead", func(h *updatesHost) {
+			future := time.Now().Add(2 * time.Hour)
+			if err := os.Chtimes(h.path(config), future, future); err != nil {
+				h.t.Fatal(err)
+			}
+			h.nomadStarted(time.Now().Unix() + 3600)
+		}, []string{config}, 1},
+		{"the configuration folder changed", func(h *updatesHost) {
+			if err := os.Remove(h.path(config)); err != nil {
+				h.t.Fatal(err)
+			}
+		}, []string{"/etc/nomad.d"}, 1},
+		{"a newer JSON configuration file", func(h *updatesHost) {
+			h.write("/etc/nomad.d/extra.json", "{}\n", 0o640)
+		}, []string{"/etc/nomad.d/extra.json"}, 1},
+		{"a newer drop-in", func(h *updatesHost) {
+			const dropin = "/run/systemd/system/nomad.service.d/10-local.conf"
+			h.write(dropin, "[Service]\n", 0o644)
+			h.write("/fake/units/nomad.service/DropInPaths", dropin+"\n", 0o644)
+		}, []string{"/run/systemd/system/nomad.service.d/10-local.conf"}, 1},
+		{"a drop-in that is gone", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			h.write("/fake/units/nomad.service/DropInPaths", "/run/systemd/system/nomad.service.d/gone.conf\n", 0o644)
+		}, []string{config}, 1},
+		{"a newer file that Nomad does not read", func(h *updatesHost) {
+			const path = "/etc/nomad.d/nomad.env"
+			data := []byte(h.read(path) + "MORE=1\n")
+			if err := os.WriteFile(h.path(path), data, 0o644); err != nil {
+				h.t.Fatal(err)
+			}
+		}, nil, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstalledHost(t)
+			test.prepare(h)
+			before := h.files()
+			output, code, log := h.run("check")
+			wantHostUpdates(t, output, code, test.code)
+			if len(test.want) == 0 {
+				if strings.Contains(output, "has not read its configuration") {
+					t.Fatalf("check says Nomad has not read its configuration: %s", output)
+				}
+			} else {
+				wantNomadUnread(t, output, test.want...)
+			}
+			if after := h.files(); after != before {
+				t.Fatalf("check changed the host from\n%s\nto\n%s", before, after)
+			}
+			h.wantLog(log, "nomad_acl placement")
+		})
+	}
+	t.Run("Nomad is not running", func(t *testing.T) {
+		t.Parallel()
+		h := newInstalledHost(t)
+		h.write(config, h.read(config), 0o640)
+		h.write("/fake/units/nomad.service/ActiveState", "failed\n", 0o644)
+		output, code, log := h.run("check")
+		wantHostUpdates(t, output, code, 1, "attention  nomad is failed")
+		if strings.Contains(output, "has not read its configuration") {
+			t.Fatalf("check says a Nomad that does not run has not read its configuration: %s", output)
+		}
+		h.wantLog(log)
+	})
+}
+
+func TestHostUpdatesRefusesUnreadNomadConfiguration(t *testing.T) {
+	t.Parallel()
+	const config = "/etc/nomad.d/nomad.hcl"
+	for _, test := range []struct {
+		name    string
+		prepare func(h *updatesHost)
+		want    []string
+	}{
+		{"a newer configuration file", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+		}, []string{config, "/etc/nomad.d"}},
+		{"a newer unit", func(h *updatesHost) {
+			h.write(nomadUnit, h.read(nomadUnit), 0o644)
+		}, []string{nomadUnit}},
+		{"a configuration file in the start's second", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			info, err := os.Stat(h.path(config))
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.nomadStarted(info.ModTime().Unix())
+		}, []string{config}},
+		{"a configuration file whose content time is old", func(h *updatesHost) {
+			start := time.Now().Unix()
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(h.path(config), old, old); err != nil {
+				h.t.Fatal(err)
+			}
+			h.nomadStarted(start)
+		}, []string{config}},
+		{"the configuration folder changed", func(h *updatesHost) {
+			if err := os.Remove(h.path(config)); err != nil {
+				h.t.Fatal(err)
+			}
+		}, []string{"/etc/nomad.d"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstalledHost(t)
+			test.prepare(h)
+			before := h.files()
+			output, code, log := h.run("upgrade-nomad")
+			wantHostUpdates(t, output, code, 1)
+			wantNomadUnreadRefusal(t, output, test.want...)
+			h.wantLog(log)
+			if after := h.files(); after != before {
+				t.Fatalf("a refused upgrade changed the host from\n%s\nto\n%s", before, after)
+			}
+		})
+	}
+
+	t.Run("the unchanged host has nothing to do", func(t *testing.T) {
+		t.Parallel()
+		h := newInstalledHost(t)
+		before := h.files()
+		output, code, log := h.run("upgrade-nomad")
+		wantHostUpdates(t, output, code, 0, "nothing to do: Nomad 2.1.1 from its pinned release is installed")
+		h.wantLog(log)
+		if after := h.files(); after != before {
+			t.Fatalf("an upgrade with nothing to do changed the host from\n%s\nto\n%s", before, after)
+		}
+	})
+}
+
+func TestHostUpdatesRunWindowWithUnreadNomadConfiguration(t *testing.T) {
+	t.Parallel()
+	const config = "/etc/nomad.d/nomad.hcl"
+	proof := []string{"nomad_acl placement"}
+	restart := func(h *updatesHost) { h.replaced("nomad", "10", replacedLibrary, nomadProgram) }
+	for _, test := range []struct {
+		name    string
+		prepare func(h *updatesHost)
+		code    int
+		want    string
+		paths   []string
+		log     []string
+		record  string
+	}{
+		{"unchanged host", func(h *updatesHost) {}, 0, "nothing to do\n", nil, proof, "nothing to do"},
+		{"a newer file and nothing to do", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+		}, 0, "nothing to do\n", []string{config, "/etc/nomad.d"}, proof, "nothing to do"},
+		{"a newer unit and only ES runs replaced files", func(h *updatesHost) {
+			h.write(nomadUnit, h.read(nomadUnit), 0o644)
+			h.replaced("es", "10", replacedLibrary, "/usr/local/lib/es")
+		}, 0, "restarted es\n", []string{nomadUnit},
+			[]string{"systemctl stop es", "nomad_acl placement", "systemctl start es"}, "restarted es"},
+		{"Nomad runs replaced files", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			restart(h)
+		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, ""},
+		{"Docker runs replaced files", func(h *updatesHost) {
+			h.write(nomadUnit, h.read(nomadUnit), 0o644)
+			h.replaced("docker", "11", replacedLibrary, "/usr/bin/dockerd")
+		}, 1, "host updates: refused, nothing was changed: ", []string{nomadUnit}, nil, ""},
+		{"Docker started after Nomad", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			h.write("/fake/units/nomad.service/ExecMainStartTimestampMonotonic", "800000000000000000\n", 0o644)
+			h.write("/fake/units/docker.service/ExecMainStartTimestampMonotonic", "900000000000000000\n", 0o644)
+		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, ""},
+		{"the window installs held updates", func(h *updatesHost) {
+			h.write(config, h.read(config), 0o640)
+			h.write("/fake/packages/docker.io", "29.1", 0o644)
+			h.write("/fake/apt-simulation", "Inst docker.io [29.1] (29.2 Ubuntu)\n", 0o644)
+			h.write("/fake/dry-run", "Packages that will be upgraded: docker.io\n", 0o644)
+		}, 1, "host updates: refused, nothing was changed: ", []string{config, "/etc/nomad.d"}, nil, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			h := newInstalledHost(t)
+			test.prepare(h)
+			recordBefore := h.read(windowRecord)
+			before := h.files()
+			output, code, log := h.runBriefly("run-window")
+			wantHostUpdates(t, output, code, test.code, test.want)
+			if test.code == 1 {
+				wantNomadUnreadRefusal(t, output, test.paths...)
+			}
+			h.wantLog(log, test.log...)
+			if test.record == "" {
+				if h.read(windowRecord) != recordBefore {
+					t.Fatalf("a refused window changed the record from %q to %q", recordBefore, h.read(windowRecord))
+				}
+				if after := h.files(); after != before {
+					t.Fatalf("a refused window changed the host from\n%s\nto\n%s", before, after)
+				}
+			} else if !strings.HasSuffix(h.read(windowRecord), " "+test.record+"\n") {
+				t.Fatalf("the record is %q, want it to end with %q", h.read(windowRecord), test.record)
+			}
+			if len(test.paths) == 0 {
+				if strings.Contains(output, "has not read its configuration") {
+					t.Fatalf("the window says Nomad has not read its configuration: %s", output)
+				}
+			} else if test.code == 0 {
+				wantNomadUnread(t, output, test.paths...)
+			}
+		})
 	}
 }
