@@ -5810,7 +5810,7 @@ is:
 - `sudo scripts/remote_alpha_harden_ars_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-ARS config, the current source TLS material, and ARS writable state root-owned
+ARS config, the pre-hardening source TLS material, and ARS writable state root-owned
 before the slice is applied, and `ds` must still not rely on passwordless sudo
 for this path. It rewrites `ars.json`, so it holds the user identity helper's
 lock for its whole run and refuses, changing nothing, while another tool holds
@@ -5922,9 +5922,9 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - config path `/etc/execution-substrate/ars.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - ARS bind `https://127.0.0.1:8442`
-- current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/ars-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated ARS-readable TLS dir `/etc/execution-substrate/ars-tls`
 - ARS-readable server cert `/etc/execution-substrate/ars-tls/ars-server-cert.pem`
 - ARS-readable server key `/etc/execution-substrate/ars-tls/ars-server-key.pem`
@@ -5934,6 +5934,13 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - systemd unit path `/etc/systemd/system/ars.service`
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
+
+The shared TLS paths above are read only while a host is hardened:
+`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
+pre-hardening `ars.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
+paths. After that step, and on any later run, ARS reads only the dedicated
+paths under `/etc/execution-substrate/ars-tls`.
 
 An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
@@ -5979,9 +5986,9 @@ The repo-owned host-local hardening command for that EGS de-root step is:
 - `sudo scripts/remote_alpha_harden_egs_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-EGS config, the current source TLS material, and the inline signer material in
-that config root-owned before the slice is applied, and `ds` must still not
-rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
+EGS config, the pre-hardening source TLS material, and the inline signer
+material in that config root-owned before the slice is applied, and `ds` must
+still not rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
 the user identity helper's lock for its whole run and refuses, changing
 nothing, while another tool holds it.
 
@@ -6132,9 +6139,9 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - config path `/etc/execution-substrate/egs.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - EGS bind `https://127.0.0.1:8443`
-- current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/egs-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated EGS-readable TLS dir `/etc/execution-substrate/egs-tls`
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
@@ -6146,6 +6153,13 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - systemd unit path `/etc/systemd/system/egs.service`
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
+
+The shared TLS paths above are read only while a host is hardened:
+`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
+pre-hardening `egs.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
+paths. After that step, and on any later run, EGS reads only the dedicated
+paths under `/etc/execution-substrate/egs-tls`.
 
 ## Remote ES Config/TLS Ownership Prep Slice
 
