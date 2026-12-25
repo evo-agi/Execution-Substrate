@@ -23,6 +23,7 @@ import (
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
 	"execution-substrate/internal/pathtrust"
+	"execution-substrate/internal/timeoutlimit"
 )
 
 type Config struct {
@@ -154,11 +155,6 @@ type ConfiguredStaticScriptLiteralDenyEntryConfig struct {
 // again after Nomad was slow or did not answer.
 const MaxEGSAndNomadTimeoutSeconds = 60
 
-// MaxTimeoutSeconds bounds the HTTP server and dependency timeouts ES turns
-// into a time.Duration. A larger value is refused at startup, so a mistyped
-// number cannot wrap around to a negative duration.
-const MaxTimeoutSeconds = 3600
-
 type NomadConfig struct {
 	// BaseURL is Nomad's HTTPS API on loopback: https://<loopback IP>:<port>.
 	// ES dials exactly this address and uses no proxy.
@@ -287,13 +283,13 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if err := validateTimeoutSeconds("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+	if err := timeoutlimit.Check("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
 		return err
 	}
-	if err := validateTimeoutSeconds("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+	if err := timeoutlimit.Check("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
 		return err
 	}
-	if err := validateTimeoutSeconds("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+	if err := timeoutlimit.Check("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
 		return err
 	}
 
@@ -529,21 +525,7 @@ func (c DependencyConfig) validateFields(field string) error {
 }
 
 func (c DependencyConfig) validateTimeoutLimit(field string) error {
-	return refuseTimeoutAboveLimit(field+".timeout_seconds", c.TimeoutSeconds)
-}
-
-func validateTimeoutSeconds(field string, seconds int) error {
-	if seconds <= 0 {
-		return fmt.Errorf("%s must be greater than 0", field)
-	}
-	return refuseTimeoutAboveLimit(field, seconds)
-}
-
-func refuseTimeoutAboveLimit(field string, seconds int) error {
-	if seconds > MaxTimeoutSeconds {
-		return fmt.Errorf("%s is %d, above the limit of %d: lower it", field, seconds, MaxTimeoutSeconds)
-	}
-	return nil
+	return timeoutlimit.Check(field+".timeout_seconds", c.TimeoutSeconds)
 }
 
 func (c AdmissionPolicyConfig) Validate() error {
@@ -960,18 +942,18 @@ func (c Config) ShutdownTimeout() time.Duration {
 }
 
 func (c Config) SubmitConfigured() bool {
-	return strings.TrimSpace(c.Nomad.BaseURL) != "" ||
+	return c.Nomad.BaseURL != "" ||
 		c.Nomad.ServerName != "" ||
 		c.Nomad.RootCAFile != "" ||
 		c.Nomad.ServerSPKISHA256 != "" ||
-		strings.TrimSpace(c.Nomad.Datacenter) != "" ||
+		c.Nomad.Datacenter != "" ||
 		c.Nomad.TimeoutSeconds != 0 ||
 		c.Nomad.TokenFile != "" ||
-		strings.TrimSpace(c.Execution.StagingRootDir) != "" ||
-		strings.TrimSpace(c.Execution.ResultsRootDir) != "" ||
-		strings.TrimSpace(c.Execution.BaseImage) != "" ||
-		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
-		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
+		c.Execution.StagingRootDir != "" ||
+		c.Execution.ResultsRootDir != "" ||
+		c.Execution.BaseImage != "" ||
+		c.Execution.RuntimeSupportBinary != "" ||
+		c.Execution.SPIREWorkloadAPISocketPath != "" ||
 		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled
 }
 

@@ -894,47 +894,68 @@ func byPathOwnershipChangeLines(source string) []string {
 // nomad_folder_take_back, which also removes the folders' ACLs; and
 // nomad_config_write's new chmod 0640 sets the mode of the temporary file
 // that the same root shell has just created exclusively in the root-owned
-// /etc/nomad.d.
+// /etc/nomad.d. Its two lines for the pinned Nomad and the update window set
+// the mode of /etc/systemd/system/nomad.service, in a folder that only root
+// can change, and of a copy of the clone's scripts that the same shell has
+// just made as root in its own mktemp -d folder (0700) in /root. A third line
+// is the text of a refusal (the advice to give the folder of root's Nomad to
+// root alone); the setup does not run it.
 //
 // control_plane.sh's fourth line (ES #117) is the ARS storage probe's chmod
 // 600 of the runtime record it has just created, as ARS's identity in its
 // container (not root), in a runtime directory that the host step has
 // required to belong to that identity or to root and that no one else can
-// write.
+// write. Its fifth line is the text of a refusal: the chown by which the
+// operator hands ARS's identity a runtime record that another account owns.
+// The check gives it only after it has required the same of the runtime
+// directory, so that no other account can put a link in the record's place in
+// it, and changes no owner itself. As for the check's other chown advice, the
+// folders above are not checked.
 //
 // remote_alpha_rotate_signing_keys.sh's two lines came with ES PR #76 and
 // are the text of its refusals (the advice to hand the clone to root, and
 // to make it writable by no one else); the wrapper changes no owner or
-// mode itself. remote_alpha_upgrade_ags.sh carries the same check word for
-// word, and its two lines are the same two refusals.
+// mode itself. remote_alpha_upgrade_service.sh and remote_alpha_host_updates.sh
+// carry the same check word for word, and their two lines are the same two
+// refusals.
 //
 // client_failures.sh's line is the text of a refusal too: it tells the caller
 // to run chmod go-w on their own folder.
+//
+// remote_alpha_runtime_security_boundary_check.sh's line came with #347: it
+// sets the mode of the temporary file that the same shell has just created
+// with mktemp in the summary's folder. remote_alpha_prepare_output_dir has
+// accepted that folder before, so only root, the user running the step and
+// the user who ran sudo can change it or a folder above it, and nobody else
+// can put a link in the file's place.
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/01_bringup.sh":                                           1,
-	"scripts/70_linux_setup.sh":                                       8,
-	"scripts/72_supported_local_setup.sh":                             7,
+	"scripts/70_linux_setup.sh":                                       11,
+	"scripts/72_supported_local_setup.sh":                             3,
 	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/client_failures.sh":                             1,
-	"scripts/internal/control_plane.sh":                               4,
+	"scripts/internal/control_plane.sh":                               5,
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
-	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           7,
+	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
 	"scripts/internal/remote_alpha_harden_ags_service.sh":             10,
-	"scripts/internal/remote_alpha_harden_ars_service.sh":             10,
-	"scripts/internal/remote_alpha_harden_egs_service.sh":             10,
+	"scripts/internal/remote_alpha_harden_ars_service.sh":             6,
+	"scripts/internal/remote_alpha_harden_egs_service.sh":             6,
 	"scripts/internal/remote_alpha_host_firewall.sh":                  7,
 	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     2,
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,
-	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          9,
+	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          5,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":       3,
 	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh":  1,
 	"scripts/internal/remote_alpha_vault_workload_auth_check.sh":      2,
 	"scripts/nomad_acl_setup.sh":                                      1,
+	"scripts/remote_alpha_host_updates.sh":                            2,
 	"scripts/remote_alpha_operator.sh":                                10,
 	"scripts/remote_alpha_rotate_signing_keys.sh":                     2,
-	"scripts/remote_alpha_upgrade_ags.sh":                             2,
+	"scripts/remote_alpha_upgrade_service.sh":                         2,
 	"scripts/remote_alpha_runtime_identity_helper_summary.sh":         2,
+
+	"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": 1,
 }
 
 // Red-team section 9 item 5: a source guard. Scripts may not add by-name

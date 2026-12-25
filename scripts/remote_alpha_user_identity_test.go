@@ -1675,9 +1675,10 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			return []string{"allow", "--name", "claude", "--apply"}
-		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade " +
-			"(scripts/remote_alpha_upgrade_ags.sh), the signing key rotation " +
-			"(scripts/remote_alpha_rotate_signing_keys.sh), the ES config/TLS preparation " +
+		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the service upgrade " +
+			"(scripts/remote_alpha_upgrade_service.sh), the signing key rotation " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh), the host updates (scripts/remote_alpha_host_updates.sh), " +
+			"the ES config/TLS preparation " +
 			"(scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening " +
 			"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or the recovery " +
 			"reissue, or a shell opened at step 6 of the " +

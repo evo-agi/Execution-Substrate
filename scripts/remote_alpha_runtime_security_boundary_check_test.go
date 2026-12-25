@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1209,11 +1210,15 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsOverclaimText(t
 
 const runtimeSecurityBoundaryFakeCommand = `#!/bin/sh
 n=${0##*/}; d=$FAKE_DATA_DIR
+[ -z "${STANDIN_CALLED_LOG:-}" ] || printf '%s\n' "$n" >> "${STANDIN_CALLED_LOG}"
 case "$n" in
 systemctl) [ "$1" = show ] && [ -f "$d/systemctl/$2" ] && { cat "$d/systemctl/$2"; exit 0; }; exit 1;;
 spire-server) [ "$1" = entry ] && [ "$2" = show ] && [ -f "$d/spire-selectors" ] && { cat "$d/spire-selectors"; exit 0; }; exit 1;;
 pro) [ "$1" = fix ] && [ "$3" = --dry-run ] && [ -f "$d/pro/$2" ] && { cat "$d/pro/$2"; exit 0; }; exit 1;;
-python3) sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|\"$FAKE_DATA_DIR/modprobe.d\",|" -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" | exec __REAL_PYTHON__ "$@";;
+python3)
+  modprobe_dirs="\"$d/etc/modprobe.d\", \"$d/lib/modprobe.d\", \"$d/usr/lib/modprobe.d\""
+  sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|${modprobe_dirs}|" \
+    -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" | exec __REAL_PYTHON__ "$@";;
 dnf|yum) [ "$1" = updateinfo ] && [ "$2" = info ] && [ -f "$d/$n/$4" ] && { cat "$d/$n/$4"; exit "$(cat "$d/$n-rc" 2>/dev/null || echo 0)"; }; exit 1;;
 lsmod) if [ -f "$d/lsmod" ]; then cat "$d/lsmod"; else echo Header; fi; exit 0;;
 modinfo) [ -f "$d/modinfo" ] && { cat "$d/modinfo"; exit 0; }; exit 1;;
@@ -1234,6 +1239,7 @@ type runtimeSecurityBoundaryFakeHost struct {
 	target      string
 	pythonPath  string
 	sedPath     string
+	mktempPath  string
 }
 
 func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFakeHost {
@@ -1248,9 +1254,20 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 	if err != nil {
 		t.Fatalf("look up sed: %v", err)
 	}
+	mktempPath, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatalf("look up mktemp: %v", err)
+	}
 	fakeCommand := strings.Replace(runtimeSecurityBoundaryFakeCommand, "__REAL_PYTHON__", fmt.Sprintf("%q", pythonPath), 1)
 	writeExecutable(t, root, "fake-command", fakeCommand)
-	host := runtimeSecurityBoundaryFakeHost{binDir: filepath.Join(root, "bin"), spireSocket: newRuntimeSecuritySpireFixture(t).socketPath, target: target, pythonPath: target, sedPath: sedPath}
+	host := runtimeSecurityBoundaryFakeHost{
+		binDir:      filepath.Join(root, "bin"),
+		spireSocket: newRuntimeSecuritySpireFixture(t).socketPath,
+		target:      target,
+		pythonPath:  target,
+		sedPath:     sedPath,
+		mktempPath:  mktempPath,
+	}
 	if err := os.MkdirAll(host.binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1269,7 +1286,23 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 }
 func (h runtimeSecurityBoundaryFakeHost) binWithout(t *testing.T, omit ...string) string {
 	dir := t.TempDir()
-	links := map[string]string{"systemctl": h.target, "spire-server": h.target, "pro": h.target, "lsmod": h.target, "modinfo": h.target, "modprobe": h.target, "uname": h.target, "docker": h.target, "ps": h.target, "dnf": h.target, "yum": h.target, "python3": h.pythonPath, "sed": h.sedPath, "cat": "/bin/cat"}
+	links := map[string]string{
+		"systemctl":    h.target,
+		"spire-server": h.target,
+		"pro":          h.target,
+		"lsmod":        h.target,
+		"modinfo":      h.target,
+		"modprobe":     h.target,
+		"uname":        h.target,
+		"docker":       h.target,
+		"ps":           h.target,
+		"dnf":          h.target,
+		"yum":          h.target,
+		"python3":      h.pythonPath,
+		"sed":          h.sedPath,
+		"mktemp":       h.mktempPath,
+		"cat":          "/bin/cat",
+	}
 	for _, name := range omit {
 		delete(links, name)
 	}
@@ -1298,9 +1331,11 @@ func newRuntimeSecurityBoundaryFakeData(t *testing.T) string {
 	return dir
 }
 func runRuntimeSecurityBoundaryFakeHost(t *testing.T, binDir, dataDir string, extraEnv []string, args ...string) ([]byte, error) {
-	env := append([]string{"FAKE_DATA_DIR=" + dataDir, "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_MODULES_PATH=" + filepath.Join(dataDir, "proc_modules"), "NOMAD_CACERT=" + filepath.Join(dataDir, "missing-ca.pem")}, extraEnv...)
-	path := binDir + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
-	return runRemoteRuntimeSecurityBoundaryCheckScript(t, envWithExactPath(t, path, env...), args...)
+	return runRemoteRuntimeSecurityBoundaryCheckScript(
+		t,
+		runtimeSecurityBoundaryFakeHostEnvironment(t, binDir, dataDir, extraEnv...),
+		args...,
+	)
 }
 func runRuntimeSecurityBoundaryFakePayload(t *testing.T, binDir, dataDir string, extraEnv []string, args ...string) map[string]any {
 	output, err := runRuntimeSecurityBoundaryFakeHost(t, binDir, dataDir, extraEnv, args...)
@@ -1356,7 +1391,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryRules(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
 		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
-		summaryPath := filepath.Join(t.TempDir(), "nested", "runtime-security-boundary-check.json")
+		summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "nested", "runtime-security-boundary-check.json")
 		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, append(args, "--summary-path", summaryPath)...)
 		if err == nil || err.(*exec.ExitError).ExitCode() != 1 {
 			t.Fatalf("checker exit = %v, want exit 1 with blockers", err)
@@ -1375,7 +1410,7 @@ func TestRemoteAlphaRuntimeSecurityBoundaryRules(t *testing.T) {
 		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
 		secret := "sk-abcdefghijklmnopqrstuvwx"
 		writeJSONFile(t, configPath, map[string]any{"execution": map[string]any{"runtime_support_binary": secret, "spire_workload_api_socket_path": host.spireSocket}})
-		summaryPath := filepath.Join(t.TempDir(), "summary.json")
+		summaryPath := filepath.Join(remoteAlphaOutputDirTempDir(t), "summary.json")
 		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, nil, "--config-path", configPath, "--workload-zone-config-path", workloadPath, "--summary-path", summaryPath)
 		if err == nil || !strings.Contains(string(output), "summary contains secret-like material") || strings.Contains(string(output), secret) {
 			t.Fatalf("validation failure output=%q err=%v", output, err)
@@ -1421,6 +1456,29 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			}
 		}
 	})
+	t.Run("vendor evidence summary lines keep each phrase without the CVE number", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		for _, tc := range []struct {
+			name, line, want string
+		}{
+			{"affected source package", "affected source package is listed", "unknown"},
+			{"packages are still affected", "packages are still affected", "vulnerable"},
+			{"no fix is available yet", "no fix is available yet", "vulnerable"},
+			{"is not resolved", "is not resolved", "vulnerable"},
+			{"is resolved", "is resolved", "fixed"},
+			{"not affected", "not affected", "not_affected"},
+		} {
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", tc.line+"\n")
+			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+			cve := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "cve_2026_31431")
+			lines := jsonStringSlice(t, cve["summary_lines"])
+			if cve["classification"] != tc.want || len(lines) != 1 || lines[0] != tc.line {
+				t.Fatalf("%s: cve=%v lines=%v, want classification=%s with exactly [%q]", tc.name, cve, lines, tc.want, tc.line)
+			}
+		}
+	})
 	t.Run("proc modules is authoritative and accepts hyphenated module names", func(t *testing.T) {
 		t.Parallel()
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
@@ -1446,6 +1504,8 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			{"blacklist only", "blacklist algif_aead\n", "insmod /x.ko\n", true},
 			{"showconfig install only", "install algif_aead /bin/false\n", "insmod /x.ko\n", true},
 			{"dryrun install only", "", "install /bin/false\n", true},
+			{"dryrun true command", "", "install /bin/true\n", true},
+			{"dryrun colon command", "", "install :\n", true},
 			{"dryrun nonblocking install command", "", "install /bin/echo harmless\n", false},
 			{"true command", "install algif_aead /usr/bin/true\n", "insmod /x.ko\n", true},
 			{"colon command", "install algif_aead :\n", "insmod /x.ko\n", true},
@@ -1467,7 +1527,7 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 		dataDir := newRuntimeSecurityBoundaryFakeData(t)
 		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
 		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
-		policyPath := filepath.Join(dataDir, "modprobe.d", "algif.conf")
+		policyPath := filepath.Join(dataDir, "etc", "modprobe.d", "algif.conf")
 		for _, tc := range []struct {
 			name, command string
 			want          bool
@@ -1475,13 +1535,101 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			{"nonblocking command does not block", "install algif_aead /bin/echo", false},
 			{"false command blocks", "install algif_aead /bin/false", true},
 		} {
-			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "modprobe.d/algif.conf", tc.command+"\n")
+			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "etc/modprobe.d/algif.conf", tc.command+"\n")
 			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 			algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
 			sources := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
-			if algif["algif_aead_autoload_blocked"] != tc.want || len(sources) != 3 || sources[0] != policyPath {
-				t.Fatalf("%s: algif=%v sources=%v, want blocked=%v with three checked sources starting at %q", tc.name, algif, sources, tc.want, policyPath)
+			missingLib := filepath.Join(dataDir, "lib", "modprobe.d") + ":not_present"
+			missingUsrLib := filepath.Join(dataDir, "usr", "lib", "modprobe.d") + ":not_present"
+			if algif["algif_aead_autoload_blocked"] != tc.want ||
+				len(sources) != 5 ||
+				sources[0] != policyPath ||
+				sources[1] != missingLib ||
+				sources[2] != missingUsrLib {
+				t.Fatalf(
+					"%s: algif=%v sources=%v, want blocked=%v with the policy first and missing folders reported",
+					tc.name,
+					algif,
+					sources,
+					tc.want,
+				)
 			}
+		}
+	})
+	t.Run("modprobe policy third folder counts when first two are missing", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "usr/lib/modprobe.d/algif.conf", "blacklist algif_aead\n")
+		thirdPath := filepath.Join(dataDir, "usr", "lib", "modprobe.d", "algif.conf")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		missingEtc := filepath.Join(dataDir, "etc", "modprobe.d") + ":not_present"
+		missingLib := filepath.Join(dataDir, "lib", "modprobe.d") + ":not_present"
+		if algif["algif_aead_autoload_blocked"] != true ||
+			algif["algif_aead_mitigation_verified"] != true ||
+			!strings.HasPrefix(fmt.Sprint(algif["algif_aead_blocking_policy_source"]), thirdPath+":1:") ||
+			len(checked) != 5 ||
+			checked[0] != missingEtc ||
+			checked[1] != missingLib ||
+			checked[2] != thirdPath {
+			t.Fatalf(
+				"third folder policy: algif=%v checked=%v, want blocked from %q after missing first two folders",
+				algif,
+				checked,
+				thirdPath,
+			)
+		}
+	})
+	t.Run("modprobe policy read failure continues to next file", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		policyDir := filepath.Join(dataDir, "etc", "modprobe.d")
+		unreadablePath := filepath.Join(policyDir, "00-unreadable.conf")
+		if err := os.MkdirAll(unreadablePath, 0o755); err != nil {
+			t.Fatalf("mkdir unreadable conf folder: %v", err)
+		}
+		nextPath := filepath.Join(policyDir, "zz-policy.conf")
+		if err := os.WriteFile(nextPath, []byte("blacklist algif_aead\n"), 0o644); err != nil {
+			t.Fatalf("write next conf: %v", err)
+		}
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		if algif["algif_aead_autoload_blocked"] != true ||
+			!strings.HasPrefix(fmt.Sprint(algif["algif_aead_blocking_policy_source"]), nextPath+":1:") ||
+			len(checked) < 2 ||
+			checked[0] != unreadablePath ||
+			checked[1] != nextPath {
+			t.Fatalf(
+				"unreadable conf: algif=%v checked=%v, want next file %q to block load",
+				algif,
+				checked,
+				nextPath,
+			)
+		}
+	})
+	t.Run("modprobe policy ignores files not ending in conf", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		ignoredPath := filepath.Join(dataDir, "etc", "modprobe.d", "algif.conf.disabled")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "etc/modprobe.d/algif.conf.disabled", "blacklist algif_aead\n")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		algif := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "algif_aead")
+		checked := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		for _, path := range checked {
+			if path == ignoredPath {
+				t.Fatalf("conf filter read %q: algif=%v checked=%v", ignoredPath, algif, checked)
+			}
+		}
+		if algif["algif_aead_autoload_blocked"] != false || fmt.Sprint(algif["algif_aead_blocking_policy_source"]) != "" {
+			t.Fatalf("non-conf file changed policy: algif=%v checked=%v, want not blocked", algif, checked)
 		}
 	})
 	t.Run("mitigation requires the module to be not loaded", func(t *testing.T) {
@@ -1679,16 +1827,55 @@ printf '%s|%s' "$REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_CONFIG_PATH" "$REMOTE_AL
 			writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", class)+"\n")
 			payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
 			surface := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), "cve_2026_31431_readiness")
+			findings := arrayMapBySurface(t, mustJSONArray(t, payload, "least_privilege_findings"))
 			_, blocked := arrayMapBySurface(t, mustJSONArray(t, payload, "blockers"))["cve_2026_31431_readiness"]
-			if surface["classification"] != "evidence_only" || surface["classification_value"] != class || blocked {
-				t.Fatalf("non-Linux %s surface=%v blocked=%v, want evidence_only not blocked", class, surface, blocked)
+			if surface["classification"] != "evidence_only" ||
+				surface["classification_value"] != class ||
+				findings["cve_2026_31431_readiness"]["severity"] != "info" ||
+				blocked {
+				t.Fatalf(
+					"non-Linux %s surface=%v finding=%v blocked=%v, want evidence_only info not blocked",
+					class,
+					surface,
+					findings["cve_2026_31431_readiness"],
+					blocked,
+				)
 			}
 		}
 	})
+	t.Run("non-Linux mitigated host reports no blocker or warning", func(t *testing.T) {
+		t.Parallel()
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-a", "Darwin m75q-test 24.0.0 arm64\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "uname-r", "24.0.0\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "pro/CVE-2026-31431", fakeUbuntuProCVEOutput("CVE-2026-31431", "vulnerable")+"\n")
+		writeRuntimeSecurityBoundaryTestFile(t, dataDir, "modprobe-showconfig", "blacklist algif_aead\n")
+		payload := runRuntimeSecurityBoundaryFakePayload(t, host.binDir, dataDir, nil, args...)
+		cve := mustJSONMapField(t, mustJSONMapField(t, payload, "cve_readiness"), "cve_2026_31431")
+		surface := mustJSONMapField(t, mustJSONMapField(t, payload, "surfaces"), "cve_2026_31431_readiness")
+		findings := arrayMapBySurface(t, mustJSONArray(t, payload, "least_privilege_findings"))
+		_, blocked := arrayMapBySurface(t, mustJSONArray(t, payload, "blockers"))["cve_2026_31431_readiness"]
+		if cve["classification"] != "mitigated_not_fixed" ||
+			surface["classification"] != "evidence_only" ||
+			surface["classification_value"] != "mitigated_not_fixed" ||
+			findings["cve_2026_31431_readiness"]["severity"] != "info" ||
+			blocked {
+			t.Fatalf(
+				"non-Linux mitigated cve=%v surface=%v finding=%v blocked=%v, want evidence_only info not blocked",
+				cve,
+				surface,
+				findings["cve_2026_31431_readiness"],
+				blocked,
+			)
+		}
+	})
 	for _, tc := range [][5]string{
+		{"dnf not found", "dnf", "package not found\n", "0", "not_affected"},
 		{"dnf fixed", "dnf", "No matching packages to update\n", "0", "not_affected"},
 		{"dnf vulnerable", "dnf", "CVE-2026-31431 update available\n", "0", "vulnerable"},
 		{"dnf tool failure", "dnf", "Error: metadata unavailable\n", "1", "unknown"},
+		{"yum not found", "yum", "package not found\n", "0", "not_affected"},
 		{"yum fixed", "yum", "No matching packages to update\n", "0", "not_affected"},
 		{"yum vulnerable", "yum", "CVE-2026-31431 update available\n", "0", "vulnerable"},
 		{"yum tool failure", "yum", "Error: metadata unavailable\n", "1", "unknown"},
@@ -1773,8 +1960,20 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "observer-token")
 	writeRuntimeSecurityBoundaryTestFile(t, filepath.Dir(tokenPath), filepath.Base(tokenPath), token+"\n")
 	otherCA := repoPath("testdata/remote_alpha_es_tls_status/openssl3_public_cert.pem")
-	run := func(t *testing.T, caPath, port string) ([]byte, map[string]any) {
-		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, []string{"NOMAD_CACERT=" + caPath, "NOMAD_TOKEN_FILE=" + tokenPath, "FAKE_NOMAD_PORT=" + port, "HTTPS_PROXY=http://127.0.0.1:1", "https_proxy=http://127.0.0.1:1", "NO_PROXY=", "no_proxy="}, args...)
+	wantRequests := "/v1/agent/self||" + token + "\n/v1/nodes||" + token + "\n/v1/node/node-1||" + token
+	run := func(t *testing.T, caPath, port string, extraEnv ...string) ([]byte, map[string]any) {
+		t.Helper()
+		env := []string{
+			"NOMAD_CACERT=" + caPath,
+			"NOMAD_TOKEN_FILE=" + tokenPath,
+			"FAKE_NOMAD_PORT=" + port,
+			"HTTPS_PROXY=http://127.0.0.1:1",
+			"https_proxy=http://127.0.0.1:1",
+			"NO_PROXY=",
+			"no_proxy=",
+		}
+		env = append(env, extraEnv...)
+		output, err := runRuntimeSecurityBoundaryFakeHost(t, host.binDir, dataDir, env, args...)
 		if err == nil {
 			t.Fatal("expected checker to exit non-zero while blockers are present")
 		}
@@ -1842,8 +2041,13 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 			got := standIn.take()
 			apiError := fmt.Sprint(nomad["api_error"])
 			if tc.wantOK {
-				want := "/v1/agent/self||" + token + "\n/v1/nodes||" + token + "\n/v1/node/node-1||" + token
-				if strings.Join(got, "\n") != want || nomad["agent_api_observed"] != true || nomad["node_api_observed"] != true || !strings.Contains(fmt.Sprint(nomad), "nomad-one") || !strings.Contains(fmt.Sprint(nomad), "node-one") || apiError != "" || strings.Contains(string(output), token) {
+				if strings.Join(got, "\n") != wantRequests ||
+					nomad["agent_api_observed"] != true ||
+					nomad["node_api_observed"] != true ||
+					!strings.Contains(fmt.Sprint(nomad), "nomad-one") ||
+					!strings.Contains(fmt.Sprint(nomad), "node-one") ||
+					apiError != "" ||
+					strings.Contains(string(output), token) {
 					t.Fatalf("requests=%q nomad=%v, want three requests with header token only", got, nomad)
 				}
 				return
@@ -1853,4 +2057,1056 @@ func TestRemoteAlphaRuntimeSecurityBoundaryNomadAPI(t *testing.T) {
 			}
 		})
 	}
+	t.Run("NOMAD_ADDR is ignored and the usual address is asked", func(t *testing.T) {
+		t.Parallel()
+		standIn := &runtimeSecurityBoundaryNomadStandIn{}
+		caPath, port := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(standIn.handler), "tls13")
+		closedListener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen for unused NOMAD_ADDR: %v", err)
+		}
+		unusedAddress := closedListener.Addr().String()
+		if err := closedListener.Close(); err != nil {
+			t.Fatalf("close unused NOMAD_ADDR listener: %v", err)
+		}
+		output, payload := run(t, caPath, port, "NOMAD_ADDR=https://"+unusedAddress)
+		nomad := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_chain"), "nomad")
+		got := standIn.take()
+		apiError := fmt.Sprint(nomad["api_error"])
+		if strings.Join(got, "\n") != wantRequests ||
+			nomad["agent_api_observed"] != true ||
+			nomad["node_api_observed"] != true ||
+			apiError != "" ||
+			!strings.Contains(fmt.Sprint(nomad), "nomad-one") ||
+			!strings.Contains(fmt.Sprint(nomad), "node-one") ||
+			strings.Contains(string(output), token) {
+			t.Fatalf(
+				"NOMAD_ADDR unused %s: requests=%q nomad=%v, want usual address asked with header token only",
+				unusedAddress,
+				got,
+				nomad,
+			)
+		}
+	})
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryNomadObserverTokenNamedPipe(t *testing.T) {
+	t.Parallel()
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	fifoPath := filepath.Join(t.TempDir(), "observer-token")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo observer token: %v", err)
+	}
+	env := runtimeSecurityBoundaryFakeHostEnvironment(t, host.binDir, dataDir, "NOMAD_TOKEN_FILE="+fifoPath)
+	cmd, done, stdout, stderr := startRuntimeSecurityBoundaryScript(t, env, args...)
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-time.After(60 * time.Second):
+		if killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); killErr != nil {
+			t.Fatalf("kill stuck checker: %v", killErr)
+		}
+		t.Fatalf("checker did not refuse the named-pipe observer token file within 60 seconds")
+	}
+	if runErr == nil {
+		t.Fatalf("checker exited 0 for a named-pipe observer token file: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	payload := parseRuntimeSecurityBoundaryOutput(t, []byte(stdout.String()))
+	nomad := mustJSONMapField(t, mustJSONMapField(t, payload, "runtime_chain"), "nomad")
+	apiError := fmt.Sprint(nomad["api_error"])
+	runtimeInventory := mustJSONMapField(t, payload, "runtime_inventory")
+	if !strings.Contains(apiError, "not a regular file") ||
+		nomad["agent_api_observed"] != false ||
+		nomad["node_api_observed"] != false ||
+		!strings.Contains(fmt.Sprint(runtimeInventory["uname"]), "Linux") {
+		t.Fatalf(
+			"named-pipe observer token: api_error=%q agent_observed=%v node_observed=%v uname=%q, want refusal and check to continue",
+			apiError,
+			nomad["agent_api_observed"],
+			nomad["node_api_observed"],
+			runtimeInventory["uname"],
+		)
+	}
+}
+
+func runtimeSecurityBoundaryFakeHostEnvironment(t *testing.T, binDir, dataDir string, extraEnv ...string) []string {
+	t.Helper()
+	env := []string{
+		"FAKE_DATA_DIR=" + dataDir,
+		"REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_MODULES_PATH=" + filepath.Join(dataDir, "proc_modules"),
+		"NOMAD_CACERT=" + filepath.Join(dataDir, "missing-ca.pem"),
+	}
+	env = append(env, extraEnv...)
+	path := binDir + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
+	return envWithExactPath(t, path, env...)
+}
+
+func runRuntimeSecurityBoundaryStreams(t *testing.T, env []string, args ...string) (string, string, int) {
+	t.Helper()
+	return runRuntimeSecurityBoundaryStreamsInDir(t, executionSubstrateRepoRoot, env, args...)
+}
+
+func runRuntimeSecurityBoundaryStreamsInDir(t *testing.T, dir string, env []string, args ...string) (string, string, int) {
+	t.Helper()
+	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_runtime_security_boundary_check.sh")
+	cmdArgs := append([]string{scriptPath}, args...)
+	cmd := exec.Command("/bin/bash", cmdArgs...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatalf("run checker: %v", err)
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+func runRuntimeSecurityBoundaryFakeHostStreams(t *testing.T, binDir, dataDir string, extraEnv []string, args ...string) (string, string, int) {
+	t.Helper()
+	env := runtimeSecurityBoundaryFakeHostEnvironment(t, binDir, dataDir, extraEnv...)
+	return runRuntimeSecurityBoundaryStreams(t, env, args...)
+}
+
+func runSourcedRuntimeSecurityBoundaryHelperStreams(t *testing.T, env []string, shellBody string) (string, string, int) {
+	t.Helper()
+	helperPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_runtime_security_boundary_check.sh")
+	script := fmt.Sprintf("set -euo pipefail\nsource %q\n%s\n", helperPath, shellBody)
+	cmd := exec.Command("/bin/bash", "-c", script)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = env
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		t.Fatalf("run sourced helper: %v", err)
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+func requireRuntimeSecurityBoundaryRefusalLine(t *testing.T, stdout, stderr string, wants ...string) {
+	t.Helper()
+	if stdout != "" {
+		t.Fatalf("refusal wrote to stdout: %q stderr=%q", stdout, stderr)
+	}
+	line := strings.TrimSuffix(stderr, "\n")
+	if line == "" || strings.Contains(line, "\n") {
+		t.Fatalf("refusal is not one line on stderr: %q", stderr)
+	}
+	for _, want := range wants {
+		if count := strings.Count(line, want); count != 1 {
+			t.Fatalf("refusal %q contains %q %d times, want once", line, want, count)
+		}
+	}
+}
+
+func requireRuntimeSecurityBoundaryEntries(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	got := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("%s holds %v, want %v", dir, got, want)
+	}
+}
+
+func requireRuntimeSecurityBoundaryRegularFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", path, err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != mode {
+		t.Fatalf("%s mode = %v, want regular %v", path, info.Mode(), mode)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if string(data) != content {
+		t.Fatalf("%s = %q, want %q", path, data, content)
+	}
+}
+
+func waitRuntimeSecurityBoundaryMarker(t *testing.T, path string, done <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatalf("stat stand-in marker %s: %v", path, err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("checker exited before the stand-in ran: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for stand-in marker %s", path)
+		}
+	}
+}
+
+func startRuntimeSecurityBoundaryScript(t *testing.T, env []string, args ...string) (*exec.Cmd, <-chan error, *strings.Builder, *strings.Builder) {
+	t.Helper()
+	scriptPath := filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_runtime_security_boundary_check.sh")
+	cmdArgs := append([]string{scriptPath}, args...)
+	cmd := exec.Command("/bin/bash", cmdArgs...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start checker: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	})
+	return cmd, done, &stdout, &stderr
+}
+
+func waitRuntimeSecurityBoundaryExit(t *testing.T, cmd *exec.Cmd, done <-chan error, wantNonzero bool) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		if wantNonzero && err == nil {
+			t.Fatalf("checker exited 0, want failure")
+		}
+		if !wantNonzero && err != nil {
+			t.Fatalf("checker exited with error: %v", err)
+		}
+		return err
+	case <-time.After(30 * time.Second):
+		if killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); killErr != nil {
+			t.Fatalf("kill stuck checker: %v", killErr)
+		}
+		t.Fatalf("checker did not exit")
+		return nil
+	}
+}
+
+const runtimeSecurityBoundaryWaitingUname = `#!/bin/sh
+case "$1" in
+  -a)
+    printf 'running\n' > "${STANDIN_READY}"
+    read -r _ < "${STANDIN_FIFO}"
+    echo "Linux m75q-test 6.17.0-14-generic x86_64 GNU/Linux"
+    exit 0
+    ;;
+  -r)
+    echo "6.17.0-14-generic"
+    exit 0
+    ;;
+esac
+exit 1
+`
+
+const runtimeSecurityBoundaryBlockingUname = `#!/bin/sh
+case "$1" in
+  -a)
+    printf 'running\n' > "${STANDIN_READY}"
+    exec sleep 300
+    ;;
+  -r)
+    echo "6.17.0-14-generic"
+    exit 0
+    ;;
+esac
+exit 1
+`
+
+func installRuntimeSecurityBoundaryStandInUname(t *testing.T, host runtimeSecurityBoundaryFakeHost, script string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(host.binDir, "uname")); err != nil {
+		t.Fatalf("remove fake uname: %v", err)
+	}
+	writeExecutable(t, host.binDir, "uname", script)
+}
+
+func releaseRuntimeSecurityBoundaryFIFO(t *testing.T, fifoPath string) {
+	t.Helper()
+	writer, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open stand-in pipe: %v", err)
+	}
+	if _, err := writer.WriteString("go\n"); err != nil {
+		if closeErr := writer.Close(); closeErr != nil {
+			t.Fatalf("close stand-in pipe after write failure: %v", closeErr)
+		}
+		t.Fatalf("release stand-in: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close stand-in pipe: %v", err)
+	}
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderLifecycle(t *testing.T) {
+	t.Parallel()
+	t.Run("after blockers and without summary path", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		tmpDir := filepath.Join(remoteAlphaOutputDirTempDir(t), "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir},
+			args...,
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("blockers code=%d stderr=%q, want exit 1 and empty stderr", code, stderr)
+		}
+		parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("after pass with summary path", func(t *testing.T) {
+		t.Parallel()
+		realPython, err := exec.LookPath("python3")
+		if err != nil {
+			t.Fatalf("look up python3: %v", err)
+		}
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		summaryParent := filepath.Join(base, "out")
+		if err := os.Mkdir(summaryParent, 0o755); err != nil {
+			t.Fatalf("mkdir output folder: %v", err)
+		}
+		summaryPath := filepath.Join(summaryParent, "summary.json")
+		body := fmt.Sprintf(`real_python=%q
+python3() {
+  if [[ "$1" = "-I" && "$2" = "-" && "$3" = "execution-substrate.remote-alpha.runtime-security-boundary-check.v1" ]]; then
+    /bin/cat >/dev/null
+    printf '%%s\n' '{"schema":"execution-substrate.remote-alpha.runtime-security-boundary-check.v1","blockers":[],"not_evaluated":[]}' > "$6"
+    return 0
+  fi
+  "$real_python" "$@"
+}
+(set -e; remote_alpha_runtime_security_boundary_main --summary-path "$SUMMARY_PATH")
+`, realPython)
+		env := envWithPath(
+			t.TempDir(),
+			"TMPDIR="+tmpDir,
+			"SUMMARY_PATH="+summaryPath,
+		)
+		stdout, stderr, code := runSourcedRuntimeSecurityBoundaryHelperStreams(t, env, body)
+		if code != 0 || stderr != "" {
+			t.Fatalf("pass code=%d stderr=%q stdout=%q, want exit 0", code, stderr, stdout)
+		}
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, stdout, 0o644)
+		requireRuntimeSecurityBoundaryEntries(t, summaryParent, "summary.json")
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("after refused summary", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		secret := "sk-abcdefghijklmnopqrstuvwx"
+		writeJSONFile(t, configPath, map[string]any{
+			"execution": map[string]any{
+				"runtime_support_binary":         secret,
+				"spire_workload_api_socket_path": host.spireSocket,
+			},
+		})
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		summaryParent := filepath.Join(base, "out")
+		if err := os.Mkdir(summaryParent, 0o755); err != nil {
+			t.Fatalf("mkdir output folder: %v", err)
+		}
+		summaryPath := filepath.Join(summaryParent, "summary.json")
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir},
+			"--config-path", configPath,
+			"--workload-zone-config-path", workloadPath,
+			"--summary-path", summaryPath,
+		)
+		if code != 1 {
+			t.Fatalf("refused summary code=%d stdout=%q stderr=%q, want exit 1", code, stdout, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"summary contains secret-like material",
+		)
+		if strings.Contains(stdout+stderr, secret) {
+			t.Fatalf("refused summary output leaked the secret: stdout=%q stderr=%q", stdout, stderr)
+		}
+		if _, err := os.Lstat(summaryPath); !os.IsNotExist(err) {
+			t.Fatalf("refused summary left a file at %s: %v", summaryPath, err)
+		}
+		requireRuntimeSecurityBoundaryEntries(t, summaryParent)
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("after any other failure", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := filepath.Join(remoteAlphaOutputDirTempDir(t), "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		body := `python3() {
+  /bin/cat >/dev/null
+  return 1
+}
+(set -e; remote_alpha_runtime_security_boundary_main)
+`
+		env := []string{"PATH=/usr/bin:/bin", "HOME=" + t.TempDir(), "TMPDIR=" + tmpDir, "LC_ALL=C"}
+		stdout, stderr, code := runSourcedRuntimeSecurityBoundaryHelperStreams(t, env, body)
+		if code != 1 || stdout != "" {
+			t.Fatalf("other failure code=%d stdout=%q stderr=%q, want exit 1 and empty stdout", code, stdout, stderr)
+		}
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("TMPDIR with a space and a single quote", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp dir's")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		summaryParent := filepath.Join(base, "out dir's")
+		if err := os.Mkdir(summaryParent, 0o755); err != nil {
+			t.Fatalf("mkdir output folder: %v", err)
+		}
+		summaryPath := filepath.Join(summaryParent, "summary file.json")
+		runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir},
+			runArgs...,
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("special TMPDIR code=%d stderr=%q, want exit 1 and empty stderr", code, stderr)
+		}
+		parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, stdout, 0o644)
+		requireRuntimeSecurityBoundaryEntries(t, summaryParent, "summary file.json")
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("without summary path in a group-writable working folder", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		workDir := filepath.Join(base, "work")
+		if err := os.Mkdir(workDir, 0o700); err != nil {
+			t.Fatalf("mkdir working folder: %v", err)
+		}
+		if err := os.Chmod(workDir, 0o777); err != nil {
+			t.Fatalf("chmod working folder: %v", err)
+		}
+		env := runtimeSecurityBoundaryFakeHostEnvironment(t, host.binDir, dataDir, "TMPDIR="+tmpDir)
+		stdout, stderr, code := runRuntimeSecurityBoundaryStreamsInDir(t, workDir, env, args...)
+		if code != 1 || stderr != "" {
+			t.Fatalf("no summary path code=%d stderr=%q, want exit 1 with blockers only", code, stderr)
+		}
+		parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+		requireEmptyDir(t, tmpDir)
+		requireEmptyDir(t, workDir)
+	})
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderIsPrivateAndRemoved(t *testing.T) {
+	t.Parallel()
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	base := remoteAlphaOutputDirTempDir(t)
+	tmpDir := filepath.Join(base, "tmp")
+	if err := os.Mkdir(tmpDir, 0o700); err != nil {
+		t.Fatalf("mkdir tmp: %v", err)
+	}
+	fifoPath := filepath.Join(base, "wait.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	readyPath := filepath.Join(base, "ready")
+	catLogPath := filepath.Join(base, "cat.log")
+	writeExecutable(t, host.binDir, "cat", fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$1\" >> %q\nexec /bin/cat \"$@\"\n", catLogPath))
+	installRuntimeSecurityBoundaryStandInUname(t, host, runtimeSecurityBoundaryWaitingUname)
+	env := runtimeSecurityBoundaryFakeHostEnvironment(
+		t,
+		host.binDir,
+		dataDir,
+		"TMPDIR="+tmpDir,
+		"STANDIN_READY="+readyPath,
+		"STANDIN_FIFO="+fifoPath,
+	)
+	cmd, done, _, stderr := startRuntimeSecurityBoundaryScript(t, env, args...)
+	waitRuntimeSecurityBoundaryMarker(t, readyPath, done)
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("read TMPDIR: %v", err)
+	}
+	if len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("TMPDIR holds %v, want one working folder", entries)
+	}
+	info, err := os.Lstat(filepath.Join(tmpDir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("lstat working folder: %v", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+		t.Fatalf("working folder %s mode = %v, want directory mode 0700", entries[0].Name(), info.Mode())
+	}
+	workingFolder := filepath.Join(tmpDir, entries[0].Name())
+	releaseRuntimeSecurityBoundaryFIFO(t, fifoPath)
+	waitRuntimeSecurityBoundaryExit(t, cmd, done, true)
+	if stderr.String() != "" {
+		t.Fatalf("checker stderr = %q, want empty", stderr.String())
+	}
+	requireEmptyDir(t, tmpDir)
+	catLog, err := os.ReadFile(catLogPath)
+	if err != nil {
+		t.Fatalf("read cat log: %v", err)
+	}
+	if !strings.Contains(string(catLog), workingFolder+"/") {
+		t.Fatalf("the summary was not printed from the private working folder %s: %s", workingFolder, catLog)
+	}
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryWorkingFolderRemovedOnSignal(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		signal syscall.Signal
+	}{
+		{name: "Ctrl-C", signal: syscall.SIGINT},
+		{name: "SIGTERM", signal: syscall.SIGTERM},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := newRuntimeSecurityBoundaryFakeHost(t)
+			dataDir := newRuntimeSecurityBoundaryFakeData(t)
+			_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+			base := remoteAlphaOutputDirTempDir(t)
+			tmpDir := filepath.Join(base, "tmp")
+			if err := os.Mkdir(tmpDir, 0o700); err != nil {
+				t.Fatalf("mkdir tmp: %v", err)
+			}
+			summaryParent := filepath.Join(base, "out")
+			if err := os.Mkdir(summaryParent, 0o755); err != nil {
+				t.Fatalf("mkdir output folder: %v", err)
+			}
+			summaryPath := filepath.Join(summaryParent, "summary.json")
+			readyPath := filepath.Join(base, "ready")
+			installRuntimeSecurityBoundaryStandInUname(t, host, runtimeSecurityBoundaryBlockingUname)
+			env := runtimeSecurityBoundaryFakeHostEnvironment(
+				t,
+				host.binDir,
+				dataDir,
+				"TMPDIR="+tmpDir,
+				"STANDIN_READY="+readyPath,
+			)
+			runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+			cmd, done, _, _ := startRuntimeSecurityBoundaryScript(t, env, runArgs...)
+			waitRuntimeSecurityBoundaryMarker(t, readyPath, done)
+			if err := syscall.Kill(-cmd.Process.Pid, tc.signal); err != nil {
+				t.Fatalf("signal checker group: %v", err)
+			}
+			waitRuntimeSecurityBoundaryExit(t, cmd, done, true)
+			requireEmptyDir(t, tmpDir)
+			if _, err := os.Lstat(summaryPath); !os.IsNotExist(err) {
+				t.Fatalf("signal left a summary at %s: %v", summaryPath, err)
+			}
+			requireRuntimeSecurityBoundaryEntries(t, summaryParent)
+		})
+	}
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundarySummaryPathRefusedBeforeWork(t *testing.T) {
+	t.Parallel()
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	run := func(t *testing.T, summaryPath string) (string, string, int) {
+		t.Helper()
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		calledLog := filepath.Join(base, "called.log")
+		runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir, "STANDIN_CALLED_LOG=" + calledLog},
+			runArgs...,
+		)
+		logData, err := os.ReadFile(calledLog)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read stand-in calls: %v", err)
+		}
+		if strings.Contains(string(logData), "uname") || strings.Contains(string(logData), "systemctl") {
+			t.Fatalf("checker started its work before refusing %s: %s", summaryPath, logData)
+		}
+		requireEmptyDir(t, tmpDir)
+		return stdout, stderr, code
+	}
+	t.Run("path in a group-writable folder", func(t *testing.T) {
+		t.Parallel()
+		base := remoteAlphaOutputDirTempDir(t)
+		parent := filepath.Join(base, "group-writable")
+		if err := os.Mkdir(parent, 0o700); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		if err := os.Chmod(parent, 0o770); err != nil {
+			t.Fatalf("chmod parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.WriteFile(summaryPath, []byte("older summary\n"), 0o600); err != nil {
+			t.Fatalf("write old summary: %v", err)
+		}
+		stdout, stderr, code := run(t, summaryPath)
+		if code != 1 {
+			t.Fatalf("refusal code=%d stderr=%q, want exit 1", code, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"remote alpha output folder: ",
+			parent,
+			"can be written by its group or others",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, "older summary\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+	})
+	t.Run("path names a folder", func(t *testing.T) {
+		t.Parallel()
+		base := remoteAlphaOutputDirTempDir(t)
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.Mkdir(summaryPath, 0o755); err != nil {
+			t.Fatalf("mkdir summary folder: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(summaryPath, "keep"), []byte("keep\n"), 0o600); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+		stdout, stderr, code := run(t, summaryPath)
+		if code != 1 {
+			t.Fatalf("refusal code=%d stderr=%q, want exit 1", code, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"remote alpha summary path: ",
+			summaryPath,
+			"is a directory",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, filepath.Join(summaryPath, "keep"), "keep\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, summaryPath, "keep")
+	})
+	t.Run("path is a link to a file", func(t *testing.T) {
+		t.Parallel()
+		base := remoteAlphaOutputDirTempDir(t)
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		victim := filepath.Join(base, "victim.json")
+		if err := os.WriteFile(victim, []byte("victim\n"), 0o600); err != nil {
+			t.Fatalf("write victim: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.Symlink(victim, summaryPath); err != nil {
+			t.Fatalf("symlink summary path: %v", err)
+		}
+		stdout, stderr, code := run(t, summaryPath)
+		if code != 1 {
+			t.Fatalf("refusal code=%d stderr=%q, want exit 1", code, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"remote alpha summary path: ",
+			summaryPath,
+			"is a symbolic link",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, victim, "victim\n", 0o600)
+		target, err := os.Readlink(summaryPath)
+		if err != nil || target != victim {
+			t.Fatalf("summary link target = %q err=%v, want %q", target, err, victim)
+		}
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+	})
+	t.Run("path is a link to a folder", func(t *testing.T) {
+		t.Parallel()
+		base := remoteAlphaOutputDirTempDir(t)
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		victim := filepath.Join(base, "victim-dir")
+		if err := os.Mkdir(victim, 0o755); err != nil {
+			t.Fatalf("mkdir victim: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(victim, "keep"), []byte("keep\n"), 0o600); err != nil {
+			t.Fatalf("write sentinel: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.Symlink(victim, summaryPath); err != nil {
+			t.Fatalf("symlink summary path: %v", err)
+		}
+		stdout, stderr, code := run(t, summaryPath)
+		if code != 1 {
+			t.Fatalf("refusal code=%d stderr=%q, want exit 1", code, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"remote alpha summary path: ",
+			summaryPath,
+			"is a symbolic link",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, filepath.Join(victim, "keep"), "keep\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, victim, "keep")
+		target, err := os.Readlink(summaryPath)
+		if err != nil || target != victim {
+			t.Fatalf("summary link target = %q err=%v, want %q", target, err, victim)
+		}
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+	})
+	t.Run("path names a FIFO", func(t *testing.T) {
+		t.Parallel()
+		base := remoteAlphaOutputDirTempDir(t)
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := syscall.Mkfifo(summaryPath, 0o600); err != nil {
+			t.Fatalf("mkfifo summary path: %v", err)
+		}
+		stdout, stderr, code := run(t, summaryPath)
+		if code != 1 {
+			t.Fatalf("refusal code=%d stderr=%q, want exit 1", code, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"remote alpha summary path: ",
+			summaryPath,
+			"is not a regular file",
+		)
+		info, err := os.Lstat(summaryPath)
+		if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+			t.Fatalf("summary FIFO changed: info=%v err=%v", info, err)
+		}
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+	})
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundarySummaryPathRefusedBeforeWrite(t *testing.T) {
+	t.Parallel()
+	t.Run("path becomes a link to a file", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		victim := filepath.Join(base, "victim.json")
+		if err := os.WriteFile(victim, []byte("victim\n"), 0o600); err != nil {
+			t.Fatalf("write victim: %v", err)
+		}
+		fifoPath := filepath.Join(base, "wait.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		readyPath := filepath.Join(base, "ready")
+		installRuntimeSecurityBoundaryStandInUname(t, host, runtimeSecurityBoundaryWaitingUname)
+		env := runtimeSecurityBoundaryFakeHostEnvironment(
+			t,
+			host.binDir,
+			dataDir,
+			"TMPDIR="+tmpDir,
+			"STANDIN_READY="+readyPath,
+			"STANDIN_FIFO="+fifoPath,
+		)
+		runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+		cmd, done, stdout, stderr := startRuntimeSecurityBoundaryScript(t, env, runArgs...)
+		waitRuntimeSecurityBoundaryMarker(t, readyPath, done)
+		if err := os.Symlink(victim, summaryPath); err != nil {
+			t.Fatalf("symlink summary path: %v", err)
+		}
+		releaseRuntimeSecurityBoundaryFIFO(t, fifoPath)
+		waitRuntimeSecurityBoundaryExit(t, cmd, done, true)
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout.String(),
+			stderr.String(),
+			"remote alpha summary path: ",
+			summaryPath,
+			"is a symbolic link",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, victim, "victim\n", 0o600)
+		target, err := os.Readlink(summaryPath)
+		if err != nil || target != victim {
+			t.Fatalf("summary link target = %q err=%v, want %q", target, err, victim)
+		}
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("folder becomes group-writable", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		if err := os.Chmod(parent, 0o755); err != nil {
+			t.Fatalf("chmod parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.WriteFile(summaryPath, []byte("older summary\n"), 0o600); err != nil {
+			t.Fatalf("write old summary: %v", err)
+		}
+		fifoPath := filepath.Join(base, "wait.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		readyPath := filepath.Join(base, "ready")
+		installRuntimeSecurityBoundaryStandInUname(t, host, runtimeSecurityBoundaryWaitingUname)
+		env := runtimeSecurityBoundaryFakeHostEnvironment(
+			t,
+			host.binDir,
+			dataDir,
+			"TMPDIR="+tmpDir,
+			"STANDIN_READY="+readyPath,
+			"STANDIN_FIFO="+fifoPath,
+		)
+		runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+		cmd, done, stdout, stderr := startRuntimeSecurityBoundaryScript(t, env, runArgs...)
+		waitRuntimeSecurityBoundaryMarker(t, readyPath, done)
+		if err := os.Chmod(parent, 0o770); err != nil {
+			t.Fatalf("chmod parent group-writable: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(parent, 0o755); err != nil {
+				t.Errorf("restore parent mode: %v", err)
+			}
+		})
+		releaseRuntimeSecurityBoundaryFIFO(t, fifoPath)
+		waitRuntimeSecurityBoundaryExit(t, cmd, done, true)
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout.String(),
+			stderr.String(),
+			"remote alpha output folder: ",
+			parent,
+			"can be written by its group or others",
+		)
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, "older summary\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+		requireEmptyDir(t, tmpDir)
+	})
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundarySummaryReplacement(t *testing.T) {
+	t.Parallel()
+	t.Run("older summary is replaced whole with blockers", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.WriteFile(summaryPath, []byte("older summary with other content\n"), 0o600); err != nil {
+			t.Fatalf("write old summary: %v", err)
+		}
+		runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir},
+			runArgs...,
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("replacement code=%d stderr=%q, want exit 1 and empty stderr", code, stderr)
+		}
+		parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, stdout, 0o644)
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("older summary is untouched when secret refusal fails", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		secret := "sk-abcdefghijklmnopqrstuvwx"
+		writeJSONFile(t, configPath, map[string]any{
+			"execution": map[string]any{
+				"runtime_support_binary":         secret,
+				"spire_workload_api_socket_path": host.spireSocket,
+			},
+		})
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.WriteFile(summaryPath, []byte("older summary with other content\n"), 0o600); err != nil {
+			t.Fatalf("write old summary: %v", err)
+		}
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir},
+			"--config-path", configPath,
+			"--workload-zone-config-path", workloadPath,
+			"--summary-path", summaryPath,
+		)
+		if code != 1 {
+			t.Fatalf("secret refusal code=%d stdout=%q stderr=%q, want exit 1", code, stdout, stderr)
+		}
+		requireRuntimeSecurityBoundaryRefusalLine(
+			t,
+			stdout,
+			stderr,
+			"summary contains secret-like material",
+		)
+		if strings.Contains(stdout+stderr, secret) {
+			t.Fatalf("secret refusal output leaked the secret: stdout=%q stderr=%q", stdout, stderr)
+		}
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, "older summary with other content\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+		requireEmptyDir(t, tmpDir)
+	})
+	t.Run("failed write leaves older summary untouched and no staging file", func(t *testing.T) {
+		t.Parallel()
+		host := newRuntimeSecurityBoundaryFakeHost(t)
+		dataDir := newRuntimeSecurityBoundaryFakeData(t)
+		_, _, args := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+		base := remoteAlphaOutputDirTempDir(t)
+		tmpDir := filepath.Join(base, "tmp")
+		if err := os.Mkdir(tmpDir, 0o700); err != nil {
+			t.Fatalf("mkdir tmp: %v", err)
+		}
+		parent := filepath.Join(base, "out")
+		if err := os.Mkdir(parent, 0o755); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		summaryPath := filepath.Join(parent, "summary.json")
+		if err := os.WriteFile(summaryPath, []byte("older summary with other content\n"), 0o600); err != nil {
+			t.Fatalf("write old summary: %v", err)
+		}
+		mvLogPath := filepath.Join(base, "mv.log")
+		mvScript := fmt.Sprintf(
+			"#!/bin/sh\n[ \"$1\" != \"-f\" ] || shift\nprintf '%%s|%%s\\n' \"$1\" \"$2\" > %q\nprintf 'mv failed\\n' >&2\nexit 1\n",
+			mvLogPath,
+		)
+		writeExecutable(t, host.binDir, "mv", mvScript)
+		runArgs := append(append([]string{}, args...), "--summary-path", summaryPath)
+		stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostStreams(
+			t,
+			host.binDir,
+			dataDir,
+			[]string{"TMPDIR=" + tmpDir},
+			runArgs...,
+		)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "mv failed") {
+			t.Fatalf("failed write code=%d stdout=%q stderr=%q, want exit 1 and mv failure", code, stdout, stderr)
+		}
+		mvLog, err := os.ReadFile(mvLogPath)
+		if err != nil {
+			t.Fatalf("read mv log: %v", err)
+		}
+		fields := strings.Split(strings.TrimSpace(string(mvLog)), "|")
+		if len(fields) != 2 || filepath.Dir(fields[0]) != parent || fields[1] != summaryPath {
+			t.Fatalf("install moved arguments %q, want a staged file in %s moved onto %s", fields, parent, summaryPath)
+		}
+		requireRuntimeSecurityBoundaryRegularFile(t, summaryPath, "older summary with other content\n", 0o600)
+		requireRuntimeSecurityBoundaryEntries(t, parent, "summary.json")
+		requireEmptyDir(t, tmpDir)
+	})
 }

@@ -141,8 +141,8 @@ esac
 exit 97
 `,
 				"python3": `#!/bin/sh
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$LAUNCHER_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
-  printf 'root-check %s\n' "$3" >> "$LAUNCHER_EVENTS"
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$LAUNCHER_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
+  printf 'root-check %s\n' "$5" >> "$LAUNCHER_EVENTS"
   exit 0
 fi
 if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$LAUNCHER_REPO/scripts/internal/service_paths_host_check.py" ]; then

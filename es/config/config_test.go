@@ -1282,10 +1282,8 @@ func TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows(t *testing.
 	}
 }
 
-func TestConfigValidateRefusesTimeoutsAboveMaxTimeoutSeconds(t *testing.T) {
-	if MaxTimeoutSeconds != 3600 {
-		t.Fatalf("MaxTimeoutSeconds = %d; one hour is 3600", MaxTimeoutSeconds)
-	}
+func TestConfigValidateRefusesTimeoutsAboveOneHour(t *testing.T) {
+	const oneHour = 3600
 	fields := []struct {
 		name string
 		set  func(*Config, int)
@@ -1302,21 +1300,21 @@ func TestConfigValidateRefusesTimeoutsAboveMaxTimeoutSeconds(t *testing.T) {
 			if cfg.SubmitConfigured() {
 				t.Fatal("control: the base configuration must not submit")
 			}
-			field.set(&cfg, MaxTimeoutSeconds)
+			field.set(&cfg, oneHour)
 			if err := cfg.Validate(); err != nil {
-				t.Fatalf("%s = %d refused: %v", field.name, MaxTimeoutSeconds, err)
+				t.Fatalf("%s = %d refused: %v", field.name, oneHour, err)
 			}
 			raw, err := json.Marshal(cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := Load(writeTempConfig(t, string(raw))); err != nil {
-				t.Fatalf("Load with %s = %d refused: %v", field.name, MaxTimeoutSeconds, err)
+				t.Fatalf("Load with %s = %d refused: %v", field.name, oneHour, err)
 			}
-			for _, seconds := range []int{MaxTimeoutSeconds + 1, 9300000000} {
+			for _, seconds := range []int{oneHour + 1, 9300000000} {
 				cfg := validTestConfig()
 				field.set(&cfg, seconds)
-				want := fmt.Sprintf("%s is %d, above the limit of %d: lower it", field.name, seconds, MaxTimeoutSeconds)
+				want := fmt.Sprintf("%s is %d, above the limit of %d: lower it", field.name, seconds, oneHour)
 				if err := cfg.Validate(); err == nil || err.Error() != want {
 					t.Fatalf("%s = %d: got %v, want %q", field.name, seconds, err, want)
 				}

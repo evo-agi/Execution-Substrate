@@ -464,7 +464,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			signed.Seal.Signature == "" || signed.Seal.ContentDigest == "" ||
 			!bytes.Equal(fullRecord, []byte(f.expectedEvidence)) || bytes.Equal(fullRecord, claimsOnly) ||
 			signed.Seal.ContentDigest != "sha256:"+hex.EncodeToString(claimsDigest[:]) ||
-			!ed25519.Verify(verifier.PublicKey, claimsOnly, signature) ||
+			!ed25519.Verify(verifier.PublicKey, statementAbout("artifact-evidence", claimsOnly), signature) ||
 			evidence.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
 			t.Fatal("synthetic full Claims and Seal record is not validly signed")
 		}
@@ -524,7 +524,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 				copy(ref[:], mac.Sum(nil))
 				return ref
 			}
-			identity := func(buf []byte, name string) []byte {
+			metadata := func(buf []byte, name string) []byte {
 				t.Helper()
 				var st unix.Stat_t
 				if err := unix.Lstat(name, &st); err != nil {
@@ -535,12 +535,9 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 					tag = 1
 				}
 				buf = append(buf, tag)
-				buf = binary.BigEndian.AppendUint64(buf, uint64(st.Dev))
-				buf = binary.BigEndian.AppendUint64(buf, st.Ino)
 				buf = binary.BigEndian.AppendUint32(buf, st.Uid)
 				buf = binary.BigEndian.AppendUint32(buf, st.Gid)
-				buf = binary.BigEndian.AppendUint32(buf, uint32(st.Mode)&0o7777)
-				return binary.BigEndian.AppendUint64(buf, uint64(st.Nlink))
+				return binary.BigEndian.AppendUint32(buf, uint32(st.Mode)&0o7777)
 			}
 			seen := false
 			var artifactEvidence []byte
@@ -596,14 +593,13 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 				}); err != nil || (len(children) != 6 && len(children) != 8) {
 					t.Fatalf("stage vector layout %v %v", children, err)
 				}
-				stage := append(append([]byte("ESOHSTG1"), prefix...), wantI[:]...)
+				stage := append(append([]byte("ESOHSTG2"), prefix...), wantI[:]...)
 				stage = append(stage, wantP[:]...)
-				stage = identity(stage, f.domain.stage.path)
-				stage = identity(stage, stageRoot)
+				stage = metadata(stage, stageRoot)
 				stage = binary.BigEndian.AppendUint16(stage, uint16(len(children)))
 				for _, child := range children {
 					path := filepath.Join(stageRoot, child)
-					stage = identity(frame(stage, child), path)
+					stage = metadata(frame(stage, child), path)
 					info, err := os.Lstat(path)
 					if err != nil {
 						t.Fatal(err)
@@ -635,7 +631,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 					t.Fatal("independent L/P/I/S/D/C preimages disagree with captured sender")
 				}
 				if checkMutants {
-					modeAt := 8 + len(prefix) + 64 + 25
+					modeAt := 8 + len(prefix) + 64 + 9
 					changed := bytes.Clone(stage)
 					changed[modeAt+3] ^= 0o20
 					if sha256.Sum256(changed) == b.stamp {
