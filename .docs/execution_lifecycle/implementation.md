@@ -854,13 +854,16 @@ Staging custody and retention visible in code:
   `callerauth.UntilMoreData`, when the caller sends more on the connection. Go's
   HTTP server ends the context for the first only, and no longer once a byte
   has arrived after the request.
-- Mount staging asks the request context before each entry, and the handoff
-  revalidation before each step into or out of a directory. Once the context
-  has ended, Submit returns `requestEndedSubmissionError` without a further
-  file, trust read or Nomad request. The keyed path's stage measurement runs
-  the revalidation to its end instead: a keyed stage has no mounts, so it is
-  small, and the keyed handoff decides itself what an ended request means for
-  its claim.
+- Submit asks the request context before it resolves the run, after that, and
+  after the check of Nomad's access control. Mount staging asks it before each
+  entry, and the handoff revalidation before each step into or out of a
+  directory. Once the context has ended, Submit returns
+  `requestEndedSubmissionError` without a further file, trust read or Nomad
+  request. When the time limit ended it and the step answered with a refusal,
+  that refusal stays the answer, the same as whenever that step fails. The
+  keyed path's stage measurement runs the revalidation to its end instead: a
+  keyed stage has no mounts, so it is small, and the keyed handoff decides
+  itself what an ended request means for its claim.
 - Every post-claim return retains the visible run root. Failed or partial
   materialization, ambiguous or successful registration, all lifecycle states,
   and all retained-result outcomes have the same retention consequence.
