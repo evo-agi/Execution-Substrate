@@ -17,10 +17,9 @@ the current producer declaration has no reliable-submit producer sub-contract.
 Current source now includes the first pure, admission-local internal model plus
 the private durable-record codec, backend-neutral claim-store port, durable
 semantic service, shared conformance tests, and modernc SQLite store source for
-that target under `es/admission/internal/reliablesubmit`. The claim-store port
-covers claim establish/load/CAS, fresh load, progress writes, replay-key use,
-operational admission, operational writer turns, operational expiry and
-replay-object allocation; SQLite remains its only implementation. Current source also
+that target under `es/admission/internal/reliablesubmit`. Its claim-store port
+operations are listed under `Current keyed-recovery absence` in section 7;
+SQLite remains its only implementation. Current source also
 includes private admission-local contract-adapter foundation helpers for the
 reliable request-family vocabulary, submit-key validation, caller/key
 safe-reference derivation, composite `ClaimID` construction through the
@@ -482,10 +481,31 @@ Where ES stops and Nomad takes over:
   local phase, opaque `RunRef`, disclosure, progression, replay, conflict,
   privacy, and effective-plan completeness invariants. The same package now
   contains private durable-record, backend-neutral port, durable-service, shared
-  conformance-test, and SQLite-store source. The port covers claim
-  establish/load/CAS, fresh load, progress writes, replay-key use, operational
-  admission, operational writer turns, operational expiry and replay-object
-  allocation; SQLite remains its only implementation.
+  conformance-test, and SQLite-store source.
+- The `claimStore` port has these operations; SQLite remains its only
+  implementation:
+  - `establishClaim`: atomically establishes a claim or loads the existing one.
+  - `loadClaim`: reads a claim from one consistent observation.
+  - `compareAndSwapClaim`: applies a next record against an expected revision.
+  - `loadClaimFresh`: reads a claim through an independent fresh observation.
+  - `close`: releases the store's backend resources.
+  - `checkFixtureBudget`: checks the fixture files against the storage budget and file rules.
+  - `injectClaimCommitFaultForTesting`: installs the finite test-only claim commit fault.
+  - `checkOriginalReplayKeys`: verifies both original replay keys and their state.
+  - `reserveReplaySealUse`: reserves one bounded seal use and returns a one-use permit.
+  - `reserveReplaySealUseWithScope`: reserves a seal use in one writer transaction with scope.
+  - `consumeReplaySealPermit`: burns a permit before checking the original keys.
+  - `transitionReplayKeyState`: moves a registered replay key to retired or revoked.
+  - `establishProgressRow`: commits a new progress claim under the capacity limit.
+  - `compareAndSwapProgress`: compares and swaps a progress claim with key checks.
+  - `beforeProgressCompareAndSwap`: runs the test-only observer before a progress compare-and-swap.
+  - `operationalAdmissionHint`: reads the enabled admission token as a hint.
+  - `writeOperationalAdmission`: runs an admission write turn in one transaction.
+  - `runOperationalTurn`: runs one operational writer turn.
+  - `operationalExpiryKeysUsable`: reports whether the retained keys remain usable.
+  - `operationalExpiryUnverifiable`: counts active claims written before the cutoff that the filter does not admit.
+  - `operationalExpiryCandidates`: reads one page of active claims written before the cutoff that the filter admits.
+  - `runReplayObjectAllocation`: runs one allocation callback in a transaction that rolls back.
 - That package is not wired to current `Submit` and is not lifecycle truth.
   It does not implement the producer sub-contract, reliable request DTO,
   staging, Nomad reconciliation, recovery lookup, public error vocabulary,
