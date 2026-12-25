@@ -211,7 +211,7 @@ func TestAgentRuntimeProfileIsDocumentedOnThePagesItChanges(t *testing.T) {
 			"- **2026-12-23:** the agent runtime profile, `agent/v1`: `submit-ready` also requires its image when it is enabled, and \"What do the failures mean?\" files `403 resource_limit_exceeded` under invalid input, `409 logs_too_large`, `409 logs_incomplete` and `409 result_too_large` under the execution outcome, and says that no grant gives such a run the network yet. The helpers' categories and next steps match. No step's commands changed; the image check is tested (`TestRuntimeProfileImageReadinessCoversTheAgentProfile`), not run end to end.",
 		}},
 		{"PLANS.md", []string{
-			"- ES supports an opt-in agent runtime profile, `agent/v1`, with the owner's limits and without an identity (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault.",
+			"- ES has an opt-in agent profile, `agent/v1`, with the owner's limits and no identity (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
 		}},
 	} {
 		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.text...)
