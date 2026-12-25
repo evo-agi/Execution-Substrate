@@ -327,6 +327,8 @@ func TestRemoteAlphaServiceInstallSectionAsksForTargets(t *testing.T) {
 		{name: "a byte order mark and blanks before the section", text: "\ufeff \t[Install]\nAlias=d.service\n", line: "Alias=d.service"},
 		{name: "a section line that an empty line goes on", text: "[Install] \\\n\nAlias=d.service\n", line: "Alias=d.service"},
 		{name: "a section line that goes on from an empty one", text: "\\\n[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "the section twice in a row", text: "[Install]\n[Install]\nAlias=d.service\n", line: "Alias=d.service"},
+		{name: "a second section line that another section goes on", text: "[Install]\n \ufeff[Install] \\\n[Service]\nAlias=d.service\n", line: "\ufeff[Install] \\"},
 		{name: "what systemd does not take as another section", text: "[Install]\n\v[Service]\nAlias=d.service\n", line: "\v[Service]"},
 		{name: "a section with more behind it", text: "[Install]\n[Service] d\nAlias=d.service\n", line: "[Service] d"},
 		{name: "a section without its end", text: "[Install]\n[Service\nAlias=d.service\n", line: "[Service"},
