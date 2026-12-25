@@ -10165,12 +10165,14 @@ to. It then
 
 1. downloads the archive, checks it, and lets the new Nomad validate
    `/etc/nomad.d`;
-2. stops ES, and refuses if ES was not ready just before, or ran at the start
-   and is down now, because step 4 would then say nothing. If the note of an
-   earlier run that did not end says that ES was ready then, it goes on, and
-   step 4 waits for ES. It also refuses if Nomad ended or its program was
-   replaced since the start. It stops Nomad and copies the program, the unit,
-   `nomad.hcl` and Nomad's `server` and `client` state to
+2. just before it stops ES, asks ES itself whether it is ready, whatever the
+   note of an earlier run that did not end says, and refuses with ES's own
+   problem if it is not, because step 4 would then say nothing. A note that
+   says ES was ready or running does not change that answer. A host whose ES
+   is stopped and has no such note goes on without ES. It also refuses if
+   Nomad ended or its program was replaced since the start. It then stops ES
+   and Nomad, and copies the program, the unit, `nomad.hcl` and Nomad's
+   `server` and `client` state to
    `/var/backups/execution-substrate-nomad-upgrade/<time>-<from>-to-<to>`, which
    only root can open, because it holds Nomad's tokens. Once the whole copy is
    on the disk, the upgrade writes the manifest, which has the SHA-256 of each

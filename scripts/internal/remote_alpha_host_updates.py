@@ -1096,10 +1096,14 @@ def cmd_upgrade_nomad(_args):
             raise Refusal(f"the pinned archive holds Nomad {dotted(fetched)}")
         say(run(f"{backup}/new/nomad", "config", "validate", NOMAD_CONFIG_DIR).stdout.strip())
         say(f"moving Nomad {was} to {to}; backup in {backup}")
+        # The download took a while. ES itself must still say it is ready,
+        # whatever the note of an earlier run says.
+        asks_es = not stopped("es") or es_ran
+        if not asks_es and (earlier := unfinished_work()):
+            asks_es = bool(earlier["es"])
+        if asks_es and (problem := es_problem()):
+            raise Refusal(problem)
         es = stop_es("upgrade-nomad")
-        # The download took a while. What the first look found must still be so.
-        if es == "running" or es_ran and not es:
-            raise Refusal(f"ES was {'not ready' if es else 'down'} just before the upgrade, so it could not say whether the new Nomad works")
         prove_nomad(now)
         stop("nomad")
         # Nothing changes any more, so what is copied is what was looked at.

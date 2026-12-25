@@ -805,14 +805,19 @@ func TestHostUpdatesUpgradeRefusesBeforeItChangesAnything(t *testing.T) {
 		}, "nomad did not stop", []string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl stop nomad", "systemctl start nomad", "systemctl start es"}},
 		{"ES is no longer ready after the download", func(h *updatesHost) {
 			h.write("/fake/on/curl", "#!/bin/bash\necho '{\"status\": \"healthy\", \"ready\": false}' >'"+h.path("/fake/health")+"'\n", 0o755)
-		}, "ES was not ready just before the upgrade, so it could not say whether the new Nomad works\nhost updates: this run stopped es: it runs again, but ES is not ready: ",
-			[]string{"nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop es", "systemctl start es"}},
+		}, "ES is not ready: {\"status\": \"healthy\", \"ready\": false} 200\n",
+			[]string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
 		{"ES is stopped during the download", func(h *updatesHost) {
 			h.write("/fake/on/curl", "#!/bin/bash\necho inactive >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
-		}, "ES was down just before the upgrade, so it could not say whether the new Nomad works\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
+		}, "ES is not ready: connection refused\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
 		{"ES ends during the download", func(h *updatesHost) {
 			h.write("/fake/on/curl", "#!/bin/bash\necho failed >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
-		}, "ES was down just before the upgrade, so it could not say whether the new Nomad works\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
+		}, "ES is not ready: connection refused\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
+		{"ES was not ready before and is not ready now", func(h *updatesHost) {
+			h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+			h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644)
+			h.write("/fake/on/curl", "#!/bin/bash\necho active >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+		}, "ES is not ready: {\"status\": \"healthy\", \"ready\": false} 200\n", []string{"nomad_acl placement", "nomad_acl check", nomadArchive}},
 		// What this run did not stop it does not start.
 		{"Nomad ends during the download", func(h *updatesHost) {
 			h.write("/fake/on/curl", "#!/bin/bash\necho failed >'"+h.path("/fake/units/nomad.service/ActiveState")+"'\necho 0 >'"+h.path("/fake/units/nomad.service/MainPID")+"'\n", 0o755)
@@ -2240,24 +2245,54 @@ func TestHostUpdatesWindowKnowsHowESRan(t *testing.T) {
 	}
 }
 
-// An upgrade that finds ES down also knows from the note that it was ready, so
-// ES must be ready again.
+// The note of an earlier run does not make ES ready: the upgrade asks ES itself
+// before it stops it.
 func TestHostUpdatesUpgradeKnowsHowESRan(t *testing.T) {
+	t.Parallel()
+	h := newUpdatesHost(t)
+	note := `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": []}`
+	h.write(unfinishedNote, note, 0o600)
+	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+	h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644)
+	output, code, _ := h.runBriefly("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: ES is not ready: connection refused\n")
+	if h.read(unfinishedNote) != note {
+		t.Fatalf("the note is %s", h.read(unfinishedNote))
+	}
+
+	// An ES that was not ready before proves nothing.
+	h = newUpdatesHost(t)
+	note = `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "running", "running": []}`
+	h.write(unfinishedNote, note, 0o600)
+	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+	output, code, _ = h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: ES is not ready: connection refused\n")
+	if h.read(unfinishedNote) != note {
+		t.Fatalf("the note is %s", h.read(unfinishedNote))
+	}
+
+	// A note that says ES was down leaves an ES that stays down out of the
+	// upgrade.
+	h = newUpdatesHost(t)
+	h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "", "running": []}`, 0o600)
+	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
+	output, code, log := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 0, "Nomad 2.1.1 runs")
+	h.wantLog(log, "nomad_acl placement", "nomad_acl check", nomadArchive, "systemctl stop nomad", "systemctl daemon-reload",
+		"systemctl reenable nomad", "systemctl start nomad", "nomad_acl placement", "nomad_acl check")
+}
+
+// ES may be down for a moment and answer ready again just before it is
+// stopped: then the upgrade goes on.
+func TestHostUpdatesUpgradeAsksESAgainBeforeItStopsIt(t *testing.T) {
 	t.Parallel()
 	h := newUpdatesHost(t)
 	h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "ready", "running": []}`, 0o600)
 	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
-	h.write("/fake/health", `{"status": "healthy", "ready": false}`, 0o644)
-	output, code, _ := h.runBriefly("upgrade-nomad")
-	wantHostUpdates(t, output, code, 1, `the upgrade failed: ES is not ready: {"status": "healthy", "ready": false} 200 (after 1 s)`,
-		"failed: Nomad 2.1.1 did not pass, and Nomad 2.0.0 is back; ES is not ready: ")
-
-	// An ES that was not ready before proves nothing.
-	h = newUpdatesHost(t)
-	h.write(unfinishedNote, `{"command": "run-window", "since": "2026-12-27T04:00:00-05:00", "es": "running", "running": []}`, 0o600)
-	h.write("/fake/units/es.service/ActiveState", "inactive\n", 0o644)
-	output, code, _ = h.run("upgrade-nomad")
-	wantHostUpdates(t, output, code, 1, "refused, nothing was changed: ES was not ready just before the upgrade, so it could not say whether the new Nomad works\n")
+	h.write("/fake/on/curl", "#!/bin/bash\necho active >'"+h.path("/fake/units/es.service/ActiveState")+"'\n", 0o755)
+	output, code, log := h.run("upgrade-nomad")
+	wantHostUpdates(t, output, code, 0, "ES is ready", "Nomad 2.1.1 runs")
+	h.wantLog(log, updatesHostUpgrade...)
 }
 
 // Nomad denies everything just after its start. A window that has started it
