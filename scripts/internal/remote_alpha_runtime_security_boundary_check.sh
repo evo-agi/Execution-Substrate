@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# This check runs from a full checkout, so it loads the shared output folder
+# check instead of carrying a copy of it.
+remote_alpha_runtime_security_boundary_helper_path="${BASH_SOURCE[0]}"
+case "${remote_alpha_runtime_security_boundary_helper_path}" in
+  */*) remote_alpha_runtime_security_boundary_helper_dir="${remote_alpha_runtime_security_boundary_helper_path%/*}" ;;
+  *) remote_alpha_runtime_security_boundary_helper_dir="." ;;
+esac
+source "${remote_alpha_runtime_security_boundary_helper_dir}/remote_alpha_output_dir.sh"
+unset remote_alpha_runtime_security_boundary_helper_path remote_alpha_runtime_security_boundary_helper_dir
+
 remote_alpha_runtime_security_boundary_schema="execution-substrate.remote-alpha.runtime-security-boundary-check.v1"
 remote_alpha_runtime_security_boundary_default_config_path="/etc/execution-substrate/es.json"
 remote_alpha_runtime_security_boundary_default_workload_zone_config_path="/etc/execution-substrate/vault/workload-zone-vault-config.json"
@@ -113,64 +123,70 @@ for pattern in overclaim_patterns:
 PY
 }
 
-# Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
-# which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
-remote_alpha_prepare_output_dir() {
-  python3 -I - "$1" <<'REMOTE_ALPHA_OUTPUT_DIR_PY'
-import os
-import stat
-import sys
+remote_alpha_runtime_security_boundary_work_dir=""
+remote_alpha_runtime_security_boundary_stage_path=""
 
-if not sys.argv[1]:
-    sys.exit("remote alpha output folder: no folder given")
-if ".." in sys.argv[1].split("/"):
-    sys.exit(f"remote alpha output folder: {sys.argv[1]} has a '..' component; refusing to check a path that is not canonical")
-# The path is checked as given, never normalized: dropping "link/.." would
-# check another folder than the one a later write through the link reaches.
-parts = [part for part in os.path.join(os.getcwd(), sys.argv[1]).split("/") if part not in ("", ".")]
-trusted = {0, os.geteuid()}
-if os.environ.get("SUDO_UID", "").isdigit():
-    trusted.add(int(os.environ["SUDO_UID"]))
-# O_PATH reads a folder's owner and mode without read permission on it, so a
-# folder that root keeps private still passes and sudo can hand it over.
-flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-shown = "/"
-fd = os.open("/", flags)
-try:
-    for index in range(len(parts) + 1):
-        info = os.fstat(fd)
-        last = index == len(parts)
-        if info.st_uid not in trusted:
-            sys.exit(
-                f"remote alpha output folder: {shown} belongs to uid {info.st_uid}, not to root, "
-                "the user running this step or the user who ran sudo; refusing to write under it"
-            )
-        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and (
-            last or info.st_uid != 0 or not info.st_mode & stat.S_ISVTX
-        ):
-            sys.exit(f"remote alpha output folder: {shown} can be written by its group or others; refusing to write under it")
-        if last:
-            break
-        shown = "/" + "/".join(parts[: index + 1])
-        try:
-            next_fd = os.open(parts[index], flags, dir_fd=fd)
-        except FileNotFoundError:
-            try:
-                os.mkdir(parts[index], 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
-            next_fd = os.open(parts[index], flags, dir_fd=fd)
-        os.close(fd)
-        fd = next_fd
-except OSError as exc:
-    sys.exit(f"remote alpha output folder: {shown} is not a directory or is a symbolic link ({exc.strerror})")
-finally:
-    os.close(fd)
-REMOTE_ALPHA_OUTPUT_DIR_PY
+remote_alpha_runtime_security_boundary_cleanup() {
+  local stage_path="${remote_alpha_runtime_security_boundary_stage_path:-}"
+  local work_dir="${remote_alpha_runtime_security_boundary_work_dir:-}"
+
+  remote_alpha_runtime_security_boundary_stage_path=""
+  remote_alpha_runtime_security_boundary_work_dir=""
+  if [[ -n "${stage_path}" ]]; then
+    /bin/rm -f -- "${stage_path}" 2>/dev/null || true
+  fi
+  if [[ -n "${work_dir}" ]]; then
+    /bin/rm -rf -- "${work_dir}" 2>/dev/null || true
+  fi
+}
+
+remote_alpha_runtime_security_boundary_require_summary_path() {
+  local summary_path="${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}"
+
+  if [[ -L "${summary_path}" || ( "${summary_path}" != "/" && -L "${summary_path%/}" ) ]]; then
+    printf 'remote alpha summary path: %s is a symbolic link; refusing to write it\n' "${summary_path}" >&2
+    return 1
+  fi
+  if [[ -d "${summary_path}" ]]; then
+    printf 'remote alpha summary path: %s is a directory; refusing to write it\n' "${summary_path}" >&2
+    return 1
+  fi
+  if [[ -e "${summary_path}" && ! -f "${summary_path}" ]]; then
+    printf 'remote alpha summary path: %s is not a regular file; refusing to write it\n' "${summary_path}" >&2
+    return 1
+  fi
+  return 0
+}
+
+remote_alpha_runtime_security_boundary_install_summary() {
+  local source_path=$1
+  local summary_path=$2
+  local summary_dir=""
+  local stage_path=""
+
+  if ! summary_dir="$(dirname "${summary_path}")"; then
+    return 1
+  fi
+  if ! stage_path="$(mktemp "${summary_dir}/.remote-alpha-runtime-security-boundary.XXXXXX")"; then
+    return 1
+  fi
+  remote_alpha_runtime_security_boundary_stage_path="${stage_path}"
+  if ! cat "${source_path}" >"${stage_path}"; then
+    return 1
+  fi
+  if ! chmod 0644 "${stage_path}"; then
+    return 1
+  fi
+  if ! mv -f "${stage_path}" "${summary_path}"; then
+    return 1
+  fi
+  remote_alpha_runtime_security_boundary_stage_path=""
+  return 0
 }
 
 remote_alpha_runtime_security_boundary_main() {
-  local tmpdir summary_tmp_path
+  local tmp_dir=""
+  local summary_tmp_path=""
 
   remote_alpha_runtime_security_boundary_defaults
   remote_alpha_runtime_security_boundary_parse_args "$@" || return $?
@@ -180,20 +196,16 @@ remote_alpha_runtime_security_boundary_main() {
   remote_alpha_runtime_security_boundary_require_command python3 || return 1
   if [[ -n "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" ]]; then
     remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")" || return 1
-    # install would put the summary into a folder of that name.
-    if [[ -d "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" ]]; then
-      echo "--summary-path ${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH} is a folder; give the name of a file" >&2
-      return 1
-    fi
+    remote_alpha_runtime_security_boundary_require_summary_path || return 1
   fi
 
-  # The summary is made in a new folder that only this user can open, and it
-  # leaves that folder only once it has passed the check for secrets.
-  tmpdir="$(mktemp -d)" || return 1
-  # The trap runs after this function has returned and its locals are gone,
-  # so its text holds the folder's name.
-  trap "rm -rf -- $(printf '%q' "${tmpdir}")" EXIT
-  summary_tmp_path="${tmpdir}/runtime-security-boundary-check.json"
+  if ! tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/remote-alpha-runtime-security-boundary.XXXXXX")"; then
+    return 1
+  fi
+  remote_alpha_runtime_security_boundary_work_dir="${tmp_dir}"
+  remote_alpha_runtime_security_boundary_stage_path=""
+  summary_tmp_path="${tmp_dir}/summary.json"
+  trap remote_alpha_runtime_security_boundary_cleanup EXIT
 
   python3 -I - \
     "${remote_alpha_runtime_security_boundary_schema}" \
@@ -1591,7 +1603,11 @@ PY
   remote_alpha_runtime_security_boundary_validate_summary_file "${summary_tmp_path}" || return 1
 
   if [[ -n "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" ]]; then
-    install -m 0644 "${summary_tmp_path}" "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" || return 1
+    remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")" || return 1
+    remote_alpha_runtime_security_boundary_require_summary_path || return 1
+    remote_alpha_runtime_security_boundary_install_summary \
+      "${summary_tmp_path}" \
+      "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}" || return 1
   fi
 
   cat "${summary_tmp_path}"
