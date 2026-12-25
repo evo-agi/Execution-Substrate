@@ -866,12 +866,14 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"at a target path of at most 1,024 bytes, in names of at most 255 bytes",
 			"All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
 			"- `internal/callerauth` owns caller authentication only, including the namespace issuer rule, and, because it alone reads ES's accepted connections, tells ES when a caller sends more before its request is answered.",
+			"A publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, before it reads the body; a write timeout of zero sets no limit, as in `net/http`. From then on AGS begins no further upload and no registration. If the time is over before the registration was sent, AGS answers `503` with code `artifact_registry_unavailable` and message `AGS ran out of time before the registration was sent, so the artifact is not registered: publish the same request again`; if it is over while AGS waits for the answer to the registration, AGS answers `503` with the same code and message `AGS ran out of time while it waited for the answer to the registration, so it does not know whether the artifact is registered: publish the same request again`. Publishing the same request again is safe in both cases: the first never registered the artifact, and the second either registered it or did not, and ARS answers the registration of the same discovery and descriptor records for an artifact digest as the same success, with the same digests. For the operator, AGS logs one `artifact_registry_failure` event as for every other failed registry request, whose `error` says that AGS's own time was over.",
 		}},
 		{path: ".docs/system_overview/boundaries.md", sentences: []string{
 			"It also tells ES when a caller sends more before its request is answered, because it alone reads the connections ES accepts.",
 		}},
 		{path: ".docs/system_overview/configuration.md", sentences: []string{
 			"- a Submit as a whole also ends at four fifths of `http.write_timeout_seconds` after its headers, its wait for Nomad included (`.docs/execution_lifecycle/contracts.md`, section 6), so a disk or a Nomad that needs longer needs a longer write timeout",
+			"- a publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, before it reads the body (`.docs/system_overview/contracts.md`, section 5), so an ARS that needs longer needs a longer write timeout; AGS then begins no further upload or registration and answers `503` `artifact_registry_unavailable`, and the same request can be published again",
 		}},
 	} {
 		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.sentences...)

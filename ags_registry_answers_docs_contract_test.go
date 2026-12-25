@@ -13,7 +13,7 @@ import (
 func TestAGSRegistryAnswersDocsContract(t *testing.T) {
 	agsSection := compactText(systemOverviewContractSection(t, "## 5. AGS Publication Contract", "## 6. ARS Storage And Discoverability Contract"))
 	assertContainsAll(t, "contracts.md section 5 AGS registry answers", agsSection,
-		"The `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable",
+		"When an upload or registration fails while AGS's own time remains, the `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable",
 		"It never carries ARS's answer body or the transport error",
 		"AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error",
 		"It never logs the answer itself",

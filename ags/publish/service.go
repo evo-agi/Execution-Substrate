@@ -38,6 +38,11 @@ const (
 	codeRequestTooLarge  = "request_too_large"
 	builderServiceName   = "artifact-governance"
 
+	publishOutOfTimeNotRegisteredMessage = "AGS ran out of time before the registration was sent, so the artifact is not registered: " +
+		"publish the same request again"
+	publishOutOfTimeUnknownMessage = "AGS ran out of time while it waited for the answer to the registration, so it does not know " +
+		"whether the artifact is registered: publish the same request again"
+
 	// maxRegistryAnswerBytes is the most AGS reads of any answer body from
 	// the artifact registry: its health answer and its refusals of an upload
 	// or a registration. ARS's answers are a few hundred bytes; a longer one
@@ -230,15 +235,28 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 	}
 
 	for _, upload := range uploads {
+		if ownTimeOver(ctx) {
+			return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false)
+		}
 		if err := s.arsClient.putBlob(ctx, upload.digest, upload.data); err != nil {
+			if ownTimeOverRequest(ctx, err) {
+				return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false)
+			}
 			return PublishResult{}, registryUnavailable(ctx, err)
 		}
 	}
 
+	registerOperation := "the registration of discovery record " + discoveryDigest
+	if ownTimeOver(ctx) {
+		return PublishResult{}, publishOutOfTime(ctx, registerOperation, false)
+	}
 	if err := s.arsClient.registerArtifact(ctx, arscontract.RegisterArtifactRequest{
 		DiscoveryDigest:  discoveryDigest,
 		DescriptorDigest: descriptorDigest,
 	}); err != nil {
+		if ownTimeOverRequest(ctx, err) {
+			return PublishResult{}, publishOutOfTime(ctx, registerOperation, true)
+		}
 		return PublishResult{}, registrationError(ctx, artifactDigest, err)
 	}
 
@@ -329,15 +347,7 @@ func registrationError(ctx context.Context, artifactDigest string, err error) *E
 // answer, or the transport error. It never logs the answer itself, as
 // .docs/system_overview/observability.md requires of response bodies.
 func registryUnavailable(ctx context.Context, err error) *Error {
-	event := registryFailureEvent{
-		Event:      "artifact_registry_failure",
-		Service:    builderServiceName,
-		Dependency: "artifact-registry",
-	}
-	if trace, ok := observability.TraceContextFromContext(ctx); ok {
-		event.TraceID = trace.TraceID
-		event.RequestID = trace.RequestID
-	}
+	event := newRegistryFailureEvent(ctx)
 	message := "AGS could not send its request to the artifact registry; publish again once the artifact registry is reachable"
 	var refused *registryStatusError
 	var unanswered *registryRequestError
@@ -362,10 +372,57 @@ func registryUnavailable(ctx context.Context, err error) *Error {
 	default:
 		event.Error = cutLogField(err.Error())
 	}
-	if line, marshalErr := json.Marshal(event); marshalErr == nil {
+	logRegistryFailure(event)
+	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
+}
+
+// publishOutOfTime is the publish error for an artifact registry request that
+// ended because AGS's own publish time was over. registrationSent separates
+// a publish whose registration was not sent, and so is not registered, from
+// one whose registration AGS sent and whose outcome it no longer knows.
+func publishOutOfTime(ctx context.Context, operation string, registrationSent bool) *Error {
+	message := publishOutOfTimeNotRegisteredMessage
+	logged := "AGS ran out of time before the registration was sent, so the artifact is not registered"
+	if registrationSent {
+		message = publishOutOfTimeUnknownMessage
+		logged = "AGS ran out of time while it waited for the answer to the registration"
+	}
+	event := newRegistryFailureEvent(ctx)
+	event.Operation = operation
+	event.Error = cutLogField(logged)
+	logRegistryFailure(event)
+	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
+}
+
+// ownTimeOver reports whether ctx ended because its own time limit passed.
+func ownTimeOver(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// ownTimeOverRequest reports whether err is a registry request that got no
+// answer because ctx's own time limit passed.
+func ownTimeOverRequest(ctx context.Context, err error) bool {
+	var unanswered *registryRequestError
+	return errors.As(err, &unanswered) && ownTimeOver(ctx)
+}
+
+func newRegistryFailureEvent(ctx context.Context) registryFailureEvent {
+	event := registryFailureEvent{
+		Event:      "artifact_registry_failure",
+		Service:    builderServiceName,
+		Dependency: "artifact-registry",
+	}
+	if trace, ok := observability.TraceContextFromContext(ctx); ok {
+		event.TraceID = trace.TraceID
+		event.RequestID = trace.RequestID
+	}
+	return event
+}
+
+func logRegistryFailure(event registryFailureEvent) {
+	if line, err := json.Marshal(event); err == nil {
 		log.Print(string(line))
 	}
-	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
 }
 
 // maxLogFieldBytes bounds each free-text field of registryFailureEvent.

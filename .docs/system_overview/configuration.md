@@ -325,6 +325,7 @@ until then this section describes current behavior.
 - `dependencies.artifact_registry.base_url` must be an absolute `https://` URL
 - `authorization.allowed_spiffe_path_prefixes` must contain the SPIFFE path prefixes allowed to call `POST /v1/artifacts:publish`
 - AGS validates each allowed SPIFFE path prefix at startup with the same rule as ARS and ES (see the ES section below and `contracts.md` section 3A)
+- a publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, before it reads the body (`.docs/system_overview/contracts.md`, section 5), so an ARS that needs longer needs a longer write timeout; AGS then begins no further upload or registration and answers `503` `artifact_registry_unavailable`, and the same request can be published again
 - signer key material must match the public key ES verifies and the signer key ID EGS allows
 - the signer key must be this host's own: AGS refuses at startup a key whose private seed is one byte repeated, the keys of the example configurations (see "Signing keys" below)
 - the caller allowlist is deployment-configured rather than hard-coded in AGS; section "Callers the repository's configs allow" below lists the callers each repo-owned config, script and runbook puts in it

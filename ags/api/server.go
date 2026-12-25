@@ -76,6 +76,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
+	publishCtx, stop := publishContext(r)
+	defer stop()
+
 	authenticated, ok := s.callers.Authenticate(w, r)
 	if !ok {
 		return
@@ -106,7 +109,7 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.service.Publish(r.Context(), caller, request)
+	result, err := s.service.Publish(publishCtx, caller, request)
 	if err != nil {
 		httpx.WriteJSON(w, err.Status, ErrorResponse{
 			Success: false,
@@ -117,6 +120,25 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusOK, result)
+}
+
+// publishContext returns the context of a publish, which must begin no
+// further upload and no registration once its caller can no longer get the
+// answer. Besides when the caller leaves, it ends at four fifths of the
+// server's write timeout, after which the server closes the connection without
+// an answer. A write timeout of zero sets no limit, as in net/http. Call it
+// before r's body is read.
+func publishContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, stop := callerauth.UntilMoreData(r)
+	server, ok := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if !ok || server.WriteTimeout <= 0 {
+		return ctx, stop
+	}
+	ctx, cancel := context.WithTimeout(ctx, server.WriteTimeout-server.WriteTimeout/5)
+	return ctx, func() {
+		cancel()
+		stop()
+	}
 }
 
 func label(ok bool, healthy string, unhealthy string) string {
