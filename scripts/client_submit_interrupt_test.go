@@ -175,6 +175,8 @@ type submitSignalCase struct {
 	want    submitReport
 	// The signal arrives while the script prints a report.
 	cutShort bool
+	// What the file at SUBMIT_RESPONSE must hold afterwards, when it is given.
+	saved string
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -212,6 +214,10 @@ func refusedSubmitReport() submitReport {
 	return submitReport{category: trustCategory, status: "403", code: "artifact_revoked", message: "revoked", next: "Check the published artifact, aggregate evidence, and EGS trust inputs before retrying submit." + clientFailureAdviceEnd("trust")}
 }
 
+func missingRunIDReport() submitReport {
+	return submitReport{category: readinessCategory, status: "202", code: "invalid_submit_response", message: "submit response omitted run_id", next: submitAnswerMissingRunID + clientFailureAdviceEnd("readiness")}
+}
+
 // Until the loop has recorded what became of submit, a signal must leave the
 // advice that ES may have started the run. From then on it must leave exactly
 // the recorded reason, once, in the summary and in the output.
@@ -222,7 +228,7 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "curl_ended_by_SIGINT_first", curl: curlEnds("130"), command: "python3", nth: 1, signal: syscall.SIGINT, want: noAnswerReport()},
 		{name: "unconfirmed_answer_code", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
 		{name: "unconfirmed_answer_body", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 3, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
-		{name: "unconfirmed_answer_half_recorded", curl: curlAnswers("503", unconfirmedSubmitBody), before: `MESSAGE="${message}"`, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
+		{name: "unconfirmed_answer_half_recorded", curl: curlAnswers("503", unconfirmedSubmitBody), before: `NEXT_STEP="${next_step}"`, signal: syscall.SIGTERM, want: unhandledAnswerReport("503")},
 		{name: "unconfirmed_answer_recorded", curl: curlAnswers("503", unconfirmedSubmitBody), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unconfirmedSubmitReport()},
 		{name: "unconfirmed_answer_half_printed", curl: curlAnswers("503", unconfirmedSubmitBody), before: "printf 'next: ", signal: syscall.SIGTERM, want: unconfirmedSubmitReport(), cutShort: true},
 		{name: "unconfirmed_answer_reported", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: unconfirmedSubmitReport()},
@@ -231,8 +237,19 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "refusal_reported", curl: curlAnswers("403", refusedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: refusedSubmitReport()},
 		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), command: "tr", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
-		{name: "accepted_without_run_id_recorded", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: submitReport{category: readinessCategory, status: "202", code: "invalid_submit_response", message: "submit response omitted run_id", next: submitMayHaveStartedAdvice + clientFailureAdviceEnd("readiness")}},
-		{name: "curl_failure_recorded", curl: curlEnds("52"), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: submitReport{category: readinessCategory, message: "curl failed for https://es.stub.test:8445/v1/executions:submit", next: interruptedSubmitNextStep()}},
+		{name: "accepted_without_run_id_recorded", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: missingRunIDReport()},
+		{
+			name:   "curl_failure_recorded",
+			curl:   curlEnds("52"),
+			before: "client_print_failure_report ",
+			signal: syscall.SIGTERM,
+			want: submitReport{
+				category: readinessCategory,
+				message:  "curl failed for https://es.stub.test:8445/v1/executions:submit",
+				next: interruptedSubmitNextStep() +
+					" If this keeps happening, check that CALLER_CERT is valid and signed by the CA that the service trusts.",
+			},
+		},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,19 +302,42 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "unconfirmed_answer_reported", curl: curlAnswers("503", unconfirmedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: unconfirmedSubmitReport()},
 		{name: "refusal_reported", curl: curlAnswers("403", refusedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: refusedSubmitReport()},
 		{name: "unconfirmed_answer_half_printed", curl: curlAnswers("503", unconfirmedSubmitBody), before: "printf 'next: ", signal: syscall.SIGTERM, want: unhandledAnswerReport("503"), cutShort: true},
-		{name: "accepted_not_saved_yet", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "cp", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
-		{name: "accepted_not_said_yet", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), before: `echo "submit: accepted"`, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{
+			name:   "accepted_not_saved_yet",
+			curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before: `[[ -d "${SUBMIT_RESPONSE}" ]]`,
+			signal: syscall.SIGTERM,
+			want:   unhandledAnswerReport("202"),
+			saved:  `{"run_id":"run-0123456789abcdef"}`,
+		},
+		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{name: "accepted_without_run_id_reported", curl: curlAnswers("202", `{}`), command: "python3", nth: 2, signal: syscall.SIGTERM, want: missingRunIDReport()},
+		{
+			name:   "accepted_not_said_yet",
+			curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before: `write_stdout_line "submit: accepted"`,
+			signal: syscall.SIGTERM,
+			want:   unhandledAnswerReport("202"),
+		},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ws := newClientStubWorkspace(t)
 			isolateMktemp(t, ws)
+			responsePath := filepath.Join(ws.dir, "submit-response.json")
 			run := tc.run(t, ws, "scripts/40_submit.sh", nil, map[string]string{
 				"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
-				"SUBMIT_RESPONSE": filepath.Join(ws.dir, "submit-response.json"),
+				"SUBMIT_RESPONSE": responsePath,
 			})
 			wantSubmitReport(t, run, tc.want, tc.cutShort)
+			if tc.saved != "" {
+				saved, err := os.ReadFile(responsePath)
+				if err != nil || strings.TrimSpace(string(saved)) != tc.saved {
+					t.Errorf("SUBMIT_RESPONSE holds %q (%v), want the answer %s", saved, err, tc.saved)
+				}
+			}
 			wantNoLeftoverTempFiles(t, ws.dir)
 		})
 	}
@@ -308,7 +348,7 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		t.Parallel()
 		ws := newClientStubWorkspace(t)
 		isolateMktemp(t, ws)
-		tc := submitSignalCase{curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM}
+		tc := submitSignalCase{curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 2, signal: syscall.SIGTERM}
 		run := tc.run(t, ws, "scripts/40_submit.sh", nil,
 			map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)})
 		if !strings.Contains(run.output, "submit: accepted\n") || submitReportStart.MatchString(run.output) {

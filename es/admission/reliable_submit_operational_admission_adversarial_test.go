@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"math/rand"
 	"net/netip"
@@ -22,6 +21,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 // Red-team regression tests for the PR #12 retained current-admission repair
@@ -792,8 +792,7 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sibling.Seal = evidence.NewSeal(siblingCanonical, verifier.KeyID, verifier.Algorithm,
-		base64.StdEncoding.EncodeToString(ed25519.Sign(ed25519.PrivateKey(f.signerPrivateKey), siblingCanonical)))
+	sibling.Seal = evidencetest.Seal(t, siblingCanonical, verifier.KeyID, ed25519.PrivateKey(f.signerPrivateKey))
 	if err := evidence.Verify(sibling, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil ||
 		sibling.Claims.Package.Identity.ArtifactDigest == artifactEvidence.Claims.Package.Identity.ArtifactDigest {
 		t.Fatalf("sibling artifact precondition: %v", err)

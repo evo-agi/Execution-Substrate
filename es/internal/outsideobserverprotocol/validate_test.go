@@ -452,7 +452,7 @@ func closeoutExpectField(t *testing.T, err error, field string) {
 
 // These fixture hashes use only encoding/json and crypto/sha256. They never
 // call the production canonical encoder or hash-domain helper.
-func closeoutRefreshRecordHash(t *testing.T, frame map[string]any) {
+func closeoutRefreshRecordHash(t testing.TB, frame map[string]any) {
 	t.Helper()
 	core := make(map[string]any, len(frame)-1)
 	for key, value := range frame {
@@ -463,7 +463,7 @@ func closeoutRefreshRecordHash(t *testing.T, frame map[string]any) {
 	frame["record_hash"] = testDomain("R6J-OBS-RECORD/v1", testJSON(t, core))
 }
 
-func closeoutRefreshHeaderHashes(t *testing.T, header map[string]any) {
+func closeoutRefreshHeaderHashes(t testing.TB, header map[string]any) {
 	t.Helper()
 	core := map[string]any{}
 	for _, key := range []string{"endpoint_nonce", "entry_digest", "epoch", "observer_session_nonce", "observer_spiffe_id", "permit_consumption_receipt_sha256", "permit_digest", "receiver_session_nonce", "receiver_spiffe_id", "run_id", "source_instance_id"} {
@@ -475,7 +475,7 @@ func closeoutRefreshHeaderHashes(t *testing.T, header map[string]any) {
 		map[string]any{"journal_nonce": header["journal_nonce"], "session_binding_sha256": session}))
 }
 
-func closeoutRefreshCommitHashes(t *testing.T, commit map[string]any) {
+func closeoutRefreshCommitHashes(t testing.TB, commit map[string]any) {
 	t.Helper()
 	core := make(map[string]any, len(commit)-2)
 	for key, value := range commit {
