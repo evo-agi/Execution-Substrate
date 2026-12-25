@@ -942,18 +942,18 @@ func (c Config) ShutdownTimeout() time.Duration {
 }
 
 func (c Config) SubmitConfigured() bool {
-	return strings.TrimSpace(c.Nomad.BaseURL) != "" ||
+	return c.Nomad.BaseURL != "" ||
 		c.Nomad.ServerName != "" ||
 		c.Nomad.RootCAFile != "" ||
 		c.Nomad.ServerSPKISHA256 != "" ||
-		strings.TrimSpace(c.Nomad.Datacenter) != "" ||
+		c.Nomad.Datacenter != "" ||
 		c.Nomad.TimeoutSeconds != 0 ||
 		c.Nomad.TokenFile != "" ||
-		strings.TrimSpace(c.Execution.StagingRootDir) != "" ||
-		strings.TrimSpace(c.Execution.ResultsRootDir) != "" ||
-		strings.TrimSpace(c.Execution.BaseImage) != "" ||
-		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
-		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
+		c.Execution.StagingRootDir != "" ||
+		c.Execution.ResultsRootDir != "" ||
+		c.Execution.BaseImage != "" ||
+		c.Execution.RuntimeSupportBinary != "" ||
+		c.Execution.SPIREWorkloadAPISocketPath != "" ||
 		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled
 }
 

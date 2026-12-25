@@ -983,14 +983,16 @@ EOF
 
 # BEGIN nomad_acl_bootstrap (the tests run these functions on their own)
 # nomad_curl <curl args...>: HTTPS to Nomad only, TLS 1.3, trusting only
-# Nomad's CA, with no proxy. During Nomad's first start root shows Nomad's own
-# certificate; sudo passes on standard input, but no other open file.
+# Nomad's CA, with no proxy; waits at most 5 seconds to connect and 10
+# seconds for the whole request. During Nomad's first start root shows Nomad's
+# own certificate; sudo passes on standard input, but no other open file.
 nomad_curl() {
   local -a curl=(curl)
   if [[ "${NOMAD_FIRST_START}" == "1" ]]; then
     curl=(sudo curl --cert "${NOMAD_TLS_DIR}/server.pem" --key "${NOMAD_TLS_DIR}/server-key.pem")
   fi
-  "${curl[@]}" --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null "$@"
+  "${curl[@]}" --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+    --connect-timeout 5 --max-time 10 "$@"
 }
 
 # require_nomad_listener: every socket listening where NOMAD_HTTP_ADDR points
@@ -1127,22 +1129,25 @@ nomad_takes_saved_token() {
 # seconds after each start. Only this function waits, and its wait is bounded.
 wait_for_nomad_leader() {
   local leader=""
-  local waited=0
+  local deadline=$((SECONDS + NOMAD_LEADER_WAIT_SECONDS))
 
-  # Nomad answers "" while it elects a leader; only a named leader counts.
-  while ! { leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); }; do
-    if (( waited >= NOMAD_LEADER_WAIT_SECONDS )); then
-      echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so this run stops here" >&2
-      return 1
+  # Nomad answers "" while it elects a leader; only a successful request that
+  # names a leader counts.
+  while ((SECONDS < deadline)); do
+    if leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" &&
+      (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+      return 0
     fi
     sleep 1
-    waited=$((waited + 1))
   done
+  echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so this run stops here" >&2
+  return 1
 }
 
 # Bootstrap Nomad's ACLs once, with the secret that
 # save_nomad_management_token saved, so a lost response never loses it, and a
-# rerun reuses it.
+# rerun reuses it. If the check of the saved token gets no answer, this stops
+# and sends no bootstrap request.
 bootstrap_nomad_acl() {
   local status
   local answer
@@ -1154,6 +1159,10 @@ bootstrap_nomad_acl() {
     NOMAD_QUALIFY_TOKEN="${NOMAD_SAVED_TOKEN}"
     echo "nomad acl: enforced; management token in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only)"
     return 0
+  fi
+  if [[ "${status}" == "000" ]]; then
+    echo "nomad acl: the management token check got no answer; ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} is kept, and the script can be run again" >&2
+    return 1
   fi
   if [[ "${status}" == "200" && "${answer}" == *'"AccessorID":"acls-disabled"'* ]]; then
     echo "nomad acl: Nomad still runs without ACLs; restart nomad.service so it reads the acl block" >&2
@@ -1252,7 +1261,10 @@ import os
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1272,7 +1284,12 @@ if not base_url.startswith("https://"):
     raise SystemExit("nomad: the Nomad address must use https")
 headers = {"X-Nomad-Token": os.environ.get("NOMAD_TOKEN", "")}
 try:
-    nodes = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/nodes", headers=headers)))
+    nodes = json.load(
+        nomad_opener.open(
+            urllib.request.Request(f"{base_url}/v1/nodes", headers=headers),
+            timeout=HTTP_TIMEOUT_SECONDS,
+        )
+    )
 except Exception:
     raise SystemExit(1)
 
@@ -1284,7 +1301,17 @@ for node in ready:
     node_id = (node.get("ID") or "").strip()
     if not node_id:
         raise SystemExit(1)
-    detail = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers=headers)))
+    try:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers=headers,
+        )
+        detail = json.load(nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS))
+    except Exception:
+        raise SystemExit(1)
+    if not isinstance(detail, dict):
+        raise SystemExit(1)
     attrs = detail.get("Attributes") or {}
     try:
         cpu_total_compute = int(str(attrs.get("cpu.totalcompute", "0")).strip() or "0")
@@ -1395,7 +1422,11 @@ import os
 import pathlib
 import ssl
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1444,6 +1475,24 @@ def node_display_name(node):
     return "unknown"
 
 
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    shown = []
+    length = 0
+    for character in text:
+        piece = character if character.isprintable() else ascii(character)[1:-1]
+        if length + len(piece) > 200:
+            break
+        shown.append(piece)
+        length += len(piece)
+    if shown:
+        return "".join(shown)
+    return type(error).__name__
+
+
 ready = [node for node in nodes if node.get("Status") == "ready"]
 if not ready:
     raise SystemExit("nomad: no ready client nodes")
@@ -1462,10 +1511,41 @@ for node in ready:
     if not node_id:
         reasons.append(f"{node_name}=missing-id")
         continue
-    detail = json.load(nomad_opener.open(urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers=headers)))
-    attrs = detail.get("Attributes") or {}
-    drivers = detail.get("Drivers") or {}
-    docker = drivers.get("docker") or {}
+    try:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers=headers,
+        )
+        detail = json.load(nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS))
+    except Exception as exc:
+        reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
+        continue
+    if not isinstance(detail, dict):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = detail.get("Attributes")
+    drivers = detail.get("Drivers")
+    docker = None
+    node_resources = detail.get("NodeResources")
+    networks = None
+    if isinstance(drivers, dict):
+        docker = drivers.get("docker")
+    if isinstance(node_resources, dict):
+        networks = node_resources.get("Networks")
+    if (
+        (attrs is not None and not isinstance(attrs, dict))
+        or (drivers is not None and not isinstance(drivers, dict))
+        or (docker is not None and not isinstance(docker, dict))
+        or (node_resources is not None and not isinstance(node_resources, dict))
+        or (networks is not None and not isinstance(networks, list))
+        or any(not isinstance(network, dict) for network in (networks or []))
+    ):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = attrs or {}
+    docker = docker or {}
+    networks = networks or []
     try:
         cpu_total_compute = int(str(attrs.get("cpu.totalcompute", "0")).strip() or "0")
     except Exception:
@@ -1477,7 +1557,6 @@ for node in ready:
         reasons.append(f"{node_name}=docker:{docker.get('HealthDescription') or 'unhealthy'}")
         continue
     # ES's jobs need a host-mode network on the node (network_interface above).
-    networks = (detail.get("NodeResources") or {}).get("Networks") or []
     if not any(isinstance(network, dict) and network.get("Mode") == "host" for network in networks):
         reasons.append(f"{node_name}=no-host-network")
         continue

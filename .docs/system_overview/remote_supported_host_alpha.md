@@ -185,6 +185,15 @@ The suggested output artifact name is:
 
 - `runtime-security-boundary-check.json`
 
+The checker prints its summary on standard output, and with `--summary-path`
+also writes it there as mode `0644` after the summary's folder passes the
+shared output-folder rule (`remote_alpha_prepare_output_dir`) before the check
+and again before the write, refusing a path that names a folder or a symbolic
+link. The working copy of the summary lives in a private `mktemp -d` folder
+with mode `0700` under `${TMPDIR:-/tmp}` and is removed when the checker ends,
+including on failure or interrupt, so no working copy stays and no file is
+left behind without `--summary-path`.
+
 Required top-level fields for
 `execution-substrate.remote-alpha.runtime-security-boundary-check.v1` are:
 
@@ -9012,6 +9021,14 @@ client CA file.
   it. An upgraded EGS still serves the older route, so the ES that runs keeps
   working: upgrade EGS before ES. The other way round, roll ES back before
   EGS: an EGS older than that route leaves a newer ES without trust lists.
+
+AGS, EGS and ES have to agree on what a signature is over (`contracts.md`,
+section 3, "Signed statements"). An AGS or EGS built before that rule may move
+to a build with it only together with the other one and ES, with a new AGS
+signing key and all artifacts published again. For that move it is not enough
+to upgrade EGS before ES. One run of this upgrade moves one service and looks
+only at that one, so its success does not say that ES takes what the new AGS
+or EGS signs.
 
 Scripts:
 

@@ -124,16 +124,20 @@ mapping = [
   ("prior_snapshot", "prior_summary_unaccepted", "prior_summary_unaccepted"),
   ("prior_snapshot", "summary_leaf_changed", "prior_read_unproved"),
   ("collection", "unsafe_fixed_input", "fixed_input_unproved"),
+  ("collection", "child_timeout", "openssl_child_unproved"),
   ("collection", "invalid_fixed_command", "fixed_command_unproved"),
   ("collection", "child_run_unproved", "openssl_child_unproved"),
   ("collection", "unexpected_openssl_grammar", "openssl_grammar_unaccepted"),
   ("record_encoding", "record_encoding", "record_unaccepted"),
+  ("record_encoding", "record_security", "record_unaccepted"),
   ("publication_precommit", "summary_write", "publication_unproved"),
 ]
 ok &= all(m._failure_reason(phase, m.Incomplete(literal)) == expected for phase,literal,expected in mapping)
 ok &= m._failure_reason("collection", m.Incomplete("child_interrupted")) == "interrupted"
 ok &= m._failure_reason("collection", m.Incomplete(Hostile())) == "unknown"
 ok &= m._failure_reason("collection", RuntimeError(Hostile())) == "unknown"
+ok &= m._failure_reason("collection", RuntimeError("child_timeout")) == "unknown"
+ok &= m._failure_reason("unknown_phase", m.Incomplete("fixed_input_read_unproved")) == "unknown"
 print(json.dumps({"closed_and_exact": bool(ok), "specific_cases": len(cases)}))
 `
 	result := runRemoteAlphaESFailureWitnessProbe(t, probe)
@@ -181,6 +185,10 @@ elif mode=="hostile":
         def __repr__(self):raise AssertionError("secret-looking sentinel")
     m.collect=lambda _scope,_previous:fail(Hostile())
 elif mode=="unexpected":m.collect=lambda _scope,_previous:(_ for _ in ()).throw(RuntimeError("secret-looking sentinel"))
+elif mode=="oserror":
+    def fail_oserror(_scope,_previous):raise OSError("secret-looking sentinel")
+    m.collect=fail_oserror
+elif mode=="returned":m.publish=lambda *_args:None
 else:m.publish=lambda _fd,_scope,_payload:fail("summary_write")
 escaped=False
 try:rc=m.main(["--scope",scope])
@@ -202,6 +210,8 @@ print(json.dumps({"rc":rc,"closed":closed,"selection":m.WITNESS_SELECTION,
 			{"encoding", "record_encoding", "record_unaccepted", []any{float64(302), float64(301)}, true},
 			{"publication", "publication_precommit", "publication_unproved", []any{float64(302), float64(301)}, true},
 			{"hostile", "collection", "unknown", []any{float64(302), float64(301)}, true},
+			{"oserror", "collection", "unknown", []any{float64(302), float64(301)}, false},
+			{"returned", "publication_precommit", "publication_unproved", []any{float64(302), float64(301)}, true},
 			{"uncertain", "process_capability", "process_capability_unproved", []any{float64(302), float64(301)}, false},
 			{"close_fault", "process_capability", "process_capability_unproved", []any{float64(302), float64(301)}, false},
 			{"unexpected", "", "", []any{float64(302), float64(301)}, false},
@@ -370,6 +380,7 @@ m.encode_document=lambda _record,_scope:b"bounded record"
 m.secrets.token_hex=lambda n:"a"*32
 owned=types.SimpleNamespace(st_dev=7,st_ino=8,st_mode=stat.S_IFREG|0o600,st_nlink=1)
 foreign=types.SimpleNamespace(st_dev=7,st_ino=9,st_mode=stat.S_IFREG|0o600,st_nlink=1)
+linked=types.SimpleNamespace(st_dev=7,st_ino=8,st_mode=stat.S_IFREG|0o600,st_nlink=2)
 events=[]
 m.os.open=lambda name,flags,*a,**k:303
 m.os.fstat=lambda fd:owned
@@ -382,7 +393,7 @@ m.os.write=write
 def temporary_stat(name,**kw):
     events.append("stat")
     if mode=="stat_fault":raise OSError("secret-looking sentinel")
-    return foreign if mode=="foreign" else owned
+    return foreign if mode=="foreign" else linked if mode=="hardlinked" else owned
 m.os.stat=temporary_stat
 m.os.unlink=lambda name,**kw:events.append("unlink")
 m.os.close=lambda fd:events.append("close:"+str(fd))
@@ -401,6 +412,7 @@ print(json.dumps({"rc":rc,"events":events,"selection":m.WITNESS_SELECTION,
 			{"clean", "publication_unproved", true, true},
 			{"stat_fault", "publication_unproved", false, false},
 			{"foreign", "publication_unproved", false, false},
+			{"hardlinked", "publication_unproved", false, false},
 			{"generic_write", "unknown", false, true},
 		} {
 			t.Run(scope+"/"+tc.mode, func(t *testing.T) {
@@ -437,7 +449,7 @@ func TestRemoteAlphaESServiceTLSStatusFailureWitnessNoDirectOrStaleState(t *test
 	t.Parallel()
 
 	const probe = `
-import importlib.util,json,sys
+import importlib.util,json,os,signal,sys
 source,_shell=sys.argv[1:]
 spec=importlib.util.spec_from_file_location("witness_stale",source)
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
@@ -456,17 +468,61 @@ contradictory_clean=m.WITNESS_SELECTION is None and m.WITNESS_CLOSEOUT_PROVED is
 m.ES_TLS_STATUS_BOOTSTRAP_INTERRUPTED=[True]
 interrupted=m.main(["--scope","artifact-registry"])
 reached=m.WITNESS_SELECTION==("collector_entry","interrupted") and m.WITNESS_CLOSEOUT_PROVED is True
+m.LATCHED_SIGNAL=None
+m.ES_TLS_STATUS_BOOTSTRAP_INTERRUPTED=[False,False]
+malformed_list=m.main(["--scope","artifact-registry"])
+malformed_list_clean=m.WITNESS_SELECTION is None and m.WITNESS_CLOSEOUT_PROVED is False
+m.check_signal(); signal_quiet=True
+m.LATCHED_SIGNAL=signal.SIGTERM
+try:
+    m.check_signal(); signal_refused=False
+except m.Incomplete as exc:
+    signal_refused=exc.args==("interrupted",)
+m.LATCHED_SIGNAL=None
+m._latch(signal.SIGHUP,None)
+m._latch(signal.SIGTERM,None)
+first_signal_retained=(m.LATCHED_SIGNAL==signal.SIGHUP)
+m.LATCHED_SIGNAL=None
+m.ES_TLS_STATUS_BOOTSTRAP_INTERRUPTED=[False]
+m.open_status_dir=lambda:(_ for _ in ()).throw(AssertionError("status opened before latched signal"))
+m.LATCHED_SIGNAL=signal.SIGTERM
+prelatched=m.main(["--scope","artifact-registry"])
+prelatched_ok=m.WITNESS_SELECTION==("collector_entry","interrupted") and m.WITNESS_CLOSEOUT_PROVED is True
+m.LATCHED_SIGNAL=None
+m.open_status_dir=lambda:os.open(os.devnull,os.O_RDONLY)
+m.open_scope_lock=lambda _fd,_name:os.open(os.devnull,os.O_RDONLY)
+m.validate_process_capability=lambda:None
+m.preexisting_generation=lambda _fd,_scope:m._PriorSummarySnapshot(m._PriorSummaryState.ABSENT)
+m.encode_document=lambda *_args:(_ for _ in ()).throw(AssertionError("encode after signal"))
+m.publish=lambda *_args:(_ for _ in ()).throw(AssertionError("publish after signal"))
+def collect_after_signal(_scope,_previous):
+    m.LATCHED_SIGNAL=signal.SIGTERM
+    return {}
+m.collect=collect_after_signal
+after_collect=m.main(["--scope","artifact-registry"])
+after_collect_ok=(after_collect==1 and m.WITNESS_SELECTION==("collection","interrupted") and
+                  m.WITNESS_CLOSEOUT_PROVED is True)
 print(json.dumps({"direct":direct,"direct_clean":direct_clean,"failed":failed,
                   "first":first,"unsupported":unsupported,"reset":reset,
                   "contradictory":contradictory,"contradictory_clean":contradictory_clean,
-                  "interrupted":interrupted,"reached":reached}))
+                  "interrupted":interrupted,"reached":reached,
+                  "malformed_list":malformed_list,"malformed_list_clean":malformed_list_clean,
+                  "signal_quiet":signal_quiet,"signal_refused":signal_refused,
+                  "first_signal_retained":first_signal_retained,
+                  "prelatched":prelatched,"prelatched_ok":prelatched_ok,
+                  "after_collect":after_collect,"after_collect_ok":after_collect_ok}))
 `
 	got := runRemoteAlphaESFailureWitnessProbe(t, probe)
 	if got["direct"] != float64(2) || got["direct_clean"] != true ||
 		got["failed"] != float64(1) || got["first"] != true ||
 		got["unsupported"] != float64(2) || got["reset"] != true ||
 		got["contradictory"] != float64(1) || got["contradictory_clean"] != true ||
-		got["interrupted"] != float64(1) || got["reached"] != true {
+		got["interrupted"] != float64(1) || got["reached"] != true ||
+		got["malformed_list"] != float64(1) || got["malformed_list_clean"] != true ||
+		got["signal_quiet"] != true || got["signal_refused"] != true ||
+		got["first_signal_retained"] != true ||
+		got["prelatched"] != float64(1) || got["prelatched_ok"] != true ||
+		got["after_collect"] != float64(1) || got["after_collect_ok"] != true {
 		t.Fatalf("direct or stale state could become privileged witness: %v", got)
 	}
 }
@@ -1450,13 +1506,14 @@ class FakeOS:
   if fd in (30,31):return
   faults={'absent_close_last':{13},'absent_close_middle':{12},'absent_close_first':{11},'absent_close_root':{10},
           'absent_close_multi':{13,11},'absent_close_notfound':{12},'absent_close_hostile':{12},'absent_close_interrupt':{12},
+          'absent_incomplete_close_interrupt':{12},
           'absent_prior_incomplete_plus_close':{12},'present_leaf_close_notfound':{14},
           'present_root_close_notfound':{10},'present_ancestor_close_notfound':{12},
           'present_close_multi':{14,12},'invalid_child_close_notfound':{13},
           'root_validation_close_notfound':{10},'read_fault_plus_close':{12}}.get(mode,set())
   if kind=='composed' and self.invocation!=self.target:return
   if fd in faults and self.counts[key]==1:
-   if mode=='absent_close_interrupt':raise KeyboardInterrupt()
+   if mode in ('absent_close_interrupt','absent_incomplete_close_interrupt'):raise KeyboardInterrupt()
    if mode.endswith('_hostile'):raise HostileClose()
    if mode.endswith('_notfound'):raise FileNotFoundError('synthetic close fault')
    raise OSError('synthetic close fault')
@@ -1467,7 +1524,7 @@ root_checks=[0]
 def check_ancestor(info):
  if mode=='root_validation_close_notfound' and info.st_ino==10:raise OSError('synthetic root validation fault')
  if mode=='invalid_child_close_notfound' and info.st_ino==13:raise OSError('synthetic invalid child')
- if mode=='absent_prior_incomplete_plus_close' and info.st_ino==10:
+ if mode in ('absent_prior_incomplete_plus_close','absent_incomplete_close_interrupt') and info.st_ino==10:
   root_checks[0]+=1
   if root_checks[0]>1:raise m.Incomplete('unsafe_input_ancestor')
 m.check_input_ancestor=check_ancestor
@@ -1491,7 +1548,7 @@ if kind=='direct':
  print(json.dumps(result,sort_keys=True),flush=True)
  assert attempts==expected and result['all_once'] and not fake.retry
  if settled:assert completed==expected_completed and error is None and not result['sticky']
- elif mode=='absent_close_interrupt':assert error=='KeyboardInterrupt' and completed is None and result['sticky']
+ elif mode in ('absent_close_interrupt','absent_incomplete_close_interrupt'):assert error=='KeyboardInterrupt' and completed is None and result['sticky']
  elif mode=='absent_prior_incomplete_plus_close':assert error=='Incomplete' and literal=='unsafe_input_ancestor' and result['sticky']
  else:assert error=='Incomplete' and literal=='fixed_input_close_unproved' and completed is None and result['sticky']
  if not settled:assert result['failure_reason']=='fixed_input_unproved'
@@ -1541,7 +1598,8 @@ else:
 			for _, mode := range []string{
 				"absent_settled", "absent_close_last", "absent_close_middle", "absent_close_first",
 				"absent_close_root", "absent_close_multi", "absent_close_notfound", "absent_close_hostile",
-				"absent_close_interrupt", "absent_prior_incomplete_plus_close",
+				"absent_close_interrupt", "absent_incomplete_close_interrupt",
+				"absent_prior_incomplete_plus_close",
 				"present_leaf_close_notfound", "present_root_close_notfound",
 				"present_ancestor_close_notfound", "present_close_multi",
 				"invalid_child_close_notfound", "root_validation_close_notfound",
@@ -1628,13 +1686,14 @@ class FakeOS:
   if fd in (30,31):return
   faults={'absent_close_last':{13},'absent_close_middle':{12},'absent_close_first':{11},'absent_close_root':{10},
           'absent_close_multi':{13,11},'absent_close_notfound':{12},'absent_close_hostile':{12},'absent_close_interrupt':{12},
+          'absent_incomplete_close_interrupt':{12},
           'absent_prior_incomplete_plus_close':{12},'present_leaf_close_notfound':{14},
           'present_root_close_notfound':{10},'present_ancestor_close_notfound':{12},
           'present_close_multi':{14,12},'invalid_child_close_notfound':{13},
           'root_validation_close_notfound':{10},'read_fault_plus_close':{12}}.get(mode,set())
   if kind=='composed' and self.invocation!=self.target:return
   if fd in faults and self.counts[key]==1:
-   if mode=='absent_close_interrupt':raise KeyboardInterrupt()
+   if mode in ('absent_close_interrupt','absent_incomplete_close_interrupt'):raise KeyboardInterrupt()
    if mode.endswith('_hostile'):raise HostileClose()
    if mode.endswith('_notfound'):raise FileNotFoundError('synthetic close fault')
    raise OSError('synthetic close fault')
@@ -1645,7 +1704,7 @@ root_checks=[0]
 def check_ancestor(info):
  if mode=='root_validation_close_notfound' and info.st_ino==10:raise OSError('synthetic root validation fault')
  if mode=='invalid_child_close_notfound' and info.st_ino==13:raise OSError('synthetic invalid child')
- if mode=='absent_prior_incomplete_plus_close' and info.st_ino==10:
+ if mode in ('absent_prior_incomplete_plus_close','absent_incomplete_close_interrupt') and info.st_ino==10:
   root_checks[0]+=1
   if root_checks[0]>1:raise m.Incomplete('unsafe_input_ancestor')
 m.check_input_ancestor=check_ancestor
@@ -1669,7 +1728,7 @@ if kind=='direct':
  print(json.dumps(result,sort_keys=True),flush=True)
  assert attempts==expected and result['all_once'] and not fake.retry
  if settled:assert completed==expected_completed and error is None and not result['sticky']
- elif mode=='absent_close_interrupt':assert error=='KeyboardInterrupt' and completed is None and result['sticky']
+ elif mode in ('absent_close_interrupt','absent_incomplete_close_interrupt'):assert error=='KeyboardInterrupt' and completed is None and result['sticky']
  elif mode=='absent_prior_incomplete_plus_close':assert error=='Incomplete' and literal=='unsafe_input_ancestor' and result['sticky']
  else:assert error=='Incomplete' and literal=='fixed_input_close_unproved' and completed is None and result['sticky']
  if not settled:assert result['failure_reason']=='fixed_input_unproved'

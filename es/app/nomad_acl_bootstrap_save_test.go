@@ -593,11 +593,12 @@ func TestLinuxSetupBootstrapReadsNomadsAnswers(t *testing.T) {
 		name            string
 		self            int // 0: Nomad closes the connection
 		selfBody        string
-		bootstrap       int // 0 as above
+		second          bool // Nomad closes it at the second question about the saved secret
+		bootstrap       int  // 0 as above
 		bootstrapBody   string
 		want            string // the run's last line, with FILE for the token file
 		wantNoBootstrap bool
-		cut             bool // Nomad's answers about tokens end before their end
+		cut             string // the path whose answer ends before its end
 	}{
 		{
 			name: "Nomad without ACLs", self: http.StatusOK, selfBody: `{"AccessorID":"acls-disabled","Type":"client"}`, wantNoBootstrap: true,
@@ -609,7 +610,11 @@ func TestLinuxSetupBootstrapReadsNomadsAnswers(t *testing.T) {
 			want: "nomad acl: ACLs were bootstrapped before and FILE does not hold that management token; put it there (root, 0600) or follow Nomad's ACL bootstrap reset procedure, then rerun",
 		},
 		{
-			name: "no answer about the saved secret", self: 0,
+			name: "no answer about the saved secret", self: 0, wantNoBootstrap: true,
+			want: "nomad acl: the management token check got no answer; FILE is kept, and the script can be run again",
+		},
+		{
+			name: "no answer about the saved secret after the refusal", self: http.StatusForbidden, second: true,
 			bootstrap: http.StatusBadRequest, bootstrapBody: "ACL Bootstrap already done (reset index: 7)\n",
 			want: "nomad acl: ACLs were bootstrapped before, but Nomad did not say whether it knows the token in FILE (HTTP 000); rerun this script",
 		},
@@ -641,24 +646,32 @@ func TestLinuxSetupBootstrapReadsNomadsAnswers(t *testing.T) {
 			want: "nomad acl: bootstrap returned HTTP 000: ",
 		},
 		{
-			name: "answers cut short", cut: true, self: http.StatusOK, selfBody: `{"Type":"management"}`,
+			name: "an answer about the saved secret cut short", cut: "/v1/acl/token/self", self: http.StatusOK, selfBody: `{"Type":"management"}`, wantNoBootstrap: true,
+			want: "nomad acl: the management token check got no answer; FILE is kept, and the script can be run again",
+		},
+		{
+			name: "an answer to the bootstrap cut short", cut: "/v1/acl/bootstrap", self: http.StatusForbidden,
 			bootstrap: http.StatusOK, bootstrapBody: `{"Type":"management"}`,
 			want: "nomad acl: bootstrap returned HTTP 000: ",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			nomad := startRecordingNomadStandIn(t, func(w http.ResponseWriter, r *http.Request, _ int) {
+			nomad := startRecordingNomadStandIn(t, func(w http.ResponseWriter, r *http.Request, seen int) {
 				status, body := http.StatusOK, `"127.0.0.1:4647"`
 				switch r.URL.Path {
 				case "/v1/acl/token/self":
 					status, body = test.self, test.selfBody
+					// The leader, the first question and the bootstrap come before it.
+					if test.second && seen == 4 {
+						status = 0
+					}
 				case "/v1/acl/bootstrap":
 					status, body = test.bootstrap, test.bootstrapBody
 				}
 				if status == 0 {
 					panic(http.ErrAbortHandler)
 				}
-				cut := test.cut && r.URL.Path != "/v1/status/leader"
+				cut := test.cut == r.URL.Path
 				if cut {
 					w.Header().Set("Content-Length", "1000")
 				}
