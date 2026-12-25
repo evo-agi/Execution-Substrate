@@ -199,6 +199,10 @@ There is no ACS hop in the runtime-config path.
 
 - `runtime_config.workload_zone_vault_config_ref.digest` must contain the digest of the named workload-zone Vault config blob
 - the current workload-zone Vault blob must satisfy `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`
+- `vault_config.address` in the current workload-zone Vault blob must be an
+  absolute `https://` URL with a host name and without a user name, password,
+  query or fragment; a port, when present, must be a number from 1 to 65535.
+  A path prefix stays valid because workload callers keep it before their `/v1/` API path
 - the required typed runtime-config reference must be configured and validated
   before ES serves governed execution traffic; this is a reference-availability
   startup guarantee, not a startup blob-fetch guarantee

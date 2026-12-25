@@ -472,6 +472,9 @@ The authoritative E0 runtime-config ownership decision lives in
 - The workload-zone Vault config reference is explicit and typed rather than being an anonymous digest string.
 - The workload-zone Vault blob schema is defined by `internal/contracts/runtimeconfig.WorkloadZoneVaultConfigBlob`.
 - The current blob schema carries the Vault HTTPS address, JWT auth mount, auth role, JWT audience, and optional non-secret `ca_bundle_pem` trust material for Vault TLS verification.
+- Workload-zone Vault config address validation requires a host name, refuses
+  a user name, password, query or fragment, and requires a port from 1 to 65535
+  when one is given; a path prefix is accepted.
 - ES consumes the typed `WorkloadZoneVaultConfig` derived from that blob rather than owning ad hoc local parsing of the blob shape.
 - ARS remains the blob storage and read authority after the digest is known.
 - Runtime-config semantics are owned by the runtime-config contract surface,
