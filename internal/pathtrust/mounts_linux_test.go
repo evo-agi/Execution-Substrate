@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"execution-substrate/internal/mountinfo"
 	"execution-substrate/internal/testutil"
 )
 
@@ -641,6 +642,37 @@ os.lstat = broken
 	want := "cannot check storage.root_dir on this host: [Errno 5] Input/output error: '/b'"
 	if got := hostVerdict(t, setup, state, os.Geteuid()); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// The source of a bind mount that the service may not look at is an error
+// that names the source and the mount point, and not a source that something
+// hides.
+func TestSourceOfRefusesASourceItCannotLookAt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can enter a folder whose mode is 0000")
+	}
+	top := t.TempDir()
+	mounted := filepath.Join(top, "mounted")
+	source := filepath.Join(top, "source")
+	if err := os.Mkdir(mounted, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(source, "kept"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chmod(t, source, 0o000)
+	t.Cleanup(func() { chmod(t, source, 0o755) })
+	mount := mountinfo.Record{ID: 1, Major: 0, Minor: 1, Root: "/kept", MountPoint: mounted}
+	other := mountinfo.Record{ID: 2, Major: 0, Minor: 1, Root: "/", MountPoint: source}
+	got, hidden, err := sourceOf(mount, []mountinfo.Record{mount, other})
+	candidate := filepath.Join(source, "kept")
+	want := "look at " + candidate + ", which is mounted on " + mounted + ": lstat " + candidate + ": permission denied"
+	if gotError := verdict(err); gotError != want {
+		t.Errorf("got  %s\nwant %s", gotError, want)
+	}
+	if got != "" || hidden != nil {
+		t.Errorf("sourceOf returned source %q and hidden %v with the error", got, hidden)
 	}
 }
 
