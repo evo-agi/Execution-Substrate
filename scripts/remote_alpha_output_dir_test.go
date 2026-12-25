@@ -513,7 +513,7 @@ func runEnterRunFolder(t *testing.T, folder string) (string, error) {
 	cmd := exec.Command("bash", "-c", `set -euo pipefail
 source "$1"
 remote_alpha_enter_run_folder "$2"
-printf 'entered %s\n' "$(basename "$(pwd)")"`, "batch", remoteAlphaOutputDirDefinitionPath, folder)
+printf 'entered %s\n' "$(basename "$(pwd)")"`, "batch", repoPath(remoteAlphaOutputDirDefinitionPath), folder)
 	cmd.Dir = executionSubstrateRepoRoot
 	output, err := cmd.CombinedOutput()
 	return string(output), err
