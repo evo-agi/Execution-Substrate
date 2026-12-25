@@ -16268,6 +16268,33 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 	}
 }
 
+// The configuration page records what Nomad's Docker driver still lets a
+// holder of ES's token do, that Nomad accepts the job and fails the task when
+// it starts, which versions refuse the host namespace modes, the other task
+// options it allows, and that ES builds its own jobs so no caller can set them.
+func TestNomadDockerDriverLimitsAreDocumented(t *testing.T) {
+	configuration := mustRead(t, ".docs/system_overview/configuration.md")
+	limits := compactDocSection(t, configuration, "Known limits of this lock:", "### Docker requirements")
+	assertContainsAll(t, "Nomad Docker driver limits", limits,
+		"Nomad accepts the job: if it refuses a container option, the task fails when it starts",
+		"a job for a driver the node does not offer is placed on no node",
+		"`network_mode = \"container:<name>\"` (the container joins the network of another container)",
+		"`cgroupns` (the container's cgroup namespace)",
+		"`logging` (the container's logging driver and its options)",
+		"an image from any registry (`image`)",
+		"on Nomad versions before 2.0.4, `pid_mode = \"host\"`, `ipc_mode = \"host\"`",
+		"(the container joins the host IPC namespace) and `userns_mode = \"host\"`",
+		"Nomad 2.0.4 is the first version that refuses these three:",
+		"it accepts the job, and the task fails when it starts.",
+		"No caller can set any of these fields: ES makes the job itself in `buildNomadJobSpec` (`es/admission/submit.go`)",
+		"the ES API takes no Docker task configuration, image, task user or host mount source from a request.",
+	)
+	assertContainsNone(t, "stale Nomad Docker driver limits", limits,
+		"on Nomad 2.0.0 only",
+		"Nomad 2.1.1 refuses all three",
+	)
+}
+
 // Live trust (backlog SEC-1): ES asks EGS for the trust model at each
 // admission, so the documents that described a trust model loaded once at
 // startup say so, and none says the old rule.

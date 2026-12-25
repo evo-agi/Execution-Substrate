@@ -119,6 +119,9 @@ can write.
   shows the owners and modes that the user who runs it chooses, so that user
   must be root or the service's user, also when the FUSE file system lies over
   the source of a bind mount and hides it.
+- A service on the host must be allowed to enter the folders above the source
+  of a bind mount that one of its paths goes through: the service's user needs
+  search permission on these folders, or the service refuses to start.
 - In a container a service sees only what is bound into it, below folders that
   Docker makes, and neither the host's mounts nor a link in the host's path,
   which Docker follows before the service starts. So `scripts/02_start_ars.sh`
@@ -278,6 +281,10 @@ until then this section describes current behavior.
 - `storage.root_dir` must point to a writable directory
 - `storage.index_file` must point to a writable file path
 - `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, and marks each sync there while it runs, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, which locks the record while it runs, so that a second ARS with the same directory does not start, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because otherwise systemd removes the directory when ARS stops, and an ARS started after a kill finds the run mark of the killed one without its runtime record and keeps its writes stopped until the host reboots, also when no sync was under way. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
+- ARS knows a reboot by `/proc/sys/kernel/random/boot_id`. systemd-nspawn, LXC and
+  some other container systems show each container a boot ID of its own, so a
+  restart of the container looks like a reboot. ARS does not support such a
+  container. Docker shows the host's boot ID.
 - `http.shutdown_timeout_seconds` must stay well below the time that whatever stops ARS waits before it kills it: when ARS is stopped, it lets its requests go on for that long and then still waits for the sync under way, and an ARS killed in a sync leaves the next one with its writes stopped until the host reboots (`contracts.md` section 6). `docker stop`, which the bring-up scripts use, waits 10 s; the example config sets 5
 - in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), then, before anything is written into them, holds ARS's paths to the rule in "Paths a service trusts" on the host, and last does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check first opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, refuses one that is a symbolic link or not a regular file, and takes the lock that ARS holds on it while it runs, so that it refuses beside a running ARS, whatever that ARS's container is called, before it touches the storage. It then searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), and last writes a new `0600` copy of the index with the same content, syncs it, and renames it over the old index (refusing, removing the copy, and leaving the old index in place if the sync fails), unless the runtime record or a marker holds a failed or interrupted sync or the run mark of an ARS that did not end in order is there, because an ARS whose writes are stopped writes no index and its index stays as it is. The kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
 - `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in "Paths a service trusts". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either
@@ -670,6 +677,10 @@ turns into `operator/local`.
   `.docs/execution_lifecycle/contracts.md`, section 5B. No setting turns
   grants off: a configuration without grants admits only runs that request
   no network.
+  - A list of allowed hosts and ports limits where a run connects, not what
+    it sends: a program that may talk to a site where anyone can store
+    something, such as a code host, can send data there. Allow such a host
+    only for runs that hold nothing secret.
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
     must be `static-script/default` or `control-plane-normal-shell/v1`.
@@ -1338,20 +1349,32 @@ Known limits of this lock:
   group can start containers directly and are outside it.
 - ES's submit token still controls job shape within the Docker limits. The
   supported Nomad refuses only privileged containers, capabilities beyond the
-  seven above, and drivers other than Docker. Checked on Nomad 2.1.1 and
-  2.0.0, it still runs, for any holder of ES's token (audit INF-02):
+  seven above, and drivers other than Docker. Nomad accepts the job: if it
+  refuses a container option, the task fails when it starts, and a job for a
+  driver the node does not offer is placed on no node. Checked on Nomad 2.1.1
+  and 2.0.0, these options still run for any holder of ES's token (audit
+  INF-02):
   - bind mounts of host paths, `/` included, with the task user `0:0`;
   - `network_mode = "host"` (the container shares the host's network,
-    including loopback services such as Nomad's API);
+    including loopback services such as Nomad's API), and
+    `network_mode = "container:<name>"` (the container joins the network of
+    another container);
   - `devices` (host device nodes mapped into the container);
   - `security_opt`, for example `seccomp=unconfined`;
-  - on Nomad 2.0.0 only, `pid_mode = "host"`, `ipc_mode = "host"` (the
-    container joins the host IPC namespace) and `userns_mode = "host"`
-    (Nomad 2.1.1 refuses all three).
+  - `cgroupns` (the container's cgroup namespace);
+  - `logging` (the container's logging driver and its options);
+  - an image from any registry (`image`);
+  - on Nomad versions before 2.0.4, `pid_mode = "host"`, `ipc_mode = "host"`
+    (the container joins the host IPC namespace) and `userns_mode = "host"`.
+    Nomad 2.0.4 is the first version that refuses these three: it accepts the
+    job, and the task fails when it starts.
 
-  Nomad's Docker plugin has no setting that refuses these options. ES's own
-  admission decides job shape; a stricter design for job shape and the task
-  user is tracked separately.
+  No caller can set any of these fields: ES makes the job itself in
+  `buildNomadJobSpec` (`es/admission/submit.go`), and the ES API takes no
+  Docker task configuration, image, task user or host mount source from a
+  request. Nomad's Docker plugin has no setting that refuses the options that
+  still run. ES's own admission decides job shape; a stricter design for job
+  shape and the task user is tracked separately.
 
 ### Docker requirements
 

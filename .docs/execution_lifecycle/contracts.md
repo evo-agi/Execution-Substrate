@@ -1124,6 +1124,10 @@ Rules for these policies:
   granted run's network is the current `bridge` network: under the host
   firewall on the Remote Supported Host Alpha box, and without one on
   supported-local hosts.
+- A list of allowed hosts and ports limits where a run connects, not what it
+  sends: a program that may talk to a site where anyone can store something,
+  such as a code host, can send data there. Allow such a host only for runs
+  that hold nothing secret.
 
 ## 6. Submit contract
 

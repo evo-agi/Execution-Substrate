@@ -524,3 +524,21 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 		}
 	}
 }
+
+// A list of allowed hosts and ports limits where a run connects, not what it
+// sends, and both places that describe a run's network say so.
+func TestAllowedHostListsLimitConnectionsNotWhatARunSends(t *testing.T) {
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	assertContainsAll(t, "configuration workload grants allowed host list", configuration,
+		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
+		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
+		"Allow such a host only for runs that hold nothing secret.",
+	)
+	lifecycle := mustRead(t, ".docs/execution_lifecycle/contracts.md")
+	grants := compactDocSection(t, lifecycle, "## 5B. Workload grants contract", "## 6. Submit contract")
+	assertContainsAll(t, "workload grants allowed host list", grants,
+		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
+		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
+		"Allow such a host only for runs that hold nothing secret.",
+	)
+}

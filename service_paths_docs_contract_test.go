@@ -191,3 +191,20 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 		t.Errorf("the table's folders of ES are %q, want state.dir, which es/controlstate checks", got)
 	}
 }
+
+// The host path check follows a bind mount to its source, whose folders the
+// service's user must be able to enter, and the bring-up runbook names the
+// oldest kernel that reports the mount IDs the check reads.
+func TestPathsAServiceTrustsBindMountSourcesAndLinux58AreDocumented(t *testing.T) {
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	assertContainsAll(t, "configuration bind mount source folders", configuration,
+		"A service on the host must be allowed to enter the folders above the source",
+		"of a bind mount that one of its paths goes through:",
+		"the service's user needs search permission on these folders, or the service refuses to start.",
+	)
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	assertContainsAll(t, "bring-up runbook oldest kernel", runbook,
+		"- Linux 5.8 or later as the host kernel (the oldest kernel with the mount IDs",
+		"the trusted-path check reads from `/proc/self/mountinfo`)",
+	)
+}

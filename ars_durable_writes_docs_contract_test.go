@@ -387,3 +387,16 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 		`docker rm -f "${container_name}" >/dev/null 2>&1 || true`,
 	)
 }
+
+// ARS knows a reboot by the host's boot ID, and does not support a container
+// that shows its own boot ID.
+func TestARSBootIDContainerSupportIsDocumented(t *testing.T) {
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	assertContainsAll(t, "configuration ARS boot ID", configuration,
+		"ARS knows a reboot by `/proc/sys/kernel/random/boot_id`.",
+		"systemd-nspawn, LXC and some other container systems show each container a boot ID of its own",
+		"so a restart of the container looks like a reboot.",
+		"ARS does not support such a container.",
+		"Docker shows the host's boot ID.",
+	)
+}
