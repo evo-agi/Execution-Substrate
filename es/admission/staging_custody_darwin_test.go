@@ -11,6 +11,16 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func descriptorInventoryDirectoryForTest() string { return "/dev/fd" }
+
+func descriptorPathForTest(fd int) (string, bool) {
+	path, err := darwinDescriptorPath(fd)
+	if err != nil {
+		return "", false
+	}
+	return path, true
+}
+
 func TestDarwinStagingCustodyUsesNoFollowAnyAndExclusiveRename(t *testing.T) {
 	root := physicalTestTempDir(t)
 	rootFD, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)

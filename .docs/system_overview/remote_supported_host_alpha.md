@@ -7465,6 +7465,13 @@ material must remain root-only on the remote host. It must not be copied into:
 If init or unseal material cannot be handled that way, the slice must stop
 instead of widening evidence or secret persistence.
 
+This posture, the reset helper below and the workload-auth bootstrap are for
+the Vault that workloads log in to. The Vault that keeps the services' own
+secrets is another one, with a setup, an unseal key and rules of its own:
+`scripts/vault_setup.sh`, in the contract [secret store](secret_store.md),
+section 7. A host runs one Vault at a time, so setting that one up stops this
+one. The reset helper and the workload-auth bootstrap must not be used on it.
+
 ### Disposable Vault reset/rebootstrap helper
 
 When the Remote Alpha Vault contents are disposable and the Shamir unseal key
@@ -8808,6 +8815,15 @@ included, and a result the older ES retained is never served through ES
 (`result_unavailable` while Nomad holds a job that names the caller as its
 submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
+
+A rollback to an ES that gives its runs a login for Vault (`es.json` has
+`workload_vault_auth`) brings back that login's settings and not the Vault it
+was for. Where `scripts/vault_setup.sh` has set up the services' own Vault
+since ([secret store](secret_store.md), section 7), a run of that ES that reads
+a secret from Vault fails, while the ES answers as ready. The runbook
+[Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md),
+"Rolling ES back", says how to find out before a rollback and what the ways out
+are.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go`,
