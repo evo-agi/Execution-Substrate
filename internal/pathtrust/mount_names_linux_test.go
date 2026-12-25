@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"execution-substrate/internal/mountinfo"
+	"execution-substrate/internal/testutil"
 )
 
 // rawName holds characters that the kernel writes into the table of mounts as
@@ -64,6 +67,30 @@ func TestCheckFollowsABindMountWhateverTheNamesAre(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The launchers' check ends a record only at a line end, like the services.
+func TestHostCheckReadsEveryNameInTheTable(t *testing.T) {
+	table := filepath.Join(t.TempDir(), "mountinfo")
+	content := "36 35 8:1 / / rw - ext4 /dev/root rw\n" +
+		"57 36 0:43 / /srv" + rawName + "\xff rw - fuse.x a\rb rw,user_id=1000\n" +
+		"58 36 8:1 /x" + rawName + " /srv/b rw - ext4 - rw\n59 36 0:45 / /srv/c rw - tmpfs  rw\n"
+	if err := os.WriteFile(table, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("python3", "-I", "-c", fmt.Sprintf(`import os, runpy
+check = runpy.run_path(%q)["mount_table"].__globals__
+check["MOUNT_TABLE"] = %q
+for mount in check["mount_table"]():
+    print(mount.id, os.fsencode(mount.root).hex(), os.fsencode(mount.point).hex(), mount.type, mount.options)
+`, testutil.Path("scripts/internal/service_paths_host_check.py"), table))
+	command.Dir = t.TempDir()
+	output, err := command.CombinedOutput()
+	want := fmt.Sprintf("36 %x %x ext4 rw\n57 %x %x fuse.x rw,user_id=1000\n58 %x %x ext4 rw\n59 %x %x tmpfs rw\n",
+		"/", "/", "/", "/srv"+rawName+"\xff", "/x"+rawName, "/srv/b", "/", "/srv/c")
+	if err != nil || string(output) != want {
+		t.Fatalf("%v\ngot  %s\nwant %s", err, output, want)
 	}
 }
 
