@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -17,12 +18,37 @@ import (
 
 const writeChildStoreRules = "ARS_STORE_RULES_WRITE_CHILD"
 
+var storeRulesRunIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 func requireStoreRulesError(t *testing.T, what string, err error) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("%s: want an error, got nil", what)
 	}
 	t.Logf("%s: %v", what, err)
+}
+
+// requireStoreRulesCleanRuntimeRecord checks that the runtime record in
+// runtimeDir is the 4096-byte clean record for bootID: one JSON
+// object with the keys id and boot_id, then spaces only. It returns the ID.
+func requireStoreRulesCleanRuntimeRecord(t *testing.T, runtimeDir string, bootID string) string {
+	t.Helper()
+	recordPath := filepath.Join(runtimeDir, runtimeRecordName)
+	data, err := os.ReadFile(recordPath)
+	if err != nil {
+		t.Fatalf("runtime record at %s: %v", recordPath, err)
+	}
+	const idPrefix = `{"id":"`
+	bootSuffix := `","boot_id":"` + bootID + `"}`
+	trimmed := strings.TrimRight(string(data), " ")
+	if !strings.HasPrefix(trimmed, idPrefix) || !strings.HasSuffix(trimmed, bootSuffix) {
+		t.Fatalf("runtime record = %q, want a clean record for boot %q", trimmed, bootID)
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(trimmed, idPrefix), bootSuffix)
+	if len(data) != 4096 || !storeRulesRunIDPattern.MatchString(id) {
+		t.Fatalf("runtime record holds %d bytes with id %q, want 4096 bytes and a run ID", len(data), id)
+	}
+	return id
 }
 
 func TestStoreRulesNewFilesystemStoreRefusesInvalidRoots(t *testing.T) {
@@ -406,22 +432,15 @@ func TestStoreRulesRecordFilesUseDocumentedNamesAndSize(t *testing.T) {
 	if err := startARS(runtimeDir, storageRoot, indexDir); err != nil {
 		t.Fatal(err)
 	}
-	recordPath := filepath.Join(runtimeDir, "ars-sync-state")
-	data, err := os.ReadFile(recordPath)
-	if err != nil {
-		t.Fatalf("runtime record at %s: %v", recordPath, err)
-	}
-	if len(data) != 4096 {
-		t.Fatalf("runtime record holds %d bytes, want 4096", len(data))
-	}
-	if len(bytes.TrimRight(data, " ")) != 0 {
-		t.Fatalf("new runtime record holds %q, want 4096 spaces", bytes.TrimRight(data, " "))
-	}
+	id := requireStoreRulesCleanRuntimeRecord(t, runtimeDir, bootA)
 	runMark := filepath.Join(storageRoot, ".ars-running")
 	if got := readOrAbsent(t, runMark); got == absent {
 		t.Fatal("the run mark .ars-running is missing at startup")
 	}
-	err = WriteFileAtomically(filepath.Join(storageRoot, "file"), []byte("content\n"), ".store-rules-", storageRoot)
+	if mark := parseRunMark(t, runMark); mark.ID != id {
+		t.Fatalf("run mark holds run ID %s, want %s from the runtime record", mark.ID, id)
+	}
+	err := WriteFileAtomically(filepath.Join(storageRoot, "file"), []byte("content\n"), ".store-rules-", storageRoot)
 	if err == nil {
 		t.Fatal("the write with a failing sync succeeded")
 	}
@@ -634,23 +653,14 @@ func TestStoreRulesStorageDirectoriesAreCleanedAndNamedOnce(t *testing.T) {
 	}
 }
 
-func TestStoreRulesRuntimeRecordIsFilledTo4096SpacesWithoutStorageDirs(t *testing.T) {
+func TestStoreRulesRuntimeRecordHoldsRunIDAndBootIDWithoutStorageDirs(t *testing.T) {
 	useBootID(t, bootA)
 	clearSyncFailure(t)
 	runtimeDir := t.TempDir()
 	if err := OpenSyncFailureRecords(runtimeDir); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(runtimeDir, runtimeRecordName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(data) != 4096 {
-		t.Fatalf("runtime record holds %d bytes, want 4096", len(data))
-	}
-	if len(bytes.TrimRight(data, " ")) != 0 {
-		t.Fatalf("new runtime record holds %q, want 4096 spaces", bytes.TrimRight(data, " "))
-	}
+	requireStoreRulesCleanRuntimeRecord(t, runtimeDir, bootA)
 }
 
 func TestStoreRulesStartRefusalNamesEachRecordedFailure(t *testing.T) {
@@ -795,19 +805,13 @@ func TestStoreRulesEarlierBootRuntimeRecordIsClearedWithoutStorageDirs(t *testin
 	if refusal := SyncFailure(); refusal != nil {
 		t.Fatalf("SyncFailure after an earlier boot's record = %v, want none", refusal)
 	}
+	id := requireStoreRulesCleanRuntimeRecord(t, runtimeDir, bootB)
 	marker, found := readRuntimeRecord(t, runtimeDir)
 	if found {
 		t.Fatalf("runtime record still holds %+v after an earlier boot's record was cleared", marker)
 	}
-	data, err := os.ReadFile(filepath.Join(runtimeDir, runtimeRecordName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(data) != 4096 {
-		t.Fatalf("runtime record holds %d bytes, want 4096", len(data))
-	}
-	if len(bytes.TrimRight(data, " ")) != 0 {
-		t.Fatalf("runtime record holds %q, want 4096 spaces", bytes.TrimRight(data, " "))
+	if marker.ID != id {
+		t.Fatalf("runtime record = %+v, want the clean record with run ID %s", marker, id)
 	}
 }
 

@@ -594,6 +594,10 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		}
 		next.signal(t, syscall.SIGKILL)
 		<-next.exited
+		killedMark, readErr := os.ReadFile(l.runMarkPath)
+		if readErr != nil {
+			t.Fatalf("run mark that the killed ARS left: %v", readErr)
+		}
 
 		// Without the record, ARS cannot know that no sync was under way.
 		if err := os.Remove(l.recordPath); err != nil {
@@ -617,7 +621,20 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 			}
 			next.signal(t, syscall.SIGTERM)
 			next.requireExit(t, 0)
-			l.requireRunMark(t)
+			record, err := os.ReadFile(l.recordPath)
+			if err != nil {
+				t.Fatalf("start %d: runtime record: %v", start, err)
+			}
+			if len(record) != 0 {
+				t.Fatalf("start %d: runtime record holds %d bytes, want 0", start, len(record))
+			}
+			gotMark, err := os.ReadFile(l.runMarkPath)
+			if err != nil {
+				t.Fatalf("start %d: run mark: %v", start, err)
+			}
+			if !bytes.Equal(gotMark, killedMark) {
+				t.Fatalf("start %d: run mark = %q, want the killed ARS's mark %q", start, gotMark, killedMark)
+			}
 		}
 	})
 
