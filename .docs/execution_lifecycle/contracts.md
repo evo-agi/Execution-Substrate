@@ -1341,7 +1341,7 @@ Submit. The private keyed handoff, which has no production caller, completes in
 place the locked root that a stopped attempt at the same run left
 ([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
 
-Result packaging may call `openStagingTree` to reopen a retained root read-only.
+Result packaging may call `openStagingTreeFromQualifiedRoot` to reopen a retained root read-only.
 That read-only handle exposes only visibility verification, no-follow directory
 opening, and descriptor closure. It exposes no write, unlink, rename, mutation,
 adoption, cleanup, quarantine, or reclamation method. Result publication,
@@ -1589,7 +1589,7 @@ Successful response is `202` JSON with these fields:
 | Payload unavailable | `503` | `payload_unavailable` |
 | Execution runtime unavailable | `503` | `execution_runtime_unavailable` |
 | Nomad submission failed | `503` | `submission_failed` |
-| Request ended while ES staged or checked the run's files | `500` | `submission_failed` |
+| Request ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands (below) | `500` | `submission_failed` |
 
 B2 preserves every status and code above and the public
 `{success,error,code}` DTO. The selected cause-bearing messages are fixed:
@@ -1601,9 +1601,9 @@ B2 preserves every status and code above and the public
 | Workload Vault trust capture or materialization | `500` | `submission_failed` | `stage workload vault trust material failed` |
 | Platform-state owner derivation | `500` | `submission_failed` | `derive execution platform state owner failed` |
 | Nomad submission transport, bounded read, decode, trailing document, or missing EvalID | `503` | `submission_failed` | `execution submission failed` |
-| The caller left while ES staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
-| The Submit ran out of time while ES staged or checked the run's files | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
-| The caller sent more while ES staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |
+| The caller left while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
+| The Submit ran out of time while ES staged or checked the run's files, or earlier, when the step that ran gave no refusal | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
+| The caller sent more while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |
 | Nomad access control not enforced, an anonymous ACL policy present, or ES's own token not a client token | `503` | `execution_runtime_unavailable` | `execution runtime access control check failed` |
 
 A Submit ends before ES has answered it in three cases:
@@ -1621,11 +1621,20 @@ A Submit ends before ES has answered it in three cases:
 Once it has ended, ES stages no further mount entry and checks no further
 directory, reads no further trust model and sends no job to Nomad. The run root
 stays, like that of every other failed submission. A Submit that ends while ES
-reads from ARS or EGS, or checks Nomad's access control, gets the refusal of
-that step, and no run was started. One that ends while ES waits for Nomad's
-answer to the job gets `503` `execution submission failed`, like every
-submission Nomad did not confirm: the run may have started. A Prepare ends only
-when its caller closes the connection.
+resolves the run, checks Nomad's access control, or stages or checks the run's
+files gets the `500` `submission_failed` answer for its cause above, and no run
+was started. Two refusals stand instead: one that came before the end of the
+request, and, when the time limit ended it, the one of the step that ran then.
+If the limit cut off a request to EGS, ARS or Nomad's access control, that is
+the refusal ES gives whenever this request fails: for example `503`
+`trust_model_unavailable` for EGS, and `403`
+`admission_policy_input_unavailable` for the payload that the admission policy
+reads from ARS. No run was started then either. One that ends
+while ES reads the second trust model, after it stages and checks the files,
+gets `503` `trust_model_unavailable`, and no run was started. One that ends
+while ES waits for Nomad's answer to the job gets `503` `execution submission
+failed`, like every submission Nomad did not confirm: the run may have started.
+A Prepare ends only when its caller closes the connection.
 
 No underlying cause, provider body, cause field, diagnostic field, or new code
 is included. Existing safe specific errors outside these families remain
@@ -1816,8 +1825,9 @@ Successful response is `200` JSON with these current fields:
   Vault tokens, client/root tokens, unseal keys, JWT-SVIDs, X.509 SVIDs,
   private keys, API keys, proof secrets, secret payloads, lease IDs, or lease
   durations.
-- If the job exists but no allocation is yet selected, status still succeeds with `status = "submitted"`.
-- Once an allocation is selected and not terminal, status returns `status = "running"`.
+- If the job exists but no allocation is selected, status answers from the job alone: `status = "submitted"`, or `status = "terminal"` when Nomad calls the job dead.
+- If Nomad lists an allocation but answers `404` when ES reads it, ES treats it as no allocation and answers from the job alone the same way, without asking Nomad again.
+- Once a selected allocation is present and not terminal, status returns `status = "running"`.
 - Once the selected job/allocation path reaches a terminal state, status returns `status = "terminal"`.
 - Failed workloads still return `200`; failure is expressed through terminal state plus `exit_code` when available.
 - ES must not synthesize richer lifecycle phases than the current Nomad-backed projection exposes.
@@ -2428,7 +2438,7 @@ Successful response is `200` JSON with these fields:
 | Result not ready, not retained yet, or not readable or usable | `result` | `409` | JSON | `result_unavailable` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
-| Submit ended while ES staged or checked the run's files | `:submit` | `500` | JSON | `submission_failed`; no run was started |
+| Submit ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |
 | Nomad unavailable or malformed runtime response | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
 

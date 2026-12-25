@@ -1457,7 +1457,7 @@ remote_alpha_es_service_tls_renew_main() {
     execution-governance) remote_alpha_es_governance_tls_renew_install_material "${work_dir}" || status=1 ;;
   esac
   if [[ "${status}" -ne 0 ]]; then
-    echo "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; remove the cause and run the renewal again (${REMOTE_ALPHA_BACKUP_DIR} holds the files from before this run; when earlier runs ended like this, the folder of the first one holds the original files)" >&2
+    echo "cannot put every new TLS file in place, so some can be new and some old, and no service was restarted; remove the cause and run the renewal again (${REMOTE_ALPHA_BACKUP_DIR} holds the files from before this run; when the runs just before this one ended like this, too, the folder of the first of them holds the original files)" >&2
     return 1
   fi
   rm -rf -- "${work_dir}"

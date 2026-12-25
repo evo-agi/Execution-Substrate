@@ -1795,11 +1795,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "operation-local execution-root qualification",
 			functionName: "qualifyExecutionRoots",
 			want: map[string]int{
-				"es/admission/execution_roots.go:provisionExecutionRoots":          3,
-				"es/admission/results.go:Service.readRetainedResultPair":           1,
-				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
-				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
-				"es/admission/submit.go:Service.Submit":                            1,
+				"es/admission/execution_roots.go:provisionExecutionRoots":       3,
+				"es/admission/results.go:Service.readRetainedResultPair":        1,
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/submit.go:Service.Submit":                         1,
 			},
 		},
 		{
@@ -1808,16 +1807,10 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			want:         map[string]int{"es/admission/service.go:NewService": 1},
 		},
 		{
-			label:        "test-facing path-taking staging-tree opener",
-			functionName: "openStagingTree",
-			want:         map[string]int{},
-		},
-		{
 			label:        "descriptor-taking staging-tree opener",
 			functionName: "openStagingTreeFromQualifiedRoot",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
-				"es/admission/staging_custody.go:openStagingTree":               1,
 			},
 		},
 		{
@@ -1856,8 +1849,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "create-capable retained-result opener",
 			functionName: "openOrCreateRetainedResultDirectory",
 			want: map[string]int{
-				"es/admission/results.go:Service.reconcileRetainedResultArtifacts": 1,
-				"es/admission/results.go:Service.retainTerminalResultWithHooks":    1,
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
 			},
 		},
 		{
@@ -3145,7 +3137,8 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 	// type. A generic body is the one place where code handles a value without
 	// naming its type, so each is a listed, reviewed declaration.
 	genericInventories := map[string][]string{
-		admissionPath: {"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]"},
+		admissionPath: {"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]",
+			"es/admission/stable_mount_table.go:readStableMountTable[T any]"},
 	}
 	validateGenerics := func(views []typedProductionView, importPath string) error {
 		want := genericInventories[importPath]
@@ -4468,7 +4461,7 @@ func TestOperationalGuardImportInventoryIsExact(t *testing.T) {
 		// the part as the loader does. It reads types only and holds no
 		// reflect.Value.
 		"es/config/part.go":                      "reflect sha256:853f74cd817005e572aa5558c90b8bbea2f027d494bf69e3541f49498bcc7ff7",
-		"es/admission/execution_roots_darwin.go": "unsafe sha256:ef4eb848684af759689740b9c7526dccff3a8c063fb3cf55485fa60ecd78531c",
+		"es/admission/execution_roots_darwin.go": "unsafe sha256:7212976ada238c5ba8f56635709036f7aa0d76bbf1d8ee603735d48cd303b771",
 		// Reviewed: the ES config loader walks the reflect.Type of the
 		// configuration to refuse keys encoding/json would match only by
 		// letter case. It reads types only and holds no reflect.Value.
@@ -6921,6 +6914,7 @@ type typedProductionMetadata struct {
 	target         productionBuildTarget
 	packages       map[string]goListProductionPackage
 	selected       []goListProductionPackage
+	guardTarget    *typedGuardTargetCache
 }
 
 type typedProductionPackage struct {
@@ -6931,6 +6925,7 @@ type typedProductionPackage struct {
 	sources    map[string]string
 	info       *types.Info
 	pkg        *types.Package
+	analysis   *typedPackageAnalysis
 }
 
 type typedReference struct {
@@ -6984,145 +6979,21 @@ func loadTypedProductionPackages(t *testing.T, patterns ...string) []typedProduc
 // guards read the repository; their self-tests read a small module on disk.
 func loadTypedProductionPackagesAt(t *testing.T, repositoryRoot string, patterns ...string) []typedProductionView {
 	t.Helper()
-	targets := []productionBuildTarget{
-		{goos: "darwin", goarch: "arm64"},
-		{goos: "linux", goarch: "amd64"},
-		{goos: "linux", goarch: "arm64"},
-	}
-	views := make([]typedProductionView, 0, len(targets))
-	for _, target := range targets {
-		metadata := loadTypedProductionMetadataAt(t, repositoryRoot, target, patterns...)
-		views = append(views, typedProductionView{
-			target:   target,
-			packages: metadata.typeCheckSelected(t),
-			metadata: metadata,
-		})
+	cacheable := filepath.Clean(repositoryRoot) == filepath.Clean(repositoryRootForAdmissionGuard(t))
+	views, err := loadTypedProductionViewsForRoot(repositoryRoot, patterns, cacheable)
+	if err != nil {
+		t.Fatalf("%s", err)
 	}
 	return views
 }
 
 func loadTypedAdmissionTestPackages(t *testing.T) []typedProductionView {
 	t.Helper()
-	targets := []productionBuildTarget{
-		{goos: "darwin", goarch: "arm64"},
-		{goos: "linux", goarch: "amd64"},
-		{goos: "linux", goarch: "arm64"},
-	}
-	views := make([]typedProductionView, 0, len(targets))
-	for _, target := range targets {
-		views = append(views, typedProductionView{
-			target:   target,
-			packages: []*typedProductionPackage{loadTypedAdmissionTestPackageView(t, target)},
-		})
+	views, err := loadTypedAdmissionTestPackageViews(repositoryRootForAdmissionGuard(t))
+	if err != nil {
+		t.Fatalf("%s", err)
 	}
 	return views
-}
-
-func loadTypedAdmissionTestPackageView(t *testing.T, target productionBuildTarget) *typedProductionPackage {
-	t.Helper()
-	const admissionImportPath = "execution-substrate/es/admission"
-	repositoryRoot := repositoryRootForAdmissionGuard(t)
-	goBinary := filepath.Join(runtime.GOROOT(), "bin", "go")
-	command := exec.Command(goBinary, "list", "-deps", "-test", "-export", "-json", "./es/admission")
-	command.Dir = repositoryRoot
-	command.Env = productionGoListEnvironment(target)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
-		t.Fatalf("load typed admission test metadata for %s: %v: %s", target, err, stderr.String())
-	}
-
-	metadata := make(map[string]goListProductionPackage)
-	var selected *goListProductionPackage
-	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
-	for {
-		var item goListProductionPackage
-		err := decoder.Decode(&item)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("decode admission test go list metadata: %v", err)
-		}
-		if item.Error != nil {
-			t.Fatalf("go list package %s: %s", item.ImportPath, item.Error.Err)
-		}
-		metadata[item.ImportPath] = item
-		if item.ForTest == admissionImportPath && len(item.TestGoFiles) != 0 {
-			copy := item
-			selected = &copy
-		}
-	}
-	if selected == nil {
-		t.Fatalf("admission internal-test package was not selected for %s", target)
-	}
-
-	fset := token.NewFileSet()
-	parsed := make(map[string]*ast.File, len(selected.GoFiles))
-	sources := make(map[string]string, len(selected.GoFiles))
-	files := make([]*ast.File, 0, len(selected.GoFiles))
-	for _, fileName := range selected.GoFiles {
-		absolutePath := filepath.Join(selected.Dir, fileName)
-		repositoryRelativePath, err := filepath.Rel(repositoryRoot, absolutePath)
-		if err != nil || repositoryRelativePath == ".." || strings.HasPrefix(repositoryRelativePath, ".."+string(filepath.Separator)) {
-			t.Fatalf("normalize admission test source path %s: %v", absolutePath, err)
-		}
-		repositoryRelativePath = filepath.ToSlash(repositoryRelativePath)
-		raw, err := os.ReadFile(absolutePath)
-		if err != nil {
-			t.Fatalf("read admission test source %s: %v", absolutePath, err)
-		}
-		file, err := parser.ParseFile(fset, absolutePath, raw, parser.AllErrors)
-		if err != nil {
-			t.Fatalf("parse admission test source %s: %v", absolutePath, err)
-		}
-		parsed[repositoryRelativePath] = file
-		sources[repositoryRelativePath] = string(raw)
-		files = append(files, file)
-	}
-	info := &types.Info{
-		Defs:       make(map[*ast.Ident]types.Object),
-		Uses:       make(map[*ast.Ident]types.Object),
-		Types:      make(map[ast.Expr]types.TypeAndValue),
-		Selections: make(map[*ast.SelectorExpr]*types.Selection),
-		Instances:  make(map[*ast.Ident]types.Instance),
-	}
-	lookup := func(importPath string) (io.ReadCloser, error) {
-		dependency, ok := metadata[importPath]
-		if !ok || dependency.Export == "" {
-			return nil, fmt.Errorf("export data is unavailable for %s", importPath)
-		}
-		return os.Open(dependency.Export)
-	}
-	config := types.Config{
-		Importer: importer.ForCompiler(fset, "gc", lookup),
-		Sizes:    types.SizesFor("gc", target.goarch),
-	}
-	typedPackage, err := config.Check(admissionImportPath, fset, files, info)
-	if err != nil {
-		t.Fatalf("type-check admission test package for %s: %v", target, err)
-	}
-	return &typedProductionPackage{
-		dir:        selected.Dir,
-		importPath: admissionImportPath,
-		fset:       fset,
-		files:      parsed,
-		sources:    sources,
-		info:       info,
-		pkg:        typedPackage,
-	}
-}
-
-func loadTypedProductionPackageView(t *testing.T, target productionBuildTarget, patterns ...string) []*typedProductionPackage {
-	t.Helper()
-	return loadTypedProductionMetadata(t, target, patterns...).typeCheckSelected(t)
-}
-
-func loadTypedProductionMetadata(t *testing.T, target productionBuildTarget, patterns ...string) *typedProductionMetadata {
-	t.Helper()
-	return loadTypedProductionMetadataAt(t, repositoryRootForAdmissionGuard(t), target, patterns...)
 }
 
 // pathIsWithin reports whether a path is the directory or lies below it.
@@ -7308,57 +7179,46 @@ func validateGuardWorkspace(workspace string) error {
 
 func loadTypedProductionMetadataAt(t *testing.T, repositoryRoot string, target productionBuildTarget, patterns ...string) *typedProductionMetadata {
 	t.Helper()
-	moduleCache, err := guardModuleCache(repositoryRoot, target)
+	cacheable := filepath.Clean(repositoryRoot) == filepath.Clean(repositoryRootForAdmissionGuard(t))
+	var metadata *typedProductionMetadata
+	var err error
+	if cacheable {
+		metadata, err = loadTypedProductionMetadataCached(repositoryRoot, target, patterns)
+	} else {
+		guard := newTypedGuardTargetCache(repositoryRoot, target)
+		metadata, err = loadTypedProductionMetadataForTarget(repositoryRoot, target, patterns, guard)
+	}
 	if err != nil {
-		t.Fatalf("read the go environment for %s: %v", target, err)
+		t.Fatalf("%s", err)
 	}
-	args := append([]string{"list", "-deps", "-export", "-json"}, patterns...)
-	goBinary := filepath.Join(runtime.GOROOT(), "bin", "go")
-	command := exec.Command(goBinary, args...)
-	command.Dir = repositoryRoot
-	command.Env = productionGoListEnvironment(target)
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = &stderr
-	if err := command.Run(); err != nil {
-		t.Fatalf("load typed production package metadata for %s: %v: %s", target, err, stderr.String())
-	}
-
-	metadata := make(map[string]goListProductionPackage)
-	decoder := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
-	for {
-		var item goListProductionPackage
-		err := decoder.Decode(&item)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("decode go list metadata: %v", err)
-		}
-		if item.Error != nil {
-			t.Fatalf("go list package %s: %s", item.ImportPath, item.Error.Err)
-		}
-		metadata[item.ImportPath] = item
-	}
-
-	selected, err := selectCompiledRepositoryPackages(repositoryRoot, moduleCache, metadata)
-	if err != nil {
-		t.Fatalf("select production packages for %s: %v", target, err)
-	}
-	if len(selected) == 0 {
-		t.Fatalf("no production packages selected for %v", patterns)
-	}
-	return &typedProductionMetadata{repositoryRoot: repositoryRoot, target: target, packages: metadata, selected: selected}
+	return metadata
 }
 
 func (metadata *typedProductionMetadata) typeCheckSelected(t *testing.T) []*typedProductionPackage {
 	t.Helper()
-	packages := make([]*typedProductionPackage, 0, len(metadata.selected))
-	for _, item := range metadata.selected {
-		packages = append(packages, metadata.typeCheck(t, item, nil))
+	packages, err := metadata.typeCheckSelectedResult()
+	if err != nil {
+		t.Fatalf("%s", err)
 	}
 	return packages
+}
+
+func (metadata *typedProductionMetadata) typeCheckSelectedResult() ([]*typedProductionPackage, error) {
+	packages := make([]*typedProductionPackage, 0, len(metadata.selected))
+	for _, item := range metadata.selected {
+		var pkg *typedProductionPackage
+		var err error
+		if metadata.guardTarget != nil {
+			pkg, err = metadata.guardTarget.typeCheckPackage(item, nil, nil)
+		} else {
+			return nil, errors.New("typed production metadata has no guard target cache")
+		}
+		if err != nil {
+			return nil, err
+		}
+		packages = append(packages, pkg)
+	}
+	return packages, nil
 }
 
 // typeCheckWithOverlay type-checks one selected package with the content of
@@ -7403,85 +7263,14 @@ func (metadata *typedProductionMetadata) typeCheck(t *testing.T, item goListProd
 // for the errors, in which case it returns no package.
 func (metadata *typedProductionMetadata) typeCheckCollecting(t *testing.T, item goListProductionPackage, overlay map[string]string, typeErrors *[]string) *typedProductionPackage {
 	t.Helper()
-	fset := token.NewFileSet()
-	parsed := make(map[string]*ast.File, len(item.GoFiles))
-	sources := make(map[string]string, len(item.GoFiles))
-	files := make([]*ast.File, 0, len(item.GoFiles))
-	replaced := 0
-	for _, fileName := range item.GoFiles {
-		absolutePath := filepath.Join(item.Dir, fileName)
-		repositoryRelativePath, err := filepath.Rel(metadata.repositoryRoot, absolutePath)
-		if err != nil || repositoryRelativePath == ".." || strings.HasPrefix(repositoryRelativePath, ".."+string(filepath.Separator)) {
-			t.Fatalf("normalize production source path %s: %v", absolutePath, err)
-		}
-		repositoryRelativePath = filepath.ToSlash(repositoryRelativePath)
-		raw, err := os.ReadFile(absolutePath)
-		if err != nil {
-			t.Fatalf("read production source %s: %v", absolutePath, err)
-		}
-		if replacement, ok := overlay[repositoryRelativePath]; ok {
-			raw = []byte(replacement)
-			replaced++
-		}
-		file, err := parser.ParseFile(fset, absolutePath, raw, parser.AllErrors)
-		if err != nil {
-			t.Fatalf("parse production source %s: %v", absolutePath, err)
-		}
-		parsed[repositoryRelativePath] = file
-		sources[repositoryRelativePath] = string(raw)
-		files = append(files, file)
+	if metadata.guardTarget == nil {
+		t.Fatal("typed production metadata has no guard target cache")
 	}
-	if replaced != len(overlay) {
-		t.Fatalf("overlay for %s names %d files, %d of them belong to the package", item.ImportPath, len(overlay), replaced)
-	}
-	info := &types.Info{
-		Defs:       make(map[*ast.Ident]types.Object),
-		Uses:       make(map[*ast.Ident]types.Object),
-		Types:      make(map[ast.Expr]types.TypeAndValue),
-		Selections: make(map[*ast.SelectorExpr]*types.Selection),
-		Instances:  make(map[*ast.Ident]types.Instance),
-	}
-	lookup := func(importPath string) (io.ReadCloser, error) {
-		dependency, ok := metadata.packages[importPath]
-		if !ok || dependency.Export == "" {
-			return nil, fmt.Errorf("export data is unavailable for %s", importPath)
-		}
-		return os.Open(dependency.Export)
-	}
-	config := types.Config{
-		Importer: importer.ForCompiler(fset, "gc", lookup),
-		Sizes:    types.SizesFor("gc", metadata.target.goarch),
-	}
-	if typeErrors != nil {
-		config.Error = func(err error) {
-			var typeError types.Error
-			if !errors.As(err, &typeError) {
-				*typeErrors = append(*typeErrors, err.Error())
-				return
-			}
-			position := guardPosition(typeError.Fset, typeError.Pos)
-			name := position.Filename
-			if relative, relErr := filepath.Rel(metadata.repositoryRoot, name); relErr == nil {
-				name = filepath.ToSlash(relative)
-			}
-			*typeErrors = append(*typeErrors, fmt.Sprintf("%s:%d: %s", name, position.Line, typeError.Msg))
-		}
-		_, _ = config.Check(item.ImportPath, fset, files, info)
-		return nil
-	}
-	typedPackage, err := config.Check(item.ImportPath, fset, files, info)
+	pkg, err := metadata.guardTarget.typeCheckPackage(item, overlay, typeErrors)
 	if err != nil {
-		t.Fatalf("type-check production package %s: %v", item.ImportPath, err)
+		t.Fatalf("%s", err)
 	}
-	return &typedProductionPackage{
-		dir:        item.Dir,
-		importPath: item.ImportPath,
-		fset:       fset,
-		files:      parsed,
-		sources:    sources,
-		info:       info,
-		pkg:        typedPackage,
-	}
+	return pkg
 }
 
 func productionGoListEnvironment(target productionBuildTarget) []string {
@@ -7845,7 +7634,7 @@ func mergedForeignOwningStructReferences(t *testing.T, views []typedProductionVi
 func (pkg *typedProductionPackage) typeParameterDeclarations() []string {
 	var declarations []string
 	for fileName, file := range pkg.files {
-		parents := astParentMap(file)
+		parents := pkg.guardParents(fileName, file)
 		ast.Inspect(file, func(node ast.Node) bool {
 			identifier, ok := node.(*ast.Ident)
 			if !ok {
@@ -7893,6 +7682,9 @@ func mergedTypeParameterDeclarations(t *testing.T, views []typedProductionView, 
 // declares the field, because such an occurrence writes, creates or copies
 // the field without spelling it.
 func (pkg *typedProductionPackage) referencesTo(target types.Object) []typedReference {
+	if analysis := pkg.guardAnalysis(); analysis != nil {
+		return pkg.referencesToWithAnalysis(analysis, target)
+	}
 	references := pkg.referencesMatching(func(object types.Object) bool { return object == target })
 	if method, ok := target.(*types.Func); ok {
 		if dynamic := pkg.dynamicMethodReferences(method); len(dynamic) != 0 {
@@ -7918,6 +7710,9 @@ func (pkg *typedProductionPackage) referencesTo(target types.Object) []typedRefe
 // name on another concrete type is not such a place. An occurrence is never a
 // direct call of target, so an exact reference inventory refuses it.
 func (pkg *typedProductionPackage) dynamicMethodReferences(target *types.Func) []typedReference {
+	if analysis := pkg.guardAnalysis(); analysis != nil {
+		return analysis.dynamicReferences(target)
+	}
 	if signature, ok := target.Type().(*types.Signature); !ok || signature.Recv() == nil {
 		return nil
 	}
@@ -8244,7 +8039,7 @@ func (pkg *typedProductionPackage) wholeValueOccurrences(target owningStruct, fi
 	}
 	var references []typedReference
 	for fileName, file := range pkg.files {
-		parents := astParentMap(file)
+		parents := pkg.guardParents(fileName, file)
 		add := func(node ast.Node, accessKind string) {
 			references = append(references, typedReference{
 				packagePath:       pkg.importPath,
@@ -8472,6 +8267,9 @@ func (pkg *typedProductionPackage) referencesToPackageFunction(importPath string
 }
 
 func (pkg *typedProductionPackage) referencesMatching(matches func(types.Object) bool) []typedReference {
+	if analysis := pkg.guardAnalysis(); analysis != nil {
+		return analysis.referencesMatching(matches)
+	}
 	var references []typedReference
 	for fileName, file := range pkg.files {
 		parents := astParentMap(file)
@@ -8917,7 +8715,6 @@ es/admission/execution_roots_darwin.go:darwinFilesystemID
 es/admission/execution_roots_darwin.go:darwinHasDescendantMount
 es/admission/execution_roots_darwin.go:observeDarwinExecutionRoot
 es/admission/execution_roots_darwin.go:platformObserveExecutionRoots
-es/admission/execution_roots_darwin.go:readBoundedDarwinMounts
 es/admission/execution_roots_darwin.go:readStableDarwinMounts
 es/admission/executionlocator.go:executionLocator.JobID
 es/admission/executionlocator.go:newExecutionLocator
@@ -8953,6 +8750,7 @@ es/admission/runtimeidentity.go:runtimeIdentityHandoff.workspaceDir
 es/admission/runtimeidentity.go:runtimeIdentityHandoffForRun
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse
 es/admission/service.go:decodeCompatibleJSONDocument
+es/admission/stable_mount_table.go:readStableMountTable
 es/admission/staging_custody.go:claimRunRoot
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot
 es/admission/staging_custody.go:cleanCustodyRelative
@@ -9009,11 +8807,11 @@ es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 19
+builtin.append 18
 builtin.copy 3
 builtin.delete 1
-builtin.len 42
-builtin.make 11
+builtin.len 39
+builtin.make 9
 bytes:bytes.NewReader 1
 context:context.Cause 1
 crypto/rand:crypto/rand.Read 1
@@ -9025,7 +8823,7 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 13
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 122
+fmt:fmt.Errorf 117
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -9036,7 +8834,6 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
-golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Openat 1
@@ -9054,9 +8851,9 @@ net/url:(net/url.Values).Set 1
 os:(*os.File).Close 1
 os:os.NewFile 1
 path/filepath:path/filepath.Base 1
-path/filepath:path/filepath.Clean 8
+path/filepath:path/filepath.Clean 7
 path/filepath:path/filepath.Dir 1
-path/filepath:path/filepath.IsAbs 5
+path/filepath:path/filepath.IsAbs 4
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
@@ -9081,10 +8878,14 @@ strings:strings.TrimPrefix 3
 strings:strings.TrimSpace 8
 `),
 		dynamic: planInventoryOccurrences(`
+es/admission/execution_roots_darwin.go:readStableDarwinMounts->execution-substrate/es/admission:execution-substrate/es/admission.readBoundedDarwinMounts 1
+es/admission/execution_roots_darwin.go:readStableDarwinMounts->execution-substrate/es/admission:execution-substrate/es/admission.sameStableMountTables 1
 es/admission/mounts.go:materializeValidatedMountEntries->context:(context.Context).Err 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts-><builtin>:(error).Error 1
 es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Context).Err 1
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
+es/admission/stable_mount_table.go:readStableMountTable->call-through-equal 1
+es/admission/stable_mount_table.go:readStableMountTable->call-through-read 2
 es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
@@ -9098,7 +8899,7 @@ es/admission/staging_custody.go:stagingCustody.createFile->reviewed-package-glob
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
-es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 1
+es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 3
 es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
 `),
@@ -9139,18 +8940,28 @@ es/admission/execution_roots_linux.go:linuxHasDescendantMount
 es/admission/execution_roots_linux.go:observeLinuxExecutionRoot
 es/admission/execution_roots_linux.go:parseLinuxMountInfo
 es/admission/execution_roots_linux.go:platformObserveExecutionRoots
-es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo
 es/admission/execution_roots_linux.go:readStableLinuxMountInfo
 es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
 		inventory.reachable = linuxReachable
+		linuxDynamic := make([]string, 0, len(inventory.dynamic)+1)
+		for _, value := range inventory.dynamic {
+			if strings.HasPrefix(value, "es/admission/execution_roots_darwin.go:") {
+				continue
+			}
+			linuxDynamic = append(linuxDynamic, value)
+		}
+		linuxDynamic = append(linuxDynamic,
+			"es/admission/execution_roots_linux.go:readStableLinuxMountInfo->"+
+				"execution-substrate/es/admission:execution-substrate/es/admission.readBoundedLinuxMountInfo")
+		sort.Strings(linuxDynamic)
+		inventory.dynamic = linuxDynamic
 		inventory.external = planInventoryOccurrences(`
 builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 51
+builtin.len 48
 builtin.make 13
-bytes:bytes.Equal 1
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
 context:context.Cause 1
@@ -9165,7 +8976,7 @@ errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
 execution-substrate/internal/mountinfo:execution-substrate/internal/mountinfo.ParseRecord 1
-fmt:fmt.Errorf 132
+fmt:fmt.Errorf 130
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -9183,8 +8994,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Openat2 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
-io:io.LimitReader 1
-io:io.ReadAll 2
+io:io.ReadAll 1
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9192,9 +9002,8 @@ net/url:(*net/url.URL).ResolveReference 3
 net/url:(*net/url.URL).String 3
 net/url:(net/url.Values).Encode 1
 net/url:(net/url.Values).Set 1
-os:(*os.File).Close 2
+os:(*os.File).Close 1
 os:os.NewFile 1
-os:os.Open 1
 os:os.Readlink 1
 path/filepath:path/filepath.Base 1
 path/filepath:path/filepath.Clean 5
@@ -9223,7 +9032,6 @@ strings:strings.Split 6
 strings:strings.TrimPrefix 5
 strings:strings.TrimSpace 8
 `)
-		inventory.structured = append(inventory.structured, "es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo->io:io.ReadAll")
 		sort.Strings(inventory.reachable)
 		sort.Strings(inventory.external)
 		sort.Strings(inventory.structured)
@@ -9653,21 +9461,6 @@ func planRequireNamedType(pkg *typedProductionPackage, name string) *types.Named
 	}
 	named, _ := typeName.Type().(*types.Named)
 	return named
-}
-
-func planStructFieldSet(named *types.Named) map[*types.Var]bool {
-	result := make(map[*types.Var]bool)
-	if named == nil {
-		return result
-	}
-	structure, _ := named.Underlying().(*types.Struct)
-	if structure == nil {
-		return result
-	}
-	for index := 0; index < structure.NumFields(); index++ {
-		result[structure.Field(index)] = true
-	}
-	return result
 }
 
 func planStructFieldByName(named *types.Named, name string) *types.Var {

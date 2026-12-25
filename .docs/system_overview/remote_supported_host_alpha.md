@@ -4393,6 +4393,9 @@ Renew behavior:
   `scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh`.
 - The remote command invokes only `--status` or `--execute-renew` through
   `ssh -tt`; it passes no helper override flags.
+- Before `sudo` may ask for a password, the remote command enters the stage
+  folder that this run made and starts the helper by its name inside it. When
+  that folder is gone or replaced by then, nothing runs.
 - Current renewal is design-blocked because no authoritative Remote Alpha CA
   custody/signing topology exists for this host-local operator client
   identity.
@@ -5659,11 +5662,11 @@ The active repo-derived AGS service inputs for that landed step remain:
 `Current invariant`: the ARS and EGS hardening helpers and the ES config/TLS
 preparation write a service's config and the files of its TLS folder only with
 `remote_alpha_write_service_file`
-(`scripts/internal/remote_alpha_service_file.sh`; each of the three carries an
-identical copy, because a helper is staged on its own, and a test keeps the
-copies identical). It writes a new file in the same folder, gives it the
-service's group and mode `0640` before the first byte, and renames it over the
-old one when it is complete and on disk. So:
+(`scripts/internal/remote_alpha_service_file.sh`; each helper that uses it
+carries an identical copy, because a helper is staged on its own, and a test
+keeps the copies identical). It writes a new file in the same folder, gives it
+the service's group and mode `0640` before the first byte, and renames it over
+the old one when it is complete and on disk. So:
 
 - no account but root and the service's group can open the new content at any
   time
@@ -5689,9 +5692,96 @@ it, and a helper stops at the first file that it cannot write. On a later run
 the source of each TLS file is the file itself, which is then written again
 with the same content.
 
-The helpers do not set a umask of their own: the summary folder and the
-systemd drop-in folder that they create must stay readable for the accounts
-that read them.
+The ARS, EGS and AGS hardening helpers write the service's systemd drop-in
+with the same function, for the group `root`, and then give it mode `0644`: it
+holds no secret. systemd takes the service's account from it. So a helper
+restarts the service only when the complete drop-in is in place and on disk
+and systemd has loaded it: after the reload, `systemctl show` must give the
+drop-in's user and group for the service. Another drop-in can override them,
+and `systemctl cat <service>` shows which. When one of these steps fails, the
+helper says that it did not restart the service, and stops; once the cause is
+gone, run it again. A umask that another drop-in gives does not stop it: by
+then the service's files belong to the new account, so the helper restarts the
+service and reports that umask as a failure afterwards.
+
+The Vault service-user migration writes Vault's drop-in in the same way, as a
+new file with mode `0644` that it syncs and renames over the old one, and
+makes the same checks. When it fails before it has restarted Vault, it puts
+the old drop-in back, or leaves none when there was none. So Vault keeps its
+account then, also when something else restarts it.
+
+systemd runs what a drop-in says as root, and it reads several folders for
+them. So all four look at the folder of their own drop-in and at each folder
+from which systemd has loaded one for the service (`systemctl show <service> -p
+DropInPaths`), and at each entry in these folders. They look before they change
+anything of the service, and once more after systemd has loaded the new
+drop-in. When a folder or an entry is a link, belongs to another account than
+root, or can be written by others than root, the tool names it and stops; the
+plan of the Vault migration has it as the blocker `service_dropin`. Read the
+file, and then replace it with a new file of root's, or remove it. A new owner
+and mode for the old file are not enough, because whoever had it open can still
+write to it. For Vault, replace the file and do not remove it: by a drop-in
+that names the Vault user, the migration knows a Vault that ran as that user
+before. The folder of the tool's own drop-in gets mode `0755`, whether it is
+new or not and whatever the caller's umask is.
+
+The helpers do not set a umask of their own: the summary folder that they
+create must stay readable for the accounts that read it. Each of the four
+removes the summary of an earlier run when it starts, so a run that stops early
+leaves none that says it passed.
+
+A service writes files as the account that it runs under, up to the moment it
+ends. So the ARS hardening and the Vault migration hand its files over while it
+is stopped. They start it afterwards, also when they refuse a file or get
+`SIGHUP`, `SIGINT` (Ctrl-C) or `SIGTERM` meanwhile. They do that with
+`systemctl restart`, because systemd passes a restart on to the units that need
+the service, such as one that unseals Vault, and a start not. Before it, they
+let systemd forget the service's earlier starts (`systemctl reset-failed`), so
+its start limit does not keep it stopped. What else ends the tool in that
+moment can leave the service stopped: `SIGKILL`, Ctrl-\, or a host that goes
+down. Ctrl-Z leaves it stopped until the tool goes on (`fg`). And bash 5.2
+hangs, in any script, when a Ctrl-C comes in the instant in which it starts to
+wait for a command. That is rare; when a tool does not go on after a Ctrl-C,
+end its `bash` process, not `sudo`, with `SIGKILL`, and wait until none of its
+`python3` processes is left. Run the tool again then, and do what it says. The
+ARS hardening finishes the work in that run. The Vault migration can refuse
+first, more than once: with its drop-in in place it takes no file for Vault's
+by itself, and says for each file, or for the storage, how to hand it over.
+Vault stays stopped until an apply passes.
+
+While such a tool has the service stopped, systemd also stops each unit that is
+bound to it (`BindsTo=`, or `StopPropagatedFrom=`) and what needs that unit, and
+starts none of them again. So both tools refuse while a bound unit runs, before
+they change anything and once more after systemd has loaded the drop-in. They
+name the units; the plan of the Vault migration has them as the blocker
+`bound_units`. Stop them, run the tool, and then start them and what stopped
+with them. Any other unit that needs the service sees one restart, as with
+`systemctl restart`, unless it ends by itself when the service does.
+
+A unit that needs the service can end by itself when the service does. Without
+`Restart=` it then stays down: start it after the run. When systemd restarts it
+(`Restart=`), it starts the service with it, and that cancels a stop that still
+runs. So both tools also refuse, at the same two moments, while a unit runs that
+needs the service, itself or through other units, and that systemd restarts less
+than a second after its end (`RestartSec=`; without one, 100 ms). They name the
+units and their delays; the plan of the Vault migration has them as the blocker
+`restarting_units`. Stop them, run the tool, and start them again, or give them
+a longer `RestartSec=`. When the service needs longer to end than such a unit's
+delay, its stop can still be canceled. The tool then restarts the service and
+fails; stop the unit that started it, and run the tool again.
+
+The checks at the end of a run fail for a service that you stopped for it, such
+as ES. Start that service then, and look at its health yourself.
+
+The unit says only which account systemd would use. So after the restart and
+the health checks, each of the four also reads the account of the service's
+main process, and fails when it is not the service's own. `service.user` and
+`service.group` in the summaries of the three helpers are that process's
+account, and the apply summary of the Vault migration has it as
+`post_apply_checks.vault_process`. It is the process's effective user and
+group. A process that keeps root as its real user, or an older one that a unit
+with `KillMode=process` leaves behind, is not seen; no unit in this repository
+does either.
 
 ### Landed ARS De-root Step
 
@@ -6754,10 +6844,23 @@ The required operator flow for this binary-deployment surface is:
    to `es-binary-deployment-apply-summary.json`. It does so only when apply
    names the summary last on its stdout, which apply does once it has written
    it: without that line, a file at the path is incomplete or an earlier
-   run's. With `--apply` the wrapper first removes an earlier run's file of
-   that name from the output folder, so a run that stops, at whatever step,
-   leaves none there.
+   run's. With `--apply` the wrapper removes an earlier run's file of that
+   name from the output folder before it stages anything, so a run that
+   stops, at whatever step, leaves none there.
    `scripts/remote_alpha_stage_es_binaries_apply_summary_test.go` holds this.
+   The wrapper removes an earlier run's
+   `es-binary-deployment-helper-staging-record.json` from the output folder
+   before it checks commands or stages anything, in both check-only and apply
+   modes; if it cannot remove it, the run stops there and the error names the
+   path. The wrapper writes the record to a new file beside its path and
+   renames it into place, with mode `0666` minus the umask, so the record is
+   whole or absent: if the record cannot be made, whether a small JSON file it
+   is built from cannot be read or the write fails, one stderr line names the
+   record's path and the reason, with no traceback, a run that would have
+   ended `0` ends `1`, a run that already failed keeps its exit code, the host
+   cleanup and the removal of the temporary folder still run, and the bytes
+   of a record that is written are unchanged.
+   `scripts/remote_alpha_deploy_run_record_test.go` holds this.
    Root refuses to write the
    summary through a symbolic link, and then names the backup path in its
    error instead. A hard link at that path is not refused: root writes the
@@ -6788,6 +6891,62 @@ The required operator flow for this binary-deployment surface is:
    `scripts/remote_alpha_stage_es_binaries_test.go` holds the summary paths,
    the fetch, the host's three answers and the kept artifact root, with and
    without `--interactive-sudo`.
+   `remote_cleanup_completed` is `true` only when every folder the run had
+   to remove on the host is gone, after the check ran and found it not
+   there, after a success, failed deployment or failed later step;
+   `transient_staging_removed` follows it, with two exceptions where it stays
+   `false`: an artifact root kept on purpose for an unfetched summary, which
+   is not a failed cleanup, and an `--interactive-sudo` run that ends early,
+   because a batch whose connection broke may still run and stage again. A run
+   that stops at the noninteractive sudo check before it makes any folder on
+   the host has nothing to clean up: both fields are `true`, no cleanup batch
+   runs and no cleanup line is printed, and the other fields, including
+   `remote_staged_path`, keep their values; with `--interactive-sudo` the
+   first host step already makes a folder. When the connection broke while
+   apply ran without `--interactive-sudo` (apply's exit status is 128 or
+   more), or the wrapper itself was stopped before apply ended, apply may
+   still run and need its programs: the cleanup removes the upload folder and
+   any unkept artifact root, leaves root's staging folder, says in one line
+   `cleanup left <folder> on <host> because apply may still run`, and both
+   fields are `false`. The host batch tries every folder even
+   if one removal fails and fails at the
+   end if a folder remains. The two user-owned `/tmp` folders are checked
+   as the SSH user. Without a password the root-owned staging folder is
+   checked with `sudo -n`, as it is removed; only explicit "there" and "not
+   there" answers count, and any other status, such as sudo refusing, is
+   "cannot tell" (sudo's stdout or stderr does not change the answer).
+   With `--interactive-sudo` the cleanup batch has no sudo and walks from
+   `/` to the staging folder's parent: an existing parent the user cannot
+   search is "cannot tell", while a missing parent means the folder is
+   gone. Each interactive batch looks with sudo, at its end, at whether the
+   staging folder is gone and leaves that answer in the run's artifact folder,
+   where the cleanup reads it before it removes that folder; it opens the
+   file of its answer once, before it makes the staging folder, which takes
+   the previous answer back, and a batch that cannot open it stops there.
+   A batch that is stopped while root still copies looks only after the
+   copying has ended.
+   Each staging batch enters the run's own upload folder in `/tmp`, and an
+   interactive one also its artifact folder, and uses bare file names there
+   (`remote_alpha_enter_run_folder`), so a batch that still runs when the
+   cleanup has removed them stops and does not start root's helper.
+   Only the exact answer "gone" counts as gone and the exact answer "left"
+   as left; an empty, cut-off or other answer counts as "cannot tell", and the
+   answer is used only when the walk cannot tell. With no answer file at all
+   no interactive batch reached staging, so nothing is said about it, also
+   when sudo refused its password. "Cannot tell" counts as not removed, sets the record false and
+   prints one stderr line, `cleanup cannot tell whether <folder> is gone on
+   <host>`; a folder left prints `cleanup left <folder> on <host>` once
+   and sets it false too. When the cleanup batch cannot run (exit other
+   than 0 and 3), one more stderr line in both modes, on the way out and in
+   the visible interactive cleanup, names the host and the folders that may
+   be left, and the record stays false. The exit status stays the one the
+   deployment or failed step gave. When the run stops before it makes any
+   folder on the host, the cleanup counts as complete and no cleanup batch
+   runs. In `--interactive-sudo` mode the interactive batch removes the
+   root-owned staging folder itself, its EXIT trap does not make the artifact
+   folder again after the cleanup removed it, and keeps the batch's exit
+   status, and the cleanup checks that folder too.
+   `--keep-staging-on-failure` leaves all of this unchanged.
 6. Do not widen this helper flow into service-user changes, config/TLS
    rewrites, staging/results ownership changes, Nomad task-user changes,
    helper or selector redesign, Vault handoff redesign, or governed proof.
@@ -7337,9 +7496,29 @@ Required behavior for this helper:
   it
 - recreate the raft path for the Vault service user and group with restrictive
   permissions
+- run the Vault CLI only against an `https://` address and with a CA file that
+  the operator can read, so that Vault's certificate is always checked before
+  the CLI sends anything. The CA file is the one named by `--vault-cacert`,
+  else by `VAULT_CACERT`, else by `tls_client_ca_file` or `tls_ca_file` in
+  Vault's config. Without such an address or file, `--execute-reset` and
+  `--unseal-only` refuse before they change anything, and `--dry-run` says so
+  and does not ask Vault for its status
+- give the Vault CLI only `PATH`, `TERM`, that address, that CA file and the
+  operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
+  that does not exist. No other setting of the operator reaches the CLI: no
+  other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
+  saved HCP session
+- when Vault runs, ask it for its status before the confirmation of
+  `--execute-reset`, and refuse when no answer comes with that address and CA
+  file. When another Vault still answers there once the service has stopped,
+  move nothing and leave the service stopped
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
-  the output
+  the output. Ask the operator to be ready for the new key and token before the
+  stop, and wait for nobody between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it
+- stop the new Vault again when the reset ends before that init has succeeded:
+  no answer, a failed start or init, Ctrl-C
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7378,6 +7557,55 @@ the repo-supported workload-auth checker after unseal, and print the Mac-side
 Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
+
+After a lost connection, do not count on that stop. The helper can end before
+it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
+stop it at all: after a lost connection `sudo` asks for the password again,
+even when it was given shortly before. The helper also cannot stop it when it
+is killed outright (`kill -9`). A new Vault that was stopped starts again with
+the host when its service is enabled. In all of these cases, run
+`--execute-reset` again without delay, or keep Vault stopped with
+`sudo systemctl disable --now vault`.
+
+The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
+helper refuses there, the operator runs it on the host with the option that
+its message names:
+
+1. Copy the helper from the checkout to the operator's home on the host, and
+   log in there:
+
+   ```bash
+   scp scripts/remote_alpha_reset_disposable_vault.sh <ssh-target>:
+   ssh <ssh-target>
+   ```
+
+2. If only Vault's account can read Vault's CA file, make a copy that the
+   operator can read. A CA certificate is not secret, but keep the copy in the
+   operator's own home, where nobody else can replace it:
+
+   ```bash
+   sudo install -m 0600 -o "$(id -un)" <vault-ca-file> "$HOME/vault-ca.pem"
+   ```
+
+3. Look first: when Vault runs, the dry run must show its status. Then reset:
+
+   ```bash
+   bash remote_alpha_reset_disposable_vault.sh --dry-run --vault-cacert "$HOME/vault-ca.pem"
+   bash remote_alpha_reset_disposable_vault.sh --execute-reset --vault-cacert "$HOME/vault-ca.pem"
+   ```
+
+4. Remove both files:
+
+   ```bash
+   rm remote_alpha_reset_disposable_vault.sh "$HOME/vault-ca.pem"
+   ```
+
+To unseal only, neither the helper nor a copy is needed. Root can read the CA
+file:
+
+```bash
+sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>
+```
 
 After a manual reset/rebootstrap, operators must refresh Infrastructure
 Manager evidence from the Mac side before treating runtime-identity readiness
@@ -7501,7 +7729,9 @@ Default behavior must stay `check_only` and non-mutating. That preflight must:
 
 - validate the target dedicated Vault service account, typically `vault:vault`
   or a configured equivalent
-- inspect the current Vault service identity without mutating it
+- inspect the current Vault service identity without mutating it: the unit's
+  account and the account of the main process, which stays the old one until
+  Vault restarts
 - inspect the planned Vault systemd drop-in or equivalent unit changes
 - validate the Vault config read path, any local storage path, any log path,
   any audit-device path, and TLS read paths needed by Vault
@@ -7552,22 +7782,37 @@ such as `/etc` or `/var/log`), a log, audit or storage directory that vault can
 only read now and the apply would make writable by it, a storage directory that
 is not Vault's own or inside one, and a directory the plan would give two
 owners. Apply opens every
-path without following links, checks all of them before changing any, changes
-the path owners before it installs the drop-in, takes a config or TLS file's
-directory to `root:<vault group>` before the file, changes only regular files
-with one link, and refuses anything else with a summary that says whether a
-path had already changed. Once the unit already runs as the Vault user, a
-process of that account may have moved or renamed entries in the directories
-it owns, so the plan and the apply also refuse a config or TLS file that vault
-cannot read now, and the apply refuses a storage entry vault does not own,
-instead of opening either up to vault (red-team re-check 06 of PR #49, RC-1).
-While the unit still runs as root, those files are root's by design and the
-apply hands them over.
+path without following links, checks all of them before changing any, takes a
+config or TLS file's directory to `root:<vault group>` before the file, changes
+only regular files with one link, and refuses anything else with a summary
+that says whether a path had already changed. It installs the drop-in, lets
+systemd load it and stops Vault. Then it checks all paths again, changes them,
+and restarts Vault. Once the unit runs as the Vault user, or the drop-in of an
+earlier apply is there, a process of that account may have moved or renamed
+entries in the directories it owns, so the plan and the apply also refuse a
+config or TLS file that vault cannot read now, and the apply refuses a storage
+entry vault does not own, instead of opening either up to vault (red-team
+re-check 06 of PR #49, RC-1). Before that, those files are root's by design
+and the apply hands them over.
+
+`Current invariant`: Vault as the Vault user cannot use a storage file that
+belongs to another account. Such a file can be Vault's own, from a time when it
+ran as root again, or one that somebody put there, and only the operator can
+tell. So when the storage directory has the owner and mode that an apply gives
+it (`0750`), the plan has the blocker `storage_access` for such files, and the
+apply changes nothing. After the restart the apply looks once more, and fails
+when there is one. The messages give the number of the files, the command that
+lists them, and the commands that stop Vault and hand them over; the summary is
+open to every account, and the names of files in the storage can be the names of
+secrets. `scripts/remote_alpha_vault_storage_owner_test.go` holds this.
 
 The apply summary must record changed paths, backups, rollback path,
 post-apply checks, skipped checks, redaction status, and explicit non-claims.
 Required post-apply checks are Vault `/v1/sys/health` or an equivalent local
-health check, ES `/health`, and ES `GET /v1/executions:contract`. Lowest-cost
+health check, ES `/health`, ES `GET /v1/executions:contract`, that Vault's
+main process runs as the dedicated account with umask `0027`
+(`vault_process`), and that every file in a local storage path belongs to that
+account (`vault_storage`). Lowest-cost
 governed execution smoke must run only when the operator supplies the
 documented smoke profile plus command; otherwise the summary must record that
 smoke as `skipped`, not passed.
@@ -8476,18 +8721,52 @@ copy's SHA-256, and that `created.json` names only `/etc/nomad.d/tls`)
 before it touches a service, stops ES and Nomad and confirms that both are
 stopped (if either will not stop, nothing is put back and the result is
 `rollback_failed`), puts every backed-up file back with its owner and mode,
-removes `/etc/nomad.d/tls`, starts Nomad and ES, and requires Nomad to name
-a leader within 90 seconds at the address the restored `nomad.hcl` serves
-(plain HTTP after a full restore), because ES's `/health` does not ask
-Nomad. It records `rolled_back`, `rolled_back_unhealthy` when ES's and
-AGS's `/health` do not answer as ready, or ES's contract does not answer
-200, within 60 seconds, or `rollback_failed`, with the failure.
+and removes every path `apply` created. Every file and every created path
+is tried: after verifying the backup, a file that cannot be put back or
+does not match its backup afterwards in bytes, mode, owner or group, or a
+created path that cannot be removed, is recorded with its path and error
+and the restore goes on with the next one. The result names the paths put
+back in `restored` (with `changed`), absent at the backup in
+`absent_at_backup`, removed in `removed`, and failed in `failed`, each with
+its error; a result with any failed path is a failed restore. An incomplete restore starts
+nothing: Nomad and ES stay stopped, because old and new files side by side
+must not run. A reboot of the host starts both again, so finish the restore
+before one. Only a restore with every file back and every created path
+removed starts Nomad and ES, and requires Nomad to name a leader within 90
+seconds at the address the restored `nomad.hcl` serves (plain HTTP after a
+full restore), because ES's `/health` does not ask Nomad. It then waits up to
+60 seconds until ES and AGS answer as ready, and looks at the host once more.
+That last look, which the report shows, decides: `rolled_back` needs every
+service active, ES's and AGS's `/health` ready, ES's contract at 200 and a
+Nomad that still names a leader (`nomad_leader` is in the report only when it
+names none). Otherwise the result is `rolled_back_unhealthy`, and
+`after_rollback_problem` says why, also when the state cannot be read, for
+example because `systemctl` does not answer for every service, or the wait
+could not ask at all (`error` in `after_rollback`). A restore that fails is
+`rollback_failed`, with the failure. A `rollback_failed` always records
+`after_rollback`: the state of the services, the health answers and a Nomad
+without a leader, read once without waiting, in every case (a service that does not stop, a file
+that cannot be put back, a service that does not start, a Nomad without a
+leader); what the restore put back and removed before the failure is in
+the rollback result too. If reading part of the state for `after_rollback`
+fails, `rollback_failure` keeps the first error and `after_rollback` records
+what could be read under its name, with an `error` that names what could not
+be read and why. `apply` prints its report before it writes `summary.json`:
+when the summary cannot be written, for example on a disk that turned
+read-only, the last line says so, the printed report is the only copy, and
+`apply` exits 1, also after an upgrade whose result is `applied`. A good
+`apply` ends with the same last look, in `after`: when it isn't good, the
+upgrade stays in place, the result is `applied_unhealthy`, `after_problem`
+says why, and `apply` names the reason and exits 1.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
-1 on any of those failures. Before it stops anything, `rollback` (and
-`restore`) refuses a backup whose `es.json` would not bind a namespace to a
-CA that ES's client CA file holds, or the user CA to `user`, or that would
-put back a `user/` allowlist entry `es.json` no longer lists; no backup may
-hold the client CA file, so the user identity helper's binding and its CA
+1 on any of those failures. `rollback` and `restore`, run by hand, print
+their JSON result even when the restore fails, then fail with the error
+line and exit 1; the error line names the files that are not back, at most
+five of them and then the number of the others. Before it stops anything,
+`rollback` (and `restore`) refuses a backup whose `es.json` would not bind a
+namespace to a CA that ES's client CA file holds, or the user CA to `user`,
+or that would put back a `user/` allowlist entry `es.json` no longer lists;
+no backup may hold the client CA file, so the user identity helper's binding and its CA
 must not come apart. `apply`, `rollback` and `restore` hold the helper's
 lock throughout ("ES upgrade rollback interaction" in the user identity
 section). It refuses a backup of ES PR #54's upgrade
@@ -8516,7 +8795,10 @@ submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
-`scripts/remote_alpha_upgrade_es_host_test.go` and
+`scripts/remote_alpha_upgrade_es_host_test.go`,
+`scripts/remote_alpha_upgrade_es_rollback_report_test.go`,
+`scripts/remote_alpha_upgrade_es_restore_outcome_test.go`,
+`scripts/remote_alpha_upgrade_es_signal_start_test.go` and
 `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,
 `apply`, the in-place check of a migrated host, the automatic rollback, an
 interrupted apply and `rollback` on a host-shaped folder with fake
@@ -8526,8 +8808,11 @@ part; payload binaries whose Go build info names another commit, another Go
 or a modified build; payload files of another owner or group; a validation
 warning about unreadable TLS files; failures at each step after the backup;
 damaged backups; an `apply` whose terminal hangs up and one whose output
-pipe closes; and `build` with a fake Go against a dirty checkout and build
-info that names another commit or a modified build.
+pipe closes; every-file and every-created-path restore attempts, failed
+paths in the result and error line, the whole `after_rollback` state on each
+`rollback_failed` case, and the rollback output kept as before; and `build`
+with a fake Go against a dirty checkout and build info that names another
+commit or a modified build.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under

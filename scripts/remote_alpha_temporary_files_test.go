@@ -403,7 +403,7 @@ func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
 			}
 			if failing == "install" {
 				folders, err := filepath.Glob(filepath.Join(run.fixture.backupRoot, "es-service-tls-renew-*"))
-				if err != nil || len(folders) != 1 || !strings.Contains(run.output, "("+folders[0]+" holds the files from before this run; when earlier runs ended like this, the folder of the first one holds the original files)\n") {
+				if err != nil || len(folders) != 1 || !strings.Contains(run.output, "("+folders[0]+" holds the files from before this run; when the runs just before this one ended like this, too, the folder of the first of them holds the original files)\n") {
 					t.Errorf("the renewal says %q, want the name of its backup folder, %q (%v)", run.output, folders, err)
 				}
 			}

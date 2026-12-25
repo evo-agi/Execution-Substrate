@@ -714,3 +714,416 @@ func TestNewServiceBuildsItsRegistryClientAndRefusesBadSetup(t *testing.T) {
 		})
 	}
 }
+
+// An answer from the registry is read up to 65,536 bytes, and one byte more
+// tells whether it is longer, for refusals and for the health answer.
+func TestRegistryAnswerLimitIs65536Bytes(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		size          int
+		wantTruncated bool
+	}{
+		{"answer of 65536 bytes", 65536, false},
+		{"answer of 65537 bytes", 65537, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buffer := captureLog(t)
+			answer := newEndlessAnswer(`{"error":"x"}`, tc.size)
+			transport := &answeringTransport{
+				statuses: map[string]int{"PUT /v1/blobs/": http.StatusInternalServerError, "POST /v1/artifacts:register": http.StatusCreated},
+				answered: "PUT /v1/blobs/",
+				body:     answer,
+			}
+			publishErr, _ := publishToRegistryURL(t, "https://registry.invalid", &http.Client{Transport: transport})
+			if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable {
+				t.Fatalf("publish with a %d-byte answer = %+v, want 503", tc.size, publishErr)
+			}
+			if answer.read > 65537 {
+				t.Fatalf("AGS read %d bytes of the answer, want at most 65537", answer.read)
+			}
+			events := registryFailureEvents(t, buffer)
+			if len(events) != 1 {
+				t.Fatalf("logged %d artifact_registry_failure events, want 1", len(events))
+			}
+			truncated, _ := events[0]["answer_truncated"].(bool)
+			gotError, _ := events[0]["registry_error"].(string)
+			wantError := "x"
+			if tc.wantTruncated {
+				wantError = ""
+			}
+			if truncated != tc.wantTruncated || events[0]["answer_bytes"] != float64(65536) || gotError != wantError {
+				t.Fatalf("logged %v, want %d bytes read and truncated=%v", events[0], 65536, tc.wantTruncated)
+			}
+		})
+	}
+
+	healthy := `{"status":"healthy","ready":true}`
+	for _, tc := range []struct {
+		name        string
+		size        int
+		wantHealthy bool
+	}{
+		{"health answer of 65536 bytes", 65536, true},
+		{"health answer of 65537 bytes", 65537, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			padded := newEndlessAnswer("", tc.size)
+			copy(padded.content[tc.size-len(healthy):], healthy)
+			client := &dependencyClient{
+				baseURL: mustParseURL(t, "https://registry.invalid"),
+				client: &http.Client{
+					Timeout: time.Minute,
+					Transport: &answeringTransport{
+						statuses: map[string]int{"GET /health": http.StatusOK},
+						answered: "GET /health",
+						body:     padded,
+					},
+				},
+			}
+			if got := client.checkReady(context.Background()); got != tc.wantHealthy {
+				t.Fatalf("health answer of %d bytes: healthy = %v, want %v", tc.size, got, tc.wantHealthy)
+			}
+			if padded.read > 65537 {
+				t.Fatalf("AGS read %d bytes of the health answer, want at most 65537", padded.read)
+			}
+		})
+	}
+}
+
+// A publish request may have 45,005,484 bytes.
+func TestPublishRequestLimitIs45005484Bytes(t *testing.T) {
+	if int64(MaxRequestBytes) != 45005484 {
+		t.Fatalf("MaxRequestBytes = %d, want 45005484", MaxRequestBytes)
+	}
+	tooLarge := RequestTooLarge()
+	if tooLarge.Status != http.StatusRequestEntityTooLarge ||
+		tooLarge.Code != codeRequestTooLarge ||
+		!strings.Contains(tooLarge.Message, "the publish request is longer than the 45005484 bytes") {
+		t.Fatalf("RequestTooLarge = %+v, want 413 %s naming 45005484 bytes", tooLarge, codeRequestTooLarge)
+	}
+}
+
+// Each text field of the registry failure log line is cut after 512 bytes.
+func TestLogFieldCutIs512Bytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"field of 512 bytes", 512},
+		{"field of 513 bytes", 513},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buffer := captureLog(t)
+			value := strings.Repeat("e", tc.size)
+			registryUnavailable(context.Background(), &registryRequestError{operation: "x", err: errors.New(value)})
+			events := registryFailureEvents(t, buffer)
+			if len(events) != 1 {
+				t.Fatalf("logged %d artifact_registry_failure events, want 1", len(events))
+			}
+			logged, _ := events[0]["error"].(string)
+			if logged != value[:512] {
+				t.Fatalf("logged error of %d bytes, want the first 512 bytes", len(logged))
+			}
+		})
+	}
+}
+
+// Each of the three request digest fields accepts a labeled SHA-256 digest
+// that contains the digit 0.
+func TestPublishAcceptsDigestsContainingZeroInEachDigestField(t *testing.T) {
+	digest := "sha256:0" + strings.Repeat("1", 63)
+	for _, tc := range []struct {
+		name string
+		edit func(*PublishRequest)
+	}{
+		{"artifact.intent_digest", func(request *PublishRequest) { request.Artifact.IntentDigest = digest }},
+		{"publication.build_log_digest", func(request *PublishRequest) { request.Publication.BuildLogDigest = digest }},
+		{
+			"admission.derivation.derivation_spec_digest",
+			func(request *PublishRequest) { request.Admission.Derivation.DerivationSpecDigest = digest },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := validPublishRequest()
+			tc.edit(&request)
+			capture, publishErr := publishCaptured(t, operatorTestCaller(), request, nil, http.StatusCreated, http.StatusCreated)
+			if publishErr != nil || !capture.result.Published {
+				t.Fatalf("Publish = %+v, %v, want published", capture.result, publishErr)
+			}
+		})
+	}
+}
+
+// A nil publish request is refused as an invalid request with 400 and the
+// message that the body is required, and no registry is contacted.
+func TestValidatePublishRequestRefusesANilRequest(t *testing.T) {
+	calls := 0
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("stand-in registry answer"))
+	}))
+	t.Cleanup(registry.Close)
+	validation, publishErr := validatePublishRequest(operatorTestCaller(), nil)
+	if publishErr == nil ||
+		publishErr.Status != http.StatusBadRequest ||
+		publishErr.Code != codeInvalidRequest ||
+		publishErr.Message != "request body is required" {
+		t.Fatalf("validatePublishRequest(caller, nil) = %+v, want 400 %s request body is required", publishErr, codeInvalidRequest)
+	}
+	if !reflect.DeepEqual(validation, publishValidation{}) {
+		t.Fatalf("validatePublishRequest(caller, nil) = %+v, want an empty validation", validation)
+	}
+	if calls != 0 {
+		t.Fatalf("a nil request made %d registry calls", calls)
+	}
+	if strings.Contains(publishErr.Message, "stand-in registry answer") {
+		t.Fatalf("refusal message %q carries the stand-in's answer", publishErr.Message)
+	}
+	t.Logf("validatePublishRequest refused a nil request: %v", publishErr)
+}
+
+// Policy decisions with the same rule are ordered by result, others by rule,
+// and the caller's own list keeps its order.
+func TestNormalizePolicyDecisionsOrdersAndKeepsTheCallersList(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input []PolicyDecision
+		want  []PolicyDecision
+	}{
+		{
+			name: "same rule ordered by result",
+			input: []PolicyDecision{
+				{Rule: "allow", Result: "z"},
+				{Rule: "allow", Result: "a"},
+				{Rule: "allow", Result: "m"},
+			},
+			want: []PolicyDecision{
+				{Rule: "allow", Result: "a"},
+				{Rule: "allow", Result: "m"},
+				{Rule: "allow", Result: "z"},
+			},
+		},
+		{
+			name: "different rules ordered by rule",
+			input: []PolicyDecision{
+				{Rule: "z", Result: "a"},
+				{Rule: "a", Result: "z"},
+				{Rule: "m", Result: "b"},
+			},
+			want: []PolicyDecision{
+				{Rule: "a", Result: "z"},
+				{Rule: "m", Result: "b"},
+				{Rule: "z", Result: "a"},
+			},
+		},
+		{
+			name: "more than twelve entries with mixed rules and results",
+			input: []PolicyDecision{
+				{Rule: "release", Result: "gated"},
+				{Rule: "build", Result: "allowed"},
+				{Rule: "release", Result: "allowed"},
+				{Rule: "audit", Result: "recorded"},
+				{Rule: "build", Result: "denied"},
+				{Rule: "release", Result: "denied"},
+				{Rule: "build", Result: "allowed"},
+				{Rule: "inspect", Result: "allowed"},
+				{Rule: "audit", Result: "skipped"},
+				{Rule: "release", Result: "allowed"},
+				{Rule: "build", Result: "gated"},
+				{Rule: "inspect", Result: "denied"},
+				{Rule: "release", Result: "recorded"},
+			},
+			want: []PolicyDecision{
+				{Rule: "audit", Result: "recorded"},
+				{Rule: "audit", Result: "skipped"},
+				{Rule: "build", Result: "allowed"},
+				{Rule: "build", Result: "allowed"},
+				{Rule: "build", Result: "denied"},
+				{Rule: "build", Result: "gated"},
+				{Rule: "inspect", Result: "allowed"},
+				{Rule: "inspect", Result: "denied"},
+				{Rule: "release", Result: "allowed"},
+				{Rule: "release", Result: "allowed"},
+				{Rule: "release", Result: "denied"},
+				{Rule: "release", Result: "gated"},
+				{Rule: "release", Result: "recorded"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := append([]PolicyDecision(nil), tc.input...)
+			got := normalizePolicyDecisions(tc.input)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("normalizePolicyDecisions = %+v, want %+v", got, tc.want)
+			}
+			if !reflect.DeepEqual(tc.input, original) {
+				t.Fatalf("normalizePolicyDecisions changed the caller's list: %+v, want %+v", tc.input, original)
+			}
+		})
+	}
+}
+
+// A malformed dependency address is refused when the client is built with
+// the error of url.Parse.
+func TestNewDependencyClientReportsMalformedURL(t *testing.T) {
+	certFile, keyFile := writeTestClientCertificate(t)
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+	}{
+		{"invalid URL escape", "https://%zz"},
+		{"missing scheme", "://missing-scheme"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := newDependencyClient(config.DependencyConfig{
+				BaseURL:        tc.baseURL,
+				ServerName:     "server.ars.test",
+				ClientCertFile: certFile,
+				ClientKeyFile:  keyFile,
+				RootCAFile:     certFile,
+				TimeoutSeconds: 5,
+			})
+			if client != nil || err == nil || !strings.HasPrefix(err.Error(), "parse dependency url:") {
+				t.Fatalf("newDependencyClient = %v, %v, want no client and a parse dependency url error", client, err)
+			}
+			t.Logf("newDependencyClient refused %q: %v", tc.baseURL, err)
+		})
+	}
+}
+
+// A nil context makes building an HTTP request fail, so dependencyClient
+// returns that error and sends nothing to the registry.
+func TestDependencyClientRequestBuildErrorsWithANilContext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*dependencyClient) error
+		want string
+	}{
+		{
+			name: "blob upload",
+			call: func(client *dependencyClient) error {
+				return client.putBlob(nil, testLabeledDigest("aa"), []byte("payload"))
+			},
+			want: "build blob upload request: net/http: nil Context",
+		},
+		{
+			name: "registration",
+			call: func(client *dependencyClient) error {
+				return client.registerArtifact(nil, arscontract.RegisterArtifactRequest{
+					DiscoveryDigest:  testLabeledDigest("aa"),
+					DescriptorDigest: testLabeledDigest("bb"),
+				})
+			},
+			want: "build register request: net/http: nil Context",
+		},
+		{
+			name: "health request",
+			call: func(client *dependencyClient) error {
+				response, err := client.get(nil, "/health")
+				if response != nil {
+					return errors.New("get returned a response with a nil context")
+				}
+				return err
+			},
+			want: "net/http: nil Context",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("stand-in registry answer"))
+			}))
+			t.Cleanup(registry.Close)
+			baseURL, err := url.Parse(registry.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &dependencyClient{baseURL: baseURL, client: registry.Client()}
+			got := tc.call(client)
+			if got == nil || got.Error() != tc.want {
+				t.Fatalf("%s with a nil context = %v, want %q", tc.name, got, tc.want)
+			}
+			if calls != 0 {
+				t.Fatalf("%s with a nil context made %d registry calls", tc.name, calls)
+			}
+			if strings.Contains(got.Error(), "stand-in registry answer") {
+				t.Fatalf("error %q carries the stand-in's answer", got)
+			}
+			t.Logf("%s with a nil context: %v", tc.name, got)
+		})
+	}
+}
+
+// buildArtifactEvidence propagates the error of CanonicalBytes when the
+// record's claims are invalid.
+func TestBuildArtifactEvidenceReturnsTheCanonicalBytesError(t *testing.T) {
+	identity, err := evidence.NewArtifactIdentity(
+		digestBytes([]byte("payload bytes")),
+		"static-service",
+		testLabeledDigest("aa"),
+		"spiffe://execution.internal/operator/local",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := validPublishRequest()
+	manifest := Manifest{
+		ArtifactDigest:   identity.ArtifactDigest,
+		ArtifactType:     "static-service",
+		IntentDigest:     request.Artifact.IntentDigest,
+		RuntimeInterface: request.Admission.Runtime,
+	}
+	metadata := DerivationMetadata{
+		DerivationSpecDigest: request.Admission.Derivation.DerivationSpecDigest,
+		OutputID:             request.Admission.Derivation.OutputID,
+	}
+	invoker := InvokerInfo{
+		Service:   "operator/local",
+		Principal: "spiffe://execution.internal/operator/local",
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*DerivationMetadata, *PublishRequest)
+		want string
+	}{
+		{
+			name: "invalid derivation digest",
+			edit: func(metadata *DerivationMetadata, request *PublishRequest) {
+				metadata.DerivationSpecDigest = "sha256:not-hex"
+			},
+			want: "claims.admission.authorization.derivation.derivation_spec_digest: must be a labeled sha256 digest",
+		},
+		{
+			name: "blank output id",
+			edit: func(metadata *DerivationMetadata, request *PublishRequest) {
+				metadata.OutputID = " "
+			},
+			want: "claims.admission.authorization.derivation.output_id is required",
+		},
+		{
+			name: "invalid target platform",
+			edit: func(metadata *DerivationMetadata, request *PublishRequest) {
+				request.Admission.Workload.TargetPlatform = "wasm"
+			},
+			want: "claims.admission.execution.workload.target_platform must be empty or docker",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			editedMetadata := metadata
+			editedRequest := request
+			tc.edit(&editedMetadata, &editedRequest)
+			service := Service{}
+			record, err := service.buildArtifactEvidence(identity, manifest, editedMetadata, editedRequest, invoker)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("buildArtifactEvidence() = %v, want %q", err, tc.want)
+			}
+			if !reflect.DeepEqual(record, evidence.ArtifactEvidence{}) {
+				t.Fatalf("buildArtifactEvidence() = %+v, want a zero record", record)
+			}
+			t.Logf("buildArtifactEvidence refused the claims: %v", err)
+		})
+	}
+}
