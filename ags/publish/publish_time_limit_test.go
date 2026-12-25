@@ -1,10 +1,13 @@
 package publish
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -52,6 +55,10 @@ func (t *timeLimitedRegistryTransport) RoundTrip(request *http.Request) (*http.R
 }
 
 func timeLimitedPublishService(t *testing.T, transport http.RoundTripper) *Service {
+	return timeLimitedPublishServiceWithTimeout(t, transport, time.Minute)
+}
+
+func timeLimitedPublishServiceWithTimeout(t *testing.T, transport http.RoundTripper, timeout time.Duration) *Service {
 	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -64,9 +71,19 @@ func timeLimitedPublishService(t *testing.T, transport http.RoundTripper) *Servi
 	return &Service{
 		arsClient: &dependencyClient{
 			baseURL: mustParseURL(t, "https://registry.invalid"),
-			client:  &http.Client{Timeout: time.Minute, Transport: transport},
+			client:  &http.Client{Timeout: timeout, Transport: transport},
 		},
 		signer: signer,
+	}
+}
+
+func registryTestResponse(request *http.Request, status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode:    status,
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		Request:       request,
 	}
 }
 
@@ -93,8 +110,8 @@ func TestPublishOutOfTimeBeforeUploadsSendsNothingToTheRegistry(t *testing.T) {
 		t.Fatalf("logged %d artifact_registry_failure events, want 1", len(events))
 	}
 	logged, _ := events[0]["error"].(string)
-	if !strings.Contains(logged, "AGS ran out of time") {
-		t.Fatalf("logged %v, want AGS's own time over", events[0])
+	if !strings.Contains(logged, "AGS ran out of time") || !strings.Contains(logged, "before the registration was sent") {
+		t.Fatalf("logged %v, want AGS's own time over before the registration was sent", events[0])
 	}
 }
 
@@ -123,8 +140,229 @@ func TestPublishOutOfTimeBeforeRegistrationSendsNoRegistration(t *testing.T) {
 	}
 	operation, _ := events[0]["operation"].(string)
 	logged, _ := events[0]["error"].(string)
-	if !strings.HasPrefix(operation, "the registration of discovery record ") || !strings.Contains(logged, "AGS ran out of time") {
-		t.Fatalf("logged %v, want the registration step and AGS's own time over", events[0])
+	if !strings.HasPrefix(operation, "the registration of discovery record ") ||
+		!strings.Contains(logged, "AGS ran out of time") ||
+		!strings.Contains(logged, "before the registration was sent") {
+		t.Fatalf("logged %v, want the registration step and AGS's own time over before it was sent", events[0])
+	}
+}
+
+// A registry answer that arrived when AGS's own time ended is passed on as
+// that answer means today, not replaced by a timeout message.
+func TestPublishPassesOnARegistryAnswerWhenItsOwnTimeEnds(t *testing.T) {
+	baseline, baselineErr := publishCaptured(t, operatorTestCaller(), validPublishRequest(), nil, http.StatusCreated, http.StatusCreated)
+	if baselineErr != nil {
+		t.Fatalf("baseline publish: %+v", baselineErr)
+	}
+
+	t.Run("an upload answer", func(t *testing.T) {
+		buffer := captureLog(t)
+		answerBody := `{"error":"late registry refusal","digest":"` + baseline.result.PayloadDigest + `"}`
+		transport := &lateRegistryAnswerTransport{
+			answerUpload: 1,
+			status:       http.StatusInternalServerError,
+			body:         answerBody,
+		}
+		service := timeLimitedPublishService(t, transport)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		result, publishErr := service.Publish(ctx, operatorTestCaller(), validPublishRequest())
+		wantMessage := fmt.Sprintf(
+			"the artifact registry answered 500 to the upload of blob %s; publish again once the artifact registry is healthy",
+			baseline.result.PayloadDigest,
+		)
+		if result != (PublishResult{}) || publishErr == nil ||
+			publishErr.Status != http.StatusServiceUnavailable ||
+			publishErr.Code != codeDependencyError ||
+			publishErr.Message != wantMessage {
+			t.Fatalf("Publish = %+v, %+v, want 503 %s %q", result, publishErr, codeDependencyError, wantMessage)
+		}
+		if ctx.Err() != context.DeadlineExceeded || transport.uploads != 1 || transport.registerCalls != 0 {
+			t.Fatalf("ctx error %v, uploads %d, register calls %d", ctx.Err(), transport.uploads, transport.registerCalls)
+		}
+		events := registryFailureEvents(t, buffer)
+		if len(events) != 1 {
+			t.Fatalf("logged %d artifact_registry_failure events, want 1", len(events))
+		}
+		event := events[0]
+		operation, _ := event["operation"].(string)
+		if operation != "the upload of blob "+baseline.result.PayloadDigest ||
+			event["status"] != float64(http.StatusInternalServerError) ||
+			event["registry_error"] != "late registry refusal" ||
+			event["registry_digest"] != baseline.result.PayloadDigest ||
+			event["error"] != nil {
+			t.Fatalf("logged %v, want the registry's upload refusal, not AGS's own timeout", event)
+		}
+	})
+
+	t.Run("the registration answer", func(t *testing.T) {
+		buffer := captureLog(t)
+		transport := &lateRegistryAnswerTransport{
+			answerRegistration: true,
+			status:             http.StatusConflict,
+			body:               alreadyRegisteredAnswer(baseline.result.ArtifactDigest),
+		}
+		service := timeLimitedPublishService(t, transport)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		result, publishErr := service.Publish(ctx, operatorTestCaller(), validPublishRequest())
+		if result != (PublishResult{}) || publishErr == nil ||
+			publishErr.Status != http.StatusConflict ||
+			publishErr.Code != codeArtifactConflict ||
+			!strings.Contains(publishErr.Message, baseline.result.ArtifactDigest) ||
+			!strings.Contains(publishErr.Message, "already registered with different evidence or manifest") {
+			t.Fatalf("Publish = %+v, %+v, want 409 %s naming the artifact", result, publishErr, codeArtifactConflict)
+		}
+		if ctx.Err() != context.DeadlineExceeded || transport.uploads != 5 || transport.registerCalls != 1 {
+			t.Fatalf("ctx error %v, uploads %d, register calls %d", ctx.Err(), transport.uploads, transport.registerCalls)
+		}
+		if events := registryFailureEvents(t, buffer); len(events) != 0 {
+			t.Fatalf("logged %d artifact_registry_failure events for the registry's conflict, want none: %q", len(events), buffer.String())
+		}
+	})
+}
+
+type lateRegistryAnswerTransport struct {
+	answerUpload       int
+	answerRegistration bool
+	status             int
+	body               string
+	uploads            int
+	registerCalls      int
+}
+
+func (t *lateRegistryAnswerTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	switch {
+	case request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, "/v1/blobs/"):
+		t.uploads++
+		if t.uploads == t.answerUpload {
+			<-request.Context().Done()
+			return registryTestResponse(request, t.status, t.body), nil
+		}
+		return registryTestResponse(request, http.StatusCreated, ""), nil
+	case request.Method == http.MethodPost && request.URL.Path == "/v1/artifacts:register":
+		t.registerCalls++
+		if t.answerRegistration {
+			<-request.Context().Done()
+			return registryTestResponse(request, t.status, t.body), nil
+		}
+		return registryTestResponse(request, http.StatusCreated, ""), nil
+	default:
+		return nil, io.ErrUnexpectedEOF
+	}
+}
+
+// The registry client's own timeout_seconds is not AGS's own publish time:
+// its message and log line stay the dependency failure they were before the
+// publish time limit existed.
+func TestPublishKeepsTheRegistryClientTimeoutAnswerAndLog(t *testing.T) {
+	t.Run("an upload times out", func(t *testing.T) {
+		buffer := captureLog(t)
+		transport := &clientTimeoutTransport{failUpload: 1}
+		service := timeLimitedPublishServiceWithTimeout(t, transport, 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		result, publishErr := service.Publish(ctx, operatorTestCaller(), validPublishRequest())
+		if transport.uploadDigest == "" {
+			t.Fatal("the transport saw no upload digest")
+		}
+		operation := "the upload of blob " + transport.uploadDigest
+		wantMessage := "the artifact registry did not answer " + operation + "; publish again once the artifact registry is reachable"
+		if result != (PublishResult{}) || publishErr == nil ||
+			publishErr.Status != http.StatusServiceUnavailable ||
+			publishErr.Code != codeDependencyError ||
+			publishErr.Message != wantMessage {
+			t.Fatalf("Publish = %+v, %+v, want 503 %s %q", result, publishErr, codeDependencyError, wantMessage)
+		}
+		if ctx.Err() != nil || transport.uploads != 1 || transport.registerCalls != 0 {
+			t.Fatalf("ctx error %v, uploads %d, register calls %d", ctx.Err(), transport.uploads, transport.registerCalls)
+		}
+		wantError := "Put \"https://registry.invalid/v1/blobs/" + transport.uploadDigest +
+			"\": context deadline exceeded"
+		requireRegistryClientTimeoutLog(t, buffer, operation, wantError)
+	})
+
+	t.Run("the registration times out", func(t *testing.T) {
+		buffer := captureLog(t)
+		transport := &clientTimeoutTransport{failRegistration: true}
+		service := timeLimitedPublishServiceWithTimeout(t, transport, 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		result, publishErr := service.Publish(ctx, operatorTestCaller(), validPublishRequest())
+		if transport.discoveryDigest == "" {
+			t.Fatal("the transport saw no discovery digest")
+		}
+		operation := "the registration of discovery record " + transport.discoveryDigest
+		wantMessage := "the artifact registry did not answer " + operation + "; publish again once the artifact registry is reachable"
+		if result != (PublishResult{}) || publishErr == nil ||
+			publishErr.Status != http.StatusServiceUnavailable ||
+			publishErr.Code != codeDependencyError ||
+			publishErr.Message != wantMessage {
+			t.Fatalf("Publish = %+v, %+v, want 503 %s %q", result, publishErr, codeDependencyError, wantMessage)
+		}
+		if ctx.Err() != nil || transport.uploads != 5 || transport.registerCalls != 1 {
+			t.Fatalf("ctx error %v, uploads %d, register calls %d", ctx.Err(), transport.uploads, transport.registerCalls)
+		}
+		wantError := "Post \"https://registry.invalid/v1/artifacts:register\": context deadline exceeded"
+		requireRegistryClientTimeoutLog(t, buffer, operation, wantError)
+	})
+}
+
+func requireRegistryClientTimeoutLog(t *testing.T, buffer *bytes.Buffer, operation string, wantError string) {
+	t.Helper()
+	events := registryFailureEvents(t, buffer)
+	if len(events) != 1 {
+		t.Fatalf("logged %d artifact_registry_failure events, want 1: %q", len(events), buffer.String())
+	}
+	event := events[0]
+	logged, _ := event["error"].(string)
+	withClientTimeout := wantError + " (Client.Timeout exceeded while awaiting headers)"
+	if event["operation"] != operation || (logged != wantError && logged != withClientTimeout) ||
+		event["status"] != nil || event["answer_bytes"] != nil || event["registry_error"] != nil ||
+		strings.Contains(logged, "AGS ran out of time") {
+		t.Fatalf("logged %v, want operation %q and error %q or %q", event, operation, wantError, withClientTimeout)
+	}
+}
+
+type clientTimeoutTransport struct {
+	failUpload       int
+	failRegistration bool
+	uploads          int
+	registerCalls    int
+	uploadDigest     string
+	discoveryDigest  string
+}
+
+func (t *clientTimeoutTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	switch {
+	case request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, "/v1/blobs/"):
+		t.uploads++
+		if t.uploads == t.failUpload {
+			t.uploadDigest = strings.TrimPrefix(request.URL.Path, "/v1/blobs/")
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		}
+		return registryTestResponse(request, http.StatusCreated, ""), nil
+	case request.Method == http.MethodPost && request.URL.Path == "/v1/artifacts:register":
+		t.registerCalls++
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		var stream struct {
+			DiscoveryDigest string `json:"discovery_digest"`
+		}
+		if err := json.Unmarshal(body, &stream); err != nil {
+			return nil, err
+		}
+		t.discoveryDigest = stream.DiscoveryDigest
+		if t.failRegistration {
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		}
+		return registryTestResponse(request, http.StatusCreated, ""), nil
+	default:
+		return nil, io.ErrUnexpectedEOF
 	}
 }
 

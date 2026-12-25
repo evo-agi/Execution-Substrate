@@ -8,8 +8,10 @@ package app_test
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -87,7 +89,7 @@ func wantErrorBody(t *testing.T, message string) string {
 	return `{"success":false,"error":` + string(encoded) + `,"code":"artifact_registry_unavailable"}` + "\n"
 }
 
-func requireOutOfTimeLog(t *testing.T, logText string, operationPrefix string) {
+func requireOutOfTimeLog(t *testing.T, logText string, operationPrefix string, loggedPart string) {
 	t.Helper()
 	events := artifactRegistryFailureEventsFromLog(t, logText)
 	if len(events) != 1 {
@@ -97,8 +99,9 @@ func requireOutOfTimeLog(t *testing.T, logText string, operationPrefix string) {
 	operation, _ := event["operation"].(string)
 	logged, _ := event["error"].(string)
 	if event["service"] != "artifact-governance" || event["dependency"] != "artifact-registry" ||
-		!strings.HasPrefix(operation, operationPrefix) || !strings.Contains(logged, "AGS ran out of time") {
-		t.Fatalf("logged %v, want service, dependency, operation %q and AGS's own time over", event, operationPrefix)
+		!strings.HasPrefix(operation, operationPrefix) || !strings.Contains(logged, "AGS ran out of time") ||
+		!strings.Contains(logged, loggedPart) {
+		t.Fatalf("logged %v, want service, dependency, operation %q, AGS's own time over and %q", event, operationPrefix, loggedPart)
 	}
 	if trace, _ := event["trace_id"].(string); trace == "" {
 		t.Fatalf("logged %v, want the inbound request's trace_id", event)
@@ -114,44 +117,42 @@ func requireOutOfTimeLog(t *testing.T, logText string, operationPrefix string) {
 func TestAGSPublishEndsWithACompleteAnswerAtFourFifthsOfTheWriteTimeout(t *testing.T) {
 	fixture := newTLSFixture(t)
 
-	t.Run("each upload is the slow one", func(t *testing.T) {
-		for slowUpload := 1; slowUpload <= 5; slowUpload++ {
-			t.Run(fmt.Sprintf("upload %d", slowUpload), func(t *testing.T) {
-				registry := startScriptedRegistry(t, fixture)
-				requests := &recordedRegistryRequests{}
-				registry.set(func(request *http.Request, conn net.Conn) {
-					index := requests.record(request)
-					if index == slowUpload {
-						return
-					}
-					writeRaw(conn, rawAnswer("201 Created", "", ""))
-				})
-				ags := startAGSWithTimeLimit(t, fixture, registry.addr, 2)
-				capture := captureProcessLog(t)
-				capture.take()
-				body := publishBodyWithType(t, fmt.Sprintf("slow-upload-%d", slowUpload))
-				head, answer := publishAnswer(t, fixture, ags.Addr(), body)
-				if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
-					t.Fatalf("publish answer head %q, want 503", head)
+	for slowUpload := 1; slowUpload <= 5; slowUpload++ {
+		slowUpload := slowUpload
+		t.Run(fmt.Sprintf("upload %d is the slow one", slowUpload), func(t *testing.T) {
+			t.Parallel()
+			registry := startScriptedRegistry(t, fixture)
+			requests := &recordedRegistryRequests{}
+			registry.set(func(request *http.Request, conn net.Conn) {
+				index := requests.record(request)
+				if index == slowUpload {
+					return
 				}
-				if want := wantErrorBody(t, publishOutOfTimeNotRegisteredMessage); answer != want {
-					t.Fatalf("publish answer body %q, want %q", answer, want)
-				}
-				targets := requests.snapshot()
-				if len(targets) != slowUpload {
-					t.Fatalf("registry received %d requests %v, want only the %d uploads up to the slow one", len(targets), targets, slowUpload)
-				}
-				for _, target := range targets {
-					if !strings.HasPrefix(target, http.MethodPut+" /v1/blobs/") {
-						t.Fatalf("registry received %q, want only uploads before the registration", target)
-					}
-				}
-				requireOutOfTimeLog(t, capture.take(), "the upload of blob ")
+				writeRaw(conn, rawAnswer("201 Created", "", ""))
 			})
-		}
-	})
+			ags := startAGSWithTimeLimit(t, fixture, registry.addr, 2)
+			body := publishBodyWithType(t, fmt.Sprintf("slow-upload-%d", slowUpload))
+			head, answer := publishAnswer(t, fixture, ags.Addr(), body)
+			if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
+				t.Fatalf("publish answer head %q, want 503", head)
+			}
+			if want := wantErrorBody(t, publishOutOfTimeNotRegisteredMessage); answer != want {
+				t.Fatalf("publish answer body %q, want %q", answer, want)
+			}
+			targets := requests.snapshot()
+			if len(targets) != slowUpload {
+				t.Fatalf("registry received %d requests %v, want only the %d uploads up to the slow one", len(targets), targets, slowUpload)
+			}
+			for _, target := range targets {
+				if !strings.HasPrefix(target, http.MethodPut+" /v1/blobs/") {
+					t.Fatalf("registry received %q, want only uploads before the registration", target)
+				}
+			}
+		})
+	}
 
 	t.Run("the registration is the slow one", func(t *testing.T) {
+		t.Parallel()
 		registry := startScriptedRegistry(t, fixture)
 		requests := &recordedRegistryRequests{}
 		registry.set(func(request *http.Request, conn net.Conn) {
@@ -162,8 +163,6 @@ func TestAGSPublishEndsWithACompleteAnswerAtFourFifthsOfTheWriteTimeout(t *testi
 			writeRaw(conn, rawAnswer("201 Created", "", ""))
 		})
 		ags := startAGSWithTimeLimit(t, fixture, registry.addr, 2)
-		capture := captureProcessLog(t)
-		capture.take()
 		head, answer := publishAnswer(t, fixture, ags.Addr(), publishBodyWithType(t, "slow-registration"))
 		if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
 			t.Fatalf("publish answer head %q, want 503", head)
@@ -183,10 +182,10 @@ func TestAGSPublishEndsWithACompleteAnswerAtFourFifthsOfTheWriteTimeout(t *testi
 		if targets[5] != http.MethodPost+" /v1/artifacts:register" {
 			t.Fatalf("registry request 6 is %q, want the registration", targets[5])
 		}
-		requireOutOfTimeLog(t, capture.take(), "the registration of discovery record ")
 	})
 
 	t.Run("all six requests are a little slow and only their sum is too long", func(t *testing.T) {
+		t.Parallel()
 		registry := startScriptedRegistry(t, fixture)
 		requests := &recordedRegistryRequests{}
 		registry.set(func(request *http.Request, conn net.Conn) {
@@ -200,8 +199,6 @@ func TestAGSPublishEndsWithACompleteAnswerAtFourFifthsOfTheWriteTimeout(t *testi
 			writeRaw(conn, rawAnswer("201 Created", "", ""))
 		})
 		ags := startAGSWithTimeLimit(t, fixture, registry.addr, 8)
-		capture := captureProcessLog(t)
-		capture.take()
 		head, answer := publishAnswer(t, fixture, ags.Addr(), publishBodyWithType(t, "slow-sum"))
 		if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
 			t.Fatalf("publish answer head %q, want 503", head)
@@ -216,10 +213,10 @@ func TestAGSPublishEndsWithACompleteAnswerAtFourFifthsOfTheWriteTimeout(t *testi
 		if targets[5] != http.MethodPost+" /v1/artifacts:register" {
 			t.Fatalf("registry request 6 is %q, want the registration", targets[5])
 		}
-		requireOutOfTimeLog(t, capture.take(), "the registration of discovery record ")
 	})
 
 	t.Run("a publish that ends in time succeeds", func(t *testing.T) {
+		t.Parallel()
 		registry := startScriptedRegistry(t, fixture)
 		requests := &recordedRegistryRequests{}
 		registry.set(func(request *http.Request, conn net.Conn) {
@@ -243,6 +240,103 @@ func TestAGSPublishEndsWithACompleteAnswerAtFourFifthsOfTheWriteTimeout(t *testi
 		if got := len(requests.snapshot()); got != 6 {
 			t.Fatalf("registry received %d requests, want five uploads and the registration", got)
 		}
+	})
+
+	t.Run("the body arrives slowly", func(t *testing.T) {
+		t.Parallel()
+		registry := startScriptedRegistry(t, fixture)
+		requests := &recordedRegistryRequests{}
+		registry.set(func(request *http.Request, conn net.Conn) {
+			requests.record(request)
+			writeRaw(conn, rawAnswer("201 Created", "", ""))
+		})
+		ags := startAGSWithTimeLimit(t, fixture, registry.addr, 5)
+		body := publishBodyWithType(t, "slow-body")
+		conn, err := tls.Dial("tcp", ags.Addr(), fixture.clientTLSConfigForServer(t, fixture.agsServerName, operatorCallerPath, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		header := fmt.Sprintf(
+			"POST /v1/artifacts:publish HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+			ags.Addr(),
+			len(body),
+		)
+		split := len(body) / 2
+		if _, err := io.WriteString(conn, header); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(body[:split]); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(4500 * time.Millisecond)
+		if _, err := conn.Write(body[split:]); err != nil {
+			t.Fatalf("send rest of body: %v", err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("read publish answer: %v (got %q)", err, raw)
+		}
+		head, answer, ok := strings.Cut(string(raw), "\r\n\r\n")
+		if !ok {
+			t.Fatalf("AGS answer has no end of headers: %q", raw)
+		}
+		if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
+			t.Fatalf("publish answer head %q, want 503", head)
+		}
+		if want := wantErrorBody(t, publishOutOfTimeNotRegisteredMessage); answer != want {
+			t.Fatalf("publish answer body %q, want %q", answer, want)
+		}
+		if targets := requests.snapshot(); len(targets) != 0 {
+			t.Fatalf("registry received %v, want no request", targets)
+		}
+	})
+}
+
+// The timeout failure log line says whether the registration was sent.
+func TestAGSPublishOutOfTimeLogsWhetherRegistrationWasSent(t *testing.T) {
+	fixture := newTLSFixture(t)
+
+	t.Run("before the registration was sent", func(t *testing.T) {
+		registry := startScriptedRegistry(t, fixture)
+		requests := &recordedRegistryRequests{}
+		registry.set(func(request *http.Request, conn net.Conn) {
+			if index := requests.record(request); index == 1 {
+				return
+			}
+			writeRaw(conn, rawAnswer("201 Created", "", ""))
+		})
+		ags := startAGSWithTimeLimit(t, fixture, registry.addr, 2)
+		capture := captureProcessLog(t)
+		capture.take()
+		head, answer := publishAnswer(t, fixture, ags.Addr(), publishBodyWithType(t, "log-before-registration"))
+		if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
+			t.Fatalf("publish answer head %q body %q, want 503", head, answer)
+		}
+		requireOutOfTimeLog(t, capture.take(), "the upload of blob ", "before the registration was sent")
+	})
+
+	t.Run("while it waited for the answer to the registration", func(t *testing.T) {
+		registry := startScriptedRegistry(t, fixture)
+		requests := &recordedRegistryRequests{}
+		registry.set(func(request *http.Request, conn net.Conn) {
+			requests.record(request)
+			if request.Method == http.MethodPost {
+				return
+			}
+			writeRaw(conn, rawAnswer("201 Created", "", ""))
+		})
+		ags := startAGSWithTimeLimit(t, fixture, registry.addr, 2)
+		capture := captureProcessLog(t)
+		capture.take()
+		head, answer := publishAnswer(t, fixture, ags.Addr(), publishBodyWithType(t, "log-while-registration"))
+		if statusLine(head) != "HTTP/1.1 503 Service Unavailable" {
+			t.Fatalf("publish answer head %q body %q, want 503", head, answer)
+		}
+		requireOutOfTimeLog(t, capture.take(), "the registration of discovery record ", "while it waited for the answer to the registration")
 	})
 }
 

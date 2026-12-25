@@ -124,21 +124,16 @@ func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
 
 // publishContext returns the context of a publish, which must begin no
 // further upload and no registration once its caller can no longer get the
-// answer. Besides when the caller leaves, it ends at four fifths of the
-// server's write timeout, after which the server closes the connection without
-// an answer. A write timeout of zero sets no limit, as in net/http. Call it
+// answer. It ends when the caller leaves or at four fifths of the server's
+// write timeout, after which the server closes the connection without an
+// answer. A write timeout of zero sets no limit, as in net/http. Call it
 // before r's body is read.
 func publishContext(r *http.Request) (context.Context, context.CancelFunc) {
-	ctx, stop := callerauth.UntilMoreData(r)
 	server, ok := r.Context().Value(http.ServerContextKey).(*http.Server)
 	if !ok || server.WriteTimeout <= 0 {
-		return ctx, stop
+		return r.Context(), func() {}
 	}
-	ctx, cancel := context.WithTimeout(ctx, server.WriteTimeout-server.WriteTimeout/5)
-	return ctx, func() {
-		cancel()
-		stop()
-	}
+	return context.WithTimeout(r.Context(), server.WriteTimeout-server.WriteTimeout/5)
 }
 
 func label(ok bool, healthy string, unhealthy string) string {
