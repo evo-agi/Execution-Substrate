@@ -2996,6 +2996,7 @@ source "$1"
 remote_alpha_host_firewall_defaults
 echo "$REMOTE_ALPHA_HOST_FIREWALL_CLOCK $REMOTE_ALPHA_HOST_FIREWALL_LOCK"`,
 		"bash", filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_host_firewall.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output, err := cmd.CombinedOutput()
 	if want := "/proc/uptime /run/es-host-firewall.lock\n"; err != nil || string(output) != want {
