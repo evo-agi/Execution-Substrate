@@ -30,25 +30,31 @@ func assertSubmitStartedNothing(t *testing.T, f *trustRecheckFixture, result Sub
 }
 
 // The time limit of a Submit cuts off the request that ES is waiting for. The
-// refusal of that step stays the answer: it says which service did not answer,
-// and advice about files in the mounts would send the caller the wrong way.
+// refusal of that step stays the answer, whatever its status: advice about files
+// in the mounts would send the caller the wrong way.
 func TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff(t *testing.T) {
 	for _, step := range []struct {
 		name, path, code, message string
+		status                    int
 		client                    func(*trustRecheckFixture) *http.Client
 	}{
 		{
-			name: "EGS", path: egscontract.NoncedTrustModelPath,
+			name: "EGS", path: egscontract.NoncedTrustModelPath, status: http.StatusServiceUnavailable,
 			code: "trust_model_unavailable", message: "trust model is unavailable",
 			client: func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client },
 		},
 		{
-			name: "ARS", // the path is the artifact's own, set below
+			name: "ARS", status: http.StatusServiceUnavailable, // the path is the artifact's own, set below
 			code: "artifact_evidence_unavailable", message: "artifact discovery read failed",
 			client: func(f *trustRecheckFixture) *http.Client { return f.service.arsClient.client },
 		},
 		{
-			name: "Nomad's access control", path: "/v1/acl/token/self",
+			name: "ARS, the payload for the admission policy", status: http.StatusForbidden, // set below
+			code: codeAdmissionPolicyInputUnavailable, message: admissionPolicyInputUnavailableMessage,
+			client: func(f *trustRecheckFixture) *http.Client { return f.service.arsClient.client },
+		},
+		{
+			name: "Nomad's access control", path: "/v1/acl/token/self", status: http.StatusServiceUnavailable,
 			code: codeExecutionRuntimeUnavailable, message: "execution runtime is unavailable",
 			client: func(f *trustRecheckFixture) *http.Client { return f.service.nomadClient.client },
 		},
@@ -56,8 +62,13 @@ func TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff(t *testing.T) {
 		t.Run(step.name, func(t *testing.T) {
 			f := newTrustRecheckFixture(t)
 			path := step.path
-			if path == "" {
+			switch step.name {
+			case "ARS":
 				path = "/v1/artifacts/" + f.artifact.discovery.Artifact.ArtifactDigest + "/discovery"
+			case "ARS, the payload for the admission policy":
+				// The fixture's own policy reads no payload. This is ES's default one.
+				f.service.admissionPolicyEvaluator = nil
+				path = "/v1/blobs/" + f.artifact.discovery.Payload.Digest + ":bytes"
 			}
 			ctx, end := context.WithCancelCause(testCallerContext())
 			defer end(nil)
@@ -68,7 +79,7 @@ func TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff(t *testing.T) {
 				end(context.DeadlineExceeded)
 			}}
 			result, err := f.service.Submit(ctx, f.request)
-			assertAdmissionError(t, err, http.StatusServiceUnavailable, step.code)
+			assertAdmissionError(t, err, step.status, step.code)
 			if err.Message != step.message {
 				t.Fatalf("message %q, want %q", err.Message, step.message)
 			}

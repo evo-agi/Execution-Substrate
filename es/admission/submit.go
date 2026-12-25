@@ -161,8 +161,9 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 // with 503, the caller would have to look in Nomad.
 //
 // stepErr is the refusal of the step that ran when the context ended, or nil.
-// It stays the answer when the time limit ended the Submit: ES was then waiting
-// for EGS, ARS or Nomad, and only that refusal says for which.
+// It stays the answer when the time limit ended the Submit. If the limit cut off
+// a request to EGS, ARS or Nomad, that is the refusal ES gives whenever this
+// request fails.
 func requestEndedSubmissionError(ctx context.Context, stepErr *Error) *Error {
 	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
 	switch cause := context.Cause(ctx); {

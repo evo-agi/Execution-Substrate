@@ -860,7 +860,7 @@ Staging custody and retention visible in code:
   directory. Once the context has ended, Submit returns
   `requestEndedSubmissionError` without a further file, trust read or Nomad
   request. When the time limit ended it and the step answered with a refusal,
-  that refusal stays the answer: it says which service did not answer. The
+  that refusal stays the answer, the same as whenever that step fails. The
   keyed path's stage measurement runs the revalidation to its end instead: a
   keyed stage has no mounts, so it is small, and the keyed handoff decides
   itself what an ended request means for its claim.

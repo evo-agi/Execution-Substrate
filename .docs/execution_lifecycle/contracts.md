@@ -1602,7 +1602,7 @@ B2 preserves every status and code above and the public
 | Platform-state owner derivation | `500` | `submission_failed` | `derive execution platform state owner failed` |
 | Nomad submission transport, bounded read, decode, trailing document, or missing EvalID | `503` | `submission_failed` | `execution submission failed` |
 | The caller left while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
-| The Submit ran out of time while ES staged or checked the run's files, or earlier without cutting off a request to EGS, ARS or Nomad | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
+| The Submit ran out of time while ES staged or checked the run's files, or earlier, when the step that ran gave no refusal | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
 | The caller sent more while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |
 | Nomad access control not enforced, an anonymous ACL policy present, or ES's own token not a client token | `503` | `execution_runtime_unavailable` | `execution runtime access control check failed` |
 
@@ -1624,9 +1624,12 @@ stays, like that of every other failed submission. A Submit that ends while ES
 resolves the run, checks Nomad's access control, or stages or checks the run's
 files gets the `500` `submission_failed` answer for its cause above, and no run
 was started. Two refusals stand instead: one that came before the end of the
-request, and the one of a request to EGS, ARS or Nomad's access control that
-the time limit cut off. That one says which service did not answer, for example
-`503` `trust_model_unavailable` for EGS, and no run was started. One that ends
+request, and, when the time limit ended it, the one of the step that ran then.
+If the limit cut off a request to EGS, ARS or Nomad's access control, that is
+the refusal ES gives whenever this request fails: for example `503`
+`trust_model_unavailable` for EGS, and `403`
+`admission_policy_input_unavailable` for the payload that the admission policy
+reads from ARS. No run was started then either. One that ends
 while ES reads the second trust model, after it stages and checks the files,
 gets `503` `trust_model_unavailable`, and no run was started. One that ends
 while ES waits for Nomad's answer to the job gets `503` `execution submission
