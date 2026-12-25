@@ -236,5 +236,102 @@ func assertNoPanicRuntimeUnavailable(t *testing.T, call func() *Error) (err *Err
 
 	err = call()
 	assertAdmissionError(t, err, http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable)
+	if err.Message != "execution runtime is unavailable" {
+		t.Fatalf("runtime-unavailable message = %q", err.Message)
+	}
 	return err
+}
+
+func TestLifecycleRoutesRejectInvalidRunIDBeforeNomad(t *testing.T) {
+	for _, route := range lifecycleRouteErrors() {
+		t.Run(route.name, func(t *testing.T) {
+			service := Service{
+				cfg: minimalLifecycleConfig(t),
+				nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					t.Fatalf("invalid run_id reached Nomad: %s %s", r.Method, r.URL.Path)
+				})),
+			}
+			_, err := route.call(&service, testCallerContext(), "not-a-run-id")
+			if err == nil || err.Status != http.StatusBadRequest || err.Code != codeInvalidRunID || err.Message != "run_id is invalid" {
+				t.Fatalf("%s invalid run id = %+v", route.name, err)
+			}
+		})
+	}
+}
+
+func TestLifecycleRoutesPropagateJobLookupFailures(t *testing.T) {
+	for _, test := range []struct {
+		name, wantCode, wantMessage string
+		jobStatus, wantStatus       int
+	}{
+		{"not found", codeExecutionNotFound, "execution was not found", http.StatusNotFound, http.StatusNotFound},
+		{"provider failure", codeExecutionRuntimeUnavailable, "execution runtime returned status 502", http.StatusBadGateway, http.StatusServiceUnavailable},
+	} {
+		for _, route := range lifecycleRouteErrors() {
+			t.Run(test.name+"/"+route.name, func(t *testing.T) {
+				service := Service{
+					cfg: minimalLifecycleConfig(t),
+					nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path != "/v1/job/exec-run-0123456789abcdef" {
+							t.Fatalf("%s job lookup = %s %s", route.name, r.Method, r.URL.Path)
+						}
+						w.WriteHeader(test.jobStatus)
+					})),
+				}
+				_, err := route.call(&service, testCallerContext(), "run-0123456789abcdef")
+				if err == nil || err.Status != test.wantStatus || err.Code != test.wantCode || err.Message != test.wantMessage {
+					t.Fatalf("%s job lookup failure = %+v, want %d %s %q", route.name, err, test.wantStatus, test.wantCode, test.wantMessage)
+				}
+			})
+		}
+	}
+}
+
+func TestStatusAndLogsPropagateAllocationListFailures(t *testing.T) {
+	for _, test := range []struct {
+		name, wantMessage string
+		allocations       func(http.ResponseWriter)
+	}{
+		{"provider failure", "execution runtime returned status 502", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusBadGateway)
+		}},
+		{"invalid response", "execution runtime returned an invalid allocation response", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`[{"ID":`)) }},
+	} {
+		for _, route := range lifecycleRouteErrors()[:2] {
+			t.Run(test.name+"/"+route.name, func(t *testing.T) {
+				service := Service{
+					cfg: minimalLifecycleConfig(t),
+					nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						switch r.URL.Path {
+						case "/v1/job/exec-run-0123456789abcdef":
+							_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+						case "/v1/job/exec-run-0123456789abcdef/allocations":
+							test.allocations(w)
+						default:
+							t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+						}
+					})),
+				}
+				_, err := route.call(&service, testCallerContext(), "run-0123456789abcdef")
+				if err == nil || err.Status != http.StatusServiceUnavailable || err.Code != codeExecutionRuntimeUnavailable || err.Message != test.wantMessage {
+					t.Fatalf("%s allocation list failure = %+v", route.name, err)
+				}
+			})
+		}
+	}
+}
+
+func lifecycleRouteErrors() []lifecycleRoute {
+	return []lifecycleRoute{lifecycleRoutes[0], lifecycleRoutes[1], lifecycleRoutes[3]}
+}
+
+func TestIsTerminalAllocationStatus(t *testing.T) {
+	for status, want := range map[string]bool{
+		"complete": true, "failed": true, "lost": true, " complete ": true,
+		"running": false, "pending": false, "": false,
+	} {
+		if got := isTerminalAllocationStatus(status); got != want {
+			t.Fatalf("isTerminalAllocationStatus(%q) = %t, want %t", status, got, want)
+		}
+	}
 }
