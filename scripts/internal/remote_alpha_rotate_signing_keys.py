@@ -1575,9 +1575,16 @@ def make_backup(state, rotated_data, ags_new):
     will write. The folder gets its final name only once all of it is on
     disk and every config still holds what inspect read."""
     root = backup_root_ready()
-    name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + ags_new["key_id"]
+    # The key of an apply that put everything back is the next apply's new key
+    # again, so its backup can have this second's name: wait for the next one.
+    while True:
+        name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + ags_new["key_id"]
+        final = os.path.join(root, name)
+        if not os.path.lexists(final):
+            break
+        check_stop()
+        time.sleep(0.05)
     incomplete = os.path.join(root, INCOMPLETE_PREFIX + name)
-    final = os.path.join(root, name)
     os.mkdir(incomplete, 0o700)
     try:
         os.chmod(incomplete, 0o700)

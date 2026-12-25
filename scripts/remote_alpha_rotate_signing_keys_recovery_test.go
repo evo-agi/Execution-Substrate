@@ -305,6 +305,56 @@ func TestSigningKeyRotationRechecksTheConfigsBeforeTheBackupIsNamed(t *testing.T
 	}
 }
 
+// An apply that failed and put everything back leaves its key as the next
+// one, so an apply right after it would give its backup the same name, made
+// of the second and that key. It takes a name of its own instead: here the
+// names of this second and the next two are taken when it chooses.
+func TestSigningKeyRotationGivesEachBackupANameOfItsOwn(t *testing.T) {
+	t.Parallel()
+
+	h := newRotationHost(t)
+	h.mark("fail-restart-es-once")
+	stdout, stderr, code := h.run("apply")
+	failed := h.report(stdout, stderr, code)
+	if code != 1 || failed["result"] != "rolled_back" {
+		t.Fatalf("apply with a failing ES: exit %d result %v\n%s", code, failed["result"], stderr)
+	}
+	_, key, _ := strings.Cut(filepath.Base(failed["backup_dir"].(string)), "-")
+	const ended = "{\"result\": \"rolled_back\"}\n"
+	taken := map[string]bool{}
+	var last time.Time
+	stdout, stderr, code = h.runPausedAt("inspected", func() {
+		now := time.Now().UTC().Truncate(time.Second)
+		for i := range 3 {
+			last = now.Add(time.Duration(i) * time.Second)
+			folder := h.path(rotationBackupRoot + "/" + last.Format("20060102T150405Z") + "-" + key)
+			taken[filepath.Base(folder)] = true
+			if err := os.MkdirAll(folder, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// Each looks like the backup of an apply that has ended.
+			if err := os.WriteFile(filepath.Join(folder, "summary.json"), []byte(ended), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}, "apply")
+	done := h.report(stdout, stderr, code)
+	if code != 0 || done["result"] != "rotated" {
+		t.Fatalf("apply right after a failed one: exit %d result %v failure %v\nstderr %s", code, done["result"], done["failure"], stderr)
+	}
+	name := filepath.Base(done["backup_dir"].(string))
+	stamp, sameKey, _ := strings.Cut(name, "-")
+	if at, err := time.Parse("20060102T150405Z", stamp); err != nil || sameKey != key || taken[name] || !at.After(last) {
+		t.Fatalf("the backup is called %s; want a time after %s and the key %s (%v)", name, last.Format("20060102T150405Z"), key, err)
+	}
+	for earlier := range taken {
+		data, err := os.ReadFile(h.path(rotationBackupRoot + "/" + earlier + "/summary.json"))
+		if err != nil || string(data) != ended {
+			t.Errorf("the backup %s changed: %q %v", earlier, data, err)
+		}
+	}
+}
+
 // Each config and the index are read back after the restore puts them
 // back; a file that does not hold its backup then makes the result
 // rollback_failed (Sonnet N36, Opus A19; these test points are new).
