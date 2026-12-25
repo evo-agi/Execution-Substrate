@@ -101,6 +101,7 @@ func makeUnitFiles(t *testing.T, root string, lines []string) {
 // What the look finds in a folder of drop-ins has its own tests.
 func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 	const unit = "units/a-b.service 644"
+	instance := []string{"Names=a-b@c-d.service", "FragmentPath=ROOT/units/a-b@.service"}
 	for _, tc := range []struct {
 		name string
 		// files are made below ROOT.
@@ -113,8 +114,9 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		// other belongs to another account.
 		other string
 		// Refused is a file, a place where systemd looks, or a folder of
-		// drop-ins; without one of them, want is the whole answer.
-		file, place, folder, want string
+		// drop-ins; without one of them, want is the whole answer. The place
+		// is to be left to its owner when it was reached through link.
+		file, place, link, folder, want string
 	}{
 		{name: "files of root's", files: []string{unit, "units/a-b.service.d/50-other.conf 644"}},
 		{name: "a unit that only root reads", files: []string{"units/a-b.service 600"}},
@@ -127,8 +129,15 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		{name: "a link to a file of root's", files: []string{"units/ 755", "far/x.service 644", "units/a-b.service -> ../far/./x.service"}},
 		{name: "a link to a file that a group can write", files: []string{"units/ 755", "far/x.service 664", "units/a-b.service -> ../far/x.service"}, file: "far/x.service"},
 		{name: "a link to a path from / on", files: []string{"units/ 755", "far/x.service 664", "units/a-b.service -> ROOT/far/x.service"}, file: "far/x.service"},
-		{name: "a link into a folder that a group can write", files: []string{"units/ 755", "far/x.service 644", "far/ 775", "units/a-b.service -> ../far/x.service"}, place: "far"},
+		{name: "a link into a folder that a group can write", files: []string{"units/ 755", "far/x.service 644", "far/ 775", "units/a-b.service -> ../far/x.service"}, place: "far", link: "units/a-b.service"},
 		{name: "a link of another account", files: []string{"units/ 755", "far/x.service 644", "units/a-b.service -> ../far/x.service"}, other: "units/a-b.service", place: "units/a-b.service"},
+		{name: "a link into the home of another account", files: []string{"units/ 755", "home/x.service 644", "units/a-b.service -> ../home/x.service"}, other: "home", place: "home", link: "units/a-b.service"},
+		{name: "a link to a file that is not there, in a sticky folder", files: []string{"units/ 755", "tmp/ 1777", "units/a-b.service -> ../tmp/x.service"}, place: "tmp", link: "units/a-b.service"},
+		{name: "a link into a folder whose name begins like that of systemd's", files: []string{"units/ 755", "more-units/ 755", "more/x.service 644", "more/ 775", "units/a-b.service -> ../more/x.service"}, searched: "ROOT/units ROOT/more-units", place: "more", link: "units/a-b.service"},
+		{name: "a link in a folder with a blank in its name", files: []string{"more units/ 755", "far/x.service 644", "far/ 775", "more units/a-b.service -> ../far/x.service"}, says: []string{"FragmentPath=ROOT/more units/a-b.service"}, searched: `"ROOT/more units"`, place: "far", link: "more units/a-b.service"},
+		{name: "a link through a link of root's into a folder that a group can write", files: []string{"units/ 755", "far/x.service 644", "far/ 775", "near/ 755", "near/y.service -> ../far/x.service", "units/a-b.service -> ../near/y.service"}, place: "far", link: "near/y.service"},
+		{name: "a link to another name of the unit, through a link of another account", files: []string{"units/ 755", "more/c.service 644", "home/ 755", "home/hop -> ../more", "units/a-b.service -> ../home/hop/c.service"}, says: []string{"Names=a-b.service c.service", "FragmentPath=ROOT/more/c.service"}, searched: "ROOT/units ROOT/more", other: "home/hop", place: "home/hop", link: "units/a-b.service"},
+		{name: "a link to another name of the unit, through folders of root's", files: []string{"units/ 755", "more/c.service 644", "home/ 755", "home/hop -> ../more", "units/a-b.service -> ../home/hop/c.service"}, says: []string{"Names=a-b.service c.service", "FragmentPath=ROOT/more/c.service"}, searched: "ROOT/units ROOT/more"},
 		{name: "a link to a link", files: []string{"units/ 755", "far/x.service 664", "far/y.service -> x.service", "units/a-b.service -> ../far/y.service"}, file: "far/x.service"},
 		{name: "a link to itself", files: []string{"units/ 755", "units/a-b.service -> a-b.service"}, want: "cannot look at ROOT/units/a-b.service: Too many levels of symbolic links"},
 		{name: "a link to nothing", files: []string{"units/ 755", "units/a-b.service -> /nonexistent/x.service"}},
@@ -138,27 +147,65 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 		{name: "the unit's folder, of another account", files: []string{unit}, other: "units", place: "units"},
 		{name: "a folder above the unit's, which everyone can write", files: []string{"up/units/a-b.service 644", "up/ 757"}, says: []string{"FragmentPath=ROOT/up/units/a-b.service"}, searched: "ROOT/up/units", place: "up"},
 		{name: "a sticky folder above the unit's", files: []string{"up/units/a-b.service 644", "up/ 1777"}, says: []string{"FragmentPath=ROOT/up/units/a-b.service"}, searched: "ROOT/up/units"},
+		{name: "a sticky folder above the unit's, of another account", files: []string{"up/units/a-b.service 644", "up/ 1777"}, says: []string{"FragmentPath=ROOT/up/units/a-b.service"}, searched: "ROOT/up/units", other: "up", place: "up"},
 		{name: "a sticky folder as the unit's", files: []string{unit, "units/ 1777"}, place: "units"},
 		{name: "a unit elsewhere, in a folder that a group can write", files: []string{"units/ 755", "far/a-b.service 644", "far/ 775"}, says: []string{"FragmentPath=ROOT/far/a-b.service"}, place: "far"},
 
 		{name: "another folder for units, which a group can write", files: []string{unit, "more/ 775"}, searched: "ROOT/units ROOT/more", place: "more"},
 		{name: "another folder for units, which is a link of root's", files: []string{unit, "usr/more/ 755", "more -> usr/more"}, searched: "ROOT/more ROOT/units"},
-		{name: "another folder for units, which is a link to one that a group can write", files: []string{unit, "usr/more/ 775", "more -> usr/more"}, searched: "ROOT/more ROOT/units", place: "usr/more"},
+		{name: "another folder for units, which is a link to one that a group can write", files: []string{unit, "usr/more/ 775", "more -> usr/more"}, searched: "ROOT/more ROOT/units", place: "usr/more", link: "more"},
+		{name: "a folder above systemd's own, which it also finds through a link", files: []string{"usr/lib/units/a-b.service 644", "usr/ 775", "lib -> usr/lib"}, says: []string{"FragmentPath=ROOT/lib/units/a-b.service"}, searched: "ROOT/lib/units ROOT/usr/lib/units", place: "usr"},
 		{name: "a folder for units that is not there", files: []string{unit}, searched: "ROOT/more/units ROOT/units"},
 		{name: "a folder for units that is not there, below one that a group can write", files: []string{unit, "more/ 775"}, searched: "ROOT/more/units ROOT/units", place: "more"},
 		{name: "a folder for units that is not there, below a sticky one", files: []string{unit, "more/ 1777"}, searched: "ROOT/more/units ROOT/units", place: "more"},
 		{name: "a folder for units that is not there, below a sticky one that only root can write", files: []string{unit, "more/ 1755"}, searched: "ROOT/more/units ROOT/units"},
-		{name: "a folder for units behind a link, which a group can write", files: []string{unit, "usr/more/units/ 775", "more -> usr/more"}, searched: "ROOT/more/units ROOT/units", place: "usr/more/units"},
+		{name: "a folder for units behind a link, which a group can write", files: []string{unit, "usr/more/units/ 775", "more -> usr/more"}, searched: "ROOT/more/units ROOT/units", place: "usr/more/units", link: "more"},
 		{name: "a folder for units below a file", files: []string{unit, "more 644"}, searched: "ROOT/more/units ROOT/units"},
 		{name: "a folder for units with a blank in its name", files: []string{unit, "more units/ 775"}, searched: `"ROOT/more units" ROOT/units`, place: "more units"},
 
+		{name: "a file for the unit that is not loaded yet, which a group can write", files: []string{unit, "more/a-b.service 664"}, searched: "ROOT/more ROOT/units", file: "more/a-b.service"},
+		{name: "a file for the unit that is not loaded yet, of root's", files: []string{unit, "more/a-b.service 644"}, searched: "ROOT/more ROOT/units"},
+		{name: "a file by another name of the unit, which a group can write", files: []string{unit, "more/c.service 664"}, says: []string{"Names=a-b.service c.service"}, searched: "ROOT/units ROOT/more", file: "more/c.service"},
+		{name: "a file for another unit, which a group can write", files: []string{unit, "units/a-.service 664", "units/service 664"}},
+
+		{name: "a folder of units that start with this one", files: []string{unit, "far/x.service 664", "units/a-b.service.wants/ 755", "units/a-b.service.wants/x.service -> ../../far/x.service"}},
+		{name: "a folder of units that start with this one, which a group can write", files: []string{unit, "units/a-b.service.wants/ 775"}, place: "units/a-b.service.wants"},
+		{name: "a folder of units that start with this one, of another account", files: []string{unit, "units/a-b.service.wants/ 755"}, other: "units/a-b.service.wants", place: "units/a-b.service.wants"},
+		{name: "a folder of units that start with this one, a sticky one", files: []string{unit, "units/a-b.service.wants/ 1777"}, place: "units/a-b.service.wants"},
+		{name: "a folder of units that start with this one, behind a link", files: []string{unit, "far/ 775", "units/a-b.service.wants -> ../far"}, place: "far", link: "units/a-b.service.wants"},
+		{name: "a folder of units that this one needs, which a group can write", files: []string{unit, "more/a-b.service.requires/ 775"}, searched: "ROOT/units ROOT/more", place: "more/a-b.service.requires"},
+		{name: "a folder of units that this one keeps up, which a group can write", files: []string{unit, "units/a-b.service.upholds/ 775"}, place: "units/a-b.service.upholds"},
+		{name: "a folder of units that start with this one, by the beginning of the name", files: []string{unit, "units/a-.service.wants/ 775"}, place: "units/a-.service.wants"},
+		{name: "a folder of units that start with this one, by another name", files: []string{unit, "units/c.service.requires/ 775"}, says: []string{"Names=a-b.service c.service"}, place: "units/c.service.requires"},
+		{name: "a folder of units that start with every service", files: []string{unit, "units/service.wants/ 775"}, place: "units/service.wants"},
+		{name: "a folder of units that start with another unit", files: []string{unit, "units/d.service.wants/ 775"}},
+
 		{name: "a folder above a drop-in elsewhere", files: []string{unit, "far/x.service.d/50.conf 644", "far/ 775"}, says: []string{"DropInPaths=ROOT/far/x.service.d/50.conf"}, place: "far"},
 		{name: "a folder above a drop-in, with odd characters in its name", files: []string{unit, "a\f\x1b'\\\x7f/x.service.d/50.conf 644", "a\f\x1b'\\\x7f/ 775"}, says: []string{"DropInPaths=\"ROOT/a\f\x1b'\\\\\x7f/x.service.d/50.conf\""}, place: "a\f\x1b'\\\x7f"},
+		{name: "a folder above a drop-in, with an equals sign in its name", files: []string{unit, "far=x/x.service.d/50.conf 644", "far=x/ 775"}, says: []string{"DropInPaths=ROOT/far=x/x.service.d/50.conf"}, place: "far=x"},
 		{name: "a folder above the tool's own drop-in", files: []string{unit, "own/ 775"}, place: "own"},
 		{name: "an empty folder for the unit's drop-ins", files: []string{unit, "units/a-b.service.d/ 775"}, folder: "units/a-b.service.d"},
 		{name: "an empty folder for drop-ins by the beginning of the name", files: []string{unit, "units/a-.service.d/ 775"}, folder: "units/a-.service.d"},
+		{name: "an empty folder for drop-ins by the beginning of a name with two dashes", files: []string{unit, "units/a-.service.d/ 775"}, says: []string{"Names=a-b-c.service"}, folder: "units/a-.service.d"},
+		{name: "an empty folder for drop-ins by the longer beginning of a name with two dashes", files: []string{unit, "units/a-b-.service.d/ 775"}, says: []string{"Names=a-b-c.service"}, folder: "units/a-b-.service.d"},
 		{name: "an empty folder for drop-ins by another name", files: []string{unit, "units/c.service.d/ 775"}, says: []string{"Names=a-b.service c.service"}, folder: "units/c.service.d"},
 		{name: "an empty folder for drop-ins by another name with a backslash", files: []string{unit, `units/a\x2dc.service.d/ 775`}, says: []string{`Names=a-b.service "a\\x2dc.service"`}, folder: `units/a\x2dc.service.d`},
+		{name: "an empty folder for drop-ins by a name that is not loaded yet", files: []string{unit, "more/ 755", "more/c.service -> ../units/a-b.service", "units/c.service.d/ 775"}, searched: "ROOT/none ROOT/units ROOT/more", folder: "units/c.service.d"},
+		{name: "an empty folder for drop-ins by a name of a name", files: []string{unit, "units/c.service -> a-b.service", "units/d.service -> c.service", "units/d.service.d/ 775"}, folder: "units/d.service.d"},
+		{name: "an empty folder for drop-ins of the unit that a new link leads to", files: []string{unit, "units/c.service 644", "more/ 755", "more/a-b.service -> ../units/c.service", "units/c.service.d/ 775"}, searched: "ROOT/more ROOT/units", folder: "units/c.service.d"},
+		{name: "an empty folder for drop-ins of another unit that is switched off too", files: []string{"units/ 755", "units/a-b.service -> /dev/null", "units/c.service -> /dev/null", "units/c.service.d/ 775"}},
+		{name: "an empty folder for drop-ins by a name of another unit", files: []string{unit, "units/c.service -> d.service", "units/d.service 644", "units/c.service.d/ 775", "units/d.service.d/ 775"}},
+		{name: "an empty folder for drop-ins by a name without a link", files: []string{unit, "units/c.service 644", "units/c.service.d/ 775"}},
+		{name: "a file for the template, which a group can write", files: []string{"units/a-b@.service 664"}, says: instance, file: "units/a-b@.service"},
+		{name: "a file for the instance, which a group can write", files: []string{"units/a-b@.service 644", "units/a-b@c-d.service 664"}, says: instance, file: "units/a-b@c-d.service"},
+		{name: "an empty folder for the instance's drop-ins", files: []string{"units/a-b@.service 644", "units/a-b@c-d.service.d/ 775"}, says: instance, folder: "units/a-b@c-d.service.d"},
+		{name: "an empty folder for the template's drop-ins", files: []string{"units/a-b@.service 644", "units/a-b@.service.d/ 775"}, says: instance, folder: "units/a-b@.service.d"},
+		{name: "an empty folder for the instance's drop-ins by the beginning of the name", files: []string{"units/a-b@.service 644", "units/a-@c-d.service.d/ 775"}, says: instance, folder: "units/a-@c-d.service.d"},
+		{name: "an empty folder for the template's drop-ins by the beginning of the name", files: []string{"units/a-b@.service 644", "units/a-@.service.d/ 775"}, says: instance, folder: "units/a-@.service.d"},
+		{name: "an empty folder for an instance's drop-ins by the beginning of every name", files: []string{"units/a-b@.service 644", "units/a-.service.d/ 775"}, says: instance, folder: "units/a-.service.d"},
+		{name: "an empty folder for an instance's drop-ins, by a link of its own to another template", files: []string{"units/a-b@.service 644", "units/a-b@c-d.service -> e@.service", "units/e@c-d.service.d/ 775"}, says: instance, folder: "units/e@c-d.service.d"},
+		{name: "an empty folder for an instance's drop-ins, by a link of its template to another one", files: []string{"units/e@.service 644", "units/a-b@.service -> e@.service", "units/e@c-d.service.d/ 775"}, says: instance, folder: "units/e@c-d.service.d"},
+		{name: "empty folders for others than the instance", files: []string{"units/a-b@.service 644", "units/a-b.service.d/ 775", "units/a-b@c-.service.d/ 775", "units/a-b@c.service.d/ 775", "units/c-d.service.d/ 775"}, says: instance},
 		{name: "an empty folder for the drop-ins of all services", files: []string{unit, "more/service.d/ 775"}, searched: "ROOT/units ROOT/more", folder: "more/service.d"},
 		{name: "an empty folder for another unit's drop-ins", files: []string{unit, "units/d.service.d/ 775"}},
 
@@ -207,6 +254,8 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 			switch {
 			case tc.file != "":
 				want = filepath.Join(root, tc.file) + loose + "runs what it says as root; read it, then replace it with a new file of root's that says only what you want, and run this tool again"
+			case tc.link != "":
+				want = filepath.Join(root, tc.place) + loose + "looks there for what a-b.service runs, because the link " + unitFileWord(filepath.Join(root, tc.link)) + " leads there; read what it leads to, then replace the link with a new file or folder of root's that has only what you want, and run this tool again"
 			case tc.place != "":
 				want = unitFileWord(filepath.Join(root, tc.place)) + loose + "looks there for what a-b.service runs; look for what root did not put there, then make it root's, so that only root can write it, and run this tool again"
 			case tc.folder != "":

@@ -5711,8 +5711,12 @@ systemd runs as root what a service's unit file and its drop-ins say, and it
 looks for them in several folders (`systemctl show -p UnitPath`). So all four
 tools look at:
 
-- the unit file that systemd has loaded, and the folders where it looks for
-  units;
+- the unit file that systemd has loaded, the folders where it looks for units,
+  and each file there that it would load for the service with its next reload,
+  also by another name that a link there gives the service;
+- the folders in which an entry makes systemd start another unit with the
+  service (`<service>.service.wants`, `.requires` and `.upholds`), wherever it
+  looks for one;
 - the folder of the tool's own drop-in, each folder from which systemd has
   loaded a drop-in for the service, and each one from which it would take one,
   with each entry in these folders;
@@ -5722,16 +5726,18 @@ They look before they change anything of the service, and once more after
 systemd has loaded the new drop-in. When one of these belongs to another
 account than root, or can be written by others than root, the tool names it and
 stops; the plan of the Vault migration has it as the blocker `unit_files`. The
-tools follow a link of root's to where it leads. Only a folder of drop-ins and
-the entries in it may not be links. A sticky folder that everyone can write
-passes when it is only above the others, because nobody else can replace what
-root has there.
+tools follow a link of root's to where it leads, through every folder on the
+way. Only a folder of drop-ins and the entries in it may not be links. A sticky
+folder that everyone can write passes when it is only above the others, because
+nobody else can replace what root has there.
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,
 because whoever had it open can still write to it. In a folder, first look for
-what root did not put there. For Vault, replace a drop-in and do not remove it:
-by one that names the Vault user, the migration knows a Vault that ran as that
+what root did not put there. When only a link leads to the folder, such as one
+into somebody's home, leave the folder to its owner and replace the link with a
+file or folder of root's. For Vault, replace a drop-in and do not remove it: by
+one that names the Vault user, the migration knows a Vault that ran as that
 user before. The folder of the tool's own drop-in gets mode `0755`, whether it
 is new or not and whatever the caller's umask is.
 
@@ -5741,7 +5747,12 @@ removes the summary of an earlier run when it starts, so a run that stops early
 leaves none that says it passed. It knows such a summary by its
 `schema_version`. When `--summary-path` names any other file, such as a config,
 that file stays, and the tool stops before it changes anything. Give another
-path then, or move that file away.
+path then, or move that file away. At its end each tool saves its summary only
+where nothing is. A file that the run itself has made there, such as the
+drop-in, stays, and the tool fails and says that it has no summary: run it
+again with another path. An apply of the Vault migration needs two different
+files for `--summary-path` and `--preflight-path`, because it writes its plan
+before its summary.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it

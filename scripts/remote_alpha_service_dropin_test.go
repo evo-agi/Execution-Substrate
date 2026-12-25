@@ -183,12 +183,12 @@ func (h *serviceDropinHost) probed() string {
 func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 	t.Helper()
 	prefix := "remote_alpha_" + h.helper.service + "_hardening"
-	output, err := h.helper.run(t, envWithPath(h.bin, append(env, "REMOTE_ALPHA_SUMMARY_PATH="+filepath.Join(filepath.Dir(h.folder), "summary.json"))...), fmt.Sprintf(`
+	output, err := h.helper.run(t, envWithPath(h.bin, append([]string{"REMOTE_ALPHA_SUMMARY_PATH=" + filepath.Join(filepath.Dir(h.folder), "summary.json")}, env...)...), fmt.Sprintf(`
 %[1]s_expected_service_dropin_dir=%[2]q
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -203,6 +203,7 @@ done
     *) echo pass ;;
   esac
 }
+%[1]s_write_summary() { echo 'the summary' >"$1"; [ -z "${SERVICE_DROPIN_TEST_FAIL_SUMMARY:-}" ]; }
 %[1]s_ensure_group() { : >%[7]q; }
 %[1]s_ds_not_in_docker_group() { echo true; }
 %[1]s_passwordless_sudo_for_ds() { echo false; }

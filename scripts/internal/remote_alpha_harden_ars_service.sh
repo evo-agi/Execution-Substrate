@@ -87,8 +87,31 @@ except OSError as exc:
 version = earlier.get("schema_version") if isinstance(earlier, dict) else None
 if not isinstance(version, str) or not version.startswith(schema):
     sys.exit(f"{path} is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away")
-os.unlink(path)
+try:
+    os.unlink(path)
+except OSError as exc:
+    sys.exit(f"cannot remove {path}, the summary of an earlier run: {exc.strerror}; nothing was changed; give another --summary-path")
 REMOTE_ALPHA_EARLIER_SUMMARY_PY
+}
+
+# Saves the summary of this run, readable for every account. What lies at the
+# path by now was made during the run, so it stays: --summary-path can name the
+# drop-in by mistake.
+remote_alpha_save_summary() {
+  python3 -I - "$1" "$2" <<'REMOTE_ALPHA_SAVE_SUMMARY_PY'
+import os
+import sys
+
+source, path = sys.argv[1:]
+with open(source, "rb") as file:
+    summary = file.read()
+try:
+    with open(path, "xb") as file:
+        os.fchmod(file.fileno(), 0o644)
+        file.write(summary)
+except OSError as exc:
+    sys.exit(f"cannot make {path} for the summary of this run: {exc.strerror}; run this tool again with another --summary-path")
+REMOTE_ALPHA_SAVE_SUMMARY_PY
 }
 
 # Copy of remote_alpha_take_user_identity_lock from
@@ -1009,14 +1032,15 @@ def shell_word(path):
 
 def foreign_on_the_way(path):
     """The first folder, link or file from / to path that another account than
-    root can change, or "". Nothing at path is right too."""
+    root can change, or "", and the last link before it, or "". Nothing at path
+    is right too."""
     names = [name for name in path.split("/") if name]
-    at, sticky, links = "/", "", 0
+    at, sticky, link, links = "/", "", "", 0
     while True:
         try:
             info = os.lstat(at)
         except (FileNotFoundError, NotADirectoryError):
-            return sticky
+            return sticky, link
         kind = statmod.S_IFMT(info.st_mode)
         # A link has no mode of its own, and /dev/null stands for no file.
         writable = info.st_mode & 0o022 and kind not in (statmod.S_IFLNK, statmod.S_IFCHR)
@@ -1024,8 +1048,9 @@ def foreign_on_the_way(path):
         sticky = at if writable and info.st_mode & statmod.S_ISVTX and names else ""
         # Root in production; the test user in tests.
         if info.st_uid not in (0, os.geteuid()) or writable and not sticky:
-            return at
+            return at, link
         if kind == statmod.S_IFLNK:
+            link = at
             links += 1
             if links > 40:
                 raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
@@ -1034,7 +1059,7 @@ def foreign_on_the_way(path):
             at = "/" if target.startswith("/") else os.path.dirname(at)
             continue
         if not names:
-            return ""
+            return "", link
         # No link is left in at, so a ".." leads to the folder above it.
         at = os.path.normpath(os.path.join(at, names.pop(0)))
 
@@ -1055,18 +1080,51 @@ def foreign_dropin(folder):
     return next((path for path in (os.path.join(folder, name) for name in entries) if foreign(path)), "")
 
 
+def unit_names(names, searched):
+    """The names of the unit, with those that it gets at systemd's next reload,
+    and a@.service for a@b.service, whose files it takes too. A link from one
+    unit's name to another gives both names to one unit."""
+    links = set()
+    for folder in searched:
+        try:
+            entries = os.listdir(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for entry in entries:
+            path = os.path.join(folder, entry)
+            if os.path.islink(path):
+                links.add((entry, os.path.basename(os.readlink(path))))
+    names = list(names)
+    instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
+    for name in names:
+        start, sign, _ = name.partition("@")
+        others = {f"{start}@{instance}" for instance in instances if sign}.union(*(pair for pair in links if name in pair))
+        names += sorted(other for other in others.difference(names) if other.endswith(".service"))
+    return names
+
+
 def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
     says = dict(line.split("=", 1) for line in shown.split("\n") if "=" in line)
     # systemctl shows a list as words of a shell.
     names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
     if not names or not searched or "FragmentPath" not in says:
         return f"systemd does not say which files {unit} is made of"
+    names = unit_names(names, searched)
+    # systemd loads a file that is new there with its next reload.
+    files = [says["FragmentPath"], *(f"{folder}/{name}" for folder in searched for name in names)]
     # A drop-in for a-.service is one for a-b.service too, and one in service.d
-    # for every service.
-    names += [name[: at + 1] + ".service" for name in names for at, sign in enumerate(name) if sign == "-"] + ["service"]
+    # for every service; a-b@c.service also has those for a-@c.service.
+    for name in list(names):
+        start, sign, instance = name.partition("@")
+        beginnings = [start[: at + 1] for at, letter in enumerate(start) if letter == "-"]
+        names += [f"{beginning}.service" for beginning in beginnings]
+        names += [f"{beginning}@{instance}" for beginning in beginnings if sign]
+    names.append("service")
     folders = [own_folder, *map(os.path.dirname, dropins), *(f"{folder}/{name}.d" for folder in searched for name in names)]
-    for path in (says["FragmentPath"], *map(os.path.dirname, folders)):
-        found = foreign_on_the_way(path)
+    # Each entry in these is another unit, which systemd starts with this one.
+    starts = [f"{folder}/{name}.{kind}" for folder in searched for name in names for kind in ("wants", "requires", "upholds")]
+    for path in dict.fromkeys((*files, *map(os.path.dirname, folders), *starts)):
+        found, link = foreign_on_the_way(path)
         if not found:
             continue
         why = f"{shell_word(found)} belongs to another account than root, or can be written by others, and systemd "
@@ -1075,10 +1133,15 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
                 f"{why}runs what it says as root; read it, then replace it with a new file of root's that says only what you "
                 "want, and run this tool again"
             )
-        return (
-            f"{why}looks there for what {unit} runs; look for what root did not put there, then make it root's, so that "
-            "only root can write it, and run this tool again"
-        )
+        why += f"looks there for what {unit} runs"
+        # Behind a link can be a folder that is not root's to take, such as a
+        # home, but not when systemd's own folders are below it.
+        if link and not any(os.path.join(folder, "").startswith(os.path.join(found, "")) for folder in searched):
+            return (
+                f"{why}, because the link {shell_word(link)} leads there; read what it leads to, then replace the link with a new "
+                "file or folder of root's that has only what you want, and run this tool again"
+            )
+        return f"{why}; look for what root did not put there, then make it root's, so that only root can write it, and run this tool again"
     for folder in dict.fromkeys(folders):
         found = foreign_dropin(folder)
         if not found:
@@ -1770,7 +1833,6 @@ summary = {
     },
 }
 
-summary_path.parent.mkdir(parents=True, exist_ok=True)
 summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 }
@@ -2005,7 +2067,7 @@ remote_alpha_ars_hardening_main() {
 
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   remote_alpha_ars_hardening_write_summary \
-    "${REMOTE_ALPHA_SUMMARY_PATH}" \
+    "${tmpdir}/summary.json" \
     "${runtime_meta_path}" \
     "${ars_meta_path}" \
     "${ags_meta_path}" \
@@ -2017,9 +2079,8 @@ remote_alpha_ars_hardening_main() {
     "${state_ownership_meta_path}" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${process_account}"
-
-  chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
+    "${process_account}" || return 1
+  remote_alpha_save_summary "${tmpdir}/summary.json" "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
 
   if [[ "${overall_ok}" != "true" ]]; then
     echo "remote alpha ARS hardening finished with validation failures; see ${REMOTE_ALPHA_SUMMARY_PATH}" >&2
