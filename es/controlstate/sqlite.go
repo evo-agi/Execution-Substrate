@@ -166,7 +166,7 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 		return Installation{}, Floor{}, err
 	}
 	if err := syncFolder(dir); err != nil {
-		return Installation{}, Floor{}, err
+		return Installation{}, Floor{}, fmt.Errorf("the new database files are still in %s; remove them before you run es state init again: %w", dir, err)
 	}
 	return installation, floor, nil
 }

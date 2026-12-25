@@ -109,8 +109,12 @@ func validateWorkloadZoneVaultAddress(address string) error {
 	if parsed.Scheme != "https" || parsed.Host == "" {
 		return fmt.Errorf("workload-zone vault address must be a valid absolute https URL")
 	}
-	if parsed.Hostname() == "" {
+	hostname := parsed.Hostname()
+	if hostname == "" {
 		return fmt.Errorf("workload-zone vault address must include a host name, such as https://vault.example:8200")
+	}
+	if strings.ContainsAny(hostname, "<>") {
+		return fmt.Errorf("workload-zone vault address must have the real host name in place of <...>")
 	}
 	if parsed.User != nil {
 		return fmt.Errorf("workload-zone vault address must not include a user name or password; write https://vault.example:8200")
@@ -124,6 +128,9 @@ func validateWorkloadZoneVaultAddress(address string) error {
 	}
 	if strings.Contains(address, "#") {
 		return fmt.Errorf("workload-zone vault address must not include a fragment; write https://vault.example:8200")
+	}
+	if strings.HasSuffix(parsed.Path, "/v1") || strings.HasSuffix(parsed.Path, "/v1/") {
+		return fmt.Errorf("workload-zone vault address must not end in /v1 or /v1/; leave /v1 out")
 	}
 	return nil
 }

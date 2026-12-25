@@ -804,6 +804,67 @@ func TestFilesystemStoreReplacesADamagedBlobAndLogsItAfterTheNewFileIsInPlace(t 
 	}
 }
 
+// A stored file that ARS cannot read, here because its mode forbids reading,
+// is not replaced: every upload fails, the file stays as it is, and no repair
+// is logged.
+func TestFilesystemStoreAnUnreadableStoredFileIsNotReplaced(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
+	}
+	clearSyncFailure(t)
+	root := t.TempDir()
+	blobStore, err := NewFilesystemStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("the bytes an upload would store\n")
+	digest := DigestBytes(data)
+	stored := []byte("the stored bytes that cannot be read\n")
+	blobPath := writeDamagedBlobAt(t, root, digest, stored)
+	file, err := os.Open(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blobPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	infoBefore, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := recordSyncs(t, blobPath, nil)
+	logged := captureLog(t)
+
+	created, err := blobStore.Write(digest, data)
+	if err == nil || created || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Write over an unreadable stored file = %v, %v, want a permission error", created, err)
+	}
+	t.Logf("Write over an unreadable stored file: %v", err)
+	infoAfter, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(infoBefore, infoAfter) || infoAfter.Mode() != infoBefore.Mode() {
+		t.Fatalf("stored file changed: before %v, after %v", infoBefore.Mode(), infoAfter.Mode())
+	}
+	got, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, stored) {
+		t.Fatalf("stored bytes after the refused upload = %q, want %q", got, stored)
+	}
+	if logged.Len() != 0 {
+		t.Fatalf("log = %q, want no repair logged", logged.String())
+	}
+	if len(*records) != 0 {
+		t.Fatalf("syncs = %+v, want none", *records)
+	}
+}
+
 // Bytes that do not have the requested digest are refused before ARS looks at
 // the stored file, even when that file is a link that its path check refuses.
 func TestFilesystemStoreRefusesWrongBytesBeforeLookingAtADamagedBlob(t *testing.T) {

@@ -986,6 +986,99 @@ func TestFetchWorkloadZoneVaultConfigDecodesValidBlobAndRejectsInvalidBlob(t *te
 	}
 }
 
+func TestFetchWorkloadZoneVaultConfigLogsTheReasonWithoutTheAddressOrRole(t *testing.T) {
+	var payload string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/v1/blobs/sha256:") || !strings.HasSuffix(r.URL.Path, ":json") {
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer server.Close()
+
+	service := Service{
+		arsClient: &dependencyClient{
+			dependencyName: "artifact-registry",
+			baseURL:        mustParseURL(t, server.URL),
+			client: &http.Client{
+				Timeout:   60 * time.Second,
+				Transport: server.Client().Transport,
+			},
+		},
+	}
+	certificateServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	certificateDER := certificateServer.TLS.Certificates[0].Certificate[0]
+	certificateServer.Close()
+	certificatePEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER}))
+	rows := []struct {
+		name       string
+		config     runtimeconfig.WorkloadZoneVaultConfig
+		wantReason string
+		notPrinted []string
+	}{
+		{
+			name: "bad port",
+			config: runtimeconfig.WorkloadZoneVaultConfig{
+				Address:     "https://vault.internal:70000",
+				AuthMount:   "jwt",
+				AuthRole:    "private-role-value",
+				JWTAudience: "vault",
+			},
+			wantReason: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
+			notPrinted: []string{"https://vault.internal:70000", "private-role-value"},
+		},
+		{
+			name: "address with a password",
+			config: runtimeconfig.WorkloadZoneVaultConfig{
+				Address:     "https://alice:secret-password@vault.internal:8200",
+				AuthMount:   "jwt",
+				AuthRole:    "private-role-value",
+				JWTAudience: "vault",
+			},
+			wantReason: "workload-zone vault address must not include a user name or password; write https://vault.example:8200",
+			notPrinted: []string{"alice", "secret-password", "private-role-value", "https://alice:secret-password@vault.internal:8200"},
+		},
+		{
+			name: "missing role with a certificate",
+			config: runtimeconfig.WorkloadZoneVaultConfig{
+				Address:     "https://vault.internal:8200",
+				AuthMount:   "jwt",
+				JWTAudience: "vault",
+				CABundlePEM: certificatePEM,
+			},
+			wantReason: "workload-zone vault auth role is required",
+			notPrinted: []string{"https://vault.internal:8200", "BEGIN CERTIFICATE", strings.Split(certificatePEM, "\n")[1]},
+		},
+	}
+	logs := captureLog(t)
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			logs.Reset()
+			payloadBytes, err := json.Marshal(runtimeconfig.WorkloadZoneVaultConfigBlob{VaultConfig: row.config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload = string(payloadBytes)
+			ref := runtimeconfig.WorkloadZoneVaultConfigRef{Digest: digestBytes(payloadBytes)}
+			_, publicErr := service.fetchWorkloadZoneVaultConfig(context.Background(), ref)
+			if publicErr == nil || publicErr.Status != http.StatusServiceUnavailable ||
+				publicErr.Code != codeWorkloadZoneVaultUnavailable || publicErr.Message != "artifact registry workload-zone vault blob was invalid" {
+				t.Fatalf("expected invalid workload-zone vault blob to map to unavailable, got %+v", publicErr)
+			}
+			t.Logf("refusal logged: %q", logs.String())
+			wantLog := "es admission: workload-zone vault config invalid: vault_config: " + row.wantReason + "\n"
+			if logs.String() != wantLog {
+				t.Fatalf("log = %q, want the one line %q", logs.String(), wantLog)
+			}
+			for _, value := range row.notPrinted {
+				if strings.Contains(logs.String(), value) {
+					t.Fatalf("log printed %q in %q", value, logs.String())
+				}
+			}
+		})
+	}
+}
+
 func TestSubmitFailsAtAdmissionWhenWorkloadZoneVaultBlobIsUnavailable(t *testing.T) {
 	fixture := newPreparedArtifactFixture(t)
 	service, stagingRoot, resultsRoot := newAdmissionTestService(t, fixture)

@@ -519,6 +519,16 @@ func TestInitReportsAFolderSyncThatFails(t *testing.T) {
 	if calls != 1 || calledDir != dir {
 		t.Fatalf("syncFolder was called %d times, last for %q, want once for %q", calls, calledDir, dir)
 	}
+	wantAdvice := "the new database files are still in " + dir + "; remove them before you run es state init again: "
+	if !strings.Contains(err.Error(), wantAdvice) {
+		t.Fatalf("init with the folder sync failing: %v, want the advice %q", err, wantAdvice)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, FileName)); statErr != nil {
+		t.Fatalf("init with the folder sync failing did not leave the database file %s: %v", FileName, statErr)
+	}
+	if _, _, againErr := Init(ctx, dir, 7); !errors.Is(againErr, ErrExists) {
+		t.Fatalf("init after a failed folder sync = %v, want %v until the files are removed", againErr, ErrExists)
+	}
 }
 
 func TestSyncFolderReportsAFolderItCannotOpen(t *testing.T) {

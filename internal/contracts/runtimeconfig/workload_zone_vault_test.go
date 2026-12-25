@@ -11,6 +11,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -580,12 +582,6 @@ func TestWorkloadZoneVaultConfigValidateRequiresFieldsAndHTTPSAddress(t *testing
 		name, wantErr string
 		set           func(*WorkloadZoneVaultConfig)
 	}{
-		{"missing address", "address is required", func(c *WorkloadZoneVaultConfig) { c.Address = "" }},
-		{"whitespace address", "address is required", func(c *WorkloadZoneVaultConfig) { c.Address = "   " }},
-		{"http address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "http://vault.internal:8200" }},
-		{"empty host", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "https:///path" }},
-		{"relative address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "//vault.internal:8200" }},
-		{"malformed address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "https://[::1" }},
 		{"missing auth mount", "auth mount is required", func(c *WorkloadZoneVaultConfig) { c.AuthMount = "" }},
 		{"whitespace auth mount", "auth mount is required", func(c *WorkloadZoneVaultConfig) { c.AuthMount = "   " }},
 		{"missing auth role", "auth role is required", func(c *WorkloadZoneVaultConfig) { c.AuthRole = "" }},
@@ -599,119 +595,71 @@ func TestWorkloadZoneVaultConfigValidateRequiresFieldsAndHTTPSAddress(t *testing
 	}
 }
 
+type workloadZoneVaultAddressCase struct {
+	Name       string   `json:"name"`
+	Address    string   `json:"address"`
+	Valid      bool     `json:"valid"`
+	Error      string   `json:"error"`
+	NotPrinted []string `json:"not_printed"`
+}
+
+func loadWorkloadZoneVaultAddressCases(t *testing.T) []workloadZoneVaultAddressCase {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "workload_zone_vault_addresses.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []workloadZoneVaultAddressCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) == 0 {
+		t.Fatal("the shared workload-zone vault address table is empty")
+	}
+	for i, test := range cases {
+		if test.Name == "" {
+			t.Fatalf("shared address row %d has no name", i)
+		}
+		if test.Valid && test.Error != "" {
+			t.Fatalf("shared address row %q is valid and names an error %q", test.Name, test.Error)
+		}
+		if !test.Valid && test.Error == "" {
+			t.Fatalf("shared address row %q expects a refusal and names no error", test.Name)
+		}
+	}
+	return cases
+}
+
 func TestWorkloadZoneVaultConfigValidateChecksEveryAddressPart(t *testing.T) {
 	base := WorkloadZoneVaultConfig{
 		AuthMount:   "jwt",
 		AuthRole:    "service_execution",
 		JWTAudience: "vault",
 	}
-	for _, test := range []struct {
-		name       string
-		address    string
-		wantErr    string
-		notPrinted []string
-	}{
-		{name: "host name", address: "https://vault.example"},
-		{name: "host name with port", address: "https://vault.example:8200"},
-		{name: "host name with root path", address: "https://vault.example:8200/"},
-		{name: "host name with path prefix", address: "https://vault.example:8200/vault"},
-		{name: "IPv4 address", address: "https://192.0.2.10"},
-		{name: "IPv4 address with port", address: "https://192.0.2.10:8200"},
-		{name: "IPv6 address", address: "https://[2001:db8::10]"},
-		{name: "IPv6 address with port", address: "https://[2001:db8::10]:8200"},
-		{
-			name:    "missing host name",
-			address: "https://:8200",
-			wantErr: "workload-zone vault address must include a host name, such as https://vault.example:8200",
-		},
-		{
-			name:       "user name",
-			address:    "https://alice@vault.example:8200",
-			wantErr:    "workload-zone vault address must not include a user name or password; write https://vault.example:8200",
-			notPrinted: []string{"alice"},
-		},
-		{
-			name:       "user name and password",
-			address:    "https://alice:secret-password@vault.example:8200",
-			wantErr:    "workload-zone vault address must not include a user name or password; write https://vault.example:8200",
-			notPrinted: []string{"alice", "secret-password"},
-		},
-		{
-			name:    "query",
-			address: "https://vault.example:8200?x=1",
-			wantErr: "workload-zone vault address must not include a query; write https://vault.example:8200",
-		},
-		{
-			name:    "empty query marker",
-			address: "https://vault.example:8200?",
-			wantErr: "workload-zone vault address must not include a query; write https://vault.example:8200",
-		},
-		{
-			name:    "fragment",
-			address: "https://vault.example:8200#vault",
-			wantErr: "workload-zone vault address must not include a fragment; write https://vault.example:8200",
-		},
-		{
-			name:    "empty fragment marker",
-			address: "https://vault.example:8200#",
-			wantErr: "workload-zone vault address must not include a fragment; write https://vault.example:8200",
-		},
-		{
-			name:    "empty port",
-			address: "https://vault.example:",
-			wantErr: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
-		},
-		{
-			name:    "empty IPv6 port",
-			address: "https://[2001:db8::10]:",
-			wantErr: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
-		},
-		{
-			name:    "port zero",
-			address: "https://vault.example:0",
-			wantErr: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
-		},
-		{
-			name:    "port above range",
-			address: "https://vault.example:65536",
-			wantErr: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
-		},
-		{
-			name:    "non-numeric port",
-			address: "https://vault.example:not-a-port",
-			wantErr: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
-		},
-		{
-			name:    "port with leading zero",
-			address: "https://vault.example:080",
-			wantErr: "workload-zone vault address port must be a number from 1 to 65535, or leave the port out",
-		},
-		{
-			name:    "http address with non-numeric port",
-			address: "http://vault.example:not-a-port",
-			wantErr: "workload-zone vault address must be a valid absolute https URL",
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
+	for _, test := range loadWorkloadZoneVaultAddressCases(t) {
+		t.Run(test.Name, func(t *testing.T) {
 			config := base
-			config.Address = test.address
+			config.Address = test.Address
 			err := config.Validate()
-			if test.wantErr == "" {
+			if test.Valid {
 				if err != nil {
-					t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q = %v, want nil", test.address, err)
+					t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q = %v, want nil", test.Address, err)
 				}
 				return
 			}
 			if err == nil {
-				t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q = nil, want error %q", test.address, test.wantErr)
+				t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q = nil, want error %q", test.Address, test.Error)
 			}
-			t.Logf("address %q refused with %v", test.address, err)
-			if err.Error() != test.wantErr {
-				t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q = %q, want %q", test.address, err.Error(), test.wantErr)
+			t.Logf("address %q refused with %v", test.Address, err)
+			if err.Error() != test.Error {
+				t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q = %q, want %q", test.Address, err.Error(), test.Error)
 			}
-			for _, value := range test.notPrinted {
+			if test.Address != "" && strings.Contains(err.Error(), test.Address) {
+				t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q printed the address in %q", test.Address, err.Error())
+			}
+			for _, value := range test.NotPrinted {
 				if strings.Contains(err.Error(), value) {
-					t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q printed %q in %q", test.address, value, err.Error())
+					t.Fatalf("WorkloadZoneVaultConfig.Validate() with address %q printed %q in %q", test.Address, value, err.Error())
 				}
 			}
 		})
