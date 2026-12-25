@@ -473,3 +473,184 @@ func TestPartsLieInsideTheTestPortRangeBelowTheSupportedLocalPortsAndApart(t *te
 		}
 	}
 }
+
+func TestParsePortRangeAcceptsOnePortAndRefusesMalformedRangesWithTheirReason(t *testing.T) {
+	first, last, err := parsePortRange("10000 10000")
+	if err != nil {
+		t.Fatalf("parsePortRange of one port: %v", err)
+	}
+	if first != 10000 || last != 10000 {
+		t.Fatalf("parsePortRange of one port = %d-%d, want 10000-10000", first, last)
+	}
+	cases := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"no numbers", "", "is not two numbers"},
+		{"one number", "32768", "is not two numbers"},
+		{"three numbers", "1 2 3", "is not two numbers"},
+		{"first number cannot be read", "a b", `strconv.Atoi: parsing "a": invalid syntax`},
+		{"second number cannot be read", "1024 b", `strconv.Atoi: parsing "b": invalid syntax`},
+		{"starts after it ends", "60999 32768", "starts after it ends"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			first, last, err := parsePortRange(tc.text)
+			if err == nil {
+				t.Fatalf("parsePortRange(%q) = %d, %d, nil; want the refusal %q", tc.text, first, last, tc.want)
+			}
+			t.Logf("parsePortRange(%q) error: %v", tc.text, err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("parsePortRange(%q) error %q, want it to name %q", tc.text, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckTestPortRangeOutsideHandlesAOnePortEphemeralRange(t *testing.T) {
+	cases := []struct {
+		name      string
+		ephemeral portRange
+		wantErr   bool
+	}{
+		{"below the test range", portRange{testPortRangeLow - 1, testPortRangeLow - 1, "test"}, false},
+		{"at the lowest test port", portRange{testPortRangeLow, testPortRangeLow, "test"}, true},
+		{"at the highest test port", portRange{testPortRangeHigh - 1, testPortRangeHigh - 1, "test"}, true},
+		{"above the test range", portRange{testPortRangeHigh, testPortRangeHigh, "test"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkTestPortRangeOutside(tc.ephemeral, testPortRangeLow, testPortRangeHigh)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("checkTestPortRangeOutside accepted the overlapping range %d-%d", tc.ephemeral.first, tc.ephemeral.last)
+				}
+				t.Logf("checkTestPortRangeOutside refused the range: %v", err)
+				if !strings.Contains(err.Error(), "overlaps the test port range") {
+					t.Fatalf("checkTestPortRangeOutside error %q, want it to name the overlap", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("checkTestPortRangeOutside refused the range outside the test ports: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadEphemeralPortRangeRefusalsGiveTheirReason(t *testing.T) {
+	dir := t.TempDir()
+	malformedFile := filepath.Join(dir, "malformed")
+	if err := os.WriteFile(malformedFile, []byte("32768\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing")
+	const sysctlSource = "sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last"
+	sysctlOK := func() ([]byte, error) { return []byte("49152 65535\n"), nil }
+	sysctlFailed := func() ([]byte, error) { return nil, fmt.Errorf("sysctl refused") }
+	sysctlMalformed := func() ([]byte, error) { return []byte("unknown oid\n"), nil }
+	cases := []struct {
+		name     string
+		procPath string
+		sysctl   func() ([]byte, error)
+		want     []string
+	}{
+		{"unreadable procfs path", dir, sysctlOK, []string{"read the kernel's ephemeral port range"}},
+		{"malformed procfs file", malformedFile, sysctlOK, []string{malformedFile, "is not two numbers"}},
+		{"sysctl cannot be read", missing, sysctlFailed, []string{"cannot read the kernel's ephemeral port range", missing, "sysctl refused"}},
+		{"malformed sysctl output", missing, sysctlMalformed, []string{sysctlSource, `strconv.Atoi: parsing "unknown": invalid syntax`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readEphemeralPortRange(tc.procPath, tc.sysctl)
+			if err == nil {
+				t.Fatalf("readEphemeralPortRange(%q) = %+v, nil; want a refusal", tc.procPath, got)
+			}
+			t.Logf("readEphemeralPortRange(%q) error: %v", tc.procPath, err)
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("readEphemeralPortRange(%q) error %q, want it to name %q", tc.procPath, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestReserveTestPortInRefusesAfterTheLastFreePort(t *testing.T) {
+	low, high := 0, 0
+	for candidate := ownTests.low; candidate+1 < ownTests.high; candidate++ {
+		testPorts.Lock()
+		_, firstUsed := testPorts.handedOut[candidate]
+		_, secondUsed := testPorts.handedOut[candidate+1]
+		testPorts.Unlock()
+		if firstUsed || secondUsed {
+			continue
+		}
+		if testPortFree(candidate) && testPortFree(candidate+1) {
+			low, high = candidate, candidate+2
+			break
+		}
+	}
+	if high == 0 {
+		t.Fatal("no two adjacent free ports in the own test part")
+	}
+	defer func() {
+		testPorts.Lock()
+		delete(testPorts.handedOut, low)
+		delete(testPorts.handedOut, high-1)
+		testPorts.Unlock()
+	}()
+	first, err := reserveTestPortIn(low, high, 1)
+	if err != nil {
+		t.Fatalf("reserve first of two ports %d-%d: %v", low, high-1, err)
+	}
+	if first != high-1 {
+		t.Fatalf("reserveTestPortIn(%d, %d, 1) = %d, want %d", low, high, first, high-1)
+	}
+	second, err := reserveTestPortIn(low, high, 1)
+	if err != nil {
+		t.Fatalf("reserve second of two ports %d-%d: %v", low, high-1, err)
+	}
+	if second != low {
+		t.Fatalf("reserveTestPortIn(%d, %d, 1) after %d = %d, want %d", low, high, first, second, low)
+	}
+	third, err := reserveTestPortIn(low, high, 1)
+	if err == nil {
+		t.Fatalf("reserveTestPortIn after the last free port returned %d, want an error", third)
+	}
+	t.Logf("reserveTestPortIn after the last free port: port=%d err=%v", third, err)
+	want := fmt.Sprintf("no free port left in the test port range %d-%d", low, high-1)
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("reserveTestPortIn after the last free port error %q, want it to name %q", err, want)
+	}
+	if third != 0 {
+		t.Fatalf("reserveTestPortIn after the last free port returned port %d with error %v, want 0", third, err)
+	}
+}
+
+type reserveRecorder struct {
+	testing.TB
+	fatal string
+}
+
+func (recorder *reserveRecorder) Helper() {}
+
+func (recorder *reserveRecorder) Fatalf(format string, args ...any) {
+	recorder.fatal = fmt.Sprintf(format, args...)
+}
+
+func TestReserveReportsARefusalThroughFatal(t *testing.T) {
+	recorder := &reserveRecorder{TB: t}
+	Reserve(recorder, ESApp)
+	if recorder.fatal == "" {
+		t.Fatal("Reserve reported no refusal for a part of another package")
+	}
+	t.Logf("Reserve reported %q", recorder.fatal)
+	if !strings.Contains(recorder.fatal, "reserve tcp port") {
+		t.Fatalf("Reserve reported %q, want the reserve tcp port message", recorder.fatal)
+	}
+	if !strings.Contains(recorder.fatal, "belongs to the tests of "+ESApp.owner) {
+		t.Fatalf("Reserve reported %q, want the refusal of another package's part", recorder.fatal)
+	}
+}
