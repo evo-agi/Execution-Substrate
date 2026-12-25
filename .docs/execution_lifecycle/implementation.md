@@ -615,10 +615,11 @@ Logs path:
 - Fetch job summary and check the run submitter.
 - Resolve the currently projected allocation.
 - Require task `task` to be in `running` or `dead`.
+- If the run is over, attempt result retention before fetching stdout, so that
+  a failed log read does not keep the result from being retained; leave staging
+  retained regardless of the result attempt.
 - Fetch stdout via Nomad client FS logs endpoint.
 - Return stdout bytes with outcome evidence that labels the body as `nomad_task_stdout`, access class `plaintext_stdout`, and whether terminal state was observed during the lookup.
-- If the run is over, attempt result retention after fetching stdout;
-  leave staging retained regardless of the result attempt.
 
 Cancel path:
 
