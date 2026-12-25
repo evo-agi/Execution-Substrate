@@ -194,6 +194,10 @@ exit 0
 			if err := os.WriteFile(target, startScriptConfig(t, workspace, tc.name), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			dockerfile := filepath.Join(workspace, "Dockerfile")
+			if err := os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			link := filepath.Join(workspace, "config-link.json")
 			if err := os.Symlink(target, link); err != nil {
 				t.Fatal(err)
@@ -207,6 +211,7 @@ exit 0
 				"START_TEST_CALLS=" + calls,
 				"START_TEST_PYTHON=" + filepath.Join(bin, "python3"),
 				"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
+				"CONTROL_PLANE_DOCKERFILE=" + dockerfile,
 				"CONTROL_PLANE_IMAGE=execution-substrate/control-plane:fixture",
 				"CONTROL_PLANE_IMAGE_BUILD=never",
 				"CONTROL_PLANE_TARGETARCH=amd64",
