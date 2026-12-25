@@ -69,7 +69,16 @@ const vaultResetGuardProgram = `while IFS=. read -r now rest <"$3" && [ "$now" -
 // Vault is about to. Vault stops at that step with "<step> down", and was started
 // again, and answers from then on, with "<step> again" and, where the command
 // fails too, with "<step> again and failure".
-const vaultResetEnds = `ends() {
+//
+// "waits <process>..." returns once these shells sleep, so wait for their command.
+// bash 5.2 can hang for ever when a SIGINT comes just before that.
+const vaultResetEnds = `waits() {
+  for shell in "$@"; do
+    [ "$shell" != "$$" ] || continue
+    until case "$(ps -o stat= -p "$shell")" in [SIT]* | "") ;; *) false ;; esac; do :; done
+  done
+}
+ends() {
   case "$(cat "$CALLS.ends" 2>/dev/null)" in
     "$1 failure") exit 1 ;;
     "$1 once") [ -e "$CALLS.once" ] || { : >"$CALLS.once"; exit 1; } ;;
@@ -80,10 +89,10 @@ const vaultResetEnds = `ends() {
     "$1 stopping") rm "$CALLS.guard"; : >"$CALLS.stopping" ;;
     "$1 all "*)
       trap - EXIT
-      { sleep 0.1; kill -s "$(cut -d ' ' -f 3 "$CALLS.ends")" "$(cat "$CALLS.helper")" "$PPID" "$$"; } &
+      { sleep 0.1; waits "$(cat "$CALLS.helper")" "$PPID"; kill -s "$(cut -d ' ' -f 3 "$CALLS.ends")" "$(cat "$CALLS.helper")" "$PPID" "$$"; } &
       # Some shells ignore SIGQUIT; the real command does not.
       exec sleep 1 ;;
-    "$1 "*) kill -s "$(cut -d ' ' -f 2 "$CALLS.ends")" "$(cat "$CALLS.helper")" ;;
+    "$1 "*) waits "$(cat "$CALLS.helper")"; kill -s "$(cut -d ' ' -f 2 "$CALLS.ends")" "$(cat "$CALLS.helper")" ;;
   esac
 }
 `
@@ -157,6 +166,7 @@ ONE_SUDO=$$ SUDO_UID=1000 exec "$@"
 [ -n "${SUDO_UID-}" ] || { echo "systemd-run needs sudo"; exit 1; }
 echo "systemd-run $*" >>"$CALLS"
 [ ! -e "$CALLS.guard" ] || { echo "the guard is there already" >&2; exit 1; }
+waits "$PPID"
 for signal in HUP INT QUIT TERM; do kill -s "$signal" "$PPID" "$$"; done
 kill -s TSTP "$PPID"
 sleep 0.1
@@ -202,6 +212,7 @@ case "$*" in
     if [ -s "$CALLS.guard" ]; then
       if [ "$1" = stop ] && [ ! -e "$CALLS.stopped" ]; then
         : >"$CALLS.stopped"
+        waits "$PPID"
         for signal in HUP INT QUIT TERM; do kill -s "$signal" "$PPID" "$$"; done
       fi
       ends "$1"
