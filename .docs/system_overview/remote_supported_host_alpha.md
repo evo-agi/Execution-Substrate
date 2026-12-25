@@ -6833,10 +6833,12 @@ The required operator flow for this binary-deployment surface is:
    where the cleanup reads it before it removes that folder; it opens the
    file of its answer once, before it makes the staging folder, which takes
    the previous answer back, and a batch that cannot open it stops there.
-   Each staging batch enters the run's own upload and artifact folders in
-   `/tmp` and uses bare file names there (`remote_alpha_enter_run_folder`), so
-   a batch that still runs when the cleanup has removed them stops and does
-   not start root's helper.
+   A batch that is stopped while root still copies looks only after the
+   copying has ended.
+   Each staging batch enters the run's own upload folder in `/tmp`, and an
+   interactive one also its artifact folder, and uses bare file names there
+   (`remote_alpha_enter_run_folder`), so a batch that still runs when the
+   cleanup has removed them stops and does not start root's helper.
    Only the exact answer "gone" counts as gone and the exact answer "left"
    as left; an empty, cut-off or other answer counts as "cannot tell", and the
    answer is used only when the walk cannot tell. With no answer file at all

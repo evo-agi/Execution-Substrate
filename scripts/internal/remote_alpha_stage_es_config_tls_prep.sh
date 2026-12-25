@@ -269,9 +269,10 @@ sudo install -d -m 0755 -o root -g root "${staging_root}/scripts"
 sudo install -d -m 0755 -o root -g root "${staging_root}/scripts/internal"
 sudo install -m 0755 -o root -g root "./scripts/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/remote_alpha_prepare_es_config_tls.sh"
 sudo install -m 0644 -o root -g root "./scripts/internal/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
-)
-# Bash 3.2 goes on after a ( ... ) that failed, also with set -e.
-staging_status=$?; [[ "${staging_status}" == 0 ]] || exit "${staging_status}"
+) &
+# The status of this wait ends the batch when a copy failed; Bash 3.2 goes on
+# after a failed ( ... ), also with set -e.
+wait "$!"
 rm -rf -- "${upload_root}"
 EOF
 )"

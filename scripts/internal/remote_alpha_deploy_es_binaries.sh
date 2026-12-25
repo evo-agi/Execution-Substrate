@@ -1854,7 +1854,10 @@ fi' \
 # Prints the lines with which a remote batch fills root's staging folder from
 # the upload folder and then removes the upload folder. SUDO_CMD is sudo with
 # its options. Root copies from inside the upload folder
-# (remote_alpha_enter_run_folder).
+# (remote_alpha_enter_run_folder). The copying is a job of its own that the
+# batch waits for: a hang-up ends only the batch's own shell, whose clean-up
+# must wait for that job too before it looks. The status of the wait ends a
+# batch whose copy failed; Bash 3.2 goes on after a failed ( ... ).
 remote_alpha_deploy_es_binaries_stage_staging_lines() {
   local sudo_cmd=$1
   cat <<EOF
@@ -1873,9 +1876,8 @@ ${sudo_cmd} install -m 0755 -o root -g root "./payload/esconfigcheck" "\${stagin
 ${sudo_cmd} install -m 0755 -o root -g root "./payload/agsconfigcheck" "\${staging_root}/payload/agsconfigcheck"
 ${sudo_cmd} install -m 0755 -o root -g root "./payload/egsconfigcheck" "\${staging_root}/payload/egsconfigcheck"
 ${sudo_cmd} install -m 0644 -o root -g root "./payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
-)
-# Bash 3.2 goes on after a ( ... ) that failed, also with set -e.
-staging_status=\$?; [[ "\${staging_status}" == 0 ]] || exit "\${staging_status}"
+) &
+wait "\$!"
 rm -rf -- "\${upload_root}"
 EOF
 }
@@ -1927,6 +1929,8 @@ sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
   local staging_check_status=0
+  # After a hang-up the staging job may still run.
+  wait || true
   sudo rm -rf -- "\${staging_root}" || true
   staging_check='if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20'
   sudo /bin/bash -c "\${staging_check}" remote-alpha-stage-staging-check "\${staging_root}" || staging_check_status=\$?
@@ -2229,6 +2233,8 @@ sudo -v || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
 remote_alpha_prepare_output_dir_as_root "\$(dirname "\${staging_root}")"
 cleanup() {
   local staging_check_status=0
+  # After a hang-up the staging job may still run.
+  wait || true
   sudo rm -rf -- "\${staging_root}" || true
   staging_check='if [[ -e "\$1" || -L "\$1" ]]; then exit 10; fi; exit 20'
   sudo /bin/bash -c "\${staging_check}" remote-alpha-stage-staging-check "\${staging_root}" || staging_check_status=\$?

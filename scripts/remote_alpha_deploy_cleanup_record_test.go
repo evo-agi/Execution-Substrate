@@ -1449,6 +1449,91 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(
 	}
 }
 
+// A hang-up or a stop ends only the batch's own shell while root still fills
+// the staging folder. The batch looks at that folder after the copying has
+// ended, so its answer "gone" stays true.
+func TestRemoteAlphaDeployESBinariesCleanupRecordStoppedBatchLooksAfterTheCopies(t *testing.T) {
+	const lastCopied = "/payload/build-provenance.json"
+	const look = "remote-alpha-stage-staging-check"
+	for _, tc := range []struct {
+		name, operation, signal string
+		when                    string // the first sudo call of the batch that holds this text
+		env                     []string
+	}{
+		{name: "check, hang-up at the first folder", operation: "--check-only", signal: "HUP", when: "install -d"},
+		{name: "check, hang-up at a later folder", operation: "--check-only", signal: "HUP", when: "/scripts/internal"},
+		{name: "check, hang-up at the last copy", operation: "--check-only", signal: "HUP", when: lastCopied},
+		{name: "check, terminated at the first folder", operation: "--check-only", signal: "TERM", when: "install -d"},
+		{name: "apply, hang-up at the first folder", operation: "--apply", signal: "HUP", when: "install -d", env: []string{"FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			runID := "stopped-" + strings.NewReplacer(",", "", " ", "-").Replace(tc.name)
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, cleanupRecordCheckOnlyReport(false))
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			stagingParent := prepareCleanupRecordClosedStagingParent(t, h)
+
+			// The step during which the signal comes goes on when the batch has
+			// looked, or after two seconds when the batch rightly waits for it.
+			pidPath := filepath.Join(tmpDir, "batch-pid")
+			hook := filepath.Join(tmpDir, "hook.sh")
+			writeFile(t, hook, []byte(fmt.Sprintf(`set -euo pipefail
+printf 'STOPPED\n' >> %[1]q
+kill -s %[2]s "$(cat %[3]q)"
+for ((i = 0; i < 20; i++)); do
+  if sed '1,/^STOPPED$/d' %[1]q | grep -q %[4]s; then
+    break
+  fi
+  sleep 0.1
+done
+`, h.sudoLogPath, tc.signal, pidPath, look)), 0o600)
+			batchTellsItsPID := fmt.Sprintf(`remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "printf '%%s\n' \"\$\$\" > '%s'
+${script}" "$@"
+}
+`, pidPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			env := h.env(append([]string{
+				"FAKE_REMOTE_SUDO_OPEN_DIR=" + stagingParent,
+				"FAKE_REMOTE_SUDO_HOOK=" + hook, "FAKE_REMOTE_SUDO_HOOK_ON=" + tc.when,
+			}, tc.env...)...)
+			shellBody := cleanupRecordStageShellBody(batchTellsItsPID, " "+tc.operation, runID, " --interactive-sudo", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Errorf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			_, later, stopped := strings.Cut(readIfExists(h.sudoLogPath), "STOPPED\n")
+			if !stopped {
+				t.Fatalf("no sudo call held %q\nstderr=%s", tc.when, stderr)
+			}
+			beforeLook, _, looked := strings.Cut(later, look)
+			if !looked {
+				t.Fatalf("the stopped batch did not look at the staging folder:\n%s\nstderr=%s", later, stderr)
+			}
+			if tc.when != lastCopied && !strings.Contains(beforeLook, lastCopied) {
+				t.Errorf("the batch looked before root had copied everything:\n%s", later)
+			}
+			if err := os.Chmod(fakeRemotePath(h.remoteRoot, stagingParent), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(fakeRemotePath(h.remoteRoot, stagingParent+"/"+runID)); !os.IsNotExist(err) {
+				t.Errorf("the staging folder is still on the host: %v", err)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			if record["remote_cleanup_completed"] != true || record["transient_staging_removed"] != false {
+				t.Errorf("remote_cleanup_completed=%v transient_staging_removed=%v, want true and false",
+					record["remote_cleanup_completed"], record["transient_staging_removed"])
+			}
+		})
+	}
+}
+
 // A batch can go on after its connection broke, while the cleanup removes the
 // folders it uses in /tmp. When others stand under their names later, the batch
 // uses nothing in them: it writes there into no file, root copies nothing from
