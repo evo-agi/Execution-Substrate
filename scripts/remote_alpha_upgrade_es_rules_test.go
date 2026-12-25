@@ -1022,7 +1022,7 @@ print(json.dumps(answer))
 	t.Run("any error in the question for the leader is reported", func(t *testing.T) {
 		got := esRulesProbe[map[string]any](t, `
 def leader(addr):
-    raise ValueError("not text")
+    raise Exception("not text")
 m.nomad_leader_named = leader
 m.service_health = lambda: {"https://es/health": "ready"}
 m.services_answer = lambda: ({name: "active" for name in m.SERVICES}, None)
@@ -1466,7 +1466,7 @@ try:
     manifest_error = "accepted"
 except m.Refusal as exc:
     manifest_error = str(exc)
-os.mkdir("host")
+os.makedirs("host/etc/nomad.d")
 m.HOST_ROOT = os.path.abspath("host")
 answer = m.remove_created([m.NOMAD_TLS_DIR])
 print(json.dumps({"manifest_error": manifest_error, "removed": answer["removed"], "failed": answer["failed"]}))

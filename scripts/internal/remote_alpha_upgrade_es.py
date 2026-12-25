@@ -1689,34 +1689,36 @@ def load_created(backup_dir):
     return created
 
 
-def listed(path):
-    """Whether the folder that would hold path lists its name."""
-    folder, name = os.path.split(path)
-    try:
-        return name in os.listdir(folder)
-    except FileNotFoundError:
-        return False
-
-
 def remove_created(created):
+    """Remove every path apply created. The folder has the last word on each:
+    a path it still lists, or a folder that can't be read, is a failed removal.
+    The folder is there, because the restore has just put nomad.hcl into it."""
     removed, failed = [], []
     for path in created:
+        folder, name = os.path.split(host(path))
         try:
             try:
                 st = os.lstat(host(path))
             except FileNotFoundError:
-                # Gone only if its folder doesn't list it either.
-                if listed(host(path)):
-                    raise Refusal("no such file, although its folder lists it") from None
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                shutil.rmtree(host(path))
-            else:
-                os.unlink(host(path))
+                st = None
+            if st is not None:
+                if stat.S_ISDIR(st.st_mode):
+                    shutil.rmtree(host(path))
+                else:
+                    os.unlink(host(path))
+            folder_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(folder_fd)  # so that a power cut can't bring it back
+            finally:
+                os.close(folder_fd)
+            if name in os.listdir(folder):
+                raise Refusal("removed, although its folder still lists it" if st else
+                              "no such file, although its folder lists it")
         except Exception as exc:  # noqa: BLE001 - every path is tried and recorded
             failed.append({"path": path, "error": str(exc)})
             continue
-        removed.append(path)
+        if st is not None:
+            removed.append(path)
     return {"removed": removed, "failed": failed}
 
 
