@@ -345,6 +345,8 @@ remote_alpha_migrate_vault_service_user_main() {
   fi
   remote_alpha_migrate_vault_service_user_require_command python3 || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
+  # A run that stops early leaves no summary of an earlier run behind.
+  rm -f -- "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
     remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_PRECHECK_PATH}")" || return 1
     remote_alpha_prepare_output_dir "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" || return 1
@@ -381,12 +383,15 @@ remote_alpha_migrate_vault_service_user_main() {
     "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" \
     "${REMOTE_ALPHA_GOVERNED_SMOKE_PROFILE}" \
     "${REMOTE_ALPHA_GOVERNED_SMOKE_COMMAND}" <<'PY'
+import contextlib
 import hashlib
 import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
+import signal
 import stat as statmod
 import subprocess
 import sys
@@ -413,7 +418,8 @@ BACKUP_ROOT_DIR = pathlib.Path(sys.argv[17])
 GOVERNED_SMOKE_PROFILE = sys.argv[18].strip()
 GOVERNED_SMOKE_COMMAND = sys.argv[19]
 
-SERVICE_DROPIN_TEXT = f"[Service]\nUser={SERVICE_USER}\nGroup={SERVICE_GROUP}\nUMask=0027\n"
+SERVICE_UMASK = "0027"
+SERVICE_DROPIN_TEXT = f"[Service]\nUser={SERVICE_USER}\nGroup={SERVICE_GROUP}\nUMask={SERVICE_UMASK}\n"
 EXPLICIT_NON_CLAIMS = [
     "not_vault_production_ready",
     "not_governed_execution_proof",
@@ -585,6 +591,16 @@ def vault_runs_as_service_user(service_meta, account):
     return user == SERVICE_USER or (account.get("uid") is not None and user == str(account["uid"]))
 
 
+def vault_had_its_account(service_meta, account, dropin_path):
+    # Another drop-in can make the unit root's again. The drop-in that an
+    # earlier apply left still tells that Vault ran as vault.
+    try:
+        earlier_apply = pathlib.Path(dropin_path).read_bytes() == SERVICE_DROPIN_TEXT.encode()
+    except OSError:
+        earlier_apply = False
+    return earlier_apply or vault_runs_as_service_user(service_meta, account)
+
+
 def vault_can_read(uid, gid, mode, account):
     return bool(
         (uid == account["uid"] and mode & 0o400)
@@ -596,15 +612,52 @@ def vault_can_read(uid, gid, mode, account):
 def unreadable_by_vault_problem(shown, uid, gid, mode):
     return (
         f"{shown} is not readable by {SERVICE_USER} now (it belongs to {uid}:{gid} with mode {mode:04o}), "
-        f"although Vault already runs as {SERVICE_USER}, so this step will not open it up; "
+        f"and this step opens up only what was Vault's before its first run as {SERVICE_USER}; "
         f"if Vault needs it, give it to root:{SERVICE_GROUP} with mode 0640 first"
     )
 
 
-def not_vault_owned_problem(shown, uid):
+def hand_over_command(storage_path):
+    return f"systemctl stop {SERVICE_NAME}.service && chown -R {SERVICE_USER}:{SERVICE_GROUP} {shlex.quote(storage_path)}"
+
+
+def not_vault_owned_problem(shown, uid, storage_path):
     return (
-        f"{shown} belongs to uid {uid}, not to {SERVICE_USER}, although Vault already runs as {SERVICE_USER}, "
-        f"so this step will not give it to {SERVICE_USER}; if it is Vault's, give it to {SERVICE_USER} first"
+        f"{shown} belongs to uid {uid}, not to {SERVICE_USER}, and this step gives {SERVICE_USER} only what was Vault's "
+        f"before its first run as {SERVICE_USER}; if it is Vault's, stop Vault and give it to {SERVICE_USER}: "
+        f"{hand_over_command(storage_path)}; then run check-only and apply again"
+    )
+
+
+def storage_is_handed_over(info, account):
+    # The hand-over sets the storage directory's mode last.
+    return info["exists"] and (info["uid"], info["gid"], info["mode"]) == (account["uid"], account["gid"], "0750")
+
+
+def foreign_storage_problem(storage_path, account):
+    # A file that Vault wrote as root is closed to it once it runs as vault.
+    # The summary is open to every account and the names in Vault's storage can
+    # be the names of secrets, so this gives their number and how to list them.
+    def listing_failed(exc):
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    foreign = 0
+    try:
+        for folder, _, files in os.walk(storage_path, onerror=listing_failed):
+            for path in [folder] + [os.path.join(folder, name) for name in files]:
+                # Vault may remove its own files meanwhile.
+                with contextlib.suppress(FileNotFoundError):
+                    info = os.lstat(path)
+                    foreign += info.st_uid != account["uid"] and not statmod.S_ISLNK(info.st_mode)
+    except OSError as exc:
+        return f"cannot look through the Vault storage {storage_path}: {exc.strerror}"
+    if not foreign:
+        return ""
+    return (
+        f"files or folders in the Vault storage {storage_path} that Vault cannot use as {SERVICE_USER}, because they do not belong to it: "
+        f"{foreign}; list them with: find {shlex.quote(storage_path)} ! -user {SERVICE_USER}; if they are Vault's, stop Vault and "
+        f"give them to {SERVICE_USER}: {hand_over_command(storage_path)}; then run check-only and apply again"
     )
 
 
@@ -746,13 +799,18 @@ def blocked_check_only_summary():
     }
 
 
+def process_account(pid):
+    proc = run_command(["stat", "-c", "%U:%G", f"/proc/{pid}"])
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
+
 def service_show(service_name):
     proc = run_command(
         [
             "systemctl",
             "show",
             service_name,
-            "--property=User,Group,UMask,ExecStart,FragmentPath,ActiveState,SubState",
+            "--property=User,Group,UMask,ExecStart,FragmentPath,ActiveState,SubState,MainPID",
             "--no-pager",
         ]
     )
@@ -767,6 +825,7 @@ def service_show(service_name):
         "sub_state": "",
         "effective_user": "root(default)",
         "effective_group": "root(default)",
+        "process_account": "",
     }
     if proc.returncode != 0:
         return None, f"systemctl show {service_name} failed"
@@ -790,11 +849,18 @@ def service_show(service_name):
             values["active_state"] = value
         elif key == "SubState":
             values["sub_state"] = value
+        elif key == "MainPID" and value not in ("", "0"):
+            # The unit says only which account systemd would use.
+            values["process_account"] = process_account(value)
     if values["user"]:
         values["effective_user"] = values["user"]
     if values["group"]:
         values["effective_group"] = values["group"]
     return values, ""
+
+
+def uses_service_account(service_meta):
+    return (service_meta["user"], service_meta["group"]) == (SERVICE_USER, SERVICE_GROUP)
 
 
 def systemctl_state(mode, service_name):
@@ -1499,6 +1565,14 @@ def plan_summary():
     if account_status["classification"] == "blocker":
         blockers.append({"name": "service_account", "summary": account_status["summary"]})
 
+    for name, problem in (
+        ("service_dropin", dropin_problem(service_dropin_path)),
+        ("bound_units", bound_units_problem()),
+        ("restarting_units", restarting_units_problem()),
+    ):
+        if problem:
+            blockers.append({"name": name, "summary": problem})
+
     config_access = {
         "classification": "blocker",
         "summary": vault_config_error,
@@ -1514,7 +1588,7 @@ def plan_summary():
     if vault_config is None:
         blockers.append({"name": "vault_config", "summary": vault_config_error})
     elif account_status["classification"] != "blocker":
-        keep_unreadable = vault_runs_as_service_user(service_meta, account_status)
+        keep_unreadable = vault_had_its_account(service_meta, account_status, service_dropin_path)
         config_access = plan_file_access(vault_config["config_path"], "Vault config", account_status["gid"], keep_unreadable)
         if config_access["classification"] == "blocker":
             blockers.append({"name": "config_access", "summary": config_access["summary"]})
@@ -1524,6 +1598,10 @@ def plan_summary():
 
         if vault_config["local_storage_path"]:
             storage_access = plan_directory_access(vault_config["local_storage_path"], f"local {vault_config['local_storage_type']} storage")
+            if storage_is_handed_over(storage_access["current"], account_status):
+                foreign_problem = foreign_storage_problem(vault_config["local_storage_path"], account_status)
+                if foreign_problem:
+                    storage_access.update(classification="blocker", summary=foreign_problem)
             if storage_access["classification"] == "blocker":
                 blockers.append({"name": "storage_access", "summary": storage_access["summary"]})
             elif storage_access.get("apply_adjustment_required"):
@@ -1573,7 +1651,12 @@ def plan_summary():
     if es_runtime is None:
         blockers.append({"name": "es_runtime", "summary": es_runtime_error})
 
-    change_required = service_meta["effective_user"] != SERVICE_USER or service_meta["effective_group"] != SERVICE_GROUP or service_meta.get("umask") != "0027"
+    change_required = (
+        not uses_service_account(service_meta)
+        or service_meta["umask"] != SERVICE_UMASK
+        # A Vault that was not restarted since keeps its old account.
+        or service_meta["process_account"] not in ("", f"{SERVICE_USER}:{SERVICE_GROUP}")
+    )
     if change_required:
         planned_changed_paths.append(service_dropin_path)
         mutation_scope.append("systemd_dropin")
@@ -1604,7 +1687,7 @@ def plan_summary():
             "planned_identity": {
                 "user": SERVICE_USER,
                 "group": SERVICE_GROUP,
-                "umask": "0027",
+                "umask": SERVICE_UMASK,
                 "change_required": change_required,
                 "dropin_text_digest": sha256_text(SERVICE_DROPIN_TEXT),
             },
@@ -1698,20 +1781,297 @@ def touch_backup_sentinel():
         pathlib.Path(sentinel).write_text("backup-created\n", encoding="utf-8")
 
 
-def run_install_dropin(dropin_path):
-    temp_path = SUMMARY_PATH.parent / ".vault-service-user-dropin.tmp"
-    temp_path.write_text(SERVICE_DROPIN_TEXT, encoding="utf-8")
-    run_command(["install", "-d", "-m", "0755", str(pathlib.Path(dropin_path).parent)])
-    proc = run_command(["install", "-m", "0644", str(temp_path), dropin_path])
-    temp_path.unlink(missing_ok=True)
+def command_problem(proc):
+    return proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}"
+
+
+def open_to_others(path):
+    # Root in production; the test user in tests.
+    info = os.lstat(path)
+    return statmod.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or bool(info.st_mode & 0o022)
+
+
+def dropin_folder_problem(folder):
+    why = "is a link, belongs to another account than root, or can be written by others, and systemd runs what"
+    try:
+        if not os.path.lexists(folder):
+            return ""
+        if open_to_others(folder):
+            return (
+                f"{folder} {why} the files in it say as root; read them, then make it a folder of root's that only root "
+                "can write, and run this tool again"
+            )
+        for name in sorted(os.listdir(folder)):
+            path = os.path.join(folder, name)
+            if open_to_others(path):
+                # Not "or remove it": without a file that gives Vault its
+                # account, this tool could take a Vault that ran as vault for
+                # one that never did.
+                return (
+                    f"{path} {why} it says as root; read it, then replace it with a new file of root's that says only "
+                    "what you want, and run this tool again"
+                )
+    except OSError as exc:
+        return f"cannot look through the systemd drop-in folder {folder}: {exc.strerror}"
+    return ""
+
+
+def dropin_problem(dropin_path):
+    # systemd runs what a drop-in says as root, and reads more than one folder
+    # for them. While the folder of each drop-in and each entry in it are
+    # root's alone, nobody else can change them later in the run.
+    unit = f"{SERVICE_NAME}.service"
+    proc = run_command(["systemctl", "show", unit, "--property=DropInPaths", "--value"])
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "failed to install Vault service drop-in")
+        return f"cannot ask systemd for the drop-ins of {unit}: {command_problem(proc)}"
+    # systemctl shows the paths as words of a shell.
+    folders = dict.fromkeys(os.path.dirname(path) for path in [dropin_path, *shlex.split(proc.stdout)])
+    return next(filter(None, map(dropin_folder_problem, folders)), "")
+
+
+def sync_folder(folder):
+    folder_fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(folder_fd)
+    finally:
+        os.close(folder_fd)
+
+
+def run_install_dropin(dropin_path, dropin):
+    # systemd takes Vault's account from this file, so the file gets its name
+    # only when it is whole and on disk, and a failure here comes before the
+    # restart.
+    folder, name = os.path.split(dropin_path)
+    proc = run_command(["install", "-d", "-m", "0755", folder])
+    if proc.returncode != 0:
+        raise RuntimeError(f"cannot make {folder}: {command_problem(proc)}")
+    new_path = os.path.join(folder, f".{name}.{os.urandom(8).hex()}.tmp")
+    try:
+        with open(os.open(new_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as new_file:
+            os.fchmod(new_file.fileno(), 0o644)
+            new_file.write(dropin)
+            new_file.flush()
+            os.fsync(new_file.fileno())
+        os.replace(new_path, dropin_path)
+    except OSError as exc:
+        raise RuntimeError(f"cannot write {dropin_path}: {exc.strerror}") from exc
+    finally:
+        # Gone after the rename. A disk that refuses the write can refuse this too.
+        with contextlib.suppress(OSError):
+            os.unlink(new_path)
+    try:
+        sync_folder(folder)
+    except OSError as exc:
+        raise RuntimeError(f"{dropin_path} is written, but its folder cannot be synced to disk: {exc.strerror}") from exc
+
+
+def load_dropin(dropin_path):
+    proc = run_command(["systemctl", "daemon-reload"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"systemd cannot load {dropin_path}: {command_problem(proc)}")
+    # systemd can take the account from another file too.
+    service_meta, service_error = service_show(SERVICE_NAME)
+    if service_meta is None:
+        raise RuntimeError(service_error)
+    if not uses_service_account(service_meta):
+        raise RuntimeError(
+            f"systemd does not take the account of {SERVICE_NAME}.service from {dropin_path}, find the file that overrides it with: "
+            f"systemctl cat {SERVICE_NAME}.service, then run this tool again"
+        )
+
+
+def read_dropin(dropin_path):
+    # None without a drop-in.
+    try:
+        return pathlib.Path(dropin_path).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def undo_dropin(dropin_path, old_dropin):
+    # Vault keeps the account that it had before this run, also when somebody
+    # else restarts it. Returns what went wrong.
+    problem = ""
+    try:
+        if read_dropin(dropin_path) == old_dropin:
+            return ""
+        if old_dropin is None:
+            os.unlink(dropin_path)
+            sync_folder(os.path.dirname(dropin_path))
+        else:
+            run_install_dropin(dropin_path, old_dropin)
+    except (OSError, RuntimeError) as exc:
+        problem = f"; undoing {dropin_path} failed: {getattr(exc, 'strerror', None) or exc}"
+    proc = run_command(["systemctl", "daemon-reload"])
+    if proc.returncode != 0:
+        problem += f"; systemd cannot load what was there before {dropin_path}: {command_problem(proc)}"
+    return problem
+
+
+@contextlib.contextmanager
+def signals_wait():
+    # A signal that would end this helper waits, so that it never leaves Vault
+    # stopped.
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def bound_units_problem():
+    # While Vault alone is stopped, systemd stops these units too, and each unit
+    # that needs one of them, and starts none of them again with Vault.
+    unit = f"{SERVICE_NAME}.service"
+    proc = run_command(["systemctl", "show", unit, "--property=BoundBy,PropagatesStopTo", "--value"])
+    if proc.returncode != 0:
+        return f"cannot ask systemd which units stop with {unit}: {command_problem(proc)}"
+    running = []
+    # systemctl shows the names as words of a shell.
+    for bound in shlex.split(proc.stdout):
+        state = run_command(["systemctl", "show", bound, "--property=ActiveState", "--value"]).stdout.strip()
+        if state not in ("inactive", "failed"):
+            running.append(bound)
+    if not running:
+        return ""
+    return (
+        f"systemd stops these units with {unit} and does not start them again with it: {' '.join(running)}; "
+        f"stop them with: {shlex.join(['systemctl', 'stop', *running])}; run this tool again; "
+        "then start them and what stopped with them"
+    )
+
+
+def restarting_units_problem():
+    # A unit that needs Vault can end when Vault does. When systemd starts it
+    # again at once, it starts Vault with it, and that cancels the stop of
+    # Vault.
+    unit = f"{SERVICE_NAME}.service"
+    # Without --full, systemctl cuts a long name.
+    proc = run_command(["systemctl", "list-dependencies", "--reverse", "--all", "--plain", "--full", unit])
+    if proc.returncode != 0:
+        return f"cannot ask systemd which units need {unit}: {command_problem(proc)}"
+    quick = {}
+    # The first line is Vault itself.
+    for needing in proc.stdout.split()[1:]:
+        proc = run_command(["systemctl", "show", needing, "--property=ActiveState,Restart,RestartUSec"])
+        if proc.returncode != 0:
+            return f"cannot ask systemd when it restarts {needing}: {command_problem(proc)}"
+        shown = proc.stdout.splitlines()
+        if {"ActiveState=inactive", "ActiveState=failed", "Restart=no"}.intersection(shown):
+            continue
+        # Less than a second.
+        delay = re.search(r"^RestartUSec=(0|[0-9.]+[mu]s)$", proc.stdout, re.MULTILINE)
+        if delay:
+            quick[needing] = delay.group(1)
+    if not quick:
+        return ""
+    return (
+        f"systemd restarts these units at once when they end, and starts {unit} with them: "
+        f"{' '.join(f'{needing} (RestartSec={delay})' for needing, delay in quick.items())}; "
+        f"stop them with: {shlex.join(['systemctl', 'stop', *quick])}; run this tool again; "
+        "then start them and what stopped with them"
+    )
+
+
+def restart_vault():
+    # Also when Vault is stopped: systemd passes a restart on to the units that
+    # need Vault, such as one that unseals it, and a start not.
+    unit = f"{SERVICE_NAME}.service"
+    # systemd refuses a start soon after a few others. This forgets the others.
+    run_command(["systemctl", "reset-failed", unit])
+    run_simple_command(["systemctl", "restart", unit], f"cannot restart {unit}")
+
+
+def switch_vault_account(preflight_summary, storage_path):
+    dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path")
+    account = load_service_account()
+    if account["classification"] != "pass":
+        raise PathRefusal(f"the Vault service account is not ready: {account['summary']}; no path was changed")
+    service_meta, service_error = service_show(SERVICE_NAME)
+    if service_meta is None:
+        raise PathRefusal(f"{service_error}, so this step cannot tell which user Vault runs as; no path was changed")
+    keep_existing = vault_had_its_account(service_meta, account, dropin_path)
+
+    # What can be refused is refused before the first change.
+    targets = planned_path_changes(preflight_summary)
+    gets_storage = any(kind == "storage" and path_value == storage_path for kind, path_value, _ in targets)
+    if storage_path and (not gets_storage or storage_is_handed_over(stat_path(storage_path), account)):
+        foreign_problem = foreign_storage_problem(storage_path, account)
+        if foreign_problem:
+            raise PathRefusal(f"{foreign_problem}; no path was changed")
+    change_paths(targets, account, keep_existing, apply=False)
+
+    old_dropin = read_dropin(dropin_path)
+    with signals_wait():
+        stopping = False
+        try:
+            run_install_dropin(dropin_path, SERVICE_DROPIN_TEXT.encode())
+            load_dropin(dropin_path)
+            # systemd knows only now of what changed on disk since its last
+            # reload.
+            problem = dropin_problem(dropin_path) or bound_units_problem() or restarting_units_problem()
+            if problem:
+                raise RuntimeError(problem)
+            # Vault writes files as its old account until it ends, so they
+            # change hands while it is stopped. A plain stop would stop every
+            # unit that needs Vault; this one leaves them to the restart,
+            # which restarts them.
+            stopping = True
+            run_simple_command(
+                ["systemctl", "stop", "--job-mode=ignore-dependencies", f"{SERVICE_NAME}.service"],
+                f"cannot stop {SERVICE_NAME}.service; if a unit that needs it started it again, stop that unit and run this tool again",
+            )
+            for apply in (False, True):
+                change_paths(targets, account, keep_existing, apply)
+        except Exception as exc:  # noqa: BLE001
+            problem = f"{exc}{undo_dropin(dropin_path, old_dropin)}"
+            if not stopping:
+                raise RuntimeError(f"{problem}; {SERVICE_NAME}.service was not restarted") from exc
+            try:
+                restart_vault()
+            except RuntimeError as start_exc:
+                raise RuntimeError(f"{problem}; {start_exc}") from exc
+            raise RuntimeError(f"{problem}; {SERVICE_NAME}.service runs without the change") from exc
+        restart_vault()
+
+
+def probe_process_account():
+    service_meta, service_error = service_show(SERVICE_NAME)
+    if service_meta is None:
+        return {"status": "fail", "account": "", "summary": service_error}
+    account = service_meta["process_account"]
+    planned = f"{SERVICE_USER}:{SERVICE_GROUP}"
+    if account == planned and service_meta["umask"] != SERVICE_UMASK:
+        return {
+            "status": "fail",
+            "account": account,
+            "summary": f"{SERVICE_NAME}.service runs as {planned}, but with umask {service_meta['umask']}, not {SERVICE_UMASK}; "
+            f"find the file that sets it with: systemctl cat {SERVICE_NAME}.service",
+        }
+    if account == planned:
+        return {"status": "pass", "account": account, "summary": f"the main process of {SERVICE_NAME}.service runs as {planned}"}
+    return {
+        "status": "fail",
+        "account": account,
+        "summary": f"the main process of {SERVICE_NAME}.service runs as {account or 'no account'}, not as {planned}; "
+        f"read its unit with: systemctl cat {SERVICE_NAME}.service",
+    }
+
+
+def probe_storage_owner(storage_path):
+    if not storage_path:
+        return {"status": "pass", "summary": "local storage is not configured"}
+    account = load_service_account()
+    problem = foreign_storage_problem(storage_path, account) if account["classification"] == "pass" else account["summary"]
+    if problem:
+        return {"status": "fail", "summary": problem}
+    return {"status": "pass", "summary": f"every file in the Vault storage {storage_path} belongs to {SERVICE_USER}"}
 
 
 def run_simple_command(args, error_summary):
     proc = run_command(args)
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or error_summary)
+        raise RuntimeError(f"{error_summary}: {command_problem(proc)}")
 
 
 def split_parent(path_value, label):
@@ -1811,7 +2171,7 @@ def change_write_file(path_value, label, account, apply):
         os.close(parent_fd)
 
 
-def own_storage_tree(dir_fd, shown, label, account, depth, apply, keep_foreign):
+def own_storage_tree(dir_fd, shown, label, account, depth, apply, keep_foreign, storage_path):
     # keep_foreign: once Vault runs as vault, everything in its storage is
     # vault's already, so an entry of another owner is refused rather than
     # given to vault (the account may have moved it in from a directory it owns).
@@ -1820,7 +2180,7 @@ def own_storage_tree(dir_fd, shown, label, account, depth, apply, keep_foreign):
     if keep_foreign:
         dir_uid = os.fstat(dir_fd).st_uid
         if dir_uid != account["uid"]:
-            raise PathRefusal(f"{label}: " + not_vault_owned_problem(shown, dir_uid))
+            raise PathRefusal(f"{label}: " + not_vault_owned_problem(shown, dir_uid, storage_path))
     if apply:
         os.fchown(dir_fd, account["uid"], account["gid"])
     for entry in sorted(os.listdir(dir_fd)):
@@ -1839,7 +2199,7 @@ def own_storage_tree(dir_fd, shown, label, account, depth, apply, keep_foreign):
             except OSError as exc:
                 raise PathRefusal(f"{label}: {where} is not a directory or is a symbolic link ({exc.strerror})") from None
             try:
-                own_storage_tree(child_fd, where, label, account, depth + 1, apply, keep_foreign)
+                own_storage_tree(child_fd, where, label, account, depth + 1, apply, keep_foreign, storage_path)
             finally:
                 os.close(child_fd)
         elif statmod.S_ISREG(info.st_mode):
@@ -1850,7 +2210,7 @@ def own_storage_tree(dir_fd, shown, label, account, depth, apply, keep_foreign):
                 if keep_foreign:
                     file_uid = os.fstat(file_fd).st_uid
                     if file_uid != account["uid"]:
-                        raise PathRefusal(f"{label}: " + not_vault_owned_problem(where, file_uid))
+                        raise PathRefusal(f"{label}: " + not_vault_owned_problem(where, file_uid, storage_path))
                 if apply:
                     os.fchown(file_fd, account["uid"], account["gid"])
             finally:
@@ -1902,7 +2262,7 @@ def change_storage(path_value, label, account, apply, keep_foreign):
                 if own_problem and parent_stand_in_problem:
                     raise PathRefusal(f"{label}: {own_problem}, and its parent {parent_stand_in_problem}")
             # A directory this step just created is root's and empty.
-            own_storage_tree(storage_fd, shown, label, account, 0, apply, keep_foreign and not created)
+            own_storage_tree(storage_fd, shown, label, account, 0, apply, keep_foreign and not created, shown)
             if apply:
                 os.fchmod(storage_fd, 0o750)
         finally:
@@ -1911,7 +2271,7 @@ def change_storage(path_value, label, account, apply, keep_foreign):
         os.close(parent_fd)
 
 
-def apply_path_changes(preflight_summary):
+def planned_path_changes(preflight_summary):
     validation = preflight_summary.get("validation") or {}
     config_access = validation.get("config_access") or {}
     tls_items = (validation.get("tls_read_paths") or {}).get("items") or []
@@ -1933,40 +2293,31 @@ def apply_path_changes(preflight_summary):
         if item.get("classification") == "blocker" or not item.get("apply_adjustment_required") or not item.get("path"):
             continue
         targets.append((kind, item["path"], label))
-    if not targets:
-        return
-
-    account = load_service_account()
-    if account["classification"] != "pass":
-        raise PathRefusal(f"the Vault service account is not ready: {account['summary']}; no path was changed")
     conflicts = planned_directory_conflicts(config_access, tls_items, storage_access, log_access, audit_access)
-    if conflicts:
+    if targets and conflicts:
         raise PathRefusal("; ".join(conflicts) + "; no path was changed")
-    service_meta, service_error = service_show(SERVICE_NAME)
-    if service_meta is None:
-        raise PathRefusal(f"{service_error}, so this step cannot tell which user Vault runs as; no path was changed")
-    keep_existing = vault_runs_as_service_user(service_meta, account)
+    return targets
+
+
+def change_paths(targets, account, keep_existing, apply):
+    # Without apply, this opens and checks every path and changes nothing. With
+    # it, each path is checked again as it is changed.
     # Root in production (the apply step requires it); the test user in tests.
     root_uid = os.geteuid()
-
-    # The first pass opens and checks every path and changes nothing, so a
-    # refusal there leaves the host as it was. The second pass checks each
-    # path again as it changes it.
-    for apply in (False, True):
-        try:
-            for kind, path_value, label in targets:
-                if kind == "read":
-                    change_read_file(path_value, label, account, root_uid, apply, keep_existing)
-                elif kind == "write":
-                    change_write_file(path_value, label, account, apply)
-                else:
-                    change_storage(path_value, label, account, apply, keep_existing)
-        except (PathRefusal, OSError) as exc:
-            if apply:
-                raise PathRefusal(
-                    f"{exc}; some Vault paths may already have changed, compare them with snapshot-manifest.json in the backup"
-                ) from None
-            raise PathRefusal(f"{exc}; no path was changed") from None
+    try:
+        for kind, path_value, label in targets:
+            if kind == "read":
+                change_read_file(path_value, label, account, root_uid, apply, keep_existing)
+            elif kind == "write":
+                change_write_file(path_value, label, account, apply)
+            else:
+                change_storage(path_value, label, account, apply, keep_existing)
+    except (PathRefusal, OSError) as exc:
+        if apply:
+            raise PathRefusal(
+                f"{exc}; some Vault paths may already have changed, compare them with snapshot-manifest.json in the backup"
+            ) from None
+        raise PathRefusal(f"{exc}; no path was changed") from None
 
 
 def build_apply_summary(result_status, ok, preflight_summary, backup, changes, post_apply_checks, skipped_checks, summary_text):
@@ -2047,7 +2398,9 @@ try:
             else:
                 if (preflight_summary.get("schema_version") != SCHEMA_VERSION or (preflight_summary.get("mode") or {}).get("name") != "check_only" or (preflight_summary.get("mode") or {}).get("non_mutating") is not True or (preflight_summary.get("plan") or {}).get("apply_ready") is not True):
                     summary = build_blocked_apply_summary(
-                        preflight_summary, "existing preflight artifact did not prove apply readiness"
+                        preflight_summary,
+                        f"existing preflight artifact {PRECHECK_PATH} did not prove apply readiness; "
+                        "run check-only again and do what its blockers say",
                     )
                     exit_code = 1
         else:
@@ -2055,19 +2408,29 @@ try:
             write_json(PRECHECK_PATH, preflight_summary)
             if (preflight_summary.get("plan") or {}).get("apply_ready") is not True:
                 summary = build_blocked_apply_summary(
-                    preflight_summary, "preflight checks were rerun and are not ready for apply"
+                    preflight_summary,
+                    f"preflight checks were rerun and are not ready for apply; do what the blockers in {PRECHECK_PATH} say, "
+                    "then run check-only again",
                 )
                 exit_code = 1
 
         if not summary:
-            # Read again here, because the preflight artifact may be older than
-            # the config. The checks after the restart use this address.
+            # Looked at again here, because the preflight artifact may be older
+            # than the config, the drop-ins and the units. The checks after the
+            # restart use this address.
             config_path = ((preflight_summary.get("validation") or {}).get("config_access") or {}).get("path", "")
             vault_config, vault_health_problem = parse_vault_config(config_path)
             if vault_config is not None:
                 vault_health_url, vault_cacert, vault_health_problem = vault_health_target(vault_config)
-            if vault_health_problem:
-                summary = build_blocked_apply_summary(preflight_summary, f"{vault_health_problem}; nothing was changed")
+            service_dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path") or ""
+            problem = (
+                vault_health_problem
+                or dropin_problem(service_dropin_path)
+                or bound_units_problem()
+                or restarting_units_problem()
+            )
+            if problem:
+                summary = build_blocked_apply_summary(preflight_summary, f"{problem}; nothing was changed")
                 exit_code = 1
 
         if not summary:
@@ -2081,12 +2444,7 @@ try:
 
             apply_error = ""
             try:
-                # Paths first: a refusal there leaves the unit as it was, and
-                # the new user takes effect only at the restart below.
-                apply_path_changes(preflight_summary)
-                run_install_dropin((preflight_summary.get("service") or {}).get("service_dropin_path"))
-                run_simple_command(["systemctl", "daemon-reload"], "failed to reload systemd")
-                run_simple_command(["systemctl", "restart", f"{SERVICE_NAME}.service"], "failed to restart Vault service")
+                switch_vault_account(preflight_summary, vault_config["local_storage_path"])
             except Exception as exc:  # noqa: BLE001
                 apply_error = str(exc)
 
@@ -2108,8 +2466,13 @@ try:
                 else {"status": "fail", "summary": health_env_error or es_runtime_error, "url": ""}
             )
             governed_smoke = run_governed_smoke()
+            # Last, because a Vault that answers has its final account.
+            vault_process = probe_process_account()
+            vault_storage = probe_storage_owner(vault_config["local_storage_path"])
 
             post_apply_checks = {
+                "vault_process": vault_process,
+                "vault_storage": vault_storage,
                 "vault_health": vault_health,
                 "es_health": es_health,
                 "es_contract": es_contract,
@@ -2126,6 +2489,8 @@ try:
 
             ok = (
                 not apply_error
+                and vault_process["status"] == "pass"
+                and vault_storage["status"] == "pass"
                 and vault_health["status"] == "pass"
                 and es_health["status"] == "pass"
                 and es_contract["status"] == "pass"
@@ -2135,6 +2500,10 @@ try:
             result_summary = "Vault service-user apply completed with honest bounded post-apply checks"
             if apply_error:
                 result_summary = apply_error
+            elif vault_process["status"] != "pass":
+                result_summary = vault_process["summary"]
+            elif vault_storage["status"] != "pass":
+                result_summary = vault_storage["summary"]
             summary = build_apply_summary(
                 result_status,
                 ok,

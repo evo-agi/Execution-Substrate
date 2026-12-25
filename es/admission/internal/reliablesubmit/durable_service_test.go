@@ -3059,3 +3059,247 @@ func TestDurableServiceFixtureMutationRejectsUnqualifiedCustodyBeforeCAS(t *test
 		t.Fatalf("unqualified custody outcome=%d revision=%d err=%v", state, progress.Revision(), opErr)
 	}
 }
+
+func TestDurableServiceProviderObservationInvalidKindOnExistingProvider(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	f.step(3, 3, f.markerCommand(), FixtureAssigned)
+	before := f.record()
+	fact := NewFixtureFactRef([32]byte{0x41}).value
+	crafted := before.clone()
+	crafted.effects.provider = durableProviderObservation{
+		kind: durableProviderObservationInvalid,
+		fact: newDurableEffectRefTime(fact, before.updatedAt),
+	}
+	request := recordProviderCallObservationRequest{
+		claim:            before.claim,
+		binding:          before.plan.Binding(),
+		expectedRevision: crafted.revision,
+		mutation:         durableMutationRef{ref: opaqueRef{value: []byte("invalid-provider-observation-kind")}},
+		run:              f.run.value,
+		kind:             durableProviderObservationInvalid,
+		observation:      fact,
+	}
+	outcome, err := runFixtureServiceWithRecord(
+		t,
+		f,
+		crafted,
+		func(ctx context.Context, service *durableClaimService, state *progressAccessState) (durableClaimOutcome, error) {
+			request.progress = state
+			return service.recordProviderCallObservation(ctx, request)
+		},
+	)
+	t.Logf("invalid provider observation kind error: %v", err)
+	if !errors.Is(err, errInvalidDurableRecord) || outcome.hasRecord || !before.equal(f.record()) {
+		t.Fatalf("invalid provider observation kind outcome=%+v err=%v", outcome, err)
+	}
+}
+
+func TestDurableServiceFixtureReconciliationDispatchGuard(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	record := f.record()
+	for _, kind := range []durableReconciliationKind{durableReconciliationPending, durableReconciliationAmbiguous} {
+		if currentFixtureReconciliation(record, kind) {
+			t.Fatalf("reconciliation kind %d accepted a record without dispatch", kind)
+		}
+	}
+}
+
+func TestDurableServiceFixtureReconciliationAcceptedGuard(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	marked := f.step(3, 3, f.markerCommand(), FixtureAssigned)
+	if currentFixtureReconciliation(marked, durableReconciliationAccepted) {
+		t.Fatal("accepted reconciliation accepted a marked record")
+	}
+	receipt := NewFixtureReceiptRef([32]byte{24})
+	accepted := f.step(4, 4, FixtureAccept{Evidence: f.acceptedEvidence(23, receipt), Receipt: receipt}, FixtureAccepted)
+	if !currentFixtureReconciliation(accepted, durableReconciliationAccepted) {
+		t.Fatal("accepted reconciliation refused an accepted record")
+	}
+	pendingProvider := accepted.clone()
+	pendingProvider.effects.provider.kind = durableProviderObservationPending
+	if currentFixtureReconciliation(pendingProvider, durableReconciliationAccepted) {
+		t.Fatal("accepted reconciliation accepted a non-accepted provider observation")
+	}
+}
+
+func TestDurableServicePhaseForReconciliationRequiresDispatch(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	record := f.record()
+	phase, err := phaseForReconciliation(record, durableReconciliationPending)
+	t.Logf("pending reconciliation without dispatch error: %v", err)
+	if !errors.Is(err, errInvalidDurableRecord) || phase != nil {
+		t.Fatalf("pending reconciliation without dispatch phase=%v err=%v", phase, err)
+	}
+}
+
+func TestDurableServiceWithPhaseAndOperationProgressGuards(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	base := f.record()
+	current, err := base.hydratePhase()
+	if err != nil {
+		t.Fatalf("hydrate progress record: %v", err)
+	}
+	operation := base.latestOperation.clone()
+	if !operation.complete() {
+		t.Fatal("progress record operation incomplete")
+	}
+	otherClaim := mustPrivateClaimID(t, mustPrivateCallerRef(t, []byte("other-progress-caller")), mustPrivateSubmitKeyRef(t, []byte("other-progress-key")))
+	otherPlan := mustPrivateBoundPlan(t, mustPrivatePlanBinding(t, []byte("other-progress-binding")), f.base.plan.Witness())
+	otherWitness := f.base.plan.Witness()
+	otherWitness.resolutions[int(EffectivePlanCategoryOutputIdentity)-1] = EffectivePlanExplicitlyInapplicable
+	otherWitnessPlan := mustPrivateBoundPlan(t, f.base.plan.Binding(), otherWitness)
+	assignedFor := func(claim ClaimID, plan BoundPlan) ClaimPhase {
+		t.Helper()
+		pending, err := NewPendingBeforeAssignment(claim, plan)
+		if err != nil {
+			t.Fatalf("NewPendingBeforeAssignment: %v", err)
+		}
+		assigned, err := AssignRun(pending, base.phase.run)
+		if err != nil {
+			t.Fatalf("AssignRun: %v", err)
+		}
+		return assigned
+	}
+	otherRetention := durableRetentionFact{
+		state: durableRetentionTombstoned, unavailableAt: someClaimTime(base.updatedAt), reason: operationalRetentionReason,
+	}
+	if _, err := base.withPhaseAndOperation(current, operation, base.updatedAt, base.assignedAt, base.effects, base.retention); err != nil {
+		t.Fatalf("control withPhaseAndOperation: %v", err)
+	}
+	rows := []struct {
+		name      string
+		phase     ClaimPhase
+		retention durableRetentionFact
+	}{
+		{"claim mismatch", assignedFor(otherClaim, base.plan), base.retention},
+		{"plan mismatch", assignedFor(base.claim, otherPlan), base.retention},
+		{"witness mismatch", assignedFor(base.claim, otherWitnessPlan), base.retention},
+		{"retention mismatch", current, otherRetention},
+	}
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			next, err := base.withPhaseAndOperation(tc.phase, operation, base.updatedAt, base.assignedAt, base.effects, tc.retention)
+			t.Logf("withPhaseAndOperation %s error: %v", tc.name, err)
+			if !errors.Is(err, errInvalidDurableRecord) || next.revision != 0 || next.claim.Valid() || next.codecVersion != 0 {
+				t.Fatalf("withPhaseAndOperation %s next=%+v err=%v", tc.name, next, err)
+			}
+		})
+	}
+}
+
+func TestDurableServiceFixtureProgressReceiptRequiresAcceptedPhase(t *testing.T) {
+	receipt := NewFixtureReceiptRef([32]byte{24})
+	for _, tc := range []struct {
+		name     string
+		progress FixtureProgress
+		present  bool
+	}{
+		{"accepted valid receipt", FixtureProgress{phase: FixtureAccepted, receipt: receipt}, true},
+		{"accepted absent receipt", FixtureProgress{phase: FixtureAccepted}, false},
+		{"assigned valid receipt", FixtureProgress{phase: FixtureAssigned, receipt: receipt}, false},
+		{"not accepted valid receipt", FixtureProgress{phase: FixtureProvablyNotAccepted, receipt: receipt}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, present := tc.progress.Receipt()
+			if present != tc.present || present && !got.Equal(receipt) {
+				t.Fatalf("Receipt() = %v, %t, want present=%t", got, present, tc.present)
+			}
+		})
+	}
+}
+
+func TestDurableServiceProgressCurrentNoMarkerRequiresActiveAt(t *testing.T) {
+	f := progressFixture(t)
+	f.assignAndIntent(FixturePendingBeforeAssignment)
+	base := f.record()
+	if !progressCurrentNoMarker(base) {
+		t.Fatal("active no-marker record was refused")
+	}
+	expired := base.clone()
+	expired.retention = durableRetentionFact{
+		state: durableRetentionExpired, unavailableAt: someClaimTime(base.updatedAt), reason: "expired",
+	}
+	if progressCurrentNoMarker(expired) {
+		t.Fatal("expired retention no-marker record was accepted")
+	}
+	elapsed := base.clone()
+	elapsed.expiresAt = someClaimTime(base.updatedAt)
+	if progressCurrentNoMarker(elapsed) {
+		t.Fatal("expired clock no-marker record was accepted")
+	}
+}
+
+func TestDurableServiceApplyFixtureProgressRefusesInvalidAccessWithoutWrite(t *testing.T) {
+	f := progressFixture(t)
+	f.establish(FixturePendingBeforeAssignment)
+	before := f.record()
+	state, progress, err := f.custody.ApplyFixtureProgress(
+		context.Background(),
+		nil,
+		1,
+		NewFixtureMutationRef([32]byte{0x65}),
+		FixtureAssignRun{Run: f.run},
+	)
+	t.Logf("invalid access ApplyFixtureProgress error: %v", err)
+	if !errors.Is(err, errClaimStoreUnavailable) || state != FixtureProgressRefused || progress.Revision() != 0 {
+		t.Fatalf("invalid access outcome=%d revision=%d err=%v", state, progress.Revision(), err)
+	}
+	if !before.equal(f.record()) {
+		t.Fatal("invalid access changed the stored record")
+	}
+}
+
+func TestClaimTimeEqualityIgnoresStoredValueWhenAbsent(t *testing.T) {
+	first := optionalClaimTime{value: time.Unix(100, 0), valid: false}
+	second := optionalClaimTime{value: time.Unix(200, 0), valid: false}
+	if !first.equal(second) || !second.equal(first) {
+		t.Fatal("absent claim times with different stored values did not compare equal")
+	}
+	if !noClaimTime().equal(first) || !first.equal(noClaimTime()) {
+		t.Fatal("absent claim times with zero and nonzero stored values did not compare equal")
+	}
+	present := someClaimTime(time.Unix(100, 0))
+	if present.equal(first) || first.equal(present) || present.equal(someClaimTime(time.Unix(200, 0))) {
+		t.Fatal("claim time equality ignored presence or time")
+	}
+	if !present.equal(someClaimTime(time.Unix(100, 0))) {
+		t.Fatal("equal present claim times did not compare equal")
+	}
+}
+
+func TestSQLiteCompareAndSwapClaimRefusesCorruptStoredRow(t *testing.T) {
+	store, _, current, cmd := legacyCASFixture(t)
+	if _, err := store.db.Exec(`DROP TRIGGER reliable_submit_claims_guard_update`); err != nil {
+		t.Fatalf("drop update guard for corruption seed: %v", err)
+	}
+	if _, err := store.db.Exec(`PRAGMA ignore_check_constraints=ON`); err != nil {
+		t.Fatalf("enable constraint bypass: %v", err)
+	}
+	if _, err := store.db.Exec(`UPDATE reliable_submit_claims SET plan_binding=x'' WHERE caller_ref=? AND submit_key_ref=?`,
+		opaqueRefBytes(current.claim.caller.ref), opaqueRefBytes(current.claim.submitKey.ref)); err != nil {
+		t.Fatalf("corrupt stored row: %v", err)
+	}
+	if _, err := store.db.Exec(`PRAGMA ignore_check_constraints=OFF`); err != nil {
+		t.Fatalf("restore constraints: %v", err)
+	}
+	if _, err := store.loadClaim(context.Background(), loadClaimQuery{claim: current.claim}); !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("control: corrupt row load error = %v", err)
+	}
+	cmd.expectedRevision = current.revision + 1
+	cmd.next.revision = cmd.expectedRevision + 1
+	result, err := store.compareAndSwapClaim(context.Background(), cmd)
+	t.Logf("corrupt CAS fallback error: %v", err)
+	if !errors.Is(err, errClaimStoreCorrupt) || result.applied || result.found || result.record.claim.Valid() {
+		t.Fatalf("corrupt CAS fallback result=%+v err=%v", result, err)
+	}
+	var bindingLength int
+	if err := store.db.QueryRow(`SELECT length(plan_binding) FROM reliable_submit_claims`).Scan(&bindingLength); err != nil || bindingLength != 0 {
+		t.Fatalf("corrupt stored row was changed: length=%d err=%v", bindingLength, err)
+	}
+	assertSQLiteClaimRowCount(t, store.db, 1)
+}
