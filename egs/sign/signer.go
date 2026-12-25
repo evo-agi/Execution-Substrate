@@ -96,12 +96,12 @@ func (s *Ed25519Signer) Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, 
 	if err != nil {
 		return Result{}, err
 	}
-	canonical, err := runtimeTrust.CanonicalBytes()
+	signed, err := runtimeTrust.SignedBytes()
 	if err != nil {
 		return Result{}, err
 	}
 
-	signature := ed25519.Sign(s.privateKey, canonical)
+	signature := ed25519.Sign(s.privateKey, signed)
 	return Result{
 		RuntimeTrust:  runtimeTrust.Normalized(),
 		Algorithm:     "ed25519",
@@ -111,14 +111,14 @@ func (s *Ed25519Signer) Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, 
 	}, nil
 }
 
-// SignNoncedTrustModel signs the model's canonical bytes. The model it
-// returns carries the normalized trust lists it signed.
+// SignNoncedTrustModel signs the statement about the model. The model it
+// returns carries the normalized trust lists it vouches for.
 func (s *Ed25519Signer) SignNoncedTrustModel(model contract.NoncedTrustModel) (NoncedTrustModelResult, error) {
-	canonical, err := model.CanonicalBytes()
+	message, err := model.SignedBytes()
 	if err != nil {
 		return NoncedTrustModelResult{}, err
 	}
-	signature := ed25519.Sign(s.privateKey, canonical)
+	signature := ed25519.Sign(s.privateKey, message)
 	signed := model
 	signed.RuntimeTrust = model.RuntimeTrust.Normalized()
 	return NoncedTrustModelResult{

@@ -132,8 +132,19 @@ func TestAuthorityHandoffFromNomadJobRequiresESMetadata(t *testing.T) {
 		},
 	}
 
-	if handoff, ok := authorityHandoffFromNomadJob(job); !ok || handoff.IdentityHandoff.EndpointURI == "" {
-		t.Fatal("expected authority handoff from submitted job")
+	handoff, ok := authorityHandoffFromNomadJob(job)
+	if !ok || handoff.IdentityHandoff.EndpointURI == "" ||
+		handoff.RuntimeProfile.Name != runtimeProfileDefaultStaticScript ||
+		handoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != testWorkloadZoneVaultConfigDigest {
+		t.Fatalf("expected authority handoff from submitted job, got %+v, %t", handoff, ok)
+	}
+	job.Meta[executionAuthorityMetadataSchemaKey] = " " + executionAuthorityMetadataSchemaVersion + " "
+	if _, ok := authorityHandoffFromNomadJob(job); !ok {
+		t.Fatal("authority handoff schema marker should be trimmed")
+	}
+	job.TaskGroups[0].Tasks[0].Name = " " + nomadTaskName + " "
+	if _, ok := authorityHandoffFromNomadJob(job); !ok {
+		t.Fatal("task name should be trimmed")
 	}
 
 	job.Meta[executionAuthorityMetadataSchemaKey] = ""

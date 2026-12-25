@@ -84,7 +84,7 @@ The current supported Linux host profile requires all of the following.
 - Linux host or Linux VM
 - systemd available
 - Docker daemon installed and healthy
-- packaged `nomad.service` available and running as the active Nomad endpoint
+- `nomad.service` available and running as the active Nomad endpoint, with the release and unit that `scripts/70_linux_setup.sh` installs ([Host Updates](remote_supported_host_alpha.md#host-updates))
 - Nomad running as a pre-managed non-`-dev` service before the normal full-profile bring-up path
 
 ### Nomad requirements

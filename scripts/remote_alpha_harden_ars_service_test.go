@@ -51,6 +51,10 @@ fi
 exec /usr/bin/id "$@"
 `)
 	writeExecutable(t, dir, "getent", `#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "root" ]; then
+  echo "root:x:$(/usr/bin/id -g):"
+  exit 0
+fi
 if [ "$1" = "group" ] && [ "$2" = "ars" ]; then
   echo "ars:x:$(/usr/bin/id -g):"
   exit 0
@@ -61,8 +65,12 @@ exit 2
 	writeExecutable(t, dir, "useradd", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
-  daemon-reload|restart|enable)
+`+serviceConfigLockHeldAtRestart(arsConfigPath)+`case "$1" in
+  daemon-reload|stop|reset-failed|restart|enable)
+    exit 0
+    ;;
+  list-dependencies)
+    echo ars.service
     exit 0
     ;;
   is-active)
@@ -73,11 +81,19 @@ case "$1" in
     ;;
   show)
     service="$2"
+    if [ "$4" = MainPID ]; then
+      echo `+serviceDropinPID+`
+      exit 0
+    fi
+    if [ "$4" = BoundBy ] || [ "$4" = DropInPaths ]; then
+      exit 0
+    fi
     case "$service" in
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
+UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
@@ -124,7 +140,7 @@ esac
 exit 1
 `, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 wformat=""
 prev=""
 for arg in "$@"; do
@@ -199,6 +215,7 @@ func arsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, 
 remote_alpha_ars_hardening_expected_binary_path=%q
 remote_alpha_ars_hardening_expected_config_path=%q
 remote_alpha_ars_hardening_expected_healthcheck_env_path=%q
+remote_alpha_ars_hardening_expected_user_identity_lock_path=%q
 remote_alpha_ars_hardening_expected_service_unit_path=%q
 remote_alpha_ars_hardening_expected_service_dropin_dir=%q
 remote_alpha_ars_hardening_expected_service_dropin_path=%q
@@ -209,12 +226,26 @@ remote_alpha_ars_hardening_expected_bind_address=%q
 remote_alpha_ars_hardening_expected_port=%q
 remote_alpha_ars_hardening_expected_storage_root_dir=%q
 remote_alpha_ars_hardening_expected_storage_index_file=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, "127.0.0.1", "8442", storageRootDir, indexFile)
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, "127.0.0.1", "8442", storageRootDir, indexFile)
 }
 
 func TestRemoteAlphaARSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runARSHardening(t, "")
+}
 
+// runARSHardening runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runARSHardening(t *testing.T, silentURL string) {
+	t.Helper()
+	runARSHardeningWithProcess(t, silentURL, "ars:ars")
+}
+
+// runARSHardeningWithProcess gives the account of ARS's process after the
+// restart. With another account than ARS's, it checks only how the tool fails.
+func runARSHardeningWithProcess(t *testing.T, silentURL, account string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -320,8 +351,9 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ars-service-hardening-summary.json")
 
 	ownerships := map[string]string{
-		arsConfigPath:   fmt.Sprintf("root:ars 640 %s", arsConfigPath),
-		dedicatedTLSDir: fmt.Sprintf("root:ars 710 %s", dedicatedTLSDir),
+		"/proc/" + serviceDropinPID: account,
+		arsConfigPath:               fmt.Sprintf("root:ars 640 %s", arsConfigPath),
+		dedicatedTLSDir:             fmt.Sprintf("root:ars 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "ars-server-cert.pem"): fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "ars-server-key.pem"):  fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
@@ -332,10 +364,18 @@ ExecStart=%s -config %s
 
 	setupFakeARSHardeningCommands(t, fakeBin, unitPath, arsConfigPath, arsBinaryPath, agsBinaryPath, agsConfigPath, ownerships)
 
-	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin,
+	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	)...), arsHardeningExpectedSliceShell(arsBinaryPath, arsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, storageRootDir, indexFile)+"remote_alpha_ars_hardening_main")
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(arsConfigPath), summaryPath, output, err)
+		return
+	}
+	if account != "ars:ars" {
+		requireServiceProcessFailure(t, "ars", account, summaryPath, string(output), err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("ARS hardening helper failed: %v\n%s", err, output)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/observability"
 )
 
@@ -50,11 +52,24 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 			Message: "execution submission has no authenticated caller",
 		}
 	}
+	// A request that ended before ES asked for anything, for example because its
+	// body came too late, says nothing about EGS, ARS or Nomad.
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, nil)
+	}
 	resolved, resolveErr := s.resolveExecutionForSubmit(ctx, req)
+	// A refusal returned while the request was still live keeps its own answer.
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, resolveErr)
+	}
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
 	}
-	if accessErr := s.nomadClient.verifyAccessControl(ctx); accessErr != nil {
+	accessErr := s.nomadClient.verifyAccessControl(ctx)
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, accessErr)
+	}
+	if accessErr != nil {
 		return SubmitResult{}, accessErr
 	}
 	locator, locatorErr := newExecutionLocator()
@@ -101,13 +116,16 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 	// receipt. The reserved runtime-identity workspace is provisioned as tmpfs
 	// and is not host-backed by the submit path.
 
-	stage, stageErr := materializeExecutionInputs(custody, run, resolved.material)
+	stage, stageErr := materializeExecutionInputs(ctx, custody, run, resolved.material)
 	if stageErr != nil {
 		return SubmitResult{}, stageErr
 	}
 	authorityHandoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 	jobSpec := buildNomadJobSpec(run.nomadJobProjection(stage.mounts))
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
+		if ctx.Err() != nil {
+			return SubmitResult{}, requestEndedSubmissionError(ctx, nil)
+		}
 		return SubmitResult{}, &Error{
 			Status:  http.StatusInternalServerError,
 			Code:    codeSubmissionFailed,
@@ -135,6 +153,33 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 		Status:           "submitted",
 		AuthorityHandoff: &authorityHandoff,
 	}, nil
+}
+
+// requestEndedSubmissionError answers a Submit whose context ended while ES
+// resolved the run, checked Nomad's access control, or staged or checked the
+// run's files. ES has sent nothing to Nomad by then, so the status is 500:
+// with 503, the caller would have to look in Nomad.
+//
+// stepErr is the refusal of the step that ran when the context ended, or nil.
+// It stays the answer when the time limit ended the Submit. If the limit cut off
+// a request to EGS, ARS or Nomad, that is the refusal ES gives whenever this
+// request fails.
+func requestEndedSubmissionError(ctx context.Context, stepErr *Error) *Error {
+	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, context.DeadlineExceeded):
+		if stepErr != nil {
+			return stepErr
+		}
+		message = "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"
+	case errors.Is(cause, callerauth.ErrMoreData):
+		message = "more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives"
+	}
+	return &Error{
+		Status:  http.StatusInternalServerError,
+		Code:    codeSubmissionFailed,
+		Message: message,
+	}
 }
 
 func stagingClaimSubmissionError(_ error) *Error {

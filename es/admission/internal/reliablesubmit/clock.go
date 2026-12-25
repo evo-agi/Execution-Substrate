@@ -37,13 +37,6 @@ func noClaimTime() optionalClaimTime {
 	return optionalClaimTime{}
 }
 
-func claimTimeFromUnixNano(value int64) optionalClaimTime {
-	if value == 0 {
-		return noClaimTime()
-	}
-	return someClaimTime(time.Unix(0, value))
-}
-
 func (t optionalClaimTime) unixNano() int64 {
 	if !t.valid {
 		return 0
