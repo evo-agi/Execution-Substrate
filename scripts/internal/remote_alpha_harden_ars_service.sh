@@ -1514,6 +1514,7 @@ remote_alpha_ars_hardening_main() {
   local ags_publish_result_path ags_publish_error_path ags_publish_request_path
   local state_ownership_meta_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
   local overall_ok=true
@@ -1543,7 +1544,8 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_require_command stat || return 1
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  printf -v tmpdir_literal '%q' "${tmpdir}"
+  trap "rm -rf -- ${tmpdir_literal}" EXIT
 
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
   runtime_meta_path="${tmpdir}/runtime.json"
