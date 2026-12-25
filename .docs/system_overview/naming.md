@@ -89,6 +89,10 @@ Existing formats still name their format in other fields, such as
 `protocol_version` or `format`, mostly with the version inside the name. They
 move to the `schema` object as section 8 says, and a field inside signed or
 digested bytes moves only with a new version of its format.
+`payload_schema_fields_test.go` refuses a new struct field whose JSON name
+names a format or its version outside a `schema` object, or a `schema` field
+whose type is not a struct with the JSON fields `name` and `version`, and its
+list of exceptions gets shorter as formats move to the `schema` object.
 
 ## 6. Where decided names are recorded
 
