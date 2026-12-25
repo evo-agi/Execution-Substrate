@@ -380,3 +380,89 @@ func TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns(t *testing.
 		t.Fatalf("render with the key files owned by root: %v\n%s", err, output)
 	}
 }
+
+func TestSupportedLocalRendererNarrowsFolders(t *testing.T) {
+	s := newSigningKeyRenderSetup(t)
+	if err := os.Mkdir(s.signingDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"ags", "egs"} {
+		writeSigner(t, s.keyFile(role), role)
+	}
+	if output, err := s.render(); err != nil {
+		t.Fatalf("render: %v\n%s", err, output)
+	}
+	storageDir := filepath.Join(s.proof, "ars-storage")
+	for _, name := range []string{"ars-storage", "ars-runtime"} {
+		info, err := os.Lstat(filepath.Join(s.proof, name))
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s = %v (err=%v), want a directory of mode 0700", name, info, err)
+		}
+	}
+	digestBytes, err := os.ReadFile(filepath.Join(s.proof, "workload-zone-vault-config-digest.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.TrimPrefix(strings.TrimSpace(string(digestBytes)), "sha256:")
+	blobDir := filepath.Join(storageDir, "sha256", digest[0:2], digest[2:4])
+	if info, err := os.Lstat(blobDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("ARS blob directory = %v (err=%v), want a directory of mode 0700", info, err)
+	}
+
+	t.Run("ars-storage is not a folder", func(t *testing.T) {
+		s := newSigningKeyRenderSetup(t)
+		storageDir := filepath.Join(s.proof, "ars-storage")
+		if err := os.RemoveAll(storageDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(storageDir, []byte("before\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(s.signingDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range []string{"ags", "egs"} {
+			writeSigner(t, s.keyFile(role), role)
+		}
+		output, err := s.render()
+		want := "is not a real folder: remove it and run the setup again"
+		if err == nil || !strings.Contains(output, want) {
+			t.Fatalf("render: %v, output %q; want a refusal saying %q", err, output, want)
+		}
+	})
+
+	t.Run("an earlier wider storage folder is narrowed", func(t *testing.T) {
+		s := newSigningKeyRenderSetup(t)
+		if err := os.Mkdir(s.signingDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range []string{"ags", "egs"} {
+			writeSigner(t, s.keyFile(role), role)
+		}
+		if output, err := s.render(); err != nil {
+			t.Fatalf("first render: %v\n%s", err, output)
+		}
+		for _, name := range []string{"ars.json", "egs.json", "ags.json", "es.json"} {
+			if err := os.Remove(filepath.Join(s.proof, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		storageDir := filepath.Join(s.proof, "ars-storage")
+		if err := os.Chmod(storageDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(s.signingDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range []string{"ags", "egs"} {
+			writeSigner(t, s.keyFile(role), role)
+		}
+		if output, err := s.render(); err != nil {
+			t.Fatalf("second render: %v\n%s", err, output)
+		}
+		info, err := os.Lstat(storageDir)
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("ars-storage = %v (err=%v), want a directory of mode 0700", info, err)
+		}
+	})
+}

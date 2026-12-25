@@ -369,3 +369,48 @@ configure_vault_dev_target "$SUPPORTED_LOCAL_PROOF_DIR" https://127.0.0.1:1 toke
 		t.Errorf("vault has mode %v after narrowing, want a folder with mode 0700", info.Mode())
 	}
 }
+
+func TestSupportedLocalSigningFolderUsesPrivateMode(t *testing.T) {
+	s := newSigningKeyRenderSetup(t)
+	bin := t.TempDir()
+	fakeGo := `#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo "go version go1.26.12 linux/amd64"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "./scripts/internal/signingkeygen" ]; then
+  printf '{}\n' > "$4"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(fakeGo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pathEnv := "PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")
+	for _, umask := range []string{"022", "002", "077"} {
+		t.Run("umask "+umask, func(t *testing.T) {
+			output, err := s.bash(`umask `+umask+`
+generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`, pathEnv)
+			if err != nil {
+				t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+			}
+			info, err := os.Lstat(s.signingDir())
+			if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+				t.Fatalf("signing folder = %v (err=%v), want a directory of mode 0700", info, err)
+			}
+		})
+	}
+	if err := os.Chmod(s.signingDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	output, err := s.bash(`umask 022
+generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`, pathEnv)
+	if err != nil {
+		t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+	}
+	info, err := os.Lstat(s.signingDir())
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("signing folder = %v (err=%v), want a directory of mode 0700 after narrowing", info, err)
+	}
+}
