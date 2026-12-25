@@ -1972,27 +1972,25 @@ class TimerInstall:
             self.rep.action(f"enabled and started {timer_unit}: systemd runs refresh --apply at {L.refresh_on_calendar}")
             return True
         except BaseException as exc:
-            self.rollback(before, was_enabled, made)
+            undone = self.rollback(before, was_enabled, made)
             if isinstance(exc, Interrupted):
                 raise
             if isinstance(exc, (Failure, CommandError, OSError)):
                 detail = str(exc) if not isinstance(exc, OSError) else f"{exc.strerror}: {exc.filename}"
-                if self.writes:
-                    undone = "its files were put back as they were"
-                elif not was_enabled:
-                    undone = f"{timer_unit} was disabled again"
-                else:
-                    undone = "systemd was reloaded again"
-                raise Failure(f"the bundle refresh timer was not installed ({detail}); {undone}") from None
+                raise Failure(f"the bundle refresh timer was not installed ({detail}); {'; '.join(undone)}") from None
             raise
 
-    def rollback(self, before: dict, was_enabled: bool, made: list[str]) -> None:
+    def rollback(self, before: dict, was_enabled: bool, made: list[str]) -> list[str]:
         L = self.L
         timer_unit = L.refresh_unit_name + ".timer"
+        disable_rc = None
+        reload_rc = None
         with signals_deferred():
             try:
                 if not was_enabled:
-                    self.r.run([L.systemctl_bin, "disable", "--now", timer_unit], timeout=120, check=False)
+                    disable_rc = self.r.run(
+                        [L.systemctl_bin, "disable", "--now", timer_unit], timeout=120, check=False
+                    ).returncode
                 for path, got in before.items():
                     if got is None:
                         with contextlib.suppress(FileNotFoundError):
@@ -2001,16 +1999,31 @@ class TimerInstall:
                         atomic_write(path, got[0], stat.S_IMODE(got[1].st_mode), got[1].st_uid, got[1].st_gid)
                 for d in reversed(made):
                     os.rmdir(d)
-                self.r.run([L.systemctl_bin, "daemon-reload"], timeout=120, check=False)
+                reload_rc = self.r.run([L.systemctl_bin, "daemon-reload"], timeout=120, check=False).returncode
             except (OSError, CommandError) as exc:
                 detail = str(exc) if not isinstance(exc, OSError) else f"{exc.strerror}: {exc.filename}"
                 raise Failure(f"installing the bundle refresh timer failed and putting its files back failed too ({detail}); the box needs a hand check") from None
+            undone = []
             if self.writes:
+                undone.append("its files were put back as they were")
                 self.rep.action("put the refresh timer's files back as they were")
-            elif not was_enabled:
-                self.rep.action(f"disabled {timer_unit} again")
+            if disable_rc is not None:
+                if disable_rc == 0:
+                    undone.append(f"{timer_unit} was disabled again")
+                    self.rep.action(f"disabled {timer_unit} again")
+                else:
+                    text = f"disabling {timer_unit} again failed (exit {disable_rc}): look at it with systemctl status {timer_unit}"
+                    undone.append(text)
+                    self.rep.action(text)
+            if reload_rc == 0:
+                if not self.writes and was_enabled:
+                    undone.append("systemd was reloaded again")
+                    self.rep.action("ran systemctl daemon-reload again")
             else:
-                self.rep.action("ran systemctl daemon-reload again")
+                text = f"running systemctl daemon-reload again failed (exit {reload_rc}): run systemctl daemon-reload"
+                undone.append(text)
+                self.rep.action(text)
+            return undone
 
 
 # --------------------------------------------------------------------------

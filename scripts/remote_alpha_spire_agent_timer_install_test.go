@@ -36,13 +36,23 @@ args = sys.argv[1:]
 open(os.path.join(S, "log"), "a").write(json.dumps(args) + "\\n")
 def flag(n): return os.path.exists(os.path.join(S, n))
 if args == ["daemon-reload"]:
+    count_path = os.path.join(S, "daemon-reload-count")
+    count = int(open(count_path).read()) + 1 if os.path.exists(count_path) else 1
+    with open(count_path, "w") as fh:
+        fh.write(str(count))
+    if flag("fail-second-daemon-reload") and count == 2:
+        sys.exit(1)
     sys.exit(0)
 if args[:2] in (["enable", "--now"], ["disable", "--now"]):
     if args[0] == "enable":
-        if flag("fail-enable"): sys.exit(1)
+        if flag("fail-enable"):
+            sys.exit(1)
         open(os.path.join(S, "enabled"), "w").close()
-    elif flag("enabled"):
-        os.unlink(os.path.join(S, "enabled"))
+    else:
+        if flag("fail-disable"):
+            sys.exit(1)
+        if flag("enabled"):
+            os.unlink(os.path.join(S, "enabled"))
     sys.exit(0)
 unit = args[1]
 loaded = os.path.exists(os.path.join(U, unit))
@@ -92,6 +102,29 @@ def installed(**kw):
     w = world(**kw); w["TI"].inspect(); assert w["TI"].apply() is True; return w
 def status_state(w):
     rep = mod.Report("status", False); mod.check_refresh_timer(mod.Runner(w["L"], rep), rep); return rep.checks[0]
+def old_files(w):
+    old = {}
+    for p in list(mod.refresh_unit_texts(w["L"])) + [w["L"].installed_helper_path]:
+        with open(p, "ab") as fh:
+            fh.write(b"\n# older version\n")
+        old[p] = open(p, "rb").read()
+    return old
+def files_same(old):
+    return all(open(p, "rb").read() == b for p, b in old.items())
+def reset_daemon_reloads(w):
+    p = os.path.join(w["state"], "daemon-reload-count")
+    if os.path.exists(p):
+        os.unlink(p)
+def fail_timer_apply(w):
+    ti = mod.TimerInstall(w["r"], w["rep"])
+    ti.inspect()
+    start = len(log(w))
+    err = None
+    try:
+        ti.apply()
+    except mod.Failure as exc:
+        err = str(exc)
+    return err, [c[0] for c in log(w)][start:]
 
 R = {}
 def rec(name, ok, detail=""): R[name] = {"ok": bool(ok), "detail": detail}
@@ -187,6 +220,106 @@ ok = (
 )
 rec("failed_install_without_a_file_names_the_systemd_reload", ok, str(err))
 
+# failed disable / reload commands in rollback are checked, not assumed
+w = installed()
+timer = w["L"].refresh_unit_name + ".timer"
+os.unlink(os.path.join(w["state"], "enabled"))
+flagfile(w, "no-activate")
+flagfile(w, "fail-disable")
+err, cmds = fail_timer_apply(w)
+want = "disabling " + timer + " again failed (exit 1): look at it with systemctl status " + timer
+ok = (
+    err is not None
+    and err.endswith("; " + want)
+    and "was disabled again" not in err
+    and "files were put back" not in err
+    and cmds[-1] == "daemon-reload"
+    and cmds.count("disable") == 1
+    and cmds.index("enable") < cmds.index("disable")
+    and cmds.count("daemon-reload") == 2
+    and os.path.exists(os.path.join(w["state"], "enabled"))
+    and want in w["rep"].actions
+    and "was disabled again" not in " ".join(w["rep"].actions)
+)
+rec("failed_disable_without_a_file", ok, str(err))
+w = installed()
+timer = w["L"].refresh_unit_name + ".timer"
+old = old_files(w)
+os.unlink(os.path.join(w["state"], "enabled"))
+flagfile(w, "no-activate")
+flagfile(w, "fail-disable")
+err, cmds = fail_timer_apply(w)
+want = "disabling " + timer + " again failed (exit 1): look at it with systemctl status " + timer
+ok = (
+    err is not None
+    and err.endswith("; its files were put back as they were; " + want)
+    and "was disabled again" not in err
+    and files_same(old)
+    and cmds[-1] == "daemon-reload"
+    and cmds.count("disable") == 1
+    and cmds.index("enable") < cmds.index("disable")
+    and cmds.count("daemon-reload") == 2
+    and os.path.exists(os.path.join(w["state"], "enabled"))
+    and "put the refresh timer's files back as they were" in w["rep"].actions
+    and want in w["rep"].actions
+    and "was disabled again" not in " ".join(w["rep"].actions)
+)
+rec("failed_disable_with_files", ok, str(err))
+w = installed()
+timer = w["L"].refresh_unit_name + ".timer"
+reset_daemon_reloads(w)
+flagfile(w, "no-activate")
+flagfile(w, "fail-second-daemon-reload")
+err, cmds = fail_timer_apply(w)
+want = "running systemctl daemon-reload again failed (exit 1): run systemctl daemon-reload"
+ok = (
+    err is not None
+    and err.endswith("; " + want)
+    and "was reloaded again" not in err
+    and "was disabled again" not in err
+    and "disabling " not in err
+    and "files were put back" not in err
+    and cmds[-1] == "daemon-reload"
+    and cmds.count("daemon-reload") == 2
+    and cmds.count("disable") == 0
+    and want in w["rep"].actions
+    and "was reloaded again" not in " ".join(w["rep"].actions)
+    and "disabling " not in " ".join(w["rep"].actions)
+)
+rec("failed_second_daemon_reload_in_rollback", ok, str(err))
+w = installed()
+timer = w["L"].refresh_unit_name + ".timer"
+old = old_files(w)
+os.unlink(os.path.join(w["state"], "enabled"))
+flagfile(w, "no-activate")
+err, cmds = fail_timer_apply(w)
+ok = (
+    err is not None
+    and err.endswith("; its files were put back as they were; " + timer + " was disabled again")
+    and files_same(old)
+    and not os.path.exists(os.path.join(w["state"], "enabled"))
+    and cmds[-1] == "daemon-reload"
+    and cmds.count("disable") == 1
+    and cmds.count("daemon-reload") == 2
+    and "put the refresh timer's files back as they were" in w["rep"].actions
+    and "disabled " + timer + " again" in w["rep"].actions
+)
+rec("failed_install_with_files_and_disabled_timer", ok, str(err))
+w = installed()
+timer = w["L"].refresh_unit_name + ".timer"
+old = old_files(w)
+flagfile(w, "fail-enable")
+err, cmds = fail_timer_apply(w)
+want = "the bundle refresh timer was not installed (systemctl enable --now exited 1: ); its files were put back as they were"
+ok = (
+    err == want
+    and files_same(old)
+    and cmds[-1] == "daemon-reload"
+    and cmds.count("daemon-reload") == 2
+    and w["rep"].actions[-1] == "put the refresh timer's files back as they were"
+)
+rec("failed_install_with_files_and_enabled_timer_keeps_the_message", ok, str(err))
+
 # refresh takes the helper's lock (last: main() sets umask and signal handlers)
 w = world(); fd = os.open(w["L"].lock_path, os.O_RDWR | os.O_CREAT, 0o600); fcntl.flock(fd, fcntl.LOCK_EX)
 buf = io.StringIO()
@@ -231,9 +364,11 @@ func TestRemoteAlphaSPIREAgentTimerInstallChecks(t *testing.T) {
 	sort.Strings(names)
 	want := []string{
 		"copy_dir_group_writable", "copy_dir_is_a_file", "copy_dir_world_writable", "copy_path_not_directly_in_last_dir",
+		"failed_disable_with_files", "failed_disable_without_a_file",
 		"failed_enable_rolls_back_and_reloads", "failed_install_disables_the_timer_it_enabled",
+		"failed_install_with_files_and_disabled_timer", "failed_install_with_files_and_enabled_timer_keeps_the_message",
 		"failed_install_without_a_file_names_the_disabled_timer", "failed_install_without_a_file_names_the_systemd_reload",
-		"failed_upgrade_restores_previous_files",
+		"failed_second_daemon_reload_in_rollback", "failed_upgrade_restores_previous_files",
 		"foreign_service_unit_refused", "installed_status_ok", "libexec_group_writable", "refresh_refused_while_another_run_holds_the_lock",
 		"status_flags_copy_mode_0666", "status_flags_enabled_but_inactive_timer", "timer_that_does_not_start_is_a_failure",
 		"unit_dir_missing", "usr_local_group_writable",
