@@ -22,12 +22,113 @@ var (
 	// Longer commands (such as `go test ./es/app -run TestFoo -count=1` or
 	// `TestFoo -v`) contain spaces and do not match.
 	runbookTestNameSpan = regexp.MustCompile(`^Test[A-Z][A-Za-z0-9_]*(?:/[^/\s]+)*$`)
+
+	// malformedRunbookTestSpanStart matches a Go test name written in another
+	// form: optional package or file prefixes ending in a dot, then a test
+	// function name ("Test" and an upper-case ASCII letter).
+	malformedRunbookTestSpanStart = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+\.)?Test[A-Z]`)
 )
 
 type runbookTestMention struct {
-	line     int
-	mention  string
-	testName string
+	line      int
+	mention   string
+	testName  string
+	malformed bool
+}
+
+type runbookCodeSpan struct {
+	line    int
+	content string
+}
+
+type openCodeSpan struct {
+	line    int
+	ticks   int
+	content strings.Builder
+}
+
+// trimCodeSpanSpace removes one leading and one trailing space from a code
+// span's content when both are present and the content is not all spaces, as
+// CommonMark does.
+func trimCodeSpanSpace(content string) string {
+	if len(content) >= 2 && content[0] == ' ' && content[len(content)-1] == ' ' && strings.Trim(content, " ") != "" {
+		return content[1 : len(content)-1]
+	}
+	return content
+}
+
+// closingBacktickRun returns the start and end of the first run of exactly
+// ticks backticks at or after start in line, or -1, 0 when there is none.
+func closingBacktickRun(line string, start, ticks int) (int, int) {
+	for j := start; j < len(line); {
+		if line[j] != '`' {
+			j++
+			continue
+		}
+		end := j
+		for end < len(line) && line[end] == '`' {
+			end++
+		}
+		if end-j == ticks {
+			return j, end
+		}
+		j = end
+	}
+	return -1, 0
+}
+
+// scanLineCodeSpans returns the inline code spans that close on one Markdown
+// line. When carry is true, an opening run that does not close on the line is
+// kept in open for a later line, as CommonMark allows a code span to cross a
+// line break; when carry is false, the unmatched run is skipped and scanning
+// continues after it.
+func scanLineCodeSpans(line string, lineNumber int, open **openCodeSpan, carry bool) []runbookCodeSpan {
+	var spans []runbookCodeSpan
+	pos := 0
+	if *open != nil {
+		closeStart, closeEnd := closingBacktickRun(line, 0, (*open).ticks)
+		if closeStart < 0 {
+			(*open).content.WriteString(line)
+			(*open).content.WriteByte('\n')
+			return nil
+		}
+		(*open).content.WriteString(line[:closeStart])
+		spans = append(spans, runbookCodeSpan{
+			line:    (*open).line,
+			content: trimCodeSpanSpace((*open).content.String()),
+		})
+		*open = nil
+		pos = closeEnd
+	}
+	for pos < len(line) {
+		if line[pos] != '`' {
+			pos++
+			continue
+		}
+		openEnd := pos
+		for openEnd < len(line) && line[openEnd] == '`' {
+			openEnd++
+		}
+		ticks := openEnd - pos
+		closeStart, closeEnd := closingBacktickRun(line, openEnd, ticks)
+		if closeStart >= 0 {
+			spans = append(spans, runbookCodeSpan{
+				line:    lineNumber,
+				content: trimCodeSpanSpace(line[openEnd:closeStart]),
+			})
+			pos = closeEnd
+			continue
+		}
+		if !carry {
+			pos = openEnd
+			continue
+		}
+		*open = &openCodeSpan{line: lineNumber, ticks: ticks}
+		(*open).content.WriteString(line[openEnd:])
+		(*open).content.WriteByte('\n')
+		return spans
+	}
+	return spans
 }
 
 // inlineCodeSpans returns the contents of the inline backtick code spans on
@@ -36,49 +137,63 @@ type runbookTestMention struct {
 // sitting between two unrelated code spans (such as `a`TestMissing`b`) is
 // never mistaken for a code span.
 func inlineCodeSpans(line string) []string {
-	var spans []string
-	for i := 0; i < len(line); {
-		if line[i] != '`' {
-			i++
-			continue
-		}
-		openEnd := i
-		for openEnd < len(line) && line[openEnd] == '`' {
-			openEnd++
-		}
-		ticks := openEnd - i
-		j := openEnd
-		closed := false
-		for j < len(line) {
-			if line[j] != '`' {
-				j++
+	var open *openCodeSpan
+	spans := scanLineCodeSpans(line, 1, &open, false)
+	contents := make([]string, len(spans))
+	for i, span := range spans {
+		contents[i] = span.content
+	}
+	return contents
+}
+
+// runbookCodeSpans returns the inline backtick code spans outside fenced
+// code blocks in markdown, each with the 1-based line on which it opens. A
+// code span opened on one line continues on later lines until a closing run
+// of exactly the same number of backticks, so a test name wrapped over two
+// lines is seen as one span.
+func runbookCodeSpans(markdown string) []runbookCodeSpan {
+	var spans []runbookCodeSpan
+	fence := ""
+	var open *openCodeSpan
+	for i, rawLine := range strings.Split(markdown, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if open == nil {
+			match := fenceLine.FindStringSubmatch(line)
+			if fence != "" {
+				if match != nil && match[1][0] == fence[0] && len(match[1]) >= len(fence) && strings.TrimSpace(match[2]) == "" {
+					fence = ""
+				}
 				continue
 			}
-			closeEnd := j
-			for closeEnd < len(line) && line[closeEnd] == '`' {
-				closeEnd++
+			if match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
+				fence = match[1]
+				continue
 			}
-			if closeEnd-j == ticks {
-				content := line[openEnd:j]
-				if len(content) >= 2 && content[0] == ' ' && content[len(content)-1] == ' ' && strings.Trim(content, " ") != "" {
-					content = content[1 : len(content)-1]
-				}
-				spans = append(spans, content)
-				i = closeEnd
-				closed = true
-				break
-			}
-			j = closeEnd
 		}
-		if !closed {
-			i = openEnd
-		}
+		spans = append(spans, scanLineCodeSpans(line, i+1, &open, true)...)
 	}
 	return spans
 }
 
-// runbookTestMentions returns every Go test name written in a backtick code
-// span outside fenced code blocks in markdown, with its 1-based line number.
+// malformedRunbookTestSpan reports whether a code span writes a Go test name
+// in another form: a call (`TestX()`), a package-qualified name
+// (`scripts.TestX`), a pattern (`TestX|TestY`), a trailing slash without a
+// subtest, or a name wrapped over two lines. Such a span starts with a test
+// function name (optionally after a package or file prefix), holds no space or
+// tab, and is not a plain name matched by runbookTestNameSpan. Commands and
+// prose spans hold spaces and stay out of scope.
+func malformedRunbookTestSpan(span string) bool {
+	if strings.ContainsAny(span, " \t") {
+		return false
+	}
+	return malformedRunbookTestSpanStart.MatchString(strings.ReplaceAll(span, "\n", ""))
+}
+
+// runbookTestMentions returns every code span outside fenced code blocks in
+// markdown that is a plain Go test name or a malformed test-name mention,
+// with its 1-based opening line number. A plain name is matched by
+// runbookTestNameSpan; a malformed mention is recognized by
+// malformedRunbookTestSpan and is reported with how to write it.
 //
 // Subtest names such as `TestA/some_case` are checked by their top-level test
 // function (`TestA`, the part before the first "/"): subtest names after "/"
@@ -87,32 +202,24 @@ func inlineCodeSpans(line string) []string {
 // still catches a renamed or deleted test.
 func runbookTestMentions(markdown string) []runbookTestMention {
 	var mentions []runbookTestMention
-	fence := ""
-	for i, rawLine := range strings.Split(markdown, "\n") {
-		line := strings.TrimSuffix(rawLine, "\r")
-		match := fenceLine.FindStringSubmatch(line)
-		if fence != "" {
-			if match != nil && match[1][0] == fence[0] && len(match[1]) >= len(fence) && strings.TrimSpace(match[2]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if match != nil && !(match[1][0] == '`' && strings.Contains(match[2], "`")) {
-			fence = match[1]
-			continue
-		}
-		for _, span := range inlineCodeSpans(line) {
-			if !runbookTestNameSpan.MatchString(span) {
-				continue
-			}
-			testName := span
-			if slash := strings.IndexByte(span, '/'); slash >= 0 {
-				testName = span[:slash]
+	for _, span := range runbookCodeSpans(markdown) {
+		if runbookTestNameSpan.MatchString(span.content) {
+			testName := span.content
+			if slash := strings.IndexByte(testName, '/'); slash >= 0 {
+				testName = testName[:slash]
 			}
 			mentions = append(mentions, runbookTestMention{
-				line:     i + 1,
-				mention:  span,
+				line:     span.line,
+				mention:  span.content,
 				testName: testName,
+			})
+			continue
+		}
+		if malformedRunbookTestSpan(span.content) {
+			mentions = append(mentions, runbookTestMention{
+				line:      span.line,
+				mention:   span.content,
+				malformed: true,
 			})
 		}
 	}
@@ -153,10 +260,21 @@ func goTestFunctions(files map[string][]byte) (map[string]bool, error) {
 	return tests, nil
 }
 
+// malformedRunbookTestMentionMessage returns the failure message for a code
+// span that writes a Go test name in another form, saying how to write it as
+// a plain name.
+func malformedRunbookTestMentionMessage(runbook string, line int, mention string) string {
+	return fmt.Sprintf("%s:%d: %q is not a plain Go test name; "+
+		"write only the test name in backticks, such as `TestAlpha` or `TestAlpha/some_case`, "+
+		"without `()`, a package prefix, `|` or a line break",
+		runbook, line, mention)
+}
+
 // missingRunbookTestMentions checks every Markdown file under .runbooks/ in
 // files against the top-level Go test functions declared in visible *_test.go
 // files. It returns the count of checked test mentions and one message per
-// missing test naming the runbook, 1-based line number, and missing test.
+// missing test or malformed mention, each naming the runbook, 1-based line
+// number, and the missing test or how to write the mention.
 func missingRunbookTestMentions(files map[string][]byte) (int, []string, error) {
 	tests, err := goTestFunctions(files)
 	if err != nil {
@@ -179,6 +297,10 @@ func missingRunbookTestMentions(files map[string][]byte) (int, []string, error) 
 	for _, runbook := range runbooks {
 		for _, m := range runbookTestMentions(string(files[runbook])) {
 			checked++
+			if m.malformed {
+				missing = append(missing, malformedRunbookTestMentionMessage(runbook, m.line, m.mention))
+				continue
+			}
 			if tests[m.testName] {
 				continue
 			}
@@ -199,7 +321,10 @@ func missingRunbookTestMentions(files map[string][]byte) (int, []string, error) 
 // their top-level test function (`TestA`), because subtest names after "/"
 // may be computed at run time and cannot be verified statically. Names inside
 // fenced code blocks, longer commands, Python tests, and documents outside
-// .runbooks/ are out of scope.
+// .runbooks/ are out of scope. A code span that looks like a Go test name
+// written in another form (a call, a package prefix, a pattern, a trailing
+// slash without a subtest, or a name wrapped over two lines) fails too, with a
+// message saying how to write each test name.
 func TestRunbookTestMentionsExist(t *testing.T) {
 	files := repositoryTextFiles(t)
 	checked, missing, err := missingRunbookTestMentions(files)
@@ -277,13 +402,20 @@ func TestInTestdata(t *testing.T) {}
 	// runbooks that must exist.
 	runbook := ".runbooks/system/" + "a.md"
 	nonMarkdown := ".runbooks/system/" + "notes.txt"
+	malformedMessage := func(line int, mention string) string {
+		return fmt.Sprintf("%s:%d: %q is not a plain Go test name; "+
+			"write only the test name in backticks, such as `TestAlpha` or `TestAlpha/some_case`, "+
+			"without `()`, a package prefix, `|` or a line break",
+			runbook, line, mention)
+	}
 
 	cases := []struct {
-		name        string
-		files       map[string][]byte
-		wantChecked int
-		wantMissing []string
-		wantErr     bool
+		name            string
+		files           map[string][]byte
+		wantChecked     int
+		wantMissing     []string
+		wantErr         bool
+		wantErrContains string
 	}{
 		{
 			name: "real test name is accepted",
@@ -313,6 +445,78 @@ func TestInTestdata(t *testing.T) {}
 				runbook + ":1: TestAlph",
 				runbook + ":1: TestAlphaBet",
 			},
+		},
+		{
+			name: "a test name that differs only in letter case is missing",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestALPHA`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":1: TestALPHA"},
+		},
+		{
+			name: "a call form of a test name is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAlpha()`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "TestAlpha()")},
+		},
+		{
+			name: "a package-prefixed test name is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `scripts.TestAlpha`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "scripts.TestAlpha")},
+		},
+		{
+			name: "a pattern of test names is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAlpha|TestAlphaBeta`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "TestAlpha|TestAlphaBeta")},
+		},
+		{
+			name: "a test name wrapped over two lines is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAl\nphaBeta`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "TestAl\nphaBeta")},
+		},
+		{
+			name: "a test name on the second line of a wrapped span is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `\nTestAlphaBeta`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "\nTestAlphaBeta")},
+		},
+		{
+			name: "a test name wrapped after Test is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `Test\nAlphaBeta`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "Test\nAlphaBeta")},
+		},
+		{
+			name: "a test name wrapped over three lines is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAl\npha\nBeta`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "TestAl\npha\nBeta")},
+		},
+		{
+			name: "a test name with a trailing slash is refused with advice",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestTrailingSlash/`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{malformedMessage(1, "TestTrailingSlash/")},
 		},
 		{
 			name: "build-tagged and OS-suffixed test files count",
@@ -359,7 +563,7 @@ func TestInTestdata(t *testing.T) {}
 					"`TestInTildeFence`",
 					"~~~",
 					"Commands `go test ./pkg -run TestInCommand -count=1` and `TestInCommand -v`.",
-					"Other `Testing`, `Test`, `Test_lower`, `test_python`, `a`TestBetweenSpans`b`, `` `TestInDoubleTicks` ``, `TestTrailingSlash/`, TestBare.",
+					"Other `Testing`, `Test`, `Test_lower`, `test_python`, `a`TestBetweenSpans`b`, `` `TestInDoubleTicks` ``, TestBare.",
 					"Real `TestAlpha`, double-tick ``a ` b``, and missing `TestAfterFences`.",
 				}, "\n"),
 				nonMarkdown:        "Ignored `TestInNonMarkdown`.\n",
@@ -367,6 +571,71 @@ func TestInTestdata(t *testing.T) {}
 			}),
 			wantChecked: 2,
 			wantMissing: []string{runbook + ":11: TestAfterFences"},
+		},
+		{
+			name: "a test name after a single unclosed backtick is ignored",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestMissing\n",
+			}),
+			wantChecked: 0,
+		},
+		{
+			name: "a test name after a single-backtick span is checked",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `code` then `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":1: TestMissing"},
+		},
+		{
+			name: "a code span padded with spaces is checked as its trimmed name",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs ` TestMissing `.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":1: TestMissing"},
+		},
+		{
+			name: "a test name after a three-backtick inline span is checked",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs ```code``` then `TestMissing`.\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":1: TestMissing"},
+		},
+		{
+			name: "a test name in a three-backtick inline span at line start is checked",
+			files: withRunbooks(map[string]string{
+				runbook: "```TestMissing```\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":1: TestMissing"},
+		},
+		{
+			name: "test mentions in a file with CRLF line ends keep their lines",
+			files: withRunbooks(map[string]string{
+				runbook: "Runs `TestAlpha`.\r\nRuns `TestMissing`.\r\nStarts `TestAl\r\npha`.\r\n",
+			}),
+			wantChecked: 3,
+			wantMissing: []string{
+				runbook + ":2: TestMissing",
+				malformedMessage(3, "TestAl\npha"),
+			},
+		},
+		{
+			name: "a fence closes only on a run of the same length without text",
+			files: withRunbooks(map[string]string{
+				runbook: strings.Join([]string{
+					"```bash",
+					"echo `TestBeforeFakeClose`",
+					"```bash",
+					"echo `TestAfterFakeClose`",
+					"```",
+					"Runs `TestMissing`.",
+				}, "\n") + "\n",
+			}),
+			wantChecked: 1,
+			wantMissing: []string{runbook + ":6: TestMissing"},
 		},
 		{
 			name: "no mentions yields zero checked so callers can fail",
@@ -381,7 +650,8 @@ func TestInTestdata(t *testing.T) {}
 				"pkg/empty_test.go": []byte("package pkg_test\n"),
 				runbook:             []byte("Runs `TestAlpha`.\n"),
 			},
-			wantErr: true,
+			wantErr:         true,
+			wantErrContains: "found no top-level func Test",
 		},
 		{
 			name: "unparseable test file returns an error",
@@ -389,7 +659,17 @@ func TestInTestdata(t *testing.T) {}
 				"pkg/broken_test.go": []byte("not valid go"),
 				runbook:              []byte("Runs `TestAlpha`.\n"),
 			},
-			wantErr: true,
+			wantErr:         true,
+			wantErrContains: "parse pkg/broken_test.go",
+		},
+		{
+			name: "an unparseable test file beside a parseable one returns an error",
+			files: withRunbooks(map[string]string{
+				"pkg/zz_broken_test.go": "not valid go",
+				runbook:                 "Runs `TestAlpha`.\n",
+			}),
+			wantErr:         true,
+			wantErrContains: "parse pkg/zz_broken_test.go",
 		},
 	}
 
@@ -399,6 +679,10 @@ func TestInTestdata(t *testing.T) {}
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("missingRunbookTestMentions() succeeded (checked=%d, missing=%q), want error", checked, missing)
+				}
+				t.Logf("missingRunbookTestMentions() error: %v", err)
+				if !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("missingRunbookTestMentions() error = %q, want it to contain %q", err, tc.wantErrContains)
 				}
 				return
 			}
