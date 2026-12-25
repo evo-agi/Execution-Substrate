@@ -917,6 +917,12 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerWithClosedPare
 			wantUnknown: true,
 		},
 		{
+			name:        "sudo refuses the last look of the check batch",
+			operation:   " --check-only",
+			extraEnv:    []string{"FAKE_REMOTE_SUDO_REFUSE_ON=remote-alpha-stage-staging-check"},
+			wantUnknown: true,
+		},
+		{
 			name:           "password refused",
 			operation:      " --check-only",
 			extraEnv:       []string{"FAKE_REMOTE_SUDO_PREFLIGHT_EXIT=1"},
@@ -930,6 +936,12 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerWithClosedPare
 			wantCleanup:    true,
 			wantTransient:  true,
 			wantStderrOnly: true,
+		},
+		{
+			name:        "sudo refuses the last look of the apply batch",
+			operation:   " --apply",
+			extraEnv:    []string{"FAKE_REMOTE_SUDO_REFUSE_ON=remote-alpha-stage-staging-check"},
+			wantUnknown: true,
 		},
 		{
 			name:         "apply staging folder really left",
@@ -1029,6 +1041,8 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerAndWalk(t *tes
 		{"closed parent and empty answer", true, ptrString(""), false, false, false, 3, cleanupRecordUnknownPrefix},
 		{"closed parent and cut-off answer", true, ptrString("gon"), false, false, false, 3, cleanupRecordUnknownPrefix},
 		{"closed parent and other answer", true, ptrString("GONE"), false, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and gone with more text", true, ptrString("gone?"), false, false, false, 3, cleanupRecordUnknownPrefix},
+		{"closed parent and left with more text", true, ptrString("left?"), false, false, true, 3, cleanupRecordUnknownPrefix},
 		{"closed parent and symlink answer", true, ptrString("gone"), true, false, false, 3, cleanupRecordUnknownPrefix},
 		{"closed parent and dangling symlink answer", true, nil, true, false, false, 3, cleanupRecordUnknownPrefix},
 		{"closed parent and folder answer", true, nil, false, true, false, 3, cleanupRecordUnknownPrefix},
