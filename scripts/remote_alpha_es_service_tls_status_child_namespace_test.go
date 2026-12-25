@@ -1536,9 +1536,10 @@ record("the commands leave no child, descriptor or namespace setting, and nothin
 record("without the namespace the same descendant outlives the command",
        result==(0,b"fixed",b"") and raised is None and alive is True and released is True
        and orphans==[0] and "escaped" in seen,(result,raised,alive,released,orphans,seen))
+# Nobody releases this descendant, so it ends with status 1 (256 as a wait status).
 result,raised,alive,released,seen,orphans=command("zombie","control-zombie","2")
 record("without the namespace a descendant that keeps an ended child in the group holds the cleanup until it ends by itself",
-       result==(0,b"fixed",b"") and raised is None and alive is False and orphans==[0]
+       result==(0,b"fixed",b"") and raised is None and alive is False and orphans==[256]
        and "lapsed" in seen and took["control-zombie"]>=2.0,(result,raised,alive,orphans,took["control-zombie"],seen))
 print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 `
