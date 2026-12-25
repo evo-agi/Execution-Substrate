@@ -7536,9 +7536,29 @@ Required behavior for this helper:
   it
 - recreate the raft path for the Vault service user and group with restrictive
   permissions
+- run the Vault CLI only against an `https://` address and with a CA file that
+  the operator can read, so that Vault's certificate is always checked before
+  the CLI sends anything. The CA file is the one named by `--vault-cacert`,
+  else by `VAULT_CACERT`, else by `tls_client_ca_file` or `tls_ca_file` in
+  Vault's config. Without such an address or file, `--execute-reset` and
+  `--unseal-only` refuse before they change anything, and `--dry-run` says so
+  and does not ask Vault for its status
+- give the Vault CLI only `PATH`, `TERM`, that address, that CA file and the
+  operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
+  that does not exist. No other setting of the operator reaches the CLI: no
+  other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
+  saved HCP session
+- when Vault runs, ask it for its status before the confirmation of
+  `--execute-reset`, and refuse when no answer comes with that address and CA
+  file. When another Vault still answers there once the service has stopped,
+  move nothing and leave the service stopped
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
-  the output
+  the output. Ask the operator to be ready for the new key and token before the
+  stop, and wait for nobody between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it
+- stop the new Vault again when the reset ends before that init has succeeded:
+  no answer, a failed start or init, Ctrl-C
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7577,6 +7597,55 @@ the repo-supported workload-auth checker after unseal, and print the Mac-side
 Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
+
+After a lost connection, do not count on that stop. The helper can end before
+it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
+stop it at all: after a lost connection `sudo` asks for the password again,
+even when it was given shortly before. The helper also cannot stop it when it
+is killed outright (`kill -9`). A new Vault that was stopped starts again with
+the host when its service is enabled. In all of these cases, run
+`--execute-reset` again without delay, or keep Vault stopped with
+`sudo systemctl disable --now vault`.
+
+The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
+helper refuses there, the operator runs it on the host with the option that
+its message names:
+
+1. Copy the helper from the checkout to the operator's home on the host, and
+   log in there:
+
+   ```bash
+   scp scripts/remote_alpha_reset_disposable_vault.sh <ssh-target>:
+   ssh <ssh-target>
+   ```
+
+2. If only Vault's account can read Vault's CA file, make a copy that the
+   operator can read. A CA certificate is not secret, but keep the copy in the
+   operator's own home, where nobody else can replace it:
+
+   ```bash
+   sudo install -m 0600 -o "$(id -un)" <vault-ca-file> "$HOME/vault-ca.pem"
+   ```
+
+3. Look first: when Vault runs, the dry run must show its status. Then reset:
+
+   ```bash
+   bash remote_alpha_reset_disposable_vault.sh --dry-run --vault-cacert "$HOME/vault-ca.pem"
+   bash remote_alpha_reset_disposable_vault.sh --execute-reset --vault-cacert "$HOME/vault-ca.pem"
+   ```
+
+4. Remove both files:
+
+   ```bash
+   rm remote_alpha_reset_disposable_vault.sh "$HOME/vault-ca.pem"
+   ```
+
+To unseal only, neither the helper nor a copy is needed. Root can read the CA
+file:
+
+```bash
+sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>
+```
 
 After a manual reset/rebootstrap, operators must refresh Infrastructure
 Manager evidence from the Mac side before treating runtime-identity readiness
