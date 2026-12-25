@@ -431,3 +431,29 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 		`docker rm -f "${container_name}" >/dev/null 2>&1 || true`,
 	)
 }
+
+// TestARSBlobStoreFailureLineIsDocumented pins what the ARS storage contract
+// and the observability page say about the line ARS logs when a blob request
+// ends with 500 because its blob store failed (logBlobStoreFailure in
+// ars/api/server.go): which requests get it, what it carries and what it
+// leaves out, and which answers get none.
+func TestARSBlobStoreFailureLineIsDocumented(t *testing.T) {
+	const requests = "when a blob request (`HEAD /v1/blobs/{digest}`, `PUT /v1/blobs/{digest}`, `GET /v1/blobs/{digest}:bytes` or " +
+		"`GET /v1/blobs/{digest}:json`) is answered `500` because its blob store failed"
+	const noLine = "An answer that the store explains itself (a blob not found, a digest that is not valid or does not match " +
+		"the uploaded bytes, or a body larger than the limit) gets no new line"
+	assertContainsAll(t, "contracts.md section 6 ARS blob store failure line",
+		compactText(systemOverviewContractSection(t, "## 6. ARS Storage And Discoverability Contract", "## 7. ES Admission And Execution Contract")),
+		"W"+requests[1:]+", ARS logs one `blob_store_failure` JSON event with the operation (`read`, `exists` or `upload`), "+
+			"the digest and the store's error, also for a damaged blob (`store.BlobCorruptError`).",
+		"The answer to the caller stays the same, and the line carries no blob bytes and nothing from the request's headers.",
+		noLine+" (`.docs/system_overview/observability.md`, section 3).",
+	)
+	assertContainsAll(t, "observability.md ARS blob store failure event", compactText(mustRead(t, ".docs/system_overview/observability.md")),
+		"ARS logs one more event at its blob boundary: the JSON event `blob_store_failure`, "+requests+
+			", also when the blob is damaged (`store.BlobCorruptError`).",
+		"The event carries `event`, `service`, `operation` (`read`, `exists` or `upload`), `digest` and the store's `error`, "+
+			"and nothing else: no blob bytes and nothing from the request's headers. The caller's answer is unchanged.",
+		noLine+".",
+	)
+}
