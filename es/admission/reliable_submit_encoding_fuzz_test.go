@@ -156,7 +156,7 @@ func testStoredFormFuzzValidResolved() (resolvedExecution, error) {
 		return resolvedExecution{}, err
 	}
 	parsed, _, _, err := validateRuntimeMountArchiveWithinBudgets(archiveBytes, maxRuntimeMountBytes,
-		maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, nil)
+		maxRuntimeMountTotalBytes, maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes, maxRuntimeMountEntries, nil)
 	if err != nil {
 		return resolvedExecution{}, err
 	}
