@@ -39,7 +39,12 @@ func newSigningKeyRenderSetup(t *testing.T) *signingKeyRenderSetup {
 		authKey: filepath.Join(workspace, "auth", "key"),
 		aclDir:  filepath.Join(workspace, "nomad-acl"),
 	}
-	for _, dir := range []string{s.proof, filepath.Join(s.proof, "tls", "vault-dev"), filepath.Join(s.proof, "ars-storage")} {
+	for _, dir := range []string{
+		s.proof,
+		filepath.Join(s.proof, "tls", "vault-dev"),
+		filepath.Join(s.proof, "ars-storage"),
+		filepath.Join(s.proof, "ars-runtime"),
+	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -331,6 +336,19 @@ generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil
 	}
 	if info, err := os.Lstat(runtimeDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("ARS runtime directory = %v (err=%v), want a directory of mode 0700", info, err)
+	}
+	storageDir := filepath.Join(s.proof, "ars-storage")
+	if info, err := os.Lstat(storageDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("ARS storage directory = %v (err=%v), want a directory of mode 0700", info, err)
+	}
+	digestBytes, err := os.ReadFile(filepath.Join(s.proof, "workload-zone-vault-config-digest.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.TrimPrefix(strings.TrimSpace(string(digestBytes)), "sha256:")
+	blobDir := filepath.Join(storageDir, "sha256", digest[0:2], digest[2:4])
+	if info, err := os.Lstat(blobDir); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("ARS blob directory = %v (err=%v), want a directory of mode 0700", info, err)
 	}
 }
 
