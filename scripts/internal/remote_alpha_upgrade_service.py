@@ -1713,12 +1713,60 @@ def read_marker_folders():
     return list(dict.fromkeys((os.path.normpath(root), os.path.normpath(os.path.dirname(index)))))
 
 
+def ars_read_problem(path, st):
+    """Why ARS's user may not read path (its stat is st), by the owner, group
+    and mode of the file and the search permission of the folders from /
+    down to its folder, or None. An access control list that the script sees
+    or cannot read there counts as not readable, so the check never errs
+    towards letting the mark count."""
+    try:
+        uid, gid = account_uid(ARS), group_id(ARS.name)
+    except Refusal:
+        return "ARS's user may not read it"
+    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+        return "ARS's user may not read it"
+
+    def allows(info, owner, group, other):
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid == uid:
+            return bool(mode & owner)
+        if info.st_gid == gid:
+            return bool(mode & group)
+        return bool(mode & other)
+
+    if not allows(st, 0o400, 0o040, 0o004):
+        return "ARS's user may not read it"
+    judged = [(host(path), st)]
+    parts = [part for part in path.strip("/").split("/") if part]
+    for i in range(len(parts)):
+        shown = "/" + "/".join(parts[:i])
+        try:
+            folder = os.lstat(host(shown))
+        except OSError:
+            return "ARS's user may not read it"
+        if not stat.S_ISDIR(folder.st_mode) or not allows(folder, 0o100, 0o010, 0o001):
+            return "ARS's user may not read it"
+        judged.append((host(shown), folder))
+    for actual, info in judged:
+        if build_acl_problem(actual, info, uid, any_list=True):
+            return "ARS's user may not read it"
+    return None
+
+
 def left_behind(path, empty="unknown"):
     """(when, content) of a file that ARS leaves in its storage and names the
     host's boot in. when is "none" without the file, "earlier boot", "this
     boot", or "unknown", and empty for a file without a byte. As in ARS, a file
     counts as unknown when it or the host names no boot, and when an account
     other than root and ARS's own could have written it."""
+    return left_behind_reason(path, empty)[:2]
+
+
+def left_behind_reason(path, empty="unknown", as_ars=False):
+    """(when, content, why) of left_behind. As ARS reads it when as_ars is
+    set, a file that ARS's user may not read is unknown, with why saying so,
+    and a boot_id that is there and not text is unknown, with why saying that
+    it is not text; otherwise why is ""."""
     try:
         with open(host(BOOT_ID_PATH), encoding="ascii") as handle:
             boot = handle.read().strip()
@@ -1734,18 +1782,24 @@ def left_behind(path, empty="unknown"):
             os.lstat(host(path))
             raise
         if st.st_uid not in (root_uid(), account_uid(ARS)) or stat.S_IMODE(st.st_mode) & 0o022:
-            return "unknown", {}
+            return "unknown", {}, ""
+        if as_ars:
+            problem = ars_read_problem(path, st)
+            if problem:
+                return "unknown", {}, problem
         if not data:
-            return empty, {}
+            return empty, {}, ""
         content = parse_strict(data, path)
     except (FileNotFoundError, NotADirectoryError):
-        return "none", {}
+        return "none", {}, ""
     except (OSError, Refusal):
-        return "unknown", {}
+        return "unknown", {}, ""
     left_in = content.get("boot_id")
+    if as_ars and left_in is not None and not isinstance(left_in, str):
+        return "unknown", {}, "its boot_id is not text"
     if not (BOOT_ID.fullmatch(boot) and isinstance(left_in, str) and BOOT_ID.fullmatch(left_in)):
-        return "unknown", content
-    return "this boot" if left_in == boot else "earlier boot", content
+        return "unknown", content, ""
+    return ("this boot" if left_in == boot else "earlier boot"), content, ""
 
 
 def left_marker():
@@ -1769,7 +1823,9 @@ def left_marker():
 
 
 def run_mark():
-    """(path, when, content) of ARS's run mark, or None without an ars.json.
+    """(path, when, content, why) of ARS's run mark, or None without an
+    ars.json. As ARS reads the mark, a mark that ARS's user may not read is
+    unknown, with why saying so.
 
     ARS renames a mark into place whole, so only a power cut leaves an empty
     one, and the host has booted since: as in ARS, it counts as none."""
@@ -1777,7 +1833,7 @@ def run_mark():
     if not folders:
         return None
     path = os.path.join(folders[0], RUN_MARK)
-    return (path, *left_behind(path, empty="none"))
+    return (path, *left_behind_reason(path, empty="none", as_ars=True))
 
 
 def lost_record(mark, state):
@@ -1792,7 +1848,10 @@ def lost_record(mark, state):
 
     As in ARS, a mark that names no record, or that ARS may not have written,
     counts whatever the record holds."""
-    path, when, content = mark or (None, "none", {})
+    if mark is None:
+        path, when, content, why = None, "none", {}, ""
+    else:
+        path, when, content, why = mark
     record = f"{ARS.runtime_dir}/{RUNTIME_RECORD}"
     named = content.get(RUN_MARK_RECORD)
     if not isinstance(named, str):
@@ -1800,9 +1859,11 @@ def lost_record(mark, state):
     if when == "none" or named and (when == "earlier boot" or state != "none" and named == record):
         return None
     if when == "unknown" or not named:
+        because = f", because {why}" if why else ""
         return (f"{ARS.label} may not have ended in order, and {path}, which it leaves then, does not tell in which "
-                f"boot of the host that was or where its record of its syncs is, so a sync may have failed unseen, and "
-                f"{ARS.label} must not write again before the host reboots and that file is removed after it")
+                f"boot of the host that was or where its record of its syncs is{because}, so a sync may have failed "
+                f"unseen, and {ARS.label} must not write again before the host reboots and that file is removed after "
+                "it")
     if named != record:
         return (f"{path} says that {ARS.label} keeps its record of its syncs in {named}, not in {record}, so a sync may "
                 f"have failed unseen, and {ARS.label} must not write again before storage.runtime_dir in {ARS.config} "

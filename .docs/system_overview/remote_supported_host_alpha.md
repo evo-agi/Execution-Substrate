@@ -9571,8 +9571,11 @@ the key order is kept. A config that needs no change is not written at all.
   failed unseen. This refuses AGS and EGS too. A mark of an earlier boot is
   none, and so is an empty one, which only a power cut leaves. One that names
   no boot counts when the record is gone, as does any on a host that does not
-  name its own boot; one that cannot be read, that names no record, or that is
-  not ARS's own by its owner or mode, as for the markers, counts whatever the
+  name its own boot; one whose `boot_id` is not text, that names no record,
+  that is not ARS's own by its owner or mode, as for the markers, or that
+  ARS's user may not read (by the owner, group and mode of the mark and of the
+  folders from `/` down to its folder, with an access control list there that
+  the script sees or cannot read counting as unreadable), counts whatever the
   record holds. Reboot the host, and remove such a mark then. An ARS that is
   older than the run mark leaves none;
 - a rollback of ARS keeps it stopped until the host reboots (below), whatever
