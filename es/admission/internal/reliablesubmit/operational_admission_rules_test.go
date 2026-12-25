@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -20,6 +21,63 @@ func requireOperationalAdmissionRulesError(t *testing.T, label string, err error
 	if !errors.Is(err, want) {
 		t.Fatalf("%s: want refusal %v, got %v", label, want, err)
 	}
+}
+
+func requireOperationalAdmissionRulesContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func requireOperationalAdmissionRulesOwnConnection(t *testing.T, f *operationalStoreFixture) uintptr {
+	t.Helper()
+	own, ok := f.c.open.(*sql.Conn)
+	if !ok {
+		t.Fatalf("custody anchor connection type = %T, want *sql.Conn", f.c.open)
+	}
+	return d1DriverConnIdentity(t, own)
+}
+
+func requireOperationalAdmissionRulesPooledIdentity(t *testing.T, store *sqliteClaimStore, label string) uintptr {
+	t.Helper()
+	ctx := requireOperationalAdmissionRulesContext(t)
+	conn, err := store.checkedConn(ctx)
+	if err != nil {
+		t.Fatalf("%s: waited for a pool connection: %v", label, err)
+	}
+	identity := d1DriverConnIdentity(t, conn)
+	if err := conn.Close(); err != nil {
+		t.Fatalf("%s: return the pool connection: %v", label, err)
+	}
+	return identity
+}
+
+func requireOperationalAdmissionRulesSnapshot(t *testing.T, f *operationalStoreFixture, label string) string {
+	t.Helper()
+	ctx := requireOperationalAdmissionRulesContext(t)
+	db := f.c.base.sqliteStore().db
+	var count int
+	err := db.QueryRowContext(ctx, "SELECT count(*) FROM reliable_submit_operational_admission").Scan(&count)
+	if err != nil {
+		t.Fatalf("%s: waited for a connection to read the admission row: %v", label, err)
+	}
+	if count > 1 {
+		t.Fatalf("%s: admission rows=%d", label, count)
+	}
+	if count == 0 {
+		return "absent"
+	}
+	var singleton, epoch, generation, state, updated, sequence int64
+	var installation, digest, trustDigest []byte
+	err = db.QueryRowContext(ctx, `SELECT singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns,
+trust_sequence, trust_digest FROM reliable_submit_operational_admission`).Scan(&singleton, &installation, &epoch,
+		&generation, &digest, &state, &updated, &sequence, &trustDigest)
+	if err != nil {
+		t.Fatalf("%s: waited for a connection to read the admission row: %v", label, err)
+	}
+	return fmt.Sprintf("singleton=%d installation=%x epoch=%d generation=%d digest=%x state=%d updated=%d sequence=%d trust=%x",
+		singleton, installation, epoch, generation, digest, state, updated, sequence, trustDigest)
 }
 
 func TestOperationalAdmissionRulesTokenIdentityAndStorage(t *testing.T) {
@@ -347,19 +405,49 @@ func TestOperationalAdmissionRulesIdempotentWritesDoNotCommit(t *testing.T) {
 }
 
 func TestOperationalAdmissionRulesCommitUnknownDiscardsConnection(t *testing.T) {
+	ctx := requireOperationalAdmissionRulesContext(t)
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	store := f.c.base.sqliteStore()
-	store.db.SetMaxOpenConns(1)
+	store.db.SetMaxOpenConns(2)
 	store.db.SetMaxIdleConns(1)
+	ownIdentity := requireOperationalAdmissionRulesOwnConnection(t, f)
+	previousIdentity := requireOperationalAdmissionRulesPooledIdentity(t, store, "prepare the pooled admission connection")
 	f.c.admissionCommit = func(context.Context, func() error) error {
 		return errors.New("modeled lost commit answer")
 	}
 	defer func() { f.c.admissionCommit = nil }()
-	_, err := f.advance(f.c, operationalStoreFixtureDigestB, 1)
+	_, err := f.c.AdvanceOperationalAdmission(ctx, operationalStoreFixtureInstallation,
+		operationalStoreFixtureEpoch, operationalStoreFixtureDigestB, operationalStoreFixtureFloor, 1)
+	if ctx.Err() != nil {
+		t.Fatalf("admission commit waited for a connection until the timeout: %v", err)
+	}
 	requireOperationalAdmissionRulesError(t, "admission commit answer lost", err, errClaimStoreCommitUnknown)
 	stats := store.db.Stats()
-	if stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats.Idle != 0 || stats.OpenConnections != 1 {
 		t.Fatalf("uncertain admission connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
+	}
+	if after := requireOperationalAdmissionRulesOwnConnection(t, f); after != ownIdentity {
+		t.Fatalf("custody anchor connection changed: got %d want %d", after, ownIdentity)
+	}
+	next, err := store.checkedConn(ctx)
+	if err != nil {
+		t.Fatalf("next statement after uncertain admission commit waited for a connection: %v", err)
+	}
+	nextIdentity := d1DriverConnIdentity(t, next)
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if nextIdentity == previousIdentity {
+		t.Fatal("uncertain admission connection was reused by the next statement")
+	}
+	if nextIdentity == ownIdentity {
+		t.Fatal("next statement ran on the custody's own connection")
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if remaining := store.db.Stats().OpenConnections; remaining != 0 {
+		t.Fatalf("%d connections are still open after the custody closed", remaining)
 	}
 }
 
@@ -374,14 +462,17 @@ func TestOperationalAdmissionRulesReaderRefusesMalformedStoredRow(t *testing.T) 
 		digest       []byte
 		state        int64
 		updated      int64
+		sequence     int64
 		trust        []byte
 	}{
-		{"short installation", installation[:31], digest, 1, 5, trust},
-		{"zero installation", make([]byte, 32), digest, 1, 5, trust},
-		{"short digest", installation, digest[:31], 1, 5, trust},
-		{"zero digest", installation, make([]byte, 32), 1, 5, trust},
-		{"invalid state", installation, digest, 3, 5, trust},
-		{"zero update time", installation, digest, 1, 0, trust},
+		{"short installation", installation[:31], digest, 1, 5, 1, trust},
+		{"zero installation", make([]byte, 32), digest, 1, 5, 1, trust},
+		{"short digest", installation, digest[:31], 1, 5, 1, trust},
+		{"zero digest", installation, make([]byte, 32), 1, 5, 1, trust},
+		{"invalid state", installation, digest, 3, 5, 1, trust},
+		{"zero update time", installation, digest, 1, 0, 1, trust},
+		{"zero trust sequence", installation, digest, 1, 5, 0, trust},
+		{"zero trust digest", installation, digest, 1, 5, 1, make([]byte, 32)},
 	}
 	for _, tc := range cases {
 		t.Run("OperationalAdmissionRules/"+tc.name, func(t *testing.T) {
@@ -408,7 +499,7 @@ func TestOperationalAdmissionRulesReaderRefusesMalformedStoredRow(t *testing.T) 
 			}
 			_, err = conn.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
 (singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
-VALUES (1, ?, 1, 1, ?, ?, ?, 1, ?)`, tc.installation, tc.digest, tc.state, tc.updated, tc.trust)
+VALUES (1, ?, 1, 1, ?, ?, ?, ?, ?)`, tc.installation, tc.digest, tc.state, tc.updated, tc.sequence, tc.trust)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -487,7 +578,7 @@ func TestOperationalAdmissionRulesTurnReaderReportsCorruptRow(t *testing.T) {
 }
 
 func TestOperationalAdmissionRulesHintRefusesAndDiscardsFailures(t *testing.T) {
-	ctx := context.Background()
+	ctx := requireOperationalAdmissionRulesContext(t)
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	store := f.c.base.sqliteStore()
 	canceled, cancel := context.WithCancel(ctx)
@@ -503,8 +594,10 @@ func TestOperationalAdmissionRulesHintRefusesAndDiscardsFailures(t *testing.T) {
 	}
 	g := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	corruptStore := g.c.base.sqliteStore()
-	corruptStore.db.SetMaxOpenConns(1)
+	corruptStore.db.SetMaxOpenConns(2)
 	corruptStore.db.SetMaxIdleConns(1)
+	gOwnIdentity := requireOperationalAdmissionRulesOwnConnection(t, g)
+	previousIdentity := requireOperationalAdmissionRulesPooledIdentity(t, corruptStore, "prepare the pooled hint connection")
 	rawDB, err := sql.Open("sqlite", sqliteClaimStoreDSN(g.path, sqliteDefaultBusyTimeoutMS))
 	if err != nil {
 		t.Fatal(err)
@@ -528,12 +621,38 @@ func TestOperationalAdmissionRulesHintRefusesAndDiscardsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	hint, ok := corruptStore.operationalAdmissionHint(ctx)
+	if ctx.Err() != nil {
+		t.Fatalf("corrupt admission hint waited for a connection until the timeout")
+	}
 	if ok || hint.Valid() {
 		t.Fatalf("corrupt row hint: ok=%t token=%+v", ok, hint)
 	}
 	stats := corruptStore.db.Stats()
-	if stats.Idle != 0 || stats.OpenConnections != 0 {
+	if stats.Idle != 0 || stats.OpenConnections != 1 {
 		t.Fatalf("uncertain hint connection remained pooled: idle=%d open=%d", stats.Idle, stats.OpenConnections)
+	}
+	if after := requireOperationalAdmissionRulesOwnConnection(t, g); after != gOwnIdentity {
+		t.Fatalf("custody anchor connection changed: got %d want %d", after, gOwnIdentity)
+	}
+	next, err := corruptStore.checkedConn(ctx)
+	if err != nil {
+		t.Fatalf("next statement after corrupt admission hint waited for a connection: %v", err)
+	}
+	nextIdentity := d1DriverConnIdentity(t, next)
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if nextIdentity == previousIdentity {
+		t.Fatal("uncertain hint connection was reused by the next statement")
+	}
+	if nextIdentity == gOwnIdentity {
+		t.Fatal("next statement ran on the custody's own connection")
+	}
+	if err := g.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if remaining := corruptStore.db.Stats().OpenConnections; remaining != 0 {
+		t.Fatalf("%d connections are still open after the custody closed", remaining)
 	}
 }
 
@@ -703,14 +822,14 @@ func TestOperationalAdmissionRulesWriteReadBackQueryErrorIsUnavailable(t *testin
 }
 
 func TestOperationalAdmissionRulesWriteRefusesCorruptRow(t *testing.T) {
-	ctx := context.Background()
+	ctx := requireOperationalAdmissionRulesContext(t)
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	store := f.c.base.sqliteStore()
-	store.db.SetMaxOpenConns(1)
+	store.db.SetMaxOpenConns(2)
 	store.db.SetMaxIdleConns(1)
 	conn, err := store.db.Conn(ctx)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("wait for a connection to corrupt the admission row: %v", err)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA ignore_check_constraints=ON"); err != nil {
 		_ = conn.Close()
@@ -726,10 +845,13 @@ WHERE singleton=1`, operationalStoreFixtureDigestB[:], MaxOperationalTrustSequen
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	before := f.admissionSnapshot()
+	before := requireOperationalAdmissionRulesSnapshot(t, f, "before refused withdrawal")
 	err = f.c.WithdrawOperationalAdmission(ctx, f.token)
+	if ctx.Err() != nil {
+		t.Fatalf("withdrawal of corrupt admission row waited for a connection until the timeout: %v", err)
+	}
 	requireOperationalAdmissionRulesError(t, "withdrawal of corrupt admission row", err, errClaimStoreCorrupt)
-	if after := f.admissionSnapshot(); after != before {
+	if after := requireOperationalAdmissionRulesSnapshot(t, f, "after refused withdrawal"); after != before {
 		t.Fatalf("refused withdrawal changed corrupt row: before=%s after=%s", before, after)
 	}
 }
@@ -753,12 +875,12 @@ func TestOperationalAdmissionRulesWriteCleanupFailureIsUnavailable(t *testing.T)
 }
 
 func TestOperationalAdmissionRulesWriteRollsBackOnStepError(t *testing.T) {
-	ctx := context.Background()
+	ctx := requireOperationalAdmissionRulesContext(t)
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	store := f.c.base.sqliteStore()
-	store.db.SetMaxOpenConns(1)
+	store.db.SetMaxOpenConns(2)
 	store.db.SetMaxIdleConns(1)
-	before := f.admissionSnapshot()
+	before := requireOperationalAdmissionRulesSnapshot(t, f, "before failed admission write")
 	stepErr := errors.New("modeled step failure after write")
 	_, err := f.c.operationalAdmissionWrite(ctx,
 		func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
@@ -767,8 +889,11 @@ func TestOperationalAdmissionRulesWriteRollsBackOnStepError(t *testing.T) {
 			}
 			return operationalAdmissionRow{}, false, stepErr
 		})
+	if ctx.Err() != nil {
+		t.Fatalf("admission write after step error waited for a connection until the timeout: %v", err)
+	}
 	requireOperationalAdmissionRulesError(t, "write after step error", err, stepErr)
-	if after := f.admissionSnapshot(); after != before {
+	if after := requireOperationalAdmissionRulesSnapshot(t, f, "after failed admission write"); after != before {
 		t.Fatalf("failed step left a change: before=%s after=%s", before, after)
 	}
 }
@@ -877,7 +1002,7 @@ func TestOperationalAdmissionRulesReplayDBFileChecks(t *testing.T) {
 			alternate = os.Getgid() + 1
 		}
 		if alternate < 0 {
-			t.Fatal("no alternate group available to check file ownership")
+			t.Skip("no alternate group available")
 		}
 		if err := os.Chown(path, -1, alternate); err != nil {
 			t.Fatal(err)
@@ -975,16 +1100,24 @@ func TestOperationalAdmissionRulesCommitFaultInstallOnce(t *testing.T) {
 }
 
 func TestOperationalAdmissionRulesAllocatorContextAndConnection(t *testing.T) {
+	ctx := requireOperationalAdmissionRulesContext(t)
 	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
 	store := f.c.base.sqliteStore()
-	store.db.SetMaxOpenConns(1)
+	store.db.SetMaxOpenConns(2)
 	store.db.SetMaxIdleConns(1)
-	if err := store.runReplayObjectAllocation(context.Background(), func() error { return nil }); err != nil {
+	ownIdentity := requireOperationalAdmissionRulesOwnConnection(t, f)
+	if err := store.runReplayObjectAllocation(ctx, func() error { return nil }); err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("allocation waited for a connection until the timeout: %v", err)
+		}
 		t.Fatalf("allocation: %v", err)
 	}
 	after := store.db.Stats()
-	if after.Idle != 1 || after.OpenConnections != 1 {
+	if after.Idle != 1 || after.InUse != 1 || after.OpenConnections != 2 {
 		t.Fatalf("connection was not returned to the pool: %+v", after)
+	}
+	if afterIdentity := requireOperationalAdmissionRulesOwnConnection(t, f); afterIdentity != ownIdentity {
+		t.Fatalf("custody anchor connection changed: got %d want %d", afterIdentity, ownIdentity)
 	}
 	found := false
 	for live := int64(0); live < 100; live++ {
@@ -1011,6 +1144,10 @@ func TestOperationalAdmissionRulesAllocatorContextAndConnection(t *testing.T) {
 			return nil
 		})
 		store.allocatorTest = nil
+		stats := store.db.Stats()
+		if stats.InUse != 1 || stats.Idle > 1 || stats.OpenConnections != 1+stats.Idle {
+			t.Fatalf("ending context live=%d left its connection out of the pool: %+v", live, stats)
+		}
 		if err == nil {
 			t.Fatalf("ending context live=%d succeeded: begins=%d allocs=%d discards=%d releases=%d",
 				live, begins, allocs, discards, releases)
@@ -1041,7 +1178,10 @@ func TestOperationalAdmissionRulesAllocatorContextAndConnection(t *testing.T) {
 			return nil
 		},
 	}
-	if err := store.runReplayObjectAllocation(context.Background(), func() error { return nil }); err != nil {
+	if err := store.runReplayObjectAllocation(ctx, func() error { return nil }); err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("allocation with cleanup deadline waited for a connection until the timeout: %v", err)
+		}
 		store.allocatorTest = nil
 		t.Fatalf("allocation with cleanup deadline hook: %v", err)
 	}
@@ -1060,6 +1200,57 @@ func TestOperationalAdmissionRulesAllocatorCanceledDuringOpenFails(t *testing.T)
 		return nil
 	})
 	requireOperationalAdmissionRulesError(t, "canceled allocation after open", err, errClaimStoreUnavailable)
+}
+
+func TestOperationalAdmissionRulesAllocatorEmptiesLeftoverJournal(t *testing.T) {
+	ctx := requireOperationalAdmissionRulesContext(t)
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	store := f.c.base.sqliteStore()
+	store.db.SetMaxOpenConns(2)
+	store.db.SetMaxIdleConns(1)
+	journal := f.path + "-journal"
+	if err := os.WriteFile(journal, make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.runReplayObjectAllocation(ctx, func() error { return nil }); err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("allocation waited for a connection until the timeout: %v", err)
+		}
+		t.Fatalf("allocation: %v", err)
+	}
+	info, err := os.Lstat(journal)
+	if err != nil {
+		t.Fatalf("leftover journal after allocation: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("allocation left %d bytes in the journal", info.Size())
+	}
+}
+
+func TestOperationalAdmissionRulesWriteRefusesDanglingJournalLink(t *testing.T) {
+	ctx := requireOperationalAdmissionRulesContext(t)
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	conn, err := f.c.base.sqliteStore().checkedConn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	journal := f.path + "-journal"
+	if err := os.Remove(journal); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing-target")
+	if err := os.Symlink(missing, journal); err != nil {
+		t.Fatal(err)
+	}
+	err = beginImmediate(ctx, conn)
+	t.Logf("dangling journal link write error: %v", err)
+	if !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("a write with a dangling link in the journal's place: %v", err)
+	}
+	if _, statErr := os.Lstat(missing); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("the file behind the link was created or changed: %v", statErr)
+	}
 }
 
 func TestOperationalAdmissionRulesClockConversions(t *testing.T) {
@@ -1098,17 +1289,13 @@ func TestOperationalAdmissionRulesClockConversions(t *testing.T) {
 	if missing.unixNano() != 0 {
 		t.Fatalf("missing unix nanoseconds = %d", missing.unixNano())
 	}
-	fromZero := claimTimeFromUnixNano(0)
-	if fromZero.valid || !fromZero.value.IsZero() {
-		t.Fatalf("zero unix nanoseconds = %+v", fromZero)
+	negativeAt := time.Unix(0, -1234567890)
+	negative := someClaimTime(negativeAt)
+	if !negative.valid || negative.value.Location() != time.UTC || !negative.value.Equal(negativeAt) {
+		t.Fatalf("negative time = %+v", negative)
 	}
-	fromValue := claimTimeFromUnixNano(1234567890123)
-	if !fromValue.valid || fromValue.value.Location() != time.UTC || !fromValue.value.Equal(time.Unix(0, 1234567890123)) {
-		t.Fatalf("positive unix nanoseconds = %+v", fromValue.value)
-	}
-	fromNegative := claimTimeFromUnixNano(-1234567890)
-	if !fromNegative.valid || !fromNegative.value.Equal(time.Unix(0, -1234567890)) {
-		t.Fatalf("negative unix nanoseconds = %+v", fromNegative.value)
+	if negative.unixNano() != negativeAt.UnixNano() {
+		t.Fatalf("negative unix nanoseconds = %d, want %d", negative.unixNano(), negativeAt.UnixNano())
 	}
 	if !missing.equal(noClaimTime()) {
 		t.Fatal("two missing times were not equal")

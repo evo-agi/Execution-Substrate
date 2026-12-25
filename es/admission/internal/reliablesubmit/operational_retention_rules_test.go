@@ -617,6 +617,17 @@ func TestOperationalRetentionRulesQualifyRefusesNilAndOversizedFiles(t *testing.
 			t.Fatalf("oversized fixture file qualify: err=%v", err)
 		}
 	})
+	t.Run("MissingAnchorConnection", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		anchor := f.c.open
+		f.c.open = nil
+		err := f.c.qualify()
+		f.c.open = anchor
+		t.Logf("missing anchor connection qualify refusal: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("missing anchor connection qualify: err=%v", err)
+		}
+	})
 }
 
 func TestOperationalRetentionRulesQualifyRefusesChangedParentAndReplacedPath(t *testing.T) {
@@ -1108,10 +1119,6 @@ func TestOperationalRetentionRulesDurableOperationPartEncodings(t *testing.T) {
 	absentTime := operationPartOptionalClaimTime(durableOperationPartExpiresAt, noClaimTime())
 	if !bytes.Equal(absentTime.value, []byte{0}) {
 		t.Fatalf("absent optional time encoding = %v", absentTime.value)
-	}
-	intPart := operationPartInt64(durableOperationPartObservationKind, 0x0102030405060708)
-	if !bytes.Equal(intPart.value, []byte{1, 2, 3, 4, 5, 6, 7, 8}) {
-		t.Fatalf("int64 part encoding = %v", intPart.value)
 	}
 	if operationPartRunRef(f.run).tag != durableOperationPartRunRef {
 		t.Fatal("run ref part used another tag")

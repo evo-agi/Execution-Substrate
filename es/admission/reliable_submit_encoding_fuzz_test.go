@@ -504,14 +504,18 @@ func testStoredFormFuzzBindingMutate(resolved *resolvedExecution, path string, c
 }
 
 func testStoredFormFuzzBindingSkipPaths() map[string]string {
-	return map[string]string{
-		"resolvedExecution.host":             "captured placement facts are not PB1 semantic binding; TestReliableSubmitBindingHostAndMutableImageLimits holds this",
-		"resolvedExecution.custodyPlacement": "captured placement facts are not PB1 semantic binding; TestReliableSubmitBindingHostAndMutableImageLimits holds this",
-		"resolvedExecution.provenanceRecord": "own comment: separate from the plan, material, host context and PB1 input",
-		"resolvedExecution.trustSubjects":    "own comment: separate from the plan, material, host context and PB1 input; the stored original holds none",
-		"reliableBindingFamily.validated":    "constructor validation guard, not canonical bytes; build refuses when false",
-		"privateBindingKey.validated":        "constructor validation guard, not canonical bytes; build refuses when false",
-	}
+	skip := map[string]string{}
+	skip["resolvedExecution.host"] = "captured placement facts are not PB1 semantic binding; TestReliableSubmitBindingHostAndMutableImageLimits holds this"
+	skip["resolvedExecution.custodyPlacement"] = "captured placement facts are not PB1 semantic binding; " +
+		"TestReliableSubmitBindingHostAndMutableImageLimits holds this"
+	skip["resolvedExecution.provenanceRecord"] = "own comment: separate from the plan, material, host context and PB1 input"
+	skip["resolvedExecution.trustSubjects"] = "own comment: separate from the plan, material, host context and PB1 input; " +
+		"the stored original holds none"
+	skip["resolvedExecution.material.mounts[].countedEntries"] = "counted archive quota is derived from compressedBytes and not encoded; " +
+		"a change of it leaves the bytes the same"
+	skip["reliableBindingFamily.validated"] = "constructor validation guard, not canonical bytes; build refuses when false"
+	skip["privateBindingKey.validated"] = "constructor validation guard, not canonical bytes; build refuses when false"
+	return skip
 }
 
 func testStoredFormFuzzBindingSkipBool() map[string]bool {
@@ -610,6 +614,18 @@ func TestStoredReliableSubmitBindingFieldCoverage(t *testing.T) {
 	baseline, _, err := testStoredFormFuzzEncodeBinding(base, family)
 	if err != nil {
 		t.Fatalf("synthetic baseline encode: %v", err)
+	}
+	unchanged := reliableBindingCloneResolved(base)
+	if len(unchanged.material.mounts) == 0 {
+		t.Fatal("synthetic fixture has no mount archive")
+	}
+	unchanged.material.mounts[0].countedEntries += 1 + len("changed")
+	unchangedBytes, _, unchangedErr := testStoredFormFuzzEncodeBinding(unchanged, family)
+	if unchangedErr != nil {
+		t.Fatalf("changing countedEntries refused: %v", unchangedErr)
+	}
+	if !bytes.Equal(unchangedBytes, baseline) {
+		t.Fatal("changing countedEntries changed canonical bytes, though the field is not encoded")
 	}
 	for _, path := range testStoredFormFuzzBindingMutationPaths() {
 		mutated := reliableBindingCloneResolved(base)
