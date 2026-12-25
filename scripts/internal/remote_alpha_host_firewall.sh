@@ -436,16 +436,26 @@ remote_alpha_host_firewall_rollback_pending() {
   [[ "${state}" == "pending" ]]
 }
 
-# Stops the rollback service; a rollback that has begun runs to its end first.
-# Fails unless systemd says that the service is gone. Asks ten times in all.
-remote_alpha_host_firewall_stop_rollback() {
+# Runs a command until it succeeds, ten times in all: systemctl fails while systemd
+# re-executes itself.
+remote_alpha_host_firewall_ten_times() {
   local tries
   for tries in 1 2 3 4 5 6 7 8 9 10; do
-    systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
-    [[ "$(remote_alpha_host_firewall_rollback_state)" != "gone" ]] || return 0
+    if "$@"; then return 0; fi
     [[ "${tries}" == 10 ]] || sleep 1
   done
   return 1
+}
+
+# Stops the rollback service; a rollback that has begun runs to its end first.
+# Fails unless systemd says that the service is gone.
+remote_alpha_host_firewall_stop_rollback() {
+  remote_alpha_host_firewall_ten_times remote_alpha_host_firewall_stop_rollback_once
+}
+
+remote_alpha_host_firewall_stop_rollback_once() {
+  systemctl stop "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
+  [[ "$(remote_alpha_host_firewall_rollback_state)" == "gone" ]]
 }
 
 # Runs rollback.sh now and says how that went, for the end of an error message.
@@ -597,16 +607,17 @@ remote_alpha_host_firewall_sshd_other_matches() {
 # nothing, without an error, while sshd is only starting. Fails when sshd may go on
 # with the configuration that it has read.
 remote_alpha_host_firewall_sshd_reload() {
-  local tries state
-  for tries in 1 2 3 4 5 6 7 8 9 10; do
-    state=$(systemctl show -p ActiveState --value "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" 2>/dev/null) || state=""
-    case "${state}" in
-      inactive | failed) return 0 ;;
-      active | reloading) if systemctl reload "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}"; then return 0; fi ;;
-    esac
-    [[ "${tries}" == 10 ]] || sleep 1
-  done
-  return 1
+  remote_alpha_host_firewall_ten_times remote_alpha_host_firewall_sshd_reload_once
+}
+
+remote_alpha_host_firewall_sshd_reload_once() {
+  local state
+  state=$(systemctl show -p ActiveState --value "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" 2>/dev/null) || return 1
+  case "${state}" in
+    inactive | failed) return 0 ;;
+    active | reloading) systemctl reload "${REMOTE_ALPHA_HOST_FIREWALL_SSHD_SERVICE}" ;;
+    *) return 1 ;;
+  esac
 }
 
 # The sshd part of the checks: render the drop-in to SSHD_CANDIDATE and
@@ -1159,9 +1170,11 @@ remote_alpha_host_firewall_rollback() {
   remote_alpha_host_firewall_stop_rollback \
     || printf 'warning: systemd does not say that the rollback timer is stopped\n' >&2
   if [[ -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" ]]; then
-    systemctl disable --quiet "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
+    remote_alpha_host_firewall_ten_times systemctl disable --quiet "${remote_alpha_host_firewall_unit}" 2>/dev/null \
+      || printf 'warning: systemd did not disable %s; the rest is removed all the same\n' "${remote_alpha_host_firewall_unit}" >&2
     rm -f "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}"
-    systemctl daemon-reload
+    remote_alpha_host_firewall_ten_times systemctl daemon-reload 2>/dev/null \
+      || printf 'warning: systemd has not read that %s is gone; run: sudo systemctl daemon-reload\n' "${remote_alpha_host_firewall_unit}" >&2
     systemctl reset-failed "${remote_alpha_host_firewall_unit}" >/dev/null 2>&1 || true
   fi
   work=$(mktemp -d)

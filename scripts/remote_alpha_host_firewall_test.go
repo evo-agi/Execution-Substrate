@@ -1603,7 +1603,9 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // <count> commands fail, whatever they are, from the first stop on with
 // FAKE_SYSTEMCTL_SILENT_FROM_STOP=<count>, right after the first stop with
 // FAKE_SYSTEMCTL_SILENT_AFTER_STOP=<count>, and as soon as the rollback service
-// runs with FAKE_SYSTEMCTL_SILENT_FROM_ARMING=<count>. With
+// runs with FAKE_SYSTEMCTL_SILENT_FROM_ARMING=<count>. So do
+// FAKE_SYSTEMCTL_SILENT_COUNT commands from the first one that is called
+// FAKE_SYSTEMCTL_SILENT_FROM on. With
 // FAKE_SYSTEMD_RUN_LOST=1 systemd-run fails although the service runs. The first
 // FAKE_SYSTEMCTL_RELOAD_FAIL=<count> reloads of sshd fail. With
 // FAKE_SYSTEMCTL_RELOAD_ENDS_ROLLBACK a reload lasts until the time of the rollback
@@ -1655,6 +1657,7 @@ echo active >%q/timer
 	writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/bash
 state=%q
 echo "systemctl $*" >>%q
+if [[ "$1" == "${FAKE_SYSTEMCTL_SILENT_FROM:-}" && ! -e "$state/was-silent" ]]; then touch "$state/was-silent"; echo "$FAKE_SYSTEMCTL_SILENT_COUNT" >"$state/silent"; fi
 if [[ "$(cat "$state/silent" 2>/dev/null)" -gt 0 ]]; then echo "$(($(cat "$state/silent") - 1))" >"$state/silent"; exit 1; fi
 rollback=$(cat "$state/timer" 2>/dev/null || echo inactive)
 case "$1" in
@@ -2871,6 +2874,48 @@ func TestRemoteAlphaHostFirewallRollbackOfAConfirmedFirewallWithoutTheReload(t *
 	hostFirewallUnfinished(t, env, runDir)
 	if stdout, stderr, code := runHostFirewall(t, env, "--rollback"); code != 0 || !strings.Contains(stdout, "RESULT: removed") || stderr != "" {
 		t.Fatalf("rollback when sshd reloads again: exit %d\n%s\n%s", code, stdout, stderr)
+	}
+}
+
+// --rollback asks again when systemd does not answer, and removes the rest all the
+// same when it never does.
+func TestRemoteAlphaHostFirewallRollbackAsksAgainToRemoveTheUnit(t *testing.T) {
+	t.Parallel()
+	const (
+		disable  = "systemctl disable --quiet es-host-firewall.service\n"
+		reload   = "systemctl daemon-reload\n"
+		noReload = "warning: systemd has not read that es-host-firewall.service is gone; run: sudo systemctl daemon-reload\n" +
+			"error: sshd did not reload, so it may still follow the removed drop-in; run --rollback again. Everything else is removed\n"
+	)
+	for name, tc := range map[string]struct {
+		from, count, stderr string
+		disables, reloads   int
+	}{
+		"silent from the disable on":   {"disable", "3", "", 4, 1},
+		"silent from the reload on":    {"daemon-reload", "3", "", 1, 4},
+		"no answer from the disable":   {"disable", "99", "warning: systemd did not disable es-host-firewall.service; the rest is removed all the same\n" + noReload, 10, 10},
+		"no answer from the reload on": {"daemon-reload", "99", noReload, 1, 10},
+	} {
+		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+			t.Parallel()
+			env, state, ruleset, _ := confirmedHostFirewallFakes(t)
+			if err := os.WriteFile(filepath.Join(state, "calls.log"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stdout, stderr, code := runHostFirewall(t, append(append([]string{}, env...), "FAKE_SYSTEMCTL_SILENT_FROM="+tc.from, "FAKE_SYSTEMCTL_SILENT_COUNT="+tc.count), "--rollback")
+			if (code == 0) != (tc.stderr == "") || stderr != tc.stderr {
+				t.Fatalf("rollback: exit %d\n%s\n%s\nwant the messages %q", code, stdout, stderr, tc.stderr)
+			}
+			calls := readCalls(t, state)
+			if disables, reloads := strings.Count(calls, disable), strings.Count(calls, reload); disables != tc.disables || reloads != tc.reloads {
+				t.Fatalf("got %d disables and %d reloads, want %d and %d:\n%s", disables, reloads, tc.disables, tc.reloads, calls)
+			}
+			for _, path := range []string{ruleset, filepath.Join(state, "loaded")} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("the rules must be removed, %s: stat err=%v", path, err)
+				}
+			}
+		})
 	}
 }
 
