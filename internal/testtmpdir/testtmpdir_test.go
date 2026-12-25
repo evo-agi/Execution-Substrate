@@ -1,8 +1,10 @@
 package testtmpdir_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/build/constraint"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/testtmpdir"
 )
@@ -27,6 +30,14 @@ func TestMain(m *testing.M) { os.Exit(testtmpdir.Main(m)) }
 // process that the test starts itself has it set.
 const childReportVariable = "TESTTMPDIR_CHILD_REPORT"
 
+// umaskReportVariable names the file to which a child run of
+// TestProcessUmaskIsFixed writes the modes it saw. Only a process that the
+// test starts itself has it set.
+const umaskReportVariable = "TESTTMPDIR_CHILD_UMASK_REPORT"
+
+// childCommandTimeout is how long a child command the tests start may take.
+const childCommandTimeout = 2 * time.Minute
+
 type childReport struct {
 	TMPDIRSet        bool   `json:"tmpdir_set"`
 	TMPDIR           string `json:"tmpdir"`
@@ -34,6 +45,11 @@ type childReport struct {
 	TestTempDir      string `json:"test_tempdir"`
 	TestTempResolved string `json:"test_tempdir_resolved"`
 	Subprocess       string `json:"subprocess"`
+}
+
+type umaskReport struct {
+	FolderMode uint32 `json:"folder_mode"`
+	FileMode   uint32 `json:"file_mode"`
 }
 
 // physicalTempDir returns a new temporary directory by its physical path.
@@ -56,7 +72,7 @@ func physicalTempDir(t *testing.T) string {
 func childEnvironment(extra ...string) []string {
 	var env []string
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "TMPDIR=") || strings.HasPrefix(entry, childReportVariable+"=") {
+		if strings.HasPrefix(entry, "TMPDIR=") || strings.HasPrefix(entry, childReportVariable+"=") || strings.HasPrefix(entry, umaskReportVariable+"=") {
 			continue
 		}
 		env = append(env, entry)
@@ -69,6 +85,21 @@ func runChild(t *testing.T, env []string) (string, error) {
 	command := exec.Command(os.Args[0], "-test.run=^TestResolvedDirectoryReachesEveryTestAndChild$", "-test.count=1", "-test.v")
 	command.Env = env
 	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+// runChildUnderUmask runs this test binary in a shell whose umask is mask.
+func runChildUnderUmask(t *testing.T, mask string, env []string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), childCommandTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "/bin/sh", "-c", "umask "+mask+"\nexec \"$@\"", "sh",
+		os.Args[0], "-test.run=^TestProcessUmaskIsFixed$", "-test.count=1", "-test.v")
+	command.Env = env
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		return string(output), fmt.Errorf("child test binary did not finish within %s: %w", childCommandTimeout, ctx.Err())
+	}
 	return string(output), err
 }
 
@@ -226,6 +257,79 @@ func TestUnresolvableDirectoryRunsNoTest(t *testing.T) {
 			}
 			if _, err := os.Lstat(reportPath); !os.IsNotExist(err) {
 				t.Fatalf("child wrote a report: %v", err)
+			}
+		})
+	}
+}
+
+// writeUmaskReport makes a folder with os.Mkdir(..., 0o777) and a file made
+// by a child process, and writes the mode of each to the report path.
+func writeUmaskReport(t *testing.T, path string) {
+	t.Helper()
+	dir := physicalTempDir(t)
+	folder := filepath.Join(dir, "folder")
+	if err := os.Mkdir(folder, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file")
+	ctx, cancel := context.WithTimeout(context.Background(), childCommandTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "/bin/sh", "-c", `: > "$1"`, "sh", file)
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("child process did not finish within %s: %v\n%s", childCommandTimeout, ctx.Err(), output)
+	}
+	if err != nil {
+		t.Fatalf("child process could not make the file: %v\n%s", err, output)
+	}
+	folderInfo, err := os.Lstat(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileInfo, err := os.Lstat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(umaskReport{
+		FolderMode: uint32(folderInfo.Mode().Perm()),
+		FileMode:   uint32(fileInfo.Mode().Perm()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestProcessUmaskIsFixed starts a test binary under umask 0002, 0077 and
+// 0000 and checks that Main gave it umask 0022: a folder it makes with
+// os.Mkdir(..., 0o777) is 0755 and a file a process it starts makes is 0644.
+func TestProcessUmaskIsFixed(t *testing.T) {
+	if path := os.Getenv(umaskReportVariable); path != "" {
+		writeUmaskReport(t, path)
+		return
+	}
+	for _, mask := range []string{"0002", "0077", "0000"} {
+		t.Run("shell umask "+mask, func(t *testing.T) {
+			reportPath := filepath.Join(physicalTempDir(t), "umask-report.json")
+			output, err := runChildUnderUmask(t, mask, childEnvironment(umaskReportVariable+"="+reportPath))
+			if err != nil {
+				t.Fatalf("child run under umask %s: %v\n%s", mask, err, output)
+			}
+			data, err := os.ReadFile(reportPath)
+			if err != nil {
+				t.Fatalf("child wrote no report: %v\n%s", err, output)
+			}
+			var report umaskReport
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatal(err)
+			}
+			if report.FolderMode != 0o755 {
+				t.Fatalf("folder made under shell umask %s has mode %04o, want 0755", mask, report.FolderMode)
+			}
+			if report.FileMode != 0o644 {
+				t.Fatalf("file made by the child under shell umask %s has mode %04o, want 0644", mask, report.FileMode)
 			}
 		})
 	}
@@ -520,6 +624,8 @@ func TestTheRuleIsDocumented(t *testing.T) {
 		"runs no test",
 		"A guard test",
 		"does not weaken any refusal of a symbolic link",
+		"sets the process umask to `0022`",
+		"A test that is about another umask sets it itself",
 	} {
 		if !strings.Contains(section, phrase) {
 			t.Errorf("section \"Test Harness Use\" of capability_probing.md does not say %q", phrase)
