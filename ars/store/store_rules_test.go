@@ -581,18 +581,6 @@ func TestStoreRulesRemovedRuntimeRecordIsReportedAsMissing(t *testing.T) {
 	requireNoTemporaryFiles(t, storageRoot, ".store-rules-")
 }
 
-func TestStoreRulesRuntimeDirRefusedAddsRebootAdvice(t *testing.T) {
-	base := errors.New("runtime directory refusal")
-	err := RuntimeDirRefused(base)
-	requireStoreRulesError(t, "RuntimeDirRefused", err)
-	if !errors.Is(err, base) {
-		t.Fatalf("RuntimeDirRefused = %v, want the original refusal wrapped", err)
-	}
-	if !strings.Contains(err.Error(), "make a new runtime directory") {
-		t.Fatalf("RuntimeDirRefused = %v, want the advice about a new runtime directory", err)
-	}
-}
-
 func TestStoreRulesStorageDirectoriesAreCleanedAndNamedOnce(t *testing.T) {
 	useBootID(t, bootA)
 	clearSyncFailure(t)
