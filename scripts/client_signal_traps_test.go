@@ -67,7 +67,7 @@ state "without a temporary folder"`
 	want := "[sourced]\n" + idle +
 		during + "[after curl]\n" + idle +
 		during + "exit 52\n[after a failed curl]\n" + idle +
-		"exit 7\n[without a temporary folder]\n" + idle
+		"exit 125\n[without a temporary folder]\n" + idle
 	if got != want {
 		t.Errorf("bash %s has these traps:\n%s\nwant:\n%s", version, got, want)
 	}
