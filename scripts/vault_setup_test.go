@@ -1575,6 +1575,12 @@ func TestVaultSetupNamesWhatIsNotItsOwn(t *testing.T) {
 		}
 		h.run(t, "check").requireGood(t)
 	}
+	// Who can only read a file has never changed it, and the folder above keeps
+	// everybody else away from it.
+	if err := os.Chmod(filepath.Join(raft, "raft.db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.run(t, "check").requireGood(t)
 	// Somebody has a file open and another name for it. After the commands of
 	// the runbook, neither leads to Vault's data any more.
 	database := filepath.Join(raft, "raft.db")
@@ -2401,12 +2407,13 @@ func (h *vaultHost) giveNewCopy(t *testing.T) {
 }
 
 // A Vault that ends closes its address first, and still has the connections it
-// took there. Another program can already listen at the address then.
+// took there. Another program can already listen at the address then. And a
+// process that has ended is not one that was started as it should be.
 func TestVaultSetupKnowsAVaultThatNoLongerListens(t *testing.T) {
 	t.Parallel()
 	needsLinuxHost(t)
 	command := exec.Command("/usr/bin/python3", "-I", "-c", `
-import importlib.util, os, socket, sys
+import importlib.util, os, socket, subprocess, sys, types
 spec = importlib.util.spec_from_file_location("vault_setup", sys.argv[1])
 sys.modules["vault_setup"] = tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
@@ -2416,10 +2423,13 @@ with socket.create_server(("127.0.0.1", 0)) as listener:
     taken = listener.accept()[0]
     print(tool.listens(place, os.getpid()), tool.listens(place, os.getppid()))
 print(tool.listens(place, os.getpid()))
+ended = subprocess.Popen(["/bin/true"])
+ended.wait()
+print(tool.start_difference(place, types.SimpleNamespace(pid=ended.pid, binary="/bin/true")))
 `, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
-	if err != nil || string(output) != "True False\nFalse\n" {
+	if err != nil || string(output) != "True False\nFalse\nhas ended\n" {
 		t.Errorf("%v: %s", err, output)
 	}
 }
