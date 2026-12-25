@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The one definition of remote_alpha_prepare_output_dir.
+# The one definition of remote_alpha_prepare_output_dir, and what the Mac-side
+# routes send to the host with it.
 #
 # Several Remote Alpha helpers are staged to the host on their own, so each
 # helper that writes as root carries a copy of the function below instead of
@@ -87,4 +88,19 @@ remote_alpha_prepare_output_dir_as_root() {
     declare -f remote_alpha_prepare_output_dir
     printf '%s\n' 'remote_alpha_prepare_output_dir "$1"'
   } | sudo "$@" /bin/bash -s -- "${dir}"
+}
+
+# remote_alpha_enter_run_folder FOLDER
+#
+# Changes into FOLDER, which this run made in /tmp, and fails if another one
+# stands there. A remote batch goes on when its connection breaks, and the
+# cleanup then removes the folders of the run. A batch that works inside such a
+# folder, with bare names, uses only what this run put there, and stops once the
+# folder is removed.
+remote_alpha_enter_run_folder() {
+  cd -P -- "$1" || return 1
+  if [[ ! -O . || "$(pwd -P)" != */"${1##*/}" ]]; then
+    printf 'remote alpha: %s is not the folder that this run made\n' "$1" >&2
+    return 1
+  fi
 }
