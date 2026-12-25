@@ -230,6 +230,16 @@ trap finalize EXIT
 # trap with SIGPIPE before it has written summary.json and exited cleanly.
 trap '' PIPE
 
+# Pause between status polls. A SIGINT sent to this script alone ends it, as
+# Ctrl-C sent to the whole process group does. The trap covers only the sleep
+# and not the loop's command substitutions, where bash 5.2 can end the script
+# with a syntax error when a trap runs.
+pause_for_poll_interval() {
+  trap 'trap - INT; kill -INT "$$"' INT
+  sleep "${POLL_INTERVAL_SECONDS}"
+  client_default_signals INT
+}
+
 record_failure() {
   local phase=$1
   local message=$2
@@ -973,7 +983,7 @@ while true; do
   fi
 
   if [[ "${TERMINAL}" != "true" && "${STATE}" == "submitted" ]]; then
-    sleep "${POLL_INTERVAL_SECONDS}"
+    pause_for_poll_interval
     continue
   fi
 
@@ -1014,7 +1024,7 @@ while true; do
         ;;
     esac
 
-    sleep "${POLL_INTERVAL_SECONDS}"
+    pause_for_poll_interval
     continue
   fi
 
@@ -1029,7 +1039,7 @@ while true; do
       fi
       if [[ "${TERMINAL}" == "true" ]]; then
         if [[ -n "${LOGS_RETRY_DEADLINE}" ]] && (( $(client_subshell_prepare; date +%s) <= LOGS_RETRY_DEADLINE )); then
-          sleep "${POLL_INTERVAL_SECONDS}"
+          pause_for_poll_interval
           continue
         fi
         # Through cat, so a closed stderr leaves no failed builtin write buffer in bash 3.2.
@@ -1039,7 +1049,7 @@ while true; do
           printf '%s\n' "logs: the run has ended and its logs are gone" | cat >&2 2>/dev/null || true
         fi
       elif [[ "${LOGS_AVAILABLE}" != "true" ]]; then
-        sleep "${POLL_INTERVAL_SECONDS}"
+        pause_for_poll_interval
         continue
       fi
       ;;
@@ -1094,7 +1104,7 @@ while true; do
           if (( $(client_subshell_prepare; date +%s) > deadline_at_result )); then
             write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result unavailable"
           fi
-          sleep "${POLL_INTERVAL_SECONDS}"
+          pause_for_poll_interval
           ;;
         404)
           write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result not found"
