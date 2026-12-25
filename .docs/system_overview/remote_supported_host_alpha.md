@@ -9648,6 +9648,12 @@ link, synced, and renamed over the old one.
 From the backup on, any failure puts back the files `apply` wrote. `SIGTERM`,
 `SIGHUP`, `SIGINT` and `SIGQUIT` are recorded while `apply` runs and turn into
 the same rollback at its next step; the rollback does not stop for them.
+Before `apply`'s own rollback puts back a file that something else changed
+since `apply` wrote it, it keeps a copy of that file in the backup folder
+under the file's name with `.replaced-apply` before its extension
+(`ars.replaced-apply.json` for `ars.json`, `ars.replaced-apply` for the
+binary), names each such file and its copy under `replaced_files_kept` in the
+report and on standard error, and puts the backup back all the same.
 
 The rollback removes the upgrade's temporary files. Before it changes the
 first file it writes each copy it will put back to a new file next to the file

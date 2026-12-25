@@ -196,6 +196,258 @@ func TestARSUpgradeRollbackWritesOnlyWhatIsNotBack(t *testing.T) {
 	})
 }
 
+// While apply waits for the service, a file can change by hand. Apply fails
+// and its own rollback puts the backup back, keeping a copy of what it
+// replaces in the backup folder and naming both in the report and on stderr.
+func TestServiceUpgradeApplyRollbackKeepsAChangedFile(t *testing.T) {
+	t.Parallel()
+	editedConfig := func(h *agsHost) []byte {
+		before := h.read(h.config())
+		edited := bytes.Replace(before, []byte(`"operator/local"`), []byte(`"operator/local", "service/by-hand"`), 1)
+		if bytes.Equal(edited, before) {
+			h.t.Fatalf("%s has no operator/local entry to edit", h.config())
+		}
+		h.write(h.config(), edited, 0o640)
+		return edited
+	}
+	unhealthy := func(service string) string {
+		if service == "ags" {
+			return "unhealthy-after-restart-1"
+		}
+		return "unhealthy-" + service + "-after-restart-1"
+	}
+	pauseCurl := func(h *agsHost) {
+		h.t.Helper()
+		original, err := os.ReadFile(filepath.Join(h.bin, "curl"))
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		h.tool("curl.real", string(original))
+		h.tool("curl", fmt.Sprintf(`#!/usr/bin/env bash
+set -u
+s=%q
+if [[ ! -e "$s/health-paused" ]] && grep -q '^systemctl restart %s$' "$s/calls.log" 2>/dev/null; then
+  : > "$s/health-paused"
+  for _ in $(seq 3000); do
+    [[ -e "$s/release-health" ]] && break
+    [[ -d "$s" ]] || exit 1
+    sleep 0.02
+  done
+fi
+exec "$0.real" "$@"
+`, h.state, h.service))
+	}
+	runWhileWaiting := func(h *agsHost, act func(h *agsHost)) (string, int) {
+		h.t.Helper()
+		cmd := h.command("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			h.t.Fatal(err)
+		}
+		finished := false
+		defer func() {
+			if !finished {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		}()
+		marker := filepath.Join(h.state, "health-paused")
+		deadline := time.Now().Add(60 * time.Second)
+		for {
+			if _, err := os.Lstat(marker); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				h.t.Fatalf("apply did not reach its wait for %s:\n%s", h.service, out.String())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		act(h)
+		if err := os.WriteFile(filepath.Join(h.state, "release-health"), nil, 0o644); err != nil {
+			h.t.Fatal(err)
+		}
+		err := cmd.Wait()
+		finished = true
+		code := 0
+		if err != nil {
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				h.t.Fatal(err)
+			}
+			code = exitErr.ExitCode()
+		}
+		h.noKey("output of apply", out.String())
+		return out.String(), code
+	}
+	for _, tc := range []struct {
+		name    string
+		service string
+		change  func(h *agsHost) []byte // the kept bytes, or nil when none are kept
+	}{
+		{"ags.json", "ags", editedConfig},
+		{"ars.json", "ars", editedConfig},
+		{"nothing changed", "ags", func(h *agsHost) []byte {
+			return nil
+		}},
+		{"an empty ags.json", "ags", func(h *agsHost) []byte {
+			h.write(h.config(), nil, 0o640)
+			return []byte{}
+		}},
+		{"ags.json replaced by a symbolic link", "ags", func(h *agsHost) []byte {
+			h.write("etc/by-hand", []byte("by hand\n"), 0o640)
+			if err := os.Remove(h.path(h.config())); err != nil {
+				h.t.Fatal(err)
+			}
+			if err := os.Symlink("by-hand", h.path(h.config())); err != nil {
+				h.t.Fatal(err)
+			}
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHostOf(t, tc.service, buildConfigCheck(t, tc.service+"configcheck"))
+			oldConfig := h.read(h.config())
+			pauseCurl(h)
+			h.mark(unhealthy(tc.service), "")
+			var changed []byte
+			out, code := runWhileWaiting(h, func(h *agsHost) {
+				changed = tc.change(h)
+			})
+			if code != 1 {
+				t.Fatalf("apply: exit %d\n%s", code, out)
+			}
+			dir := h.onlyBackup()
+			summary := h.record(dir, "summary.json")
+			if summary["result"] != "rolled_back" ||
+				!strings.Contains(fmt.Sprint(summary["failure"]), "does not run and answer /health as ready") {
+				t.Fatalf("apply: result %v failure %v\n%s", summary["result"], summary["failure"], out)
+			}
+			if !bytes.Equal(h.read(h.config()), oldConfig) {
+				t.Fatal("the rollback did not put the old config back")
+			}
+			kept, hasKept := summary["replaced_files_kept"]
+			if changed == nil {
+				if hasKept {
+					t.Fatalf("the report named kept files %v, want none", kept)
+				}
+				return
+			}
+			copyPath := filepath.Join(dir, tc.service+".replaced-apply.json")
+			if !strings.Contains(out, "/"+h.config()+" changed after apply wrote it; kept its copy as "+copyPath) {
+				t.Fatalf("apply did not name the file and its copy on stderr:\n%s", out)
+			}
+			data, err := os.ReadFile(copyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, changed) {
+				t.Fatalf("the kept copy holds %q, want %q", data, changed)
+			}
+			st, err := os.Lstat(copyPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o600 {
+				t.Fatalf("the kept copy has mode %v, want 0600", st.Mode().Perm())
+			}
+			list, ok := kept.([]any)
+			if !ok || len(list) != 1 {
+				t.Fatalf("the report names kept files %v, want one", kept)
+			}
+			item, ok := list[0].(map[string]any)
+			if !ok || item["path"] != "/"+h.config() || item["copy"] != copyPath {
+				t.Fatalf("the report names %v, want %s kept as %s", kept, "/"+h.config(), copyPath)
+			}
+		})
+	}
+	t.Run("the binary and the config", func(t *testing.T) {
+		t.Parallel()
+		h := newHostOf(t, "ags", buildConfigCheck(t, "agsconfigcheck"))
+		oldConfig, oldBinary := h.read(h.config()), h.read(h.binary())
+		pauseCurl(h)
+		h.mark("unhealthy-after-restart-1", "")
+		changedBinary := []byte("a binary put there by hand\n")
+		var changedConfig []byte
+		out, code := runWhileWaiting(h, func(h *agsHost) {
+			changedConfig = editedConfig(h)
+			h.write(h.binary(), changedBinary, 0o755)
+		})
+		if code != 1 {
+			t.Fatalf("apply: exit %d\n%s", code, out)
+		}
+		dir := h.onlyBackup()
+		summary := h.record(dir, "summary.json")
+		if summary["result"] != "rolled_back" {
+			t.Fatalf("apply: result %v\n%s", summary["result"], out)
+		}
+		if !bytes.Equal(h.read(h.config()), oldConfig) || !bytes.Equal(h.read(h.binary()), oldBinary) {
+			t.Fatal("the rollback did not put the old files back")
+		}
+		list, ok := summary["replaced_files_kept"].([]any)
+		if !ok || len(list) != 2 {
+			t.Fatalf("the report names kept files %v, want two", summary["replaced_files_kept"])
+		}
+		want := []struct {
+			path string
+			name string
+			data []byte
+		}{
+			{h.binary(), "ags.replaced-apply", changedBinary},
+			{h.config(), "ags.replaced-apply.json", changedConfig},
+		}
+		for i, one := range want {
+			copyTo := filepath.Join(dir, one.name)
+			item := list[i].(map[string]any)
+			if item["path"] != "/"+one.path || item["copy"] != copyTo {
+				t.Fatalf("entry %d is %v, want %s kept as %s", i, item, "/"+one.path, copyTo)
+			}
+			data, err := os.ReadFile(copyTo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, one.data) {
+				t.Fatalf("the kept copy %s holds %q, want %q", copyTo, data, one.data)
+			}
+		}
+	})
+	t.Run("a copy that cannot be kept", func(t *testing.T) {
+		t.Parallel()
+		h := newHostOf(t, "ags", buildConfigCheck(t, "agsconfigcheck"))
+		pauseCurl(h)
+		h.mark("unhealthy-after-restart-1", "")
+		var changed []byte
+		var blocked string
+		out, code := runWhileWaiting(h, func(h *agsHost) {
+			changed = editedConfig(h)
+			blocked = filepath.Join(h.onlyBackup(), "ags.replaced-apply.json")
+			if err := os.WriteFile(blocked, []byte("in the way"), 0o600); err != nil {
+				h.t.Fatal(err)
+			}
+		})
+		if code != 1 {
+			t.Fatalf("apply: exit %d\n%s", code, out)
+		}
+		dir := h.onlyBackup()
+		summary := h.record(dir, "summary.json")
+		if summary["result"] != "rollback_failed" {
+			t.Fatalf("apply: result %v\n%s", summary["result"], out)
+		}
+		failure := fmt.Sprint(summary["rollback_failure"])
+		expectedProblem := "cannot keep the changed /" + h.config() + " in " + blocked + ": File exists"
+		if !strings.Contains(failure, expectedProblem) {
+			t.Fatalf("apply: rollback_failure %q, want %q", failure, expectedProblem)
+		}
+		if _, ok := summary["replaced_files_kept"]; ok {
+			t.Fatalf("the report names kept files %v, want none", summary["replaced_files_kept"])
+		}
+		if !bytes.Equal(h.read(h.config()), changed) {
+			t.Fatal("the rollback overwrote the change it could not keep")
+		}
+	})
+}
+
 // A file that cannot be put back stops the ones after it, and ARS is restarted
 // only with both the binary and ars.json back.
 func TestARSUpgradeRollbackStopsAtAFileThatDoesNotGoBack(t *testing.T) {

@@ -36,7 +36,8 @@ and unit only where that build would not start without it:
             files written, and that every service that asks it and was ready
             before is ready again (one that systemd left down is started,
             once); on any failure or interrupting signal, put the backup back
-            as rollback does
+            as rollback does, keeping a copy in the backup folder of any file
+            something else changed since apply wrote it
   rollback  (root) put back what a backup's apply changed, and nothing else,
             and restart the service, or remove the folder an apply stopped
             before it changed anything. Each copy is written next to its file
@@ -2668,6 +2669,13 @@ def remove_copies(new):
             os.close(dir_fd)
 
 
+def replaced_copy_name(path):
+    """The name in the backup folder of a copy of path, kept before apply's
+    rollback puts the file back over something else that changed it."""
+    stem, extension = os.path.splitext(os.path.basename(path))
+    return f"{stem}.replaced-apply{extension}"
+
+
 def restore_file(entry, copy, tmp):
     """Put a file back: rename tmp, the file write_copies made, over it. Without
     one the file holds its copy already, and its folder is synced, since the
@@ -2732,7 +2740,7 @@ def hold_after_failed_sync(report, steps, kept=None):
                                                     hold_until_reboot, True)
 
 
-def restore_files(report, steps, entries):
+def restore_files(report, steps, entries, keep_changed=None):
     """Put the files (entries with their copies) back in their order: (whether
     each step worked, whether the service can be restarted). All copies are
     written, and ARS is stopped, before the first file changes. A file that
@@ -2745,7 +2753,9 @@ def restore_files(report, steps, entries):
     back, and a sync of that newer build can fail. So ARS is stopped and its
     record read again right then. From there on the record is final: the newer
     build is gone, and an older one that does not read the record does not
-    start either while the newer build's config is there."""
+    start either while the newer build's config is there. keep_changed, when
+    given, is called with each entry before its file goes back (apply's own
+    rollback uses it to keep what something else changed since apply wrote)."""
     new = {}
 
     def write():
@@ -2759,8 +2769,12 @@ def restore_files(report, steps, entries):
         if SERVICE.runtime_dir and not stop_and_read_record(report, steps, f"stop {SERVICE.name}"):
             return False, False
         for entry, copy in entries:
+            def put_back(e=entry, c=copy):
+                if keep_changed is not None:
+                    keep_changed(e)
+                restore_file(e, c, new.get(e["path"]))
             worked &= take_step(steps, f"{'remove' if copy is None else 'restore'} {entry['path']}",
-                                lambda e=entry, c=copy: restore_file(e, c, new.get(e["path"])), True)
+                                put_back, True)
             if not holds_copy(entry, copy):
                 break
             if (SERVICE.runtime_dir and entry["path"] == SERVICE.binary and "failed_sync" not in report
@@ -2771,7 +2785,7 @@ def restore_files(report, steps, entries):
     return worked, all(holds_copy(entry, copy) for entry, copy in entries if entry["path"] != SERVICE.drop_in)
 
 
-def restore(report, doc, entries, leftovers, needed):
+def restore(report, doc, entries, leftovers, needed, keep_changed=None):
     """Put the files (entries with their copies) back, restart the service, and wait
     for it, for each dependent in needed, and for one that ran before to run
     again: ARS's stop here stops ES too. The result says what state the host
@@ -2785,7 +2799,10 @@ def restore(report, doc, entries, leftovers, needed):
     if leftovers:
         worked &= take_step(steps, "remove the temporary files a stopped upgrade left",
                             lambda: remove_leftovers(report, leftovers), True)
-    files_back, restart = restore_files(report, steps, entries)
+    if keep_changed is None:
+        files_back, restart = restore_files(report, steps, entries)
+    else:
+        files_back, restart = restore_files(report, steps, entries, keep_changed)
     worked &= files_back
     if restart:
         if any(entry["path"] == SERVICE.drop_in for entry, _ in entries):
@@ -2992,11 +3009,29 @@ def cmd_apply(args):
     if failure is not None:
         log(f"apply failed: {failure}; rolling back")
         report["failure"] = str(failure)
+
+        def keep_changed(entry):
+            path = entry["path"]
+            try:
+                data, _ = read_regular_file(host(path), limit_of(path), shown=path)
+            except (Refusal, OSError):
+                return
+            if data == new_data[path]:
+                return
+            kept = os.path.join(backup_dir, replaced_copy_name(path))
+            try:
+                write_new_file(kept, data)
+                sync_dir(backup_dir)
+            except OSError as exc:
+                raise Failed(f"cannot keep the changed {path} in {kept}: {exc.strerror or exc}") from None
+            report.setdefault("replaced_files_kept", []).append({"path": path, "copy": kept})
+            log(f"{path} changed after apply wrote it; kept its copy as {kept}")
+
         try:
             entries = [(dict(state["files"][path], new_sha256=sha256_hex(new_data[path])), state["data"][path])
                        for path, _, _, _ in host_files() if path in written]
             restore(report, parse_strict(state["data"][SERVICE.config], SERVICE.config), entries, find_leftovers(),
-                    needed)
+                    needed, keep_changed)
         except Exception as exc:  # noqa: BLE001 - recorded in the result
             report["result"] = "rollback_failed"
             report["rollback_failure"] = str(exc)
