@@ -361,3 +361,67 @@ func TestLifecycleLeavesNoFilesWhenSignalArrivesAsCurlStarts(t *testing.T) {
 		},
 	}.run(t)
 }
+
+// After curl has ended and before the report is printed, a stop signal must
+// still leave the submit report (and, for the loop, a matching summary.json).
+func TestSubmitReportsAfterCurlEndsWhenSignalArrivesBeforeReport(t *testing.T) {
+	for _, signal := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGHUP", syscall.SIGHUP},
+	} {
+		signal := signal
+		t.Run("submit_"+signal.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			run := ws.runSignalAtScriptCommand(t,
+				"scripts/40_submit.sh",
+				nil,
+				map[string]string{
+					"SUBMIT_JSON":        writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+					"STUB_SUBMIT_STATUS": "503",
+					"STUB_SUBMIT_BODY":   unconfirmedSubmitBody,
+				},
+				"client_print_failure_report ",
+				0,
+				signal.sig,
+				false,
+			)
+			if !run.signaled || run.signal != signal.sig {
+				t.Fatalf("script did not end by %s: exit code %d signal %v\n%s",
+					signal.sig, run.exitCode, run.signal, run.output)
+			}
+			wantSubmitReport(t, clientScriptRun{output: run.output}, unhandledAnswerReport("503"), false)
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+		t.Run("execute_loop_"+signal.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.runSignalAtScriptCommand(t,
+				"scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":            "",
+					"STUB_SUBMIT_STATUS": "503",
+					"STUB_SUBMIT_BODY":   unconfirmedSubmitBody,
+				},
+				"client_print_failure_report ",
+				0,
+				signal.sig,
+				false,
+			)
+			if !run.signaled || run.signal != signal.sig {
+				t.Fatalf("loop did not end by %s: exit code %d signal %v\n%s",
+					signal.sig, run.exitCode, run.signal, run.output)
+			}
+			wantSubmitReport(t, clientScriptRun{output: run.output}, unconfirmedSubmitReport(), false)
+			summary := readExecuteLoopSummary(t, clientScriptRun{output: run.output, workdirs: run.workdirs})
+			if summary.OK || summary.FailedPhase != "submit" || summary.FailureCategory != substrateCategory {
+				t.Fatalf("summary %+v, want the recorded submit failure", summary)
+			}
+		})
+	}
+}
