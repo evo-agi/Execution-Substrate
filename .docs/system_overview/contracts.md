@@ -1366,18 +1366,20 @@ Its signed `trust_model` shape:
   two reads. A hung EGS therefore holds each Prepare and Submit for that wait
   (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay
   to each Prepare and twice to each Submit. The write timeout runs from the
-  moment ES has read the request headers, so a caller that sends its whole
-  request at once receives the 503 of a hung first read, or `GET /health` its
-  answer, before the write timeout closes the connection. A caller of Prepare
-  whose request body arrives later than the write timeout minus that wait
-  after its headers (1 s with 5 s for both), and within the read timeout, gets
-  no answer while EGS hangs. A Submit as a whole ends at four fifths of the
-  write timeout after its headers
-  (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of
-  its reads sooner, so its caller gets the 503 also after a late body and in a
-  hung second read; ES has then sent Nomad no job. The keyed handoff's own
-  trust reads, the confirmation of a delivery and the read that creates its
-  admission view, wait for the EGS timeout only; that path has no caller yet.
+  moment ES has read the request headers, so a caller of Prepare that sends
+  its whole request at once receives the 503 of a hung first read, and a
+  caller of `GET /health` its answer, before the write timeout closes the
+  connection. A caller of Prepare whose request body arrives later than the
+  write timeout minus that wait after its headers (1 s with 5 s for both), and
+  within the read timeout, gets no answer while EGS hangs. A Submit as a whole
+  ends at four fifths of the write timeout after its headers
+  (`.docs/execution_lifecycle/contracts.md`, section 6): its first read or a
+  late body that meets that end answers the request-ended `500`
+  `submission_failed`, while a first read that the EGS timeout ends first or a
+  hung second read answers `503` `trust_model_unavailable`; ES has then sent
+  Nomad no job. The keyed handoff's own trust reads, the confirmation of a
+  delivery and the read that creates its admission view, wait for the EGS
+  timeout only; that path has no caller yet.
 - Limits of this rule: the floor holds only while the installation database
   holds it. A database restored from a copy holds the floor of that copy,
   and a new one starts from the floor it is given, so after a loss or a
