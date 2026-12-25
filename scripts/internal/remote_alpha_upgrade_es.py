@@ -1921,15 +1921,33 @@ def host_state():
     return state
 
 
+def state_problem(state):
+    """Why a state that host_state read is not one check would accept, or
+    None. It judges only what the report shows. ES's /health asks neither
+    Nomad nor Docker, so a stopped service counts by itself."""
+    if "error" in state:
+        return f"the host's state could not be read in full ({state['error']})"
+    stopped = [name for name in SERVICES if state["services"].get(name) != "active"]
+    if stopped:
+        return f"not every service is active ({', '.join(stopped)})"
+    if not healthy(state["health"]):
+        return "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200"
+    return None
+
+
 def health_after_restore():
+    """Wait until ES and AGS are ready, then look at the host once more. Only
+    that last look, the one the report shows, decides: a service can stop
+    right after its ready answer."""
+    waited = None
     try:
-        ok = wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
+        wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
     except Exception as exc:  # noqa: BLE001 - reported, never raised
-        state = host_state()
-        state.setdefault("error", f"health: {exc}")
-        return False, state
+        waited = exc
     state = host_state()
-    return bool(ok) and "error" not in state, state
+    if waited is not None:
+        state.setdefault("error", f"health: {waited}")
+    return state_problem(state) is None, state
 
 
 class Interrupted(Exception):
@@ -2103,8 +2121,11 @@ def cmd_apply(args):
             report["result"] = "rolled_back" if ok else "rolled_back_unhealthy"
         where, _ = report_and_record(report, summary_path)
         raise Refusal(f"apply failed; result {report['result']}; {where}")
-    report["after"] = {"services": services_active(), "health": service_health()}
+    report["after"] = host_state()
     where, recorded = report_and_record(report, summary_path)
+    problem = state_problem(report["after"])
+    if problem is not None:
+        raise Refusal(f"the upgrade is in place, but {problem}, after it; {where}")
     if not recorded:
         raise Refusal(f"apply finished with result {report['result']}; {where}")
     log("summary written to " + summary_path)
@@ -2132,7 +2153,7 @@ def cmd_rollback(args):
     ok, after = health_after_restore()
     say(json.dumps({"restored": result, "after": after}, indent=2, sort_keys=True))
     if not ok:
-        raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")
+        raise Refusal(f"{state_problem(after)}, after the rollback")
 
 
 # --- go build info ---

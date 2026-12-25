@@ -1092,8 +1092,9 @@ func TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) {
-	const refusal = "remote alpha ES upgrade refused: ES's and AGS's /health do not both answer ready, " +
-		"or ES's contract does not answer 200, after the rollback"
+	refusal := func(after map[string]any) string {
+		return fmt.Sprintf("remote alpha ES upgrade refused: the host's state could not be read in full (%v), after the rollback", after["error"])
+	}
 
 	t.Run("rollback exits 1 when the services cannot be read after a good restore", func(t *testing.T) {
 		h := newUpgradeHost(t, buildESConfigCheck(t))
@@ -1126,8 +1127,8 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 		if !strings.HasPrefix(errText, "services: ") || !strings.Contains(errText, "codec") {
 			t.Fatalf("after error %q does not name the unreadable services and why", errText)
 		}
-		if got := strings.TrimSpace(stderr); got != refusal {
-			t.Fatalf("rollback error line %q, want %q", got, refusal)
+		if got := strings.TrimSpace(stderr); got != refusal(after) {
+			t.Fatalf("rollback error line %q, want %q", got, refusal(after))
 		}
 	})
 
@@ -1201,8 +1202,8 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "healthcheck.env") {
 			t.Fatalf("after error %q does not name the unreadable health answers and healthcheck.env", errText)
 		}
-		if got := strings.TrimSpace(stderr); got != refusal {
-			t.Fatalf("rollback error line %q, want %q", got, refusal)
+		if got := strings.TrimSpace(stderr); got != refusal(after) {
+			t.Fatalf("rollback error line %q, want %q", got, refusal(after))
 		}
 	})
 
@@ -1237,8 +1238,8 @@ func TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState(t *testing.T) 
 		if !strings.HasPrefix(errText, "health: ") || !strings.Contains(errText, "healthcheck.env") {
 			t.Fatalf("after error %q does not name the unreadable health answers and healthcheck.env", errText)
 		}
-		if got := strings.TrimSpace(stderr); got != refusal {
-			t.Fatalf("rollback error line %q, want %q", got, refusal)
+		if got := strings.TrimSpace(stderr); got != refusal(after) {
+			t.Fatalf("rollback error line %q, want %q", got, refusal(after))
 		}
 	})
 }

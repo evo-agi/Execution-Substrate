@@ -287,3 +287,149 @@ os.write(keep, json.dumps(answer).encode())
 		t.Fatalf("summary after a report that could not be printed: %v, want output_lost true", got.LostSummary)
 	}
 }
+
+// TestRemoteAlphaUpgradeESLastLookDecides holds one rule at the three ends
+// that can report a good result: rollback by hand, apply's own rollback, and a
+// good apply. The state that the report shows decides, so a service that is
+// down there, or an answer that isn't good there, is never a good end, also
+// when everything was ready a moment before.
+func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
+	// Each row's actions run at the first question about all services after the
+	// marker is set, which is the one for the report. The state before it is good.
+	const answer = "rm -f \"$FAKE_STATE/services-cut-short\"\n"
+	const notReady = "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200"
+	states := func(word string) string {
+		// ES is the fourth of the nine.
+		return "printf 'active\\nactive\\nactive\\n" + word + "\\nactive\\nactive\\nactive\\nactive\\nactive\\n'; exit 3"
+	}
+	for _, tc := range []struct{ name, actions, problem string }{
+		{"Docker is down", answer + `touch "$FAKE_STATE/inactive-docker"`, "not every service is active (docker)"},
+		{"Vault and the SPIRE agent are down", answer + `touch "$FAKE_STATE/inactive-vault" "$FAKE_STATE/inactive-spire-agent"`,
+			"not every service is active (vault, spire-agent)"},
+		{"ES has ended", answer + `touch "$FAKE_STATE/inactive-es"`, "not every service is active (es)"},
+		{"Nomad has ended", answer + `touch "$FAKE_STATE/inactive-nomad"`, "not every service is active (nomad)"},
+		{"ES has failed", states("failed"), "not every service is active (es)"},
+		{"ES is starting again", states("activating"), "not every service is active (es)"},
+		{"ES is no longer ready", answer + `printf '{"status":"unhealthy","ready":false}' > "$FAKE_STATE/es-health-body"`, notReady},
+		{"AGS is no longer ready", answer + `printf '{"status":"unhealthy","ready":false}' > "$FAKE_STATE/ags-health-body"`, notReady},
+		{"ES's contract answers 503", answer + `echo 503 > "$FAKE_STATE/es-contract-code"`, notReady},
+		{"systemd does not answer", `echo "Failed to connect to bus: Connection refused" >&2; exit 1`,
+			"the host's state could not be read in full (services: systemctl is-active answered for 0 of 9 services: Failed to connect to bus: Connection refused)"},
+		{"systemd answers ten times", "printf 'active\\n%.0s' 1 2 3 4 5 6 7 8 9 10; exit 0",
+			"the host's state could not be read in full (services: systemctl is-active answered for 10 of 9 services: exit code 0 and no message)"},
+	} {
+		check := func(t *testing.T, state map[string]any, stdout, stderr, line string) {
+			t.Helper()
+			if !strings.HasSuffix(strings.TrimSpace(stderr), line) {
+				t.Fatalf("stderr %q, want it to end with %q\nstdout %s", stderr, line, stdout)
+			}
+			if _, unread := state["error"]; unread != strings.HasPrefix(tc.problem, "the host's state could not be read") {
+				t.Fatalf("state %v and problem %q don't agree about what could be read", state, tc.problem)
+			}
+		}
+		t.Run("rollback, "+tc.name, func(t *testing.T) {
+			h := esRulesHost(t)
+			if _, stderr, code := h.apply(); code != 0 {
+				t.Fatalf("apply exited %d: %s", code, stderr)
+			}
+			backupDir, _ := readSummary(t, h)
+			wrapSystemctlForPartialAnswer(t, h, tc.actions+"\nexec \"$0\" \"$@\"")
+			h.mark("services-cut-short", "")
+			stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+			if code != 1 {
+				t.Fatalf("rollback exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+			}
+			check(t, objectValue(t, rollbackJSON(t, stdout)["after"], "rollback after"), stdout, stderr,
+				"remote alpha ES upgrade refused: "+tc.problem+", after the rollback")
+		})
+		t.Run("apply with a whole restore, "+tc.name, func(t *testing.T) {
+			h := esRulesHost(t)
+			wrapSystemctlForPartialAnswer(t, h, tc.actions+"\nexec \"$0\" \"$@\"")
+			h.mark("acl-check-fails", "")
+			wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
+			stdout, stderr, code := h.apply()
+			if code != 1 {
+				t.Fatalf("apply exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+			}
+			backupDir, summary := readSummary(t, h)
+			check(t, objectValue(t, summary["after_rollback"], "after_rollback"), stdout, stderr,
+				"apply failed; result rolled_back_unhealthy; summary "+backupDir+"/summary.json")
+			if summary["result"] != "rolled_back_unhealthy" {
+				t.Fatalf("result %v, want rolled_back_unhealthy", summary["result"])
+			}
+		})
+		t.Run("good apply, "+tc.name, func(t *testing.T) {
+			h := esRulesHost(t)
+			wrapSystemctlForPartialAnswer(t, h, tc.actions+"\nexec \"$0\" \"$@\"")
+			wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
+			stdout, stderr, code := h.apply()
+			if code != 1 {
+				t.Fatalf("apply exited %d, want 1\nstdout %s\nstderr %s", code, stdout, stderr)
+			}
+			backupDir, summary := readSummary(t, h)
+			check(t, objectValue(t, summary["after"], "after"), stdout, stderr,
+				"remote alpha ES upgrade refused: the upgrade is in place, but "+tc.problem+", after it; summary "+backupDir+"/summary.json")
+			if summary["result"] != "applied" || !reflect.DeepEqual(summary["after"], printedReport(t, "apply output", stdout)["after"]) {
+				t.Fatalf("summary %v, want result applied and the state that was printed", summary)
+			}
+		})
+	}
+}
+
+// TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState holds the end of a
+// good apply when the health answers can't even be asked for: a report, a
+// summary and one line, no traceback.
+func TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState(t *testing.T) {
+	h := esRulesHost(t)
+	wrapSystemctlForPartialAnswer(t, h, `rm "$FAKE_STATE/services-cut-short" "$FAKE_HOST_ROOT/etc/execution-substrate/healthcheck.env"; exec "$0" "$@"`)
+	wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
+	stdout, stderr, code := h.apply()
+	if code != 1 || strings.Contains(stderr, "Traceback") ||
+		!strings.Contains(stderr, "the upgrade is in place, but the host's state could not be read in full (health: ") {
+		t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	_, summary := readSummary(t, h)
+	after := objectValue(t, summary["after"], "after")
+	if summary["result"] != "applied" || !reflect.DeepEqual(after["services"], wantHostState("active", "active")["services"]) {
+		t.Fatalf("result %v and state %v, want applied and the services that could be read", summary["result"], after)
+	}
+	if after := objectValue(t, printedReport(t, "apply output", stdout)["after"], "printed after"); !strings.HasPrefix(fmt.Sprint(after["error"]), "health: ") {
+		t.Fatalf("printed state %v does not say what could not be read", after)
+	}
+}
+
+// TestRemoteAlphaUpgradeESRestoreWaitsForNomadsLeader holds that the restore
+// asks Nomad again for its leader instead of failing at the first answer.
+func TestRemoteAlphaUpgradeESRestoreWaitsForNomadsLeader(t *testing.T) {
+	h := esRulesHost(t)
+	if _, stderr, code := h.apply(); code != 0 {
+		t.Fatalf("apply exited %d: %s", code, stderr)
+	}
+	backupDir, _ := readSummary(t, h)
+	if err := os.Rename(filepath.Join(h.bin, "curl"), filepath.Join(h.bin, "curl-original")); err != nil {
+		t.Fatal(err)
+	}
+	body := `#!/usr/bin/env bash
+set -u
+if [[ "${@: -1}" == http://127.0.0.1:4646/v1/status/leader && ! -e "$FAKE_STATE/leader-asked" ]]; then
+  touch "$FAKE_STATE/leader-asked" "$FAKE_STATE/no-leader"
+  "$(dirname "$0")/curl-original" "$@"; code=$?
+  rm "$FAKE_STATE/no-leader"
+  exit "$code"
+fi
+exec "$(dirname "$0")/curl-original" "$@"
+`
+	if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+	if code != 0 {
+		t.Fatalf("rollback exited %d, want 0: Nomad named its leader at the second question\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	if !h.marked("leader-asked") {
+		t.Fatal("nobody asked for the leader, so this row shows nothing")
+	}
+	if want := wantHostState("active", "active"); !reflect.DeepEqual(rollbackJSON(t, stdout)["after"], any(want)) {
+		t.Fatalf("after %v, want %v", rollbackJSON(t, stdout)["after"], want)
+	}
+}

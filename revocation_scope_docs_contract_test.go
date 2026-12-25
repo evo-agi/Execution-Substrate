@@ -226,7 +226,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
             copy, doc = egs_rollback_copy(copy, f"the backup copy of {path}")`)
 	// While AGS is stopped, the AGS upgrade, the key rotation and the ES
 	// upgrade refuse to check or apply, the ES upgrade's rollback starts only
-	// Nomad and ES and then refuses because AGS does not answer, and the User
+	// Nomad and ES and then refuses because AGS is not active, and the User
 	// Identity helper restarts AGS when it changes AGS's files.
 	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
 		`problems.append(f"{SERVICE.label} must run and answer /health as ready before the upgrade")`,
@@ -240,7 +240,8 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	assertContainsAll(t, "ES upgrade rollback without AGS", upgradeES,
 		"        result = restore_host(args.backup_dir, say)\n",
 		"    ok, after = health_after_restore()\n",
-		`raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")`,
+		"    if stopped:\n        return f\"not every service is active ({', '.join(stopped)})\"\n",
+		"    if not ok:\n        raise Refusal(f\"{state_problem(after)}, after the rollback\")\n",
 		"    except Refusal as exc:\n        say(f\"remote alpha ES upgrade refused: {exc}\", sys.stderr)\n        return 1\n")
 	// Every line of the ES upgrade that names systemctl is on this exact list,
 	// so any other start (another unit, a flag before the verb, several units,

@@ -1885,7 +1885,7 @@ m.take_user_identity_lock = lambda: None
 m.load_backup = lambda d: {"files": []}
 m.refuse_split_trust = lambda manifest, d: None
 m.restore_host = lambda d, log: {"restored": [], "absent_at_backup": []}
-m.health_after_restore = lambda: (False, {"services": {}, "health": {}})
+m.health_after_restore = lambda: (False, {"services": {name: "active" for name in m.SERVICES}, "health": {}})
 m.say = lambda *a, **k: messages.append(str(a[0]))
 code = m.main(["--host-root", sys.argv[2], "rollback", "--backup-dir", sys.argv[3]])
 print(json.dumps({"code": code, "messages": messages}))
