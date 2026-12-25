@@ -1689,6 +1689,15 @@ def load_created(backup_dir):
     return created
 
 
+def listed(path):
+    """Whether the folder that would hold path lists its name."""
+    folder, name = os.path.split(path)
+    try:
+        return name in os.listdir(folder)
+    except FileNotFoundError:
+        return False
+
+
 def remove_created(created):
     removed, failed = [], []
     for path in created:
@@ -1696,6 +1705,9 @@ def remove_created(created):
             try:
                 st = os.lstat(host(path))
             except FileNotFoundError:
+                # Gone only if its folder doesn't list it either.
+                if listed(host(path)):
+                    raise Refusal("no such file, although its folder lists it") from None
                 continue
             if stat.S_ISDIR(st.st_mode):
                 shutil.rmtree(host(path))

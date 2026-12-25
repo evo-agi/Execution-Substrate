@@ -700,6 +700,53 @@ print(json.dumps({"answer": answer, "starts": len(starts), "restored_data": rest
 	})
 }
 
+// A created path counts as gone only when it is gone. Every other answer is a
+// failed removal, after which Nomad and ES stay stopped.
+func TestRemoteAlphaUpgradeESRemoveCreatedBelievesOnlyAGonePath(t *testing.T) {
+	got := esRulesProbe[map[string]map[string]any](t, `
+import errno, json, os
+real_lstat, real_listdir = os.lstat, os.listdir
+rows = {
+    "gone": (False, None, None),
+    "hidden from the look": (True, errno.ENOENT, None),
+    "look fails": (True, errno.EIO, None),
+    "look finds nothing, list fails": (True, errno.ENOENT, errno.EIO),
+}
+answer = {}
+for number, (row, (there, look, listing)) in enumerate(rows.items()):
+    m.HOST_ROOT = os.path.abspath(str(number))
+    target = m.host(m.NOMAD_TLS_DIR)
+    folder = os.path.dirname(target)
+    os.makedirs(target if there else folder)
+    def lstat(path, *args, **kwargs):
+        if look is not None and path == target:
+            raise OSError(look, os.strerror(look), path)
+        return real_lstat(path, *args, **kwargs)
+    def listdir(path="."):
+        if listing is not None and path == folder:
+            raise OSError(listing, os.strerror(listing), path)
+        return real_listdir(path)
+    os.lstat, os.listdir = lstat, listdir
+    try:
+        result = m.remove_created([m.NOMAD_TLS_DIR])
+    finally:
+        os.lstat, os.listdir = real_lstat, real_listdir
+    errors = [failed["error"].replace(m.HOST_ROOT, "") for failed in result["failed"]]
+    answer[row] = {"removed": result["removed"], "errors": errors, "there": os.path.exists(target)}
+print(json.dumps(answer))
+`)
+	for row, want := range map[string]string{
+		"gone":                           "map[errors:[] removed:[] there:false]",
+		"hidden from the look":           "map[errors:[no such file, although its folder lists it] removed:[] there:true]",
+		"look fails":                     "map[errors:[[Errno 5] Input/output error: '/etc/nomad.d/tls'] removed:[] there:true]",
+		"look finds nothing, list fails": "map[errors:[[Errno 5] Input/output error: '/etc/nomad.d'] removed:[] there:true]",
+	} {
+		if result := fmt.Sprint(got[row]); result != want {
+			t.Errorf("%s: %s, want %s", row, result, want)
+		}
+	}
+}
+
 func TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback(t *testing.T) {
 	t.Run("a service that does not stop", func(t *testing.T) {
 		h := newUpgradeHost(t, buildESConfigCheck(t))

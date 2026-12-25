@@ -1019,6 +1019,22 @@ print(json.dumps(answer))
 		}
 	})
 
+	t.Run("any error in the question for the leader is reported", func(t *testing.T) {
+		got := esRulesProbe[map[string]any](t, `
+def leader(addr):
+    raise ValueError("not text")
+m.nomad_leader_named = leader
+m.service_health = lambda: {"https://es/health": "ready"}
+m.services_answer = lambda: ({name: "active" for name in m.SERVICES}, None)
+state = m.host_state()
+print(json.dumps({"error": state.get("error"), "problem": m.state_problem(state)}))
+`)
+		want := "the host's state could not be read in full (nomad: not text)"
+		if got["error"] != "nomad: not text" || got["problem"] != want {
+			t.Fatalf("host_state after a leader answer that can't be read: %v, want the problem %q", got, want)
+		}
+	})
+
 	t.Run("a failed wait keeps readable state and its error", func(t *testing.T) {
 		got := esRulesProbe[struct {
 			OK    bool           `json:"ok"`
