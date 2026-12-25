@@ -942,7 +942,7 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               5,
 	"scripts/internal/nomad_acl.sh":                                   1,
-	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             14,
+	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             6,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
 	"scripts/internal/remote_alpha_harden_ags_service.sh":             11,
 	"scripts/internal/remote_alpha_harden_ars_service.sh":             7,

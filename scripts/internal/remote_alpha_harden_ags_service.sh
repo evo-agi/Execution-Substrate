@@ -1099,6 +1099,7 @@ remote_alpha_ags_hardening_main() {
   local runtime_meta_path health_env_meta_path ags_meta_path ars_meta_path egs_meta_path es_meta_path
   local health_result_path health_error_path publish_result_path publish_error_path publish_request_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
   local process_account=""
@@ -1128,7 +1129,8 @@ remote_alpha_ags_hardening_main() {
   remote_alpha_ags_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  printf -v tmpdir_literal '%q' "${tmpdir}"
+  trap "rm -rf -- ${tmpdir_literal}" EXIT
 
   runtime_meta_path="${tmpdir}/runtime.json"
   health_env_meta_path="${tmpdir}/health-env.json"

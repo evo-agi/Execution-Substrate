@@ -329,6 +329,7 @@ PY
 
 remote_alpha_migrate_vault_service_user_main() {
   local tmp_dir=""
+  local tmp_dir_literal=""
   local summary_tmp_path=""
   local python_status=0
   local original_args=("$@")
@@ -360,8 +361,9 @@ remote_alpha_migrate_vault_service_user_main() {
   fi
 
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/remote-alpha-vault-service-user.XXXXXX")"
+  printf -v tmp_dir_literal '%q' "${tmp_dir}"
   summary_tmp_path="${tmp_dir}/summary.json"
-  trap 'rm -rf "'"${tmp_dir}"'"' EXIT
+  trap "rm -rf -- ${tmp_dir_literal}" EXIT
 
   if python3 -I - \
     "${remote_alpha_migrate_vault_service_user_summary_schema_version}" \
