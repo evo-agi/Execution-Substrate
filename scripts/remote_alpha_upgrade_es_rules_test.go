@@ -1467,6 +1467,7 @@ try:
 except m.Refusal as exc:
     manifest_error = str(exc)
 os.makedirs("host/etc/nomad.d")
+open("host/etc/nomad.d/nomad.hcl", "w").close()
 m.HOST_ROOT = os.path.abspath("host")
 answer = m.remove_created([m.NOMAD_TLS_DIR])
 print(json.dumps({"manifest_error": manifest_error, "removed": answer["removed"], "failed": answer["failed"]}))
@@ -3010,6 +3011,7 @@ path = os.path.join(root, "etc/nomad.d/tls")
 os.makedirs(os.path.dirname(path))
 with open(path, "w") as handle:
     handle.write("x")
+open(os.path.join(root, "etc/nomad.d/nomad.hcl"), "w").close()
 m.HOST_ROOT = root
 answer = m.remove_created([m.NOMAD_TLS_DIR])
 print(json.dumps({"removed": answer["removed"], "failed": answer["failed"], "exists": os.path.exists(path)}))

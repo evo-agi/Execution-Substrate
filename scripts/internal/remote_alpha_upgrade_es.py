@@ -1691,8 +1691,9 @@ def load_created(backup_dir):
 
 def remove_created(created):
     """Remove every path apply created. The folder has the last word on each:
-    a path it still lists, or a folder that can't be read, is a failed removal.
-    The folder is there, because the restore has just put nomad.hcl into it."""
+    a path it still lists, or a folder that can't be read or lists nothing, is a
+    failed removal: the folder is there and holds at least nomad.hcl, which the
+    restore has just put back."""
     removed, failed = [], []
     for path in created:
         folder, name = os.path.split(host(path))
@@ -1711,7 +1712,10 @@ def remove_created(created):
                 os.fsync(folder_fd)  # so that a power cut can't bring it back
             finally:
                 os.close(folder_fd)
-            if name in os.listdir(folder):
+            names = os.listdir(folder)
+            if not names:  # a failed read can look like an empty folder
+                raise Refusal("its folder lists nothing, not even nomad.hcl")
+            if name in names:
                 raise Refusal("removed, although its folder still lists it" if st else
                               "no such file, although its folder lists it")
         except Exception as exc:  # noqa: BLE001 - every path is tried and recorded
