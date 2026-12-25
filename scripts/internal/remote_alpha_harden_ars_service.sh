@@ -106,12 +106,36 @@ source, path = sys.argv[1:]
 with open(source, "rb") as file:
     summary = file.read()
 try:
-    with open(path, "xb") as file:
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
         os.fchmod(file.fileno(), 0o644)
         file.write(summary)
 except OSError as exc:
     sys.exit(f"cannot make {path} for the summary of this run: {exc.strerror}; run this tool again with another --summary-path")
 REMOTE_ALPHA_SAVE_SUMMARY_PY
+}
+
+# Lists the links in systemd's folder $1 and in the folders in it, with a NUL
+# after each.
+remote_alpha_unit_links() {
+  find "$1/." -maxdepth 2 -type l -print0
+}
+
+# Takes back what systemctl enable changed in systemd's folder $1: removes each
+# link that is not in the file $2, the list from before it. systemctl disable
+# would also remove links that root had there before.
+remote_alpha_remove_new_unit_links() {
+  local known="" link="" status=0
+
+  # No path in the lists has two slashes in a row, so these end each one here.
+  while IFS= read -r -d '' link; do
+    known="${known}${link}//"
+  done <"$2"
+  remote_alpha_unit_links "$1" >"$2.now" || return 1
+  while IFS= read -r -d '' link; do
+    [[ "${known}" == *"${link}//"* ]] || rm -- "${link}" || status=1
+  done <"$2.now"
+  systemctl daemon-reload || status=1
+  return "${status}"
 }
 
 # Copy of remote_alpha_take_user_identity_lock from
@@ -1093,7 +1117,7 @@ def unit_names(names, searched):
         for entry in entries:
             path = os.path.join(folder, entry)
             if os.path.islink(path):
-                links.add((entry, os.path.basename(os.readlink(path))))
+                links.add((entry, os.path.basename(os.path.normpath(os.readlink(path)))))
     names = list(names)
     instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
     for name in names:
@@ -1135,8 +1159,8 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
             )
         why += f"looks there for what {unit} runs"
         # Behind a link can be a folder that is not root's to take, such as a
-        # home, but not when systemd's own folders are below it.
-        if link and not any(os.path.join(folder, "").startswith(os.path.join(found, "")) for folder in searched):
+        # home, but not when it is above or below one of systemd's own folders.
+        if link and not any(os.path.commonpath((folder, found)) in (folder, found) for folder in searched):
             return (
                 f"{why}, because the link {shell_word(link)} leads there; read what it leads to, then replace the link with a new "
                 "file or folder of root's that has only what you want, and run this tool again"
@@ -1837,6 +1861,24 @@ summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", en
 PY
 }
 
+# Checks what systemd would start after a reload, and reloads it. It looks at the
+# files before that, so that systemd never loads one that is not root's alone,
+# and once more after it, when systemd tells what it has loaded.
+remote_alpha_ars_hardening_check_next_start() {
+  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  if ! remote_alpha_ars_hardening_dropin_gives User Group; then
+    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
+}
+
 remote_alpha_ars_hardening_main() {
   local source_runtime_meta_path runtime_meta_path ags_runtime_meta_path health_env_meta_path
   local ars_meta_path ags_meta_path egs_meta_path es_meta_path
@@ -1849,6 +1891,10 @@ remote_alpha_ars_hardening_main() {
   local passwordless_sudo_for_ds=""
   local process_account=""
   local overall_ok=true
+  local unit_folder=""
+
+  # Nobody else can write to what this makes, whatever the caller's umask.
+  umask g-w,o-w
 
   remote_alpha_ars_hardening_require_pinned_slice_inputs || return 1
   remote_alpha_ars_hardening_defaults
@@ -1956,19 +2002,29 @@ remote_alpha_ars_hardening_main() {
     return 1
   fi
 
-  if ! systemctl daemon-reload; then
-    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  remote_alpha_ars_hardening_check_next_start || return 1
+
+  # systemctl enable does what [Install] in the unit says. That can give the
+  # service another name, and then systemd takes files for that name too, or
+  # another unit that needs it. systemd loads that only once this helper has
+  # looked at the files, and a signal must not end the helper before.
+  trap '' HUP INT TERM
+  unit_folder="$(dirname "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}")"
+  if ! remote_alpha_unit_links "${unit_folder}" >"${tmpdir}/unit-links"; then
+    echo "cannot list the links in ${unit_folder}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
   fi
-  if ! remote_alpha_ars_hardening_dropin_gives User Group; then
-    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+  systemctl enable --no-reload "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
+  if ! remote_alpha_ars_hardening_check_next_start; then
+    if remote_alpha_remove_new_unit_links "${unit_folder}" "${tmpdir}/unit-links"; then
+      echo "that is new since systemctl enable did what [Install] in ${REMOTE_ALPHA_SERVICE_NAME}.service says; what it changed was taken back" >&2
+    else
+      echo "that is new since systemctl enable did what [Install] in ${REMOTE_ALPHA_SERVICE_NAME}.service says, and what it changed cannot be taken back; do what the line above says before ${REMOTE_ALPHA_SERVICE_NAME}.service starts again" >&2
+    fi
     return 1
   fi
-  # systemd knows only now of what changed on disk since its last reload.
-  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
-  remote_alpha_ars_hardening_refuse_bound_units || return 1
-  remote_alpha_ars_hardening_refuse_restarting_units || return 1
-  systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
+  trap - HUP INT TERM
+
   remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 
   remote_alpha_ars_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ars_meta_path}"

@@ -7,8 +7,10 @@ package scripts_test
 // the service's process has.
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -94,7 +96,10 @@ func systemctlWords(paths ...string) string {
 // content at that moment, and ARS's helper also writes down when the state
 // files change hands. It shows the settings that it loaded last, after
 // which SERVICE_DROPIN_TEST_OTHER_FILE comes, and a process that has their
-// account once the helper's probes have run.
+// account once the helper's probes have run. It knows the service's names by
+// the links in the folder for units, which is also its $units. What the shell
+// commands in SERVICE_DROPIN_TEST_ENABLE do comes with enable, and those in
+// SERVICE_DROPIN_TEST_ENABLED set what it shows from then on.
 type serviceDropinHost struct {
 	helper                   serviceDropinHelper
 	bin, folder, dropin, log string
@@ -118,6 +123,21 @@ setting() {
   sed -n "s/^$1=//p" %[3]q | tail -n 1
 }
 loaded() { [ -e %[3]q ]; }
+load() {
+  {
+    echo UMask=0022
+    cat %[1]q
+    echo "$SERVICE_DROPIN_TEST_OTHER_FILE"
+    names=%[4]s.service
+    for unit in "$units"/*.service; do
+      case "$(readlink "$unit")" in %[4]s.service | */%[4]s.service) names="$names ${unit##*/}" ;; esac
+    done
+    echo "Names=$names"
+  } >%[3]q
+}
+units=%[7]s
+[ "$1" != enable ] || : >"$units/enabled"
+[ ! -e "$units/enabled" ] || eval "$SERVICE_DROPIN_TEST_ENABLED"
 `+serviceOtherUnits+`
 case "$*" in
   "show %[4]s.service -p "*)
@@ -133,7 +153,10 @@ case "$*" in
           value=$SERVICE_DROPIN_TEST_DROPINS
           ! loaded || value=$value$SERVICE_DROPIN_TEST_DROPINS_AFTER_RELOAD
           ;;
-        Names) value=%[4]s.service ;;
+        Names)
+          value=%[4]s.service
+          ! loaded || value=$(setting Names)
+          ;;
         FragmentPath) value=${SERVICE_DROPIN_TEST_UNIT_FILE-%[6]s} ;;
         Restart) value=on-failure ;;
         RestartUSec) value=100ms ;;
@@ -155,9 +178,10 @@ case "$*" in
     } >>%[2]q 2>&1
     ;;
 esac
-if [ "$1" = daemon-reload ]; then
-  { echo UMask=0022; cat %[1]q; echo "$SERVICE_DROPIN_TEST_OTHER_FILE"; } >%[3]q
-fi
+case "$1" in
+  daemon-reload) load ;;
+  enable) eval "$SERVICE_DROPIN_TEST_ENABLE" ;;
+esac
 [ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ] && [ "$*" != "$SERVICE_DROPIN_TEST_FAIL" ]
 `, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, unitFile, root))
 	writeExecutable(t, h.bin, "stat", fmt.Sprintf(`#!/bin/sh
@@ -188,7 +212,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_check_next_start | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_unit_links | remote_alpha_remove_new_unit_links | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -240,7 +264,7 @@ func (h *serviceDropinHost) requireLog(t *testing.T, want ...string) {
 // restarted are the calls of a helper that restarts its service.
 func (h *serviceDropinHost) restarted() []string {
 	unit, dropin := h.helper.service+".service", ", -rw-r--r--\n"+h.helper.dropin
-	calls := []string{"daemon-reload" + dropin, "enable " + unit + dropin}
+	calls := []string{"daemon-reload" + dropin, "enable --no-reload " + unit + dropin, "daemon-reload" + dropin}
 	if h.helper.service == "ars" {
 		calls = append(calls, "stop --job-mode=ignore-dependencies "+unit+dropin, "state\n", "reset-failed "+unit+dropin)
 	}
@@ -692,6 +716,308 @@ func TestRemoteAlphaServiceDropinsElsewhereAreRootsAlone(t *testing.T) {
 	}
 }
 
+// serviceEnabledLinks are links in the folder for units that were there before
+// the helper enables the service. systemctl disable would remove the first two.
+var serviceEnabledLinks = map[string]string{
+	"multi-user.target.wants/UNIT":   "../UNIT",
+	"UNIT":                           "own-UNIT",
+	"other.service.old":              "far.service",
+	"far.target.wants/a b\n.service": "/dev/null",
+}
+
+// makeServiceEnabledLinks makes the links in the folder where the helper finds
+// the unit. It returns them as unitLinks does.
+func (h *serviceDropinHost) makeServiceEnabledLinks(t *testing.T) string {
+	t.Helper()
+	root := filepath.Dir(h.folder)
+	unit := h.helper.service + ".service"
+	if err := os.Rename(filepath.Join(root, unit), filepath.Join(root, "own-"+unit)); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range serviceEnabledLinks {
+		path := filepath.Join(root, strings.ReplaceAll(name, "UNIT", unit))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.Symlink(strings.ReplaceAll(target, "UNIT", unit), path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h.unitLinks(t)
+}
+
+// unitLinks lists the links in the folder for units and further down.
+func (h *serviceDropinHost) unitLinks(t *testing.T) string {
+	t.Helper()
+	var links strings.Builder
+	for _, line := range strings.SplitAfter(folderTree(t, filepath.Dir(h.folder)), "\n") {
+		if strings.Contains(line, " Lrwx") {
+			links.WriteString(line)
+		}
+	}
+	return links.String()
+}
+
+// serviceNewNames are commands of a systemctl that gives the unit two names and
+// a place in a target.
+const serviceNewNames = `ln -s "$3" "$units/other.service"
+ln -s ./other.service "$units/third.service"
+mkdir -p "$units/new.target.wants"
+ln -s "../$3" "$units/new.target.wants/$3"
+`
+
+// systemctl enable can give the service another name, and with it more files
+// that systemd takes for it. What the helper checked before counts for those
+// too.
+func TestRemoteAlphaServiceIsCheckedAgainOnceItIsEnabled(t *testing.T) {
+	quote := func(unit string) string { return unit }
+	for _, tc := range []struct {
+		name string
+		// enable is for SERVICE_DROPIN_TEST_ENABLE, after serviceNewNames.
+		// enabled is for SERVICE_DROPIN_TEST_ENABLED, and is what systemd tells
+		// only when it has loaded the new names.
+		enable, enabled string
+		// arsOnly says that only ARS's helper checks this.
+		arsOnly bool
+		// want is what the helper refuses, and empty when all is well.
+		want func(h *serviceDropinHost) string
+	}{
+		{name: "nothing more", enable: "mkdir -m 755 \"$units/other.service.d\"\n"},
+		{
+			name: "a folder of drop-ins that others can write", enable: "mkdir -m 777 \"$units/other.service.d\"\n",
+			want: func(h *serviceDropinHost) string {
+				return serviceDropinRefusal(filepath.Join(filepath.Dir(h.folder), "other.service.d"), true, false)
+			},
+		},
+		{
+			name: "a folder of drop-ins by the name of a name", enable: "mkdir -m 777 \"$units/third.service.d\"\n",
+			want: func(h *serviceDropinHost) string {
+				return serviceDropinRefusal(filepath.Join(filepath.Dir(h.folder), "third.service.d"), true, false)
+			},
+		},
+		{
+			name: "another account", enabled: "SERVICE_DROPIN_TEST_OTHER_FILE=User=root",
+			want: func(h *serviceDropinHost) string {
+				unit := h.helper.service + ".service"
+				return "systemd does not take the account of " + unit + " from " + h.dropin + ", find the file that overrides it with: systemctl cat " + unit + ", then run this tool again"
+			},
+		},
+		{
+			name: "a unit that stops with ARS", enabled: "SERVICE_DROPIN_TEST_BOUND_BY=a-active.service", arsOnly: true,
+			want: func(*serviceDropinHost) string {
+				return serviceBoundRefusal("ars", []string{"a-active.service"}, quote)
+			},
+		},
+		{
+			name: "a unit that would start ARS", enabled: "SERVICE_DROPIN_TEST_NEEDING='a-active.service always 100ms'", arsOnly: true,
+			want: func(*serviceDropinHost) string {
+				return serviceRestartingRefusal("ars", [][2]string{{"a-active.service", "100ms"}}, quote)
+			},
+		},
+	} {
+		for _, helper := range serviceDropinHelpers {
+			if tc.arsOnly && helper.service != "ars" {
+				continue
+			}
+			for _, fails := range []string{"", "enable"} {
+				t.Run(fmt.Sprintf("%s, %s, enable fails %t", tc.name, helper.service, fails != ""), func(t *testing.T) {
+					h := newServiceDropinHost(t, helper)
+					before := h.makeServiceEnabledLinks(t)
+					output, err := h.main(t, "SERVICE_DROPIN_TEST_ENABLE="+serviceNewNames+tc.enable, "SERVICE_DROPIN_TEST_ENABLED="+tc.enabled, "SERVICE_DROPIN_TEST_FAIL="+fails)
+					if tc.want == nil {
+						if (err == nil) != (fails == "") {
+							t.Errorf("the helper ended with %v:\n%s", err, output)
+						}
+						h.requireSystemctl(t, h.restarted()...)
+						if got := h.unitLinks(t); strings.Count(got, "\n") != strings.Count(before, "\n")+3 {
+							t.Errorf("the links are\n%swant three more than\n%s", got, before)
+						}
+						return
+					}
+					h.requireEnableTakenBack(t, before, output, err, tc.want(h), tc.enabled != "")
+				})
+			}
+		}
+	}
+
+	// A signal goes to the helper and to what it runs, as from a terminal.
+	for _, helper := range serviceDropinHelpers {
+		for _, signal := range []string{"HUP", "INT", "TERM"} {
+			t.Run("a signal while the service is enabled, "+signal+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				before := h.makeServiceEnabledLinks(t)
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_ENABLE="+serviceNewNames+"mkdir -m 777 \"$units/other.service.d\"\nsleep 0.2\nkill -"+signal+" $PPID $$")
+				h.requireEnableTakenBack(t, before, output, err, serviceDropinRefusal(filepath.Join(filepath.Dir(h.folder), "other.service.d"), true, false), false)
+			})
+		}
+	}
+}
+
+// serviceUnitLinkSteps are the functions of a helper that list the links and
+// take systemctl enable back.
+func serviceUnitLinkSteps(t *testing.T, service string) string {
+	t.Helper()
+	const start, end = "\nremote_alpha_unit_links() {\n", "\n  return \"${status}\"\n}\n"
+	_, text, found := strings.Cut(mustRead(t, "scripts/internal/remote_alpha_harden_"+service+"_service.sh"), start)
+	text, _, ends := strings.Cut(text, end)
+	if !found || !ends || !strings.Contains(text, "\nremote_alpha_remove_new_unit_links() {\n") {
+		t.Fatalf("the helper of %s does not have the steps", service)
+	}
+	return start + text + end
+}
+
+// Only links are new after systemctl enable, in the folder itself or in a
+// folder in it.
+func TestRemoteAlphaServiceNewUnitLinksAloneAreRemoved(t *testing.T) {
+	root, bin := t.TempDir(), t.TempDir()
+	writeExecutable(t, bin, "systemctl", "#!/bin/sh\necho \"$*\"\n")
+	real := filepath.Join(root, "real")
+	older := []string{"a.service", "a.service.old", "a b.service", "a[b]*.service", "line\nbreak.service", "x.target.wants/a.service", "x.target.wants/b.service.old"}
+	newer := []string{"b.service", "a.servic", "service", "break.service", "ab.service", "new\nline.service", "x.target.wants/b.service", "y.target.wants/a.service", "-x.service"}
+	const deeper = "x.target.wants/deep/new.service"
+	link := func(name string) {
+		path := filepath.Join(real, name)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.Symlink("/dev/null", path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range older {
+		link(name)
+	}
+	// The folder can be a link itself.
+	folder := filepath.Join(root, "units")
+	if err := os.Symlink(real, folder); err != nil {
+		t.Fatal(err)
+	}
+	run := func(command string) string {
+		cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\n"+serviceUnitLinkSteps(t, "ags")+command, "bash", folder, filepath.Join(root, "list"))
+		cmd.Dir = root
+		cmd.Env = envWithPath(bin)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", command, err, output)
+		}
+		return string(output)
+	}
+	run(`remote_alpha_unit_links "$1" >"$2"`)
+	if err := errors.Join(os.MkdirAll(filepath.Join(real, "y.target.wants"), 0o755), os.WriteFile(filepath.Join(real, "new.service"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	link(deeper)
+	before := folderTree(t, root)
+	for _, name := range newer {
+		link(name)
+	}
+	if got := run(`remote_alpha_remove_new_unit_links "$1" "$2"`); got != "daemon-reload\n" {
+		t.Errorf("the step says %q, want one daemon-reload", got)
+	}
+	if err := os.Remove(filepath.Join(root, "list.now")); err != nil {
+		t.Error(err)
+	}
+	if after := folderTree(t, root); after != before {
+		t.Errorf("the step left\n%swant\n%s", after, before)
+	}
+}
+
+func TestRemoteAlphaServiceUnitLinkStepsAreTheSameInEachHelper(t *testing.T) {
+	want := serviceUnitLinkSteps(t, "ags")
+	for _, service := range []string{"ars", "egs"} {
+		if serviceUnitLinkSteps(t, service) != want {
+			t.Errorf("the steps that take systemctl enable back differ between the helpers of %s and ags; they are staged to the host on their own, so change both", service)
+		}
+	}
+}
+
+// requireEnableTakenBack checks that the helper refused what came with enable,
+// that systemd had loaded it before only when loaded says so, and that the links
+// are those from before enable.
+func (h *serviceDropinHost) requireEnableTakenBack(t *testing.T, before, output string, err error, want string, loaded bool) {
+	t.Helper()
+	unit, dropin := h.helper.service+".service", ", -rw-r--r--\n"+h.helper.dropin
+	if want += "; " + unit + " was not restarted\nthat is new since systemctl enable did what [Install] in " + unit + " says; what it changed was taken back\n"; err == nil || output != want {
+		t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
+	}
+	calls := []string{"daemon-reload" + dropin, "enable --no-reload " + unit + dropin, "daemon-reload" + dropin}
+	if loaded {
+		calls = append(calls, "daemon-reload"+dropin)
+	}
+	h.requireSystemctl(t, calls...)
+	if after := h.unitLinks(t); after != before {
+		t.Errorf("the links are\n%swant\n%s", after, before)
+	}
+}
+
+// The helper says so when it cannot take enable back, and starts nothing.
+func TestRemoteAlphaServiceEnableThatIsNotTakenBackIsNamed(t *testing.T) {
+	for _, helper := range serviceDropinHelpers {
+		unit, dropin := helper.service+".service", ", -rw-r--r--\n"+helper.dropin
+		for name, tc := range map[string]struct {
+			// command fails as the shell condition says, and refused is what
+			// the helper refuses then, without it a folder of drop-ins.
+			command, when, refused string
+			// left are the names of enable that stay, and reloads says that
+			// systemd is told of what went.
+			left    []string
+			reloads bool
+		}{
+			"a link stays":                {command: "rm", when: `[ "${2##*/}" = other.service ]`, left: []string{"other.service"}, reloads: true},
+			"systemd does not reload":     {command: "systemctl", when: `[ "$1" = daemon-reload ] && [ -e UNITS/enabled ] && [ ! -L UNITS/other.service ]`},
+			"systemd never reloads again": {command: "systemctl", when: `[ "$1" = daemon-reload ] && [ -e UNITS/enabled ]`, refused: "systemctl: no\nsystemd cannot load " + helper.service + ".service.d/10-account.conf"},
+			"the links are not told":      {command: "find", when: `[ "$3" = 2 ] && [ -e UNITS/enabled ]`, left: []string{"other.service", "third.service", "new.target.wants/" + unit}},
+		} {
+			t.Run(name+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				before := h.makeServiceEnabledLinks(t)
+				root := filepath.Dir(h.folder)
+				real := filepath.Join(h.bin, "systemctl")
+				if tc.command == "systemctl" {
+					real = filepath.Join(root, "systemctl-stand-in")
+					if err := os.Rename(filepath.Join(h.bin, "systemctl"), real); err != nil {
+						t.Fatal(err)
+					}
+				} else if found, err := exec.LookPath(tc.command); err != nil {
+					t.Fatal(err)
+				} else {
+					real = found
+				}
+				writeExecutable(t, h.bin, tc.command, fmt.Sprintf("#!/bin/sh\nif %s; then\n  echo '%s: no' >&2\n  exit 1\nfi\nexec %q \"$@\"\n", strings.ReplaceAll(tc.when, "UNITS", root), tc.command, real))
+
+				enable, refused := serviceNewNames, strings.Replace(tc.refused, "load ", "load "+root+"/", 1)
+				if refused == "" {
+					enable += "mkdir -m 777 \"$units/other.service.d\"\n"
+					refused = serviceDropinRefusal(filepath.Join(root, "other.service.d"), true, false)
+				}
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_ENABLE="+enable)
+				want := refused + "; " + unit + " was not restarted\n" + tc.command + ": no\n" +
+					"that is new since systemctl enable did what [Install] in " + unit + " says, and what it changed cannot be taken back; do what the line above says before " + unit + " starts again\n"
+				if err == nil || output != want {
+					t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
+				}
+				calls := []string{"daemon-reload" + dropin, "enable --no-reload " + unit + dropin}
+				if tc.reloads {
+					calls = append(calls, "daemon-reload"+dropin)
+				}
+				h.requireSystemctl(t, calls...)
+				for _, name := range tc.left {
+					if err := os.Remove(filepath.Join(root, name)); err != nil {
+						t.Errorf("the helper removed what it cannot see or remove: %v", err)
+					}
+				}
+				if after := h.unitLinks(t); after != before {
+					t.Errorf("the links are, without %q,\n%swant\n%s", tc.left, after, before)
+				}
+			})
+		}
+		// Then it could not take enable back.
+		t.Run("the links before enable are not told, "+helper.service, func(t *testing.T) {
+			h := newServiceDropinHost(t, helper)
+			writeExecutable(t, h.bin, "find", "#!/bin/sh\necho 'find: no' >&2\nexit 1\n")
+			output, err := h.main(t)
+			if want := "find: no\ncannot list the links in " + filepath.Dir(h.folder) + "; " + unit + " was not restarted\n"; err == nil || output != want {
+				t.Errorf("the helper ended with %v and said %q; want a failure that says %q", err, output, want)
+			}
+			h.requireSystemctl(t, "daemon-reload"+dropin)
+		})
+	}
+}
+
 // folderTree lists what is under the folder, with each file's mode, size and
 // target, except the helper's empty output.
 func folderTree(t *testing.T, folder string) string {
@@ -900,14 +1226,16 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 			}
 			h.requireSystemctl(t, h.restarted()...)
 		})
-		t.Run("a signal after ARS is started, "+signal, func(t *testing.T) {
-			h := newServiceDropinHost(t, helper)
-			output, err := h.main(t, "SERVICE_DROPIN_TEST_PROBE_SIGNAL="+signal)
-			if err == nil || strings.Contains(output, " hardening finished ") {
-				t.Errorf("the helper went on after the signal: %v\n%s", err, output)
-			}
-			h.requireSystemctl(t, h.restarted()...)
-		})
+		for _, helper := range serviceDropinHelpers {
+			t.Run("a signal after the service is started, "+signal+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_PROBE_SIGNAL="+signal)
+				if err == nil || strings.Contains(output, " hardening finished ") {
+					t.Errorf("the helper went on after the signal: %v\n%s", err, output)
+				}
+				h.requireSystemctl(t, h.restarted()...)
+			})
+		}
 	}
 }
 
@@ -1009,7 +1337,9 @@ func TestRemoteAlphaServiceDropinFolderIsClosedToOthers(t *testing.T) {
 					if output, err := h.main(t, "SERVICE_DROPIN_TEST_UMASK="+umask); err != nil {
 						t.Fatalf("the helper failed: %v\n%s", err, output)
 					}
-					for path, want := range map[string]os.FileMode{h.folder: os.ModeDir | 0o755, h.dropin: 0o644} {
+					// A step of the tool made this one with the umask that it has.
+					other := map[string]os.FileMode{"000": 0o644, "022": 0o644, "077": 0o600}[umask]
+					for path, want := range map[string]os.FileMode{h.folder: os.ModeDir | 0o755, h.dropin: 0o644, filepath.Join(filepath.Dir(h.folder), "first-change"): other} {
 						if info, err := os.Lstat(path); err != nil || info.Mode() != want {
 							t.Errorf("%s: %v, %v; want mode %v", path, info, err, want)
 						}

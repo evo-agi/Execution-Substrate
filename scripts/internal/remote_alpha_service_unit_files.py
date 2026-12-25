@@ -80,7 +80,7 @@ def unit_names(names, searched):
         for entry in entries:
             path = os.path.join(folder, entry)
             if os.path.islink(path):
-                links.add((entry, os.path.basename(os.readlink(path))))
+                links.add((entry, os.path.basename(os.path.normpath(os.readlink(path)))))
     names = list(names)
     instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
     for name in names:
@@ -122,8 +122,8 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
             )
         why += f"looks there for what {unit} runs"
         # Behind a link can be a folder that is not root's to take, such as a
-        # home, but not when systemd's own folders are below it.
-        if link and not any(os.path.join(folder, "").startswith(os.path.join(found, "")) for folder in searched):
+        # home, but not when it is above or below one of systemd's own folders.
+        if link and not any(os.path.commonpath((folder, found)) in (folder, found) for folder in searched):
             return (
                 f"{why}, because the link {shell_word(link)} leads there; read what it leads to, then replace the link with a new "
                 "file or folder of root's that has only what you want, and run this tool again"

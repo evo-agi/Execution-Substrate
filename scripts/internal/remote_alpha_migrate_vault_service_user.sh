@@ -116,7 +116,7 @@ source, path = sys.argv[1:]
 with open(source, "rb") as file:
     summary = file.read()
 try:
-    with open(path, "xb") as file:
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
         os.fchmod(file.fileno(), 0o644)
         file.write(summary)
 except OSError as exc:
@@ -387,6 +387,8 @@ remote_alpha_migrate_vault_service_user_main() {
   local python_status=0
   local original_args=("$@")
 
+  # Nobody else can write to what this makes, whatever the caller's umask.
+  umask g-w,o-w
   remote_alpha_migrate_vault_service_user_defaults
   remote_alpha_migrate_vault_service_user_parse_args "$@" || return $?
   if [[ "${REMOTE_ALPHA_MIGRATE_VAULT_SERVICE_USER_SHOW_HELP}" == "true" ]]; then
@@ -1914,7 +1916,7 @@ def unit_names(names, searched):
         for entry in entries:
             path = os.path.join(folder, entry)
             if os.path.islink(path):
-                links.add((entry, os.path.basename(os.readlink(path))))
+                links.add((entry, os.path.basename(os.path.normpath(os.readlink(path)))))
     names = list(names)
     instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
     for name in names:
@@ -1956,8 +1958,8 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it):
             )
         why += f"looks there for what {unit} runs"
         # Behind a link can be a folder that is not root's to take, such as a
-        # home, but not when systemd's own folders are below it.
-        if link and not any(os.path.join(folder, "").startswith(os.path.join(found, "")) for folder in searched):
+        # home, but not when it is above or below one of systemd's own folders.
+        if link and not any(os.path.commonpath((folder, found)) in (folder, found) for folder in searched):
             return (
                 f"{why}, because the link {shell_word(link)} leads there; read what it leads to, then replace the link with a new "
                 "file or folder of root's that has only what you want, and run this tool again"

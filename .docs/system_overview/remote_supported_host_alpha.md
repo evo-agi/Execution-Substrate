@@ -5728,11 +5728,22 @@ tools look at:
 They look before they change anything of the service, and once more after
 systemd has loaded the new drop-in. When one of these belongs to another
 account than root, or can be written by others than root, the tool names it and
-stops; the plan of the Vault migration has it as the blocker `unit_files`. The
-tools follow a link of root's to where it leads, through every folder on the
-way. Only a folder of drop-ins and the entries in it may not be links. A sticky
+stops; the plan of the Vault migration has it as the blocker `unit_files`. They
+do not look at what else systemd reads: the files of other units, also of those
+that it starts with the service, and its own settings and generators. The tools
+follow a link of root's to where it leads, through every folder on the way.
+Only a folder of drop-ins and the entries in it may not be links. A sticky
 folder that everyone can write passes when it is only above the others, because
 nobody else can replace what root has there.
+
+The three helpers then enable the service, which the Vault migration does not.
+That does what `[Install]` in the unit file says: it can give the service
+another name (`Alias=`), for which systemd takes files too, or another unit
+that needs it (`RequiredBy=`). So before the restart a helper checks once more
+all that it checked after systemd had loaded the drop-in, and the files also
+before systemd loads them. When something is wrong now, it removes the links
+that `systemctl enable` made, says so, and stops: the service is then enabled,
+or not, as it was before.
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,
@@ -5744,18 +5755,19 @@ one that names the Vault user, the migration knows a Vault that ran as that
 user before. The folder of the tool's own drop-in gets mode `0755`, whether it
 is new or not and whatever the caller's umask is.
 
-The helpers do not set a umask of their own: the summary folder that they
-create must stay readable for the accounts that read it. Each of the four
-removes the summary of an earlier run when it starts, so a run that stops early
-leaves none that says it passed. It knows such a summary by its
-`schema_version`. When `--summary-path` names any other file, such as a config,
-that file stays, and the tool stops before it changes anything. Give another
-path then, or move that file away. At its end each tool saves its summary only
-where nothing is. A file that the run itself has made there, such as the
-drop-in, stays, and the tool fails and says that it has no summary: run it
-again with another path. An apply of the Vault migration needs two different
-files for `--summary-path` and `--preflight-path`, because it writes its plan
-before its summary.
+A wide umask of the caller's does not let a group or others write to what these
+four tools make. They leave the right to read to the caller's umask, because
+the summary folder that they create must stay readable for the accounts that
+read it. Each of the four removes the summary of an earlier run when it starts,
+so a run that stops early leaves none that says it passed. It knows such a
+summary by its `schema_version`. When `--summary-path` names any other file,
+such as a config, that file stays, and the tool stops before it changes
+anything. Give another path then, or move that file away. At its end each tool
+saves its summary only where nothing is. A file that the run itself has made
+there, such as the drop-in, stays, and the tool fails and says that it has no
+summary: run it again with another path. An apply of the Vault migration needs
+two different files for `--summary-path` and `--preflight-path`, because it
+writes its plan before its summary.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it

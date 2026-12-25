@@ -208,6 +208,64 @@ func TestRemoteAlphaSummaryIsSavedOnlyWhereNothingIs(t *testing.T) {
 	}
 }
 
+// Whoever opens the file while others can write it can change the summary later.
+func TestRemoteAlphaSummaryIsRootsAloneUntilItIsWhole(t *testing.T) {
+	root, bin := t.TempDir(), t.TempDir()
+	source, path := filepath.Join(root, "source.json"), filepath.Join(root, "summary.json")
+	if err := os.WriteFile(source, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	serviceFilePython(t, bin, `import os, stat, sys
+def fchmod(fd, mode, real=os.fchmod):
+    print(f"{stat.S_IMODE(os.fstat(fd).st_mode):04o} {mode:04o}")
+    real(fd, mode)
+os.fchmod = fchmod
+sys.argv = sys.argv[1:]
+exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
+`)
+	cmd := exec.Command("/bin/bash", "-c", "set -euo pipefail\numask 000\n"+summaryStep(t, "scripts/internal/remote_alpha_harden_ags_service.sh", "remote_alpha_save_summary")+`remote_alpha_save_summary "$@"`, "bash", source, path)
+	cmd.Dir = root
+	cmd.Env = envWithPath(bin)
+	if output, err := cmd.CombinedOutput(); err != nil || string(output) != "0600 0644\n" {
+		t.Errorf("the step ended with %v and gave the summary the modes %q, want 0600 and then 0644", err, output)
+	}
+}
+
+// The plan says what an apply may do, and the backup is what root puts back.
+func TestRemoteAlphaVaultMigrationMakesNothingThatOthersCanWrite(t *testing.T) {
+	f := newVaultMigrationFixture(t)
+	f.mustBeReady(t)
+	root := t.TempDir()
+	plan, summary, backups := filepath.Join(root, "plan", "plan.json"), filepath.Join(root, "summary", "summary.json"), filepath.Join(root, "backups")
+	output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(f.fakeBin, "REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+f.mutations), fmt.Sprintf(
+		"umask 000\nremote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
+		summary, plan, backups, f.ESConfigPath, f.HealthEnvPath))
+	if err != nil {
+		t.Fatalf("the migration failed: %v\n%s", err, output)
+	}
+	made := 0
+	for _, folder := range []string{root, f.ServiceDropInDir} {
+		if err := filepath.Walk(folder, func(path string, info os.FileInfo, err error) error {
+			if err == nil && path != root {
+				if made++; info.Mode().Perm()&0o022 != 0 {
+					t.Errorf("others can write to %s, which has mode %v", path, info.Mode())
+				}
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{plan, summary, backups} {
+		if _, err := os.Stat(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if made < 8 {
+		t.Errorf("the migration made %d files and folders, which is too few for this test", made)
+	}
+}
+
 // The drop-in is not there when a first run starts.
 func TestRemoteAlphaSummaryPathOfTheDropinFailsAndKeepsIt(t *testing.T) {
 	for _, helper := range serviceDropinHelpers {
