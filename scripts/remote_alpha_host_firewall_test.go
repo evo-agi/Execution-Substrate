@@ -1541,6 +1541,7 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 		"when both tables are loaded, the installed rules are not empty\n              and unchanged, and both host checks pass",
 		"records of an earlier --apply in\n              RUN_DIR",
 		"(/var/lib/es-host-firewall\n  by default",
+		"and a transient es-host-firewall-rollback\n  service, which is the rollback timer.",
 		"Not egress lanes",
 	)
 	if _, stderr, code := runHostFirewall(t, hostFirewallBaseEnv(t, ""), "--apply", "--confirm"); code != 2 || !strings.Contains(stderr, "at most one mode") {
