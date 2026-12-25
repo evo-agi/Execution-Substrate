@@ -705,7 +705,9 @@ turns into `operator/local`.
 - `verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes
 - those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
-- if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`
+- if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`.
+  A config with a submit setting that is present but blank (only white space)
+  is refused, not treated as prepare-only.
 - `execution.retained_result_auth.store_id`, `execution.retained_result_auth.key_id`, `execution.retained_result_auth.key_file` and `execution.runtime_identity_tmpfs_size` are submit-only: setting them alone does not configure submit, and ES refuses to start when submit is not configured and any of them is set, naming that field and saying to configure submit or remove it
 - the caller allowlist is deployment-configured rather than hard-coded in ES; section "Callers the repository's configs allow" above lists the callers each repo-owned config, script and runbook puts in it
 - the first repo-owned non-operator caller activation path uses `service/control-plane`; prefer a narrow allowlist such as `["operator/local", "service/control-plane"]` over a broad `service/` prefix
@@ -1186,14 +1188,17 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   generates its secret, writes it root-only (0600) to
   `/etc/execution-substrate/nomad-acl/management-token` before the bootstrap
   call, and reuses it on later runs. It bootstraps only once Nomad names a
-  leader. If a bootstrap never took effect (no leader yet, a lost
-  response), a rerun of either script offers the saved secret again; Nomad
-  accepts it only while its ACLs are not bootstrapped. Only that script and
-  `scripts/nomad_acl_setup.sh` (as root) read it. It is never given to ES or
-  to an operator check. If Nomad is already bootstrapped and the file is
-  lost or holds another token, both scripts refuse and leave an existing
-  file as it is; recovery is Nomad's ACL bootstrap reset procedure, done by
-  hand.
+  leader, and only once a `/v1/status/leader` request succeeds and names a
+  leader. Before bootstrapping it checks the saved token with
+  `/v1/acl/token/self`; if that request gets no answer, it stops, keeps the
+  token file for a rerun and sends no bootstrap request. If a bootstrap never
+  took effect (no leader yet, a lost response), a rerun of either script
+  offers the saved secret again; Nomad accepts it only while its ACLs are not
+  bootstrapped. Only that script and `scripts/nomad_acl_setup.sh` (as root)
+  read it. It is never given to ES or to an operator check. If Nomad is
+  already bootstrapped and the file is lost or holds another token, both
+  scripts refuse and leave an existing file as it is; recovery is Nomad's ACL
+  bootstrap reset procedure, done by hand.
 - **Port holder guard (second guard)**: while Nomad is down, any local
   account can listen on its port. HTTPS stops such a holder from passing
   for Nomad: it has no certificate from Nomad's CA and cannot read Nomad's

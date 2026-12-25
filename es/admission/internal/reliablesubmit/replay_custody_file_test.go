@@ -20,7 +20,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/cryptotest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -2059,6 +2061,11 @@ func TestReplayCustodyReplacedRootObjectChainRefused(t *testing.T) {
 			}
 			replayRequireOK(t, os.Rename(path, path+"-detached"))
 			replayRequireOK(t, os.Mkdir(path, 0o700))
+			inner := "objects"
+			if target == "objects" {
+				inner = "v1"
+			}
+			replayRequireOK(t, os.Rename(filepath.Join(path+"-detached", inner), filepath.Join(path, inner)))
 			_, err = custody.ReserveSealUse(ctx, frozen)
 			replayRequireErr(t, err, errClaimStoreUnavailable)
 			_, err = custody.LoadSyntheticClaim(ctx, record.claim)
@@ -2092,13 +2099,36 @@ func TestReplayCustodyCheckPublishedRefRules(t *testing.T) {
 	t.Run("altered_bytes", func(t *testing.T) {
 		custody, record, keys, _, d, root := setup(t)
 		object := filepath.Join(root, filepath.FromSlash(d.ref))
+		original, err := os.ReadFile(object)
+		replayRequireOK(t, err)
+		changed := append([]byte(nil), original...)
+		changed[len(changed)-1] ^= 0x80
 		file, err := os.OpenFile(object, os.O_RDWR, 0)
 		replayRequireOK(t, err)
-		_, err = file.WriteAt([]byte{'X'}, 0)
+		_, err = file.WriteAt(changed[len(changed)-1:], int64(len(changed)-1))
 		replayRequireOK(t, err)
 		replayRequireOK(t, file.Close())
 		_, err = custody.checkPublishedRef(context.Background(), record.claim, record.plan, keys, d)
 		replayRequireErr(t, err, errReplayFormat)
+	})
+	t.Run("canceled_context", func(t *testing.T) {
+		custody, record, keys, _, d, _ := setup(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		plain, err := custody.checkPublishedRef(ctx, record.claim, record.plan, keys, d)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if plain != nil {
+			t.Fatal("canceled check returned plaintext")
+		}
+	})
+	t.Run("bad_descriptor_scope", func(t *testing.T) {
+		custody, record, keys, _, d, _ := setup(t)
+		d.scope = 2
+		plain, err := custody.checkPublishedRef(context.Background(), record.claim, record.plan, keys, d)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if plain != nil {
+			t.Fatal("invalid descriptor returned plaintext")
+		}
 	})
 }
 
@@ -2108,6 +2138,7 @@ func TestReplayCustodyCheckParentsRules(t *testing.T) {
 	custody, _, _, _, _ := a1ReadCustodyFixture(t)
 	replayRequireOK(t, custody.checkParents())
 	other := t.TempDir()
+	replayRequireOK(t, os.Chmod(other, 0o700))
 	otherFD, err := unix.Open(other, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	replayRequireOK(t, err)
 	defer unix.Close(otherFD)
@@ -2126,7 +2157,7 @@ func TestReplayCustodyCheckParentsRules(t *testing.T) {
 		})
 	}
 }
-func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
+func TestReplayCustodyDBRules(t *testing.T) {
 	dbCases := []struct {
 		name    string
 		prepare func(dir, path string)
@@ -2155,7 +2186,10 @@ func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
 			replayRequireOK(t, os.WriteFile(p, nil, 0o600))
 			replayRequireOK(t, os.Link(p, p+"-link"))
 		}, errClaimStoreUnavailable},
-		{"db_directory", func(_, p string) { replayRequireOK(t, os.Mkdir(p, 0o700)) }, errClaimStoreUnavailable}, {"db_journal", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-journal", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
+		{"db_directory", func(_, p string) { replayRequireOK(t, os.Mkdir(p, 0o600)) }, errClaimStoreUnavailable},
+		{"db_journal", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-journal", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
+		{"db_shm", func(_, p string) { replayRequireOK(t, os.WriteFile(p+"-shm", []byte("x"), 0o640)) }, errClaimStoreUnavailable},
+		{"db_fifo", func(_, p string) { replayRequireOK(t, unix.Mkfifo(p, 0o600)) }, errClaimStoreUnavailable},
 	}
 	for _, tc := range dbCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2166,10 +2200,32 @@ func TestReplayCustodyQualificationAndDBRules(t *testing.T) {
 			if tc.wantErr == nil {
 				replayRequireOK(t, err)
 			} else {
+				t.Logf("%s refusal: %v", tc.name, err)
 				replayRequireErr(t, err, tc.wantErr)
 			}
 		})
 	}
+	t.Run("db_gid", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "reliable-submit.sqlite3")
+		replayRequireOK(t, os.WriteFile(path, nil, 0o600))
+		alt := -1
+		if os.Geteuid() == 0 {
+			alt = os.Getgid() + 1
+		} else if groups, err := os.Getgroups(); err == nil {
+			for _, gid := range groups {
+				if gid != os.Getgid() {
+					alt = gid
+					break
+				}
+			}
+		}
+		if alt < 0 {
+			t.Skip("no alternate group available")
+		}
+		replayRequireOK(t, os.Lchown(path, -1, alt))
+		replayRequireErr(t, checkReplayDBFiles(path), errClaimStoreUnavailable)
+	})
 }
 
 func TestReplayCustodyReadFDRules(t *testing.T) {
@@ -2284,6 +2340,33 @@ func TestReplayCustodyAllocateObjectRules(t *testing.T) {
 		if err != nil || info.Size() != 0 {
 			t.Fatalf("canceled allocation object: %v", err)
 		}
+	})
+	t.Run("replaced_after_qualification", func(t *testing.T) {
+		custody, root := newCustody(t)
+		dir := filepath.Join(root, "objects", "v1")
+		target := filepath.Join(dir, name)
+		created := -1
+		custody.allocatorAfterCreate = func(fd int) { created = fd }
+		custody.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
+			rollback: func(context.Context, *sql.Conn) error {
+				if created < 0 {
+					t.Fatal("allocation hook was not called")
+				}
+				replacement := filepath.Join(dir, "replacement")
+				fd, err := unix.Open(replacement, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+				replayRequireOK(t, err)
+				replayRequireOK(t, unix.Fchmod(fd, 0o600))
+				replayRequireOK(t, unix.Dup2(fd, created))
+				replayRequireOK(t, unix.Close(fd))
+				replayRequireOK(t, os.Rename(replacement, target))
+				return nil
+			},
+		}
+		_, _, err := custody.allocateReplayObject(ctx, name, false)
+		custody.allocatorAfterCreate = nil
+		custody.sqliteStore().allocatorTest = nil
+		t.Logf("replaced allocation refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
 	})
 }
 
@@ -2475,4 +2558,454 @@ func TestReplayCustodyVerifyPayloadAndLengthRules(t *testing.T) {
 	pl := uint32(replayPayloadLimit + 1)
 	build(pl, pl+28, int(pl+28))
 	build(0, 28, 28)
+}
+
+func TestReplayCustodyAllocatorHookRules(t *testing.T) {
+	ctx := context.Background()
+	newCustody := func(t *testing.T) (*PrivateReplayCustody, string) {
+		t.Helper()
+		root := fixtureReplayRoot(t)
+		custody, err := OpenPrivateReplayCustody(ctx, root)
+		replayRequireOK(t, err)
+		t.Cleanup(func() { _ = custody.Close() })
+		return custody, root
+	}
+	objectCount := func(t *testing.T, root string) int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(root, "objects", "v1"))
+		replayRequireOK(t, err)
+		return len(entries)
+	}
+	name := strings.Repeat("b", 64)
+	t.Run("guard_failures", func(t *testing.T) {
+		t.Run("invalid_name", func(t *testing.T) {
+			custody, root := newCustody(t)
+			_, _, err := custody.allocateReplayObject(ctx, "bad", false)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			if objectCount(t, root) != 0 {
+				t.Fatal("invalid name created object")
+			}
+		})
+		t.Run("canceled_context", func(t *testing.T) {
+			custody, root := newCustody(t)
+			requestCtx, cancel := context.WithCancel(ctx)
+			cancel()
+			_, _, err := custody.allocateReplayObject(requestCtx, name, false)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			if objectCount(t, root) != 0 {
+				t.Fatal("canceled allocate created object")
+			}
+		})
+		t.Run("closed_store", func(t *testing.T) {
+			custody, root := newCustody(t)
+			replayRequireOK(t, custody.sqliteStore().db.Close())
+			_, _, err := custody.allocateReplayObject(ctx, name, false)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			if objectCount(t, root) != 0 {
+				t.Fatal("closed store created object")
+			}
+		})
+		t.Run("closed_custody", func(t *testing.T) {
+			custody, root := newCustody(t)
+			replayRequireOK(t, custody.Close())
+			_, _, err := custody.allocateReplayObject(ctx, name, false)
+			replayRequireErr(t, err, errClaimStoreUnavailable)
+			if objectCount(t, root) != 0 {
+				t.Fatal("closed custody created object")
+			}
+		})
+	})
+	t.Run("begin_failure", func(t *testing.T) {
+		custody, root := newCustody(t)
+		released := 0
+		custody.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
+			begin:            func(context.Context, *sql.Conn) error { return errors.New("begin failure") },
+			beforePoolReturn: func() { released++ },
+		}
+		_, _, err := custody.allocateReplayObject(ctx, name, false)
+		custody.sqliteStore().allocatorTest = nil
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if released != 1 {
+			t.Fatalf("released=%d", released)
+		}
+		if objectCount(t, root) != 0 {
+			t.Fatal("begin failure created object")
+		}
+	})
+	t.Run("rollback_failure", func(t *testing.T) {
+		custody, root := newCustody(t)
+		created := -1
+		custody.allocatorAfterCreate = func(fd int) { created = fd }
+		custody.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
+			rollback: func(context.Context, *sql.Conn) error { return errors.New("rollback failure") },
+		}
+		_, _, err := custody.allocateReplayObject(ctx, name, false)
+		custody.allocatorAfterCreate = nil
+		custody.sqliteStore().allocatorTest = nil
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		info, err := os.Lstat(filepath.Join(root, "objects", "v1", name))
+		if err != nil || info.Size() != 0 {
+			t.Fatalf("rollback object: size=%d err=%v", info.Size(), err)
+		}
+		if created < 0 {
+			t.Fatal("allocation hook was not called")
+		}
+		if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("rollback descriptor not closed: %v", err)
+		}
+	})
+	t.Run("after_create_write", func(t *testing.T) {
+		custody, root := newCustody(t)
+		created := -1
+		custody.allocatorAfterCreate = func(fd int) { created = fd; _, _ = unix.Write(fd, []byte("x")) }
+		_, _, err := custody.allocateReplayObject(ctx, name, false)
+		custody.allocatorAfterCreate = nil
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		info, err := os.Lstat(filepath.Join(root, "objects", "v1", name))
+		if err != nil || info.Size() != 1 {
+			t.Fatalf("written object: size=%d err=%v", info.Size(), err)
+		}
+		if created < 0 {
+			t.Fatal("allocation hook was not called")
+		}
+		if err := unix.Fstat(created, new(unix.Stat_t)); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("written descriptor not closed: %v", err)
+		}
+	})
+}
+
+func TestReplayCustodyPublishAndClaimRefusalRules(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	t.Run("allocation_failure_not_stored", func(t *testing.T) {
+		custody, record, keys, frozen, root := a1ReadCustodyFixture(t)
+		grant, err := custody.ReserveSealUse(ctx, frozen)
+		replayRequireOK(t, err)
+		custody.sqliteStore().allocatorTest = &replayAllocatorTestHooks{
+			begin: func(context.Context, *sql.Conn) error { return errors.New("begin failure") },
+		}
+		pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+		custody.sqliteStore().allocatorTest = nil
+		if !errors.Is(err, errClaimStoreUnavailable) || pub.descriptor.valid() {
+			t.Fatalf("failure publication valid=%t error=%v", pub.descriptor.valid(), err)
+		}
+		if !grant.permit.used {
+			t.Fatal("failed publish did not burn permit")
+		}
+		entries, err := os.ReadDir(filepath.Join(root, "objects", "v1"))
+		replayRequireOK(t, err)
+		if len(entries) != 0 {
+			t.Fatalf("failed allocation left %d objects", len(entries))
+		}
+		fresh, err := OpenPrivateReplayCustody(ctx, root)
+		replayRequireOK(t, err)
+		defer fresh.Close()
+		lookup, err := fresh.LoadSyntheticClaim(ctx, record.claim)
+		replayRequireOK(t, err)
+		if lookup.Found() {
+			t.Fatal("failed publish stored a claim")
+		}
+		called := false
+		err = fresh.WithAuthenticatedClaim(ctx, record.claim, keys, func(AuthenticatedClaimMeta, []byte) error { called = true; return nil })
+		replayRequireErr(t, err, errClaimStoreNotFound)
+		if called {
+			t.Fatal("failed publish accepted callback")
+		}
+	})
+	t.Run("synthetic_ignores_inert_names", func(t *testing.T) {
+		custody, _, _, frozen, root := a1ReadCustodyFixture(t)
+		replayRequireOK(t, os.WriteFile(filepath.Join(root, "objects", "v1", "inert"), nil, 0o600))
+		grant, err := custody.ReserveSealUse(ctx, frozen)
+		replayRequireOK(t, err)
+		pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+		replayRequireOK(t, err)
+		if !pub.descriptor.valid() {
+			t.Fatal("synthetic publish did not succeed")
+		}
+	})
+	t.Run("progress_invalid_frozen_refused", func(t *testing.T) {
+		progressCtx, stop := context.WithCancel(context.Background())
+		defer stop()
+		f := progressFixture(t)
+		lookup, err := f.custody.LookupProgressOriginal(progressCtx, f.base.claim)
+		replayRequireOK(t, err)
+		input, err := NewProgressOriginalInput(f.payload)
+		replayRequireOK(t, err)
+		frozen, err := f.custody.FreezeProgressOriginal(progressCtx, lookup, FixturePendingBeforeAssignment, f.base.plan, f.keys, input)
+		replayRequireOK(t, err)
+		permit, err := f.custody.ReserveProgressSealUse(progressCtx, frozen)
+		replayRequireOK(t, err)
+		bad := frozen
+		bad.frozen.keys.valid = false
+		_, err = f.custody.PublishProgressOriginal(progressCtx, bad, permit)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if !permit.permit.permit.used {
+			t.Fatal("invalid progress publish did not burn permit")
+		}
+		entries, err := os.ReadDir(filepath.Join(f.root, "objects", "v1"))
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("invalid publish left %d objects: %v", len(entries), err)
+		}
+	})
+	t.Run("establish_bad_object_not_stored", func(t *testing.T) {
+		custody, record, _, frozen, root := a1ReadCustodyFixture(t)
+		grant, err := custody.ReserveSealUse(ctx, frozen)
+		replayRequireOK(t, err)
+		pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+		replayRequireOK(t, err)
+		replayRequireOK(t, os.Remove(filepath.Join(root, filepath.FromSlash(pub.descriptor.ref))))
+		_, created, err := custody.EstablishSyntheticClaim(ctx, frozen, pub)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if created {
+			t.Fatal("establish with missing object stored claim")
+		}
+		lookup, err := custody.LoadSyntheticClaim(ctx, record.claim)
+		replayRequireOK(t, err)
+		if lookup.Found() {
+			t.Fatal("establish with missing object left claim")
+		}
+	})
+	t.Run("authenticated_claim_wrong_keys", func(t *testing.T) {
+		custody, record, keys, frozen, _ := a1ReadCustodyFixture(t)
+		grant, err := custody.ReserveSealUse(ctx, frozen)
+		replayRequireOK(t, err)
+		pub, err := custody.PublishSealedSynthetic(ctx, frozen, grant)
+		replayRequireOK(t, err)
+		_, created, err := custody.EstablishSyntheticClaim(ctx, frozen, pub)
+		replayRequireOK(t, err)
+		if !created {
+			t.Fatal("claim not established")
+		}
+		wrong, err := NewPrivateReplayKeys("Other-Binding", bytes.Repeat([]byte{0x33}, 32), "Other-Envelope", bytes.Repeat([]byte{0x44}, 32))
+		replayRequireOK(t, err)
+		otherFrozen, err := NewPrivateReplayFrozen(record.claim, record.plan, wrong, fixtureReplayPayload(t, record, wrong))
+		replayRequireOK(t, err)
+		_, err = custody.ReserveSealUse(ctx, otherFrozen)
+		replayRequireOK(t, err)
+		called := false
+		err = custody.WithAuthenticatedClaim(ctx, record.claim, wrong, func(AuthenticatedClaimMeta, []byte) error {
+			called = true
+			return nil
+		})
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if called {
+			t.Fatal("wrong keys ran callback")
+		}
+		invalid := keys
+		invalid.valid = false
+		err = custody.WithAuthenticatedClaim(ctx, record.claim, invalid, func(AuthenticatedClaimMeta, []byte) error {
+			called = true
+			return nil
+		})
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if called {
+			t.Fatal("invalid keys ran callback")
+		}
+	})
+	t.Run("open_corrupt_db_and_visible_parent", func(t *testing.T) {
+		ctx := context.Background()
+		root := fixtureReplayRoot(t)
+		replayRequireOK(t, os.WriteFile(filepath.Join(root, "reliable-submit.sqlite3"), []byte("not sqlite"), 0o600))
+		custody, err := OpenPrivateReplayCustody(ctx, root)
+		replayRequireErr(t, err, errClaimStoreCorrupt)
+		if custody != nil {
+			t.Fatal("corrupt DB opened custody")
+		}
+		custody, _, _, _, _ = a1ReadCustodyFixture(t)
+		parent := filepath.Join(filepath.Dir(custody.rootPath), "synthetic", "objects", "v1")
+		replayRequireOK(t, os.Rename(parent, parent+"-old"))
+		replayRequireOK(t, os.Mkdir(parent, 0o700))
+		replayRequireErr(t, custody.checkParents(), errClaimStoreUnavailable)
+	})
+}
+
+type replayRootReplaceContext struct {
+	context.Context
+	once    sync.Once
+	mu      sync.Mutex
+	step    func() error
+	ran     bool
+	stepErr error
+}
+
+func (c *replayRootReplaceContext) runStep() {
+	c.once.Do(func() {
+		err := c.step()
+		c.mu.Lock()
+		c.ran, c.stepErr = true, err
+		c.mu.Unlock()
+	})
+}
+
+func (c *replayRootReplaceContext) Err() error {
+	c.runStep()
+	return c.Context.Err()
+}
+
+func (c *replayRootReplaceContext) Done() <-chan struct{} {
+	c.runStep()
+	return c.Context.Done()
+}
+
+func (c *replayRootReplaceContext) result() (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ran, c.stepErr
+}
+
+func TestReplayCustodyOpenRefusesReplacedRoot(t *testing.T) {
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := fixtureReplayRoot(t)
+	detached := root + "-detached"
+	ctx := &replayRootReplaceContext{Context: base}
+	ctx.step = func() error {
+		if err := os.Rename(root, detached); err != nil {
+			return err
+		}
+		return os.Mkdir(root, 0o700)
+	}
+	custody, err := OpenPrivateReplayCustody(ctx, root)
+	t.Logf("replaced root refusal: %v", err)
+	if custody != nil {
+		_ = custody.Close()
+		t.Fatal("replaced root returned custody")
+	}
+	replayRequireErr(t, err, errClaimStoreUnavailable)
+	ran, stepErr := ctx.result()
+	if !ran || stepErr != nil {
+		t.Fatalf("root replacement step: ran=%t error=%v", ran, stepErr)
+	}
+}
+
+type replayPublishStepStore struct {
+	claimStore
+	t    *testing.T
+	seed uint64
+	step func()
+}
+
+func (s *replayPublishStepStore) reserveReplaySealUse(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUse(ctx, keys, frozenDigest, isolatedLifetimeProfile)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *replayPublishStepStore) reserveReplaySealUseWithScope(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, isolatedLifetimeProfile bool, operational *PrivateReplayFrozen) (*privateSealPermit, error) {
+	permit, err := s.claimStore.reserveReplaySealUseWithScope(ctx, keys, frozenDigest, isolatedLifetimeProfile, operational)
+	if permit != nil {
+		permit.issuer = s
+	}
+	return permit, err
+}
+
+func (s *replayPublishStepStore) consumeReplaySealPermit(ctx context.Context, keys PrivateReplayKeys,
+	frozenDigest [32]byte, permit *privateSealPermit) error {
+	accepted := permit.consume(s, keys.envelopeID, keys.envelopeFP, frozenDigest)
+	if !keys.valid || !accepted {
+		return errClaimStoreUnavailable
+	}
+	if err := s.claimStore.checkOriginalReplayKeys(ctx, keys, true); err != nil {
+		return errClaimStoreUnavailable
+	}
+	if s.step != nil {
+		step := s.step
+		s.step = nil
+		step()
+	}
+	cryptotest.SetGlobalRandom(s.t, s.seed)
+	return nil
+}
+
+func openReplayPublishStepCustody(t *testing.T, root string, seed uint64, step func()) (*PrivateReplayCustody, *replayPublishStepStore) {
+	t.Helper()
+	custody, err := OpenPrivateReplayCustody(context.Background(), root)
+	replayRequireOK(t, err)
+	t.Cleanup(func() { _ = custody.Close() })
+	wrapper := &replayPublishStepStore{claimStore: custody.store, t: t, seed: seed, step: step}
+	custody.store = wrapper
+	return custody, wrapper
+}
+
+func publishReplaySealedBytes(t *testing.T, root string, frozen PrivateReplayFrozen, seed uint64) []byte {
+	t.Helper()
+	custody, _ := openReplayPublishStepCustody(t, root, seed, nil)
+	grant, err := custody.ReserveSealUse(context.Background(), frozen)
+	if err != nil || grant.permit == nil {
+		t.Fatalf("reserve publication permit: %v", err)
+	}
+	pub, err := custody.PublishSealedSynthetic(context.Background(), frozen, grant)
+	replayRequireOK(t, err)
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(pub.descriptor.ref)))
+	replayRequireOK(t, err)
+	return raw
+}
+
+func TestReplayCustodyPublishRefusesReplacedFile(t *testing.T) {
+	const seed = uint64(0x5eed)
+	record, _ := syntheticReplayRecordFixture(t)
+	keys := fixtureReplayKeys(t, 86)
+	frozen, err := NewPrivateReplayFrozen(record.claim, record.plan, keys, fixtureReplayPayload(t, record, keys))
+	replayRequireOK(t, err)
+	basename := fmt.Sprintf("%x", frozen.objectID)
+	t.Run("descriptor_replaced_during_write", func(t *testing.T) {
+		firstRoot := fixtureReplayRoot(t)
+		sealed := publishReplaySealedBytes(t, firstRoot, frozen, seed)
+		root := fixtureReplayRoot(t)
+		allocatedFD := -1
+		stepRan := false
+		step := func() {
+			stepRan = true
+			path := filepath.Join(root, "objects", "v1", basename)
+			replayRequireOK(t, os.WriteFile(path, sealed, 0o600))
+			if allocatedFD < 0 {
+				t.Fatal("allocation descriptor was not observed")
+			}
+			replacement := filepath.Join(root, "objects", "v1", "replacement")
+			fd, err := unix.Open(replacement, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+			replayRequireOK(t, err)
+			replayRequireOK(t, unix.Fchmod(fd, 0o600))
+			replayRequireOK(t, unix.Dup2(fd, allocatedFD))
+			replayRequireOK(t, unix.Close(fd))
+		}
+		custody, _ := openReplayPublishStepCustody(t, root, seed, step)
+		custody.allocatorAfterCreate = func(fd int) { allocatedFD = fd }
+		grant, err := custody.ReserveSealUse(context.Background(), frozen)
+		if err != nil || grant.permit == nil {
+			t.Fatalf("reserve publication permit: %v", err)
+		}
+		pub, err := custody.PublishSealedSynthetic(context.Background(), frozen, grant)
+		t.Logf("replaced descriptor refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if !stepRan || pub.descriptor.valid() {
+			t.Fatalf("replaced descriptor: stepRan=%t valid=%t error=%v", stepRan, pub.descriptor.valid(), err)
+		}
+	})
+	t.Run("visible_file_renamed_during_write", func(t *testing.T) {
+		firstRoot := fixtureReplayRoot(t)
+		sealed := publishReplaySealedBytes(t, firstRoot, frozen, seed)
+		root := fixtureReplayRoot(t)
+		stepRan := false
+		step := func() {
+			stepRan = true
+			path := filepath.Join(root, "objects", "v1", basename)
+			replayRequireOK(t, os.Rename(path, path+".detached"))
+			replayRequireOK(t, os.WriteFile(path, sealed, 0o600))
+		}
+		custody, _ := openReplayPublishStepCustody(t, root, seed, step)
+		grant, err := custody.ReserveSealUse(context.Background(), frozen)
+		if err != nil || grant.permit == nil {
+			t.Fatalf("reserve publication permit: %v", err)
+		}
+		pub, err := custody.PublishSealedSynthetic(context.Background(), frozen, grant)
+		t.Logf("renamed visible file refusal: %v", err)
+		replayRequireErr(t, err, errClaimStoreUnavailable)
+		if !stepRan || pub.descriptor.valid() {
+			t.Fatalf("renamed visible file: stepRan=%t valid=%t error=%v", stepRan, pub.descriptor.valid(), err)
+		}
+	})
 }

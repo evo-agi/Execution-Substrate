@@ -573,6 +573,82 @@ func TestReplayKeyIdentityPurposeAndLifecycle(t *testing.T) {
 	}
 }
 
+func TestReplayKeyPurposeRefusesCrossPurposeIdentity(t *testing.T) {
+	ctx := context.Background()
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "key-purpose-swap.sqlite3"))
+	defer store.close()
+	firstBinding := bytes.Repeat([]byte{0x61}, 32)
+	firstEnvelope := bytes.Repeat([]byte{0x62}, 32)
+	secondBinding := bytes.Repeat([]byte{0x63}, 32)
+	secondEnvelope := bytes.Repeat([]byte{0x64}, 32)
+	first, err := NewPrivateReplayKeys("Binding-Purpose-First", firstBinding, "Envelope-Purpose-First", firstEnvelope)
+	if err != nil {
+		t.Fatalf("first replay keys: %v", err)
+	}
+	second, err := NewPrivateReplayKeys("Binding-Purpose-Second", secondBinding, "Envelope-Purpose-Second", secondEnvelope)
+	if err != nil {
+		t.Fatalf("second replay keys: %v", err)
+	}
+	digest := sha256.Sum256([]byte("cross purpose original"))
+	for _, keys := range []PrivateReplayKeys{first, second} {
+		permit, err := store.reserveReplaySealUse(ctx, keys, digest, false)
+		if err != nil || permit == nil {
+			t.Fatalf("reserve original pair: permit=%t error=%v", permit != nil, err)
+		}
+	}
+	bindingTakesEnvelope, err := NewPrivateReplayKeys(first.envelopeID, firstEnvelope, second.envelopeID, secondEnvelope)
+	if err != nil {
+		t.Fatalf("binding-takes-envelope pair: %v", err)
+	}
+	envelopeTakesBinding, err := NewPrivateReplayKeys(second.bindingID, secondBinding, first.bindingID, firstBinding)
+	if err != nil {
+		t.Fatalf("envelope-takes-binding pair: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		keys PrivateReplayKeys
+	}{
+		{"binding takes envelope name and bytes", bindingTakesEnvelope},
+		{"envelope takes binding name and bytes", envelopeTakesBinding},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := store.checkOriginalReplayKeys(ctx, tc.keys, false)
+			t.Logf("%s error: %v", tc.name, err)
+			if !errors.Is(err, errClaimStoreUnavailable) {
+				t.Fatalf("checkOriginalReplayKeys() = %v, want unavailable", err)
+			}
+		})
+	}
+}
+
+func TestReplaySealPermitRefusesSecondStoreOnSameFile(t *testing.T) {
+	ctx := context.Background()
+	path := sqliteTestPath(t, "state", "second-store-permit.sqlite3")
+	first := mustOpenSQLiteClaimStore(t, path)
+	defer first.close()
+	keys := fixtureReplayKeys(t, 43)
+	digest := sha256.Sum256([]byte("second store permit"))
+	permit, err := first.reserveReplaySealUse(ctx, keys, digest, false)
+	if err != nil || permit == nil {
+		t.Fatalf("reserve permit: permit=%t error=%v", permit != nil, err)
+	}
+	second := mustOpenSQLiteClaimStore(t, path)
+	defer second.close()
+	err = second.consumeReplaySealPermit(ctx, keys, digest, permit)
+	t.Logf("second-store permit error: %v", err)
+	if !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("second-store permit error = %v, want unavailable", err)
+	}
+	if !permit.used {
+		t.Fatal("second-store refusal did not burn the permit")
+	}
+	err = first.consumeReplaySealPermit(ctx, keys, digest, permit)
+	t.Logf("issuer permit after second-store refusal error: %v", err)
+	if !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("issuer permit after second-store refusal error = %v, want unavailable", err)
+	}
+}
+
 func TestReplaySealGrantLimitAndConcurrentReserve(t *testing.T) {
 	t.Run("fixture_aggregate_32", func(t *testing.T) {
 		ctx := context.Background()
