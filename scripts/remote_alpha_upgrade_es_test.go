@@ -82,6 +82,8 @@ func exampleESConfig(t *testing.T, example string) map[string]any {
 const upgradeTestPin = "4f3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e"
 
 func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
+	t.Parallel()
+
 	helper := buildESConfigCheck(t)
 	dir := t.TempDir()
 	oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
@@ -162,6 +164,8 @@ func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 // with the provenance key. They are the grants each example carries for its
 // own allowlist, and the rules scripts/72_supported_local_setup.sh writes.
 func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
+	t.Parallel()
+
 	for _, example := range []string{".examples/config/es.json", ".examples/config/es.operator_and_control_plane.json"} {
 		dir := t.TempDir()
 		oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
@@ -274,6 +278,8 @@ func TestRemoteAlphaUpgradeESWritesTodaysWorkloadGrants(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	expectedPaths := filepath.Join(dir, "expected-paths")
 	doc := preHTTPSExample(t)
@@ -304,6 +310,8 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 
 	run := func(name string, edit func(map[string]any), pin string, wantCode int, wantText string) {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			d := preHTTPSExample(t)
 			edit(d)
 			in := filepath.Join(t.TempDir(), "es.json")
@@ -328,6 +336,8 @@ func TestRemoteAlphaUpgradeESMigrateConfigRefusesWhatItWasNotWrittenFor(t *testi
 }
 
 func TestRemoteAlphaUpgradeESProvisionKey(t *testing.T) {
+	t.Parallel()
+
 	uid, gid := strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getgid())
 	base := t.TempDir()
 	if err := os.Chmod(base, 0o755); err != nil {
@@ -379,6 +389,7 @@ func TestRemoteAlphaUpgradeESProvisionKey(t *testing.T) {
 		t.Fatalf("rerun: exit %d, %q, key kept %v", code, stdout, bytes.Equal(first, second))
 	}
 
+	// The subtests change the one key in turn and put it back, so they stay in order.
 	refuse := func(name, want string, setup func(), undo func()) {
 		t.Run(name, func(t *testing.T) {
 			setup()
@@ -426,6 +437,8 @@ func TestRemoteAlphaUpgradeESProvisionKey(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESBackupAndRestore(t *testing.T) {
+	t.Parallel()
+
 	root := t.TempDir()
 	config := filepath.Join(root, "es.json")
 	unit := filepath.Join(root, "es.service")
@@ -540,5 +553,28 @@ func TestRemoteAlphaUpgradeESBackupAndRestore(t *testing.T) {
 	_ = os.Chmod(backup, 0o755)
 	if _, stderr, code := runUpgradeESPython(t, "restore", "--backup-dir", backup); code != 1 || !strings.Contains(stderr, "0700") {
 		t.Fatalf("open backup directory: exit %d, %q", code, stderr)
+	}
+}
+
+func TestRemoteAlphaUpgradeESRefusesABuildInfoVersionThatIsNotUTF8(t *testing.T) {
+	t.Parallel()
+
+	h := newUpgradeHost(t, buildESConfigCheck(t))
+	bad := bytes.Replace(newESBuild, []byte("go1.26.12"), []byte("go1.26.1\xff"), 1)
+	if bytes.Equal(bad, newESBuild) {
+		t.Fatal("the fixture binary carries no Go version to change")
+	}
+	h.replacePayloadFile("es", bad)
+	before := h.snapshot()
+	for _, command := range []string{"check", "apply"} {
+		stdout, stderr, code := h.run(command, "--payload", h.payload, "--commit", h.commit)
+		output := stdout + stderr
+		if code != 1 || strings.Contains(output, "Traceback") {
+			t.Fatalf("%s: exit %d, want a refusal without a traceback\nstdout %s\nstderr %s", command, code, stdout, stderr)
+		}
+		if !strings.Contains(output, "the payload file es: the Go build info is not readable") {
+			t.Fatalf("%s: the refusal does not name the unreadable build info\nstdout %s\nstderr %s", command, stdout, stderr)
+		}
+		assertRestored(t, before, h.snapshot())
 	}
 }

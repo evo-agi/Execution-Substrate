@@ -252,6 +252,14 @@ func TestDecodePartAbsentAndNullParts(t *testing.T) {
 	}
 }
 
+func TestDecodePartReadsAPartBehindAPointer(t *testing.T) {
+	document := []byte(`{"admission_policy":{"workload_grants":{"egress_lanes":[],"rules":[]}}}`)
+	part, err := DecodePart[*WorkloadGrantsConfig](document, "admission_policy", "workload_grants")
+	if err != nil || part == nil || len(part.EgressLanes) != 0 || len(part.Rules) != 0 {
+		t.Fatalf("DecodePart = %+v, %v; want the empty workload grants part", part, err)
+	}
+}
+
 func TestDecodePartRefusesAPathOrTypeOutsideConfig(t *testing.T) {
 	document := []byte(compactTestConfigJSON(t))
 	for name, call := range map[string]func() error{
@@ -288,6 +296,9 @@ func TestDecodePartRefusesAPathOrTypeOutsideConfig(t *testing.T) {
 	}
 	if _, err := DecodePart[DependencyConfig](document, "verification", "provenance"); err == nil || err.Error() != "decode config: verification.provenance is a config.SignerVerifierConfig in ES's config, not a config.DependencyConfig" {
 		t.Fatalf("message: %v", err)
+	}
+	if _, err := DecodePart[SignerVerifierConfig](document, "missing_section", "provenance"); err == nil || err.Error() != "decode config: missing_section is not a part of ES's config" {
+		t.Fatalf("missing top-level key message: %v", err)
 	}
 }
 

@@ -7,7 +7,7 @@ CANONICALIZE_JSON="${SCRIPT_DIR}/canonicalize_json.py"
 source "${SCRIPT_DIR}/internal/client_failures.sh"
 
 DEFAULT_TIMEOUT_SECONDS=120
-POLL_INTERVAL_SECONDS=2
+POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-2}"
 WORKDIR=""
 SUMMARY_PATH=""
 INPUT_COPY_PATH=""
@@ -44,13 +44,18 @@ STATE=""
 EXIT_CODE_JSON="null"
 TERMINAL="false"
 LOGS_AVAILABLE="false"
+LOGS_RETRY_DEADLINE=""
 RESULT_AVAILABLE="false"
 RESULT_BYTES="0"
 OK="false"
 
 RUN_BY_DIGEST="false"
 ARTIFACT_DIGEST_OPTION=""
+# "true" from just before submit is sent until its outcome is recorded: the
+# run ID, or every field of the failure. An end in between, as when a signal
+# ends curl before it reaches this script, must not read as invalid input.
 SUBMIT_IN_FLIGHT="false"
+submit_status=""
 
 usage() {
   cat <<'EOF'
@@ -71,7 +76,11 @@ Required environment variables:
   CALLER_KEY
 
 Optional environment variables:
-  WORKDIR_BASE   Base directory for per-run output workdirs
+  WORKDIR_BASE   Base directory for per-run output workdirs; without it, a
+                 workdir is made as execution-loop-* in $TMPDIR, or in /tmp.
+                 A base directory that another account can change, also as
+                 a member of its group, is refused
+  POLL_INTERVAL_SECONDS  Poll interval in seconds, a whole number from 1 to 3600 (default 2)
   AGS_RESOLVE    Optional curl --resolve value for AGS
   ES_RESOLVE     Optional curl --resolve value for ES
   FETCH_RESULT   Set to 1 to fetch GET /v1/executions/{run_id}/result after terminal success
@@ -151,16 +160,35 @@ finalize() {
 
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
     FAILED_PHASE="submit"
-    MESSAGE="interrupted before an answer to submit arrived"
-    ERROR_CODE="curl_error"
-    HTTP_STATUS=""
+    MESSAGE="$(client_interrupted_submit_message "${submit_status}")"
+    ERROR_CODE=""
+    if [[ -z "${submit_status}" ]]; then
+      ERROR_CODE="curl_error"
+    fi
+    HTTP_STATUS="${submit_status}"
     FAILURE_CATEGORY="$(client_category_readiness)"
-    NEXT_STEP="$(client_submit_ambiguity_next_step "${FAILURE_CATEGORY}" "No answer to submit arrived, so ES may have started this run.")"
+    NEXT_STEP="$(client_interrupted_submit_next_step "${FAILURE_CATEGORY}" "${submit_status}")"
     OK="false"
   fi
 
   if [[ "${LOGS_AVAILABLE}" != "true" && -f "${LOGS_PATH}" ]]; then
     LOGS_AVAILABLE="true"
+  fi
+
+  if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" && -n "${RUN_ID}" ]]; then
+    FAILED_PHASE="execution"
+    FAILURE_CATEGORY="$(client_category_execution)"
+    if [[ "${TERMINAL}" == "true" ]]; then
+      MESSAGE="the run has ended, but the execution loop stopped before it reported how"
+      NEXT_STEP="The run has ended. Do not submit it again. See how it ended with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    else
+      MESSAGE="the execution loop stopped before it saw how the run ended"
+      NEXT_STEP="ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    fi
+    # After an unbound variable, bash 3.2 gives the EXIT trap the status 0.
+    if [[ "${exit_code}" == "0" ]]; then
+      exit_code=1
+    fi
   fi
 
   if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" ]]; then
@@ -175,10 +203,16 @@ finalize() {
   if [[ "${OK}" != "true" && -z "${NEXT_STEP}" ]]; then
     NEXT_STEP="$(client_next_step_for_category "${FAILURE_CATEGORY}" "${FAILED_PHASE}")"
   fi
+  if [[ "${OK}" != "true" ]]; then
+    # A signal to the whole process group also ends the commands that read these
+    # two, and can leave them empty. summary.json needs a value for each.
+    EXIT_CODE_JSON="${EXIT_CODE_JSON:-null}"
+    RESULT_BYTES="${RESULT_BYTES:-0}"
+  fi
 
   write_summary
-  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
-    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}"
+  if [[ "${FAILED_PHASE}" == "submit" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
+    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}" "${HTTP_STATUS}" "${HTTP_STATUS:+${ERROR_CODE}}"
   fi
   exit "${exit_code}"
 }
@@ -188,7 +222,7 @@ trap finalize EXIT
 # trap with SIGPIPE before it has written summary.json and exited cleanly.
 trap '' PIPE
 
-fail_phase() {
+record_failure() {
   local phase=$1
   local message=$2
   local error_code=${3:-}
@@ -196,13 +230,41 @@ fail_phase() {
   local failure_category=${5:-}
   local next_step=${6:-}
 
-  FAILED_PHASE="${phase}"
   MESSAGE="${message}"
   ERROR_CODE="${error_code}"
   HTTP_STATUS="${http_status}"
   FAILURE_CATEGORY="${failure_category}"
   NEXT_STEP="${next_step}"
   OK="false"
+  # After the other fields: finalize takes a failure with a phase as recorded.
+  FAILED_PHASE="${phase}"
+  # Last, so that an end before this line still finds submit in flight.
+  SUBMIT_IN_FLIGHT="false"
+}
+
+fail_phase() {
+  record_failure "$@"
+  exit 1
+}
+
+progress_line() {
+  local phase=$1
+  local line=$2
+
+  if printf '%s\n' "${line}"; then
+    return 0
+  fi
+  if [[ "${OK}" != "true" ]]; then
+    OK="false"
+    FAILED_PHASE="${phase}"
+    FAILURE_CATEGORY="output write failure"
+    MESSAGE="progress output could not be written"
+    if [[ -n "${RUN_ID}" ]]; then
+      NEXT_STEP="ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=${RUN_ID} scripts/50_lifecycle.sh."
+    else
+      NEXT_STEP="Restore the script's output reader and retry ${phase}."
+    fi
+  fi
   exit 1
 }
 
@@ -295,10 +357,11 @@ write_phase_http_error() {
 
   category="$(client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
   next_step="$(client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
+  record_failure "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
-  fail_phase "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
+  exit 1
 }
 
 write_phase_transport_error() {
@@ -317,12 +380,13 @@ write_phase_transport_error() {
   fi
   next_step="$(client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
 
+  record_failure "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
   fi
-  fail_phase "${phase}" "${detail}" "curl_error" "" "${category}" "${next_step}"
+  exit 1
 }
 
 fail_local_phase() {
@@ -337,8 +401,9 @@ fail_local_phase() {
   if [[ -z "${next_step}" ]]; then
     next_step="$(client_next_step_for_category "${category}" "${phase}")"
   fi
+  record_failure "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
-  fail_phase "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
+  exit 1
 }
 
 parse_status_snapshot() {
@@ -426,11 +491,7 @@ done
 if (( spec_arg_count > 1 )); then
   fail_usage "expected one input spec path, got ${spec_arg_count}"
 fi
-# The digest is checked in the C locale, in a subshell so that the caller's
-# locale stays as it is for the rest of the loop: under a UTF-8 locale a bash
-# range such as [0-9a-f] follows the locale's collation order and also
-# matches letters such as "á", while ES's check (Go regexp) is ASCII only.
-if [[ "${RUN_BY_DIGEST}" == "true" ]] && ! (LC_ALL=C; [[ "${ARTIFACT_DIGEST_OPTION}" =~ ^sha256:[0-9a-f]{64}$ ]]); then
+if [[ "${RUN_BY_DIGEST}" == "true" ]] && ! client_artifact_digest_is_valid "${ARTIFACT_DIGEST_OPTION}"; then
   fail_usage "--artifact-digest must be sha256: and 64 lower-case hex characters: ${ARTIFACT_DIGEST_OPTION}"
 fi
 
@@ -454,6 +515,7 @@ require_readable "${CALLER_KEY}" "CALLER_KEY"
 require_readable "${SPEC_PATH}" "input spec"
 require_readable "${CANONICALIZE_JSON}" "canonicalize_json.py"
 client_require_json_file_or_die "internal" "input spec" "${SPEC_PATH}"
+client_validate_integer_setting "internal" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600
 
 SPEC_PATH="$(python3 -I - <<'PY' "${SPEC_PATH}"
 import pathlib
@@ -461,9 +523,6 @@ import sys
 print(pathlib.Path(sys.argv[1]).resolve())
 PY
 )"
-
-WORKDIR_BASE="${WORKDIR_BASE:-${TMPDIR:-/tmp}/execution-loop}"
-mkdir -p "${WORKDIR_BASE}"
 
 SPEC_NAME="$(python3 -I - <<'PY' "${SPEC_PATH}"
 import json
@@ -480,8 +539,12 @@ PY
 )"
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
-WORKDIR="${WORKDIR_BASE}/${SPEC_NAME}-${timestamp}-$$"
-mkdir -p "${WORKDIR}"
+workdir_name="${SPEC_NAME}-${timestamp}"
+if [[ -z "${WORKDIR_BASE:-}" ]]; then
+  WORKDIR_BASE="${TMPDIR:-/tmp}"
+  workdir_name="execution-loop-${workdir_name}"
+fi
+WORKDIR="$(client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"
 
 SUMMARY_PATH="${WORKDIR}/summary.json"
 INPUT_COPY_PATH="${WORKDIR}/input.json"
@@ -703,11 +766,11 @@ prepare_path.write_text(json.dumps(prepare_request, indent=2, sort_keys=True) + 
 submit_path.write_text(json.dumps(submit_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-echo "workdir=${WORKDIR}"
+progress_line "publish" "workdir=${WORKDIR}"
 
 if [[ "${RUN_BY_DIGEST}" == "true" ]]; then
   ARTIFACT_DIGEST="${ARTIFACT_DIGEST_OPTION}"
-  echo "publish: skipped artifact_digest=${ARTIFACT_DIGEST}"
+  progress_line "publish" "publish: skipped artifact_digest=${ARTIFACT_DIGEST}"
 else
   publish_status=""
   publish_stderr="${WORKDIR}/publish.stderr"
@@ -722,11 +785,30 @@ else
     write_phase_http_error "publish" "${publish_status}" "${PUBLISH_RESPONSE_PATH}" "publish request failed"
   fi
 
-  ARTIFACT_DIGEST="$(json_get "${PUBLISH_RESPONSE_PATH}" 'payload.get("artifact_digest", "")')"
-  if [[ -z "${ARTIFACT_DIGEST}" ]]; then
-    fail_local_phase "publish" "$(client_category_readiness)" "publish response did not include artifact_digest" "invalid_publish_response" "${publish_status}"
-  fi
-  echo "publish: success artifact_digest=${ARTIFACT_DIGEST}"
+  publish_digest_status=0
+  publish_digest="$(client_publish_response_artifact_digest "${PUBLISH_RESPONSE_PATH}")" || publish_digest_status=$?
+  case "${publish_digest_status}" in
+    0)
+      ARTIFACT_DIGEST="${publish_digest}"
+      ;;
+    1)
+      publish_digest_message="publish response did not include artifact_digest"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    2)
+      publish_digest_message="AGS publish answer is not usable: artifact_digest must be sha256: and 64 lower-case hex characters: ${publish_digest}"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    3)
+      publish_digest_message="AGS answer to publish is not usable because it is not a JSON object"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+    *)
+      publish_digest_message="AGS answer to publish could not be read because the JSON reader failed"
+      fail_local_phase "publish" "$(client_category_readiness)" "${publish_digest_message}" "invalid_publish_response" "${publish_status}"
+      ;;
+  esac
+  progress_line "publish" "publish: success artifact_digest=${ARTIFACT_DIGEST}"
 
   python3 -I - <<'PY' "${PREPARE_JSON_PATH}" "${SUBMIT_JSON_PATH}" "${ARTIFACT_DIGEST}"
 import json
@@ -761,34 +843,31 @@ prepare_success="$(json_get "${PREPARE_RESPONSE_PATH}" 'payload.get("success", F
 if [[ "${prepare_success}" != "True" ]]; then
   fail_local_phase "prepare" "$(client_category_readiness)" "prepare response was not successful" "prepare_unsuccessful" "${prepare_status}"
 fi
-echo "prepare: success"
+progress_line "prepare" "prepare: success"
 
-submit_status=""
 submit_stderr="${WORKDIR}/submit.stderr"
 SUBMIT_IN_FLIGHT="true"
 if curl_json POST "${ES_URL}/v1/executions:submit" "${SUBMIT_JSON_PATH}" "${SUBMIT_RESPONSE_PATH}" "${ES_RESOLVE:-}" "${submit_stderr}" submit_status; then
   :
 else
   curl_exit=$?
-  SUBMIT_IN_FLIGHT="false"
   write_phase_transport_error "submit" "${curl_exit}" "${submit_stderr}" "${ES_URL}/v1/executions:submit"
 fi
 HTTP_STATUS="${submit_status}"
 if [[ "${submit_status}" != "202" ]]; then
-  SUBMIT_IN_FLIGHT="false"
   write_phase_http_error "submit" "${submit_status}" "${SUBMIT_RESPONSE_PATH}" "submit request failed"
 fi
 
-# ES answered 202, so a body that json_get cannot read is a missing run_id:
-# the run may have started, and the loop must say so instead of stopping here.
-RUN_ID="$(json_get "${SUBMIT_RESPONSE_PATH}" 'payload.get("run_id", "")' 2>/dev/null)" || RUN_ID=""
-SUBMIT_IN_FLIGHT="false"
-
+# ES answered 202, so a body without a readable string run_id is a missing
+# run_id: the run may have started, and the loop must say so instead of
+# stopping here.
+RUN_ID="$(client_submit_response_run_id "${SUBMIT_RESPONSE_PATH}" 2>/dev/null)" || RUN_ID=""
 if [[ -z "${RUN_ID}" ]]; then
-  submit_ambiguity_next_step="$(client_next_step_for_submit_ambiguity "$(client_category_readiness)")"
+  submit_ambiguity_next_step="$(client_next_step_for_missing_run_id "$(client_category_readiness)")"
   fail_local_phase "submit" "$(client_category_readiness)" "submit response omitted run_id" "invalid_submit_response" "${submit_status}" "${submit_ambiguity_next_step}"
 fi
-echo "submit: accepted run_id=${RUN_ID}"
+SUBMIT_IN_FLIGHT="false"
+progress_line "submit" "submit: accepted run_id=${RUN_ID}"
 
 deadline_seconds="$(python3 -I - <<'PY' "${SUBMIT_JSON_PATH}" "${DEFAULT_TIMEOUT_SECONDS}"
 import json
@@ -806,7 +885,7 @@ deadline_at=$(( $(date +%s) + deadline_seconds ))
 
 while true; do
   now="$(date +%s)"
-  if (( now > deadline_at )); then
+  if [[ "${TERMINAL}" != "true" ]] && (( now > deadline_at )); then
     fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout" "" "$(client_next_step_for_category "$(client_category_execution)" "execution" "execution_timeout")"
   fi
 
@@ -838,8 +917,11 @@ while true; do
   STATE="$(printf '%s\n' "${parsed_status}" | sed -n '1p')"
   TERMINAL="$(printf '%s\n' "${parsed_status}" | sed -n '2p')"
   EXIT_CODE_JSON="$(printf '%s\n' "${parsed_status}" | sed -n '3p')"
+  if [[ "${TERMINAL}" == "true" && -z "${LOGS_RETRY_DEADLINE}" ]]; then
+    LOGS_RETRY_DEADLINE=$(( $(date +%s) + POLL_INTERVAL_SECONDS + 10 ))
+  fi
 
-  if [[ "${STATE}" == "submitted" ]]; then
+  if [[ "${TERMINAL}" != "true" && "${STATE}" == "submitted" ]]; then
     sleep "${POLL_INTERVAL_SECONDS}"
     continue
   fi
@@ -854,14 +936,21 @@ while true; do
     write_phase_transport_error "logs" "${curl_exit}" "${logs_stderr}" "${ES_URL}/v1/executions/${RUN_ID}/logs"
   fi
   HTTP_STATUS="${logs_http}"
+  logs_code=""
+  if [[ "${logs_http}" == "409" ]]; then
+    logs_code="$(client_response_error_code "${logs_response_path}")"
+  fi
 
-  if [[ "${STATE}" == "running" ]]; then
+  if [[ "${TERMINAL}" != "true" && "${STATE}" == "running" ]]; then
     case "${logs_http}" in
       200)
         mv -f "${logs_response_path}" "${LOGS_PATH}"
         LOGS_AVAILABLE="true"
         ;;
       409)
+        if [[ "${logs_code}" != "logs_unavailable" ]]; then
+          write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
+        fi
         ;;
       404)
         write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs not found"
@@ -884,7 +973,21 @@ while true; do
       LOGS_AVAILABLE="true"
       ;;
     409)
-      if [[ "${LOGS_AVAILABLE}" != "true" ]]; then
+      if [[ "${logs_code}" != "logs_unavailable" ]]; then
+        write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
+      fi
+      if [[ "${TERMINAL}" == "true" ]]; then
+        if [[ -n "${LOGS_RETRY_DEADLINE}" ]] && (( $(date +%s) <= LOGS_RETRY_DEADLINE )); then
+          sleep "${POLL_INTERVAL_SECONDS}"
+          continue
+        fi
+        # Through cat, so a closed stderr leaves no failed builtin write buffer in bash 3.2.
+        if [[ "${LOGS_AVAILABLE}" == "true" ]]; then
+          printf '%s\n' "logs: the run has ended and its last logs are gone; logs.txt can be incomplete" | cat >&2 2>/dev/null || true
+        else
+          printf '%s\n' "logs: the run has ended and its logs are gone" | cat >&2 2>/dev/null || true
+        fi
+      elif [[ "${LOGS_AVAILABLE}" != "true" ]]; then
         sleep "${POLL_INTERVAL_SECONDS}"
         continue
       fi
@@ -919,13 +1022,22 @@ while true; do
         write_phase_transport_error "result" "${curl_exit}" "${result_stderr}" "${ES_URL}/v1/executions/${RUN_ID}/result"
       fi
       HTTP_STATUS="${result_http}"
+      result_code=""
+      if [[ "${result_http}" == "409" ]]; then
+        result_code="$(client_response_error_code "${RESULT_PATH}")"
+      fi
       case "${result_http}" in
         200)
-          RESULT_AVAILABLE="true"
+          # The size first: after a signal in between, summary.json must not
+          # call a result available and give it no bytes.
           RESULT_BYTES="$(wc -c < "${RESULT_PATH}" | tr -d '[:space:]')"
+          RESULT_AVAILABLE="true"
           break
           ;;
         409)
+          if [[ "${result_code}" != "result_unavailable" ]]; then
+            write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result unavailable"
+          fi
           if (( $(date +%s) > deadline_at_result )); then
             write_phase_http_error "result" "${result_http}" "${RESULT_PATH}" "execution result unavailable"
           fi
@@ -951,9 +1063,9 @@ while true; do
   ERROR_CODE=""
   HTTP_STATUS="${status_http}"
   NEXT_STEP=""
-  echo "execution: success run_id=${RUN_ID} exit_code=0"
+  progress_line "execution" "execution: success run_id=${RUN_ID} exit_code=0"
   if [[ "${FETCH_RESULT:-0}" == "1" ]]; then
-    echo "result: success bytes=${RESULT_BYTES}"
+    progress_line "result" "result: success bytes=${RESULT_BYTES}"
   fi
   break
 done

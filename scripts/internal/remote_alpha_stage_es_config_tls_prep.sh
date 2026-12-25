@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${REPO_ROOT:-}" ]]; then
-  REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   REPO_ROOT="$(cd "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR}/../.." && pwd)"
 fi
+
+# shellcheck source=scripts/internal/remote_alpha_prepare_es_config_tls.sh
+source "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_HELPER_DIR}/remote_alpha_prepare_es_config_tls.sh"
 
 remote_alpha_stage_es_config_tls_prep_remote_stage_root_default="/var/tmp/execution-substrate-remote-alpha/helper-staging"
 remote_alpha_stage_es_config_tls_prep_remote_summary_path_default="/var/tmp/execution-substrate-remote-alpha/es-config-tls-prep-summary.json"
@@ -66,6 +69,10 @@ remote_alpha_stage_es_config_tls_prep_parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --ssh-target)
+        if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+          echo "--ssh-target needs a user and host" >&2
+          return 2
+        fi
         REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_TARGET="$2"
         shift 2
         ;;
@@ -160,6 +167,16 @@ remote_alpha_stage_es_config_tls_prep_helper_paths() {
     "${REPO_ROOT}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
 }
 
+remote_alpha_stage_es_config_tls_prep_require_helper_scripts() {
+  local wrapper_helper="${REPO_ROOT}/scripts/remote_alpha_prepare_es_config_tls.sh"
+  local internal_helper="${REPO_ROOT}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+
+  if [[ ! -f "${wrapper_helper}" || ! -f "${internal_helper}" ]]; then
+    echo "remote alpha ES config/TLS prep refused: ${REPO_ROOT} does not hold the helper scripts" >&2
+    return 1
+  fi
+}
+
 remote_alpha_stage_es_config_tls_prep_git_commit() {
   if command -v git >/dev/null 2>&1; then
     git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || true
@@ -244,12 +261,18 @@ upload_root=$1
 staging_root=$2
 
 remote_alpha_prepare_output_dir_as_root "$(dirname "${staging_root}")"
+(
+remote_alpha_enter_run_folder "${upload_root}"
 sudo rm -rf -- "${staging_root}"
 sudo install -d -m 0755 -o root -g root "${staging_root}"
 sudo install -d -m 0755 -o root -g root "${staging_root}/scripts"
 sudo install -d -m 0755 -o root -g root "${staging_root}/scripts/internal"
-sudo install -m 0755 -o root -g root "${upload_root}/scripts/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/remote_alpha_prepare_es_config_tls.sh"
-sudo install -m 0644 -o root -g root "${upload_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+sudo install -m 0755 -o root -g root "./scripts/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/remote_alpha_prepare_es_config_tls.sh"
+sudo install -m 0644 -o root -g root "./scripts/internal/remote_alpha_prepare_es_config_tls.sh" "${staging_root}/scripts/internal/remote_alpha_prepare_es_config_tls.sh"
+) &
+# The status of this wait ends the batch when a copy failed; Bash 3.2 goes on
+# after a failed ( ... ), also with set -e.
+wait "$!"
 rm -rf -- "${upload_root}"
 EOF
 )"
@@ -271,7 +294,8 @@ staging_root=$1
 staged_wrapper=$2
 staged_internal=$3
 
-sudo stat -c '%U\t%G\t%a\t%n' \
+# Not stat -c, which prints \t as two characters.
+sudo stat --printf '%U\t%G\t%a\t%n\n' \
   "${staging_root}" \
   "${staging_root}/scripts" \
   "${staging_root}/scripts/internal" \
@@ -478,20 +502,6 @@ sudo "${staged_wrapper}" --summary-path "${remote_summary_path}"
 EOF
 }
 
-remote_alpha_stage_es_config_tls_prep_remote_path_exists() {
-  local remote_path=$1
-
-  remote_alpha_stage_es_config_tls_prep_ssh /bin/bash -s -- "${remote_path}" <<'EOF'
-set -euo pipefail
-remote_path=$1
-
-if [[ -e "${remote_path}" ]]; then
-  exit 0
-fi
-exit 1
-EOF
-}
-
 remote_alpha_stage_es_config_tls_prep_fetch_remote_file() {
   local remote_path=$1
   local local_path=$2
@@ -558,12 +568,20 @@ remote_alpha_stage_es_config_tls_prep_main() {
   local git_commit
   local check_only_status=0
 
+  remote_alpha_es_config_tls_prep_require_pinned_slice_inputs || return 1
   remote_alpha_stage_es_config_tls_prep_defaults
   remote_alpha_stage_es_config_tls_prep_parse_args "$@" || return $?
   if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SHOW_HELP}" == "true" ]]; then
     return 0
   fi
+  remote_alpha_stage_es_config_tls_prep_require_helper_scripts || return 1
   remote_alpha_stage_es_config_tls_prep_finalize_paths
+
+  # An output folder can be used again: an earlier apply's files must not
+  # stay in it when this run stops, wherever that is.
+  if [[ "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_MODE}" == "apply" ]]; then
+    rm -f -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || return 1
+  fi
 
   remote_alpha_stage_es_config_tls_prep_require_command python3 || return 1
   remote_alpha_stage_es_config_tls_prep_require_command "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_SSH_BIN}" || return 1
@@ -627,18 +645,23 @@ remote_alpha_stage_es_config_tls_prep_main() {
     return 0
   fi
 
-  remote_alpha_stage_es_config_tls_prep_run_remote_apply "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || {
-    if remote_alpha_stage_es_config_tls_prep_remote_path_exists "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}"; then
-      remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || true
-    fi
-    return 1
-  }
+  local apply_status=0
+  remote_alpha_stage_es_config_tls_prep_run_remote_apply "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}" || apply_status=1
 
-  remote_alpha_stage_es_config_tls_prep_remote_path_exists "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" || {
-    echo "remote apply did not leave the expected summary at ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" >&2
+  # Every run writes its summary to the same path on the host. Apply names it
+  # last on stdout once it has written it, so without that line a summary
+  # there is an earlier run's, or that of a run that holds the lock now.
+  if [[ "$(tail -n 1 -- "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_STDOUT_OUTPUT_PATH}")" != "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" ]]; then
+    echo "remote apply did not report that it wrote its summary, so none was saved; read its error output above. If the connection broke, apply may still run and write ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH} on the host; a file there can be an earlier run's" >&2
+    return 1
+  fi
+  remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || {
+    echo "could not fetch the apply summary; it stays on the host at ${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" >&2
     return 1
   }
-  remote_alpha_stage_es_config_tls_prep_fetch_remote_file "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_REMOTE_SUMMARY_PATH}" "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}" || return 1
+  if [[ "${apply_status}" -ne 0 ]]; then
+    return 1
+  fi
 
   printf '%s\n' "${REMOTE_ALPHA_STAGE_ES_CONFIG_TLS_PREP_APPLY_SUMMARY_OUTPUT_PATH}"
 }

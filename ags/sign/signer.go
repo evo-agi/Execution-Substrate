@@ -10,7 +10,7 @@ import (
 )
 
 type Signer interface {
-	SignDetached(canonical []byte) (string, error)
+	SignDetached(message []byte) (string, error)
 	Algorithm() string
 	KeyID() string
 }
@@ -73,8 +73,8 @@ func NewEd25519Signer(keyID string, privateKeyHex string, publicKeyHex string) (
 	}, nil
 }
 
-func (s *Ed25519Signer) SignDetached(canonical []byte) (string, error) {
-	signature := ed25519.Sign(s.privateKey, canonical)
+func (s *Ed25519Signer) SignDetached(message []byte) (string, error) {
+	signature := ed25519.Sign(s.privateKey, message)
 	return base64.StdEncoding.EncodeToString(signature), nil
 }
 

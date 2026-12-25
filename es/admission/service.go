@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -762,13 +763,13 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 	if payload.TrustModel.Nonce != nonce {
 		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2 answers another nonce")
 	}
-	// CanonicalBytes validates the format, the nonce's spelling, the
-	// sequence's range and the lists before it encodes them.
-	canonical, err := payload.TrustModel.CanonicalBytes()
+	// SignedBytes validates the format, the nonce's spelling, the sequence's
+	// range and the lists before it makes the statement about them.
+	signed, err := payload.TrustModel.SignedBytes()
 	if err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("validate trust model v2: %w", err)
 	}
-	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
+	if err := s.trustModelVerifier.verifyDetached(signed, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("verify trust model v2: %w", err)
 	}
 	return payload.TrustModel.RuntimeTrust.Normalized(), payload.TrustModel.Sequence, nil
@@ -1325,6 +1326,9 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if strings.TrimSpace(invocation.OutputID) == "" {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id is required"}
 	}
+	if len(invocation.OutputID) > maxOutputIDBytes {
+		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.output_id is longer than %d bytes: publish the artifact with a shorter output_id", maxOutputIDBytes)}
+	}
 	return nil
 }
 
@@ -1385,6 +1389,18 @@ const nomadRewrittenText = "must be in Unicode Normalization Form C, use only co
 // Nomad for good.
 const nomadMinimumMemoryMB = 10
 
+// maxProcessStringBytes is the longest single argument, and the longest single
+// environment entry (key, equals sign and value), that Linux starts a program
+// with: 32 pages of 4 KiB less the closing NUL (MAX_ARG_STRLEN). ES would
+// accept, stage and register a run with a longer one, and the run could never
+// start.
+const maxProcessStringBytes = 131071
+
+// maxOutputIDBytes bounds invocation.output_id. Nomad puts job meta in the
+// environment of the run's processes, so without a bound a run whose output ID
+// is longer than Linux takes there would be registered and never start.
+const maxOutputIDBytes = 256
+
 func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest Manifest) *Error {
 	if manifest.ArtifactDigest != invocation.ArtifactDigest {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "artifact digest mismatch between request and manifest"}
@@ -1396,6 +1412,9 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id " + nomadEvaluatedText}
 	}
 	for _, arg := range invocation.Argv {
+		if len(arg) > maxProcessStringBytes {
+			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.argv has an argument longer than %d bytes, which Linux cannot start a program with: put the data in a mount", maxProcessStringBytes)}
+		}
 		if !nomadPassesAsWritten(arg) {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.argv " + nomadEvaluatedText}
 		}
@@ -1419,6 +1438,9 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 		}
 		if _, ok := allowedEnv[key]; !ok {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment key is not allowed by the runtime interface: %s", key)}
+		}
+		if len(key)+len("=")+len(value) > maxProcessStringBytes {
+			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("environment entry %s is longer than %d bytes, which Linux cannot start a program with: put the value in a mount", key, maxProcessStringBytes)}
 		}
 	}
 	if err := validateRuntimeMounts(invocation.Mounts); err != nil {
@@ -1500,15 +1522,20 @@ func newDependencyClient(cfg esconfig.DependencyConfig, dependencyName string) (
 		Certificates: []tls.Certificate{certificate},
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. These two limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig:     tlsConfig,
 	}
 
 	return &dependencyClient{
 		dependencyName: strings.TrimSpace(dependencyName),
 		baseURL:        baseURL,
 		client: &http.Client{
-			Timeout:   time.Duration(cfg.TimeoutSeconds) * time.Second,
+			Timeout:   timeout,
 			Transport: observability.WrapRoundTripper("execution", strings.TrimSpace(dependencyName), true, transport),
 			// A redirect is the dependency's answer, never an instruction:
 			// following one would let a compromised ARS or EGS make ES send
@@ -1570,7 +1597,7 @@ func newEd25519Verifier(cfg esconfig.SignerVerifierConfig) (*ed25519Verifier, er
 	}, nil
 }
 
-func (v *ed25519Verifier) verifyDetached(canonical []byte, keyID string, algorithm string, signatureB64 string) error {
+func (v *ed25519Verifier) verifyDetached(message []byte, keyID string, algorithm string, signatureB64 string) error {
 	if strings.TrimSpace(keyID) != v.keyID {
 		return fmt.Errorf("unexpected signing key id")
 	}
@@ -1581,7 +1608,7 @@ func (v *ed25519Verifier) verifyDetached(canonical []byte, keyID string, algorit
 	if err != nil {
 		return fmt.Errorf("decode signature: %w", err)
 	}
-	if !ed25519.Verify(v.publicKey, canonical, signature) {
+	if !ed25519.Verify(v.publicKey, message, signature) {
 		return fmt.Errorf("signature verification failed")
 	}
 	return nil

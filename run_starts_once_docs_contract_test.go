@@ -15,7 +15,7 @@ func TestRunStartsOnceAndLostIsNoEndAreDocumented(t *testing.T) {
 	document := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 
 	assertContainsAll(t, "status contract", compactDocSection(t, document, "## 7. Status contract", "## 8. Logs contract"),
-		"- If the job exists but no allocation is yet selected, status still succeeds with `status = \"submitted\"`. - While Nomad shows an allocation of the run and the run is not over (section 12), status returns `status = \"running\"`. - Once the run is over (section 12), status returns `status = \"terminal\"`.",
+		"- If Nomad shows no allocation of the run and the run is not over (section 12), status still succeeds with `status = \"submitted\"`. - While Nomad shows an allocation of the run and the run is not over (section 12), status returns `status = \"running\"`. - Once the run is over (section 12), status returns `status = \"terminal\"`.",
 		"failure is expressed through terminal state plus `exit_code` when available. A status that is not terminal has no `exit_code`. `exit_code` is `0` only when the run's supervisor recorded that (section 12).",
 		"- `exit_code` `125` says that the runtime started the run's container again, that this start ran nothing (section 12A), and that nobody saw how the start before it ended, unless the workload itself exited with `125`. - `exit_code` `123` says that the run's first start came too late and ran nothing (section 12A), unless the workload itself exited with `123`.")
 	assertContainsAll(t, "status contract's bounded slice", compactDocSection(t, document, "## 7. Status contract", "## 8. Logs contract"),

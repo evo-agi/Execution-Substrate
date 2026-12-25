@@ -2944,10 +2944,10 @@ func linuxSetupFakeSudo(args []string, stdin io.Reader, stdout io.Writer, stderr
 	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "update"}) {
 		return linuxSetupFakeRecord("sudo apt-get update", stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "docker.io"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "needrestart", "unattended-upgrades", "docker.io"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "nomad", "vault"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "vault"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
 	if linuxSetupFakeArgsEqual(args, []string{"rm", "-rf", "/usr/local/go"}) {
@@ -4201,22 +4201,6 @@ func requireBringupCapabilities(t *testing.T) {
 	if err != nil || !strings.Contains(string(output), "bringup-host-loopback-ok") {
 		t.Skipf("slice 0 bringup requires Docker host networking that preserves host loopback; err=%v output=%s", err, string(output))
 	}
-}
-
-func executionLoopRunIDFromOutput(t *testing.T, output string) string {
-	t.Helper()
-
-	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(line, "execution: success run_id=") {
-			pieces := strings.Split(line, "run_id=")
-			if len(pieces) < 2 {
-				continue
-			}
-			return strings.Fields(pieces[1])[0]
-		}
-	}
-	t.Fatalf("expected execute-loop run_id in output, got %s", output)
-	return ""
 }
 
 func readExecutionLoopResultFromWorkdirBase(t *testing.T, workdirBase string) executionLoopResult {

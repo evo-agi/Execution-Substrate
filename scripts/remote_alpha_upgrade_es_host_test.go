@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -1466,6 +1467,9 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	if summary["result"] != "applied" || summary["shape"] != "locked-http" {
 		t.Fatalf("summary result %v, shape %v", summary["result"], summary["shape"])
 	}
+	if problem, ok := summary["after_problem"]; ok || !reflect.DeepEqual(summary["after"], wantHostState("active", "active")) {
+		t.Fatalf("after a good apply the summary has the state %v and the problem %v", summary["after"], problem)
+	}
 	for _, name := range []string{"manifest.json", "created.json", "payload/es", "payload/es-runtime-support", "payload/esconfigcheck"} {
 		if _, err := os.Lstat(filepath.Join(backupDir, name)); err != nil {
 			t.Errorf("backup lacks %s: %v", name, err)
@@ -2189,11 +2193,11 @@ func TestRemoteAlphaUpgradeESBuildRefusals(t *testing.T) {
 	}
 }
 
-// The ES upgrade's build shares the build inputs block of the AGS
+// The ES upgrade's build shares the build inputs block of the service
 // upgrade's, so it builds in a new build root too; these cases check what
 // the ES upgrade adds (its three binaries, their build info, its provenance)
 // and that its build takes the block's refusals, with the fixture and the
-// fake go of the AGS upgrade's build tests (newBuildRepo).
+// fake go of the service upgrade's build tests (newBuildRepo).
 func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -2225,7 +2229,7 @@ func TestRemoteAlphaUpgradeESBuildChecksToolchainCheckoutAndBuildInfo(t *testing
 		{name: "another Go", goVer: "go1.26.1", says: "the build needs go1.26.12, found 'go1.26.1'"},
 		{name: "the checkout is at another commit", commit: strings.Repeat("b", 40), says: "the checkout is at %s, not " + strings.Repeat("b", 40)},
 		// The checkout's tracked files are compared with the commit by the
-		// block itself, as for the AGS upgrade's build
+		// block itself, as for the service upgrade's build
 		// (TestAGSUpgradeBuildRefuses), so a change the index hides is
 		// refused too (check 3 of the AGS upgrade, T93-1).
 		{name: "a changed tracked file", prepare: func(r *agsBuildRepo) {
@@ -3226,7 +3230,10 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// N20-1).
 		const heldBy = "another apply, rollback or restore of this upgrade, a run of the user identity helper " +
 			"(scripts/remote_alpha_user_identity.sh), of the signing key rotation " +
-			"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade (scripts/remote_alpha_upgrade_service.sh), " +
+			"of the host updates (scripts/remote_alpha_host_updates.sh), " +
+			"of the ES config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS " +
+			"hardening (scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) " +
 			"or of the recovery reissue, or a shell opened at " +
 			"step 6 of the user identity runbook (Network access), " + held + ". Run this again once it has finished " +
 			"(fuser -v /run/execution-substrate-remote-alpha-user-identity.lock lists each process that has it open)"
@@ -3335,8 +3342,8 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		// F19-1). The refusal is matched whole (N19-1).
 		modeRefusal := func(mode os.FileMode) string {
 			return fmt.Sprintf("the lock file %[1]s can be opened by other accounts (mode %04[2]o), and any of them "+
-				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, the AGS "+
-				"upgrade and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
+				"could hold it and keep the ES upgrade, the user identity helper, the signing key rotation, the service "+
+				"upgrade, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. Once none of them runs (fuser -v %[1]s "+
 				"lists each process that has it open), remove it and run this again: the next run makes it 0600",
 				helperLock[1], mode)
 		}

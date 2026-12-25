@@ -100,6 +100,36 @@ execution-substrate/scripts TestRemoteAlphaUpgradeESApplyRollsBackWhenInterrupte
 execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackFailuresAreReported
 execution-substrate/scripts TestRemoteAlphaUpgradeESApplySurvivesALostSession
 execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding
+# Rows of the rollback and restore reports. Each needs an apply that gets past
+# the issue of Nomad's TLS material, which stops on macOS at "mv -T", as
+# described above; so the failure that the row prepares never comes, or the
+# good rollback starts from another state.
+# TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback is listed whole:
+# seven of its eight rows fail there, and the name of one holds a dot, which
+# a line of this list can't. Its row "a service that does not start" would
+# pass; go.yml runs it.
+execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreTriesEveryFile/a_middle_file_that_cannot_be_put_back_leaves_the_others_back_and_services_stopped
+execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackFailedReportsAfterRollback
+execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON/rollback_by_hand
+execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON/rollback_by_hand_when_the_health_state_cannot_be_read
+execution-substrate/scripts TestRemoteAlphaUpgradeESRollbackAndRestoreFailPrintJSON/rollback_by_hand_when_a_service_does_not_stop
+execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState/rollback_exits_1_when_the_services_cannot_be_read_after_a_good_restore
+execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState/apply_records_rolled_back_unhealthy_when_the_services_cannot_be_read_after_a_good_restore
+execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState/rollback_exits_1_when_the_health_answers_cannot_be_read_the_second_time
+execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState/rollback_exits_1_when_the_health_answers_cannot_be_read_before_they_are_ready
+execution-substrate/scripts TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged/rollback_by_hand_prints_and_acts_as_before
+execution-substrate/scripts TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged/apply_records_the_same_good_rollback
+# Tests of what a restore reports. Each row needs the same apply, so each of
+# these tests is listed whole.
+execution-substrate/scripts TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy
+execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreNeedsReadyAnswers
+execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreNeedsNomadToStart
+execution-substrate/scripts TestRemoteAlphaUpgradeESFailedRestoreNeverSaysRestored
+execution-substrate/scripts TestRemoteAlphaUpgradeESReportSurvivesAnUnwritableSummary
+execution-substrate/scripts TestRemoteAlphaUpgradeESLastLookDecides
+execution-substrate/scripts TestRemoteAlphaUpgradeESTheReportedLookIsTheOneJudged
+execution-substrate/scripts TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState
+execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreAsksAgain
 
 
 # Tests that skip themselves on the runner.
@@ -196,17 +226,49 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # it as root.
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# The test that the AGS upgrade runs the payload's agsconfigcheck as AGS's
+# The test that the host updates refuse a host where one of Nomad's or the
+# update window's files or folders is not root's alone gives them to another
+# account, which needs root. The macOS runner runs the tests without root, so
+# it skips itself. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnotherOwnerAsRoot
+
+# The test that the host updates refuse a file or folder that not even root
+# can replace makes one immutable, which needs root. The
+# macOS runner runs the tests without root, so it skips itself. go.yml runs it
+# as root.
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
+
+# The test that the lock function refuses a lock file with a POSIX access
+# control list entry writes the entry as the Linux attribute
+# system.posix_acl_access, which macOS does not have. The other subtests run
+# here.
+skips-itself execution-substrate/scripts TestRemoteAlphaUserIdentityLockRefusals/access_control_list
+
+# The ES binary deployment's apply reads the program that a real process runs
+# from /proc, and the ES config/TLS preparation's wrapper reads the staged
+# files with "stat --printf" of GNU coreutils. macOS has neither. Both
+# happen only on the box; the tests beside these two use stand-ins and run
+# here.
+skips-itself execution-substrate/scripts TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc
+skips-itself execution-substrate/scripts TestRemoteAlphaStageESConfigTLSPrepReadsTheRealStat
+
+# The test that the service upgrade runs the payload's agsconfigcheck as AGS's
 # account with no other groups starts a program as another account, which
 # needs root. The macOS runner runs the tests without root, so it skips
 # itself. go.yml runs it as root.
-skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot
+skips-itself execution-substrate/scripts TestServiceUpgradeRunsTheCheckerAsTheServiceWithNoOtherGroupsAsRoot
 
-# The test that the AGS upgrade's build refuses a Go folder that another
+# The test that the service upgrade's build refuses a Go folder that another
 # account owns gives a folder to another account, which needs root. The
 # macOS runner runs the tests without root, so it skips itself. go.yml runs
 # it as root.
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
+
+# The test that the service upgrade does not believe a failure marker or a run
+# mark of ARS that another account owns gives a file to another account, which
+# needs root. The macOS runner runs the tests without root, so it skips
+# itself. go.yml runs it as root.
+skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
 
 # The supported-local renderer's signing key tests source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
@@ -214,6 +276,19 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 # the first, and runs the second as root.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
+
+# The tests of the files that the supported-local setup writes secrets into
+# source the same script, for the same reason. go.yml runs all four.
+skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
+skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
+skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
+skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
+
+# These tests run the ES service TLS renewal's internal helper, which works
+# with the openssl and install of the Linux box; each skips itself on any other
+# system. go.yml runs both.
+skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles
+skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces
 
 # The SPIRE agent helper's pin refusing a copy directory that another account
 # owns, for the reason that environment-only-tests.txt gives: giving a
@@ -225,8 +300,11 @@ skips-itself execution-substrate/scripts TestRemoteAlphaSPIREAgentPinRefusesACop
 # with prctl before it reads anything, and stops on a host where it cannot.
 # macOS has no prctl, so each of these tests skips itself. The helper runs
 # only on the box.
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapAcceptsSpiffePrefixTrustDomainMap
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapAcceptsTrailingSlashOnConfiguredVaultAddress
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapConfigLoadFailureWritesSafeSummaryBeforePrompts
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapConfigUnreadablePreflightFailsBeforePrompts
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapEmptyPromptSecretsAreRefused
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapFakeVaultWritesExpectedObjectsAndSafeSummary
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapIgnoresNonJWTSVIDRSAKeys
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapPreflightFailsBeforePromptsAndVaultWrites
@@ -235,6 +313,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRefusesWhenTheProcessStaysDumpable/unchanged
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites/authority
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites/authority_partial
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites/generate_root_access
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites/proof_value
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites/standing_root_tokens
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidChoicesBeforePromptsAndVaultWrites/standing_root_tokens_revoke_needs_unseal_key
@@ -243,18 +322,41 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/cidr_invalid
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/max_ttl_above_ceiling
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/max_ttl_not_duration
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/max_ttl_one_second_above_ceiling
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/ttl_above_max
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/ttl_not_duration
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/ttl_one_second_above_max
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsInvalidRoleTokenLimitsBeforePromptsAndVaultWrites/ttl_zero
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRejectsMisalignedConfigBeforePrompts
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapReusesExistingMounts/existing_jwt_auth_mount
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapReusesExistingMounts/existing_kv_mount
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapRoleTokenLimitBoundaries
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSelectsValidationKeysForWorkloadTrustDomain
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapShortLivedTokenRevokeFailureReportsWarning
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpireBundlePreflightFailsBeforePromptsAndVaultWrites
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/command_missing
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/invalid_json
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/json_not_object
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/no_jwt_svid_rsa_key
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/trust_domain_keys_not_list
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/trust_domain_missing
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSpirePreflightRefusals/trust_domain_wrong_spiffe_prefix
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapStandingRootTokens/report
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapStandingRootTokens/revoke
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesGeneratedTokens/generated_root_token_in_summary
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesGeneratedTokens/short_lived_token_in_summary
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesSecretValues/authority_secret_in_summary
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapSummaryRedactionRefusesSecretValues/proof_secret_in_summary
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/as_configured_refused
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/config_already_mentions_the_setting
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/config_not_writable
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/enables_generates_revokes_the_root_token_then_restores
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/missing_config
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/needs_unseal_key_authority
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/no_final_newline
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/relative_config_path
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/reload_command_missing
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/reload_command_unparseable
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/reload_fails
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/reload_has_no_effect
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapTemporaryGenerateRootAccess/restore_reload_fails
@@ -280,6 +382,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstr
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary/proof_secret_runtime_identity_vault_login
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary/runtime_identity_policy
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary/service_execution_role
+skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapVaultAPIFailuresWriteSafePhaseSummary/vault_auth_failed
 skips-itself execution-substrate/scripts TestRemoteAlphaVaultWorkloadAuthBootstrapWritesAllValidationKeysForWorkloadTrustDomain
 
 # The box modes of the user caller identity helper run only on the box, with
@@ -319,7 +422,48 @@ skips-itself execution-substrate/scripts TestUserIdentityRevokeBackupFailureSays
 skips-itself execution-substrate/scripts TestUserIdentityRevokeGoesOnWithADriftedCAKeyMode
 skips-itself execution-substrate/scripts TestUserIdentityRevokeRemovesEveryCopyAndGrant
 skips-itself execution-substrate/scripts TestUserIdentityRollbackChecksTheRestoredBytes
+skips-itself execution-substrate/scripts TestUserIdentityRuleCSRAndCertificateProfiles
+skips-itself execution-substrate/scripts TestUserIdentityRuleDEREncodingChecks
+skips-itself execution-substrate/scripts TestUserIdentityRulePermissionsCleanupAndRedaction
+skips-itself execution-substrate/scripts TestUserIdentityRuleRefusalsOnFilesConfigsAndModes
+skips-itself execution-substrate/scripts TestUserIdentityRuleStatusCheckAndLimits
 skips-itself execution-substrate/scripts TestUserIdentityStatusAndReplaceGoOnWithABadCAKey
 skips-itself execution-substrate/scripts TestUserIdentityStatusFlagsDrift
 skips-itself execution-substrate/scripts TestUserIdentityStatusReadsBindingsAndRules
 skips-itself execution-substrate/scripts TestUserIdentityStopSignalsLeaveNoHalfChange
+
+# Rows that ask a stand-in Nomad with the host's own curl. Apple's curl has no
+# TLS 1.3 (--tlsv1.3 fails), which the scripts require, so they skip themselves.
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitBootstrapLeaderDeadline
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitBootstrapLostAnswerKeepsSecret
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitBootstrapTokenCheckNoAnswerStops/never_answers_with_a_saved_secret
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitBootstrapTokenCheckNoAnswerStops/never_answers_without_a_saved_secret
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitBootstrapTokenCheckNoAnswerStops/status_line_then_breaks_off
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/check_nomad_ready_once_acl_self
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/check_nomad_ready_once_agent_self
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/check_nomad_ready_once_anonymous_policy
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/check_nomad_ready_once_leader
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/check_nomad_ready_once_nodes
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/qualify_supported_substrate_agent_self
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/qualify_supported_substrate_leader
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitCurlCallsNameTheHangingRequest/qualify_supported_substrate_nodes
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-after-tls/bootstrap_nomad_acl
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-after-tls/check_nomad_ready_once
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-after-tls/qualify_supported_substrate
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-after-tls/wait_for_nomad_leader
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-after-tls/wait_for_nomad_ready
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-handshake/bootstrap_nomad_acl
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-handshake/check_nomad_ready_once
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-handshake/qualify_supported_substrate
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-handshake/wait_for_nomad_leader
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitFunctionsStopOnHangingServer/hang-handshake/wait_for_nomad_ready
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitLeaderRequestMustSucceed/close
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitLeaderRequestMustSucceed/stall
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitLeaderWaitPausesBetweenTries/bootstrap_nomad_acl
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitLeaderWaitPausesBetweenTries/wait_for_nomad_leader
+
+# The bring-up's node summary reads /proc/cpuinfo here, and macOS has none.
+skips-itself execution-substrate/scripts TestNomadCheckTimeLimitMissingDetailPartsAreTreatedAsBefore/missing_Attributes/nomad_ready_summary
+
+# The row prints the public key to /dev/full, and macOS has no such device.
+skips-itself execution-substrate/scripts/internal/signingkeygen TestCommandRefusesBadUsageFailedWritesAndAFullOutput/output_to_/dev/full

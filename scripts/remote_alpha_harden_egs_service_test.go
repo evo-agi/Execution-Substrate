@@ -46,6 +46,10 @@ fi
 exec /usr/bin/id "$@"
 `, egsGroups))
 	writeExecutable(t, dir, "getent", `#!/bin/sh
+if [ "$1" = "group" ] && [ "$2" = "root" ]; then
+  echo "root:x:$(/usr/bin/id -g):"
+  exit 0
+fi
 if [ "$1" = "group" ] && [ "$2" = "egs" ]; then
   echo `+fmt.Sprintf("%q", egsGroupEntry)+`
   exit 0
@@ -62,7 +66,7 @@ exit 2
 	writeExecutable(t, dir, "useradd", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "chown", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
-case "$1" in
+`+serviceConfigLockHeldAtRestart(egsConfigPath)+`case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
@@ -74,11 +78,19 @@ case "$1" in
     ;;
   show)
     service="$2"
+    if [ "$4" = MainPID ]; then
+      echo `+serviceDropinPID+`
+      exit 0
+    fi
+    if [ "$4" = DropInPaths ]; then
+      exit 0
+    fi
     case "$service" in
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
+UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
@@ -125,7 +137,7 @@ esac
 exit 1
 `, egsBinaryPath, egsBinaryPath, egsConfigPath, egsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
-url=""
+`+serviceConfigCurlTimeLimits+`url=""
 wformat=""
 prev=""
 for arg in "$@"; do
@@ -202,6 +214,7 @@ func egsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, 
 remote_alpha_egs_hardening_expected_binary_path=%q
 remote_alpha_egs_hardening_expected_config_path=%q
 remote_alpha_egs_hardening_expected_healthcheck_env_path=%q
+remote_alpha_egs_hardening_expected_user_identity_lock_path=%q
 remote_alpha_egs_hardening_expected_service_unit_path=%q
 remote_alpha_egs_hardening_expected_service_dropin_dir=%q
 remote_alpha_egs_hardening_expected_service_dropin_path=%q
@@ -211,12 +224,26 @@ remote_alpha_egs_hardening_expected_ags_config_path=%q
 remote_alpha_egs_hardening_expected_es_config_path=%q
 remote_alpha_egs_hardening_expected_bind_address=%q
 remote_alpha_egs_hardening_expected_port=%q
-`, binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath, "127.0.0.1", "8443")
+`, binaryPath, configPath, healthcheckEnvPath, serviceConfigLockPath(configPath), unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath, "127.0.0.1", "8443")
 }
 
 func TestRemoteAlphaEGSHardeningPassWritesSummaryAndDropIn(t *testing.T) {
 	t.Parallel()
+	runEGSHardening(t, "")
+}
 
+// runEGSHardening runs the whole tool and checks what it writes. With silentURL,
+// the service at that URL accepts the call and never answers: then it checks
+// only that the tool ends and lets go of the lock.
+func runEGSHardening(t *testing.T, silentURL string) {
+	t.Helper()
+	runEGSHardeningWithProcess(t, silentURL, "egs:egs")
+}
+
+// runEGSHardeningWithProcess gives the account of EGS's process after the
+// restart. With another account than EGS's, it checks only how the tool fails.
+func runEGSHardeningWithProcess(t *testing.T, silentURL, account string) {
+	t.Helper()
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
@@ -356,8 +383,9 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "egs-service-hardening-summary.json")
 
 	ownerships := map[string]string{
-		egsConfigPath:   fmt.Sprintf("root:egs 640 %s", egsConfigPath),
-		dedicatedTLSDir: fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
+		"/proc/" + serviceDropinPID: account,
+		egsConfigPath:               fmt.Sprintf("root:egs 640 %s", egsConfigPath),
+		dedicatedTLSDir:             fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "egs-server-cert.pem"): fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "egs-server-key.pem"):  fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
@@ -374,18 +402,26 @@ ExecStart=%s -config %s
 		arsBinaryPath,
 		arsConfigPath,
 		"egs",
-		"egs:x:993:",
+		fmt.Sprintf("egs:x:%d:", os.Getgid()),
 		[]string{
-			"egs:x:993:993::/nonexistent:/usr/sbin/nologin",
-			"alice:x:1000:1000::/home/alice:/bin/zsh",
+			fmt.Sprintf("egs:x:993:%d::/nonexistent:/usr/sbin/nologin", os.Getgid()),
+			fmt.Sprintf("alice:x:1000:%d::/home/alice:/bin/zsh", os.Getgid()+1),
 		},
 		ownerships,
 	)
 
-	output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin,
+	output, err := runSourcedEGSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,
 		"REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=false",
-	), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
+	)...), egsHardeningExpectedSliceShell(egsBinaryPath, egsConfigPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sourceTLSDir, dedicatedTLSDir, agsConfigPath, esConfigPath)+"remote_alpha_egs_hardening_main")
+	if silentURL != "" {
+		requireServiceConfigToolEndedAfterASilentService(t, serviceConfigLockPath(egsConfigPath), summaryPath, output, err)
+		return
+	}
+	if account != "egs:egs" {
+		requireServiceProcessFailure(t, "egs", account, summaryPath, string(output), err)
+		return
+	}
 	if err != nil {
 		t.Fatalf("EGS hardening helper failed: %v\n%s", err, output)
 	}

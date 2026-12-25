@@ -1,13 +1,16 @@
 package admission
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,7 +30,10 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 	)
 	exactResponse := fakeNomadResponse(http.StatusOK, exact, -1)
 	exactProbe := exactResponse.Body.(*readCloseProbe)
-	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+	client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
+		if request.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("submit request Content-Type = %q", request.Header.Get("Content-Type"))
+		}
 		return exactResponse
 	})
 	evalID, err := client.submitJob(context.Background(), job)
@@ -45,6 +51,7 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 		"trailing":        []byte(`{"EvalID":"eval"} trailing`),
 		"second document": []byte(`{"EvalID":"eval"} {}`),
 		"missing eval":    []byte(`{"CompatibleUnknown":true}`),
+		"whitespace eval": []byte(`{"EvalID":" \t "}`),
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
@@ -86,6 +93,67 @@ func TestSubmitNomadResponseBoundAndOneDocument(t *testing.T) {
 				t.Fatal("registration response body was not closed")
 			}
 		})
+	}
+
+	baseURL, err := url.Parse("http://nomad.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transportFailure := &nomadClient{
+		baseURL: baseURL,
+		token:   testNomadToken,
+		client: &http.Client{Transport: resolvedPlanRoundTripper(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("connection lost")
+		})},
+	}
+	if _, err := transportFailure.submitJob(context.Background(), job); err == nil {
+		t.Fatal("registration transport failure succeeded")
+	}
+	truncated := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
+		return truncatedNomadResponse(`{"EvalID":"eval-`)
+	})
+	if evalID, err := truncated.submitJob(context.Background(), job); err == nil || evalID != "" {
+		t.Fatalf("truncated registration response = evalID %q, err %v; want no result and an error", evalID, err)
+	}
+}
+
+func TestSubmitRefusesTruncatedNomadRegistrationBody(t *testing.T) {
+	fixture := newPreparedArtifactFixture(t)
+	service, _, _ := newAdmissionTestService(t, fixture)
+	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
+		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
+	})
+	fixture = fixture.withPayload(t, policyPayload)
+	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+	baseURL, err := url.Parse("http://nomad.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfBody := clientTokenSelfBody(testNomadToken, "client", "a1b2c3d4-0000-4000-8000-000000000001")
+	service.nomadClient = &nomadClient{
+		baseURL:    baseURL,
+		datacenter: "dc1",
+		token:      testNomadToken,
+		client: &http.Client{Transport: resolvedPlanRoundTripper(func(request *http.Request) (*http.Response, error) {
+			switch request.URL.Path {
+			case "/v1/acl/token/self":
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(selfBody)), ContentLength: int64(len(selfBody))}, nil
+			case "/v1/acl/policy/anonymous":
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("")), ContentLength: 0}, nil
+			case "/v1/jobs":
+				return truncatedNomadResponse(`{"EvalID":"eval-`), nil
+			default:
+				t.Fatalf("unexpected Nomad request %s %s", request.Method, request.URL.Path)
+				return nil, nil
+			}
+		})},
+	}
+	result, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
+	if publicErr == nil || publicErr.Status != http.StatusServiceUnavailable || publicErr.Code != codeSubmissionFailed || publicErr.Message != "execution submission failed" {
+		t.Fatalf("submit error = %+v, want 503 %s %q", publicErr, codeSubmissionFailed, "execution submission failed")
+	}
+	if result != (SubmitResult{}) {
+		t.Fatalf("failed submit returned result %+v", result)
 	}
 }
 
@@ -454,6 +522,76 @@ func TestResolvedPlanCustodyRepairMountNamesSubmitHandoff(t *testing.T) {
 	contents := filepath.Join(stagingRoot, result.RunID, "mounts", "00", "contents")
 	assertFileContent(t, filepath.Join(contents, "dir ", "a"), "space")
 	assertFileContent(t, filepath.Join(contents, "dir", "a"), "plain")
+}
+
+func TestSubmitRejectsOccupiedMountEntryBeforeNomad(t *testing.T) {
+	const occupiedName = "blocked"
+	for _, test := range []struct {
+		name        string
+		typeflag    byte
+		wantMessage string
+	}{
+		{"file", tar.TypeReg, "mount payload file creation failed"},
+		{"directory", tar.TypeDir, "mount payload directory creation failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
+			archive := mustRuntimeMountArchiveBytes(t,
+				runtimeMountArchiveEntry{name: staticScriptEntrypointName, body: []byte(benignPolicyFixtureText()), typeflag: tar.TypeReg, mode: 0o755},
+				runtimeMountArchiveEntry{name: occupiedName, typeflag: test.typeflag, mode: 0o755},
+			)
+			fixture = fixture.withPayload(t, archive)
+			service, _, _ := newAdmissionTestService(t, fixture)
+			request := fixture.prepareRequest()
+			request.Invocation.Mounts = []RuntimeMount{{
+				Source:     MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest},
+				TargetPath: "/execution/mounts/config",
+				ReadOnly:   true,
+			}}
+			service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, archive, nil))
+			prepared, prepareErr := service.Prepare(testCallerContext(), request)
+			if prepareErr != nil || !prepared.Success {
+				t.Fatalf("Prepare refused the request before staging: prepared=%+v err=%+v", prepared, prepareErr)
+			}
+			nomadCalls := 0
+			service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				nomadCalls++
+				t.Fatalf("occupied mount entry must precede Nomad registration, got %s %q", request.Method, request.URL.Path)
+			}))
+			if beforeStagingChildRegistrationStatForTest != nil {
+				t.Fatal("staging registration hook is already installed")
+			}
+			hookCalls := 0
+			var occupyErr error
+			beforeStagingChildRegistrationStatForTest = func(relativePath string, fd int, directory bool) {
+				if !directory || relativePath != executionMountsStageDirName+"/00/contents" {
+					return
+				}
+				hookCalls++
+				occupiedFD, openErr := unix.Openat(fd, occupiedName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0o600)
+				if openErr != nil {
+					occupyErr = openErr
+					return
+				}
+				occupyErr = unix.Close(occupiedFD)
+			}
+			t.Cleanup(func() { beforeStagingChildRegistrationStatForTest = nil })
+			result, publicErr := service.Submit(testCallerContext(), request)
+			if occupyErr != nil {
+				t.Fatalf("occupy staged mount entry: %v", occupyErr)
+			}
+			if hookCalls != 1 {
+				t.Fatalf("staging registration hook calls = %d, want 1", hookCalls)
+			}
+			if result != (SubmitResult{}) {
+				t.Fatalf("failed mount staging returned a result: %+v", result)
+			}
+			if nomadCalls != 0 {
+				t.Fatalf("failed mount staging made %d Nomad calls", nomadCalls)
+			}
+			assertFixedPublicError(t, publicErr, http.StatusConflict, codeMountArtifactInvalid, test.wantMessage)
+		})
+	}
 }
 
 func TestSubmitRejectsRootTopologyDriftBeforeStagingClaimAndNomad(t *testing.T) {

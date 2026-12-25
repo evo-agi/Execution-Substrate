@@ -57,9 +57,8 @@ const (
 	helperCapsLogPrefix            = "RUNTIME-HELPER-CAPS"
 	workloadBoundaryLogPrefix      = "RUNTIME-WORKLOAD-BOUNDARY"
 
-	dockerDaemonCapabilitySkipPrefix      = "integration test requires healthy Docker daemon"
-	dockerBackedNomadCapabilitySkipPrefix = "integration test requires healthy Docker-backed Nomad client"
-	runtimeIdentityCapabilitySkipPrefix   = "runtime identity integration requires Linux/Nomad/Docker substrate with bind-mounted SPIRE Workload API Unix socket support"
+	dockerDaemonCapabilitySkipPrefix    = "integration test requires healthy Docker daemon"
+	runtimeIdentityCapabilitySkipPrefix = "runtime identity integration requires Linux/Nomad/Docker substrate with bind-mounted SPIRE Workload API Unix socket support"
 )
 
 var dockerDaemonCapabilityProbe struct {
@@ -2108,13 +2107,6 @@ func runtimeIdentityCapabilitySkipReason(detail string) string {
 	return runtimeIdentityCapabilitySkipPrefix + "; capability probe failed: " + detail
 }
 
-func dockerBackedNomadCapabilitySkipReason(detail string) string {
-	if strings.TrimSpace(detail) == "" {
-		return dockerBackedNomadCapabilitySkipPrefix + "; capability probe failed"
-	}
-	return dockerBackedNomadCapabilitySkipPrefix + "; capability probe failed: " + detail
-}
-
 func dockerDaemonCapabilitySkipReason(detail string) string {
 	if strings.TrimSpace(detail) == "" {
 		return dockerDaemonCapabilitySkipPrefix + "; capability probe failed"
@@ -2835,10 +2827,6 @@ type nomadHarnessConfigValues struct {
 	clientCPUOverride string
 }
 
-func startNomadHarness(t *testing.T, rootDir string) *nomadHarness {
-	return startNomadHarnessWithOptions(t, rootDir, nomadHarnessOptions{})
-}
-
 func startNomadHarnessWithOptions(t *testing.T, rootDir string, opts nomadHarnessOptions) *nomadHarness {
 	t.Helper()
 
@@ -3195,25 +3183,6 @@ func allReasonsHaveZeroCPU(reasons []string) bool {
 	return true
 }
 
-func (n *nomadHarness) waitForJob(t *testing.T, jobID string) {
-	t.Helper()
-
-	client := n.httpClient(2 * time.Second)
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		response, err := client.Get(n.addr + "/v1/job/" + jobID)
-		if err == nil {
-			io.Copy(io.Discard, response.Body)
-			response.Body.Close()
-			if response.StatusCode == http.StatusOK {
-				return
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatalf("nomad job %s did not appear", jobID)
-}
-
 func (n *nomadHarness) waitForExecutionJob(t *testing.T, runID string) string {
 	t.Helper()
 
@@ -3423,22 +3392,6 @@ func (n *nomadHarness) tryFetchAllocation(allocationID string) (nomadAllocationS
 		return nomadAllocationSummary{}, false
 	}
 	return payload, true
-}
-
-func (n *nomadHarness) fetchAllocation(t *testing.T, allocationID string) nomadAllocationSummary {
-	t.Helper()
-
-	response, err := n.httpClient(2 * time.Second).Get(n.addr + "/v1/allocation/" + allocationID)
-	if err != nil {
-		t.Fatalf("fetch allocation %s: %v", allocationID, err)
-	}
-	defer response.Body.Close()
-
-	var payload nomadAllocationSummary
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode allocation %s: %v", allocationID, err)
-	}
-	return payload
 }
 
 func (n *nomadHarness) allocLogs(t *testing.T, allocationID string) string {
