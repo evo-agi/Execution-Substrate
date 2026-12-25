@@ -24,14 +24,20 @@ type timeLimitedRegistryTransport struct {
 	uploads       int
 	registerCalls int
 	holdUpload    int
+	failHeld      bool
+	uploadDigests []string
 }
 
 func (t *timeLimitedRegistryTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	switch {
 	case request.Method == http.MethodPut && strings.HasPrefix(request.URL.Path, "/v1/blobs/"):
 		t.uploads++
+		t.uploadDigests = append(t.uploadDigests, strings.TrimPrefix(request.URL.Path, "/v1/blobs/"))
 		if t.uploads == t.holdUpload {
 			<-request.Context().Done()
+			if t.failHeld {
+				return nil, request.Context().Err()
+			}
 		}
 		return &http.Response{
 			StatusCode:    http.StatusCreated,
@@ -51,6 +57,33 @@ func (t *timeLimitedRegistryTransport) RoundTrip(request *http.Request) (*http.R
 		}, nil
 	default:
 		return nil, &registryRequestError{operation: "unexpected request", err: io.ErrUnexpectedEOF}
+	}
+}
+
+// byteWithError returns one byte together with its error on its first read.
+type byteWithError struct{ err error }
+
+func (r byteWithError) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = ' '
+	return 1, r.err
+}
+
+// A refusal longer than the bound is cut and logged as truncated even when
+// the read that reached the bound also failed: it is not a read error.
+func TestARefusalLongerThanTheBoundIsNotAReadError(t *testing.T) {
+	body := io.MultiReader(
+		strings.NewReader(strings.Repeat(" ", maxRegistryAnswerBytes)),
+		byteWithError{err: io.ErrUnexpectedEOF},
+	)
+	answer := newRegistryStatusError("the upload of blob sha256:00", &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Body:       io.NopCloser(body),
+	})
+	if !answer.truncated || answer.bodyBytes != maxRegistryAnswerBytes || answer.readErr != nil {
+		t.Fatalf("longer refusal = %q, truncated %v, %d bytes, read error %v", answer.body, answer.truncated, answer.bodyBytes, answer.readErr)
 	}
 }
 
@@ -88,7 +121,7 @@ func registryTestResponse(request *http.Request, status int, body string) *http.
 }
 
 // When AGS's own time is over before the first upload, Publish sends no
-// upload and no registration and answers the not-registered message.
+// upload and no registration and answers that this publish registered nothing.
 func TestPublishOutOfTimeBeforeUploadsSendsNothingToTheRegistry(t *testing.T) {
 	buffer := captureLog(t)
 	transport := &timeLimitedRegistryTransport{}
@@ -109,15 +142,61 @@ func TestPublishOutOfTimeBeforeUploadsSendsNothingToTheRegistry(t *testing.T) {
 	if len(events) != 1 {
 		t.Fatalf("logged %d artifact_registry_failure events, want 1", len(events))
 	}
+	operation, _ := events[0]["operation"].(string)
 	logged, _ := events[0]["error"].(string)
-	if !strings.Contains(logged, "AGS ran out of time") || !strings.Contains(logged, "before the registration was sent") {
-		t.Fatalf("logged %v, want AGS's own time over before the registration was sent", events[0])
+	if !strings.HasPrefix(operation, "the upload of blob sha256:") ||
+		!strings.Contains(logged, "AGS ran out of time") ||
+		!strings.Contains(logged, "before this publish sent its registration") ||
+		!strings.Contains(logged, "this publish registered nothing") {
+		t.Fatalf("logged %v, want the upload step and AGS's own time over before this publish sent its registration", events[0])
+	}
+}
+
+// When AGS's own time ends during an upload, the log event names the upload of
+// that blob by its digest and says that this publish registered nothing.
+func TestPublishOutOfTimeDuringUploadLogsThatUpload(t *testing.T) {
+	buffer := captureLog(t)
+	transport := &timeLimitedRegistryTransport{holdUpload: 3, failHeld: true}
+	service := timeLimitedPublishService(t, transport)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	result, publishErr := service.Publish(ctx, operatorTestCaller(), validPublishRequest())
+	if result != (PublishResult{}) || publishErr == nil ||
+		publishErr.Status != http.StatusServiceUnavailable ||
+		publishErr.Code != codeDependencyError ||
+		publishErr.Message != publishOutOfTimeNotRegisteredMessage {
+		t.Fatalf("Publish = %+v, %+v, want 503 %s %q", result, publishErr, codeDependencyError, publishOutOfTimeNotRegisteredMessage)
+	}
+	if transport.uploads != 3 || transport.registerCalls != 0 || len(transport.uploadDigests) != 3 {
+		t.Fatalf(
+			"registry received %d uploads of %v and %d registrations, want three uploads and no registration",
+			transport.uploads,
+			transport.uploadDigests,
+			transport.registerCalls,
+		)
+	}
+	wantOperation := "the upload of blob " + transport.uploadDigests[2]
+	if !strings.HasPrefix(wantOperation, "the upload of blob sha256:") {
+		t.Fatalf("the held upload digest %q is not a labeled sha256 digest", transport.uploadDigests[2])
+	}
+	events := registryFailureEvents(t, buffer)
+	if len(events) != 1 {
+		t.Fatalf("logged %d artifact_registry_failure events, want 1", len(events))
+	}
+	operation, _ := events[0]["operation"].(string)
+	logged, _ := events[0]["error"].(string)
+	if operation != wantOperation ||
+		!strings.Contains(logged, "AGS ran out of time") ||
+		!strings.Contains(logged, "before this publish sent its registration") ||
+		!strings.Contains(logged, "this publish registered nothing") ||
+		strings.Contains(logged, "artifact is not registered") {
+		t.Fatalf("logged %v, want operation %q, AGS's own time over, and no claim that the artifact is not registered", events[0], wantOperation)
 	}
 }
 
 // When AGS's own time is over after the five uploads and before the
 // registration is sent, Publish sends no registration and answers the
-// not-registered message.
+// message that this publish registered nothing.
 func TestPublishOutOfTimeBeforeRegistrationSendsNoRegistration(t *testing.T) {
 	buffer := captureLog(t)
 	transport := &timeLimitedRegistryTransport{holdUpload: 5}
@@ -142,7 +221,8 @@ func TestPublishOutOfTimeBeforeRegistrationSendsNoRegistration(t *testing.T) {
 	logged, _ := events[0]["error"].(string)
 	if !strings.HasPrefix(operation, "the registration of discovery record ") ||
 		!strings.Contains(logged, "AGS ran out of time") ||
-		!strings.Contains(logged, "before the registration was sent") {
+		!strings.Contains(logged, "before this publish sent its registration") ||
+		!strings.Contains(logged, "this publish registered nothing") {
 		t.Fatalf("logged %v, want the registration step and AGS's own time over before it was sent", events[0])
 	}
 }

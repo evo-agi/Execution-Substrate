@@ -38,7 +38,7 @@ const (
 	codeRequestTooLarge  = "request_too_large"
 	builderServiceName   = "artifact-governance"
 
-	publishOutOfTimeNotRegisteredMessage = "AGS ran out of time before the registration was sent, so the artifact is not registered: " +
+	publishOutOfTimeNotRegisteredMessage = "AGS ran out of time before this publish sent its registration, so this publish registered nothing: " +
 		"publish the same request again"
 	publishOutOfTimeUnknownMessage = "AGS ran out of time while it waited for the answer to the registration, so it does not know " +
 		"whether the artifact is registered: publish the same request again"
@@ -236,11 +236,14 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 
 	for _, upload := range uploads {
 		if ownTimeOver(ctx) {
-			return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false)
+			return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false, nil)
 		}
 		if err := s.arsClient.putBlob(ctx, upload.digest, upload.data); err != nil {
+			if refused, ok := ownTimeOverAnswer(ctx, err); ok {
+				return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false, refused)
+			}
 			if ownTimeOverRequest(ctx, err) {
-				return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false)
+				return PublishResult{}, publishOutOfTime(ctx, "the upload of blob "+upload.digest, false, nil)
 			}
 			return PublishResult{}, registryUnavailable(ctx, err)
 		}
@@ -248,14 +251,17 @@ func (s *Service) Publish(ctx context.Context, caller CallerIdentity, req Publis
 
 	registerOperation := "the registration of discovery record " + discoveryDigest
 	if ownTimeOver(ctx) {
-		return PublishResult{}, publishOutOfTime(ctx, registerOperation, false)
+		return PublishResult{}, publishOutOfTime(ctx, registerOperation, false, nil)
 	}
 	if err := s.arsClient.registerArtifact(ctx, arscontract.RegisterArtifactRequest{
 		DiscoveryDigest:  discoveryDigest,
 		DescriptorDigest: descriptorDigest,
 	}); err != nil {
+		if refused, ok := ownTimeOverAnswer(ctx, err); ok {
+			return PublishResult{}, publishOutOfTime(ctx, registerOperation, true, refused)
+		}
 		if ownTimeOverRequest(ctx, err) {
-			return PublishResult{}, publishOutOfTime(ctx, registerOperation, true)
+			return PublishResult{}, publishOutOfTime(ctx, registerOperation, true, nil)
 		}
 		return PublishResult{}, registrationError(ctx, artifactDigest, err)
 	}
@@ -378,11 +384,12 @@ func registryUnavailable(ctx context.Context, err error) *Error {
 
 // publishOutOfTime is the publish error for an artifact registry request that
 // ended because AGS's own publish time was over. registrationSent separates
-// a publish whose registration was not sent, and so is not registered, from
-// one whose registration AGS sent and whose outcome it no longer knows.
-func publishOutOfTime(ctx context.Context, operation string, registrationSent bool) *Error {
+// a publish that sent no registration, and so registered nothing, from one
+// whose registration AGS sent and whose outcome it no longer knows. answer,
+// when AGS got one, keeps its status and the number of bytes read in the log.
+func publishOutOfTime(ctx context.Context, operation string, registrationSent bool, answer *registryStatusError) *Error {
 	message := publishOutOfTimeNotRegisteredMessage
-	logged := "AGS ran out of time before the registration was sent, so the artifact is not registered"
+	logged := "AGS ran out of time before this publish sent its registration, so this publish registered nothing"
 	if registrationSent {
 		message = publishOutOfTimeUnknownMessage
 		logged = "AGS ran out of time while it waited for the answer to the registration"
@@ -390,6 +397,11 @@ func publishOutOfTime(ctx context.Context, operation string, registrationSent bo
 	event := newRegistryFailureEvent(ctx)
 	event.Operation = operation
 	event.Error = cutLogField(logged)
+	if answer != nil {
+		event.Status = answer.status
+		bodyBytes := answer.bodyBytes
+		event.AnswerBytes = &bodyBytes
+	}
 	logRegistryFailure(event)
 	return &Error{Status: http.StatusServiceUnavailable, Code: codeDependencyError, Message: message}
 }
@@ -404,6 +416,16 @@ func ownTimeOver(ctx context.Context) bool {
 func ownTimeOverRequest(ctx context.Context, err error) bool {
 	var unanswered *registryRequestError
 	return errors.As(err, &unanswered) && ownTimeOver(ctx)
+}
+
+// ownTimeOverAnswer reports whether err is a registry refusal whose body AGS
+// could not read whole because its own publish time was over.
+func ownTimeOverAnswer(ctx context.Context, err error) (*registryStatusError, bool) {
+	var refused *registryStatusError
+	if errors.As(err, &refused) && refused.readErr != nil && ownTimeOver(ctx) {
+		return refused, true
+	}
+	return nil, false
 }
 
 func newRegistryFailureEvent(ctx context.Context) registryFailureEvent {
@@ -713,22 +735,26 @@ func (c *dependencyClient) registerArtifact(ctx context.Context, requestBody ars
 // HTTP status, as opposed to a request that never got an answer. body is the
 // answer's body as AGS read it, without surrounding white space: at most
 // maxRegistryAnswerBytes, which bodyBytes counts, and truncated says whether
-// the answer was longer.
+// the answer was longer. readErr is the error that ended a shorter read, if
+// any.
 type registryStatusError struct {
 	operation string
 	status    int
 	body      string
 	bodyBytes int
 	truncated bool
+	readErr   error
 }
 
 // newRegistryStatusError reads at most maxRegistryAnswerBytes of the
-// answer's body. A read that fails keeps what it read before the failure.
+// answer's body. A read that fails keeps what it read before the failure and
+// the error; an answer longer than the bound is cut and is not a read error.
 func newRegistryStatusError(operation string, response *http.Response) *registryStatusError {
-	body, _ := io.ReadAll(io.LimitReader(response.Body, maxRegistryAnswerBytes+1))
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxRegistryAnswerBytes+1))
 	truncated := len(body) > maxRegistryAnswerBytes
 	if truncated {
 		body = body[:maxRegistryAnswerBytes]
+		readErr = nil
 	}
 	return &registryStatusError{
 		operation: operation,
@@ -736,6 +762,7 @@ func newRegistryStatusError(operation string, response *http.Response) *registry
 		body:      strings.TrimSpace(string(body)),
 		bodyBytes: len(body),
 		truncated: truncated,
+		readErr:   readErr,
 	}
 }
 

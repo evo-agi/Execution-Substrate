@@ -866,14 +866,35 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"at a target path of at most 1,024 bytes, in names of at most 255 bytes",
 			"All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
 			"- `internal/callerauth` owns caller authentication only, including the namespace issuer rule, and, because it alone reads ES's accepted connections, tells ES when a caller sends more before its request is answered.",
-			"A publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, before it reads the body; a write timeout of zero sets no limit, as in `net/http`. From then on AGS begins no further upload and no registration. If the time is over before the registration was sent, AGS answers `503` with code `artifact_registry_unavailable` and message `AGS ran out of time before the registration was sent, so the artifact is not registered: publish the same request again`; if it is over while AGS waits for the answer to the registration, AGS answers `503` with the same code and message `AGS ran out of time while it waited for the answer to the registration, so it does not know whether the artifact is registered: publish the same request again`. Publishing the same request again is safe in both cases: the first never registered the artifact, and the second either registered it or did not, and ARS answers the registration of the same discovery and descriptor records for an artifact digest as the same success, with the same digests. For the operator, AGS logs one `artifact_registry_failure` event as for every other failed registry request, whose `error` says that AGS's own time was over.",
+			"A publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, " +
+				"once it has read the body. A body that is still arriving when `http.write_timeout_seconds` is over gets no answer: AGS " +
+				"closes the connection, and nothing was sent to ARS. A body that is still arriving when `http.read_timeout_seconds` is " +
+				"over, before the write timeout, gets `400 invalid_request`. When both are equal, as in the generated configurations, a " +
+				"caller with a slow body can't count on an answer. From then on AGS begins no further upload and no registration. If the " +
+				"time is over before this publish sent its registration, or while AGS reads ARS's answer to an upload, AGS answers `503` " +
+				"with code `artifact_registry_unavailable` and message `AGS ran out of time before this publish sent its registration, " +
+				"so this publish registered nothing: publish the same request again`; if it is over while AGS waits for the answer to " +
+				"the registration or reads that answer, AGS answers `503` with the same code and message `AGS ran out of time while it " +
+				"waited for the answer to the registration, so it does not know whether the artifact is registered: publish the same " +
+				"request again`. Publishing the same request again is safe in both cases: the first sent no registration, and the second " +
+				"either registered it or did not, and ARS answers the registration of the same discovery and descriptor records for an " +
+				"artifact digest as the same success, with the same digests. When AGS read ARS's answer whole, it passes that answer on " +
+				"as for an answer while its own time remained, also when its own time is over by then. For the operator, AGS logs one " +
+				"`artifact_registry_failure` event as for every other failed registry request, whose `error` says that AGS's own time " +
+				"was over, and, when ARS sent a status, that status and the number of answer bytes AGS read.",
 		}},
 		{path: ".docs/system_overview/boundaries.md", sentences: []string{
 			"It also tells ES when a caller sends more before its request is answered, because it alone reads the connections ES accepts.",
 		}},
 		{path: ".docs/system_overview/configuration.md", sentences: []string{
 			"- a Submit as a whole also ends at four fifths of `http.write_timeout_seconds` after its headers, its wait for Nomad included (`.docs/execution_lifecycle/contracts.md`, section 6), so a disk or a Nomad that needs longer needs a longer write timeout",
-			"- a publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, before it reads the body (`.docs/system_overview/contracts.md`, section 5), so an ARS that needs longer needs a longer write timeout; AGS then begins no further upload or registration and answers `503` `artifact_registry_unavailable`, and the same request can be published again",
+			"- a publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, " +
+				"once it has read the body (`.docs/system_overview/contracts.md`, section 5), so an ARS that needs longer needs a longer " +
+				"write timeout; AGS then begins no further upload or registration and answers `503` `artifact_registry_unavailable`, and " +
+				"the same request can be published again. A body that is still arriving when `http.write_timeout_seconds` is over gets " +
+				"no answer: AGS closes the connection, and nothing was sent to ARS. A body that is still arriving when " +
+				"`http.read_timeout_seconds` is over, before the write timeout, gets `400 invalid_request`. When both are equal, as in " +
+				"the generated configurations, a caller with a slow body can't count on an answer",
 		}},
 	} {
 		assertContainsAll(t, page.path, compactText(mustRead(t, page.path)), page.sentences...)
