@@ -8474,12 +8474,15 @@ back in `restored` (with `changed`), absent at the backup in
 `absent_at_backup`, removed in `removed`, and failed in `failed`, each with
 its error; a result with any failed path is a failed restore. An incomplete restore starts
 nothing: Nomad and ES stay stopped, because old and new files side by side
-must not run. Only a restore with every file back and every created path
+must not run. A reboot of the host starts both again, so finish the restore
+before one. Only a restore with every file back and every created path
 removed starts Nomad and ES, and requires Nomad to name a leader within 90
 seconds at the address the restored `nomad.hcl` serves (plain HTTP after a
 full restore), because ES's `/health` does not ask Nomad. It records
 `rolled_back`, `rolled_back_unhealthy` when ES's and AGS's `/health` do not
-answer as ready, or ES's contract does not answer 200, within 60 seconds,
+answer as ready, or ES's contract does not answer 200, within 60 seconds, or
+when the state cannot be read afterwards, for example because `systemctl`
+does not answer for every service (`error` in `after_rollback` says why),
 or `rollback_failed`, with the failure. A `rollback_failed` always records
 `after_rollback`: the state of the services and the health answers, read
 once without waiting, in every case (a service that does not stop, a file
@@ -8488,7 +8491,10 @@ leader); what the restore put back and removed before the failure is in
 the rollback result too. If reading part of the state for `after_rollback`
 fails, `rollback_failure` keeps the first error and `after_rollback` records
 what could be read under its name, with an `error` that names what could not
-be read and why.
+be read and why. `apply` prints its report before it writes `summary.json`:
+when the summary cannot be written, for example on a disk that turned
+read-only, the last line says so, the printed report is the only copy, and
+`apply` exits 1, also after an upgrade whose result is `applied`.
 `rollback` does the same from a backup folder, ignoring `SIGHUP`, and exits
 1 on any of those failures. `rollback` and `restore`, run by hand, print
 their JSON result even when the restore fails, then fail with the error

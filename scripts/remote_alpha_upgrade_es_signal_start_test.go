@@ -20,7 +20,10 @@ import (
 // The command writes its own and its child's pid, then lets the child write
 // target after a short time. mode "leave" makes the parent exit after the
 // child has started and left the process's pipes, so only the child is left;
-// mode "sleep" keeps both alive for a timeout test.
+// mode "sleep" keeps both alive for a timeout test. The child waits clearly
+// longer than the 0.25 seconds that Python gives a command after Ctrl-C, and
+// the parent keeps its end of the pipe open, so that the child can't end by
+// itself: what ends it is what the test looks at.
 const signalStartCommand = `import os, sys, time
 
 pidfile, childfile, target, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -39,7 +42,7 @@ if pid == 0:
         handle.write(str(os.getpid()))
     os.write(notify_w, b"x")
     os.close(notify_w)
-    delay = 30 if mode == "sleep" else 0.2
+    delay = 30 if mode == "sleep" else 2
     time.sleep(delay)
     with open(target, "w", encoding="utf-8") as handle:
         handle.write("x")
@@ -49,7 +52,6 @@ if mode == "leave":
     os.read(notify_r, 1)
     os.close(notify_r)
     os._exit(0)
-os.close(notify_r)
 if mode == "sleep":
     time.sleep(30)
 os.waitpid(pid, 0)

@@ -1164,9 +1164,21 @@ def healthy(result):
     return bool(result) and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in result.items())
 
 
-def services_active():
+def services_answer():
+    """The state of each service that got an answer, and why there are fewer
+    answers than services: None when every service has one. When systemd can't
+    be reached, is-active prints nothing on its standard output and ends with
+    1, and its exit code isn't 0 either when a service isn't active."""
     proc = run(["systemctl", "is-active", *SERVICES])
-    return dict(zip(SERVICES, proc.stdout.split()))
+    states = proc.stdout.split()
+    if len(states) == len(SERVICES):
+        return dict(zip(SERVICES, states)), None
+    why = (proc.stderr or "").strip()[:200] or f"exit code {proc.returncode} and no message"
+    return dict(zip(SERVICES, states)), f"systemctl is-active answered for {len(states)} of {len(SERVICES)} services: {why}"
+
+
+def services_active():
+    return services_answer()[0]
 
 
 def es_unit_problems():
@@ -1869,11 +1881,12 @@ def restore_host(backup_dir, log):
     failed = list(files.get("failed", [])) + list(removed.get("failed", []))
     if failed:
         result["failed"] = failed
-    log(f"files restored from {backup_dir}; removed {result['removed']}")
     if failed:
         # Old and new files side by side must not start, and a host with a
         # failed removal is not left running either.
+        log(f"restore from {backup_dir} is incomplete: {len(failed)} path(s) not back; es and nomad stay stopped")
         raise RestoreFailed(restore_failed_message(failed), result)
+    log(f"files restored from {backup_dir}; removed {result['removed']}")
     try:
         run(["systemctl", "start", "nomad"], timeout=120, check=True)
         addr = live_nomad_addr()
@@ -1892,13 +1905,16 @@ def restore_host(backup_dir, log):
 
 def host_state():
     """The services and health answers, each read once and without waiting.
-    A read that fails is named in "error"; the other is still reported."""
+    A read that fails, or that has no answer for some services, is named in
+    "error"; what could be read is still reported."""
     state, errors = {}, []
-    for name, read in (("services", services_active), ("health", service_health)):
+    for name, read in (("services", services_answer), ("health", lambda: (service_health(), None))):
         try:
-            state[name] = read()
+            state[name], problem = read()
         except Exception as exc:  # noqa: BLE001 - reported, never raised
-            errors.append(f"{name}: {exc}")
+            problem = exc
+        if problem is not None:
+            errors.append(f"{name}: {problem}")
     if errors:
         state["error"] = "; ".join(errors)
     return state
@@ -1993,6 +2009,21 @@ def cmd_check(args):
         raise Refusal(f"{len(blockers)} blocker(s); nothing was changed")
 
 
+def report_and_record(report, summary_path):
+    """Print the report, then write it to summary.json. In this order, because
+    a full or read-only disk, which can be what broke the run, must not keep
+    the report from being seen. Returns where the report is, for the last line,
+    and whether the summary was written."""
+    report["output_lost"] = OUTPUT["lost"]
+    say(json.dumps(report, indent=2, sort_keys=True))
+    report["output_lost"] = OUTPUT["lost"]
+    try:
+        write_summary(summary_path, report)
+    except OSError as exc:
+        return f"summary.json could not be written ({exc}); keep the report above, it is the only copy", False
+    return f"summary {summary_path}", True
+
+
 def cmd_apply(args):
     events = []
 
@@ -2069,14 +2100,12 @@ def cmd_apply(args):
         else:
             ok, report["after_rollback"] = health_after_restore()
             report["result"] = "rolled_back" if ok else "rolled_back_unhealthy"
-        report["output_lost"] = OUTPUT["lost"]
-        write_summary(summary_path, report)
-        say(json.dumps(report, indent=2, sort_keys=True))
-        raise Refusal(f"apply failed; result {report['result']}; summary {summary_path}")
+        where, _ = report_and_record(report, summary_path)
+        raise Refusal(f"apply failed; result {report['result']}; {where}")
     report["after"] = {"services": services_active(), "health": service_health()}
-    report["output_lost"] = OUTPUT["lost"]
-    write_summary(summary_path, report)
-    say(json.dumps(report, indent=2, sort_keys=True))
+    where, recorded = report_and_record(report, summary_path)
+    if not recorded:
+        raise Refusal(f"apply finished with result {report['result']}; {where}")
     log("summary written to " + summary_path)
 
 

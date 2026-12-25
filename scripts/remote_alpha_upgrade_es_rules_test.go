@@ -967,13 +967,13 @@ def no_services():
     raise m.Refusal("systemctl is-active did not finish")
 def no_health():
     raise m.Refusal("healthcheck.env is missing")
-m.services_active = no_services
+m.services_answer = no_services
 m.service_health = lambda: {"https://es/health": "ready"}
 without_services = m.host_state()
-m.services_active = lambda: {"es": "active"}
+m.services_answer = lambda: ({"es": "active"}, None)
 m.service_health = no_health
 without_health = m.host_state()
-m.services_active = no_services
+m.services_answer = no_services
 m.service_health = no_health
 without_both = m.host_state()
 print(json.dumps({"without_services": without_services, "without_health": without_health, "without_both": without_both}))
@@ -1012,7 +1012,7 @@ def health():
         raise m.Refusal("health read failed")
     return {"https://es/health": "ready"}
 m.service_health = health
-m.services_active = lambda: {"es": "active"}
+m.services_answer = lambda: ({"es": "active"}, None)
 m.wait_for = lambda predicate, seconds, step=2: predicate()
 ok, state = m.health_after_restore()
 print(json.dumps({"ok": ok, "state": state, "calls": len(calls)}))
