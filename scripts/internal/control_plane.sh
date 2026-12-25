@@ -97,6 +97,28 @@ print(re.sub(r"[^A-Za-z0-9_.-]+", "-", name))
 PY
 }
 
+# wait_for_container_gone waits until Docker no longer has a container with
+# this name. A container started with --rm stays in the way while Docker
+# removes it: docker stop returns when its program has ended, docker rm -f
+# fails while that removal is under way already, and docker run --name fails
+# with "the container name is already in use" until the container is gone.
+# Docker's own failure to answer is not proof that the container is gone; the
+# failure is ignored here as the stop and rm failures are, and the script
+# goes on as it did before.
+wait_for_container_gone() {
+  local container_name=$1
+  local waited=0
+
+  while docker container inspect "${container_name}" >/dev/null 2>&1; do
+    if ((waited >= 120)); then
+      echo "container ${container_name} still exists after waiting for it to be removed; remove it with: docker rm -f ${container_name}" >&2
+      return 1
+    fi
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+}
+
 ensure_control_plane_image() {
   local log_file=$1
   local image

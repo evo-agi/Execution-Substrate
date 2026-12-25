@@ -3277,6 +3277,8 @@ case "$1" in
     printf 'synthetic build stdout\n'
     printf 'synthetic build stderr\n' >&2
     exit "${L_BUILD_EXIT:-1}" ;;
+  container)
+    exit 1 ;;
 esac
 exit 97
 `
@@ -3670,7 +3672,7 @@ func newLocalStartRulesServiceLaunch(t *testing.T, service string) *LocalStartRu
 		return launch
 	}
 	pathEvent := append([]string{"python"}, launch.pathCheck...)
-	launch.events = [][]string{idEvents[0], idEvents[1], imageEvent, pathEvent, rmEvent, runEvent}
+	launch.events = [][]string{idEvents[0], idEvents[1], imageEvent, pathEvent, rmEvent, inspectEvent, runEvent}
 	return launch
 }
 
@@ -4084,6 +4086,7 @@ func TestLocalStartRulesServiceLauncherRunCommands(t *testing.T) {
 				LocalStartRulesParts("sudo", "-n", "true"),
 				LocalStartRulesParts("python", "-I", "-X", "utf8", checker, "es", config, "0", strconv.Itoa(os.Geteuid())),
 				LocalStartRulesParts("docker", "rm", "-f", name),
+				LocalStartRulesParts("docker", "container", "inspect", name),
 				append([]string{"docker"}, dockerRun...),
 			}
 			f.LocalStartRulesRequireEvents(t, wantEvents...)

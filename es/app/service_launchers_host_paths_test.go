@@ -93,6 +93,7 @@ func TestLaunchersCheckServicePathsOnTheHost(t *testing.T) {
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"rm -f"|"run --rm") exit 0 ;;
+  "container inspect") exit 1 ;;
 esac
 exit 97
 `), 0o700); err != nil {
@@ -117,7 +118,7 @@ exit 97
 				}
 				_, passedErr := os.Stat(passed)
 				if loose == "" {
-					want := service.before + "docker rm\ndocker run\n"
+					want := service.before + "docker rm\ndocker container\ndocker run\n"
 					if service.name == "ars" {
 						// ARS's launcher stops and removes the old container
 						// before its storage check, which checks the paths and then

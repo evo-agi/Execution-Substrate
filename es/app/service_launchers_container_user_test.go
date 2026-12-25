@@ -51,13 +51,13 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 	callerGID := strconv.Itoa(os.Getgid())
 	distinctGID := testDistinctGID()
 	const idCalls = "id -u\nid -g\n"
-	const launchEvents = idCalls + "docker image\ndocker rm\ndocker run\n"
+	const launchEvents = idCalls + "docker image\ndocker rm\ndocker container\ndocker run\n"
 	// ARS runs its storage check container before its own container. The
 	// launcher removes the ARS container it replaces first, because the
 	// check uses ARS's container name, and lets it end by itself before that
 	// (docker stop; see testARSLauncherEvents).
 	const arsLaunchEvents = launchEvents + "docker run\n"
-	const hostRefusalEvents = idCalls + "docker image\ndocker rm\n"
+	const hostRefusalEvents = idCalls + "docker image\ndocker rm\ndocker container\n"
 	const checkRefusalEvents = hostRefusalEvents + "docker run\n"
 	const chownHint = "if an earlier bring-up wrote this storage as root, or it is shared through another group, hand it back with: sudo "
 
@@ -1511,6 +1511,7 @@ exit 96
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"stop "*|"rm -f") exit 0 ;;
+  "container inspect") exit 1 ;;
   "run --rm")
     for arg in "$@"; do
       if [ "$arg" = ars-storage-probe ]; then
@@ -1738,10 +1739,9 @@ func TestBringupUpChecksARSStorageBeforeStartingServices(t *testing.T) {
 }
 
 // testARSLauncherEvents is events, the Docker calls of a service launcher, for
-// ARS's launcher: it stops the container it replaces before it removes it,
-// and then asks Docker once whether the container is gone.
+// ARS's launcher: it stops the container it replaces before it removes it.
 func testARSLauncherEvents(events string) string {
-	return strings.Replace(events, "docker rm\n", "docker stop\ndocker rm\ndocker container\n", 1)
+	return strings.Replace(events, "docker rm\n", "docker stop\ndocker rm\n", 1)
 }
 
 // An ARS that is killed while it syncs its storage leaves the next one with
@@ -2189,89 +2189,158 @@ func requireTestWaitSleepCounts(t *testing.T, sleepLog string, seconds, fraction
 	}
 }
 
-// TestARSLauncherWaitsUntilOldContainerIsGone pins that 02_start_ars.sh,
-// after docker stop and docker rm -f, looks at Docker until the container of
-// that name is gone, at most 120 pauses of 0.25 s (30 s), that a container
-// that never existed costs one look and no sleep, and that a container still
-// there then is refused before ARS starts.
+// TestARSLauncherWaitsUntilOldContainerIsGone pins that every start script
+// (02_start_ars.sh, 03_start_egs.sh, 04_start_ags.sh and 05_start_es.sh),
+// after docker rm -f (and docker stop for ARS), looks at Docker until the
+// container of that name is gone, at most 120 pauses of 0.25 s (30 s), that a
+// container that never existed costs one look and no sleep, and that a
+// container still there then is refused before the service starts.
 func TestARSLauncherWaitsUntilOldContainerIsGone(t *testing.T) {
-	for _, test := range []struct {
-		name        string
-		env         []string
-		wantExit    int
-		wantLooks   int
-		wantSleeps  int
-		wantTimeout bool
-		wantRun     bool
-	}{
-		{
-			name:       "removing for a few looks then gone",
-			env:        []string{"WAIT_REMOVING_SERVICE=ars", "WAIT_REMOVING_LOOKS=3"},
-			wantExit:   0,
-			wantLooks:  4,
-			wantSleeps: 3,
-			wantRun:    true,
-		},
-		{
-			name:       "container that never existed costs one look",
-			wantExit:   0,
-			wantLooks:  1,
-			wantSleeps: 0,
-			wantRun:    true,
-		},
-		{
-			name:        "still there after 30 seconds refused before starting",
-			env:         []string{"WAIT_STUCK_SERVICE=ars"},
-			wantExit:    1,
-			wantLooks:   121,
-			wantSleeps:  120,
-			wantTimeout: true,
-		},
+	for _, service := range []struct{ name, script string }{
+		{"ars", "02_start_ars.sh"},
+		{"egs", "03_start_egs.sh"},
+		{"ags", "04_start_ags.sh"},
+		{"es", "05_start_es.sh"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			launch := newLocalStartRulesServiceLaunch(t, "ars")
-			writeTestWaitStandIns(t, launch.f.bin)
-			dockerEvents := filepath.Join(launch.f.workspace, "wait-docker-events")
-			sleepLog := filepath.Join(launch.f.workspace, "wait-sleep-log")
-			looksDir := filepath.Join(launch.f.workspace, "wait-looks")
-			if err := os.Mkdir(looksDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			env := append([]string{
-				"ARS_CONFIG=" + launch.config,
-				"WAIT_DOCKER_EVENTS=" + dockerEvents,
-				"WAIT_SLEEP_LOG=" + sleepLog,
-				"WAIT_LOOKS_DIR=" + looksDir,
-			}, test.env...)
-			stdout, stderr, code := launch.f.LocalStartRulesRun(t, launch.script, env...)
-			if code != test.wantExit {
-				t.Fatalf("exit=%d stdout=%q stderr=%q, want exit %d", code, stdout, stderr, test.wantExit)
-			}
-			wantStderr := ""
-			if test.wantTimeout {
-				wantStderr = "container " + launch.name + " still exists after waiting for it to be removed; remove it with: docker rm -f " + launch.name + "\n"
-			}
-			if stderr != wantStderr {
-				t.Fatalf("stderr = %q, want %q", stderr, wantStderr)
-			}
-			ran := strings.HasPrefix(stdout, "+ docker run --rm --name "+launch.name+" ")
-			if ran != test.wantRun {
-				t.Fatalf("launcher ran ARS = %v, want %v; stdout=%q stderr=%q", ran, test.wantRun, stdout, stderr)
-			}
-			if looks := readTestWaitCount(t, looksDir, "ars"); looks != test.wantLooks {
-				t.Fatalf("container looks = %d, want %d", looks, test.wantLooks)
-			}
-			requireTestWaitSleeps(t, sleepLog, test.wantSleeps)
-			ranDocker := false
-			for _, event := range readTestWaitLines(t, dockerEvents) {
-				if strings.HasPrefix(event, "docker run --rm --name "+launch.name+" ") {
-					ranDocker = true
+		for _, test := range []struct {
+			name        string
+			removing    bool
+			stuck       bool
+			wantExit    int
+			wantLooks   int
+			wantSleeps  int
+			wantTimeout bool
+			wantRun     bool
+		}{
+			{
+				name:       "removing for a few looks then gone",
+				removing:   true,
+				wantExit:   0,
+				wantLooks:  4,
+				wantSleeps: 3,
+				wantRun:    true,
+			},
+			{
+				name:       "container that never existed costs one look",
+				wantExit:   0,
+				wantLooks:  1,
+				wantSleeps: 0,
+				wantRun:    true,
+			},
+			{
+				name:        "still there after 30 seconds refused before starting",
+				stuck:       true,
+				wantExit:    1,
+				wantLooks:   121,
+				wantSleeps:  120,
+				wantTimeout: true,
+			},
+		} {
+			t.Run(service.script+" "+test.name, func(t *testing.T) {
+				launch := newLocalStartRulesServiceLaunch(t, service.name)
+				writeTestWaitStandIns(t, launch.f.bin)
+				dockerEvents := filepath.Join(launch.f.workspace, "wait-docker-events")
+				sleepLog := filepath.Join(launch.f.workspace, "wait-sleep-log")
+				looksDir := filepath.Join(launch.f.workspace, "wait-looks")
+				if err := os.Mkdir(looksDir, 0o700); err != nil {
+					t.Fatal(err)
 				}
+				env := []string{
+					strings.ToUpper(service.name) + "_CONFIG=" + launch.config,
+					"WAIT_DOCKER_EVENTS=" + dockerEvents,
+					"WAIT_SLEEP_LOG=" + sleepLog,
+					"WAIT_LOOKS_DIR=" + looksDir,
+				}
+				if test.removing {
+					env = append(env, "WAIT_REMOVING_SERVICE="+service.name, "WAIT_REMOVING_LOOKS=3")
+				}
+				if test.stuck {
+					env = append(env, "WAIT_STUCK_SERVICE="+service.name)
+				}
+				stdout, stderr, code := launch.f.LocalStartRulesRun(t, launch.script, env...)
+				if code != test.wantExit {
+					t.Fatalf("exit=%d stdout=%q stderr=%q, want exit %d", code, stdout, stderr, test.wantExit)
+				}
+				wantStderr := ""
+				if test.wantTimeout {
+					wantStderr = fmt.Sprintf(
+						"container %s still exists after waiting for it to be removed; remove it with: docker rm -f %s\n",
+						launch.name, launch.name,
+					)
+				}
+				if stderr != wantStderr {
+					t.Fatalf("stderr = %q, want %q", stderr, wantStderr)
+				}
+				ran := strings.HasPrefix(stdout, "+ docker run --rm --name "+launch.name+" ")
+				if ran != test.wantRun {
+					t.Fatalf("launcher ran %s = %v, want %v; stdout=%q stderr=%q",
+						service.name, ran, test.wantRun, stdout, stderr)
+				}
+				if looks := readTestWaitCount(t, looksDir, service.name); looks != test.wantLooks {
+					t.Fatalf("container looks = %d, want %d", looks, test.wantLooks)
+				}
+				requireTestWaitSleeps(t, sleepLog, test.wantSleeps)
+				events := readTestWaitLines(t, dockerEvents)
+				requireTestWaitOrder(t, events, launch.name, test.wantLooks, test.wantRun)
+			})
+		}
+	}
+}
+
+// requireTestWaitOrder requires events to hold one removal of container with
+// its exact name, then wantLooks looks for that exact name, then, when
+// wantRun is set, one docker run of a container with that exact name.
+func requireTestWaitOrder(t *testing.T, events []string, container string, wantLooks int, wantRun bool) {
+	t.Helper()
+	rm := "docker rm -f " + container
+	inspect := "docker container inspect " + container
+	runPrefix := "docker run --rm --name " + container + " "
+	rmIndex := -1
+	removals, inspects, runs := 0, 0, 0
+	for index, event := range events {
+		switch {
+		case strings.HasPrefix(event, "docker rm "):
+			removals++
+			if event != rm || rmIndex >= 0 {
+				t.Fatalf("docker rm calls = %q, want one %q", events, rm)
 			}
-			if ranDocker != test.wantRun {
-				t.Fatalf("docker run called = %v, want %v; events=%q", ranDocker, test.wantRun, readTestWaitLines(t, dockerEvents))
+			rmIndex = index
+		case strings.HasPrefix(event, "docker container inspect "):
+			inspects++
+			if event != inspect {
+				t.Fatalf("container look = %q, want %q", event, inspect)
 			}
-		})
+		case strings.HasPrefix(event, "docker run "):
+			runs++
+			if !strings.HasPrefix(event, runPrefix) {
+				t.Fatalf("docker run = %q, want one for %s", event, container)
+			}
+		}
+	}
+	if removals != 1 {
+		t.Fatalf("docker rm calls = %d, want one for %s; events=%q", removals, container, events)
+	}
+	if inspects != wantLooks {
+		t.Fatalf("container looks = %d, want %d; events=%q", inspects, wantLooks, events)
+	}
+	wantRuns := 0
+	if wantRun {
+		wantRuns = 1
+	}
+	if runs != wantRuns {
+		t.Fatalf("docker run calls = %d, want %d; events=%q", runs, wantRuns, events)
+	}
+	tail := events[rmIndex:]
+	if len(tail) != 1+wantLooks+wantRuns {
+		t.Fatalf("docker calls after %q = %q, want %d looks and %d runs", rm, tail, wantLooks, wantRuns)
+	}
+	for index := 0; index < wantLooks; index++ {
+		if tail[1+index] != inspect {
+			t.Fatalf("docker call %d after %q = %q, want %q", index+1, rm, tail[1+index], inspect)
+		}
+	}
+	if wantRun && !strings.HasPrefix(tail[len(tail)-1], runPrefix) {
+		t.Fatalf("docker run after %q = %q, want one for %s", rm, tail[len(tail)-1], container)
 	}
 }
 

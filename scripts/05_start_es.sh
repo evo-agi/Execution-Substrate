@@ -48,6 +48,7 @@ verify_es_staging_invariant "${ES_CONFIG}"
 # the UID ES runs as.
 verify_service_paths_on_host es "${ES_CONFIG}" "${ES_CONTAINER_UID}"
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+wait_for_container_gone "${CONTAINER_NAME}" || exit 1
 
 while IFS= read -r spec; do
   [[ -n "${spec}" ]] || continue

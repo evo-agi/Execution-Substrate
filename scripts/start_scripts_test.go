@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -290,5 +292,58 @@ exit 97
 				t.Fatalf("the launcher did not get past the config pipe check: %v\ncalls %q\n%s", err, readIfExists(calls), output)
 			}
 		})
+	}
+}
+
+// TestStartScriptsWaitForContainerGoneIsDefinedOnlyInSharedFile pins that the
+// wait_for_container_gone function that every start script and the bring-up
+// script call is defined once, in scripts/internal/control_plane.sh, and not
+// in any other script under scripts/.
+func TestStartScriptsWaitForContainerGoneIsDefinedOnlyInSharedFile(t *testing.T) {
+	t.Parallel()
+	const shared = "scripts/internal/control_plane.sh"
+	definition := regexp.MustCompile(`(?m)^[[:space:]]*wait_for_container_gone\(\)[[:space:]]*\{`)
+	seenShared := false
+	shellScripts := 0
+	err := filepath.WalkDir(repoPath("scripts"), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || strings.HasSuffix(entry.Name(), "_test.go") || !entry.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(executionSubstrateRepoRoot, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		count := len(definition.FindAllIndex(data, -1))
+		if rel == shared {
+			seenShared = true
+			if count != 1 {
+				t.Errorf("%s defines wait_for_container_gone %d time(s), want once", rel, count)
+			}
+			return nil
+		}
+		if strings.HasSuffix(rel, ".sh") {
+			shellScripts++
+		}
+		if count > 0 {
+			t.Errorf("%s defines wait_for_container_gone; only %s may define it", rel, shared)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk scripts: %v", err)
+	}
+	if !seenShared {
+		t.Fatalf("the walk did not find %s", shared)
+	}
+	if shellScripts < 50 {
+		t.Fatalf("the walk found %d shell scripts under scripts/, expected at least 50", shellScripts)
 	}
 }

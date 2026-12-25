@@ -69,7 +69,7 @@ func TestESLauncherMountsExecutionPathsByName(t *testing.T) {
 		"results_root_dir":               "{proof}/r\u00e9sultats",
 		"spire_workload_api_socket_path": "{proof}/spire agent.sock",
 	})
-	if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
+	if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker run\n" {
 		t.Fatalf("the launcher did not start ES: err=%v events=%q output=%q", err, events, output)
 	}
 	proof := filepath.Join(l.workspace, "proof")
@@ -84,7 +84,7 @@ func TestESLauncherMountsExecutionPathsByName(t *testing.T) {
 func TestESLauncherReadsExecutionRootsInUTF8UnderALatin1Locale(t *testing.T) {
 	locale := latin1LocaleEnv(t)
 	l, output, events, err := runESLauncherWithExecutionPaths(t, nil, "", map[string]string{"staging_root_dir": "{proof}/staging-\u00e9"}, locale...)
-	if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
+	if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker run\n" {
 		t.Fatalf("the launcher did not start ES under %q: err=%v events=%q output=%q", locale, err, events, output)
 	}
 	proof := filepath.Join(l.workspace, "proof")

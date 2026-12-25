@@ -37,26 +37,6 @@ ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/contr
 # waits by default; docker stop returns as soon as the container has ended.
 # docker rm -f alone would kill ARS, and an ARS killed while it syncs its
 # storage leaves the next one with its writes stopped until the host reboots.
-# A container started with --rm stays in the way while Docker removes it:
-# docker stop returns when ARS has ended, docker rm -f fails while that
-# removal is under way already, and docker run --name fails with "the
-# container name is already in use" until the container is gone. A Docker
-# lookup that fails is not proof that the container is gone; the failure is
-# ignored here as the stop and rm failures are, and the launcher goes on.
-wait_for_container_gone() {
-  local container_name=$1
-  local waited=0
-
-  while docker container inspect "${container_name}" >/dev/null 2>&1; do
-    if ((waited >= 120)); then
-      echo "container ${container_name} still exists after waiting for it to be removed; remove it with: docker rm -f ${container_name}" >&2
-      return 1
-    fi
-    sleep 0.25
-    waited=$((waited + 1))
-  done
-}
-
 docker stop -t 60 "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 wait_for_container_gone "${CONTAINER_NAME}" || exit 1
