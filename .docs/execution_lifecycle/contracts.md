@@ -2065,6 +2065,19 @@ Successful response is:
 
 - `/execution/run/result` is active for this bounded result-materialization slice, but it remains part of the reopened execution-package and runtime path convention surface.
 
+### Reading a result safely
+
+Treat a result as data from somebody else. Git reads the settings of the repository it is started
+in, some of which name programs it starts, such as `core.fsmonitor` and `diff.external`, so
+a person, script or editor running `git status` or `git diff` there can run a program the workload
+chose outside the sandbox; the same holds for an editor or build tool started in the folder. To
+take commits out, clone with
+`git clone --no-local --no-checkout /path/to/result /path/to/clean` and work in the clone;
+`git-upload-pack` does not honor the result's hooks or dangerous settings, and `--no-local` is
+needed for another user's folder. To read files without Git, run
+`tar -xOzf /path/to/result.tar.gz path/to/file`. Any review step built later must follow this rule,
+with a test that uses a result with such a setting.
+
 ### Lookup and retention contract
 
 **Observed current contract**

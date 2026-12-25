@@ -8115,6 +8115,46 @@ func TestRetainedResultBundleClarificationIsDocumented(t *testing.T) {
 	)
 }
 
+// TestReadingRetainedResultAsUntrustedDataIsDocumented pins the untrusted-result
+// rule and its two commands beside the retained-result contract text around
+// them.
+func TestReadingRetainedResultAsUntrustedDataIsDocumented(t *testing.T) {
+	contractsPath := ".docs/execution_lifecycle/contracts.md"
+	runbookPath := ".docs/supported_local_cp_consumer_runbook.md"
+	contractsRaw := mustRead(t, contractsPath)
+	runbookRaw := mustRead(t, runbookPath)
+
+	before := compactDocSection(t, contractsRaw, "### Runtime output convention", "### Reading a result safely")
+	assertContainsAll(t, contractsPath+" retained result neighbours", before,
+		"ES packages retained result content opaquely and does not parse Control Plane semantics, checkpoint decisions,",
+		"review outcomes, or finalization metadata from those files.",
+		"Host staging paths, Nomad allocation IDs, and Docker bind-mount sources are not part of the client-facing result contract.",
+	)
+	reading := compactDocSection(t, contractsRaw, "### Reading a result safely", "### Lookup and retention contract")
+	assertDocTextIs(t, contractsPath+" reading a result safely", "TestReadingRetainedResultAsUntrustedDataIsDocumented", reading, []string{
+		"### Reading a result safely",
+		"Treat a result as data from somebody else. Git reads the settings of the repository it is started in, some of which name programs it starts, such as",
+		"`core.fsmonitor` and `diff.external`, so a person, script or editor running `git status` or `git diff` there can run a program",
+		"the workload chose outside the sandbox;",
+		"the same holds for an editor or build tool started in the folder. To take commits out, clone with",
+		"`git clone --no-local --no-checkout /path/to/result /path/to/clean` and work in the clone;",
+		"`git-upload-pack` does not honor the result's hooks or dangerous settings, and",
+		"`--no-local` is needed for another user's folder. To read files without Git, run",
+		"`tar -xOzf /path/to/result.tar.gz path/to/file`. Any review step built later must follow this rule, with a test that uses a result with such a setting.",
+	})
+
+	after := compactDocSection(t, runbookRaw, "If `/execution/run/result` contains result files for a terminal run", "## 9. Blocker routing")
+	assertDocTextIs(t, runbookPath+" retained result reading paragraph", "TestReadingRetainedResultAsUntrustedDataIsDocumented", after, []string{
+		"If `/execution/run/result` contains result files for a terminal run and ES still returns `result_not_found`,",
+		"that is an ES-side retention issue to investigate. If the result directory was never written, route first to the workload or CP runner.",
+		"Treat a retained result as data from somebody else: a Git repository in it can make a person,",
+		"script or editor running `git status` or `git diff`, or an editor or build tool started in the",
+		"folder, run a program the workload chose outside the sandbox. Fetch commits into a clean clone or",
+		"read files without Git, as",
+		"[Reading a result safely](execution_lifecycle/contracts.md#reading-a-result-safely) describes.",
+	})
+}
+
 func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	mvpRaw := mustRead(t, ".docs/mvp.md")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
