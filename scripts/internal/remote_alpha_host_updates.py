@@ -324,9 +324,70 @@ def put(path, data, mode):
 def clear(target):
     """Remove whatever is at a path of this process, a folder too."""
     if os.path.isdir(target) and not os.path.islink(target):
-        shutil.rmtree(target)
+        remove_tree(target)
     elif os.path.lexists(target):
         os.unlink(target)
+
+
+def remove_tree(target):
+    """Remove a folder and what is below it without one Python call for each
+    level."""
+    top = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        names = os.listdir(top)
+    except BaseException:
+        os.close(top)
+        raise
+    stack = [[top, None, None, names]]
+    try:
+        while stack:
+            frame = stack[-1]
+            fd = frame[0]
+            if not frame[3]:
+                stack.pop()
+                os.close(fd)
+                if frame[1] is None:
+                    os.rmdir(target)
+                else:
+                    os.rmdir(frame[2], dir_fd=frame[1])
+                continue
+            name = frame[3].pop()
+            if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    names = os.listdir(child)
+                except BaseException:
+                    os.close(child)
+                    raise
+                stack.append([child, fd, name, names])
+            else:
+                os.unlink(name, dir_fd=fd)
+    except BaseException:
+        for frame in stack:
+            with contextlib.suppress(OSError):
+                os.close(frame[0])
+        raise
+
+
+def copy_tree(source, target):
+    """Copy a folder and what is below it without one Python call for each
+    level."""
+    pending = [(source, target, False)]
+    while pending:
+        source, target, stats = pending.pop()
+        if stats:
+            shutil.copystat(source, target)
+            continue
+        with os.scandir(source) as entries:
+            children = list(entries)
+        os.makedirs(target)
+        pending.append((source, target, True))
+        for entry in children:
+            target_name = f"{target}/{entry.name}"
+            if entry.is_dir():
+                pending.append((entry.path, target_name, False))
+            else:
+                shutil.copy2(entry.path, target_name)
 
 
 def remove(path):
@@ -1106,7 +1167,7 @@ def restore_nomad(backup, manifest, es):
     os.makedirs(host(NOMAD_DATA_DIR), mode=0o700, exist_ok=True)
     for name in NOMAD_STATE:
         clear(host(f"{NOMAD_DATA_DIR}/{name}"))
-        shutil.copytree(host(f"{backup}/state/{name}"), host(f"{NOMAD_DATA_DIR}/{name}"))
+        copy_tree(host(f"{backup}/state/{name}"), host(f"{NOMAD_DATA_DIR}/{name}"))
     for path in NOMAD_FILES:
         saved = f"{backup}/files/{os.path.basename(path)}"
         # One that is still there needs no second copy on a full disk.
@@ -1228,7 +1289,7 @@ def cmd_upgrade_nomad(_args):
         for path in NOMAD_FILES:
             shutil.copy2(host(path), host(f"{backup}/files/"))
         for name in NOMAD_STATE:
-            shutil.copytree(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
+            copy_tree(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
         finish_backup(backup, {"from": now, "to": pin["version"], "es": bool(es), "alloc": alloc})
         complete = True
         put(NOMAD_PROGRAM, contents_of(f"{backup}/new/nomad"), 0o755)
@@ -1247,7 +1308,7 @@ def cmd_upgrade_nomad(_args):
             finish(backup, f"put back: {exc}", problems)
             say_leftover_allocations(read_backup(backup))
             raise Failed("; ".join([f"Nomad {to} did not pass, and Nomad {was} is back", *problems])) from None
-        shutil.rmtree(host(backup))
+        remove_tree(host(backup))
         reason = str(exc) or type(exc).__name__
         if es is not None:
             say(f"the upgrade stops before it changes Nomad: {reason}", sys.stderr)
@@ -1255,7 +1316,7 @@ def cmd_upgrade_nomad(_args):
         raise Refusal(reason) from None
     try:
         finish(backup, "passed")
-        shutil.rmtree(host(f"{backup}/new"))
+        remove_tree(host(f"{backup}/new"))
         finish(backup, "upgraded")
     except OSError as exc:
         raise Failed(f"Nomad {to} passed, but the end of the upgrade failed: {exc}") from None

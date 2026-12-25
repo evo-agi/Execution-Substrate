@@ -1454,7 +1454,7 @@ watch(os, "sync", lambda: "sync")
 watch(os, "fsync", lambda fd: "fsync " + short(os.readlink("/proc/self/fd/%d" % fd) if os.path.isdir("/proc/self/fd") else "?") + (" before its data" if os.fstat(fd).st_size == 0 else ""))
 watch(os, "rename", lambda source, target: "rename " + short(target))
 watch(os, "unlink", lambda path: "unlink " + short(path))
-watch(shutil, "copytree", lambda source, target, *rest, **options: "copy " + short(target))
+watch(tool, "copy_tree", lambda source, target: "copy " + short(target))
 watch(shutil, "copy2", lambda source, target, **options: "copy " + short(target))
 watch(tool, "systemctl", lambda *args, **kwargs: "systemctl " + " ".join(args) if args[0] != "show" else "")
 code = tool.main(["--host-root", sys.argv[2], *sys.argv[3:]])
@@ -3023,18 +3023,18 @@ func TestHostUpdatesForgetsUnfinishedBackups(t *testing.T) {
 // not make check call it cut off and advise a rollback.
 func TestHostUpdatesUpgradePassesBeforeItsLastWrites(t *testing.T) {
 	t.Parallel()
-	const script = `import importlib.util, os, shutil, sys
+	const script = `import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 mode = sys.argv[2]
 if mode == "cleanup":
-    real_rmtree = shutil.rmtree
-    def rmtree(path, *args, **options):
+    real_remove_tree = tool.remove_tree
+    def remove_tree(path):
         if path.endswith("/new"):
             raise OSError(28, "No space left on device")
-        return real_rmtree(path, *args, **options)
-    shutil.rmtree = rmtree
+        return real_remove_tree(path)
+    tool.remove_tree = remove_tree
 elif mode == "result":
     real_finish = tool.finish
     def finish(backup, result, problems=()):
@@ -3221,10 +3221,9 @@ finally:
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		remove := `import shutil, sys
-shutil.rmtree(sys.argv[1])
-`
-		cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", remove, h.path("/opt/cni"))
+		// shutil.rmtree calls itself for each level on Python 3.9 to 3.12;
+		// rm removes the tree itself at any depth.
+		cmd := exec.CommandContext(ctx, "rm", "-rf", h.path("/opt/cni"))
 		cmd.Dir = h.root
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Errorf("removing the deep folders failed: %v %s", err, output)
@@ -3247,6 +3246,89 @@ shutil.rmtree(sys.argv[1])
 				t.Fatalf("%s prints an uncut path: %s", args[0], line)
 			}
 		}
+	}
+}
+
+// A deep tree of Nomad's state is copied and removed without one Python call
+// for each level.
+func TestHostUpdatesCopiesAndRemovesDeepFolders(t *testing.T) {
+	t.Parallel()
+	const script = `import importlib.util, os, stat, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+def reject(name):
+    def call(*args, **options):
+        raise RuntimeError("used " + name)
+    return call
+tool.shutil.rmtree = reject("shutil.rmtree")
+tool.shutil.copytree = reject("shutil.copytree")
+root = sys.argv[2]
+source = os.path.join(root, "source")
+os.mkdir(source)
+depth = 200
+fd = os.open(source, os.O_RDONLY)
+try:
+    for _ in range(depth):
+        os.mkdir("a", dir_fd=fd)
+        child = os.open("a", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    leaf = os.open("leaf", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+    with os.fdopen(leaf, "wb") as handle:
+        handle.write(b"deep\n")
+finally:
+    os.close(fd)
+os.chmod(source, 0o710)
+target = os.path.join(root, "target")
+empty = os.path.join(root, "empty")
+os.mkdir(empty)
+os.chmod(empty, 0o701)
+empty_copy = os.path.join(root, "empty-copy")
+sys.setrecursionlimit(120)
+tool.copy_tree(empty, empty_copy)
+if not os.path.isdir(empty_copy) or os.listdir(empty_copy):
+    raise SystemExit("the empty copy differs")
+if stat.S_IMODE(os.stat(empty_copy).st_mode) != 0o701:
+    raise SystemExit("the empty copy has another mode")
+try:
+    tool.copy_tree(empty, empty_copy)
+except FileExistsError:
+    pass
+else:
+    raise SystemExit("copying into an existing folder did not refuse")
+tool.clear(empty)
+tool.clear(empty_copy)
+if os.path.lexists(empty) or os.path.lexists(empty_copy):
+    raise SystemExit("an empty folder remains")
+tool.copy_tree(source, target)
+if stat.S_IMODE(os.stat(target).st_mode) != 0o710:
+    raise SystemExit("the copied folder has another mode")
+deep = target + "/a" * depth
+if open(deep + "/leaf", "rb").read() != b"deep\n":
+    raise SystemExit("the copied leaf differs")
+if stat.S_IMODE(os.stat(deep + "/leaf").st_mode) != 0o600:
+    raise SystemExit("the copied leaf has another mode")
+tool.clear(target)
+if os.path.lexists(target):
+    raise SystemExit("the removed tree remains")
+loose = os.path.join(root, "loose")
+with open(loose, "wb") as handle:
+    handle.write(b"x")
+try:
+    tool.remove_tree(loose)
+except NotADirectoryError:
+    pass
+else:
+    raise SystemExit("removing a file with remove_tree did not refuse")
+tool.clear(loose)
+if os.path.lexists(loose):
+    raise SystemExit("the removed file remains")
+print("ok")
+`
+	output, code := runHostUpdatesPython(t, t.TempDir(), script, repoPath(hostUpdatesTool), t.TempDir())
+	if code != 0 || output != "ok\n" {
+		t.Fatalf("copying and removing 200 folders deep: exit %d, %s", code, output)
 	}
 }
 
