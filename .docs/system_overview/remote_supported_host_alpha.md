@@ -7358,8 +7358,17 @@ Required behavior for this helper:
   the output. Ask the operator to be ready for the new key and token before the
   stop, and wait for nobody between the start and the init, because anyone who
   reaches a Vault that is not initialized can initialize it
-- stop the new Vault again when the reset ends before that init has succeeded:
-  no answer, a failed start or init, Ctrl-C
+- stop the new Vault again when the reset ends before that init has succeeded,
+  whatever ends it. A helper that was killed or suspended cannot do that, nor
+  one that lost its connection where `sudo` needs a password. So before the
+  start the helper gives systemd a timer, `remote-alpha-vault-reset-guard.timer`,
+  that stops Vault after 180 seconds, and takes it back after the init. Without
+  the timer it does not start Vault
+- do the same when `--unseal-only` starts Vault, until Vault has said that it is
+  initialized
+- run the init and ask for the unseal key only when the process of this host's
+  Vault unit holds the other end of a connection to the address, because another
+  Vault's certificate can come from the same CA
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7399,14 +7408,10 @@ Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
 
-After a lost connection, do not count on that stop. The helper can end before
-it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
-stop it at all: after a lost connection `sudo` asks for the password again,
-even when it was given shortly before. The helper also cannot stop it when it
-is killed outright (`kill -9`). A new Vault that was stopped starts again with
-the host when its service is enabled. In all of these cases, run
-`--execute-reset` again without delay, or keep Vault stopped with
-`sudo systemctl disable --now vault`.
+After an `--execute-reset` that ended before the init, run it again without
+delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The
+stopped Vault starts again with the host when its service is enabled, and with
+another unit that wants it.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
