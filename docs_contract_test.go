@@ -866,11 +866,11 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"at a target path of at most 1,024 bytes, in names of at most 255 bytes",
 			"All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
 			"- `internal/callerauth` owns caller authentication only, including the namespace issuer rule, and, because it alone reads ES's accepted connections, tells ES when a caller sends more before its request is answered.",
-			"A publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request, " +
-				"once it has read the body. A body that is still arriving when `http.write_timeout_seconds` is over gets no answer: AGS " +
+			"A publish ends at four fifths of `http.write_timeout_seconds` from the moment AGS's publish handler gets the request. " +
+				"The limit takes effect once AGS has read the body. A body that is still arriving when `http.write_timeout_seconds` is over gets no answer: AGS " +
 				"closes the connection, and nothing was sent to ARS. A body that is still arriving when `http.read_timeout_seconds` is " +
 				"over, before the write timeout, gets `400 invalid_request`. When both are equal, as in the generated configurations, a " +
-				"caller with a slow body can't count on an answer. From then on AGS begins no further upload and no registration. If the " +
+				"caller with a slow body can't count on an answer. After the four fifths AGS begins no further upload and no registration. If the " +
 				"time is over before this publish sent its registration, or while AGS reads ARS's answer to an upload, AGS answers `503` " +
 				"with code `artifact_registry_unavailable` and message `AGS ran out of time before this publish sent its registration, " +
 				"so this publish registered nothing: publish the same request again`; if it is over while AGS waits for the answer to " +

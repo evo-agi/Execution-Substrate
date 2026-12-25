@@ -594,14 +594,15 @@ Current response shape:
 - When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Because the digest names the publisher, only the same publisher's earlier publication of the same payload, artifact type and intent can conflict; a variant needs its own intent digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
 - When an upload or registration fails while AGS's own time remains, the `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable. It never carries ARS's answer body or the transport error, which can name ARS's address and its internals. For the operator, AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error (`.docs/system_overview/observability.md`, section 3). It never logs the answer itself.
 - A publish ends at four fifths of `http.write_timeout_seconds` from the moment
-  AGS's publish handler gets the request, once it has read the body. A body that
-  is still arriving when `http.write_timeout_seconds` is over gets no answer:
+  AGS's publish handler gets the request. The limit takes effect once AGS has
+  read the body. A body that is still arriving when
+  `http.write_timeout_seconds` is over gets no answer:
   AGS closes the connection, and nothing was sent to ARS. A body that is still
   arriving when `http.read_timeout_seconds` is over, before the write timeout,
   gets `400 invalid_request`. When both are equal, as in the generated
-  configurations, a caller with a slow body can't count on an answer. From then
-  on AGS begins no further upload and no registration. If the time is over
-  before this publish sent its registration, or while AGS reads ARS's answer to
+  configurations, a caller with a slow body can't count on an answer. After
+  the four fifths AGS begins no further upload and no registration. If the time
+  is over before this publish sent its registration, or while AGS reads ARS's answer to
   an upload, AGS answers `503` with code `artifact_registry_unavailable` and
   message `AGS ran out of time before this publish sent its registration, so
   this publish registered nothing: publish the same request again`; if it is
