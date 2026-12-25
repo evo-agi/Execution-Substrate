@@ -77,11 +77,11 @@ func TestStagingCustodyRulesStagingTreeVisibilityOpenAndDescriptors(t *testing.T
 	rootDirectory, err := tree.openDirectory("")
 	rulesMust(t, err)
 	rulesMust(t, unix.Close(rootDirectory))
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	if _, err := tree.openDirectory("missing"); err == nil {
 		t.Fatal("missing staging tree component was opened")
 	}
-	if after := openCustodyTestDescriptorCount(t); after != before {
+	if after := openProcessDescriptorCount(t); after != before {
 		t.Fatalf("failed staging tree directory open left %d descriptors, want %d", after, before)
 	}
 	rootPath := filepath.Join(stagingRoot, runID)
@@ -93,7 +93,7 @@ func TestStagingCustodyRulesStagingTreeVisibilityOpenAndDescriptors(t *testing.T
 		t.Fatal("replaced staging tree root was opened through its held descriptor")
 	}
 	rulesMust(t, tree.close())
-	if after := openCustodyTestDescriptorCount(t); after != before-3 {
+	if after := openProcessDescriptorCount(t); after != before-3 {
 		t.Fatalf("staging tree close left %d descriptors, want %d", after, before-3)
 	}
 }
@@ -357,37 +357,49 @@ func TestStagingCustodyRulesTreeWriterCloseReportsCloseFailure(t *testing.T) {
 	}
 }
 
+// openProcessDescriptorCount counts every open descriptor of the process, also
+// those that belong to no staging root. openCustodyTestDescriptorCount counts
+// only what one custody holds.
+func openProcessDescriptorCount(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir(descriptorInventoryDirectoryForTest())
+	if err != nil {
+		t.Fatalf("read descriptor inventory: %v", err)
+	}
+	return len(entries)
+}
+
 func TestStagingCustodyRulesDescriptorsAreReleasedOnSuccessAndRefusal(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
 	}
-	beforeClaim := openCustodyTestDescriptorCount(t)
+	beforeClaim := openProcessDescriptorCount(t)
 	stagingRoot := physicalTestTempDir(t)
 	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
-	baseline := openCustodyTestDescriptorCount(t)
+	baseline := openProcessDescriptorCount(t)
 	rulesMust(t, custody.writeFile("payload/one", []byte("one"), stableStageFileMode))
 	rulesMust(t, custody.writeFile("mounts/00/contents/two", []byte("two"), governedMountFileMode))
 	rulesMust(t, custody.ensureDirectory("deep/a/b/c", stableStageDirMode))
-	if after := openCustodyTestDescriptorCount(t); after != baseline {
+	if after := openProcessDescriptorCount(t); after != baseline {
 		t.Fatalf("materialization retained %d extra descriptors", after-baseline)
 	}
 	rulesMust(t, custody.revalidateBeforeHandoff(context.Background()))
-	if after := openCustodyTestDescriptorCount(t); after != baseline {
+	if after := openProcessDescriptorCount(t); after != baseline {
 		t.Fatalf("handoff validation retained %d extra descriptors", after-baseline)
 	}
 	rulesMust(t, custody.close())
-	if after := openCustodyTestDescriptorCount(t); after != beforeClaim {
+	if after := openProcessDescriptorCount(t); after != beforeClaim {
 		t.Fatalf("custody close retained %d descriptors", after-beforeClaim)
 	}
 	source := filepath.Join(layout.stageRootDir, "source")
 	rulesMust(t, os.WriteFile(source, []byte("1234"), 0o600))
-	beforeCapture := openCustodyTestDescriptorCount(t)
+	beforeCapture := openProcessDescriptorCount(t)
 	for index := 0; index < 2; index++ {
 		_, err := captureStableRegularFile(source, 4)
 		rulesMust(t, err)
 	}
 	rulesMust(t, validateBoundedRegularFile(source, 4))
-	if after := openCustodyTestDescriptorCount(t); after != beforeCapture {
+	if after := openProcessDescriptorCount(t); after != beforeCapture {
 		t.Fatalf("capture and validation retained %d extra descriptors", after-beforeCapture)
 	}
 }
@@ -824,17 +836,17 @@ func TestStagingCustodyRulesOperationalStageEntryRefusesModeAndLeaks(t *testing.
 		return
 	}
 	custody, _, stageRoot := newRulesOperationalStage(t, []byte("payload"), []byte("support"), nil, nil)
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	entry := operationalStageEntry{path: "payload", directory: true, mode: 0o750}
 	_, _, err := custody.operationalStageEntry(entry, true)
 	rulesMust(t, err)
-	if after := openCustodyTestDescriptorCount(t); after != before {
+	if after := openProcessDescriptorCount(t); after != before {
 		t.Fatalf("operational directory entry retained %d descriptors", after-before)
 	}
 	fileEntry := operationalStageEntry{path: "payload/artifact.tar.gz", mode: 0o600, bytes: []byte("payload")}
 	_, _, err = custody.operationalStageEntry(fileEntry, true)
 	rulesMust(t, err)
-	if after := openCustodyTestDescriptorCount(t); after != before {
+	if after := openProcessDescriptorCount(t); after != before {
 		t.Fatalf("operational file entry retained %d descriptors", after-before)
 	}
 	rulesMust(t, os.Chmod(filepath.Join(stageRoot, "payload"), 0o700))

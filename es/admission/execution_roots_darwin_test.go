@@ -536,14 +536,14 @@ func TestDarwinPlatformObservationReportsWhichRootFailed(t *testing.T) {
 
 func TestDarwinExecutionRootReobserveDoesNotAccumulateDescriptors(t *testing.T) {
 	_, roots := newQualifiedExecutionRootsForTest(t)
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	for attempt := 0; attempt < 8; attempt++ {
 		if err := roots.reobserve(); err != nil {
 			_ = roots.close()
 			t.Fatalf("reobserve %d: %v", attempt+1, err)
 		}
 	}
-	after := openCustodyTestDescriptorCount(t)
+	after := openProcessDescriptorCount(t)
 	if closeErr := roots.close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}

@@ -765,7 +765,7 @@ func TestQualifiedExecutionRootsReleaseDescriptorsOnRefusal(t *testing.T) {
 	if err := os.Mkdir(staging, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	for attempt := 0; attempt < 8; attempt++ {
 		roots, err := qualifyExecutionRoots(staging, "/", nil)
 		if roots != nil {
@@ -779,7 +779,7 @@ func TestQualifiedExecutionRootsReleaseDescriptorsOnRefusal(t *testing.T) {
 			t.Logf("invalid results path refusal: %v", err)
 		}
 	}
-	afterInvalidResults := openCustodyTestDescriptorCount(t)
+	afterInvalidResults := openProcessDescriptorCount(t)
 	if afterInvalidResults > before+2 {
 		t.Fatalf("invalid results path leaked descriptors: before=%d after=%d", before, afterInvalidResults)
 	}
@@ -796,7 +796,7 @@ func TestQualifiedExecutionRootsReleaseDescriptorsOnRefusal(t *testing.T) {
 			t.Logf("invalid staging path refusal: %v", err)
 		}
 	}
-	afterInvalidStaging := openCustodyTestDescriptorCount(t)
+	afterInvalidStaging := openProcessDescriptorCount(t)
 	if afterInvalidStaging > before+2 {
 		t.Fatalf("invalid staging path leaked descriptors: before=%d after=%d", before, afterInvalidStaging)
 	}
@@ -813,7 +813,7 @@ func TestQualifiedExecutionRootsReleaseDescriptorsOnRefusal(t *testing.T) {
 			t.Logf("equal roots refusal: %v", err)
 		}
 	}
-	afterEqual := openCustodyTestDescriptorCount(t)
+	afterEqual := openProcessDescriptorCount(t)
 	if afterEqual > before+2 {
 		t.Fatalf("equal roots leaked descriptors: before=%d after=%d", before, afterEqual)
 	}
@@ -1506,7 +1506,7 @@ func TestExecutionRootDescriptorDuplicationClosesPartialDescriptorsOnFailure(t *
 			t.Fatal(err)
 		}
 		plan.parentFD = 1 << 20
-		before := openCustodyTestDescriptorCount(t)
+		before := openProcessDescriptorCount(t)
 		for attempt := 0; attempt < 8; attempt++ {
 			directory, dupErr := duplicateExecutionRootQualifiedDirectory(plan)
 			if directory != nil {
@@ -1524,7 +1524,7 @@ func TestExecutionRootDescriptorDuplicationClosesPartialDescriptorsOnFailure(t *
 				t.Logf("closed parent descriptor duplication refusal: %v", dupErr)
 			}
 		}
-		after := openCustodyTestDescriptorCount(t)
+		after := openProcessDescriptorCount(t)
 		plan.parentFD = -1
 		if closeErr := plan.close(); closeErr != nil {
 			t.Fatal(closeErr)
@@ -1716,14 +1716,14 @@ func TestExecutionRootCapabilityProbeUsesFreshNamesAndClosesDescriptors(t *testi
 		_ = roots.close()
 		t.Fatal(err)
 	}
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	for attempt := 0; attempt < 4; attempt++ {
 		if probeErr := roots.probeCapabilities(owner); probeErr != nil {
 			_ = roots.close()
 			t.Fatalf("capability probe attempt %d: %v", attempt+1, probeErr)
 		}
 	}
-	after := openCustodyTestDescriptorCount(t)
+	after := openProcessDescriptorCount(t)
 	if after > before+2 {
 		_ = roots.close()
 		t.Fatalf("capability probes leaked descriptors: before=%d after=%d", before, after)
@@ -1967,7 +1967,7 @@ func TestExecutionRootProbeStagedDirectoryReportsOwnershipChangeFailure(t *testi
 func TestExecutionRootProbeStagedDirectoryRefusalClosesDescriptor(t *testing.T) {
 	_, roots := newQualifiedExecutionRootsForTest(t)
 	foreign := executionPlatformStateOwner{UID: os.Getuid() + 54321, GID: os.Getgid()}
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	for attempt := 0; attempt < 8; attempt++ {
 		fd, err := roots.probeStagedDirectory(
 			roots.staging.existingFD, fmt.Sprintf("owner-refusal-%d", attempt),
@@ -1989,7 +1989,7 @@ func TestExecutionRootProbeStagedDirectoryRefusalClosesDescriptor(t *testing.T) 
 			}
 		}
 	}
-	after := openCustodyTestDescriptorCount(t)
+	after := openProcessDescriptorCount(t)
 	if after > before+2 {
 		_ = roots.close()
 		t.Fatalf("foreign-owner probe refusals leaked descriptors: before=%d after=%d", before, after)
@@ -2340,7 +2340,7 @@ func TestStartupProvisioningReleasesIntermediateDescriptors(t *testing.T) {
 	}
 	staging := filepath.Join(stagingParent, "one", "two")
 	results := filepath.Join(resultsParent, "results")
-	before := openCustodyTestDescriptorCount(t)
+	before := openProcessDescriptorCount(t)
 	roots, err := provisionExecutionRoots(staging, results, &executionRootAcquisitionLedger{})
 	if err != nil {
 		t.Fatalf("provision roots: %v", err)
@@ -2348,7 +2348,7 @@ func TestStartupProvisioningReleasesIntermediateDescriptors(t *testing.T) {
 	if closeErr := roots.close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	after := openCustodyTestDescriptorCount(t)
+	after := openProcessDescriptorCount(t)
 	if after > before+2 {
 		t.Fatalf("provisioning leaked descriptors: before=%d after=%d", before, after)
 	}
@@ -2376,7 +2376,7 @@ func TestStartupProvisioningReportsCreateRefusalAndClosesDescriptors(t *testing.
 			}
 		})
 		staging := filepath.Join(readonly, "staging")
-		before := openCustodyTestDescriptorCount(t)
+		before := openProcessDescriptorCount(t)
 		for attempt := 0; attempt < 8; attempt++ {
 			roots, err := provisionExecutionRoots(staging, results, nil)
 			if roots != nil {
@@ -2393,7 +2393,7 @@ func TestStartupProvisioningReportsCreateRefusalAndClosesDescriptors(t *testing.
 				}
 			}
 		}
-		after := openCustodyTestDescriptorCount(t)
+		after := openProcessDescriptorCount(t)
 		if after > before+2 {
 			t.Fatalf("failed staging provisioning leaked descriptors: before=%d after=%d", before, after)
 		}
@@ -2417,7 +2417,7 @@ func TestStartupProvisioningReportsCreateRefusalAndClosesDescriptors(t *testing.
 		})
 		staging := filepath.Join(stagingParent, "staging")
 		results := filepath.Join(readonly, "results")
-		before := openCustodyTestDescriptorCount(t)
+		before := openProcessDescriptorCount(t)
 		for attempt := 0; attempt < 8; attempt++ {
 			roots, err := provisionExecutionRoots(staging, results, nil)
 			if roots != nil {
@@ -2434,7 +2434,7 @@ func TestStartupProvisioningReportsCreateRefusalAndClosesDescriptors(t *testing.
 				}
 			}
 		}
-		after := openCustodyTestDescriptorCount(t)
+		after := openProcessDescriptorCount(t)
 		if after > before+2 {
 			t.Fatalf("failed results provisioning leaked descriptors: before=%d after=%d", before, after)
 		}

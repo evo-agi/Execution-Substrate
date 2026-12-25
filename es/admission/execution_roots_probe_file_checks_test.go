@@ -328,7 +328,7 @@ func TestRetainedResultFileProbeRefusesPreexistingAndNamesRefusals(t *testing.T)
 			t.Fatal(err)
 		}
 		owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
-		before := openCustodyTestDescriptorCount(t)
+		before := openProcessDescriptorCount(t)
 		for attempt := 0; attempt < 8; attempt++ {
 			probeFD, probeErr := probeRetainedResultFile(
 				directoryFD, fmt.Sprintf("bundle-%d", attempt),
@@ -350,7 +350,7 @@ func TestRetainedResultFileProbeRefusesPreexistingAndNamesRefusals(t *testing.T)
 				}
 			}
 		}
-		after := openCustodyTestDescriptorCount(t)
+		after := openProcessDescriptorCount(t)
 		if closeErr := unix.Close(directoryFD); closeErr != nil {
 			t.Fatal(closeErr)
 		}
