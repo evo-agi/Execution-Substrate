@@ -2122,6 +2122,29 @@ func TestRemoteAlphaUpgradeESRulesBuildAndMigrateDoNotOverwrite(t *testing.T) {
 			t.Fatalf("migrate-config exited %d: %s", code, stderr)
 		}
 	})
+
+	t.Run("migrate-config names an existing output file and keeps it", func(t *testing.T) {
+		dir := t.TempDir()
+		in := filepath.Join(dir, "es.json")
+		out := filepath.Join(dir, "migrated.json")
+		writeJSONFile(t, in, preHTTPSExample(t))
+		if err := os.WriteFile(out, []byte("keep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runUpgradeESPython(
+			t,
+			"migrate-config",
+			"--input", in,
+			"--output", out,
+			"--spki-sha256", upgradeTestPin,
+		)
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		want := "remote alpha ES upgrade refused: the output file " + out + " already exists; " +
+			"this tool does not replace it\n"
+		if code != 1 || stdout != "" || stderr != want || mustRead(t, out) != "keep\n" {
+			t.Fatalf("migrate-config exited %d\nstdout %q\nstderr %q\nwant stderr %q", code, stdout, stderr, want)
+		}
+	})
 }
 
 func TestRemoteAlphaUpgradeESRulesProvisionKeyAcceptsValidKeyAndRootParent(t *testing.T) {

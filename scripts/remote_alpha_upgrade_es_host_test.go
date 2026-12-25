@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -1680,6 +1681,119 @@ func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
 			calls := h.calls("systemctl st")
 			if len(calls) < 2 || calls[len(calls)-2] != "systemctl start nomad" || calls[len(calls)-1] != "systemctl start es" {
 				t.Fatalf("the rollback did not end by starting Nomad and ES: %v", calls)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaUpgradeESApplyFailureBeforeStopWritesUnchangedSummary(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		patch   string
+		failure string
+	}{
+		{
+			name: "stage_payload refuses a payload changed after the backup",
+			patch: `
+args = sys.argv[2:]
+payload = args[args.index("--payload") + 1]
+real_backup = m.backup_host
+def backup_then_change(backup_dir):
+    real_backup(backup_dir)
+    with open(os.path.join(payload, "es"), "wb") as handle:
+        handle.write(b"changed after the backup")
+m.backup_host = backup_then_change
+`,
+			failure: "the payload file es changed while it was copied",
+		},
+		{
+			name: "reading es.json fails after the backup",
+			patch: `
+real_stage = m.stage_payload
+real_read = m.read_regular_file
+staged = False
+def stage_then_mark(payload_dir, prov, stage_dir):
+    global staged
+    result = real_stage(payload_dir, prov, stage_dir)
+    staged = True
+    return result
+m.stage_payload = stage_then_mark
+def fail_read(path, *args, **kwargs):
+    if staged and os.fsdecode(path) == m.host(m.ES_CONFIG):
+        raise OSError(5, "Input/output error")
+    return real_read(path, *args, **kwargs)
+m.read_regular_file = fail_read
+`,
+			failure: "Input/output error",
+		},
+		{
+			name: "malformed es.json fails after the backup",
+			patch: `
+real_stage = m.stage_payload
+real_read = m.read_regular_file
+staged = False
+def stage_then_mark(payload_dir, prov, stage_dir):
+    global staged
+    result = real_stage(payload_dir, prov, stage_dir)
+    staged = True
+    return result
+m.stage_payload = stage_then_mark
+def bad_read(path, *args, **kwargs):
+    if staged and os.fsdecode(path) == m.host(m.ES_CONFIG):
+        return b"{not json", None
+    return real_read(path, *args, **kwargs)
+m.read_regular_file = bad_read
+`,
+			failure: "JSONDecodeError",
+		},
+	}
+	const prelude = `import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+`
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			before := h.snapshot()
+			driver := prelude + tc.patch + "\nsys.exit(m.main(sys.argv[2:]))\n"
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", driver, repoPath(upgradeESPython),
+				"--host-root", h.root, "apply", "--payload", h.payload, "--commit", h.commit)
+			cmd.Dir = h.state
+			cmd.Env = h.environ()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("apply driver: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			if exitErr.ExitCode() != 1 {
+				t.Fatalf("apply exited %d\nstdout %s\nstderr %s", exitErr.ExitCode(), stdout.String(), stderr.String())
+			}
+			t.Logf("refusal: %s", strings.TrimSpace(stderr.String()))
+			dirs := backupDirs(t, h)
+			if len(dirs) != 1 {
+				t.Fatalf("want one backup directory, found %v", dirs)
+			}
+			want := "remote alpha ES upgrade refused: apply failed; result unchanged; summary " +
+				filepath.Join(dirs[0], "summary.json") + "\n"
+			if stderr.String() != want {
+				t.Fatalf("stderr %q, want %q", stderr.String(), want)
+			}
+			_, summary := readSummary(t, h)
+			if summary["result"] != "unchanged" || !strings.Contains(fmt.Sprint(summary["failure"]), tc.failure) {
+				t.Fatalf("summary result %v, failure %v", summary["result"], summary["failure"])
+			}
+			assertRestored(t, before, h.snapshot())
+			if calls := h.calls("systemctl st"); len(calls) != 0 {
+				t.Fatalf("apply started or stopped a service before it failed: %v", calls)
 			}
 		})
 	}
