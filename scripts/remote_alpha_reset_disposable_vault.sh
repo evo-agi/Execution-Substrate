@@ -124,6 +124,8 @@ Options:
       Vault's certificate is always checked with it: without a CA file you can
       read, --execute-reset and --unseal-only refuse, and --dry-run does not
       ask Vault for its status.
+      Of your other Vault settings the CLI gets only VAULT_CLIENT_CERT and
+      VAULT_CLIENT_KEY.
   --workload-auth-checker <path>
       Repo-supported workload-auth checker path for --post-unseal-check.
       Defaults to the one in the checkout that holds this helper. Refused
@@ -706,23 +708,38 @@ vault_certificate_check_problem() {
   return 1
 }
 
-# Point the Vault CLI at Vault, or stop. Everything the CLI sends (the unseal
-# key, and the token in the operator's ~/.vault-token even with "vault status")
-# goes only to a server whose certificate it checked with the CA file.
+# Choose the address and the CA file for every later vault_cli, or stop.
 vault_env_prefix() {
   local addr=$1
   local cacert=$2
   local problem
   problem="$(vault_certificate_check_problem "${addr}" "${cacert}")" || die "${problem}"
-  export VAULT_ADDR="${addr}"
-  export VAULT_CACERT="${cacert}"
-  # The CLI takes VAULT_AGENT_ADDR over VAULT_ADDR, http:// included.
-  unset VAULT_SKIP_VERIFY VAULT_AGENT_ADDR VAULT_TOKEN
+  VAULT_ADDR="${addr}"
+  VAULT_CACERT="${cacert}"
+}
+
+# Run the Vault CLI with the settings listed here and no others: an empty
+# environment, and a home folder that does not exist. Then nothing but
+# VAULT_ADDR and VAULT_CACERT decides where the CLI connects and which
+# certificate it accepts. The helper needs no token, so the one in
+# ~/.vault-token stays at home too.
+vault_cli() {
+  local settings=(
+    "PATH=${PATH}"
+    "HOME=/nonexistent"
+    "TERM=${TERM:-dumb}"
+    "VAULT_ADDR=${VAULT_ADDR}"
+    "VAULT_CACERT=${VAULT_CACERT}"
+  )
+  # The operator's own certificate, for a Vault that asks for one.
+  [[ -z "${VAULT_CLIENT_CERT:-}" ]] || settings+=("VAULT_CLIENT_CERT=${VAULT_CLIENT_CERT}")
+  [[ -z "${VAULT_CLIENT_KEY:-}" ]] || settings+=("VAULT_CLIENT_KEY=${VAULT_CLIENT_KEY}")
+  env -i "${settings[@]}" vault "$@"
 }
 
 vault_status_json() {
   set +e
-  vault status -format=json 2>/dev/null
+  vault_cli status -format=json 2>/dev/null
   local rc=$?
   set -e
   return "${rc}"
@@ -835,7 +852,7 @@ wait_for_vault_status() {
     fi
     sleep "${sleep_seconds}"
   done
-  die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
+  die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
 }
 
 run_post_unseal_check_if_requested() {
@@ -893,7 +910,7 @@ run_unseal_only() {
     warn "Do not pass the unseal key as a command-line argument, paste it into chat, or store it in shell history."
     printf 'Press Enter to run vault operator unseal interactively, or Ctrl-C to stop. ' >&2
     IFS= read -r _
-    vault operator unseal
+    vault_cli operator unseal
   fi
 
   status_json="$(vault_status_json || true)"
@@ -930,6 +947,10 @@ run_execute_reset() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
+  # A wrong address or CA file would otherwise show only after the move.
+  if [[ "$(systemctl_property ActiveState)" == "active" && -z "$(vault_status_json || true)" ]]; then
+    die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
+  fi
 
   warn "DESTRUCTIVE DISPOSABLE REMOTE ALPHA VAULT RESET"
   warn "This will stop $(unit_name), move the existing Vault raft storage aside, and initialize a new Vault."
@@ -949,13 +970,16 @@ run_execute_reset() {
   replace_raft_directory "${vault_user}" "${vault_group}" "${backup_path}"
   info "Starting $(unit_name)"
   sudo systemctl start "$(unit_name)"
-  wait_for_vault_status
+  if ! (wait_for_vault_status); then
+    sudo systemctl stop "$(unit_name)" || die "$(unit_name) still runs, and anyone who reaches a new Vault can initialize it; stop it with: sudo systemctl stop $(unit_name)"
+    die "$(unit_name) was stopped again, because anyone who reaches a new Vault can initialize it; the old data is in ${backup_path}"
+  fi
 
   warn "The next command prints the new unseal key and root token to this terminal."
   warn "Do not redirect, tee, screenshot, paste into chat, or store this output anywhere except your private password manager."
   printf 'Press Enter to run vault operator init interactively, or Ctrl-C to stop. ' >&2
   IFS= read -r _
-  vault operator init -key-shares=1 -key-threshold=1
+  vault_cli operator init -key-shares=1 -key-threshold=1
 
   warn "Store the newly printed unseal key and root token in your private password manager now."
   warn "Do not put either value in repo files, .out, logs, support bundles, retained bundles, shell history, or prompts."
@@ -965,7 +989,7 @@ run_execute_reset() {
   warn "The next command prompts for the unseal key interactively. Do not pass the key as a command-line argument."
   printf 'Press Enter to run vault operator unseal interactively. ' >&2
   IFS= read -r _
-  vault operator unseal
+  vault_cli operator unseal
 
   status_json="$(vault_status_json || true)"
   [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"

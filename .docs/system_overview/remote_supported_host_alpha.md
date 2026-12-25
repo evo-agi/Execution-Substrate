@@ -7334,10 +7334,16 @@ Required behavior for this helper:
   else by `VAULT_CACERT`, else by `tls_client_ca_file` or `tls_ca_file` in
   Vault's config. Without such an address or file, `--execute-reset` and
   `--unseal-only` refuse before they change anything, and `--dry-run` says so
-  and does not ask Vault for its status. The helper drops `VAULT_SKIP_VERIFY`
-  and `VAULT_AGENT_ADDR` from its environment. The operator routes pass
-  neither `--vault-cacert` nor `--vault-addr`: when the helper refuses there,
-  run it directly on the host with the option that its message names
+  and does not ask Vault for its status
+- give the Vault CLI only `PATH`, `TERM`, that address, that CA file and the
+  operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
+  that does not exist. No other setting of the operator reaches the CLI: no
+  other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
+  saved HCP session
+- when Vault runs, ask it for its status before the confirmation of
+  `--execute-reset`, and refuse when no answer comes with that address and CA
+  file. When the new Vault does not answer after the move, stop it again,
+  because anyone who reaches a Vault that is not initialized can initialize it
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output
@@ -7379,6 +7385,46 @@ the repo-supported workload-auth checker after unseal, and print the Mac-side
 Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
+
+The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
+helper refuses there, the operator runs it on the host with the option that
+its message names:
+
+1. Copy the helper from the checkout to the operator's home on the host, and
+   log in there:
+
+   ```bash
+   scp scripts/remote_alpha_reset_disposable_vault.sh <ssh-target>:
+   ssh <ssh-target>
+   ```
+
+2. If only Vault's account can read Vault's CA file, make a copy that the
+   operator can read. A CA certificate is not secret, but keep the copy in the
+   operator's own home, where nobody else can replace it:
+
+   ```bash
+   sudo install -m 0600 -o "$(id -un)" <vault-ca-file> "$HOME/vault-ca.pem"
+   ```
+
+3. Look first: when Vault runs, the dry run must show its status. Then reset:
+
+   ```bash
+   bash remote_alpha_reset_disposable_vault.sh --dry-run --vault-cacert "$HOME/vault-ca.pem"
+   bash remote_alpha_reset_disposable_vault.sh --execute-reset --vault-cacert "$HOME/vault-ca.pem"
+   ```
+
+4. Remove both files:
+
+   ```bash
+   rm remote_alpha_reset_disposable_vault.sh "$HOME/vault-ca.pem"
+   ```
+
+To unseal only, neither the helper nor a copy is needed. Root can read the CA
+file:
+
+```bash
+sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>
+```
 
 After a manual reset/rebootstrap, operators must refresh Infrastructure
 Manager evidence from the Mac side before treating runtime-identity readiness
