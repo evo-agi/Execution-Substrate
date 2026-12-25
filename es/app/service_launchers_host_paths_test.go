@@ -25,7 +25,7 @@ func TestLaunchersCheckServicePathsOnTheHost(t *testing.T) {
 		// folders are the config's folders that hold state.
 		folders []string
 	}{
-		{"ars", "02_start_ars.sh", "ARS", "docker image\ndocker stop\ndocker rm\n", []string{"storage.root_dir", "storage.runtime_dir"}},
+		{"ars", "02_start_ars.sh", "ARS", "docker image\ndocker stop\ndocker rm\ndocker container\n", []string{"storage.root_dir", "storage.runtime_dir"}},
 		{"egs", "03_start_egs.sh", "EGS", "docker image\n", nil},
 		{"ags", "04_start_ags.sh", "AGS", "docker image\n", nil},
 		{"es", "05_start_es.sh", "ES", "docker image\n", []string{"state.dir", "execution.staging_root_dir", "execution.results_root_dir"}},

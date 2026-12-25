@@ -186,6 +186,9 @@ func TestStartScriptsAcceptAConfigLinkAndPipe(t *testing.T) {
 			for _, name := range []string{"docker", "nomad"} {
 				writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/sh
 printf '%%s %%s\n' %q "$*" >> "$START_TEST_CALLS"
+if [ "$1 $2" = "container inspect" ]; then
+  exit 1
+fi
 exit 0
 `, name))
 			}
@@ -242,6 +245,9 @@ exit 0
 			for _, name := range []string{"docker", "nomad"} {
 				writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/sh
 printf '%%s %%s\n' %q "$*" >> "$START_TEST_CALLS"
+if [ "$1 $2" = "container inspect" ]; then
+  exit 1
+fi
 exit 0
 `, name))
 			}
