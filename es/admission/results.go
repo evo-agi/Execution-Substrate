@@ -988,6 +988,16 @@ func (directory *retainedResultDirectory) validateRetainedResultRegularStat(stat
 	return nil
 }
 
+func writeResultBundle(writer io.Writer, root string) error {
+	directory, err := openQualifiedDirectory(root, false, 0)
+	if err != nil {
+		return err
+	}
+	defer directory.close()
+	_, err = writeResultBundleFromDescriptor(writer, directory.fd, directory.identity.Device, nil)
+	return err
+}
+
 func writeResultBundleFromDescriptor(writer io.Writer, rootFD int, rootDevice uint64, expectedOwner *executionPlatformStateOwner) (bool, error) {
 	gzipWriter := gzip.NewWriter(writer)
 	gzipWriter.Header.ModTime = time.Unix(0, 0)

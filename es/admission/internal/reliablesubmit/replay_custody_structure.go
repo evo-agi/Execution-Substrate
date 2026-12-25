@@ -500,6 +500,10 @@ func (v *replayStructure) provenance(f replayField, scope byte) error {
 	})
 }
 
+func validateReplayPayloadStructure(fields []replayField) error {
+	return validateReplayPayloadStructureForScope(fields, 1)
+}
+
 func validateReplayPayloadStructureForScope(fields []replayField, scope byte) error {
 	format, known := replayFormatForScope(int64(scope))
 	if !known || len(fields) != format.fieldCount() {
