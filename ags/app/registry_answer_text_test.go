@@ -26,6 +26,7 @@ import (
 	agsapp "execution-substrate/ags/app"
 	agsconfig "execution-substrate/ags/config"
 	arscontract "execution-substrate/ars/contract"
+	"execution-substrate/internal/sharedcheck"
 )
 
 // registryCanary marks every byte the stand-in registry controls.
@@ -336,6 +337,7 @@ func TestAGSReadsNoFieldOfALongerRegistryAnswerEndToEnd(t *testing.T) {
 			mu.Lock()
 			body = c.body
 			mu.Unlock()
+			time.Sleep(sharedcheck.Kept)
 			response, err := client.Get("https://" + ags.Addr() + "/health")
 			if err != nil {
 				t.Fatal(err)

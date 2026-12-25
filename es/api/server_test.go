@@ -11,10 +11,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/es/admission"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/callerauth/callerauthtest"
+	"execution-substrate/internal/sharedcheck"
 )
 
 func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
@@ -1514,6 +1516,7 @@ func TestNewServerUsesLiveServiceAndStartedProbe(t *testing.T) {
 		t.Fatalf("health after start = %q %t, want healthy true", status, ready)
 	}
 	service.healthSnapshot = admission.HealthSnapshot{TrustModelLoaded: true}
+	time.Sleep(sharedcheck.Kept)
 	if status, ready := health(); status != "unhealthy" || ready {
 		t.Fatalf("health after service change = %q %t, want unhealthy false", status, ready)
 	}

@@ -1,12 +1,14 @@
 package httpx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 func DecodeStrictJSON(reader io.Reader, target any) error {
@@ -100,4 +102,37 @@ func writeJSON(w http.ResponseWriter, status int, payload any, escapeHTML bool) 
 	encoder := json.NewEncoder(w)
 	encoder.SetEscapeHTML(escapeHTML)
 	_ = encoder.Encode(payload)
+}
+
+// answerDeadline is the context key for the time at which the server closes
+// the connection of the request.
+type answerDeadline struct{}
+
+// WithAnswerDeadline returns handler for a server whose handlers call
+// LeaveTimeToAnswer. A server with a write timeout closes a connection when
+// that time has passed since it read the request's headers, which is right
+// before it calls the handler. The caller then has no answer.
+func WithAnswerDeadline(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if server, ok := r.Context().Value(http.ServerContextKey).(*http.Server); ok && server.WriteTimeout > 0 {
+			deadline := time.Now().Add(server.WriteTimeout)
+			r = r.WithContext(context.WithValue(r.Context(), answerDeadline{}, deadline))
+		}
+		handler.ServeHTTP(w, r)
+	})
+}
+
+// LeaveTimeToAnswer returns the context for a wait on another service. It is
+// ctx, and ends at four fifths of the time that is left until the server closes
+// the caller's connection, so that a caller whose request waits for a service
+// that says nothing still gets an answer. When that time has passed already,
+// or ctx is not of a request to a server with a write timeout, there is no such
+// end. Call the returned function when the wait is over.
+func LeaveTimeToAnswer(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Value(answerDeadline{}).(time.Time)
+	left := time.Until(deadline)
+	if !ok || left <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, left-left/5)
 }

@@ -26,6 +26,7 @@ import (
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
 	"execution-substrate/internal/secretstore"
 )
@@ -128,12 +129,14 @@ func (s *Service) CheckSigner(ctx context.Context) error {
 	return s.signer.Check(ctx)
 }
 
-// Health asks both things that a publish needs: the artifact registry, and the
-// secret store for a signature.
+// Health asks both things that a publish needs, at the same time: the artifact
+// registry, and the secret store for a signature.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
+	signerReady := make(chan bool, 1)
+	go func() { signerReady <- s.signer.Check(ctx) == nil }()
 	return HealthSnapshot{
 		ArtifactRegistryHealthy: s.arsClient.checkReady(ctx),
-		SignerReady:             s.signer.Check(ctx) == nil,
+		SignerReady:             <-signerReady,
 	}
 }
 
@@ -507,7 +510,9 @@ func (s *Service) buildArtifactEvidence(
 	if err != nil {
 		return evidence.ArtifactEvidence{}, err
 	}
-	signature, err := s.signer.SignDetached(ctx, signed)
+	signCtx, stop := httpx.LeaveTimeToAnswer(ctx)
+	defer stop()
+	signature, err := s.signer.SignDetached(signCtx, signed)
 	if err != nil {
 		return evidence.ArtifactEvidence{}, &signingError{err}
 	}

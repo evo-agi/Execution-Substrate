@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
 	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/sharedcheck"
 )
 
 // ServiceName is what the log lines and GET /health call EGS.
@@ -24,6 +26,8 @@ type Server struct {
 	signer       sign.Signer
 	callers      callerauth.Authenticator
 	isStarted    func() bool
+	// signerReady is what GET /health finds out about the signer.
+	signerReady *sharedcheck.Check[bool]
 }
 
 func NewServer(
@@ -39,6 +43,11 @@ func NewServer(
 		signer:       signer,
 		callers:      callerauth.NewAuthenticator(bootstrapIssuerCN),
 		isStarted:    isStarted,
+		signerReady: sharedcheck.New(func(ctx context.Context) bool {
+			ctx, stop := httpx.LeaveTimeToAnswer(ctx)
+			defer stop()
+			return signer.Check(ctx) == nil
+		}),
 	}
 }
 
@@ -47,7 +56,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /v1/trust-model", s.handleTrustModel)
 	mux.HandleFunc("GET /v2/trust-model", s.handleNoncedTrustModel)
-	return observability.WrapHandler(ServiceName, mux)
+	return observability.WrapHandler(ServiceName, httpx.WithAnswerDeadline(mux))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +64,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.isStarted != nil {
 		started = s.isStarted()
 	}
-	signerReady := s.signer.Check(r.Context()) == nil
+	signerReady := s.signerReady.Do(r.Context())
 	trustModelReady := s.runtimeTrust.Validate() == nil
 	ready := started && signerReady && trustModelReady
 
@@ -87,7 +96,9 @@ func (s *Server) handleTrustModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.signer.Sign(r.Context(), s.runtimeTrust)
+	ctx, stop := httpx.LeaveTimeToAnswer(r.Context())
+	defer stop()
+	result, err := s.signer.Sign(ctx, s.runtimeTrust)
 	if err != nil {
 		signingFailed(w, r, err)
 		return
@@ -122,7 +133,9 @@ func (s *Server) handleNoncedTrustModel(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	result, err := s.signer.SignNoncedTrustModel(r.Context(), contract.NoncedTrustModel{
+	ctx, stop := httpx.LeaveTimeToAnswer(r.Context())
+	defer stop()
+	result, err := s.signer.SignNoncedTrustModel(ctx, contract.NoncedTrustModel{
 		Format:       contract.NoncedTrustModelFormat,
 		Nonce:        nonce,
 		RuntimeTrust: s.runtimeTrust,

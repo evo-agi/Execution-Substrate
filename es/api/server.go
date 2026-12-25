@@ -12,6 +12,7 @@ import (
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
+	"execution-substrate/internal/sharedcheck"
 )
 
 const serviceName = "execution"
@@ -41,6 +42,8 @@ type Server struct {
 	callers             callerauth.Authenticator
 	allowedPathPrefixes []string
 	isStarted           func() bool
+	// health is what GET /health finds out about what an admission needs.
+	health *sharedcheck.Check[admission.HealthSnapshot]
 }
 
 // NewServer returns the server. namespaceIssuers are the caller namespace
@@ -52,6 +55,11 @@ func NewServer(service preparationService, bootstrapIssuerCN string, allowedPath
 		callers:             callerauth.NewAuthenticator(bootstrapIssuerCN).WithNamespaceIssuers(namespaceIssuers...),
 		allowedPathPrefixes: append([]string(nil), allowedPathPrefixes...),
 		isStarted:           isStarted,
+		health: sharedcheck.New(func(ctx context.Context) admission.HealthSnapshot {
+			ctx, stop := httpx.LeaveTimeToAnswer(ctx)
+			defer stop()
+			return service.Health(ctx)
+		}),
 	}
 }
 
@@ -72,7 +80,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/executions/", s.handleLifecycleGet)
 	mux.HandleFunc("POST /v1/executions/", s.handleLifecyclePost)
-	return observability.WrapHandler(serviceName, mux)
+	return observability.WrapHandler(serviceName, httpx.WithAnswerDeadline(mux))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +89,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		started = s.isStarted()
 	}
 
-	snapshot := s.service.Health(r.Context())
+	snapshot := s.health.Do(r.Context())
 	ready := started && snapshot.TrustModelLoaded && snapshot.ArtifactRegistryHealthy
 	status := "unhealthy"
 	if ready {
