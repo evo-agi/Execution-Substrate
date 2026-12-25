@@ -282,7 +282,7 @@ func materializeValidatedRuntimeMounts(ctx context.Context, custody *stagingCust
 		}
 		if err := materializeValidatedMountEntries(ctx, custody, mountContentsRelative, archive.entries); err != nil {
 			if ctx.Err() != nil {
-				return nil, requestEndedSubmissionError(ctx)
+				return nil, requestEndedSubmissionError(ctx, nil)
 			}
 			return nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, err.Error())
 		}

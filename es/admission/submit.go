@@ -52,18 +52,22 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 			Message: "execution submission has no authenticated caller",
 		}
 	}
+	// A request that ended before ES asked for anything, for example because its
+	// body came too late, says nothing about EGS, ARS or Nomad.
+	if ctx.Err() != nil {
+		return SubmitResult{}, requestEndedSubmissionError(ctx, nil)
+	}
 	resolved, resolveErr := s.resolveExecutionForSubmit(ctx, req)
 	// A refusal returned while the request was still live keeps its own answer.
-	// Once the context has ended, the request-ended answer replaces any step's.
 	if ctx.Err() != nil {
-		return SubmitResult{}, requestEndedSubmissionError(ctx)
+		return SubmitResult{}, requestEndedSubmissionError(ctx, resolveErr)
 	}
 	if resolveErr != nil {
 		return SubmitResult{}, resolveErr
 	}
 	accessErr := s.nomadClient.verifyAccessControl(ctx)
 	if ctx.Err() != nil {
-		return SubmitResult{}, requestEndedSubmissionError(ctx)
+		return SubmitResult{}, requestEndedSubmissionError(ctx, accessErr)
 	}
 	if accessErr != nil {
 		return SubmitResult{}, accessErr
@@ -120,7 +124,7 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 	jobSpec := buildNomadJobSpec(run.nomadJobProjection(stage.mounts))
 	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
 		if ctx.Err() != nil {
-			return SubmitResult{}, requestEndedSubmissionError(ctx)
+			return SubmitResult{}, requestEndedSubmissionError(ctx, nil)
 		}
 		return SubmitResult{}, &Error{
 			Status:  http.StatusInternalServerError,
@@ -155,10 +159,17 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (SubmitResult,
 // resolved the run, checked Nomad's access control, or staged or checked the
 // run's files. ES has sent nothing to Nomad by then, so the status is 500:
 // with 503, the caller would have to look in Nomad.
-func requestEndedSubmissionError(ctx context.Context) *Error {
+//
+// stepErr is the refusal of the step that ran when the context ended, or nil.
+// It stays the answer when the time limit ended the Submit: ES was then waiting
+// for EGS, ARS or Nomad, and only that refusal says for which.
+func requestEndedSubmissionError(ctx context.Context, stepErr *Error) *Error {
 	message := "the request ended before ES sent the run to Nomad, so no run was started: submit again"
 	switch cause := context.Cause(ctx); {
 	case errors.Is(cause, context.DeadlineExceeded):
+		if stepErr != nil {
+			return stepErr
+		}
 		message = "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"
 	case errors.Is(cause, callerauth.ErrMoreData):
 		message = "more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives"

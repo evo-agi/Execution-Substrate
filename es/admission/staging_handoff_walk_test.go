@@ -448,8 +448,9 @@ func (r *requestEndingRoundTripper) RoundTrip(request *http.Request) (*http.Resp
 	}
 }
 
-// Each way a Submit's request can end answers the same during resolution and
-// during Nomad's access-control check, and starts no run.
+// A caller that leaves or sends more gets the same answer during resolution
+// and during Nomad's access-control check, and no run starts. For the time
+// limit see TestSubmitOutOfTimeKeepsTheRefusalOfTheStepItCutOff.
 func TestSubmitAnswersRequestEndedDuringResolveAndAccessControl(t *testing.T) {
 	for _, cause := range []struct {
 		name  string
@@ -457,12 +458,6 @@ func TestSubmitAnswersRequestEndedDuringResolveAndAccessControl(t *testing.T) {
 		want  string
 	}{
 		{name: "caller leaves", cause: context.Canceled, want: "the request ended before ES sent the run to Nomad, so no run was started: submit again"},
-		{
-			name:  "out of time",
-			cause: context.DeadlineExceeded,
-			want: "ES ran out of time before it sent the run to Nomad, so no run was started: " +
-				"submit again, with fewer files in the mounts if this repeats",
-		},
 		{
 			name:  "more data",
 			cause: callerauth.ErrMoreData,
