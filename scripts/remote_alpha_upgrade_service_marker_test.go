@@ -922,7 +922,8 @@ func TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot(t *testing.T) {
 			if err := os.Chown(h.path(tc.path), tc.owner, tc.group); err != nil {
 				t.Fatal(err)
 			}
-			if tc.mode != 0 {
+			// The rows that name ARS's group set the mode too, also mode 0.
+			if tc.arsGID != "" {
 				if err := os.Chmod(h.path(tc.path), tc.mode); err != nil {
 					t.Fatal(err)
 				}
