@@ -49,10 +49,14 @@ print(json.dumps(result, sort_keys=True))
 `
 
 type hostToolDeadlineSlowAnswer struct {
-	head        string
-	body        []byte
-	trickleHead bool
-	after       []byte
+	head           string
+	body           []byte
+	trickleHead    bool
+	after          []byte
+	headThenWait   bool
+	noAnswer       bool
+	slowPrefix     int
+	requestStarted chan time.Time
 }
 
 func hostToolDeadlineHTTPResponse(status, contentType string, body []byte) (string, []byte) {
@@ -85,6 +89,12 @@ func startSlowTLSAnswerServer(
 	delay time.Duration,
 ) string {
 	t.Helper()
+	if answer.slowPrefix > len(answer.body) {
+		t.Fatalf("slow prefix %d is longer than the %d-byte answer", answer.slowPrefix, len(answer.body))
+	}
+	if answer.slowPrefix > 0 && answer.trickleHead {
+		t.Fatal("a slow prefix needs the head sent at once")
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -152,6 +162,16 @@ func startSlowTLSAnswerServer(
 					_, _ = client.Write(answer.after)
 					return
 				}
+				if index == 1 && answer.requestStarted != nil {
+					select {
+					case answer.requestStarted <- time.Now():
+					default:
+					}
+				}
+				if answer.noAnswer {
+					<-stop
+					return
+				}
 				if answer.trickleHead {
 					if writeSlow(client, []byte(answer.head)) {
 						_, _ = client.Write(answer.body)
@@ -159,6 +179,16 @@ func startSlowTLSAnswerServer(
 					return
 				}
 				if _, err := client.Write([]byte(answer.head)); err != nil {
+					return
+				}
+				if answer.headThenWait {
+					<-stop
+					return
+				}
+				if answer.slowPrefix > 0 {
+					if writeSlow(client, answer.body[:answer.slowPrefix]) {
+						<-stop
+					}
 					return
 				}
 				writeSlow(client, answer.body)
@@ -212,26 +242,42 @@ func TestNomadACLRequestDeadlineEndsSlowAnswers(t *testing.T) {
 	material := NomadCheckTimeLimitIssueTLSMaterial(t)
 	after := []byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	for _, row := range []struct {
-		name        string
-		trickleHead bool
-		status      string
+		name         string
+		trickleHead  bool
+		status       string
+		limit        time.Duration
+		headThenWait bool
+		noAnswer     bool
+		slowPrefix   int
+		measure      bool
 	}{
-		{name: "head at once then body one byte at a time", trickleHead: false, status: "200 OK"},
-		{name: "head one byte at a time", trickleHead: true, status: "200 OK"},
-		{name: "error answer body one byte at a time", trickleHead: false, status: "500 Internal Server Error"},
+		{name: "head at once then body one byte at a time", trickleHead: false, status: "200 OK", limit: limit},
+		{name: "head one byte at a time", trickleHead: true, status: "200 OK", limit: limit},
+		{name: "error answer body one byte at a time", trickleHead: false, status: "500 Internal Server Error", limit: limit},
+		{name: "head at once then nothing more with the connection open", status: "200 OK", limit: limit, headThenWait: true},
+		{name: "request read then no answer at all", status: "200 OK", limit: limit, noAnswer: true},
+		{name: "half the limit of body bytes then nothing more", status: "200 OK", limit: 4 * time.Second, slowPrefix: 20, measure: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			head, payload := hostToolDeadlineHTTPResponse(row.status, "application/json", body)
+			var requestStarted chan time.Time
+			if row.measure {
+				requestStarted = make(chan time.Time, 1)
+			}
 			address := startSlowTLSAnswerServer(t, material, hostToolDeadlineSlowAnswer{
-				head:        head,
-				body:        payload,
-				trickleHead: row.trickleHead,
-				after:       after,
+				head:           head,
+				body:           payload,
+				trickleHead:    row.trickleHead,
+				after:          after,
+				headThenWait:   row.headThenWait,
+				noAnswer:       row.noAnswer,
+				slowPrefix:     row.slowPrefix,
+				requestStarted: requestStarted,
 			}, 100*time.Millisecond)
 			start := time.Now()
 			output, code := runNomadACLWithDeadline(
 				t,
-				strconv.FormatFloat(limit.Seconds(), 'f', -1, 64),
+				strconv.FormatFloat(row.limit.Seconds(), 'f', -1, 64),
 				"check",
 				"--addr",
 				address,
@@ -247,8 +293,20 @@ func TestNomadACLRequestDeadlineEndsSlowAnswers(t *testing.T) {
 			if code != 1 || strings.TrimSpace(output) != want {
 				t.Fatalf("%s: code=%d output=%q, want exit 1 with %q", row.name, code, output, want)
 			}
-			if elapsed >= 4*limit {
-				t.Fatalf("%s: helper held for %s, want less than %s", row.name, elapsed, 4*limit)
+			if row.measure {
+				var requestStart time.Time
+				select {
+				case requestStart = <-requestStarted:
+				default:
+					t.Fatalf("%s: the server did not see the request start", row.name)
+				}
+				measured := time.Since(requestStart)
+				bound := row.limit + row.limit/4
+				if measured >= bound {
+					t.Fatalf("%s: helper ended %s after the request start, want less than %s", row.name, measured, bound)
+				}
+			} else if elapsed >= 4*row.limit {
+				t.Fatalf("%s: helper held for %s, want less than %s", row.name, elapsed, 4*row.limit)
 			}
 		})
 	}
@@ -299,25 +357,41 @@ func TestRuntimeSecurityBoundaryNomadAnswerDeadline(t *testing.T) {
 	body := []byte(raw)
 	after := []byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	for _, row := range []struct {
-		name        string
-		trickleHead bool
+		name         string
+		trickleHead  bool
+		limit        time.Duration
+		headThenWait bool
+		noAnswer     bool
+		slowPrefix   int
+		measure      bool
 	}{
-		{name: "head at once then body one byte at a time", trickleHead: false},
-		{name: "head one byte at a time", trickleHead: true},
+		{name: "head at once then body one byte at a time", trickleHead: false, limit: limit},
+		{name: "head one byte at a time", trickleHead: true, limit: limit},
+		{name: "head at once then nothing more with the connection open", limit: limit, headThenWait: true},
+		{name: "request read then no answer at all", limit: limit, noAnswer: true},
+		{name: "half the limit of body bytes then nothing more", limit: 4 * time.Second, slowPrefix: 20, measure: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			head, payload := hostToolDeadlineHTTPResponse("200 OK", "application/json", body)
+			var requestStarted chan time.Time
+			if row.measure {
+				requestStarted = make(chan time.Time, 1)
+			}
 			address := startSlowTLSAnswerServer(t, material, hostToolDeadlineSlowAnswer{
-				head:        head,
-				body:        payload,
-				trickleHead: row.trickleHead,
-				after:       after,
+				head:           head,
+				body:           payload,
+				trickleHead:    row.trickleHead,
+				after:          after,
+				headThenWait:   row.headThenWait,
+				noAnswer:       row.noAnswer,
+				slowPrefix:     row.slowPrefix,
+				requestStarted: requestStarted,
 			}, 100*time.Millisecond)
 			_, port := hostToolDeadlineHostPort(t, address)
 			extraEnv := []string{
 				"NOMAD_CACERT=" + material.CAFile,
 				"FAKE_NOMAD_PORT=" + port,
-				"FAKE_NOMAD_TIMEOUT_SECONDS=" + strconv.FormatFloat(limit.Seconds(), 'f', -1, 64),
+				"FAKE_NOMAD_TIMEOUT_SECONDS=" + strconv.FormatFloat(row.limit.Seconds(), 'f', -1, 64),
 			}
 			start := time.Now()
 			stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostWithin(
@@ -341,8 +415,20 @@ func TestRuntimeSecurityBoundaryNomadAnswerDeadline(t *testing.T) {
 					nomad["node_api_observed"],
 				)
 			}
-			if elapsed >= 4*limit {
-				t.Fatalf("%s: checker held for %s, want less than %s", row.name, elapsed, 4*limit)
+			if row.measure {
+				var requestStart time.Time
+				select {
+				case requestStart = <-requestStarted:
+				default:
+					t.Fatalf("%s: the server did not see the request start", row.name)
+				}
+				measured := time.Since(requestStart)
+				bound := row.limit + row.limit/4
+				if measured >= bound {
+					t.Fatalf("%s: checker ended %s after the request start, want less than %s", row.name, measured, bound)
+				}
+			} else if elapsed >= 4*row.limit {
+				t.Fatalf("%s: checker held for %s, want less than %s", row.name, elapsed, 4*row.limit)
 			}
 		})
 	}
@@ -476,23 +562,39 @@ func TestUserIdentityServiceCallDeadline(t *testing.T) {
 	const limit = 2 * time.Second
 	material := NomadCheckTimeLimitIssueTLSMaterial(t)
 	certFile, keyFile := hostToolDeadlineClientPair(t, material)
-	layoutPath := hostToolDeadlineLayout(t, limit)
 	body := hostToolDeadlinePaddedJSON(`{}`, 120)
 	for _, row := range []struct {
-		name        string
-		trickleHead bool
+		name         string
+		trickleHead  bool
+		limit        time.Duration
+		headThenWait bool
+		noAnswer     bool
+		slowPrefix   int
+		measure      bool
 	}{
-		{name: "head at once then body one byte at a time", trickleHead: false},
-		{name: "head one byte at a time", trickleHead: true},
+		{name: "head at once then body one byte at a time", trickleHead: false, limit: limit},
+		{name: "head one byte at a time", trickleHead: true, limit: limit},
+		{name: "head at once then nothing more with the connection open", limit: limit, headThenWait: true},
+		{name: "request read then no answer at all", limit: limit, noAnswer: true},
+		{name: "half the limit of body bytes then nothing more", limit: 4 * time.Second, slowPrefix: 20, measure: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			head, payload := hostToolDeadlineHTTPResponse("200 OK", "application/json", body)
+			var requestStarted chan time.Time
+			if row.measure {
+				requestStarted = make(chan time.Time, 1)
+			}
 			address := startSlowTLSAnswerServer(t, material, hostToolDeadlineSlowAnswer{
-				head:        head,
-				body:        payload,
-				trickleHead: row.trickleHead,
+				head:           head,
+				body:           payload,
+				trickleHead:    row.trickleHead,
+				headThenWait:   row.headThenWait,
+				noAnswer:       row.noAnswer,
+				slowPrefix:     row.slowPrefix,
+				requestStarted: requestStarted,
 			}, 100*time.Millisecond)
 			host, port := hostToolDeadlineHostPort(t, address)
+			layoutPath := hostToolDeadlineLayout(t, row.limit)
 			start := time.Now()
 			result := runUserIdentityCallService(
 				t, layoutPath, host, port, "es", certFile, keyFile, material.CAFile,
@@ -507,8 +609,20 @@ func TestUserIdentityServiceCallDeadline(t *testing.T) {
 					wantDetail,
 				)
 			}
-			if elapsed >= 4*limit {
-				t.Fatalf("%s: helper held for %s, want less than %s", row.name, elapsed, 4*limit)
+			if row.measure {
+				var requestStart time.Time
+				select {
+				case requestStart = <-requestStarted:
+				default:
+					t.Fatalf("%s: the server did not see the request start", row.name)
+				}
+				measured := time.Since(requestStart)
+				bound := row.limit + row.limit/4
+				if measured >= bound {
+					t.Fatalf("%s: helper ended %s after the request start, want less than %s", row.name, measured, bound)
+				}
+			} else if elapsed >= 4*row.limit {
+				t.Fatalf("%s: helper held for %s, want less than %s", row.name, elapsed, 4*row.limit)
 			}
 		})
 	}
