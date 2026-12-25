@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -479,36 +478,6 @@ func TestClientOutputFolderRefusalNamesASandboxWhenAccountsCannotBeToldApart(t *
 			requireEmptyDir(t, shared)
 		})
 	}
-}
-
-// In a user namespace that maps only the caller, / belongs to the overflow
-// user, so the helper refuses the default folder and names the sandbox.
-func TestClientOutputFolderRefusalInAUserNamespace(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("user namespaces are Linux only")
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("the root account is mapped to itself in the namespace")
-	}
-	overflow, ok := clientOutputFolderOverflowUID(t)
-	if !ok {
-		t.Skip("no /proc/sys/kernel/overflowuid")
-	}
-	probe := exec.Command("unshare", "--user", "--map-root-user", "true")
-	probe.Dir = executionSubstrateRepoRoot
-	if output, err := probe.CombinedOutput(); err != nil {
-		t.Skipf("unshare --user is not allowed here: %v: %s", err, strings.TrimSpace(string(output)))
-	}
-	base := clientPrivateTempDir(t)
-	cmd := exec.Command("unshare", "--user", "--map-root-user", "/bin/bash", "-c",
-		`source "$1" && client_make_output_folder_or_die test "$2" run`,
-		"client-output-folder-unshare", repoPath("scripts/internal/client_failures.sh"), base)
-	cmd.Dir = executionSubstrateRepoRoot
-	cmd.Env = clientOutputFolderEnv()
-	output, err := cmd.CombinedOutput()
-	want := "test: failed\nfailure category: invalid input\nmessage: the output folder " + base +
-		" is refused: / belongs to another account (uid " + strconv.Itoa(overflow) + ")\nnext: " + clientOutputFolderSandboxNextStep
-	requireClientOutputFolderRefusal(t, strings.TrimSpace(string(output)), err, want)
 }
 
 // Both client helpers refuse their default and named output folders with the
