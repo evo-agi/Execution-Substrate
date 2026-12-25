@@ -1299,6 +1299,47 @@ func TestServiceUpgradeRT8NothingStartsARSAfterAFailedSync(t *testing.T) {
 		}
 		h.requireOldARS(oldConfig)
 	})
+	// The drop-in is needed just as much when the second stop finds the failed
+	// sync: systemd did not read it, so ars.json and the drop-in stay as apply
+	// left them, and the older build cannot start.
+	t.Run("a start right after the stop, a failed sync, and systemd does not read the drop-in", func(t *testing.T) {
+		t.Parallel()
+		h := newARSHost(t, checker)
+		h.upgrade()
+		dir := h.onlyBackup()
+		newConfig := h.read(h.config())
+		h.mark("starts-again-after-stop-once", arsFailedSyncRecord)
+		h.mark("ignores-run", "")
+		h.mark("calls.log", "")
+		report, stderr, code := h.rollback(dir)
+		shown := strings.TrimPrefix(dir, h.root)
+		want := "remote alpha ARS upgrade: rollback result rollback_failed: systemd did not read /" + arsHold +
+			"; ars is left stopped; " + arsFailedSyncProblem + ": reboot the host now, then `rollback --service ars --backup-dir " +
+			shown + "` tries again, or, once the host is settled by hand, move " + shown +
+			" out of /var/backups/execution-substrate-ars-upgrade\n"
+		if code != 1 || report["result"] != "rollback_failed" || !strings.HasSuffix(stderr, want) {
+			t.Fatalf("rollback: exit %d result %v\n%s\nwant %s", code, report["result"], stderr, want)
+		}
+		requireStrings(t, "the rollback steps", stepNames(report["rollback_steps"]), []string{
+			"write the backup's copies next to the files: done",
+			"stop ars: done",
+			"restore /" + h.binary() + ": done",
+			"stop ars again: done",
+			"keep ars stopped until the host reboots: failed",
+		})
+		if !bytes.Equal(h.read(h.config()), newConfig) || !h.there(arsUpgradeDropIn) {
+			t.Fatalf("the rollback put back ars.json or the drop-in after systemd did not read the hold")
+		}
+		h.requireCalls(arsStop, arsStop, arsReload)
+		h.requireNoTemporaryFile()
+		if h.runs("ars") {
+			t.Fatalf("ARS runs after the rollback")
+		}
+		h.startES()
+		if h.runs("ars") {
+			t.Fatalf("after a start of ES, ARS runs")
+		}
+	})
 	// The older build does not go back while systemd could start it.
 	for name, prepare := range map[string]func(h *agsHost){
 		"systemd does not read the drop-in":   func(h *agsHost) { h.mark("ignores-run", "") },
