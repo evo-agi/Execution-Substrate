@@ -424,6 +424,12 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
 		"The reset helper and the workload-auth bootstrap must not be used on it.",
 		"a run of that ES that reads a secret from Vault fails, while the ES answers as ready. The runbook [Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md), \"Rolling ES back\", says how to find out before a rollback and what the ways out are.")
+	// The commands between these two are run by the script's own tests.
+	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
+		"### If others could write to Vault's files Whoever could write to one of these files may have it open still, and nothing shows that. So Vault gets new files with the same content, and the old ones stay beside them. The line that `check` printed names the data folder, `data-<time>`. Put this time in here, four times:",
+		"Then do step 8, which starts Vault and asks for the unseal key. If Vault does not accept the key, or if the script says that a signing key is another one or is missing, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES reads again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.",
+		"If the first line stays, systemd gives the variable to every service: look for it in `systemctl show-environment` and in `/etc/systemd/system.conf`, and take it out there |")
+
 	// A rollback of ES cannot say that its runs have lost their Vault, so the
 	// two places where an operator decides about it do.
 	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
