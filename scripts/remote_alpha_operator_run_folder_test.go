@@ -46,6 +46,7 @@ func remoteAlphaOperatorLogOf(t *testing.T, path string) string {
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSRunStaysInItsStageFolder(t *testing.T) {
+	t.Parallel()
 	page := mustRead(t, filepath.Join(executionSubstrateRepoRoot, ".docs", "system_overview", "remote_supported_host_alpha.md"))
 	assertContainsAll(t, "remote_supported_host_alpha.md", strings.Join(strings.Fields(page), " "),
 		"Before `sudo` may ask for a password, the remote command enters the stage folder that this run made and starts the helper by its name inside it. When that folder is gone or replaced by then, nothing runs.",
@@ -65,6 +66,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSRunStaysInItsStageFolder(t *testing.T)
 			"sudo-rs": `if [[ "$1" == */* && "$1" != /* ]]; then full="$(pwd -P)/$1"; shift; set -- "${full}" "$@"; fi` + "\n",
 		} {
 			t.Run(name+"/replaced while "+sudo+" asks", func(t *testing.T) {
+				t.Parallel()
 				h := setupFakeRemoteAlphaESServiceTLSHarness(t)
 				other := filepath.Join(t.TempDir(), "other-folder.log")
 				writeExecutable(t, h.remoteBin, "sudo", "#!/usr/bin/env bash\nset -euo pipefail\n"+remoteAlphaOperatorReplaceStage+remoteAlphaOperatorStageOnFakeHost+resolve+
@@ -89,6 +91,7 @@ printf '%s\n' "$*" >>'`+h.sudoLog+`'
 		}
 
 		t.Run(name+"/link in its place after the check", func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESServiceTLSHarness(t)
 			writeExecutable(t, h.remoteBin, "find", "#!/usr/bin/env bash\nset -euo pipefail\n"+remoteAlphaOperatorStageOnFakeHost+`
 /usr/bin/find "$@"
@@ -108,6 +111,7 @@ ln -s -- "${stage%/*}/moved" "${stage}"
 		// Root runs this directly and other users through sudo -n, as CI does;
 		// it skips when neither works.
 		t.Run(name+"/folder of another account in its place after the check", func(t *testing.T) {
+			t.Parallel()
 			h := setupFakeRemoteAlphaESServiceTLSHarness(t)
 			mkdirFakeRemoteAlphaHostTmp(t, h.remoteRoot)
 			other := filepath.Join(t.TempDir(), "other-folder.log")
