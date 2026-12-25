@@ -7451,14 +7451,21 @@ Required behavior for this helper:
 - stop the new Vault again when the reset ends before that init has succeeded,
   whatever ends it. A helper that was killed or suspended cannot do that, nor
   one that lost its connection where `sudo` needs a password. So before the
-  start, in the same `sudo`, the helper gives systemd a timer that stops Vault
-  after 180 seconds, and takes it back after the init. Each Vault unit has its
-  own, for example `remote-alpha-vault-reset-guard-vault.timer`. Without the
-  timer the helper does not start Vault
+  start, in the same `sudo`, the helper gives systemd a small service that waits
+  180 seconds and then stops Vault, and takes it back after the init. It is no
+  timer, because systemd counts the time of a timer from zero again when it
+  reloads. Each Vault unit has its own service, for example
+  `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
+  start Vault
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
-  initialized. Then take back the timer also when an earlier run has left it
-- begin neither `--unseal-only` nor `--execute-reset` while another run of the
-  helper still waits for the same Vault, because that run may stop Vault later
+  initialized. Then take back that service also when an earlier run has left it
+- let one `--execute-reset` or `--unseal-only` at a time run on the host, and
+  refuse while another one has not ended, also when that one waits for the
+  operator, is suspended or has lost its connection: it could stop Vault later,
+  or take back what stops the new Vault of the other. A run locks the folder
+  `/run/systemd/system` from its beginning to its end. Every account on the host
+  can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system`
+  shows the process
 - never end well while systemd still stops Vault, or has stopped it: say so
   after the init, before the operator stores the key, and again as the last
   thing, before asking for the key
@@ -7510,10 +7517,8 @@ stopped Vault starts again with the host when its service is enabled, and with
 another unit that wants it.
 
 After an `--unseal-only` that ended early, systemd may stop Vault within 180
-seconds. Run `--unseal-only` again, which takes the timer back. The
-`sudo vault operator unseal` below does not. End a run that you have suspended
-before you begin another one: once its 180 seconds are over, the helper no
-longer notices it, but it may still stop Vault when it ends.
+seconds. Run `--unseal-only` again, which prevents that. The
+`sudo vault operator unseal` below does not.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
