@@ -55,13 +55,14 @@ cleanup() {
   if [[ "${BASH_SUBSHELL:-0}" != "0" ]]; then
     exit "${exit_code}"
   fi
-  client_cleanup_request_status_files
+  client_stop_active_request
   accepted_run_id="${ACCEPTED_RUN_ID:-}"
   if [[ -z "${accepted_run_id}" && "${submit_status}" == "202" && -n "${run_id:-}" ]]; then
     accepted_run_id="${run_id}"
   fi
   if [[ -n "${accepted_run_id}" ]]; then
     rm -f "${tmp_response}" "${tmp_stderr}"
+    client_cleanup_request_status_files
     if [[ "${ACCEPTED_REPORTED}" != "true" && "${ACCEPTED_COMPLETE}" != "true" ]]; then
       client_print_accepted_run_follow_up "${accepted_run_id}"
     fi
@@ -74,6 +75,7 @@ cleanup() {
       fi
     fi
     rm -f "${tmp_response}" "${tmp_stderr}"
+    client_cleanup_request_status_files
     category="$(client_subshell_prepare; client_category_readiness)"
     message="$(client_subshell_prepare; client_interrupted_submit_message "${submit_status}")"
     next_step="$(client_subshell_prepare; client_interrupted_submit_next_step "${category}" "${submit_status}")"
@@ -81,8 +83,10 @@ cleanup() {
     if [[ "${save_failed}" == "true" ]]; then
       client_print_submit_response_save_failure "${SUBMIT_RESPONSE}"
     fi
+  else
+    rm -f "${tmp_response}" "${tmp_stderr}"
+    client_cleanup_request_status_files
   fi
-  rm -f "${tmp_response}" "${tmp_stderr}"
 }
 trap cleanup EXIT
 # A closed output pipe, as when `tee` dies with the signal, must not end the

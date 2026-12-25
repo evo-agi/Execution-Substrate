@@ -37,7 +37,13 @@ status_stderr=""
 logs_stderr=""
 cancel_path=""
 cancel_stderr=""
-trap 'trap "" INT TERM HUP PIPE; rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"; client_cleanup_request_status_files' EXIT
+cleanup() {
+  trap '' INT TERM HUP PIPE
+  client_stop_active_request
+  rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"
+  client_cleanup_request_status_files
+}
+trap cleanup EXIT
 # A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
 trap '' PIPE
 client_create_temporary_file "lifecycle" status_path

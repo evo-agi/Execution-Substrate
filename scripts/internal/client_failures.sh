@@ -11,6 +11,17 @@ CLIENT_MAX_TIME_SECONDS=300
 # 22, 23, 129, 130 and 143, so 125 is unused by both.
 CLIENT_TEMPORARY_FILE_EXIT_CODE=125
 
+# A request's curl gets this many tenths of a second to end after the helper
+# sends it a stop signal, and is then killed before the helper removes its
+# temporary files.
+CLIENT_REQUEST_STOP_WAIT_TENTHS=30
+
+# The file that names the running curl child, while a request runs.
+CLIENT_REQUEST_PID_FILE=""
+
+# The private temporary folder of this run, or empty when none was made.
+CLIENT_TEMPORARY_FOLDER=""
+
 # client_subshell_prepare is the first command in a command
 # substitution. A subshell killed by a signal that came to the whole process
 # group can send that signal to the group once more, which races with the
@@ -752,6 +763,7 @@ client_run_request_run() {
   local client_request_status_path
   local client_request_hup="false"
   local client_request_errexit_was_on="false"
+  local client_request_created_folder="false"
   local http_status=""
   local curl_exit=0
   case "$-" in
@@ -759,29 +771,60 @@ client_run_request_run() {
       client_request_errexit_was_on="true"
       ;;
   esac
+  if [[ -z "${CLIENT_TEMPORARY_FOLDER:-}" ]]; then
+    if ! client_ensure_temporary_folder; then
+      printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
+      return "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
+    fi
+    client_request_created_folder="true"
+  fi
+  local client_request_status_file="${CLIENT_TEMPORARY_FOLDER}/status-path"
+  local client_request_status_template="${CLIENT_TEMPORARY_FOLDER}/client-run-request-status.$$.XXXXXXXXXX"
+  # The status path comes back through a file, not "$(...)": bash 5.2 can end
+  # a script with a syntax error and exit code 2 when a signal trap runs while
+  # a command substitution is parsed. No command substitution runs while this
+  # trap is set.
   trap 'client_request_hup="true"' HUP
-  if ! client_request_status_path="$(client_subshell_prepare; mktemp "${TMPDIR:-/tmp}/client-run-request-status.$$.XXXXXXXXXX" 2>/dev/null)"; then
+  if ! { mktemp "${client_request_status_template}" > "${client_request_status_file}"; } 2>/dev/null; then
     client_default_signals HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
     fi
+    if [[ "${client_request_created_folder}" == "true" ]]; then
+      client_remove_temporary_folder
+    fi
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
     return "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
   fi
+  IFS= read -r client_request_status_path < "${client_request_status_file}" || client_request_status_path=""
   client_default_signals HUP
   if [[ "${client_request_hup}" == "true" ]]; then
     kill -HUP "$$"
   fi
   exec 3<>"${client_request_status_path}"
   exec 4<"${client_request_status_path}"
-  rm -f "${client_request_status_path}"
+  rm -f "${client_request_status_path}" "${client_request_status_file}"
+  local client_request_pid_file="${CLIENT_TEMPORARY_FOLDER}/request.pid"
+  local client_curl_is_function="false"
+  if [[ "$(client_subshell_prepare; type -t curl 2>/dev/null)" == "function" ]]; then
+    client_curl_is_function="true"
+  fi
   trap 'trap - INT; kill -INT "$$"' INT
   # No trap for these two while curl runs: bash would wait for curl to end
   # before it runs one.
   trap - TERM HUP
   set +e
-  curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
+  rm -f "${client_request_pid_file}" 2>/dev/null || true
+  CLIENT_REQUEST_PID_FILE="${client_request_pid_file}"
+  if [[ "${client_curl_is_function}" == "true" ]]; then
+    curl "${args[@]}" "${url}" >&3 2>"${stderr_path}"
+  else
+    /bin/sh -c 'set -e; printf "%s\n" "$$" > "$1"; shift; exec curl "$@"' \
+      client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
+  fi
   curl_exit=$?
+  rm -f "${client_request_pid_file}" 2>/dev/null || true
+  CLIENT_REQUEST_PID_FILE=""
   IFS= read -r -u 4 http_status
   exec 3>&-
   exec 4<&-
@@ -791,6 +834,9 @@ client_run_request_run() {
     set +e
   fi
   client_default_signals INT TERM HUP
+  if [[ "${client_request_created_folder}" == "true" ]]; then
+    client_remove_temporary_folder
+  fi
 
   if (( curl_exit != 0 )); then
     return "${curl_exit}"
@@ -802,8 +848,70 @@ client_run_request_run() {
   CLIENT_RUN_REQUEST_HTTP_STATUS="${http_status}"
 }
 
+client_stop_active_request() {
+  local pid_file="${CLIENT_REQUEST_PID_FILE:-}"
+  local pid=""
+  local waited=0
+
+  if [[ "${BASH_SUBSHELL:-0}" != "0" ]]; then
+    return 0
+  fi
+  if [[ -z "${pid_file}" ]]; then
+    return 0
+  fi
+  CLIENT_REQUEST_PID_FILE=""
+  if [[ -r "${pid_file}" ]]; then
+    IFS= read -r pid < "${pid_file}" || pid=""
+  fi
+  rm -f "${pid_file}" 2>/dev/null || true
+  if [[ -z "${pid}" ]]; then
+    return 0
+  fi
+  {
+    if kill -0 "${pid}" 2>/dev/null; then
+      kill -TERM "${pid}" 2>/dev/null || true
+      while kill -0 "${pid}" 2>/dev/null && (( waited < CLIENT_REQUEST_STOP_WAIT_TENTHS )); do
+        sleep 0.1 || true
+        waited=$(( waited + 1 ))
+      done
+      if kill -0 "${pid}" 2>/dev/null; then
+        kill -KILL "${pid}" 2>/dev/null || true
+      fi
+    fi
+    wait "${pid}" 2>/dev/null || true
+  } 2>/dev/null
+  return 0
+}
+
+client_ensure_temporary_folder() {
+  local created
+
+  if [[ -n "${CLIENT_TEMPORARY_FOLDER:-}" ]]; then
+    return 0
+  fi
+  if ! created="$(client_subshell_prepare; mktemp -d "${TMPDIR:-/tmp}/tmp.$$.XXXXXXXXXX" 2>/dev/null)"; then
+    return 1
+  fi
+  CLIENT_TEMPORARY_FOLDER="${created}"
+  return 0
+}
+
+client_remove_temporary_folder() {
+  if [[ "${BASH_SUBSHELL:-0}" != "0" ]]; then
+    return 0
+  fi
+  if [[ -n "${CLIENT_TEMPORARY_FOLDER:-}" ]]; then
+    rm -rf -- "${CLIENT_TEMPORARY_FOLDER}" 2>/dev/null || true
+    CLIENT_TEMPORARY_FOLDER=""
+  fi
+  rm -rf -- "${TMPDIR:-/tmp}/tmp.$$".* 2>/dev/null || true
+  return 0
+}
+
 client_cleanup_request_status_files() {
+  client_stop_active_request
   rm -f "${TMPDIR:-/tmp}/client-run-request-status.$$".* 2>/dev/null || true
+  client_remove_temporary_folder
 }
 
 client_transport_failure_is_temporary_file_failure() {
@@ -1132,7 +1240,10 @@ client_create_temporary_file() {
   local variable=$2
   local path
 
-  if ! path="$(client_subshell_prepare; mktemp 2>/dev/null)"; then
+  if ! client_ensure_temporary_folder; then
+    client_exit_temporary_file_failure "${phase}"
+  fi
+  if ! path="$(client_subshell_prepare; mktemp "${CLIENT_TEMPORARY_FOLDER}/tmp.XXXXXXXXXX" 2>/dev/null)"; then
     client_exit_temporary_file_failure "${phase}"
   fi
   printf -v "${variable}" '%s' "${path}"

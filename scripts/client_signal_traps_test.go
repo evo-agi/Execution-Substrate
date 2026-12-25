@@ -27,7 +27,12 @@ CA_CERT=ca.pem
 stub_exit=0
 exec 5>&1
 state() { echo "[$1]" >&5; trap -p >&5; }
-rm() { state "before curl"; command rm "$@"; }
+rm() {
+  if [[ "$*" == *client-run-request-status* ]]; then
+    state "before curl"
+  fi
+  command rm "$@"
+}
 curl() { state "during curl"; printf 200; return "${stub_exit}"; }
 request() {
   local answer=""

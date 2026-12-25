@@ -3015,15 +3015,15 @@ func TestSubmitScriptsReportAnInterruptedSubmit(t *testing.T) {
 	}
 }
 
-// SIGTERM sent to the script's process alone ends it at once while curl still
-// hangs; the SIGINT-alone cases are exercised with delayed answers below.
+// SIGTERM sent to the script's process alone ends curl with the script; the
+// SIGINT-alone cases are exercised with delayed answers below.
 func TestSubmitScriptsReportAnInterruptedSubmitToScriptAlone(t *testing.T) {
 	t.Run("40_submit_SIGTERM", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
 		isolateMktemp(t, ws)
 		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil,
 			map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)},
-			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, true)
+			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, false)
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
 			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
 		}
@@ -3036,7 +3036,7 @@ func TestSubmitScriptsReportAnInterruptedSubmitToScriptAlone(t *testing.T) {
 		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
 			[]string{"--artifact-digest", stubRunDigest, spec},
 			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
-			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, true)
+			"STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, true, false)
 		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
 			t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
 		}
@@ -3148,9 +3148,7 @@ func TestMissingTemporaryFolderFailsBeforeSubmit(t *testing.T) {
 			if len(run.calls) != 0 {
 				t.Fatalf("made requests %v without a temporary folder:\n%s", stubCallPaths(run.calls), run.output)
 			}
-			want := clientRequestLine(t, ws, "POST", "https://es.stub.test:8445/v1/executions:submit", submitPath) +
-				"client_run_request: cannot create a temporary file in " + tmpdir + "\n" +
-				temporaryFileFailureReport("submit", tmpdir)
+			want := temporaryFileFailureReport("submit", tmpdir)
 			if run.output != want {
 				t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, want)
 			}
@@ -3339,6 +3337,10 @@ func TestClientFailureTemporaryFileCreationInEveryHelper(t *testing.T) {
 }
 
 func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name       string
 		script     string
@@ -3378,17 +3380,27 @@ func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
-			isolateMktemp(t, ws)
-			tmpdir := filepath.Join(ws.dir, "missing-tmp")
+			script := "#!/bin/sh\n" +
+				"for arg in \"$@\"; do\n" +
+				"  case \"${arg}\" in\n" +
+				"    *client-run-request-status*)\n" +
+				"      printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"      exit 1\n" +
+				"      ;;\n" +
+				"  esac\n" +
+				"done\n" +
+				"exec " + realMktemp + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			extra := tc.extra(t, ws)
-			extra["TMPDIR"] = tmpdir
 			run := ws.run(t, "bash", tc.script, nil, extra)
 			want := ""
 			if tc.bodyKey != "" {
 				want += clientRequestLine(t, ws, "POST", tc.requestURL, filepath.Join(ws.dir, tc.bodyKey))
 			}
-			want += "client_run_request: cannot create a temporary file in " + tmpdir + "\n" +
-				temporaryFileFailureReport(tc.phase, tmpdir)
+			want += "client_run_request: cannot create a temporary file in " + ws.dir + "\n" +
+				temporaryFileFailureReport(tc.phase, ws.dir)
 			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
 				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
 					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
@@ -3516,21 +3528,18 @@ func TestClientFailureTemporaryCancellationFileInLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, failOn := range []int{5, 6} {
+	for _, failOn := range []int{8, 9} {
 		t.Run("mktemp_call_"+strconv.Itoa(failOn), func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
 			countPath := filepath.Join(ws.dir, "mktemp-count")
 			script := "#!/bin/sh\n" +
-				"if [ \"$#\" -eq 0 ]; then\n" +
-				"  count=0\n" +
-				"  if [ -f \"${MKTEMP_COUNT}\" ]; then count=\"$(cat \"${MKTEMP_COUNT}\")\"; fi\n" +
-				"  count=$((count + 1))\n" +
-				"  printf '%s\\n' \"${count}\" > \"${MKTEMP_COUNT}\"\n" +
-				"  if [ \"${count}\" -ge " + strconv.Itoa(failOn) + " ]; then\n" +
-				"    printf 'stand-in mktemp: refused\\n' >&2\n" +
-				"    exit 1\n" +
-				"  fi\n" +
-				"  exec " + realMktemp + " \"" + filepath.Join(ws.dir, "tmp.XXXXXXXXXX") + "\"\n" +
+				"count=0\n" +
+				"if [ -f \"${MKTEMP_COUNT}\" ]; then count=\"$(cat \"${MKTEMP_COUNT}\")\"; fi\n" +
+				"count=$((count + 1))\n" +
+				"printf '%s\\n' \"${count}\" > \"${MKTEMP_COUNT}\"\n" +
+				"if [ \"${count}\" -ge " + strconv.Itoa(failOn) + " ]; then\n" +
+				"  printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"  exit 1\n" +
 				"fi\n" +
 				"exec " + realMktemp + " \"$@\"\n"
 			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
