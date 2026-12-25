@@ -505,7 +505,7 @@ remote_alpha_ags_hardening_verify_runtime_paths() {
 }
 
 remote_alpha_ags_hardening_assert_unit_execstart() {
-  local exec_start="" words="" signs='flags=[^;]*(privileged|no-setuid)'
+  local LC_ALL=C exec_start="" words="" signs='flags=[^;]*(privileged|no-setuid)'
 
   # Only ExecStartEx shows "+" and "!".
   if ! exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart -p ExecStartEx 2>/dev/null)" ||
