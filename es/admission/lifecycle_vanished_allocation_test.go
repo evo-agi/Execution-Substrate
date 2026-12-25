@@ -84,6 +84,17 @@ func testVanishedAllocationNomadHandler(
 	recorder *testVanishedAllocationRequestRecorder,
 ) http.Handler {
 	t.Helper()
+	return testVanishedAllocationNomadHandlerWithAllocationDetail(t, jobStatus, allocationStatus, recorder, nil)
+}
+
+func testVanishedAllocationNomadHandlerWithAllocationDetail(
+	t *testing.T,
+	jobStatus string,
+	allocationStatus int,
+	recorder *testVanishedAllocationRequestRecorder,
+	allocationDetail func(http.ResponseWriter),
+) http.Handler {
+	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if recorder != nil {
 			recorder.recordVanishedAllocationRequest(request)
@@ -102,6 +113,10 @@ func testVanishedAllocationNomadHandler(
 		case "/v1/job/" + testVanishedAllocationJobID + "/allocations":
 			_, _ = w.Write([]byte(`[{"ID":"` + testVanishedAllocationID + `","ModifyIndex":20}]`))
 		case "/v1/allocation/" + testVanishedAllocationID:
+			if allocationDetail != nil {
+				allocationDetail(w)
+				return
+			}
 			w.WriteHeader(allocationStatus)
 			body := `{"ID":"` + testVanishedAllocationID + `","ClientStatus":"complete","ModifyIndex":99,` +
 				`"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":42}]}},` +
@@ -515,6 +530,67 @@ func TestStatusLogsResultVanishedAllocation404(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestStatusLogsResultNomadClosesAllocationDetailConnection(t *testing.T) {
+	for _, operation := range []string{"status", "logs"} {
+		t.Run(operation, func(t *testing.T) {
+			recorder := &testVanishedAllocationRequestRecorder{}
+			handler := testVanishedAllocationNomadHandlerWithAllocationDetail(t, "running", http.StatusOK, recorder,
+				func(w http.ResponseWriter) {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Errorf("hijack vanished allocation connection: %v", err)
+						return
+					}
+					_ = conn.Close()
+				})
+			service, _, _ := newVanishedAllocationService(t, handler)
+			ctx := testVanishedAllocationCallerContext(t)
+			switch operation {
+			case "status":
+				result, err := service.Status(ctx, testVanishedAllocationRunID)
+				assertVanishedAllocationError(t, err, http.StatusServiceUnavailable, "execution_runtime_unavailable",
+					"execution runtime is unavailable")
+				if result != (admission.ExecutionStatusResult{}) {
+					t.Fatalf("vanished allocation connection loss returned status %+v", result)
+				}
+			case "logs":
+				logs, err := service.Logs(ctx, testVanishedAllocationRunID)
+				assertVanishedAllocationError(t, err, http.StatusServiceUnavailable, "execution_runtime_unavailable",
+					"execution runtime is unavailable")
+				if len(logs.Payload) != 0 || logs.OutcomeEvidence != (admission.ExecutionOutcomeEvidence{}) {
+					t.Fatalf("vanished allocation connection loss returned logs %+v", logs)
+				}
+			}
+			paths := recorder.testVanishedAllocationRequestPaths()
+			if len(paths) < 3 || paths[0] != "/v1/job/"+testVanishedAllocationJobID ||
+				paths[1] != "/v1/job/"+testVanishedAllocationJobID+"/allocations" {
+				t.Fatalf("vanished allocation connection loss Nomad requests = %v", paths)
+			}
+			for _, path := range paths[2:] {
+				if path != "/v1/allocation/"+testVanishedAllocationID {
+					t.Fatalf("vanished allocation connection loss Nomad requests = %v", paths)
+				}
+			}
+		})
+	}
+}
+
+func TestStatusLogsResultInvalidAllocationDetailResponse(t *testing.T) {
+	recorder := &testVanishedAllocationRequestRecorder{}
+	handler := testVanishedAllocationNomadHandlerWithAllocationDetail(t, "running", http.StatusOK, recorder,
+		func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte("not-json\n"))
+		})
+	service, _, _ := newVanishedAllocationService(t, handler)
+	result, err := service.Status(testVanishedAllocationCallerContext(t), testVanishedAllocationRunID)
+	assertVanishedAllocationError(t, err, http.StatusServiceUnavailable, "execution_runtime_unavailable",
+		"execution runtime returned an invalid allocation response")
+	if result != (admission.ExecutionStatusResult{}) {
+		t.Fatalf("invalid allocation detail returned status %+v", result)
+	}
+	assertVanishedAllocationThreeRequests(t, recorder)
 }
 
 func TestStatusLogsResultVanishedAllocation500(t *testing.T) {

@@ -8715,7 +8715,9 @@ es/admission/execution_roots_darwin.go:darwinFilesystemID
 es/admission/execution_roots_darwin.go:darwinHasDescendantMount
 es/admission/execution_roots_darwin.go:observeDarwinExecutionRoot
 es/admission/execution_roots_darwin.go:platformObserveExecutionRoots
+es/admission/execution_roots_darwin.go:readBoundedDarwinMounts
 es/admission/execution_roots_darwin.go:readStableDarwinMounts
+es/admission/execution_roots_darwin.go:sameStableMountTables
 es/admission/executionlocator.go:executionLocator.JobID
 es/admission/executionlocator.go:newExecutionLocator
 es/admission/executionlocator.go:newExecutionLocatorFromRunID
@@ -8807,11 +8809,11 @@ es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 18
+builtin.append 19
 builtin.copy 3
 builtin.delete 1
-builtin.len 39
-builtin.make 9
+builtin.len 42
+builtin.make 11
 bytes:bytes.NewReader 1
 context:context.Cause 1
 crypto/rand:crypto/rand.Read 1
@@ -8823,7 +8825,7 @@ encoding/json:encoding/json.NewDecoder 1
 errors:errors.Is 13
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
-fmt:fmt.Errorf 117
+fmt:fmt.Errorf 121
 fmt:fmt.Sprintf 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -8834,6 +8836,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
+golang.org/x/sys/unix:golang.org/x/sys/unix.Getfsstat 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Mkdirat 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Open 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Openat 1
@@ -8851,9 +8854,9 @@ net/url:(net/url.Values).Set 1
 os:(*os.File).Close 1
 os:os.NewFile 1
 path/filepath:path/filepath.Base 1
-path/filepath:path/filepath.Clean 7
+path/filepath:path/filepath.Clean 8
 path/filepath:path/filepath.Dir 1
-path/filepath:path/filepath.IsAbs 4
+path/filepath:path/filepath.IsAbs 5
 path/filepath:path/filepath.Join 11
 path/filepath:path/filepath.ToSlash 1
 path:path.Clean 1
@@ -8940,6 +8943,7 @@ es/admission/execution_roots_linux.go:linuxHasDescendantMount
 es/admission/execution_roots_linux.go:observeLinuxExecutionRoot
 es/admission/execution_roots_linux.go:parseLinuxMountInfo
 es/admission/execution_roots_linux.go:platformObserveExecutionRoots
+es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo
 es/admission/execution_roots_linux.go:readStableLinuxMountInfo
 es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 `)...)
@@ -8956,11 +8960,13 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 				"execution-substrate/es/admission:execution-substrate/es/admission.readBoundedLinuxMountInfo")
 		sort.Strings(linuxDynamic)
 		inventory.dynamic = linuxDynamic
+		inventory.structured = append(inventory.structured,
+			"es/admission/execution_roots_linux.go:readBoundedLinuxMountInfo->io:io.ReadAll")
 		inventory.external = planInventoryOccurrences(`
 builtin.append 20
 builtin.copy 3
 builtin.delete 1
-builtin.len 48
+builtin.len 51
 builtin.make 13
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
@@ -8976,7 +8982,7 @@ errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
 execution-substrate/internal/mountinfo:execution-substrate/internal/mountinfo.ParseRecord 1
-fmt:fmt.Errorf 130
+fmt:fmt.Errorf 132
 fmt:fmt.Sprintf 4
 golang.org/x/sys/unix:golang.org/x/sys/unix.Close 38
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
@@ -8994,7 +9000,8 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Openat2 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
-io:io.ReadAll 1
+io:io.LimitReader 1
+io:io.ReadAll 2
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9002,8 +9009,9 @@ net/url:(*net/url.URL).ResolveReference 3
 net/url:(*net/url.URL).String 3
 net/url:(net/url.Values).Encode 1
 net/url:(net/url.Values).Set 1
-os:(*os.File).Close 1
+os:(*os.File).Close 2
 os:os.NewFile 1
+os:os.Open 1
 os:os.Readlink 1
 path/filepath:path/filepath.Base 1
 path/filepath:path/filepath.Clean 5
@@ -9810,8 +9818,17 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 				if selector, ok := parents[typed].(*ast.SelectorExpr); ok && selector.Sel == typed {
 					expression = selector
 				}
-				call, direct := parents[expression].(*ast.CallExpr)
-				if !direct || call.Fun != expression {
+				call, parentCall := parents[expression].(*ast.CallExpr)
+				if parentCall && call.Fun != expression {
+					if forbiddenFunctions[function.Name()] {
+						violations = append(violations, site+" reaches forbidden post-freeze source function "+function.Name())
+					}
+					if _, exists := functionDecls[function]; exists && !queued[function] {
+						queued[function] = true
+						queue = append(queue, function)
+					}
+				}
+				if !parentCall || call.Fun != expression {
 					inventory.dynamic = append(inventory.dynamic, site+"->"+planQualifiedFunction(function))
 				}
 			}

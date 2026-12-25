@@ -716,28 +716,60 @@ func (w *waitingRoundTripper) RoundTrip(request *http.Request) (*http.Response, 
 // and only then is the answer 503 submission_failed.
 func TestSubmitThatEndsWhileItWaitsStopsWaiting(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		client func(*trustRecheckFixture) *http.Client
-		path   string
-		from   int32
-		code   string
-		reads  int
+		name    string
+		client  func(*trustRecheckFixture) *http.Client
+		path    string
+		from    int32
+		code    string
+		reads   int
+		timeout time.Duration
 	}{
-		{name: "first trust read", client: func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client }, path: egscontract.NoncedTrustModelPath, from: 1, code: "trust_model_unavailable"},
-		{name: "second trust read", client: func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client }, path: egscontract.NoncedTrustModelPath, from: 2, code: "trust_model_unavailable", reads: 1},
-		{name: "Nomad", client: func(f *trustRecheckFixture) *http.Client { return f.service.nomadClient.client }, path: "/v1/jobs", from: 1, code: codeSubmissionFailed, reads: 2},
+		{
+			name:    "first trust read",
+			client:  func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client },
+			path:    egscontract.NoncedTrustModelPath,
+			from:    1,
+			code:    "trust_model_unavailable",
+			timeout: 10 * time.Second,
+		},
+		{
+			name:    "second trust read",
+			client:  func(f *trustRecheckFixture) *http.Client { return f.service.egsClient.client },
+			path:    egscontract.NoncedTrustModelPath,
+			from:    2,
+			code:    "trust_model_unavailable",
+			reads:   1,
+			timeout: 10 * time.Second,
+		},
+		{
+			name:   "Nomad",
+			client: func(f *trustRecheckFixture) *http.Client { return f.service.nomadClient.client },
+			path:   "/v1/jobs",
+			from:   1,
+			code:   codeSubmissionFailed,
+			reads:  2,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newTrustRecheckFixture(t)
 			client := test.client(f)
-			client.Timeout = 0
+			client.Timeout = test.timeout
 			client.Transport = &waitingRoundTripper{next: client.Transport, path: test.path, from: test.from}
 			ctx, cancel := context.WithTimeout(testCallerContext(), 700*time.Millisecond)
 			defer cancel()
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("the Submit context has no deadline")
+			}
 			started := time.Now()
 			result, err := f.service.Submit(ctx, f.request)
+			answered := time.Now()
+			t.Logf("Submit refused after the request ended: %+v", err)
 			assertAdmissionError(t, err, http.StatusServiceUnavailable, test.code)
-			if took := time.Since(started); took > 3*time.Second {
+			if answered.Before(deadline) {
+				t.Fatalf("the Submit answered after %v, before its end at %v", answered.Sub(started), deadline.Sub(started))
+			}
+			if took := answered.Sub(started); took > 3*time.Second {
 				t.Fatalf("the Submit answered after %v, want soon after its end at 700 ms", took)
 			}
 			if result != (SubmitResult{}) || f.nomad.count() != 0 || f.egs.count() != test.reads {
