@@ -1455,28 +1455,38 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(
 // there, and root's helper does not start.
 func TestRemoteAlphaDeployESBinariesBatchUsesOnlyTheFoldersOfItsRun(t *testing.T) {
 	const applyOnly = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
-	const firstCopied = "/payload/es-runtime-support"
+	const someCopied = "/payload/es-runtime-support"
 	const lastCopied = "/payload/build-provenance.json"
-	for _, tc := range []struct {
+	type replacement struct {
 		name, operation, mode string
 		when                  string   // the first sudo call of the batch that holds this text
 		folders               string   // the folders that are replaced then
 		env                   []string // for a batch that is not the first one
 		wantLater             []string // the kinds of sudo calls that may still follow
 		wantHelper            string
-	}{
+	}
+	replacements := []replacement{
 		{name: "check, while sudo waits for the password", operation: "--check-only", mode: " --interactive-sudo", when: "-v", folders: "artifacts upload", wantLater: []string{"prepare"}},
 		{name: "check, upload folder while sudo waits", operation: "--check-only", mode: " --interactive-sudo", when: "-v", folders: "upload", wantLater: []string{"prepare"}},
-		{name: "check, while root copies", operation: "--check-only", mode: " --interactive-sudo", when: firstCopied, folders: "artifacts upload"},
+		{name: "check, while root copies", operation: "--check-only", mode: " --interactive-sudo", when: someCopied, folders: "artifacts upload"},
 		{name: "check, after the last copy", operation: "--check-only", mode: " --interactive-sudo", when: lastCopied, folders: "artifacts"},
 		{name: "check, while it lists the copies", operation: "--check-only", mode: " --interactive-sudo", when: "%a", folders: "artifacts", wantLater: []string{"stat"}},
 		{name: "apply, while sudo waits for the password", operation: "--apply", mode: " --interactive-sudo", when: "-v", folders: "artifacts upload", env: []string{applyOnly}, wantLater: []string{"prepare"}, wantHelper: "check_only\t\n"},
 		{name: "apply, upload folder while sudo waits", operation: "--apply", mode: " --interactive-sudo", when: "-v", folders: "upload", env: []string{applyOnly}, wantLater: []string{"prepare"}, wantHelper: "check_only\t\n"},
-		{name: "apply, while root copies", operation: "--apply", mode: " --interactive-sudo", when: firstCopied, folders: "artifacts upload", env: []string{applyOnly}, wantHelper: "check_only\t\n"},
+		{name: "apply, while root copies", operation: "--apply", mode: " --interactive-sudo", when: someCopied, folders: "artifacts upload", env: []string{applyOnly}, wantHelper: "check_only\t\n"},
 		{name: "apply, after the last copy", operation: "--apply", mode: " --interactive-sudo", when: lastCopied, folders: "artifacts", env: []string{applyOnly}, wantHelper: "check_only\t\n"},
 		{name: "without a password, before root copies", operation: "--check-only", when: "-s --", folders: "upload"},
-		{name: "without a password, while root copies", operation: "--check-only", when: firstCopied, folders: "upload"},
+	}
+	for _, copied := range []string{
+		"/scripts/remote_alpha_deploy_es_binaries.sh", "/scripts/internal/remote_alpha_deploy_es_binaries.sh",
+		"/payload/es ", someCopied, "/payload/esconfigcheck", "/payload/agsconfigcheck", "/payload/egsconfigcheck", lastCopied,
 	} {
+		replacements = append(replacements, replacement{
+			name:      "without a password, while root copies " + strings.ReplaceAll(strings.Trim(copied, "/ "), "/", "-"),
+			operation: "--check-only", when: copied, folders: "upload",
+		})
+	}
+	for _, tc := range replacements {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tmpDir := t.TempDir()

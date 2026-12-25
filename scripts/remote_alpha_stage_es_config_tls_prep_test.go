@@ -822,7 +822,8 @@ func TestRemoteAlphaStageESConfigTLSPrepSavesOnlyThisRunsApplySummary(t *testing
 func TestRemoteAlphaStageESConfigTLSPrepCopiesOnlyFromTheFolderOfItsRun(t *testing.T) {
 	for _, tc := range []struct{ name, when string }{
 		{"before root copies", "/bin/bash -s -- "},
-		{"while root copies", "/scripts/remote_alpha_prepare_es_config_tls.sh"},
+		{"while root copies the helper", "/scripts/remote_alpha_prepare_es_config_tls.sh"},
+		{"while root copies its internal part", "/scripts/internal/remote_alpha_prepare_es_config_tls.sh"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

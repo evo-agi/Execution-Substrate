@@ -1874,6 +1874,8 @@ ${sudo_cmd} install -m 0755 -o root -g root "./payload/agsconfigcheck" "\${stagi
 ${sudo_cmd} install -m 0755 -o root -g root "./payload/egsconfigcheck" "\${staging_root}/payload/egsconfigcheck"
 ${sudo_cmd} install -m 0644 -o root -g root "./payload/build-provenance.json" "\${staging_root}/payload/build-provenance.json"
 )
+# Bash 3.2 goes on after a ( ... ) that failed, also with set -e.
+staging_status=\$?; [[ "\${staging_status}" == 0 ]] || exit "\${staging_status}"
 rm -rf -- "\${upload_root}"
 EOF
 }
