@@ -197,17 +197,24 @@ func TestSQLiteClaimStoreIntegrityCheckRejectsIndexMissingRow(t *testing.T) {
 
 func damageOperationalActiveIndex(t *testing.T, path string) {
 	t.Helper()
+	damageSQLiteIndexLeaf(t, path, "reliable_submit_operational_active_age")
+}
+
+func damageSQLiteIndexLeaf(t *testing.T, path, indexName string) {
+	t.Helper()
 	reader, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatalf("open database reader: %v", err)
 	}
 	var pageSize, rootPage int64
 	if err := reader.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		_ = reader.Close()
 		t.Fatalf("read page size: %v", err)
 	}
 	if err := reader.QueryRow(`SELECT rootpage FROM sqlite_schema
-		WHERE type='index' AND name='reliable_submit_operational_active_age'`).Scan(&rootPage); err != nil {
-		t.Fatalf("read partial index root page: %v", err)
+		WHERE type='index' AND name=?`, indexName).Scan(&rootPage); err != nil {
+		_ = reader.Close()
+		t.Fatalf("read index %s root page: %v", indexName, err)
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatalf("close database reader: %v", err)
@@ -218,11 +225,12 @@ func damageOperationalActiveIndex(t *testing.T, path string) {
 	}
 	offset := int(rootPage-1) * int(pageSize)
 	if offset < 0 || offset+8 > len(raw) {
-		t.Fatalf("index root page %d at %d is outside a %d-byte database", rootPage, offset, len(raw))
+		t.Fatalf("index %s root page %d at %d is outside a %d-byte database", indexName, rootPage, offset, len(raw))
 	}
 	cells := binary.BigEndian.Uint16(raw[offset+3 : offset+5])
-	if raw[offset] != 0x0a || cells != 1 {
-		t.Fatalf("partial index root page = %#x with %d cells, want a leaf with 1 cell", raw[offset], cells)
+	if raw[offset] != 0x0a || cells == 0 {
+		t.Fatalf("index %s root page = %#x with %d cells, want a leaf with at least 1 cell",
+			indexName, raw[offset], cells)
 	}
 	// Empty the index leaf while leaving the table pages alone.
 	raw[offset+3], raw[offset+4] = 0, 0
@@ -230,6 +238,34 @@ func damageOperationalActiveIndex(t *testing.T, path string) {
 	raw[offset+7] = 0
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatalf("write database with missing index row: %v", err)
+	}
+}
+
+func assertSQLiteIndexMissesRows(t *testing.T, path, tableName, indexName string) {
+	t.Helper()
+	check, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open damaged database: %v", err)
+	}
+	var tableRows int
+	tableErr := check.QueryRow(`SELECT count(*) FROM ` + tableName + ` NOT INDEXED`).Scan(&tableRows)
+	var integrity string
+	integrityErr := check.QueryRow("PRAGMA integrity_check").Scan(&integrity)
+	closeErr := check.Close()
+	if tableErr != nil {
+		t.Fatalf("count table rows: %v", tableErr)
+	}
+	if integrityErr != nil {
+		t.Fatalf("integrity_check damaged database: %v", integrityErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close damaged database: %v", closeErr)
+	}
+	if tableRows == 0 {
+		t.Fatalf("table %s has no rows for index %s to miss", tableName, indexName)
+	}
+	if integrity == "ok" || !strings.Contains(integrity, indexName) {
+		t.Fatalf("integrity_check = %q, want a missing-row report for index %s", integrity, indexName)
 	}
 }
 
@@ -340,6 +376,81 @@ func TestSQLiteMigrationRecoveryRefusesDamagedIndex(t *testing.T) {
 	}
 	if closeErr != nil {
 		t.Fatalf("close recovery store: %v", closeErr)
+	}
+}
+
+func TestSQLiteMigrationRecoveryOlderSchemaRefusesDamagedIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage bool
+		want   error
+	}{
+		{"DamagedIndex", true, errClaimStoreUnavailable},
+		{"IntactControl", false, errClaimStoreMigrationRecoveredOld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := fixtureMigrationPath(t, "recovery-older")
+			seedProgressMigrationV3(t, path)
+			if tc.damage {
+				damageSQLiteIndexLeaf(t, path, "reliable_submit_claims_envelope_ref_unique")
+				assertSQLiteIndexMissesRows(t, path, "reliable_submit_claims",
+					"reliable_submit_claims_envelope_ref_unique")
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := openNonmigratingSQLiteFixture(t, path)
+			store.migrationOpeningVersion = 3
+			got := store.verifyMigrationRecovery(ctx)
+			closeErr := store.close()
+			t.Logf("verifyMigrationRecovery on schema 3 damage=%t returned %v", tc.damage, got)
+			if closeErr != nil {
+				t.Fatalf("close recovery store: %v", closeErr)
+			}
+			if !errors.Is(got, tc.want) {
+				t.Fatalf("verifyMigrationRecovery = %v, want %v", got, tc.want)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("verifyMigrationRecovery changed the database file")
+			}
+		})
+	}
+}
+
+func TestSQLiteOpeningOlderSchemaRefusesDamagedIndex(t *testing.T) {
+	ctx := context.Background()
+	path := fixtureMigrationPath(t, "opening-older")
+	seedProgressMigrationV3(t, path)
+	damageSQLiteIndexLeaf(t, path, "sqlite_autoindex_reliable_submit_claims_1")
+	assertSQLiteIndexMissesRows(t, path, "reliable_submit_claims",
+		"sqlite_autoindex_reliable_submit_claims_1")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: path})
+	t.Logf("openSQLiteClaimStore on schema 3 damaged index: store=%v err=%v", store != nil, err)
+	if store != nil {
+		if closeErr := store.close(); closeErr != nil {
+			t.Fatalf("close opened store: %v", closeErr)
+		}
+		t.Fatal("openSQLiteClaimStore accepted an older schema with a damaged index")
+	}
+	if !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("openSQLiteClaimStore on damaged older index = %v, want %v", err, errClaimStoreCorrupt)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("openSQLiteClaimStore changed the damaged older database file")
 	}
 }
 
