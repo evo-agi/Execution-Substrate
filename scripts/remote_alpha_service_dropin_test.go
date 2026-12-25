@@ -108,8 +108,8 @@ func newServiceDropinHost(t *testing.T, helper serviceDropinHelper) *serviceDrop
 	if err := os.Mkdir(h.bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	unitFile := filepath.Join(root, helper.service+".service")
-	if err := os.WriteFile(unitFile, []byte("[Service]\n"), 0o644); err != nil {
+	serviceUnit := filepath.Join(root, helper.service+".service")
+	if err := os.WriteFile(serviceUnit, []byte("[Service]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	serviceFileGetent(t, h.bin, "root", serviceFileGroup(t))
@@ -159,7 +159,7 @@ if [ "$1" = daemon-reload ]; then
   { echo UMask=0022; cat %[1]q; echo "$SERVICE_DROPIN_TEST_OTHER_FILE"; } >%[3]q
 fi
 [ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ] && [ "$*" != "$SERVICE_DROPIN_TEST_FAIL" ]
-`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, unitFile, root))
+`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, serviceUnit, root))
 	writeExecutable(t, h.bin, "stat", fmt.Sprintf(`#!/bin/sh
 case "$*" in
   '-c %%U:%%G /proc/%s') [ ! -e %q ] || { echo "${SERVICE_DROPIN_TEST_PROCESS-%[3]s:%[3]s}"; exit 0; } ;;
