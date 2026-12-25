@@ -369,9 +369,10 @@ def names_in(folder):
 
 
 def mount_points():
-    """Where the host has something mounted."""
+    """Where the host has something mounted. Only a line end ends a record: a
+    carriage return in a name stands there as it is."""
     try:
-        with open(host("/proc/self/mountinfo"), encoding="utf-8", errors="surrogateescape") as handle:
+        with open(host("/proc/self/mountinfo"), encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
             fields = [line.split(" ")[4] for line in handle]
     except FileNotFoundError:
         return set()  # macOS, where the tests also run, has no such file

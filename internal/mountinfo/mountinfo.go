@@ -26,7 +26,8 @@ type Record struct {
 	// MountPoint is where the mount is, by its path for this process.
 	MountPoint string
 	// Type is the type of the file system, and Options are its own options,
-	// separated by commas.
+	// separated by commas. Both are as the kernel writes them, with its
+	// escapes.
 	Type    string
 	Options string
 }
@@ -34,36 +35,40 @@ type Record struct {
 // IsNamespace says that Root is the label of a namespace and not a path.
 func (r Record) IsNamespace() bool { return r.Type == "nsfs" }
 
-// ParseRecord reads one line of the table, without its line end. It refuses
-// a line in any other form than the kernel's.
+// ParseRecord reads one line of the table, without its line end, and refuses
+// a line that the kernel does not write so (show_mountinfo in its
+// fs/proc_namespace.c). One space stands between two fields. In a name the
+// kernel escapes a space, tab, line end and backslash, and leaves every other
+// byte as it is, control bytes and the spaces of Unicode among them.
 func ParseRecord(line string) (Record, error) {
 	if line == "" {
 		return Record{}, fmt.Errorf("mountinfo contains an empty record")
 	}
-	for index := 0; index < len(line); index++ {
-		if line[index] < ' ' || line[index] == 0x7f {
-			return Record{}, fmt.Errorf("mountinfo contains an invalid control byte")
-		}
+	if strings.ContainsAny(line, "\x00\t\n") {
+		return Record{}, fmt.Errorf("mountinfo contains an invalid control byte")
 	}
-	fields := strings.Fields(line)
-	separator := -1
-	for index, field := range fields {
-		if field == "-" {
-			if separator >= 0 {
-				return Record{}, fmt.Errorf("mountinfo record contains multiple separators")
-			}
-			separator = index
-		}
+	fields := strings.Split(line, " ")
+	// Optional fields, none of them "-", follow the sixth field. The first
+	// "-" after it ends them: the source, further on, can be "-" too.
+	separator := 6
+	for separator < len(fields) && fields[separator] != "-" {
+		separator++
 	}
-	if separator < 6 || len(fields)-separator-1 != 3 {
+	if len(fields) != separator+4 {
 		return Record{}, fmt.Errorf("mountinfo record is missing mandatory fields")
+	}
+	source := separator + 2
+	for index, field := range fields {
+		if field == "" && index != source { // A mount can have an empty source.
+			return Record{}, fmt.Errorf("mountinfo record has an empty field")
+		}
 	}
 	record := Record{Type: fields[separator+1], Options: fields[separator+3]}
 	var err error
-	if record.ID, err = strconv.ParseUint(fields[0], 10, 64); err != nil || record.ID == 0 {
+	if record.ID, err = parseNumber(fields[0], 64); err != nil || record.ID == 0 {
 		return Record{}, fmt.Errorf("mountinfo record has an invalid mount ID")
 	}
-	if record.ParentID, err = strconv.ParseUint(fields[1], 10, 64); err != nil || record.ParentID == 0 {
+	if record.ParentID, err = parseNumber(fields[1], 64); err != nil || record.ParentID == 0 {
 		return Record{}, fmt.Errorf("mountinfo record has an invalid parent ID")
 	}
 	if record.Major, record.Minor, err = parseDevice(fields[2]); err != nil {
@@ -71,11 +76,6 @@ func ParseRecord(line string) (Record, error) {
 	}
 	if record.MountPoint, err = decodePath(fields[4]); err != nil {
 		return Record{}, err
-	}
-	for _, token := range append(append([]string{fields[5]}, fields[6:separator]...), fields[separator+1:]...) {
-		if !validToken(token) {
-			return Record{}, fmt.Errorf("mountinfo contains an invalid bounded token")
-		}
 	}
 	if record.IsNamespace() {
 		if !isNamespaceLabel(fields[3]) {
@@ -110,35 +110,30 @@ func isNamespaceLabel(value string) bool {
 	return false
 }
 
-func validToken(value string) bool {
-	if value == "" {
-		return false
-	}
-	for index := 0; index < len(value); index++ {
-		if value[index] <= ' ' || value[index] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
 func parseDevice(value string) (uint32, uint32, error) {
-	parts := strings.Split(value, ":")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return 0, 0, fmt.Errorf("mountinfo record has an invalid device")
-	}
-	major, err := strconv.ParseUint(parts[0], 10, 32)
-	if err != nil {
-		return 0, 0, fmt.Errorf("mountinfo record has an invalid device")
-	}
-	minor, err := strconv.ParseUint(parts[1], 10, 32)
-	if err != nil {
+	first, second, _ := strings.Cut(value, ":")
+	major, majorErr := parseNumber(first, 32)
+	minor, minorErr := parseNumber(second, 32)
+	if majorErr != nil || minorErr != nil {
 		return 0, 0, fmt.Errorf("mountinfo record has an invalid device")
 	}
 	return uint32(major), uint32(minor), nil
 }
 
-// decodePath undoes the kernel's escapes. A mount whose source was removed
+// parseNumber reads a number of at most so many bits in the one way that the
+// kernel writes it: without a sign and without a zero in front.
+func parseNumber(value string, bits int) (uint64, error) {
+	number, err := strconv.ParseUint(value, 10, bits)
+	if err != nil {
+		return 0, err
+	}
+	if strconv.FormatUint(number, 10) != value {
+		return 0, strconv.ErrSyntax
+	}
+	return number, nil
+}
+
+// decodePath undoes the kernel's four escapes. A mount whose source was removed
 // has a root that ends in "//deleted", which is no path, so it is refused.
 func decodePath(value string) (string, error) {
 	var decoded strings.Builder
@@ -167,7 +162,7 @@ func decodePath(value string) (string, error) {
 		index += 3
 	}
 	result := decoded.String()
-	if strings.IndexByte(result, 0) >= 0 || !strings.HasPrefix(result, "/") || path.Clean(result) != result {
+	if !strings.HasPrefix(result, "/") || path.Clean(result) != result {
 		return "", fmt.Errorf("mountinfo path is not absolute and component-clean")
 	}
 	return result, nil

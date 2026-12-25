@@ -268,8 +268,10 @@ def mount_table() -> list[Mount]:
 
     A mount whose source was removed has no path there, only one that ends in
     "//deleted". mounts_above refuses when it needs a record left out here.
+    Only a line end ends a record: the kernel writes a carriage return in a
+    name as it is, and without newline="\n" Python would end a line there too.
     """
-    with open(MOUNT_TABLE, encoding="utf-8", errors="surrogateescape") as table:
+    with open(MOUNT_TABLE, encoding="utf-8", errors="surrogateescape", newline="\n") as table:
         lines = table.read().split("\n")
     mounts = []
     for line in lines:
