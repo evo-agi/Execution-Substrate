@@ -160,7 +160,9 @@ func TestPublishRefusesEvidenceThatEmptyPolicyDecisionsMakeLong(t *testing.T) {
 // too, escaped the same way, and the evidence's fixed part is the longest.
 // So the check of the evidence against arscontract.MaxJSONBlobBytes is the
 // one that refuses; the check of the other three holds the rule for a
-// future field that is in them and not in the evidence.
+// future field that is in them and not in the evidence. An output ID cannot
+// be long: it is limited to MaxOutputIDBytes, and a request at that limit
+// still keeps the evidence longer than the other JSON blobs.
 func TestNoOtherJSONBlobIsLongerThanTheEvidence(t *testing.T) {
 	long := strings.Repeat(`a<"\é`, 6<<10)
 	base := func() PublishRequest {
@@ -180,7 +182,6 @@ func TestNoOtherJSONBlobIsLongerThanTheEvidence(t *testing.T) {
 		"environment variables": func(r *PublishRequest) { r.Admission.Runtime.EnvironmentVariables = []string{long} },
 		"capabilities":          func(r *PublishRequest) { r.Admission.Runtime.RequiredCapabilities = []string{long} },
 		"mount targets":         func(r *PublishRequest) { r.Admission.Runtime.MountTargets = []string{long} },
-		"output ID":             func(r *PublishRequest) { r.Admission.Derivation.OutputID = long },
 		"policy decisions":      func(r *PublishRequest) { r.Publication.PolicyDecisions = []PolicyDecision{{Rule: long, Result: long}} },
 	} {
 		request := base()
@@ -196,6 +197,17 @@ func TestNoOtherJSONBlobIsLongerThanTheEvidence(t *testing.T) {
 		}
 		if uploads[1] < 64<<10 {
 			t.Fatalf("long %s: the evidence is only %d bytes; the case shows nothing", name, uploads[1])
+		}
+	}
+	outputIDRequest := base()
+	outputIDRequest.Admission.Derivation.OutputID = strings.Repeat("a", 256)
+	publishErr, uploads := publishRequest(t, outputIDRequest)
+	if publishErr != nil || len(uploads) != 5 {
+		t.Fatalf("output ID at its limit: %+v, uploads %v", publishErr, uploads)
+	}
+	for i, size := range uploads[2:] {
+		if size >= uploads[1] {
+			t.Fatalf("output ID at its limit: JSON blob %d is %d bytes, not shorter than the evidence's %d", i+2, size, uploads[1])
 		}
 	}
 }

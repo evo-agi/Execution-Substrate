@@ -2,6 +2,7 @@ package executionsubstrate_test
 
 import (
 	"encoding/base64"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,11 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 	const (
 		maxBlobBytes       = 32 << 20
 		maxRunRequestBytes = 256 << 10
+		maxOutputIDBytes   = 256
+		maxMountBytes      = 8 << 20
+		maxMountEntries    = 4096
+		maxMountPathNames  = 64
+		maxMountNameBytes  = 255
 	)
 	const maxMetadataBytes = 256 << 10
 	maxPublishRequestBytes := base64.StdEncoding.EncodedLen(maxBlobBytes) + maxMetadataBytes + 4<<10
@@ -33,6 +39,21 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 		"MaxMetadataBytes = arscontract.MaxJSONBlobBytes",
 		"maxRequestFramingBytes = 4 << 10",
 		"MaxRequestBytes = (arscontract.MaxBlobBytes+2)/3*4 + MaxMetadataBytes + maxRequestFramingBytes",
+	)
+	assertContainsAll(t, "internal/contracts/evidence output_id limit", compactText(mustRead(t, "internal/contracts/evidence/admission_authorization_claims.go")),
+		fmt.Sprintf("const MaxOutputIDBytes = %d", maxOutputIDBytes),
+	)
+	assertContainsAll(t, "ags/publish/service.go output_id limit", compactText(mustRead(t, "ags/publish/service.go")),
+		"len(req.Admission.Derivation.OutputID) > evidence.MaxOutputIDBytes",
+	)
+	assertContainsAll(t, "es/admission/service.go output_id limit", compactText(mustRead(t, "es/admission/service.go")),
+		"len(invocation.OutputID) > evidence.MaxOutputIDBytes",
+	)
+	assertContainsAll(t, "es/admission/mounts.go mount limits", compactText(mustRead(t, "es/admission/mounts.go")),
+		fmt.Sprintf("maxRuntimeMountBytes int64 = %d << 20", maxMountBytes>>20),
+		fmt.Sprintf("maxRuntimeMountEntries = %d", maxMountEntries),
+		fmt.Sprintf("maxRuntimeMountPathNames = %d", maxMountPathNames),
+		fmt.Sprintf("maxLinuxNameBytes = %d", maxMountNameBytes),
 	)
 	assertContainsAll(t, "es/admission/resource_limits.go run request and payload limits", compactText(mustRead(t, "es/admission/resource_limits.go")),
 		"const MaxRunRequestBytes = maxDependencyJSONResponseBytes",
@@ -80,6 +101,25 @@ func TestRequestSizeLimitsDocsContract(t *testing.T) {
 		"AGS uploads no payload longer than "+blob+" bytes (32 MiB, `ars/contract.MaxBlobBytes`), the most ARS stores as one blob (section 6), and no JSON blob it builds from the request's metadata (evidence, manifest, discovery record, descriptor) longer than "+metadata+" bytes (256 KiB, `ars/contract.MaxJSONBlobBytes`), the most ES reads of an artifact's evidence and discovery record, so it publishes no artifact whose records ES cannot read.",
 		"A publish with a longer one is refused with `413 request_too_large` before AGS uploads any of its blobs, so it leaves nothing in ARS.",
 		"A policy decision takes more room in the evidence than in the request: an empty one, `{}`, becomes 24 bytes.",
+	)
+	outputIDLimit := fmt.Sprintf(
+		"AGS refuses a publish request whose `admission.derivation.output_id` is longer than %d bytes, "+
+			"with `400 invalid_request` and a message saying how long it may be and to publish the artifact "+
+			"with a shorter `output_id`, before it uploads any blob or contacts ARS. "+
+			"The limit counts bytes, not letters: %d bytes pass and %d do not.",
+		maxOutputIDBytes, maxOutputIDBytes, maxOutputIDBytes+1,
+	)
+	mountLimits := fmt.Sprintf(
+		"AGS does not know whether an artifact will be used as a mount, and the publish request does not say. "+
+			"ES limits a mount archive to %s MiB for one mount, %s files and folders over all mounts of a request, "+
+			"%d names in a path, and %d bytes in a name, and ES checks those limits only at Submit, "+
+			"so AGS can publish an artifact that ES refuses as a mount "+
+			"(`.docs/execution_lifecycle/contracts.md`, \"Tranche A resource and filesystem custody contract\").",
+		groupedDigits(maxMountBytes>>20), groupedDigits(maxMountEntries), maxMountPathNames, maxMountNameBytes,
+	)
+	assertContainsAll(t, "contracts.md section 5 AGS output_id and mount archive limits", agsSection,
+		outputIDLimit,
+		mountLimits,
 	)
 	arsSection := compactText(systemOverviewContractSection(t, "## 6. ARS Storage And Discoverability Contract", "## 7. ES Admission And Execution Contract"))
 	assertContainsAll(t, "contracts.md section 6 ARS request limit", arsSection,

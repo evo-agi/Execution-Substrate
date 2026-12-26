@@ -564,6 +564,7 @@ Current response shape:
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
 - AGS refuses a publish request whose `artifact.intent_digest`, `publication.build_log_digest` or `admission.derivation.derivation_spec_digest` is not a labeled SHA-256 digest (`sha256:` and 64 lower-case hex digits, with no white space before or after), with `400 invalid_request` and a message naming the field, before it uploads any blob or contacts ARS.
+- AGS refuses a publish request whose `admission.derivation.output_id` is longer than 256 bytes, with `400 invalid_request` and a message saying how long it may be and to publish the artifact with a shorter `output_id`, before it uploads any blob or contacts ARS. The limit counts bytes, not letters: 256 bytes pass and 257 do not.
 - AGS now also assembles and signs one aggregate `internal/contracts/evidence` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
@@ -591,11 +592,38 @@ Current response shape:
   - `POST /v1/artifacts:register`
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
 - When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Because the digest names the publisher, only the same publisher's earlier publication of the same payload, artifact type and intent can conflict; a variant needs its own intent digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
-- The `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable. It never carries ARS's answer body or the transport error, which can name ARS's address and its internals. For the operator, AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error (`.docs/system_overview/observability.md`, section 3). It never logs the answer itself.
+- When an upload or registration fails while AGS's own time remains, the `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable. It never carries ARS's answer body or the transport error, which can name ARS's address and its internals. For the operator, AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error (`.docs/system_overview/observability.md`, section 3). It never logs the answer itself.
+- A publish ends at four fifths of `http.write_timeout_seconds` from the moment
+  AGS's publish handler gets the request. The limit takes effect once AGS has
+  read the body. A body that is still arriving when
+  `http.write_timeout_seconds` is over gets no answer:
+  AGS closes the connection, and nothing was sent to ARS. A body that is still
+  arriving when `http.read_timeout_seconds` is over, before the write timeout,
+  gets `400 invalid_request`. When both are equal, as in the generated
+  configurations, a caller with a slow body can't count on an answer. After
+  the four fifths AGS begins no further upload and no registration. If the time
+  is over before this publish sent its registration, or while AGS reads ARS's answer to
+  an upload, AGS answers `503` with code `artifact_registry_unavailable` and
+  message `AGS ran out of time before this publish sent its registration, so
+  this publish registered nothing: publish the same request again`; if it is
+  over while AGS waits for the answer to the registration or reads that answer,
+  AGS answers `503` with the same code and message `AGS ran out of time while
+  it waited for the answer to the registration, so it does not know whether the
+  artifact is registered: publish the same request again`. Publishing the same
+  request again is safe in both cases: the first sent no registration, and the
+  second either registered it or did not, and ARS answers the registration of
+  the same discovery and descriptor records for an artifact digest as the same
+  success, with the same digests. When AGS read ARS's answer whole, it passes
+  that answer on as for an answer while its own time remained, also when its
+  own time is over by then. For the operator, AGS logs one
+  `artifact_registry_failure` event as for every other failed registry request,
+  whose `error` says that AGS's own time was over, and, when ARS sent a status,
+  that status and the number of answer bytes AGS read.
 - AGS reads at most 64 KiB of any ARS answer body, and one byte more to tell whether the answer is longer. It does not read the fields of a refusal that is longer, so it neither answers `409` for one nor logs its `error` and `digest`, and ARS's health answer counts as healthy only when it is no longer and holds one JSON document with nothing after it but white space.
 - AGS accepts a publish request of at most 45,005,484 bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64, 256 KiB for its `artifact`, `publication` and `admission`, and 4 KiB for their keys and the white space around them. It refuses a longer request with `413` and code `request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer.
 - AGS refuses a publish request whose `artifact`, `publication` and `admission` are together longer than 262,144 bytes (256 KiB, `ags/publish.MaxMetadataBytes`) as sent, white space inside them included, with `413 request_too_large`, before it decodes any of them, so it builds no list in them (policy decisions, environment variables, capabilities, mount targets) from more than 256 KiB. It decodes the three parts as strictly as the request: it refuses an unknown field, anything after the request's one JSON document, and a request that names one of its four parts twice. What one request makes AGS allocate is then a small multiple of the request limit, whatever the request holds; a test holds it to six times the limit for the largest payload and for a request filled with empty policy decisions or empty environment variable names. AGS does not bound how many requests it serves at once, and their costs add up.
 - AGS uploads no payload longer than 33,554,432 bytes (32 MiB, `ars/contract.MaxBlobBytes`), the most ARS stores as one blob (section 6), and no JSON blob it builds from the request's metadata (evidence, manifest, discovery record, descriptor) longer than 262,144 bytes (256 KiB, `ars/contract.MaxJSONBlobBytes`), the most ES reads of an artifact's evidence and discovery record, so it publishes no artifact whose records ES cannot read. A publish with a longer one is refused with `413 request_too_large` before AGS uploads any of its blobs, so it leaves nothing in ARS. A policy decision takes more room in the evidence than in the request: an empty one, `{}`, becomes 24 bytes.
+- AGS does not know whether an artifact will be used as a mount, and the publish request does not say. ES limits a mount archive to 8 MiB for one mount, 4,096 files and folders over all mounts of a request, 64 names in a path, and 255 bytes in a name, and ES checks those limits only at Submit, so AGS can publish an artifact that ES refuses as a mount (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract").
 
 ### Ownership boundary
 
