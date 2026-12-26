@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // The builds of the service upgrade and the ES upgrade are hermetic by
@@ -699,9 +701,7 @@ func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
 		mkdir(rel, 0o755)
 	}
 	for rel, mode := range map[string]os.FileMode{"safe/go/bin/go": 0o755, "safe/checkout/.git/HEAD": 0o644} {
-		if err := os.WriteFile(filepath.Join(base, rel), []byte("x\n"), mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, filepath.Join(base, rel), []byte("x\n"), mode)
 		if err := os.Chmod(filepath.Join(base, rel), mode); err != nil {
 			t.Fatal(err)
 		}
@@ -725,9 +725,7 @@ func TestScriptsBuildsJudgeEveryLinkOnTheWay(t *testing.T) {
 		mkdir(rel, 0o755)
 	}
 	for rel, mode := range map[string]os.FileMode{"f/g": 0o644, "safe/p/g": 0o666} {
-		if err := os.WriteFile(filepath.Join(base, rel), []byte("x\n"), mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, filepath.Join(base, rel), []byte("x\n"), mode)
 		if err := os.Chmod(filepath.Join(base, rel), mode); err != nil {
 			t.Fatal(err)
 		}
@@ -875,9 +873,7 @@ print(json.dumps(out))`
 	}
 	for name, mode := range map[string]os.FileMode{"a.sh": 0o644, "sub/b.sh": 0o755} {
 		path := filepath.Join(clone, filepath.FromSlash(name))
-		if err := os.WriteFile(path, []byte(filepath.Base(name)[:1]+"\n"), mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, path, []byte(filepath.Base(name)[:1]+"\n"), mode)
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -1070,15 +1066,14 @@ print(json.dumps(out))`
 // (O97-1 and O97-2 of check 7). The probe cuts the real wait to 0.3 s, and
 // go is a script that sleeps.
 func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
-	// The probe cuts the wait for go to 0.3 s to test the timeout path, so the test stays sequential.
+	t.Parallel()
+	// The probe cuts the wait for go to 0.3 s to test the timeout path.
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	goBin := filepath.Join(dir, "go")
-	if err := os.WriteFile(goBin, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, goBin, []byte("#!/bin/sh\nsleep 30\n"), 0o755)
 	const probe = `
 import errno
 calls = {"killpg": []}
@@ -1135,7 +1130,9 @@ print(json.dumps(out))`
 	}
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		for _, how := range []string{"limit", "interrupt", "limit, group gone", "interrupt, group gone"} {
+			script, how := script, how
 			t.Run(filepath.Base(script)+"/"+how, func(t *testing.T) {
+				t.Parallel()
 				var got result
 				upgradeProbe(t, script, probe, &got, nil, goBin, how)
 				if got.Other != "" {
@@ -1382,9 +1379,7 @@ func TestAGSUpgradeBuildTakesAShallowCheckoutWithGoTelemetryOff(t *testing.T) {
 	wrapper := fmt.Sprintf("#!/bin/bash\n%q \"$@\"\ncode=$?\nif [ \"$1\" = build ]; then\n"+
 		"  for dir in \"$HOME/.config/go/telemetry\" \"$HOME/Library/Application Support/go/telemetry\"; do\n"+
 		"    if [ -d \"$dir\" ]; then ls -A \"$dir\" | tr '\\n' ' ' >> %q; fi\n  done\n  echo >> %q\nfi\nexit $code\n", realGo, record, record)
-	if err := os.WriteFile(goBin, []byte(wrapper), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, goBin, []byte(wrapper), 0o755)
 	if err := os.Chmod(goBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
