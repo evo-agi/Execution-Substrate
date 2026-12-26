@@ -69,12 +69,12 @@ can write.
   service believes. `execution.runtime_support_binary` is a program that ES
   copies into every run.
 - `SSL_CERT_FILE` is the one path from its environment that a service trusts.
-  When the workload-zone Vault config carries a CA, ES gives each run a TLS
-  bundle of that CA and the system's CAs. It reads the system's CAs from the
-  file that `SSL_CERT_FILE` names when ES starts, and without that variable
-  from the first of the usual files below `/etc`, which belong to the host.
-  ES checks the named file at every start, also when that config carries no
-  CA. The launchers do not pass the variable to ES.
+  When the workload-zone Vault config carries a CA, ES gives each run but those
+  on `agent/v1` a TLS bundle of that CA and the system's CAs. It reads the
+  system's CAs from the file that `SSL_CERT_FILE` names when ES starts, and
+  without that variable from the first of the usual files below `/etc`, which
+  belong to the host. ES checks the named file at every start, also when that
+  config carries no CA. The launchers do not pass the variable to ES.
 - ES reads two of these files again for every run: the one that `SSL_CERT_FILE`
   names and `execution.runtime_support_binary`. It holds each to the rule again
   each time, and answers the submit with `500` when the rule refuses it. Its
@@ -573,6 +573,7 @@ turns into `operator/local`.
 - `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `nomad.timeout_seconds`, `nomad.token_file` when submit is enabled (see [Nomad HTTPS](#nomad-https))
 - `execution.staging_root_dir`, `execution.results_root_dir`, `execution.base_image`, `execution.runtime_support_binary`, `execution.spire_workload_api_socket_path` and `execution.retained_result_auth.*` when submit is enabled (each is listed for full execution under this section's Minimal valid configuration below); ES refuses to start if any of them is missing
 - `execution.runtime_profiles.control_plane_normal_shell.*` only when the bounded Control Plane normal-shell runtime profile is enabled
+- `execution.runtime_profiles.agent.*` only when the agent runtime profile is enabled
 
 ### Required external dependencies
 
@@ -672,7 +673,11 @@ turns into `operator/local`.
   no network.
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
-    must be `static-script/default` or `control-plane-normal-shell/v1`.
+    must be `static-script/default`, `control-plane-normal-shell/v1` or
+    `agent/v1`.
+  - Until WI-3, ES refuses to start when a rule for `agent/v1` grants an
+    egress lane with `reaches_workload_vault=true`. Before WI-4 that is the
+    only kind of lane, so a rule for `agent/v1` grants none.
   - A rule's `caller_principal` must be a caller that
     `authorization.allowed_spiffe_path_prefixes` admits, and both principals
     need at least two path segments. Neither may be a workload identity:
@@ -683,7 +688,8 @@ turns into `operator/local`.
   - Today's grants, written by the example configurations,
     `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade
     (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the
-    lane `unrestricted` to `static-script` runs on both runtime profiles,
+    lane `unrestricted` to `static-script` runs on `static-script/default`
+    and `control-plane-normal-shell/v1`, and none to runs on `agent/v1`,
     for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`,
     where `spiffe://execution.internal/<prefix>` is both the publisher and
     the caller, signed with the provenance key. A prefix whose first segment
@@ -739,6 +745,13 @@ turns into `operator/local`.
   - `execution.runtime_profiles.control_plane_normal_shell.codex_cli_path`
   - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path`
   - `execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field`
+- to enable the agent runtime profile, include:
+  - `execution.runtime_profiles.agent.enabled=true`
+  - `execution.runtime_profiles.agent.image`
+  - `execution.runtime_profiles.agent.max_timeout_seconds`
+  - `execution.runtime_profiles.agent.max_cpu`
+  - `execution.runtime_profiles.agent.max_memory_mb`
+  - `execution.runtime_profiles.agent.max_processes`
 - `execution.staging_root_dir` is a writable host-local staging root
   - the current slice-0 operator path requires that host path to be mounted into the ES container at the exact same absolute path with no translation
   - that same-path requirement is a current deployment constraint of the bounded Nomad/Docker slice, not a client-facing governed-execution contract
@@ -863,6 +876,14 @@ they were not passed or waived.
   - `network_access=true` on the published workload, because Codex and workload-side Vault login need network reachability in this profile
   - the configured profile image must be present in the Docker daemon used by Nomad before the repo-owned full-profile readiness helper claims `submit-ready`; the supported-local setup helper builds this repo-owned image before proof execution
   - ES injects only non-secret metadata for the secret path/field and does not read or broker the credential
+- the agent runtime profile `agent/v1` runs without a workload identity, without workload-zone Vault settings and, until WI-4, without a network; `.docs/execution_lifecycle/contracts.md`, section 6 (agent runtime profile), is its contract. When `execution.runtime_profiles.agent.enabled` is true, ES startup requires:
+  - `execution.runtime_profiles.agent.image`: the image, written `<name>@sha256:<64 lowercase hex digits>` without a tag; `docker image inspect --format '{{index .RepoDigests 0}}' <image>` prints this form for an image that was pulled from a registry
+  - `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds
+  - `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; 100 to 2,147,483,647
+  - `execution.runtime_profiles.agent.max_memory_mb`: the same for memory, in MiB; 64 to 2,147,483,647
+  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit
+  - the image must be present in the Docker daemon used by Nomad before `scripts/10_health_check.sh` reports `submit-ready`, and Nomad must keep it (`gc { image = false }`), as for the Control Plane profile image
+  - Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`
 - for the containerized operator bring-up path:
   - the default generated control-plane image now bundles `/usr/local/bin/es-runtime-support`
   - the long-lived ES process keeps `execution.spire_workload_api_socket_path` as a submit/runtime input, may validate only its config shape at startup, and does not need direct raw-socket traversal or `stat(2)` authority there
@@ -1013,12 +1034,12 @@ database rather than a second store.
 With submit configured, three folders of the host are open to runs:
 `execution.staging_root_dir` and `execution.results_root_dir`, which hold what
 runs read and write, and the folder of
-`execution.spire_workload_api_socket_path`, which ES binds into every run. ES
-refuses a config in which `state.dir` or any file of "Paths a service trusts"
-lies inside one of the three, or one of the three inside it: a run could read
-a key there, or replace it. The refusal names the field and the folder's
-field. ES compares the names of the paths, so name the socket by a path with no
-link in it.
+`execution.spire_workload_api_socket_path`, which ES binds into every run but
+those on `agent/v1`. ES refuses a config in which `state.dir` or any file of
+"Paths a service trusts" lies inside one of the three, or one of the three
+inside it: a run could read a key there, or replace it. The refusal names the
+field and the folder's field. ES compares the names of the paths, so name the
+socket by a path with no link in it.
 
 ### Retired Remote Alpha existing-host ES helpers
 

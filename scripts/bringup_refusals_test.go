@@ -267,7 +267,8 @@ func TestBringupConfigProgramsUseOneLineRefusals(t *testing.T) {
 		normalShell := `{"execution":{"runtime_profiles":{"control_plane_normal_shell":{"enabled":` +
 			`true,"image":"example/image:tag"}}},"unknown":true}`
 		rows := []bringupFileRow{
-			{name: "good enabled with unknown field", content: []byte(normalShell), wantOut: "example/image:tag"},
+			{name: "good enabled with unknown field", content: []byte(normalShell),
+				wantOut: "control_plane_normal_shell example/image:tag"},
 			{name: "good config without execution", content: []byte(`{"unknown":true}`)},
 			{name: "good disabled with unknown field",
 				content: []byte(`{"execution":{"runtime_profiles":{"control_plane_normal_shell":` +
@@ -290,6 +291,10 @@ func TestBringupConfigProgramsUseOneLineRefusals(t *testing.T) {
 				wantExit: 1,
 				wantErr: "runtime profile image: execution.runtime_profiles.control_plane_normal_shell " +
 					"must be an object in {path}"},
+			{name: "agent block list",
+				content:  []byte(`{"execution":{"runtime_profiles":{"agent":[]}}}`),
+				wantExit: 1,
+				wantErr:  "runtime profile image: execution.runtime_profiles.agent must be an object in {path}"},
 			{name: "image number",
 				content: []byte(`{"execution":{"runtime_profiles":{"control_plane_normal_shell":` +
 					`{"enabled":true,"image":5}}}}`),
@@ -421,7 +426,8 @@ func TestBringupConfigProgramsUseOneLineRefusals(t *testing.T) {
 	})
 
 	t.Run("runtime_profile_image_gc_policy_summary", func(t *testing.T) {
-		images := "example/image:tag"
+		image := "example/image:tag"
+		images := "control_plane_normal_shell " + image
 		good := `{"config":{"Plugins":[{"Name":"docker","Config":{"gc":{"image":false}}}]},"unknown":true}`
 		answer := "runtime profile image durability: nomad agent self answer"
 		request := " (GET /v1/agent/self)"
@@ -465,13 +471,13 @@ func TestBringupConfigProgramsUseOneLineRefusals(t *testing.T) {
 				wantExit: 1,
 				args:     func(path string) []string { return []string{path, images} },
 				wantErr: "runtime profile image durability: missing nomad docker plugin setting " +
-					"gc.image = false for enabled runtime profile image(s): " + images},
+					"gc.image = false for enabled runtime profile image(s): " + image},
 			{name: "missing config",
 				content:  []byte("{}"),
 				wantExit: 1,
 				args:     func(path string) []string { return []string{path, images} },
 				wantErr: "runtime profile image durability: missing nomad docker plugin setting " +
-					"gc.image = false for enabled runtime profile image(s): " + images},
+					"gc.image = false for enabled runtime profile image(s): " + image},
 		}
 		runBringupFileRows(t, "runtime_profile_image_gc_policy_summary", rows)
 	})

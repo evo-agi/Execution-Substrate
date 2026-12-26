@@ -851,6 +851,10 @@ func (s userIdentityESStub) Logs(context.Context, string) (admission.ExecutionLo
 	return admission.ExecutionLogsResult{}, s.unexpected("logs")
 }
 
+func (s userIdentityESStub) LogsAllowingIncomplete(context.Context, string) (admission.ExecutionLogsResult, *admission.Error) {
+	return admission.ExecutionLogsResult{}, s.unexpected("logs")
+}
+
 func (s userIdentityESStub) Result(context.Context, string) (admission.ExecutionResultBundle, *admission.Error) {
 	return admission.ExecutionResultBundle{}, s.unexpected("result")
 }
