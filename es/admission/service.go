@@ -65,13 +65,17 @@ const (
 	codeUnsupportedArtifactType         = "unsupported_artifact_type"
 	codeUnsupportedCapabilities         = "unsupported_capabilities"
 	codeUnsupportedRuntimeProfile       = "unsupported_runtime_profile"
+	codeResourceLimitExceeded           = "resource_limit_exceeded"
 	codePayloadUnavailable              = "payload_unavailable"
 	codeSubmissionFailed                = "submission_failed"
 	codeInvalidRunID                    = "invalid_run_id"
 	codeExecutionNotFound               = "execution_not_found"
 	codeLogsUnavailable                 = "logs_unavailable"
+	codeLogsTooLarge                    = "logs_too_large"
+	codeLogsIncomplete                  = "logs_incomplete"
 	codeResultUnavailable               = "result_unavailable"
 	codeResultNotFound                  = "result_not_found"
+	codeResultTooLarge                  = "result_too_large"
 	codeMountConflict                   = "mount_conflict"
 	codeMountArtifactInvalid            = "mount_artifact_invalid"
 )
@@ -1308,12 +1312,21 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if req.TimeoutSeconds < 0 {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "timeout_seconds must be non-negative"}
 	}
+	if req.TimeoutSeconds > esconfig.MaximumRunLimit {
+		return aboveRunLimitError("timeout_seconds")
+	}
 	if req.Resources != nil {
 		if req.Resources.CPU <= 0 {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "resources.cpu must be greater than 0"}
 		}
 		if req.Resources.MemoryMB < nomadMinimumMemoryMB {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("resources.memory_mb must be at least %d, the least memory Nomad registers a task with", nomadMinimumMemoryMB)}
+		}
+		if req.Resources.CPU > esconfig.MaximumRunLimit {
+			return aboveRunLimitError("resources.cpu")
+		}
+		if req.Resources.MemoryMB > esconfig.MaximumRunLimit {
+			return aboveRunLimitError("resources.memory_mb")
 		}
 	}
 
@@ -1331,6 +1344,14 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.output_id is longer than %d bytes: publish the artifact with a shorter output_id", maxOutputIDBytes)}
 	}
 	return nil
+}
+
+func aboveRunLimitError(field string) *Error {
+	return &Error{
+		Status:  http.StatusBadRequest,
+		Code:    codeInvalidRequest,
+		Message: fmt.Sprintf("%s must be at most %d", field, esconfig.MaximumRunLimit),
+	}
 }
 
 // nomadPassesAsWritten reports whether Nomad hands s to the workload exactly
