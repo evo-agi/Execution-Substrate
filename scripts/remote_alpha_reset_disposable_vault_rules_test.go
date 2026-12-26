@@ -127,6 +127,49 @@ func writeResetVaultRulesVaultSettings(t *testing.T, env []string) {
 	}
 }
 
+// resetVaultRulesSystemctl is the program of the stand-ins for systemctl. Until
+// a start or a stop, the Vault unit is in the state that
+// RESET_RULES_SYSTEMCTL_ActiveState says. The file vault-guard is there while the
+// helper's guard runs, the service that stops a new Vault after a while.
+func resetVaultRulesSystemctl(fakeBin string) string {
+	program := `printf 'systemctl %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
+if [ -n "${RESET_RULES_SYSTEMCTL_FAIL-}" ]; then
+    exit 1
+fi
+case "$*" in
+    "show remote-alpha-vault-reset-guard-"*)
+        if [ -e __GUARD__ ]; then echo active; else echo inactive; fi ;;
+    show*" --property=ActiveState "*)
+        if [ -e __STARTED__ ]; then
+            echo active
+        elif [ -e __STOPPED__ ]; then
+            echo inactive
+        else
+            printf '%s\n' "${RESET_RULES_SYSTEMCTL_ActiveState-}"
+        fi ;;
+    show*)
+        property=""
+        for arg in "$@"; do
+            case "$arg" in
+                --property=*) property="${arg#--property=}" ;;
+            esac
+        done
+        printf '%s\n' "$(printenv "RESET_RULES_SYSTEMCTL_${property}" || true)" ;;
+    "is-active "*" remote-alpha-vault-reset-guard-vault.service") [ -e __GUARD__ ] || exit 3 ;;
+    "stop remote-alpha-vault-reset-guard-vault.service")
+        [ -e __GUARD__ ] || exit 5
+        rm -f __GUARD__ ;;
+    start*) rm -f __STOPPED__; : > __STARTED__ ;;
+    stop*) rm -f __STARTED__; : > __STOPPED__ ;;
+esac
+exit 0
+`
+	for name, file := range map[string]string{"__GUARD__": "vault-guard", "__STARTED__": "vault-service-started", "__STOPPED__": "vault-service-stopped"} {
+		program = strings.ReplaceAll(program, name, resetVaultRulesShellQuote(filepath.Join(fakeBin, file)))
+	}
+	return program
+}
+
 // setupResetVaultRulesFakeBin writes portable stand-ins for the commands the
 // reset helper runs. Every call appends to RESET_RULES_CALLS.
 func setupResetVaultRulesFakeBin(t *testing.T) string {
@@ -140,30 +183,16 @@ func setupResetVaultRulesFakeBin(t *testing.T) string {
 printf 'sleep %s\n' "$*" >> "$RESET_RULES_CALLS"
 exit 0
 `)
-	systemctlScript := `#!/bin/sh
-printf 'systemctl %s\n' "$*" >> "$RESET_RULES_CALLS"
-if [ -n "${RESET_RULES_SYSTEMCTL_FAIL-}" ]; then
-    exit 1
-fi
-if [ "$1" = "show" ]; then
-    property=""
-    for arg in "$@"; do
-        case "$arg" in
-            --property=*) property="${arg#--property=}" ;;
-        esac
-    done
-    key="RESET_RULES_SYSTEMCTL_${property}"
-    value=$(printenv "$key" || true)
-    printf '%s\n' "$value"
-fi
-case "$1" in
-    start) rm -f __STOPPED__ ;;
-    stop) : > __STOPPED__ ;;
-esac
-exit 0
-`
-	systemctlScript = strings.ReplaceAll(systemctlScript, "__STOPPED__", stoppedPath)
-	writeExecutable(t, fakeBin, "systemctl", systemctlScript)
+	writeExecutable(t, fakeBin, "systemctl", "#!/bin/sh\n"+resetVaultRulesSystemctl(fakeBin))
+	writeExecutable(t, fakeBin, "systemd-run", strings.ReplaceAll(`#!/bin/sh
+# The tests in remote_alpha_reset_disposable_vault_certificate_test.go hold the whole command.
+call="systemd-run $*"
+printf '%s\n' "${call%% sh -c *}" >> "$RESET_RULES_CALLS"
+: > __GUARD__
+`, "__GUARD__", resetVaultRulesShellQuote(filepath.Join(fakeBin, "vault-guard"))))
+	if err := os.WriteFile(filepath.Join(fakeBin, "uptime"), []byte("1000.99 5000.00\n"), 0o600); err != nil {
+		t.Fatalf("write uptime: %v", err)
+	}
 	writeExecutable(t, fakeBin, "pgrep", `#!/bin/sh
 printf 'pgrep %s\n' "$*" >> "$RESET_RULES_CALLS"
 if [ -n "${RESET_RULES_PGREP_FINDS-}" ]; then
@@ -317,41 +346,23 @@ func buildResetVaultRulesShellFunctions(env []string) string {
 			return ""
 		}
 	}
-	stoppedPath := ""
-	if fakeBin := resetVaultRulesFakeBin(env); fakeBin != "" {
-		stoppedPath = resetVaultRulesShellQuote(filepath.Join(fakeBin, "vault-service-stopped"))
-	}
+	fakeBin := resetVaultRulesFakeBin(env)
 	functions := `find() {
     return 0
 }
+# The helper's clock: only sleep moves it. An unset SECONDS is an ordinary
+# variable.
+unset SECONDS
+SECONDS=0
 sleep() {
     printf 'sleep %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
-    return 0
+    SECONDS=$((SECONDS + $1))
 }
-systemctl() {
-    printf 'systemctl %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
-    if [[ -n "${RESET_RULES_SYSTEMCTL_FAIL-}" ]]; then
-        return 1
-    fi
-    if [[ "$1" = "show" ]]; then
-        local arg property key value
-        property=""
-        for arg in "$@"; do
-            case "$arg" in
-                --property=*) property="${arg#--property=}" ;;
-            esac
-        done
-        key="RESET_RULES_SYSTEMCTL_${property}"
-        value="${!key-}"
-        printf '%s\n' "${value}"
-    fi
-    if [[ "$1" = "start" ]]; then
-        rm -f __STOPPED__
-    elif [[ "$1" = "stop" ]]; then
-        : > __STOPPED__
-    fi
-    return 0
-}
+[[ "$VAULT_RUN_LOCK $VAULT_GUARD_CLOCK" == "/run/systemd/system /proc/uptime" ]] || exit 99
+VAULT_RUN_LOCK=__FAKE_BIN__
+VAULT_GUARD_CLOCK=__FAKE_BIN__/uptime
+systemctl() (
+__SYSTEMCTL__)
 pgrep() {
     printf 'pgrep %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
     if [[ -n "${RESET_RULES_PGREP_FINDS-}" ]]; then
@@ -360,7 +371,19 @@ pgrep() {
     return 1
 }
 sudo() {
+    # The program that sets the guard and starts Vault has many lines.
+    if [[ "$1" = "bash" ]]; then
+        printf 'sudo bash -c <program> %s\n' "${*:4}" >> "${RESET_RULES_CALLS:-/dev/null}"
+        "$@"
+        return $?
+    fi
     printf 'sudo %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
+    # The question whose Vault answers at an address: this host's.
+    if [[ "$1" = "python3" && "$4" = https://* ]]; then
+        local name="${4#https://}"
+        printf 'https://192.0.2.7:8200 %s\n' "${name%:*}"
+        return 0
+    fi
     if [[ "$1" = "-n" ]]; then
         shift
         if [[ "$1" = "true" ]]; then
@@ -418,7 +441,8 @@ date() {
     return 0
 }
 `
-	return strings.ReplaceAll(functions, "__STOPPED__", stoppedPath)
+	functions = strings.ReplaceAll(functions, "__FAKE_BIN__", resetVaultRulesShellQuote(fakeBin))
+	return strings.ReplaceAll(functions, "__SYSTEMCTL__", resetVaultRulesSystemctl(fakeBin))
 }
 
 func runResetVaultRulesShell(t *testing.T, helper, program, stdin string, env []string) (string, string, int) {
@@ -1593,8 +1617,9 @@ func TestResetVaultRulesWaitForVaultStatusLimits(t *testing.T) {
 		t.Fatalf("wait refusal missing CA message %q: %q", noAnswer, stderr)
 	}
 	log := readResetVaultRulesCalls(t, calls)
-	if got := strings.Count(log, "vault status -format=json\n"); got != 30 {
-		t.Fatalf("wait made %d status calls, want 30:\n%s", got, log)
+	// One minute: a look, and 30 more with 2 seconds before each.
+	if got := strings.Count(log, "vault status -format=json\n"); got != 31 {
+		t.Fatalf("wait made %d status calls, want 31:\n%s", got, log)
 	}
 	if got := strings.Count(log, "sleep 2\n"); got != 30 {
 		t.Fatalf("wait slept %d times with 2, want 30:\n%s", got, log)
@@ -1681,6 +1706,9 @@ func setupResetVaultRulesMode(t *testing.T) ResetVaultRulesModeSetup {
 		"RESET_RULES_CALLS="+calls,
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
 		"RESET_RULES_SUDO_N_TRUE_EXIT=1",
+		"RESET_RULES_SYSTEMCTL_Id=vault.service",
+		"RESET_RULES_SYSTEMCTL_MainPID=4711",
+		"RESET_RULES_SYSTEMCTL_InvocationID=this-start",
 		"RESET_RULES_SYSTEMCTL_ActiveState=active",
 		"RESET_RULES_SYSTEMCTL_FragmentPath=/etc/systemd/system/vault.service",
 		"RESET_RULES_SYSTEMCTL_DropInPaths=",
@@ -1722,6 +1750,12 @@ func TestResetVaultRulesUnsealOnlyActiveVault(t *testing.T) {
 		}
 	}
 	log := readResetVaultRulesCalls(t, f.calls)
+	// Root looks whose Vault answers, once, and does nothing else.
+	const whose = "sudo python3 -I - https://mode-vault.test:8200 4711\n"
+	if got := strings.Count(log, whose); got != 1 {
+		t.Fatalf("unseal-only asked %d times whose Vault answers, want 1:\n%s", got, log)
+	}
+	log = strings.Replace(log, whose, "", 1)
 	for _, forbidden := range []string{
 		"systemctl stop", "systemctl start", "systemctl restart", "vault operator",
 		"sudo cat", "sudo ", "backup", "ambient-token",
@@ -1765,7 +1799,8 @@ func TestResetVaultRulesUnsealOnlyInactiveStartsAndUnseals(t *testing.T) {
 		"Vault unit: vault.service",
 		"Vault config path: " + f.config,
 		"Vault CLI address: https://mode-vault.test:8200",
-		"Starting vault.service because current state is inactive",
+		"vault.service must be started: its current state is inactive",
+		"Starting vault.service",
 		"Vault initialized=true sealed=true",
 		"Vault sealed=false verified.",
 		"remote-alpha-live-refresh",
@@ -1787,8 +1822,10 @@ func TestResetVaultRulesUnsealOnlyInactiveStartsAndUnseals(t *testing.T) {
 	if got := countResetVaultRulesLine(log, "systemctl start vault.service"); got != 1 {
 		t.Fatalf("systemctl start called %d times, want 1:\n%s", got, log)
 	}
-	if strings.Contains(log, "systemctl restart") || strings.Contains(log, "systemctl stop") {
-		t.Fatalf("unseal-only used stop/restart:\n%s", log)
+	// It stops the guard of this start again, and nothing else.
+	others := strings.ReplaceAll(log, "systemctl stop remote-alpha-vault-reset-guard-vault.service\n", "")
+	if strings.Contains(log, "systemctl restart") || others == log || strings.Contains(others, "systemctl stop") {
+		t.Fatalf("unseal-only used restart, left the guard, or stopped something else:\n%s", log)
 	}
 	if got := strings.Count(log, "vault operator unseal\n"); got != 1 {
 		t.Fatalf("vault operator unseal called %d times, want 1:\n%s", got, log)
@@ -1952,17 +1989,19 @@ func TestResetVaultRulesMissingCommands(t *testing.T) {
 		command string
 	}{
 		{mode: "--unseal-only", command: "systemctl"},
+		{mode: "--unseal-only", command: "systemd-run"},
 		{mode: "--unseal-only", command: "vault"},
 		{mode: "--unseal-only", command: "python3"},
 		{mode: "--unseal-only", command: "sudo"},
 		{mode: "--execute-reset", command: "systemctl"},
+		{mode: "--execute-reset", command: "systemd-run"},
 		{mode: "--execute-reset", command: "vault"},
 		{mode: "--execute-reset", command: "python3"},
 		{mode: "--execute-reset", command: "sudo"},
 		{mode: "--execute-reset", command: "pgrep"},
 	}
-	unsealCommands := []string{"systemctl", "vault", "python3", "sudo"}
-	executeCommands := []string{"systemctl", "vault", "python3", "sudo", "pgrep"}
+	unsealCommands := []string{"systemctl", "systemd-run", "vault", "python3", "sudo"}
+	executeCommands := []string{"systemctl", "systemd-run", "vault", "python3", "sudo", "pgrep"}
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.mode+"/"+tc.command, func(t *testing.T) {
@@ -2098,9 +2137,11 @@ func TestResetVaultRulesExecuteResetCompletesAndPreservesBackup(t *testing.T) {
 		"systemctl stop vault.service\n",
 		"pgrep -u " + f.username + "\n",
 		"sudo python3 -I - ",
+		"systemd-run ",
 		"systemctl start vault.service\n",
 		"vault status -format=json\n",
 		"vault operator init -key-shares=1 -key-threshold=1\n",
+		"systemctl stop remote-alpha-vault-reset-guard-vault.service\n",
 		"vault operator unseal\n",
 	}
 	position := -1

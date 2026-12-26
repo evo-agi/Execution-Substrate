@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // A bash regular expression (=~) is matched by the C library, where a range
@@ -433,9 +435,7 @@ func TestRangeChecksRefuseNonASCIIDigitsAndReadLeadingZerosAsDecimal(t *testing.
 		t.Fatal(err)
 	}
 	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	type check struct {
 		name string
 		// run returns what the check took (the value later steps use) and

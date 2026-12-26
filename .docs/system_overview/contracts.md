@@ -975,6 +975,7 @@ Current runtime-profile annotation:
 - `execution_substrate.runtime_profile`
   - omitted or empty: the current default `static-script` runtime behavior
   - `control-plane-normal-shell/v1`: opt in to the bounded Control Plane normal-shell runtime profile
+  - `agent/v1`: opt in to the agent runtime profile
 
 Current lifecycle lookup policy:
 
@@ -1136,8 +1137,11 @@ Current successful response shapes:
   that echo: caller-environment aggregates are bounded by the 256 KiB
   `:prepare` and `:submit` request body, but the echo also carries ES's own
   job fields and environment entries. Successful authenticated public Logs
-  likewise remain unbounded byte-identical opaque workload output. B2 does not
-  select a universal control-response or workload-output size policy.
+  are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES
+  refuses a longer log with `409 logs_too_large` and an incomplete one with
+  `409 logs_incomplete`, unless the request has `allow_incomplete=true`
+  (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no
+  universal control-response size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary
   formatting and formatted standard-library logging and remains `{}` under
   ordinary JSON. This bounded structural defense does not cover reflection,
@@ -1772,6 +1776,10 @@ Current runtime rules:
 `Current invariant`
 
 - Runtime identity handoff is currently ES-selected and platform-delivered.
+- A run on the agent runtime profile, `agent/v1`, gets no runtime identity
+  handoff: no endpoint, no helper, no SPIRE channel and no workload-zone Vault
+  settings (`.docs/execution_lifecycle/contracts.md`, section 6). The other
+  invariants here are about every other run.
 - ES owns handoff selection, env injection, reserved path layout, mounts, and
   Nomad job construction for the current slice.
 - ES reserves the runtime-identity workspace and validates that caller mount targets do not overlap it.
