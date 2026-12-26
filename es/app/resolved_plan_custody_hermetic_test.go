@@ -28,6 +28,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/runend"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -79,14 +80,12 @@ func TestResolvedPlanCustodyHermeticTerminalSuccessRetainsStage(t *testing.T) {
 			registrations.Add(1)
 			_, _ = w.Write([]byte(`{"EvalID":"eval-hermetic"}`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/") && strings.HasSuffix(r.URL.Path, "/allocations"):
-			_, _ = w.Write([]byte(`[{"ID":"alloc-success","ModifyIndex":20}]`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/"):
 			// The job names the stack's ES caller as its run submitter, as
 			// ES registered it.
 			jobID := strings.TrimPrefix(r.URL.Path, "/v1/job/")
 			_, _ = w.Write([]byte(fmt.Sprintf(`{"ID":%q,"Status":"dead","ModifyIndex":10,"Meta":{"execution_substrate.run_submitter":"spiffe://execution.internal/operator/local"}}`, jobID)))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-success":
-			_, _ = w.Write([]byte(`{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
 		default:
 			t.Errorf("unexpected fake Nomad request %s %q", r.Method, r.URL.Path)
 		}
@@ -106,6 +105,7 @@ func TestResolvedPlanCustodyHermeticTerminalSuccessRetainsStage(t *testing.T) {
 	if _, err := os.Lstat(stagePath); err != nil {
 		t.Fatalf("stage root missing before terminal observation: %v", err)
 	}
+	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")
 	status := fetchExecutionStatus(t, stack, submitted.RunID)
 	if !status.Terminal || status.Status != "terminal" || status.ExitCode == nil || *status.ExitCode != 0 {
 		t.Fatalf("unexpected terminal status: %+v", status)
@@ -276,6 +276,19 @@ type hermeticNomadReads struct {
 	calls, lookups atomic.Int32
 }
 
+// writeCleanRunEnd leaves the record of a run that ended with 0, as its
+// supervisor would. The stand-in Nomads run nothing.
+func writeCleanRunEnd(t *testing.T, stack *submitStack, runID string, allocationID string) {
+	t.Helper()
+	record, err := runend.Format(runID, runend.End{AllocationID: allocationID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stack.rootDir, "es-stage", runID, "run", "platform", runend.FileName), record, 0o600); err != nil {
+		t.Fatalf("write the end of the run: %v", err)
+	}
+}
+
 func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *hermeticNomadReads) {
 	t.Helper()
 	nomad := &hermeticNomadReads{}
@@ -306,7 +319,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 			_, _ = w.Write([]byte(`{"EvalID":"eval-hermetic"}`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/") && strings.HasSuffix(r.URL.Path, "/allocations"):
 			nomad.calls.Add(1)
-			_, _ = w.Write([]byte(`[{"ID":"alloc-success","ModifyIndex":20}]`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/job/"):
 			nomad.calls.Add(1)
 			nomad.lookups.Add(1)
@@ -321,9 +334,6 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 				t.Error(err)
 			}
 			_, _ = w.Write(payload)
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-success":
-			nomad.calls.Add(1)
-			_, _ = w.Write([]byte(`{"ID":"alloc-success","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/client/fs/logs/alloc-success":
 			nomad.calls.Add(1)
 			_, _ = w.Write([]byte("synthetic logs\n"))
@@ -346,6 +356,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
 		t.Fatalf("write synthetic staged result: %v", err)
 	}
+	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")
 	first := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
 	resultBytes := mustReadBody(t, first.Body)
 	_ = first.Body.Close()
