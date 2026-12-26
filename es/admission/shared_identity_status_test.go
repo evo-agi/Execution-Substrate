@@ -60,9 +60,9 @@ func TestPagesSayARunGetsTheSharedIdentityExactlyWhileItDoes(t *testing.T) {
 	root := repositoryRootForAdmissionGuard(t)
 	for _, status := range []struct{ page, sentence string }{
 		{".docs/system_overview/named_workload_identities.md", "Nothing on this page is implemented."},
-		{".docs/system_overview/named_workload_identities.md", "Today every run gets the same identity and may log in to Vault with the same role."},
-		{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity."},
-		{".docs/execution_lifecycle/contracts.md", "such a configuration admits every run that requests no network, and every run receives the shared workload identity."},
+		{".docs/system_overview/named_workload_identities.md", "Today every run but those on `agent/v1`, which get none, gets the same identity and may log in to Vault with the same role."},
+		{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity, except a run on the agent runtime profile, `agent/v1`, which receives none"},
+		{".docs/execution_lifecycle/contracts.md", "such a configuration admits every run that requests no network, and every run receives the shared workload identity, except a run on `agent/v1`, which receives none."},
 	} {
 		text := strings.Join(strings.Fields(mustReadAdmissionRepoSource(t, root, status.page)), " ")
 		if says := strings.Contains(text, status.sentence); says != hasRole {

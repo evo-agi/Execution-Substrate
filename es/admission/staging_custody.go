@@ -131,6 +131,9 @@ type stagingCustody struct {
 	rootIdentity    custodyIdentity
 	owner           executionPlatformStateOwner
 	expectedRoot    *custodyExpectedNode
+	// syncDirectory writes a directory through to the disk: unix.Fsync, except
+	// in a test that watches or refuses it.
+	syncDirectory func(directoryFD int) error
 	// takenOver: the run root was made by an attempt that stopped, so entries
 	// this claim stages may exist already (claimRunRoot).
 	takenOver bool
@@ -551,6 +554,7 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 		rootFD:          -1,
 		parentIdentity:  parent.identity,
 		owner:           owner,
+		syncDirectory:   unix.Fsync,
 		takenOver:       claim == stoppedKeyedRunRoot,
 	}
 	failAfterCreation := func(cause error) (*stagingCustody, error) {
@@ -1018,13 +1022,17 @@ type custodyHeldDirectory struct {
 }
 
 // revalidateBeforeHandoff compares the whole staged tree with what this claim
-// registered. It walks down from the claimed run root and opens every
-// directory once, by its name in the parent it holds open, so its work grows
-// with the number of staged files and folders and not with their depth. It
-// holds one descriptor for each directory on the path it is on. It checks a
-// directory when it enters it, and again when it has checked everything below
-// it, so a change made in between is refused too. It stops at the next
-// directory once ctx has ended.
+// registered, and syncs every directory of it. The files were synced as they
+// were written. The runtime can start the run after its host lost power, and
+// must then find everything, not empty or missing inputs.
+//
+// It walks down from the claimed run root and opens every directory once, by
+// its name in the parent it holds open, so its work grows with the number of
+// staged files and folders and not with their depth. It holds one descriptor
+// for each directory on the path it is on. It checks a directory when it enters
+// it, and again when it has checked everything below it and synced it, so a
+// change made in between is refused too. It stops at the next directory once
+// ctx has ended.
 func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) error {
 	if beforeStagingHandoffValidationForTest != nil {
 		beforeStagingHandoffValidationForTest(custody)
@@ -1062,6 +1070,9 @@ func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) erro
 			}
 			continue
 		}
+		if err := custody.syncDirectory(current.fd); err != nil {
+			return err
+		}
 		parentFD := custody.parentFD
 		if last > 0 {
 			parentFD = path[last-1].fd
@@ -1073,6 +1084,9 @@ func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) erro
 		if err := unix.Close(current.fd); err != nil {
 			return err
 		}
+	}
+	if err := custody.syncDirectory(custody.parentFD); err != nil {
+		return err
 	}
 	return custody.verifyVisibleRootIdentity()
 }
@@ -1336,12 +1350,15 @@ func (custody *stagingCustody) close() error {
 // readDirectoryEntries retains the existing deterministic result-packaging
 // traversal. Expected-tree handoff validation does not call this helper; its
 // separate ledger-bounded stream above never materializes observed entries.
-func readDirectoryEntries(directoryFD int) ([]os.DirEntry, error) {
-	readFD, err := unix.Dup(directoryFD)
+// It stops reading a folder with more than limit entries and returns
+// errResultTooLarge. It opens the folder again rather than duplicating
+// directoryFD, because a duplicate shares the position in the folder: a second
+// reading would start at the end of the first and find nothing.
+func readDirectoryEntries(directoryFD int, limit int) ([]os.DirEntry, error) {
+	readFD, err := platformOpenAtNoFollow(directoryFD, ".", unix.O_RDONLY|unix.O_DIRECTORY, 0, true)
 	if err != nil {
 		return nil, err
 	}
-	unix.CloseOnExec(readFD)
 	file := os.NewFile(uintptr(readFD), "result-directory")
 	if file == nil {
 		_ = unix.Close(readFD)
@@ -1351,6 +1368,10 @@ func readDirectoryEntries(directoryFD int) ([]os.DirEntry, error) {
 	for {
 		batch, readErr := file.ReadDir(64)
 		entries = append(entries, batch...)
+		if len(entries) > limit {
+			_ = file.Close()
+			return nil, errResultTooLarge
+		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}

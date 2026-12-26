@@ -1336,7 +1336,7 @@ func TestEndedRunAdviceDocsCarryTheCorrectedRows(t *testing.T) {
 	}
 	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	for _, want := range []string{
-		"| Allocation or logs not ready, or logs gone after the run ended | `409` | `logs_unavailable` |",
+		"| Allocation or logs not ready, logs gone after the run ended, or the stdout record not readable | `409` | `logs_unavailable` |",
 		"| Logs not ready, or logs gone after the run ended | `logs` | `409` | JSON | `logs_unavailable` |",
 		"| Result not ready, not retained yet, or not readable or usable | `result` | `409` | JSON | `result_unavailable` |",
 	} {
