@@ -543,9 +543,20 @@ with "If this keeps happening, check that CALLER_CERT is valid and signed by the
 
 After ES has accepted a submit, each failure report of `scripts/60_execute_loop.sh` starts its
 `next:` line and `summary.json` `next_step` with `ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=<run id> scripts/50_lifecycle.sh.`, or with
-`The run has ended. Do not submit it again. See how it ended with RUN_ID=<run id> scripts/50_lifecycle.sh.` once the run has ended, and puts the category's repair advice after that without a retry instruction.
-`scripts/40_submit.sh` ends after an accepted submit with the run ID and the follow-up sentence on stdout or stderr, and its exit handler refuses a folder in `SUBMIT_RESPONSE` with `submit: could not save the response to ...` like its normal path.
-After its output work folder is made, `scripts/60_execute_loop.sh` writes `summary.json` when SIGINT, SIGTERM or SIGHUP stops it, whether the signal goes to the script alone or to its whole process group.
+`The run has ended. Do not submit it again. See how it ended with RUN_ID=<run id> scripts/50_lifecycle.sh.`
+once the run has ended, and puts the category's repair advice after that without a retry
+instruction or an instruction to publish, to submit, or to change the payload, the script or the
+request.
+`scripts/40_submit.sh` ends after an accepted submit with the run ID and the follow-up sentence on
+stdout or stderr, reads the run ID from the saved answer when a signal stops it before it has read
+it, saves that answer to `SUBMIT_RESPONSE` when set, and its exit handler refuses a folder in
+`SUBMIT_RESPONSE` with `submit: could not save the response to ...` like its normal path.
+After its output work folder is made, `scripts/60_execute_loop.sh` prints the failure report once
+and then writes `summary.json` when SIGINT, SIGTERM or SIGHUP stops it, whether the signal goes to
+the script alone or to its whole process group, or when it fails after a run ID is known; it
+writes `summary.json` to a file beside it and renames it, cuts a long message and says that it
+was cut, and says in one line when the summary cannot be written.
+In the full profile, `scripts/10_health_check.sh` requires `NOMAD_ADDR` before it checks any service.
 
 Staging inspection guidance in this slice:
 
@@ -572,7 +583,12 @@ Companion diagnostics helper for the same matrix:
 - `scripts/70_diagnostics.sh --run-id run-0123456789abcdef`
 - `scripts/71_diagnostics_summary.sh <bundle_dir|bundle.json>`
 
-The collector accepts either the short category aliases above or the surfaced failure labels from the operator-facing scripts. It gathers only the checks, logs, lifecycle output, and staging inspection signals already called out in this matrix. It prints both `bundle_dir=` and `bundle_json=` so the summary helper can render the collected bundle without re-running diagnostics.
+The collector accepts either the short category aliases above or the surfaced failure labels from
+the operator-facing scripts. It gathers only the checks, logs, lifecycle output, and staging
+inspection signals already called out in this matrix. A status or logs request counts as collected
+only for a `200` answer; any other status is recorded as failed, with its body and `.http` file
+kept in the bundle. It prints both `bundle_dir=` and `bundle_json=` so the summary helper can
+render the collected bundle without re-running diagnostics.
 
 The legacy surfaced label `execution failure after successful submit` remains
 an accepted alias for the execution category. The category now covers every

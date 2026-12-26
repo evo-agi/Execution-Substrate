@@ -1598,6 +1598,53 @@ func TestSubmitResponseHelpersJudgeFieldsWithoutTracebacks(t *testing.T) {
 	}
 }
 
+func TestExecuteLoopCutsALongSummaryMessage(t *testing.T) {
+	longMessage := strings.Repeat("x", 200000)
+	server := startAnswerServer(t, func(conn net.Conn, request answerRequest, stop <-chan struct{}) {
+		switch request.Path {
+		case "/v1/executions:prepare":
+			writeAnswer(conn, http.StatusOK, `{"success":true}`)
+		case "/v1/executions:submit":
+			writeAnswer(conn, http.StatusAccepted, submitAnswerGoodBody)
+		case "/v1/executions/run-0123456789abcdef/status":
+			writeAnswer(conn, http.StatusServiceUnavailable, `{"code":"execution_runtime_unavailable","message":"`+longMessage+`"}`)
+		default:
+			writeAnswer(conn, http.StatusNotFound, `{"code":"not_found"}`)
+		}
+	})
+	ws := newAnswerWorkspace(t)
+	args, extra := submitAnswerTargets()[1].setup(t, ws)
+	run := ws.runAnswerScript(t, server, "scripts/60_execute_loop.sh", args, extra)
+	if run.exitCode != 1 || run.signaled {
+		t.Fatalf("60_execute_loop exit code %d signaled %t, want 1:\n%s", run.exitCode, run.signaled, run.output())
+	}
+	requireNoTraceback(t, "60_execute_loop", run)
+	summary := run.readSummary(t)
+	if !strings.HasPrefix(summary.Message, strings.Repeat("x", 1000)) {
+		t.Errorf("summary message does not start with the service message: %.80q", summary.Message)
+	}
+	if len(summary.Message) >= len(longMessage) {
+		t.Errorf("summary message has %d characters, want it cut below %d", len(summary.Message), len(longMessage))
+	}
+	for _, want := range []string{"truncated", "cut"} {
+		if !strings.Contains(summary.Message, want) {
+			t.Errorf("summary message does not say it was %s: %.200q", want, summary.Message)
+		}
+	}
+	if !strings.Contains(run.stderr, "message: "+summary.Message+"\n") {
+		t.Errorf("failure report does not carry the same cut message as summary.json")
+	}
+	entries, err := os.ReadDir(run.workdirs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Errorf("workdir left temporary file %s", entry.Name())
+		}
+	}
+}
+
 // startGatedSubmitAnswerServer answers submit only after release is called,
 // and closes requestSeen when the submit request arrives.
 func startGatedSubmitAnswerServer(t *testing.T, answer func(net.Conn)) (*answerServer, <-chan struct{}, func()) {

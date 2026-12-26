@@ -202,6 +202,9 @@ client_next_step_for_category() {
   local retry_tail="."
   local auth_retry="."
   local policy_retry=""
+  local policy_after_grant="ask them"
+  local policy_grant_owner="manage them"
+  local conflict_advice=""
   local certificate_retry=""
   local certificate_verify_note=""
   local reference
@@ -211,6 +214,18 @@ client_next_step_for_category() {
     retry_tail=" before retrying ${phase}."
     auth_retry=", then retry ${phase}."
     policy_retry=", so retrying ${phase} unchanged is refused again"
+    policy_grant_owner="add or change one"
+    policy_after_grant="ask them, or publish the artifact again without network access under a new intent digest and run that one:"
+    policy_after_grant="${policy_after_grant} under the same intent digest that publish is refused with artifact_fact_conflict,"
+    policy_after_grant="${policy_after_grant} because the registry keeps the first registration, which is the artifact ES just refused."
+    policy_after_grant="${policy_after_grant} For a content denial, change the script or command"
+    conflict_advice=" For artifact_fact_conflict, retrying unchanged is refused again:"
+    conflict_advice="${conflict_advice} the artifact registry keeps the first registration of an artifact digest,"
+    conflict_advice="${conflict_advice} and the digest comes from the payload, the artifact type, the intent digest and the publisher,"
+    conflict_advice="${conflict_advice} so only your own earlier publication of the same artifact holds it."
+    conflict_advice="${conflict_advice} Publish under a new intent digest, or change the payload or the artifact type."
+    conflict_advice="${conflict_advice} Use the artifact already registered only if its signed claims are the ones you need;"
+    conflict_advice="${conflict_advice} if ES refused it, publish under a new intent digest."
     certificate_retry=" Retry ${phase} once the certificate verifies."
   fi
 
@@ -249,11 +264,19 @@ client_next_step_for_category() {
         fi
         printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note}${certificate_retry} ${diagnostics} ${reference}"
       else
-        printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values${retry_tail} For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
+        local input_message="Check request JSON, env vars, readable file paths, and run_id values${retry_tail}"
+        input_message="${input_message}${conflict_advice} ${diagnostics} ${reference}"
+        printf '%s\n' "${input_message}"
       fi
       ;;
     "$(client_subshell_prepare; client_category_policy)")
-      printf '%s\n' "ES admission policy does not permit this run as requested${policy_retry}. For network_access_not_granted, no workload grant in ES configuration (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane: a grant must name exactly the artifact's publisher, your ES caller, the signer key ID, the artifact type and the runtime profile, and grant an egress lane. Only the operator can add or change one, so ask them, or publish the artifact again without network access under a new intent digest and run that one: under the same intent digest that publish is refused with artifact_fact_conflict, because the registry keeps the first registration, which is the artifact ES just refused. For a content denial, change the script or command. ${diagnostics} ${reference}"
+      local policy_message="ES admission policy does not permit this run as requested${policy_retry}."
+      policy_message="${policy_message} For network_access_not_granted, no workload grant in ES configuration"
+      policy_message="${policy_message} (admission_policy.workload_grants) matches this run, or the one that matches grants no egress lane:"
+      policy_message="${policy_message} a grant must name exactly the artifact's publisher, your ES caller, the signer key ID,"
+      policy_message="${policy_message} the artifact type and the runtime profile, and grant an egress lane."
+      policy_message="${policy_message} Only the operator can ${policy_grant_owner}, so ${policy_after_grant}. ${diagnostics} ${reference}"
+      printf '%s\n' "${policy_message}"
       ;;
     *)
       if [[ "${include_retry}" == "true" ]]; then

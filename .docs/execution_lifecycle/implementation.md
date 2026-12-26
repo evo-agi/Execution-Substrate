@@ -1183,7 +1183,12 @@ Operator helper ownership in the current slice:
 - For enabled runtime-profile images, the same readiness verifier also checks the supported-local Nomad Docker image-cleanup guardrail before claiming submit-ready.
 - When it has ES's configuration (`ES_CONFIG`), the same readiness verifier prints, in its "workload grants" section, `workload_egress_unrestricted=true` with the number of workload grant rules that give the egress lane `unrestricted`, or `workload_egress_unrestricted=false`. This reports the temporary compatibility edge of contracts section 5B; it does not change `submit-ready`.
 - `scripts/20_publish.sh`, `scripts/30_prepare.sh`, `scripts/40_submit.sh`, `scripts/50_lifecycle.sh`, and `scripts/60_execute_loop.sh` are operator-facing workflow helpers over the current public AGS and ES APIs; they classify failures into bounded operator categories instead of changing those APIs.
-- `scripts/70_diagnostics.sh` is the bounded diagnostics collector for that same operator slice; category bundles gather only the logs/checks already named by the troubleshooting matrix, and `run_id` bundles use the public ES lifecycle endpoints plus local staging inspection when relevant.
+- `scripts/70_diagnostics.sh` is the bounded diagnostics collector for that same operator
+  slice; category bundles gather only the logs/checks already named by the troubleshooting
+  matrix, and `run_id` bundles use the public ES lifecycle endpoints plus local staging
+  inspection when relevant. A `run_id` bundle records its status and logs requests as
+  `collected` only for a `200` answer and as `failed` for any other status, keeping the body
+  and the `.http` file in the bundle.
 - two of these helpers keep their output in a folder that each run makes new, with mode `0700`: `scripts/60_execute_loop.sh` makes `execution-loop-*` in `$TMPDIR` (or `/tmp`), and `scripts/70_diagnostics.sh` makes `client-diagnostics-*` in `$TMPDIR` (or `/tmp`). With `WORKDIR_BASE`, and with `--output-dir` or `DIAGNOSTICS_OUTPUT_DIR`, they make it in the folder named there, which they make with mode `0700` when it is missing. They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes its proof folder, and in it the `WORKDIR_BASE` that its `env.sh` names, so that only their owner can write them; a folder above the proof folder keeps its mode. They print the new folder's real path as `workdir=` and `bundle_dir=`.
 - `scripts/71_diagnostics_summary.sh` is the tiny bundle consumer for that same slice; it reads `bundle.json` from `scripts/70_diagnostics.sh` and prints a compact summary of the collected signals.
 - `scripts/internal/*.sh` are sourced-only implementation helpers for those top-level commands; they are not separate operator-facing entrypoints in the current slice.
@@ -1199,12 +1204,19 @@ Operator helper ownership in the current slice:
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
 - `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`,
   which means that only the script's own output could not be written; it is no category of a service.
+  The loop writes `summary.json` to a file beside it and renames it, cuts a long message and says
+  that it was cut, prints the failure report before writing the summary in its exit handler, and
+  says in one line when the summary cannot be written.
 - after ES accepts a submit, each failure report of `scripts/60_execute_loop.sh` starts its
   stderr `next:` line and `summary.json` `next_step` with the accepted-run follow-up sentence,
   or the ended-run sentence once the run has ended, and puts the category's repair advice
-  after it without a retry instruction; `scripts/40_submit.sh` ends an accepted submit with
-  the run ID and the follow-up sentence on stdout or stderr, and refuses a `SUBMIT_RESPONSE`
-  folder with the same `submit: could not save the response to ...` message as its normal path
+  after it without a retry instruction or an instruction to publish, to submit, or to change
+  the payload, the script or the request; the exit handler prints that report for every failed
+  loop with a run ID unless a whole report was already printed; `scripts/40_submit.sh` ends an
+  accepted submit with the run ID and the follow-up sentence on stdout or stderr, reads the run
+  ID from the saved answer when a signal stops it before it has read the answer, saves that
+  answer to `SUBMIT_RESPONSE` when set, and refuses a `SUBMIT_RESPONSE` folder with the same
+  `submit: could not save the response to ...` message as its normal path
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.
 

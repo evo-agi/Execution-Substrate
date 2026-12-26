@@ -34,13 +34,7 @@ const (
 	acceptedRunAdviceSubstrate = "Re-run scripts/01_bringup.sh check, then verify Docker, " +
 		"required runtime-profile images, Nomad leader/client readiness, and ES submit config."
 	acceptedRunAdviceReadiness = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state."
-	acceptedRunAdviceInput     = "Check request JSON, env vars, readable file paths, and run_id values. " +
-		"For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, " +
-		"and the digest comes from the payload, the artifact type, the intent digest and the publisher, " +
-		"so only your own earlier publication of the same artifact holds it. " +
-		"Publish under a new intent digest, or change the payload or the artifact type. " +
-		"Use the artifact already registered only if its signed claims are the ones you need; " +
-		"if ES refused it, publish under a new intent digest."
+	acceptedRunAdviceInput     = "Check request JSON, env vars, readable file paths, and run_id values."
 )
 
 func endedRunOutcomeNextStep(runID string) string {
@@ -49,6 +43,74 @@ func endedRunOutcomeNextStep(runID string) string {
 
 func acceptedRunOutcomeNextStep(runID string) string {
 	return "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
+}
+
+// An accepted run goes on, so no category's advice for it may tell the
+// reader to publish, to submit, or to change the payload, the script or the
+// request. The advice for a run that was not accepted keeps its text.
+func TestAcceptedRunCategoryAdviceDoesNotAskForAnotherRequest(t *testing.T) {
+	for _, category := range []string{
+		authCategory,
+		trustCategory,
+		runtimeConfigCategory,
+		readinessCategory,
+		substrateCategory,
+		endedRunExecutionFailureCategory,
+		inputCategory,
+		policyRefusalCategory,
+	} {
+		category := category
+		causes := []string{""}
+		if category == readinessCategory {
+			causes = []string{"", "logs_unavailable", "result_unavailable"}
+		}
+		if category == inputCategory {
+			causes = []string{"", "curl_certificate_verify", "curl_certificate_verify_60"}
+		}
+		for _, cause := range causes {
+			cause := cause
+			name := category
+			if cause != "" {
+				name = category + "/" + cause
+			}
+			t.Run(name, func(t *testing.T) {
+				advice, err := runClientFailuresFunction(
+					t,
+					"client_next_step_for_category",
+					category,
+					"execution",
+					cause,
+					"false",
+				)
+				if err != nil {
+					t.Fatalf("next step: %v %s", err, advice)
+				}
+				lower := strings.ToLower(advice)
+				for _, wrong := range []string{
+					"publish under",
+					"publish the artifact",
+					"publish again",
+					"publish a ",
+					"submit again",
+					"retry submit",
+					"resubmit",
+					"before retrying",
+					"change the payload",
+					"change the script",
+					"change the request",
+					"change the artifact",
+					"change the command",
+				} {
+					if strings.Contains(lower, wrong) {
+						t.Errorf("advice for accepted run tells reader %q: %s", wrong, advice)
+					}
+				}
+				if !strings.Contains(advice, "scripts/70_diagnostics.sh ") {
+					t.Errorf("advice lacks diagnostics command: %s", advice)
+				}
+			})
+		}
+	}
 }
 
 func outcomeNextStep(runID string, ended bool, advice string, categoryKey string) string {
