@@ -33,12 +33,12 @@ func validWorkloadGrantsConfig() *WorkloadGrantsConfig {
 				EgressLane:         WorkloadEgressLaneUnrestricted,
 			},
 			{
-				ID:                 "cp-codex",
-				PublisherPrincipal: "spiffe://execution.internal/service/control-plane",
-				CallerPrincipal:    "spiffe://execution.internal/service/control-plane",
+				ID:                 "alice-default",
+				PublisherPrincipal: "spiffe://execution.internal/user/alice",
+				CallerPrincipal:    "spiffe://execution.internal/user/alice",
 				SignerKeyID:        "test-key",
 				ArtifactType:       "static-script",
-				RuntimeProfile:     WorkloadGrantRuntimeProfileControlPlaneNormalShell,
+				RuntimeProfile:     WorkloadGrantRuntimeProfileDefault,
 				EgressLane:         WorkloadEgressLaneUnrestricted,
 			},
 		},
@@ -47,7 +47,7 @@ func validWorkloadGrantsConfig() *WorkloadGrantsConfig {
 
 func configWithWorkloadGrants(grants *WorkloadGrantsConfig) Config {
 	cfg := validTestConfig()
-	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{"operator/local", "service/control-plane"}
+	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{"operator/local", "user/alice"}
 	cfg.AdmissionPolicy = &AdmissionPolicyConfig{WorkloadGrants: grants}
 	return cfg
 }
@@ -168,7 +168,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/claude"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
 		"caller above an allowed prefix": {func(g *WorkloadGrantsConfig) {
-			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/service/control"
+			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/al"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
 		"missing signer":     {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "" }, "signer_key_id is required"},
 		"padded signer":      {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "test-key " }, "signer_key_id must not contain leading or trailing whitespace"},
@@ -181,6 +181,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 			g.Rules[0].ArtifactType = strings.Repeat("a", maxWorkloadGrantMatchValueBytes+1)
 		}, "artifact_type must not exceed"},
 		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, "runtime_profile must be"},
+		"retired profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "control-plane-normal-shell/v1" }, "runtime_profile must be"},
 		"profile case":        {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "Static-Script/Default" }, "runtime_profile must be"},
 		"empty profile":       {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "" }, "runtime_profile must be"},
 		"invalid rule lane":   {func(g *WorkloadGrantsConfig) { g.Rules[0].EgressLane = "Unrestricted" }, "rules[0].egress_lane must be 1 to 63 characters"},

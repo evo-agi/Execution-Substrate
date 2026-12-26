@@ -19,7 +19,7 @@ func TestAGSNewServerCopiesAllowedPrefixes(t *testing.T) {
 	prefixes := []string{"operator/local"}
 	publisher := &recordingPublisher{}
 	server := api.NewServer(publisher, testBootstrapIssuer, prefixes, func() bool { return true })
-	prefixes[0] = "service/control-plane"
+	prefixes[0] = "service/release-bot"
 	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID("operator/local")))
 	response := callerauthtest.Serve(t, server.Handler(), http.MethodPost, "/v1/artifacts:publish", "{}", state)
 	if response.Code != http.StatusOK || publisher.count() != 1 {

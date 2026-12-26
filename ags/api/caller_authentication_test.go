@@ -54,13 +54,13 @@ func TestAGSPublishAppliesTheSharedCallerAuthenticationRule(t *testing.T) {
 // caller's path and its full canonical SPIFFE ID.
 func TestAGSPublishPassesTheAuthenticatedCallerToThePublishService(t *testing.T) {
 	publisher := &recordingPublisher{}
-	server := api.NewServer(publisher, testBootstrapIssuer, []string{"service/control-plane"}, func() bool { return true })
-	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, "spiffe://execution.internal/service/control-plane/provider"))
+	server := api.NewServer(publisher, testBootstrapIssuer, []string{"service/release-bot"}, func() bool { return true })
+	state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, "spiffe://execution.internal/service/release-bot/provider"))
 	response := callerauthtest.Serve(t, server.Handler(), http.MethodPost, "/v1/artifacts:publish", "{}", state)
 	if response.Code != http.StatusOK || publisher.count() != 1 {
 		t.Fatalf("publish: %d %q, %d calls", response.Code, response.Body.String(), publisher.count())
 	}
-	want := publish.CallerIdentity{Path: "service/control-plane/provider", SPIFFEID: "spiffe://execution.internal/service/control-plane/provider"}
+	want := publish.CallerIdentity{Path: "service/release-bot/provider", SPIFFEID: "spiffe://execution.internal/service/release-bot/provider"}
 	if got := publisher.callers[0]; got != want {
 		t.Fatalf("caller %+v, want %+v", got, want)
 	}
@@ -102,14 +102,14 @@ func TestAGSAllowlistPrefixThatFailsTheSharedRuleMatchesNothing(t *testing.T) {
 // one is allowed, by the shared rule's match (audit 11, mutant E16).
 func TestAGSPublishAllowsACallerThatMatchesALaterPrefix(t *testing.T) {
 	publisher := &recordingPublisher{}
-	server := api.NewServer(publisher, testBootstrapIssuer, []string{"operator/local", "service/control-plane"}, func() bool { return true })
+	server := api.NewServer(publisher, testBootstrapIssuer, []string{"operator/local", "service/release-bot"}, func() bool { return true })
 	for _, tc := range []struct {
 		path string
 		code int
 	}{
-		{path: "service/control-plane", code: http.StatusOK},
-		{path: "service/control-plane/provider", code: http.StatusOK},
-		{path: "service/control-plane-evil", code: http.StatusForbidden},
+		{path: "service/release-bot", code: http.StatusOK},
+		{path: "service/release-bot/provider", code: http.StatusOK},
+		{path: "service/release-bot-evil", code: http.StatusForbidden},
 	} {
 		state := callerauthtest.State(callerauthtest.Certificate(t, callerauthtest.RuntimeIssuer, callerauthtest.SPIFFEID(tc.path)))
 		response := callerauthtest.Serve(t, server.Handler(), http.MethodPost, "/v1/artifacts:publish", "{}", state)

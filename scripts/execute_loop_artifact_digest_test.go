@@ -160,6 +160,12 @@ elif path.endswith("/logs"):
         answer = os.environ.get("STUB_LOGS_BODY", "")
     else:
         status, answer = 200, "STUB-WORKLOAD-LOG\n"
+elif path.endswith("/result") and os.environ.get("STUB_RESULT_ANSWERS"):
+    # One [status, body] per request; the last one repeats.
+    answers = json.loads(os.environ["STUB_RESULT_ANSWERS"])
+    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
+        result_requests = sum(1 for line in log if json.loads(line)["path"] == path)
+    status, answer = answers[min(result_requests, len(answers)) - 1]
 elif path.endswith("/result"):
     status, answer = 200, "STUB-RESULT\n"
 elif path.endswith(":cancel") and method == "POST":
@@ -394,6 +400,9 @@ type executeLoopSummary struct {
 	BuildLogDigest       string `json:"build_log_digest"`
 	RunID                string `json:"run_id"`
 	LogsAvailable        bool   `json:"logs_available"`
+	ResultPath           string `json:"result_path"`
+	ResultAvailable      bool   `json:"result_available"`
+	ResultBytes          int    `json:"result_bytes"`
 }
 
 func readExecuteLoopSummary(t *testing.T, run clientScriptRun) executeLoopSummary {

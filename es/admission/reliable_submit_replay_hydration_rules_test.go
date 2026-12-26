@@ -664,9 +664,8 @@ func TestReplayHydrationScopedPayloadRules(t *testing.T) {
 }
 func replayRulePlanAuthority(overrides map[int][]byte) []byte {
 	values := [][]byte{
-		[]byte("profile"), replayRuleBool(false), []byte("cli"), []byte("source"),
-		[]byte("secret-path"), []byte("secret-field"), []byte("vault_identity_jwt"), []byte("address"),
-		[]byte("auth-mount"), []byte("auth-role"), []byte("audience"), []byte("zone-digest"),
+		[]byte("profile"), []byte("vault_identity_jwt"), []byte("address"), []byte("auth-mount"),
+		[]byte("auth-role"), []byte("audience"), []byte("zone-digest"),
 		replayRuleBool(false), replayRuleBool(false),
 	}
 	for id, value := range overrides {
@@ -1071,8 +1070,8 @@ func TestReplayFormatEncoderPlanFieldLimits(t *testing.T) {
 			})},
 		{"authority profile name max (direct encoder.plan)", "plan.authority.runtimeProfileName", 4096,
 			planLimit(func(p *resolvedExecutionPlan, n uint64) { p.authority.runtimeProfileName = rep("p", int(n)) })},
-		{"authority cli path max (direct encoder.plan)", "plan.authority.codexCredential.cliPath", 4096,
-			planLimit(func(p *resolvedExecutionPlan, n uint64) { p.authority.codexCredential.cliPath = rep("p", int(n)) })},
+		{"authority vault address max (direct encoder.plan)", "plan.authority.workloadVault.address", 4096,
+			planLimit(func(p *resolvedExecutionPlan, n uint64) { p.authority.workloadVault.address = rep("a", int(n)) })},
 		{"job security options count max (direct encoder.plan)", "plan.jobEnvelope.securityOptions", 32,
 			planLimit(func(p *resolvedExecutionPlan, n uint64) {
 				p.jobEnvelope.securityOptions = make([]string, int(n))
@@ -1430,9 +1429,9 @@ func TestReplayHydrationPlanFieldLimits(t *testing.T) {
 			func(n uint64) []byte {
 				return replace(11, replayRulePlanAuthority(map[int][]byte{1: []byte(rep("p", int(n)))}))
 			}},
-		{"authority cli path max (direct reader.plan)", "plan.authority.codexCredential.cliPath", 4096,
+		{"authority vault address max (direct reader.plan)", "plan.authority.workloadVault.address", 4096,
 			func(n uint64) []byte {
-				return replace(11, replayRulePlanAuthority(map[int][]byte{3: []byte(rep("p", int(n)))}))
+				return replace(11, replayRulePlanAuthority(map[int][]byte{3: []byte(rep("a", int(n)))}))
 			}},
 		{"plan support digest max (direct reader.plan)", "plan.runtimeSupportDigest", 256,
 			func(n uint64) []byte { return replace(12, []byte(rep("d", int(n)))) }},

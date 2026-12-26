@@ -22,7 +22,7 @@ var revocationScopeSentences = []string{
 	"Step 8 stops a publisher from doing that.",
 	"No route or tool lists what a publisher has published, so step 2 can revoke only the copies whose artifact digests you know: those in the publisher's publish responses, and those that step 5's listing prints for runs already sent to Nomad, with each run's submitter.",
 	"If a copy you cannot find must not run, revoking the AGS signer is today's only complete stop: it stops every artifact at once.",
-	"- To stop a publisher in step 8: its SPIFFE path, such as `service/control-plane`.",
+	"- To stop a publisher in step 8: its SPIFFE path, such as `user/alice`.",
 	"Each command below prints only the revocation lists, the allowed signers, a key ID, the problems it finds in those lists, a run's status, run ID and artifact digest, or AGS's publish allowlist.",
 	"### 8. Stop a publisher",
 	"A revoked artifact's publisher can publish the same bytes again as a new artifact (\"What is it?\").",
@@ -69,7 +69,7 @@ var revocationScopeSentences = []string{
 // ags/config/revocation_runbook_step8_test.go.
 var revocationStep8Lines = []string{
 	"(umask 077 && exec flock -n -o /run/execution-substrate-remote-alpha-user-identity.lock bash)",
-	"CALLER='<caller path, such as service/control-plane>'",
+	"CALLER='<caller path, such as user/alice>'",
 	`python3 -I - /etc/execution-substrate/ags.json "$CALLER" <<'PY'`,
 	"systemctl restart ags.service",
 	"sleep 5",

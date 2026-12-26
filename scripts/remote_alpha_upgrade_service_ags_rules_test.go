@@ -666,7 +666,7 @@ func TestAGSUpgradeApplyChecksBeforeWriting(t *testing.T) {
 		t.Parallel()
 		h := newAGSRuleHost(t)
 		doc := agsConfigDoc(t, h.read(agsUpgradeConfig))
-		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/control-plane"}}
+		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/release-bot"}}
 		compact, err := json.Marshal(doc)
 		if err != nil {
 			t.Fatal(err)

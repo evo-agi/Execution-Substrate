@@ -36,14 +36,6 @@ VAULT_JWT_AUDIENCE="${SUPPORTED_LOCAL_VAULT_JWT_AUDIENCE:-vault}"
 VAULT_SECRET_PATH="${SUPPORTED_LOCAL_VAULT_SECRET_PATH:-proof-secrets/data/runtime-identity-vault-login}"
 VAULT_ROOT_TOKEN="${SUPPORTED_LOCAL_VAULT_ROOT_TOKEN:-${SUPPORTED_LOCAL_VAULT_TOKEN:-}}"
 VAULT_SECRET_VALUE="${SUPPORTED_LOCAL_VAULT_SECRET_VALUE:-}"
-CODEX_RUNTIME_PROFILE_IMAGE="${SUPPORTED_LOCAL_CODEX_RUNTIME_PROFILE_IMAGE:-execution-substrate/control-plane-normal-shell:supported-local}"
-CODEX_CLI_PATH="${SUPPORTED_LOCAL_CODEX_CLI_PATH:-/usr/local/bin/codex}"
-CODEX_REALIZATION="${SUPPORTED_LOCAL_CODEX_REALIZATION:-proof}"
-CODEX_CREDENTIAL_SECRET_PATH="${SUPPORTED_LOCAL_CODEX_CREDENTIAL_SECRET_PATH:-proof-secrets/data/codex-runtime-profile}"
-CODEX_CREDENTIAL_SECRET_FIELD="${SUPPORTED_LOCAL_CODEX_CREDENTIAL_SECRET_FIELD:-api_key}"
-CODEX_CREDENTIAL_VALUE="${SUPPORTED_LOCAL_CODEX_CREDENTIAL_VALUE:-}"
-BUILD_CODEX_RUNTIME_PROFILE_IMAGE="${SUPPORTED_LOCAL_BUILD_CODEX_RUNTIME_PROFILE_IMAGE:-1}"
-ALLOW_CONTROL_PLANE_CALLER="${SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE:-0}"
 RETAINED_RESULT_AUTH_STORE_ID="${SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID:-}"
 RETAINED_RESULT_AUTH_KEY_ID="${SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID:-}"
 RETAINED_RESULT_AUTH_KEY_FILE="${SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE:-}"
@@ -96,15 +88,11 @@ What it writes under /tmp/execution-substrate-supported-local-proof by default:
   - managed-secrets.conf for generated proof bootstrap material
   - operator env.sh for scripts/01_bringup.sh and scripts/60_execute_loop.sh
   - a proof-scoped real SPIRE Workload API Unix socket
-  - a proof-scoped real Vault dev/test target for credential-flow and Codex proof material
+  - a proof-scoped real Vault dev/test target for credential-flow proof material
 
 ES's state folder, with its installation database, is not in the proof
 folder: setup makes it as root at
 /run/execution-substrate/supported-local/<proof-id>/es-state.
-
-This helper is the guest-side setup layer for the supported-local proof path.
-On the current Apple Silicon Mac, the canonical proof record lives on the host
-under .out/es-proof-<id>; any guest /tmp workspace is internal Lima scratch.
 
 The SPIRE release file, downloaded or prebuilt, is unpacked only if its
 SHA-256 is the one that scripts/internal/spire_release.sha256 pins for it.
@@ -128,14 +116,6 @@ Optional environment variables:
   SUPPORTED_LOCAL_VAULT_JWT_AUDIENCE=vault
   SUPPORTED_LOCAL_VAULT_SECRET_PATH=proof-secrets/data/runtime-identity-vault-login
   SUPPORTED_LOCAL_VAULT_ROOT_TOKEN=<proof-root-token>
-  SUPPORTED_LOCAL_CODEX_RUNTIME_PROFILE_IMAGE=execution-substrate/control-plane-normal-shell:supported-local
-  SUPPORTED_LOCAL_CODEX_CLI_PATH=/usr/local/bin/codex
-  SUPPORTED_LOCAL_CODEX_REALIZATION=proof
-  SUPPORTED_LOCAL_CODEX_CREDENTIAL_SECRET_PATH=proof-secrets/data/codex-runtime-profile
-  SUPPORTED_LOCAL_CODEX_CREDENTIAL_SECRET_FIELD=api_key
-  SUPPORTED_LOCAL_CODEX_CREDENTIAL_VALUE=<proof-material>
-  SUPPORTED_LOCAL_BUILD_CODEX_RUNTIME_PROFILE_IMAGE=1
-  SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE=1
   SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID=<stable non-secret identifier>
   SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID=<stable non-secret identifier>
   SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE=/external/private/keys/key
@@ -523,19 +503,6 @@ prepare_runtime_support_binary() {
     return 0
   fi
   build_runtime_support_binary
-}
-
-build_codex_runtime_profile_image() {
-  if [[ "${BUILD_CODEX_RUNTIME_PROFILE_IMAGE}" == "0" ]]; then
-    echo "==> skipping Control Plane normal-shell runtime profile image build"
-    return 0
-  fi
-
-  echo "==> building Control Plane normal-shell runtime profile image ${CODEX_RUNTIME_PROFILE_IMAGE}"
-  CONTROL_PLANE_NORMAL_SHELL_IMAGE="${CODEX_RUNTIME_PROFILE_IMAGE}" \
-  CONTROL_PLANE_NORMAL_SHELL_CODEX_CLI_PATH="${CODEX_CLI_PATH}" \
-  CONTROL_PLANE_NORMAL_SHELL_CODEX_REALIZATION="${CODEX_REALIZATION}" \
-    bash "${REPO_ROOT}/scripts/build_control_plane_normal_shell_image.sh" > "${PROOF_DIR}/control-plane-normal-shell-image.txt"
 }
 
 install_prebuilt_file() {
@@ -1009,12 +976,6 @@ write_managed_secrets_file() {
   local vault_secret_value=$7
   local vault_secret_mount=$8
   local vault_secret_logical_path=$9
-  local codex_runtime_profile_image=${10}
-  local codex_cli_path=${11}
-  local codex_realization=${12}
-  local codex_credential_secret_path=${13}
-  local codex_credential_secret_field=${14}
-  local codex_credential_value=${15}
 
   create_private_file "${path}"
   cat > "${path}" <<EOF
@@ -1035,12 +996,6 @@ PROOF_VAULT_SECRET_MOUNT="${vault_secret_mount}"
 PROOF_VAULT_SECRET_LOGICAL_PATH="${vault_secret_logical_path}"
 PROOF_VAULT_SECRET_VALUE="${vault_secret_value}"
 PROOF_VAULT_ROOT_TOKEN="${vault_root_token}"
-PROOF_CODEX_RUNTIME_PROFILE_IMAGE="${codex_runtime_profile_image}"
-PROOF_CODEX_CLI_PATH="${codex_cli_path}"
-PROOF_CODEX_REALIZATION="${codex_realization}"
-PROOF_CODEX_CREDENTIAL_SECRET_PATH="${codex_credential_secret_path}"
-PROOF_CODEX_CREDENTIAL_SECRET_FIELD="${codex_credential_secret_field}"
-PROOF_CODEX_CREDENTIAL_VALUE="${codex_credential_value}"
 PROOF_VAULT_CA_CERT_FILE="${PROOF_DIR}/tls/vault-dev/vault-ca.pem"
 PROOF_VAULT_SERVER_CERT_FILE="${PROOF_DIR}/tls/vault-dev/vault-cert.pem"
 PROOF_VAULT_SERVER_KEY_FILE="${PROOF_DIR}/tls/vault-dev/vault-key.pem"
@@ -1213,30 +1168,20 @@ configure_vault_dev_target() {
   local vault_local_address=$2
   local vault_root_token=$3
   local vault_secret_value=$4
-  local codex_secret_path=$5
-  local codex_secret_field=$6
-  local codex_secret_value=$7
   local policy_path="${proof_dir}/vault/runtime-identity-proof.hcl"
   local vault_secret_logical_path
-  local codex_secret_logical_path
 
   vault_secret_logical_path="$(normalize_kv_v2_logical_path "${VAULT_SECRET_PATH}")"
-  codex_secret_logical_path="$(normalize_kv_v2_logical_path "${codex_secret_path}")"
   mkdir -p "$(dirname "${policy_path}")"
   cat > "${policy_path}" <<EOF
 path "${VAULT_SECRET_PATH#/}" {
   capabilities = ["read"]
 }
-
-path "${codex_secret_path#/}" {
-  capabilities = ["read"]
-}
 EOF
 
-  echo "==> configuring proof-scoped Vault JWT auth, KV v2 mounts, and secrets"
+  echo "==> configuring proof-scoped Vault JWT auth, the KV v2 mount, and the secret"
   ensure_vault_auth_mount "${proof_dir}" "${vault_local_address}" "${vault_root_token}" "${VAULT_AUTH_MOUNT}" jwt
   ensure_vault_kv_v2_mount "${proof_dir}" "${vault_local_address}" "${vault_root_token}" "${VAULT_SECRET_PATH}"
-  ensure_vault_kv_v2_mount "${proof_dir}" "${vault_local_address}" "${vault_root_token}" "${codex_secret_path}"
 
   vault_with_proof_env "${proof_dir}" "${vault_local_address}" "${vault_root_token}" policy write runtime-identity-proof "${policy_path}" >/dev/null
 
@@ -1252,7 +1197,6 @@ EOF
     token_policies=runtime-identity-proof >/dev/null
 
   vault_with_proof_env "${proof_dir}" "${vault_local_address}" "${vault_root_token}" kv put "${vault_secret_logical_path}" message="${vault_secret_value}" >/dev/null
-  vault_with_proof_env "${proof_dir}" "${vault_local_address}" "${vault_root_token}" kv put "${codex_secret_logical_path}" "${codex_secret_field}=${codex_secret_value}" >/dev/null
 }
 
 # Each install signs with its own keys (.docs/system_overview/configuration.md,
@@ -1282,10 +1226,6 @@ write_runtime_blob_and_configs() {
   local vault_auth_mount=$3
   local vault_auth_role=$4
   local vault_jwt_audience=$5
-  local codex_runtime_profile_image=$6
-  local codex_cli_path=$7
-  local codex_credential_secret_path=$8
-  local codex_credential_secret_field=$9
   local tls_dir="${proof_dir}/tls"
   local ars_storage="${proof_dir}/ars-storage"
   local index_path="${proof_dir}/artifact-index.json"
@@ -1310,10 +1250,6 @@ write_runtime_blob_and_configs() {
     "${vault_auth_mount}" \
     "${vault_auth_role}" \
     "${vault_jwt_audience}" \
-    "${codex_runtime_profile_image}" \
-    "${codex_cli_path}" \
-    "${codex_credential_secret_path}" \
-    "${codex_credential_secret_field}" \
     "${ARS_PORT}" \
     "${EGS_PORT}" \
     "${AGS_PORT}" \
@@ -1352,27 +1288,23 @@ vault_address = sys.argv[10]
 vault_auth_mount = sys.argv[11]
 vault_auth_role = sys.argv[12]
 vault_jwt_audience = sys.argv[13]
-codex_runtime_profile_image = sys.argv[14]
-codex_cli_path = sys.argv[15]
-codex_credential_secret_path = sys.argv[16]
-codex_credential_secret_field = sys.argv[17]
-ars_port = int(sys.argv[18])
-egs_port = int(sys.argv[19])
-ags_port = int(sys.argv[20])
-es_port = int(sys.argv[21])
-ars_host = sys.argv[22]
-egs_host = sys.argv[23]
-ags_host = sys.argv[24]
-es_host = sys.argv[25]
-result_auth_store_id = sys.argv[26]
-result_auth_key_id = sys.argv[27]
-result_auth_key_file = sys.argv[28]
-nomad_token_file = sys.argv[29]
-nomad_base_url = sys.argv[30]
-nomad_server_name = sys.argv[31]
-nomad_root_ca_file = sys.argv[32]
-nomad_server_spki_sha256 = sys.argv[33]
-es_state_dir = sys.argv[34]
+ars_port = int(sys.argv[14])
+egs_port = int(sys.argv[15])
+ags_port = int(sys.argv[16])
+es_port = int(sys.argv[17])
+ars_host = sys.argv[18]
+egs_host = sys.argv[19]
+ags_host = sys.argv[20]
+es_host = sys.argv[21]
+result_auth_store_id = sys.argv[22]
+result_auth_key_id = sys.argv[23]
+result_auth_key_file = sys.argv[24]
+nomad_token_file = sys.argv[25]
+nomad_base_url = sys.argv[26]
+nomad_server_name = sys.argv[27]
+nomad_root_ca_file = sys.argv[28]
+nomad_server_spki_sha256 = sys.argv[29]
+es_state_dir = sys.argv[30]
 # The pin comes from the running Nomad (observe_supported_local_nomad_server_key
 # in the preflight); es.json is never written without it.
 if len(nomad_server_spki_sha256) != 64 or any(c not in "0123456789abcdef" for c in nomad_server_spki_sha256):
@@ -1419,10 +1351,8 @@ egs_signer = read_signer("egs")
 def verifier(signer):
     return {"algorithm": signer["algorithm"], "key_id": signer["key_id"], "public_key_hex": signer["public_key_hex"]}
 
-allow_control_plane = os.environ.get("SUPPORTED_LOCAL_ALLOW_CONTROL_PLANE", "0").strip().lower() in {"1", "true", "yes"}
-operator_and_maybe_control_plane = ["operator/local"]
-if allow_control_plane:
-    operator_and_maybe_control_plane.append("service/control-plane")
+# The callers that AGS and ES allow.
+allowed_callers = ["operator/local"]
 
 blob = {
     "vault_config": {
@@ -1483,7 +1413,7 @@ ags_cfg = {
         "client_ca_file": str(tls_dir / "runtime-ca.pem"),
     },
     "security": {"bootstrap_issuer_common_name": "Bootstrap Root CA Example"},
-    "authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},
+    "authorization": {"allowed_spiffe_path_prefixes": allowed_callers},
     "dependencies": {
         "artifact_registry": {
             "base_url": f"https://127.0.0.1:{ars_port}",
@@ -1499,25 +1429,24 @@ ags_cfg = {
 # Today's workload grants (.docs/execution_lifecycle/contracts.md, section
 # 5B): for each <prefix> in ES's allowlist, the publisher
 # spiffe://execution.internal/<prefix> may run its own static-script runs
-# that request the network, called by that same principal, on both runtime
-# profiles, through the only lane before egress lanes land. ES admits a run
-# that requests the network only with a grant naming its publisher and its
-# caller, and no setting turns grants off.
+# that request the network, called by that same principal, through the only
+# lane before egress lanes land. ES admits a run that requests the network
+# only with a grant naming its publisher and its caller, and no setting turns
+# grants off.
 provenance_key_id = ags_signer["key_id"]
 workload_grants = {
     "egress_lanes": [{"name": "unrestricted", "reaches_workload_vault": True}],
     "rules": [
         {
-            "id": f"{prefix.replace('/', '-')}-{profile_id}",
+            "id": f"{prefix.replace('/', '-')}-default",
             "publisher_principal": f"spiffe://execution.internal/{prefix}",
             "caller_principal": f"spiffe://execution.internal/{prefix}",
             "signer_key_id": provenance_key_id,
             "artifact_type": "static-script",
-            "runtime_profile": profile,
+            "runtime_profile": "static-script/default",
             "egress_lane": "unrestricted",
         }
-        for prefix in operator_and_maybe_control_plane
-        for profile_id, profile in (("default", "static-script/default"), ("normal-shell", "control-plane-normal-shell/v1"))
+        for prefix in allowed_callers
     ],
 }
 es_cfg = {
@@ -1528,7 +1457,7 @@ es_cfg = {
         "client_ca_file": str(tls_dir / "runtime-ca.pem"),
     },
     "security": {"bootstrap_issuer_common_name": "Bootstrap Root CA Example"},
-    "authorization": {"allowed_spiffe_path_prefixes": operator_and_maybe_control_plane},
+    "authorization": {"allowed_spiffe_path_prefixes": allowed_callers},
     "dependencies": {
         "artifact_registry": {
             "base_url": f"https://127.0.0.1:{ars_port}",
@@ -1579,15 +1508,6 @@ es_cfg = {
         "base_image": "python:3.13-alpine",
         "runtime_support_binary": runtime_support_binary,
         "spire_workload_api_socket_path": str(socket_path),
-        "runtime_profiles": {
-            "control_plane_normal_shell": {
-                "enabled": True,
-                "image": codex_runtime_profile_image,
-                "codex_cli_path": codex_cli_path,
-                "credential_vault_secret_path": codex_credential_secret_path,
-                "credential_vault_secret_field": codex_credential_secret_field,
-            }
-        },
     },
 }
 
@@ -1622,8 +1542,8 @@ PY
 # 0755, and then the folder itself new, 0700 from the start; it follows no
 # link and re-owns nothing that is already there. A folder left by an
 # earlier proof with the same id stops setup: es state init would refuse it,
-# and its floor is not this proof's. The proof wrapper's cleanup removes
-# <ES_STATE_PARENT>/<proof-id> with the proof folder.
+# and its floor is not this proof's. Whoever removes the proof folder removes
+# <ES_STATE_PARENT>/<proof-id> too, as root.
 create_supported_local_es_state() {
   local proof_dir=$1
   local state_dir=$2
@@ -1695,13 +1615,6 @@ export ARS_READ_CERT="${PROOF_DIR}/tls/execution-client-cert.pem"
 export ARS_READ_KEY="${PROOF_DIR}/tls/execution-client-key.pem"
 export WORKDIR_BASE="${PROOF_DIR}/workdirs"
 EOF
-
-  if [[ "${ALLOW_CONTROL_PLANE_CALLER}" == "1" ]]; then
-    cat >> "${env_path}" <<EOF
-export CONTROL_PLANE_CERT="${PROOF_DIR}/tls/control-plane-client-cert.pem"
-export CONTROL_PLANE_KEY="${PROOF_DIR}/tls/control-plane-client-key.pem"
-EOF
-  fi
 }
 
 setup() {
@@ -1747,7 +1660,6 @@ setup() {
   local vault_secret_value
   local vault_secret_mount
   local vault_secret_logical_path
-  local codex_credential_value
 
   vault_public_host="${VAULT_PUBLIC_HOST}"
   if [[ -z "${vault_public_host}" ]]; then
@@ -1766,10 +1678,6 @@ setup() {
   if [[ -z "${vault_secret_value}" ]]; then
     vault_secret_value="runtime-identity-ok-${PROOF_ID}"
   fi
-  codex_credential_value="${CODEX_CREDENTIAL_VALUE}"
-  if [[ -z "${codex_credential_value}" ]]; then
-    codex_credential_value="codex-runtime-profile-ok-${PROOF_ID}"
-  fi
   vault_secret_mount="$(kv_v2_mount_from_api_path "${VAULT_SECRET_PATH}")"
   vault_secret_logical_path="$(normalize_kv_v2_logical_path "${VAULT_SECRET_PATH}")"
 
@@ -1777,8 +1685,8 @@ setup() {
   stop_background_process "${PROOF_DIR}/spire-server.pid"
   stop_background_process "${PROOF_DIR}/vault-dev.pid"
   stop_vault_dev_listener "${VAULT_PORT}"
-  # This setup selects a fresh proof root; retained failed roots belong to the
-  # wrapper's separately bounded cleanup, not an in-place owner migration.
+  # This setup selects a fresh proof root: mkdir refuses a folder that an
+  # earlier setup left, and setup never changes that folder's owners.
   mkdir -- "${PROOF_DIR}"
   mkdir -p "${PROOF_DIR}/tls" "${PROOF_DIR}/ars-storage" "${PROOF_DIR}/bin" "${PROOF_DIR}/logs" "${PROOF_DIR}/workdirs" "${PROOF_DIR}/downloads" "${PROOF_DIR}/spire"
   provision_supported_local_execution_roots
@@ -1786,7 +1694,6 @@ setup() {
   provision_supported_local_nomad_acl
   verify_supported_local_nomad_runtime_posture
 
-  build_codex_runtime_profile_image
   prepare_runtime_support_binary
   prepare_spire_distribution "${PROOF_DIR}/downloads/spire.tar.gz" "${PROOF_DIR}/spire/dist"
 
@@ -1807,9 +1714,6 @@ setup() {
   make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "execution-client" "client.execution" "DNS:client.execution,URI:spiffe://execution.internal/service/execution"
   make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "ags-client" "client.artifact-governance" "DNS:client.artifact-governance,URI:spiffe://execution.internal/service/artifact-governance"
   make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "operator-client" "client.operator" "DNS:client.operator,URI:spiffe://execution.internal/operator/local"
-  if [[ "${ALLOW_CONTROL_PLANE_CALLER}" == "1" ]]; then
-    make_leaf_certificate "${PROOF_DIR}/tls" "${PROOF_DIR}/tls/runtime-ca.pem" "${PROOF_DIR}/tls/runtime-ca-key.pem" "control-plane-client" "client.control-plane" "DNS:client.control-plane,URI:spiffe://execution.internal/service/control-plane"
-  fi
   chmod 600 "${PROOF_DIR}/tls/runtime-ca-key.pem"
 
   write_spire_configs "${PROOF_DIR}"
@@ -1824,10 +1728,7 @@ setup() {
     "${PROOF_DIR}" \
     "${vault_local_address}" \
     "${vault_root_token}" \
-    "${vault_secret_value}" \
-    "${CODEX_CREDENTIAL_SECRET_PATH}" \
-    "${CODEX_CREDENTIAL_SECRET_FIELD}" \
-    "${codex_credential_value}"
+    "${vault_secret_value}"
   write_managed_secrets_file \
     "${PROOF_DIR}/managed-secrets.conf" \
     "${vault_address}" \
@@ -1837,13 +1738,7 @@ setup() {
     "${vault_root_token}" \
     "${vault_secret_value}" \
     "${vault_secret_mount}" \
-    "${vault_secret_logical_path}" \
-    "${CODEX_RUNTIME_PROFILE_IMAGE}" \
-    "${CODEX_CLI_PATH}" \
-    "${CODEX_REALIZATION}" \
-    "${CODEX_CREDENTIAL_SECRET_PATH}" \
-    "${CODEX_CREDENTIAL_SECRET_FIELD}" \
-    "${codex_credential_value}"
+    "${vault_secret_logical_path}"
 
   echo "==> generating this install's own AGS and EGS signing keys"
   generate_supported_local_signing_keys "${PROOF_DIR}"
@@ -1854,11 +1749,7 @@ setup() {
     "${vault_address}" \
     "${VAULT_AUTH_MOUNT}" \
     "${VAULT_AUTH_ROLE}" \
-    "${VAULT_JWT_AUDIENCE}" \
-    "${CODEX_RUNTIME_PROFILE_IMAGE}" \
-    "${CODEX_CLI_PATH}" \
-    "${CODEX_CREDENTIAL_SECRET_PATH}" \
-    "${CODEX_CREDENTIAL_SECRET_FIELD}"
+    "${VAULT_JWT_AUDIENCE}"
   if ! python3 -I "${ES_ROOTS_HELPER}" check "${PROOF_DIR}" "${PROOF_ID}" "${PROOF_DIR}/es.json" >/dev/null 2>&1; then
     echo "supported-local execution roots invalid" >&2
     return 1
@@ -1877,18 +1768,16 @@ next steps:
   source "${PROOF_DIR}/env.sh"
   source "${PROOF_DIR}/managed-secrets.conf"
   "${REPO_ROOT}/.examples/runtime_identity_vault_login/package.sh"
-  "${REPO_ROOT}/.examples/control_plane_normal_shell_runtime/package.sh"
   export BRINGUP_PROFILE=prepare-only
   scripts/01_bringup.sh up
   BRINGUP_PROFILE=full scripts/01_bringup.sh check
   scripts/60_execute_loop.sh .examples/execution_loop/runtime_identity_vault_success.input.json
-  scripts/60_execute_loop.sh .examples/execution_loop/control_plane_normal_shell_runtime.input.json
   scripts/01_bringup.sh down
 EOF
 }
 
-# bash -s has no top-level source filename; a sourced file does. Both direct
-# file execution and the proof wrapper's stdin transport dispatch once.
+# bash -s has no top-level source filename; a sourced file does. Running the
+# file and passing it to bash on standard input both dispatch once.
 if [[ -z "${BASH_SOURCE[0]-}" || "${BASH_SOURCE[0]-}" == "$0" ]]; then
 case "${ACTION}" in
   setup)

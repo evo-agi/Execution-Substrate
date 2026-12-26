@@ -785,7 +785,7 @@ func TestOperationalDomainRefusesACallerWithoutAGrantCaller(t *testing.T) {
 		f.domain.caller,
 		spiffeid.RequireFromString("spiffe://execution.internal/user/alice"),
 		spiffeid.RequireFromString("spiffe://execution.internal/workloads/other"),
-		spiffeid.RequireFromString("spiffe://execution.internal/service/control-plane"),
+		spiffeid.RequireFromString("spiffe://execution.internal/service/release-bot"),
 	} {
 		if _, err := f.reopenAs(caller); err != nil {
 			t.Fatalf("control: a domain bound to %s: %v", caller, err)

@@ -159,8 +159,6 @@ that avoids turning convenience integrations into architecture.
 
 Required qualifiers:
 
-- `control-plane-normal-shell/v1` is the current bounded compatibility path, not
-  final general runtime architecture.
 - ES status is lifecycle projection, not a parallel scheduler or lifecycle
   store.
 - IM profiles, checks, readiness reports, and support bundles are provenance or
@@ -349,5 +347,5 @@ Claim-ledger updates needed if wording changes:
   least-privilege, audit/compliance, or competitor comparison.
 - Add external citations or customer discovery evidence before moving buyer or
   market claims out of source-gap status.
-- Preserve compatibility labeling for `control-plane-normal-shell/v1` and
-  Remote Alpha unless governing docs explicitly change first.
+- Preserve compatibility labeling for Remote Alpha unless governing docs
+  explicitly change first.

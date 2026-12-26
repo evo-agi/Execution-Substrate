@@ -324,11 +324,11 @@ func fixtureReplayPayload(t *testing.T, record durableClaimRecord, keys PrivateR
 	original := fixtureReplayObjectAbsent(t, map[int]bool{4: true, 8: true, 9: true, 10: true, 11: true, 12: true, 13: true, 14: true, 15: true},
 		[]byte("execution-substrate.reliable-submit-request/v1"), []byte("execution-substrate.reliable-submit/v1"), []byte{1}, nil,
 		[]byte("artifact"), []byte("derivation"), []byte("output"), nil, nil, nil, nil, nil, nil, nil, nil)
-	authorityValues := make([][]byte, 14)
+	authorityValues := make([][]byte, 9)
 	for i := range authorityValues {
 		authorityValues[i] = []byte("x")
 	}
-	for _, i := range []int{1, 12, 13} {
+	for _, i := range []int{7, 8} {
 		authorityValues[i] = []byte{0}
 	}
 	plan := fixtureReplayObject(t,

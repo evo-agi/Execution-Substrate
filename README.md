@@ -78,11 +78,8 @@ ES is a working, bounded platform. It is not a finished product.
   builds, vets and tests the Go module on Linux on every pull request, and
   runs the tests of the operator scripts package on macOS as well.
 - **Not yet done:** no real AI coding agent has been run through ES end to
-  end. The agent path in this repository uses a deterministic, proof-only
-  stand-in for the Codex CLI (see the
-  [supported-local runbook](.docs/supported_local_cp_consumer_runbook.md)),
-  and live agent proof is an open gap (G-06 in the
-  [claim ledger](.docs/commercialization/claim-ledger.md)).
+  end. Live agent proof is an open gap (G-06 in the [claim
+  ledger](.docs/commercialization/claim-ledger.md)).
 - **Not claimed:** production readiness, high availability, multi-tenant use,
   a general remote deployment architecture, or a complete installer for a
   fresh host (see the [MVP claim](.docs/mvp.md)).
@@ -172,10 +169,6 @@ repository does not currently provide a complete supported fresh-host ES
 provisioner; old or nonempty host reuse remains blocked without a separately
 governed migration contract.
 
-For the bounded supported-local Control Plane consumer path, including the `control-plane-normal-shell/v1` runtime profile, submit-ready meaning, workload-visible identity/Vault/trust-material handoff, retained-result behavior, and ownership boundaries, use the canonical ES-side runbook: [.docs/supported_local_cp_consumer_runbook.md](.docs/supported_local_cp_consumer_runbook.md).
-
-The Control Plane-owned long-running operator mode, releaseability, and scaling freeze lives in the adjacent Control Plane repo at `.docs/long-running-operator-mode-contract.md` (a separate repository, so it is not linked from here). ES must not widen this supported-local surface into CP orchestration, review, checkpoint, hold/resume/reject, or release authority without an explicit new contract.
-
 ## Repo Structure
 
 High-level layout:
@@ -219,7 +212,6 @@ Read these in order:
 7. [.docs/execution_lifecycle/design.md](.docs/execution_lifecycle/design.md) for lifecycle design
 8. [.docs/execution_lifecycle/contracts.md](.docs/execution_lifecycle/contracts.md) for lifecycle public contract
 9. [.docs/execution_lifecycle/implementation.md](.docs/execution_lifecycle/implementation.md) for lifecycle implementation paths
-10. [.docs/supported_local_cp_consumer_runbook.md](.docs/supported_local_cp_consumer_runbook.md) for the canonical ES-side supported-local Control Plane consumer runbook
 
 Supporting references:
 

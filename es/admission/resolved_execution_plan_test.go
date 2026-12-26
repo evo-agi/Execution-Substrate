@@ -112,7 +112,6 @@ func TestResolvedExecutionPrivateValuesFormatAsOneFixedRedaction(t *testing.T) {
 		resolvedRestartPolicy{}, &resolvedRestartPolicy{},
 		resolvedReschedulePolicy{}, &resolvedReschedulePolicy{},
 		resolvedJobEnvelope{}, &resolvedJobEnvelope{},
-		resolvedCodexCredentialLocation{}, &resolvedCodexCredentialLocation{},
 		resolvedAuthorityPlan{}, &resolvedAuthorityPlan{},
 		resolvedPlanFacts{}, &resolvedPlanFacts{},
 		plan, &plan,
@@ -180,13 +179,7 @@ func TestResolvedExecutionPlanAndRunProjectionOwnMutableFacts(t *testing.T) {
 }
 
 func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *testing.T) {
-	profileEnvironment := map[string]string{"APP_MODE": "test", "PROFILE_FIELD": "profile-value"}
-	authorityEnvironment := map[string]string{
-		codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-		codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-		codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-		codexCredentialVaultSecretFieldEnvKey: "api_key",
-	}
+	semanticEnvironment := map[string]string{"APP_MODE": "test", "PLAN_FIELD": "plan-value"}
 	facts := resolvedPlanFacts{
 		requestSchemaVersion:    "v1",
 		invocationSchemaVersion: "v1",
@@ -194,15 +187,15 @@ func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *t
 		timeoutSeconds:          17,
 		resources:               resolvedTaskResources{cpu: 23, memoryMB: 257},
 		runtimeProfile: resolvedRuntimeProfile{
-			name:  runtimeProfileControlPlaneNormalShell,
-			image: "execution-substrate/control-plane-normal-shell:test",
+			name:  runtimeProfileDefaultStaticScript,
+			image: "alpine:3.20",
 		},
 		artifactDigest:       labeledDigest("11"),
 		payloadDigest:        labeledDigest("55"),
 		derivationSpecDigest: labeledDigest("22"),
 		outputID:             "runtime",
 		runtimeCommand:       resolvedRuntimeCommand{executable: executionRuntimeSupportPath, arguments: []string{"supervisor", "--timeout-seconds", "17", "--", "--work"}},
-		semanticEnvironment:  profileEnvironment,
+		semanticEnvironment:  semanticEnvironment,
 		mounts: []resolvedMountPlan{{
 			artifactDigest: labeledDigest("33"),
 			targetPath:     "/execution/mounts/config",
@@ -210,8 +203,7 @@ func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *t
 		}},
 		networkAccess: true,
 		authority: resolvedAuthorityPlan{
-			runtimeProfileName:            runtimeProfileControlPlaneNormalShell,
-			codexCredential:               resolveCodexCredentialLocation(authorityEnvironment),
+			runtimeProfileName:            runtimeProfileDefaultStaticScript,
 			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
 			trustMaterial: stagedWorkloadTrustMaterial{
 				vaultCACert:       true,
@@ -243,13 +235,12 @@ func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *t
 		},
 	}
 	plan := newResolvedExecutionPlan(facts)
-	profileEnvironment["PROFILE_FIELD"] = "mutated"
-	authorityEnvironment[codexCLIPathEnvKey] = "mutated"
+	semanticEnvironment["PLAN_FIELD"] = "mutated"
 
 	if plan.requestSchemaVersion != "v1" || plan.invocationSchemaVersion != "v1" || plan.mode != ExecutionModeAsync || plan.timeoutSeconds != 17 {
 		t.Fatal("resolved plan lost request schema, invocation schema, mode, or timeout category")
 	}
-	if plan.resources.cpu != 23 || plan.resources.memoryMB != 257 || plan.runtimeProfile.name != runtimeProfileControlPlaneNormalShell {
+	if plan.resources.cpu != 23 || plan.resources.memoryMB != 257 || plan.runtimeProfile.name != runtimeProfileDefaultStaticScript {
 		t.Fatal("resolved plan lost CPU, memory, or runtime-profile category")
 	}
 	if plan.artifactDigest != labeledDigest("11") || plan.payloadDigest != labeledDigest("55") || plan.derivationSpecDigest != labeledDigest("22") || plan.outputID != "runtime" {
@@ -270,8 +261,8 @@ func TestResolvedExecutionPlanCoversEffectiveCategoriesAndExecutionEnvelope(t *t
 	if plan.runtimeIdentityTmpfsSize != 2<<20 || plan.runtimeSupportDigest != labeledDigest("44") {
 		t.Fatal("resolved plan lost runtime-identity placement or runtime-support identity")
 	}
-	if plan.semanticEnvironment["PROFILE_FIELD"] != "profile-value" || plan.authority.codexCredential.cliPath != "/usr/local/bin/codex" {
-		t.Fatal("resolved plan retained a mutable runtime-profile environment alias")
+	if plan.semanticEnvironment["PLAN_FIELD"] != "plan-value" {
+		t.Fatal("resolved plan retained a mutable environment alias")
 	}
 }
 
@@ -619,7 +610,6 @@ func TestResolvedSubmitLegacyEquivalenceEnvironmentPrecedence(t *testing.T) {
 	owner := executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}
 	semanticEnvironment := resolvedSemanticRuntimeEnvironment(
 		map[string]string{"SHARED": "invocation", "SERVICE_ID": "invocation-service"},
-		map[string]string{"SHARED": "profile", "SERVICE_ID": "profile-service"},
 		labeledDigest("11"),
 		resolvedWorkloadVaultPlan{},
 		stagedWorkloadTrustMaterial{},
@@ -627,8 +617,8 @@ func TestResolvedSubmitLegacyEquivalenceEnvironmentPrecedence(t *testing.T) {
 	plan := newResolvedExecutionPlan(resolvedPlanFacts{semanticEnvironment: semanticEnvironment})
 	host := newHostMaterializationContext("/stage", "/results", owner, "/spire", "dc1")
 	environment := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef")).environment
-	if environment["SHARED"] != "profile" || environment["SERVICE_ID"] != "execution" {
-		t.Fatal("resolved environment changed invocation, profile, and platform precedence")
+	if environment["SHARED"] != "invocation" || environment["SERVICE_ID"] != "execution" {
+		t.Fatal("resolved environment changed invocation and platform precedence")
 	}
 }
 
@@ -1027,28 +1017,21 @@ func TestResolvedMountProvenanceCarriesSignedPayloadDigest(t *testing.T) {
 
 func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 	const payloadSentinel = "sha256:feedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedfacefeedface"
-	profiles := []struct {
-		name  string
-		image string
-		codex bool
-	}{
-		{runtimeProfileDefaultStaticScript, "alpine:3.20", false},
-		{runtimeProfileControlPlaneNormalShell, "execution-substrate/control-plane-normal-shell:test", true},
+	// The profiles come from the producer contract, so a profile added there
+	// is projected here too.
+	declared := producerRuntimeProfileDeclarations(true)
+	if len(declared) == 0 {
+		t.Fatal("the producer contract declares no runtime profile")
 	}
-	if len(profiles) != 2 {
-		t.Fatal("current admitted runtime-profile inventory changed")
-	}
-	for _, profile := range profiles {
+	images := map[string]string{runtimeProfileDefaultStaticScript: "alpine:3.20"}
+	for _, declaration := range declared {
+		profile := resolvedRuntimeProfile{name: declaration.Name, image: images[declaration.Name]}
+		if profile.image == "" {
+			t.Fatalf("no test image for the declared runtime profile %q", profile.name)
+		}
 		t.Run(profile.name, func(t *testing.T) {
 			authority := resolvedAuthorityPlan{
 				runtimeProfileName: profile.name,
-				codexCredential: resolvedCodexCredentialLocation{
-					applicable:       profile.codex,
-					cliPath:          "/usr/local/bin/codex",
-					credentialSource: codexCredentialSourceWorkloadVault,
-					vaultSecretPath:  "secret/data/codex",
-					vaultSecretField: "credentials",
-				},
 				workloadVault: resolvedWorkloadVaultPlan{
 					mode:        string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
 					address:     "https://vault.internal:8200",
@@ -1060,7 +1043,7 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{
 				payloadDigest:            payloadSentinel,
-				runtimeProfile:           resolvedRuntimeProfile{name: profile.name, image: profile.image},
+				runtimeProfile:           profile,
 				runtimeCommand:           newResolvedRuntimeCommand(nil, 0),
 				authority:                authority,
 				runtimeIdentityTmpfsSize: 1 << 20,
@@ -1169,35 +1152,18 @@ func TestAdmissionOwnedCopyIsolatesPostCopyCallerMutation(t *testing.T) {
 
 func TestAuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
 	profiles := []struct {
-		name               string
-		profile            resolvedRuntimeProfile
-		profileEnvironment map[string]string
-		wantCodex          bool
+		name    string
+		profile resolvedRuntimeProfile
 	}{
 		{
 			name:    "default static script",
 			profile: resolvedRuntimeProfile{name: runtimeProfileDefaultStaticScript, image: "alpine:3.20"},
-		},
-		{
-			name: "control plane normal shell",
-			profile: resolvedRuntimeProfile{
-				name:  runtimeProfileControlPlaneNormalShell,
-				image: "execution-substrate/control-plane-normal-shell:test",
-			},
-			profileEnvironment: map[string]string{
-				codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-				codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-				codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-				codexCredentialVaultSecretFieldEnvKey: "api_key",
-			},
-			wantCodex: true,
 		},
 	}
 	for _, test := range profiles {
 		t.Run(test.name, func(t *testing.T) {
 			authority := resolvedAuthorityPlan{
 				runtimeProfileName: test.profile.name,
-				codexCredential:    resolveCodexCredentialLocation(test.profileEnvironment),
 				workloadVault: resolvedWorkloadVaultPlan{
 					mode:        string(esconfig.WorkloadVaultAuthModeVaultIdentityJWT),
 					address:     "https://vault.internal:8200",
@@ -1213,9 +1179,6 @@ func TestAuthorityApplicabilityIsStructuralForCurrentProfiles(t *testing.T) {
 			handoff := buildResolvedExecutionAuthorityHandoff(run.authorityHandoff)
 			if handoff.AuthorityPath == "" || handoff.RuntimeProfile.Name != test.profile.name || handoff.IdentityHandoff.EndpointURI == "" {
 				t.Fatal("currently admitted profile did not produce an authority handoff")
-			}
-			if (handoff.CodexCredentialLocation != nil) != test.wantCodex {
-				t.Fatal("optional Codex credential-location applicability changed")
 			}
 		})
 	}
@@ -1540,9 +1503,9 @@ func TestDefaultProfileNomadJobWithANetworkDiffersOnlyInTheNetwork(t *testing.T)
 	}
 }
 
-func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
-	if len(controlPlaneNormalShellNomadJobTokenLedger) != 14 || len(controlPlaneNormalShellAuthorityHandoffTokenLedger) != 1 {
-		t.Fatal("control-plane golden token occurrence inventory changed")
+func TestFullRequestLiteralNomadJobAndAuthorityHandoff(t *testing.T) {
+	if len(fullRequestNomadJobTokenLedger) != 14 || len(fullRequestAuthorityHandoffTokenLedger) != 1 {
+		t.Fatal("full request golden token occurrence inventory changed")
 	}
 	fixture := newPreparedArtifactFixture(t).withMountTargets(t, "/execution/mounts/config")
 	policyPayload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
@@ -1550,15 +1513,12 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 	})
 	fixture = fixture.withPayload(t, policyPayload)
 	service, stagingRoot, _ := newAdmissionTestService(t, fixture)
-	profileConfig := controlPlaneNormalShellProfileExecutionConfig()
-	service.cfg.Execution.RuntimeProfiles = profileConfig.RuntimeProfiles
 	request := fixture.prepareRequest()
 	request.Mode = ExecutionModeAsync
 	request.TimeoutSeconds = 17
 	request.Resources = &ExecutionResources{CPU: 23, MemoryMB: 257}
-	request.Invocation.Argv = []string{"python3", "control_plane_remote_normal_shell.py"}
-	request.Invocation.Env = map[string]string{"APP_MODE": "control-plane"}
-	request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell}
+	request.Invocation.Argv = []string{"--input", "two words"}
+	request.Invocation.Env = map[string]string{"APP_MODE": "full-request"}
 	request.Invocation.Mounts = []RuntimeMount{{
 		Source:     MountSource{ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest},
 		TargetPath: "/execution/mounts/config",
@@ -1583,7 +1543,7 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 
 	result, submitErr := service.Submit(testCallerContext(), request)
 	if submitErr != nil {
-		t.Fatalf("control-plane profile Submit failed: %+v", submitErr)
+		t.Fatalf("full request Submit failed: %+v", submitErr)
 	}
 	if registrationCalls != 1 || !result.Success || !result.Submitted || result.Status != executionLifecycleStatusSubmitted || result.AuthorityHandoff == nil {
 		t.Fatalf("successful receipt or one-registration contract changed: calls=%d result=%+v", registrationCalls, result)
@@ -1594,7 +1554,7 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 		t.Fatal(err)
 	}
 	var expectedJob any
-	if err := json.Unmarshal([]byte(controlPlaneNormalShellNomadJobGolden), &expectedJob); err != nil {
+	if err := json.Unmarshal([]byte(fullRequestNomadJobGolden), &expectedJob); err != nil {
 		t.Fatal(err)
 	}
 	stagingInfo, err := os.Stat(stagingRoot)
@@ -1616,7 +1576,7 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 	if err := rejectPlanActualGoldenTokens(actualJob); err != nil {
 		t.Fatal(err)
 	}
-	expandedJob, err := expandPlanExpectedGolden(expectedJob, controlPlaneNormalShellNomadJobTokenLedger, values)
+	expandedJob, err := expandPlanExpectedGolden(expectedJob, fullRequestNomadJobTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1626,18 +1586,18 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 		sort.Strings(differences)
 		actualPretty, _ := json.MarshalIndent(actualJob, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedJob, "", "  ")
-		t.Fatalf("complete control-plane literal Nomad job changed at JSON pointers %v\nactual:\n%s\nexpected:\n%s", differences, actualPretty, expectedPretty)
+		t.Fatalf("complete full request literal Nomad job changed at JSON pointers %v\nactual:\n%s\nexpected:\n%s", differences, actualPretty, expectedPretty)
 	}
 
 	actualHandoff := planGenericJSON(t, result.AuthorityHandoff)
 	var expectedHandoff any
-	if err := json.Unmarshal([]byte(controlPlaneNormalShellAuthorityHandoffGolden), &expectedHandoff); err != nil {
+	if err := json.Unmarshal([]byte(fullRequestAuthorityHandoffGolden), &expectedHandoff); err != nil {
 		t.Fatal(err)
 	}
 	if err := rejectPlanActualGoldenTokens(actualHandoff); err != nil {
 		t.Fatal(err)
 	}
-	expandedHandoff, err := expandPlanExpectedGolden(expectedHandoff, controlPlaneNormalShellAuthorityHandoffTokenLedger, values)
+	expandedHandoff, err := expandPlanExpectedGolden(expectedHandoff, fullRequestAuthorityHandoffTokenLedger, values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1647,7 +1607,7 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 		sort.Strings(differences)
 		actualPretty, _ := json.MarshalIndent(actualHandoff, "", "  ")
 		expectedPretty, _ := json.MarshalIndent(expandedHandoff, "", "  ")
-		t.Fatalf("literal control-plane authority handoff changed at JSON pointers %v\nactual:\n%s\nexpected:\n%s", differences, actualPretty, expectedPretty)
+		t.Fatalf("literal full request authority handoff changed at JSON pointers %v\nactual:\n%s\nexpected:\n%s", differences, actualPretty, expectedPretty)
 	}
 
 	actualJobBeforeNegatives := planCloneGenericJSON(t, actualJob)
@@ -1680,7 +1640,7 @@ func TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff(t *testing.T)
 		replacement any
 	}{
 		{name: "runtime profile identity", pointer: "/runtime_profile/name", replacement: "wrong-profile/v1"},
-		{name: "Vault credential path", pointer: "/codex_credential_location/vault_secret_path", replacement: "wrong/data/path"},
+		{name: "workload Vault address", pointer: "/workload_vault/address", replacement: "https://wrong.internal:8200"},
 		{name: "workload identity endpoint", pointer: "/identity_handoff/endpoint_uri", replacement: "unix:///wrong/endpoint"},
 	} {
 		t.Run("wrong handoff "+negative.name, func(t *testing.T) {
@@ -1917,7 +1877,7 @@ var planDefaultAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<RUN_ID>", pointer: "/identity_handoff/endpoint_uri", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 }
 
-var controlPlaneNormalShellNomadJobTokenLedger = []planGoldenTokenOccurrence{
+var fullRequestNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<JOB_ID>", pointer: "/Job/ID", template: "<JOB_ID>"},
 	{token: "<JOB_ID>", pointer: "/Job/Name", template: "<JOB_ID>"},
 	{token: "<RUN_ID>", pointer: "/Job/Meta/run_id", template: "<RUN_ID>"},
@@ -1934,7 +1894,7 @@ var controlPlaneNormalShellNomadJobTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<GID>", pointer: "/Job/TaskGroups/0/Tasks/0/Env/EXEC_PLATFORM_STATE_OWNER_GID", template: "<GID>"},
 }
 
-var controlPlaneNormalShellAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
+var fullRequestAuthorityHandoffTokenLedger = []planGoldenTokenOccurrence{
 	{token: "<RUN_ID>", pointer: "/identity_handoff/endpoint_uri", template: "unix:///run/es-runtime-identity/<RUN_ID>/endpoint"},
 }
 
@@ -2453,14 +2413,14 @@ const planDefaultAuthorityHandoffGolden = `{
   }
 }`
 
-const controlPlaneNormalShellNomadJobGolden = `{
+const fullRequestNomadJobGolden = `{
   "Job": {
     "Datacenters": [
       "dc1"
     ],
     "ID": "<JOB_ID>",
     "Meta": {
-      "execution_substrate.authority_handoff.runtime_profile": "control-plane-normal-shell/v1",
+      "execution_substrate.authority_handoff.runtime_profile": "static-script/default",
       "execution_substrate.authority_handoff.schema": "v1",
       "execution_substrate.authority_handoff.workload_zone_vault_config_digest": "sha256:5b095c7783ea05fa76caada31d6d2cb1206319b8e25df18da447e455a98c0ff4",
       "execution_substrate.run_submitter": "spiffe://execution.internal/operator/local",
@@ -2501,11 +2461,11 @@ const controlPlaneNormalShellNomadJobGolden = `{
                 "--timeout-seconds",
                 "17",
                 "--",
-                "python3",
-                "control_plane_remote_normal_shell.py"
+                "--input",
+                "two words"
               ],
               "command": "/execution/run/platform/es-runtime-support",
-              "image": "execution-substrate/control-plane-normal-shell:test",
+              "image": "alpine:3.20",
               "mounts": [
                 {
                   "readonly": true,
@@ -2548,12 +2508,8 @@ const controlPlaneNormalShellNomadJobGolden = `{
             },
             "Driver": "docker",
             "Env": {
-              "APP_MODE": "control-plane",
+              "APP_MODE": "full-request",
               "EXEC_ARTIFACT_DIGEST": "sha256:b554ce19bbdfe2eb13af4d3abc3835e2dbccd0a88a88bc955389cda952c70776",
-              "EXEC_CODEX_CLI_PATH": "/usr/local/bin/codex",
-              "EXEC_CODEX_CREDENTIAL_SOURCE": "workload_vault",
-              "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD": "api_key",
-              "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH": "proof-secrets/data/codex-runtime-profile",
               "EXEC_PLATFORM_STATE_OWNER_GID": "<GID>",
               "EXEC_PLATFORM_STATE_OWNER_SCHEMA": "v1",
               "EXEC_PLATFORM_STATE_OWNER_UID": "<UID>",
@@ -2588,16 +2544,9 @@ const controlPlaneNormalShellNomadJobGolden = `{
   }
 }`
 
-const controlPlaneNormalShellAuthorityHandoffGolden = `{
+const fullRequestAuthorityHandoffGolden = `{
   "authority_path": "workload_identity_endpoint/workload_vault",
-  "codex_credential_location": {
-    "cli_path": "/usr/local/bin/codex",
-    "credential_source": "workload_vault",
-    "vault_secret_field": "api_key",
-    "vault_secret_path": "proof-secrets/data/codex-runtime-profile"
-  },
   "evidence": {
-    "codex_credential_location": "submitted_runtime_environment",
     "identity_handoff": "submitted_runtime_environment",
     "runtime_config_refs": "submitted_runtime_metadata",
     "runtime_profile": "es_selected_runtime_profile",
@@ -2616,7 +2565,7 @@ const controlPlaneNormalShellAuthorityHandoffGolden = `{
     }
   },
   "runtime_profile": {
-    "name": "control-plane-normal-shell/v1"
+    "name": "static-script/default"
   },
   "workload_vault": {
     "address": "https://vault.internal:8200",
@@ -2690,13 +2639,7 @@ func resolvedPlanArtifactHandler(t *testing.T, fixture preparedArtifactFixture, 
 }
 
 func authorityHandoffsEquivalent(first ExecutionAuthorityHandoff, second ExecutionAuthorityHandoff) bool {
-	if first.AuthorityPath != second.AuthorityPath || first.RuntimeProfile.Name != second.RuntimeProfile.Name || first.IdentityHandoff != second.IdentityHandoff || first.WorkloadVault != second.WorkloadVault || first.RuntimeConfigRefs != second.RuntimeConfigRefs || first.Evidence != second.Evidence {
-		return false
-	}
-	if first.CodexCredentialLocation == nil || second.CodexCredentialLocation == nil {
-		return first.CodexCredentialLocation == nil && second.CodexCredentialLocation == nil
-	}
-	return *first.CodexCredentialLocation == *second.CodexCredentialLocation
+	return first == second
 }
 
 type resolvedNomadFixture struct {

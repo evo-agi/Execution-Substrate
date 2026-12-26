@@ -2231,11 +2231,11 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 		reject("plan_group3", planPair(3, bytes.Repeat([]byte("x"), 1025))),
 		reject("plan_group4", planPair(4, bytes.Repeat([]byte("x"), 257))),
 		reject("plan_step", with(2, set(rich[2], 14, 8, 1, seq(obj([]byte("cmd"), []byte("arg"), []byte("dir"), []byte("env"), []byte("x")))))),
-		reject("plan_auth", with(2, edit(rich[2], 14, func(p []replayField) {
-			p[10].value = edit(p[10].value, 14, func(a []replayField) { a[1].value = []byte("x") })
+		reject("plan_auth7", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[7].value = []byte("x") })
 		}))),
-		reject("plan_auth12", with(2, edit(rich[2], 14, func(p []replayField) {
-			p[10].value = edit(p[10].value, 14, func(a []replayField) { a[12].value = []byte("x") })
+		reject("plan_auth8", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[8].value = []byte("x") })
 		}))),
 		reject("plan_job8", with(2, edit(rich[2], 14, func(p []replayField) {
 			p[13].value = edit(p[13].value, 17, func(job []replayField) { job[8].value = []byte{1} })

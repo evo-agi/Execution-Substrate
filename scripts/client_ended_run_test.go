@@ -1324,16 +1324,6 @@ func TestEndedRunAdviceDocsCarryTheCorrectedRows(t *testing.T) {
 			t.Errorf("Bring-Up readiness row still says %q", wrong)
 		}
 	}
-	consumer := mustRead(t, ".docs/supported_local_cp_consumer_runbook.md")
-	for _, want := range []string{
-		"`result_unavailable` means " + endedRunResultUnavailableAdvice,
-		"check ES's results folder (execution.results_root_dir) " +
-			"and look in es.log for a line about this run_id",
-	} {
-		if !strings.Contains(consumer, want) {
-			t.Errorf("supported-local CP consumer runbook lacks %q", want)
-		}
-	}
 	contracts := mustRead(t, ".docs/execution_lifecycle/contracts.md")
 	for _, want := range []string{
 		"| Allocation or logs not ready, or logs gone after the run ended | `409` | `logs_unavailable` |",

@@ -59,7 +59,6 @@ func TestRemoteAlphaToolsHelpExitsZeroForANormalUser(t *testing.T) {
 		{"scripts/remote_alpha_harden_ags_service.sh", "must run as root"},
 		{"scripts/remote_alpha_harden_ars_service.sh", "must run as root"},
 		{"scripts/remote_alpha_harden_egs_service.sh", "must run as root"},
-		{"scripts/remote_alpha_normal_shell_runtime_image_check.sh", "must run as root"},
 		{"scripts/remote_alpha_vault_workload_auth_check.sh", "must run as root"},
 		{"scripts/remote_alpha_prepare_es_config_tls.sh", "must run as root"},
 		{"scripts/remote_alpha_migrate_vault_service_user.sh", ""},
@@ -93,7 +92,6 @@ func TestRemoteAlphaToolsHelpExitsZeroForANormalUser(t *testing.T) {
 		{"remote_alpha_prepare_es_config_tls.sh", "remote_alpha_es_config_tls_prep_parse_args", "REMOTE_ALPHA_ES_CONFIG_TLS_PREP_SHOW_HELP"},
 		{"remote_alpha_migrate_vault_service_user.sh", "remote_alpha_migrate_vault_service_user_parse_args", "REMOTE_ALPHA_MIGRATE_VAULT_SERVICE_USER_SHOW_HELP"},
 		{"remote_alpha_runtime_security_boundary_check.sh", "remote_alpha_runtime_security_boundary_parse_args", "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SHOW_HELP"},
-		{"remote_alpha_normal_shell_runtime_image_check.sh", "remote_alpha_runtime_image_parse_args", "REMOTE_ALPHA_RUNTIME_IMAGE_SHOW_HELP"},
 		{"remote_alpha_vault_workload_auth_check.sh", "remote_alpha_vault_workload_auth_parse_args", "REMOTE_ALPHA_VAULT_WORKLOAD_AUTH_SHOW_HELP"},
 	} {
 		t.Run(parser.function+" clears an inherited help flag", func(t *testing.T) {

@@ -689,39 +689,6 @@ func TestResolvedSubmitLegacyEquivalenceInjectsWorkloadVaultTrustMaterial(t *tes
 	}
 }
 
-func TestResolvedSubmitLegacyEquivalenceInjectsControlPlaneProfileMetadata(t *testing.T) {
-	profile := executionRuntimeProfile{
-		name: runtimeProfileControlPlaneNormalShell,
-		env: map[string]string{
-			"EXEC_CODEX_CLI_PATH":                      "/usr/local/bin/codex",
-			"EXEC_CODEX_CREDENTIAL_SOURCE":             "workload_vault",
-			"EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH":  "proof-secrets/data/codex-runtime-profile",
-			"EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD": "api_key",
-		},
-	}
-	run := newRuntimeEnvironmentTestRun(nil, profile, stagedWorkloadTrustMaterial{}, executionPlatformStateOwner{UID: os.Getuid(), GID: os.Getgid()}, esconfig.ResolvedWorkloadVaultAuthPlan{
-		Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-		Address:     "https://vault.internal:8200",
-		AuthMount:   "jwt",
-		AuthRole:    "execution",
-		JWTAudience: "vault",
-	})
-	env := run.environment
-
-	if env["EXEC_CODEX_CLI_PATH"] != "/usr/local/bin/codex" {
-		t.Fatal("expected Codex CLI metadata")
-	}
-	if env["EXEC_CODEX_CREDENTIAL_SOURCE"] != "workload_vault" {
-		t.Fatal("expected credential source metadata")
-	}
-	if env["EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH"] != "proof-secrets/data/codex-runtime-profile" {
-		t.Fatal("expected credential secret path metadata")
-	}
-	if env["EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD"] != "api_key" {
-		t.Fatal("expected credential secret field metadata")
-	}
-}
-
 func TestResolvedSubmitLegacyEquivalenceDefaultProfileJob(t *testing.T) {
 	cfg := esconfig.Config{
 		Nomad: esconfig.NomadConfig{
@@ -834,19 +801,13 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 		},
 	}
 
-	profileEnvironment := map[string]string{
-		codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-		codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-		codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-		codexCredentialVaultSecretFieldEnvKey: "api_key",
-	}
 	jobSpec := buildNomadJobSpec(resolvedNomadJobProjection{
 		jobID:          "exec-run-0123456789abcdef",
 		runID:          "run-0123456789abcdef",
 		layout:         stage.layout,
 		runtimeCommand: newResolvedRuntimeCommand(nil, 0),
-		runtimeImage:   "execution-substrate/control-plane-normal-shell:test",
-		environment:    copyStringMap(profileEnvironment),
+		runtimeImage:   "example.internal/selected-profile:test",
+		environment:    map[string]string{"SELECTED": "yes"},
 		networkMode:    "bridge",
 		resources:      resolvedTaskResources{cpu: defaultSubmitCPU, memoryMB: defaultSubmitMemoryMB},
 		runtimeMountInputs: resolvedRuntimeMountInputs{
@@ -855,7 +816,7 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 		jobEnvelope: defaultResolvedJobEnvelope(),
 		datacenters: []string{"dc1"},
 		authorityMetadata: executionAuthorityMetadataProjection{
-			runtimeProfileName:            runtimeProfileControlPlaneNormalShell,
+			runtimeProfileName:            "selected-profile/v1",
 			workloadZoneVaultConfigDigest: testWorkloadZoneVaultConfigDigest,
 		},
 	})
@@ -868,15 +829,15 @@ func TestResolvedSubmitLegacyEquivalenceUsesSelectedRuntimeProfileImage(t *testi
 	task := tasks[0].(map[string]any)
 	config := task["Config"].(map[string]any)
 	environment := task["Env"].(map[string]string)
-	if metadata[executionAuthorityMetadataRuntimeProfileKey] != runtimeProfileControlPlaneNormalShell || config["image"] != "execution-substrate/control-plane-normal-shell:test" {
-		t.Fatal("control-plane job fixture lost the selected profile or image")
+	if metadata[executionAuthorityMetadataRuntimeProfileKey] != "selected-profile/v1" || config["image"] != "example.internal/selected-profile:test" {
+		t.Fatal("job fixture lost the selected profile or image")
 	}
 	if task["Driver"] != "docker" || task["User"] != "0:0" || config["command"] != executionRuntimeSupportPath || config["privileged"] != false || config["network_mode"] != "bridge" {
-		t.Fatal("control-plane job fixture changed runtime or security selection")
+		t.Fatal("job fixture changed runtime or security selection")
 	}
 	securityOptions := config["security_opt"].([]string)
-	if len(securityOptions) != 1 || securityOptions[0] != "no-new-privileges" || environment[codexCLIPathEnvKey] != "/usr/local/bin/codex" || environment[codexCredentialSourceEnvKey] != codexCredentialSourceWorkloadVault {
-		t.Fatal("control-plane job fixture changed security options or profile environment")
+	if len(securityOptions) != 1 || securityOptions[0] != "no-new-privileges" || environment["SELECTED"] != "yes" {
+		t.Fatal("job fixture changed security options or environment")
 	}
 }
 
@@ -978,14 +939,12 @@ func newRuntimeEnvironmentTestRun(invocationEnvironment map[string]string, runti
 		artifactDigest: "sha256:artifact",
 		semanticEnvironment: resolvedSemanticRuntimeEnvironment(
 			invocationEnvironment,
-			runtimeProfile.env,
 			"sha256:artifact",
 			vault,
 			trust,
 		),
 		authority: resolvedAuthorityPlan{
 			runtimeProfileName: profile.name,
-			codexCredential:    resolveCodexCredentialLocation(runtimeProfile.env),
 			workloadVault:      vault,
 			trustMaterial:      trust,
 		},

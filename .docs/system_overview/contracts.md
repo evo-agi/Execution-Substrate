@@ -559,8 +559,6 @@ Current response shape:
 - The default example configs keep that AGS caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
 - `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
-- The first repo-owned non-operator AGS caller activation path is Control Plane at:
-  - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
 - AGS refuses a publish request whose `artifact.intent_digest`, `publication.build_log_digest` or `admission.derivation.derivation_spec_digest` is not a labeled SHA-256 digest (`sha256:` and 64 lower-case hex digits, with no white space before or after), with `400 invalid_request` and a message naming the field, before it uploads any blob or contacts ARS.
@@ -749,14 +747,14 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   attempt/review/checkpoint/finalization/intervention, approval,
   hold/resume/reject, Temporal, or workflow grammar, keeps
   `lifecycle_projection.source=nomad` with an opaque same-run
-  read-coordination `revision`, preserves status/logs/result/cancel and
-  `control-plane-normal-shell/v1` compatibility, and does not redesign
-  runtime behavior.
+  read-coordination `revision`, preserves status/logs/result/cancel
+  compatibility, and does not redesign runtime behavior.
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
-  and that CP may materialize, review, checkpoint, and finalize retained result
-  contents semantically, but CP does not own the retained bundle as run-control
+  and that a client may materialize, review, checkpoint, and finalize retained
+  result contents semantically, but does not own the retained bundle as
+  run-control
   state. Retained result references, paths, manifests, archives, `.out`
   copies, and materialized workspaces are evidence/projection or
   implementation detail, not orchestration authority.
@@ -769,9 +767,8 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   handoff remains workload-side and non-secret; ES does not become a Vault
   token broker or Codex credential broker. `outcome_evidence` remains bounded
   evidence/projection; current labels remain compatibility surfaces.
-  `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
+  The `execution_substrate.runtime_profile` annotation remains preserved unless
+  an explicit migration/versioning plan exists.
 - C4 is the focused tests/docs guardrail slice for runtime identity and Vault
   handoff boundaries. C4 is guardrail work, not runtime redesign and not live
   helper execution. Runtime identity acquisition is workload-side or
@@ -791,16 +788,15 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   socket access to workloads as public ES grammar.
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity
   endpoint contract rather than raw SPIRE socket access. Runtime identity and
-  Vault handoff evidence remains non-authoritative and redacted. CP may
-  consume runtime identity/Vault handoff evidence, but CP does not own
+  Vault handoff evidence remains non-authoritative and redacted. A client may
+  consume runtime identity/Vault handoff evidence, but does not own
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
-  authority. `control-plane-normal-shell/v1` and
-  `execution_substrate.runtime_profile` compatibility remain preserved unless
-  an explicit migration/versioning plan exists. Existing workload-auth Remote
-  Alpha helpers remain bounded operator/support surfaces, not ES token
-  brokerage or production Vault readiness.
+  authority. The `execution_substrate.runtime_profile` annotation remains
+  preserved unless an explicit migration/versioning plan exists. Existing
+  workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
+  not ES token brokerage or production Vault readiness.
 - C5 is the focused tests/docs guardrail slice for current
   status/logs/result/cancel compatibility and non-authority posture. C5 is
   guardrail work, not runtime redesign, live proof, or remote validation.
@@ -832,10 +828,9 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   admission decision, which may come while ES still decides by v0. None of
   them is implemented.
 - ES does not own artifact publication, artifact storage, runtime-trust publication, scheduler state, Control Plane orchestration, checkpoint, review, finalization, Vault token brokerage, or Codex token brokerage.
-- Control Plane owns orchestration, Temporal workflow state, review,
-  checkpoint, finalization, intervention, and operator-facing control
-  semantics. CP consumes accepted ES surfaces but does not define ES core
-  contracts.
+- Orchestration, workflow state, review, checkpoint, finalization,
+  intervention, and operator-facing control semantics belong to a
+  consumer, not to ES, and no consumer defines ES core contracts.
 - IM readiness/profile/support-bundle/provenance artifacts remain
   evidence/projection/diagnostics only; they do not become ES or CP authority.
 - Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs
@@ -853,13 +848,13 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   approval authority, backend scheduler IDs as public authority, or live
   credential/security material. Logs and result bodies remain payload/output
   surfaces; their raw content is not an ES-owned authority source.
-- ES submit/status expose a bounded `authority_handoff` read fact for submitted runs when ES can recover the submitted runtime handoff. It contains only non-secret facts ES selected or derived during admission/runtime handoff: runtime profile, workload identity endpoint handoff, workload-vault auth plan metadata, selected workload-zone Vault config digest, and bounded profile credential-location metadata. It is not live credential, lease, token-expiry, approval, scheduler-ID, or lifecycle-store state.
+- ES submit/status expose a bounded `authority_handoff` read fact for submitted runs when ES can recover the submitted runtime handoff. It contains only non-secret facts ES selected or derived during admission/runtime handoff: runtime profile, workload identity endpoint handoff, workload-vault auth plan metadata, and selected workload-zone Vault config digest. It is not live credential, lease, token-expiry, approval, scheduler-ID, or lifecycle-store state.
 - `authority_handoff` remains bounded non-secret runtime handoff evidence; it
   never becomes a live credential, lease, approval, or scheduler truth.
 - ES-retained result bundles are opaque output material. They are not logs wrappers, CP checkpoints, review decisions, finalization records, or ES-owned orchestration state.
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 - The workload credential handoff is non-secret and workload-side: ES injects identity and credential-location metadata, while the workload uses the discovered endpoint and workload-Vault metadata to acquire material itself.
 - Runtime identity and workload credential handoff remain non-secret and
   workload-side; ES must not become a Vault token broker or Codex credential
@@ -870,7 +865,7 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
 
 Compatibility edges to preserve during the next package unless a coordinated migration/versioning note says otherwise:
 
-- current CP compatibility for AGS publish plus ES prepare, submit, status, logs, result, and cancel
+- current client compatibility for AGS publish plus ES prepare, submit, status, logs, result, and cancel
 - `GET /v1/executions:contract` as a narrow read-only producer compatibility declaration for the current governed-execution contract and mandatory outcome-evidence surfaces
 - `GET /v1/executions:contract` remains a narrow producer compatibility
   declaration, not health, submit readiness, run authority, or a general
@@ -880,10 +875,9 @@ Compatibility edges to preserve during the next package unless a coordinated mig
   object or scheduler handoff.
 - `POST /v1/executions:submit` remains the MVP execution handoff surface:
   async, bounded receipt, and Nomad submission through ES.
-- `invocation.annotations["execution_substrate.runtime_profile"]` and the bounded `control-plane-normal-shell/v1` profile
-- `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
+- `invocation.annotations["execution_substrate.runtime_profile"]`
+- The `execution_substrate.runtime_profile` annotation remains preserved
+  unless an explicit migration/versioning plan exists.
 - `/execution/staged`, `/execution/run`, `/execution/run/result`, and current runtime-identity path conventions
 - the exact `authority_handoff` field names, evidence-source labels, and current workload-visible env/path vocabulary while the request, runtime-profile, and runtime-identity seams remain reopened
 - the additive `outcome_evidence` JSON field and successful logs/result evidence headers while the status/result/log/cancel descriptor vocabulary remains bounded to the current Nomad/retained-result slice
@@ -891,12 +885,12 @@ Compatibility edges to preserve during the next package unless a coordinated mig
 
 `Observed current contract`
 
-Implementation details and current slice constraints must not be promoted into stable cross-service semantics merely because they appear in code, helpers, or CP proof harnesses:
+Implementation details and current slice constraints must not be promoted into stable cross-service semantics merely because they appear in code, helpers, or proof harnesses:
 
 - host staging roots, bind-mount source paths, local proof workspaces, guest scratch, and generated helper artifacts
 - internal Nomad job IDs such as `exec-<run_id>`
 - single-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
-- proof-only Codex shim behavior and supported-local proof bootstrap details
+- supported-local proof bootstrap details
 - shell helpers and examples as client contracts
 
 ### Public surface
@@ -926,16 +920,8 @@ Implementation details and current slice constraints must not be promoted into s
   - the default example configs still keep those allowlists operator-only:
     - `spiffe://execution.internal/operator/local`
   - `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
-  - the first repo-owned non-operator governed-execution caller activation path is Control Plane at:
-    - `spiffe://execution.internal/service/control-plane`
-  - the current prefix-based allowlist model is sufficient for that activation when configured narrowly with `service/control-plane`; a broad `service/` allowlist is not required
-  - the current repo-owned activation path for that caller is the direct API example at `.examples/control_plane_static_script/run.sh`, paired with `.examples/config/ags.operator_and_control_plane.json` and `.examples/config/es.operator_and_control_plane.json`
-  - the current governed sequencing for that caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs
-  - the current direct API helper remains a lower-level compatibility helper: it still performs publish and submit directly by default, and submit reuses ES admission internally. The helper does not define CP policy ownership and does not imply submit can bypass prepare/admission.
-  - when that direct API example waits for terminal status outside explicit cancel mode, it now fails fast if ES reports a terminal nonzero workload exit instead of printing a false success marker
-  - the supported-local guest path on the Mac VM, which is no longer an ES host, was the grounded positive verification path for that bounded `logs` step
-  - `es/app/control_plane_integration_path_test.go` remains the repo-owned verification layer for that same direct API path, including disallowed-caller failures, while staying bounded to publish, submit, status, and cancel coverage in the host-local harness
-  - the focused AGS/ES app integration harness still exists as verification for that path, but it is no longer the only repo-owned activation surface
+  - no repo-owned config adds a caller other than the operator; a second caller gets a narrow prefix with at least two segments, such as `service/release-bot`, and a broad `service/` allowlist is not required
+  - the governed sequencing for a caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs
 
 Current prepare request shape:
 
@@ -970,8 +956,8 @@ starts a program with.
 Current runtime-profile annotation:
 
 - `execution_substrate.runtime_profile`
-  - omitted or empty: the current default `static-script` runtime behavior
-  - `control-plane-normal-shell/v1`: opt in to the bounded Control Plane normal-shell runtime profile
+  - omitted or empty: `static-script/default`, the one runtime profile ES has
+  - any other value: refused as `unsupported_runtime_profile`
 
 Current lifecycle lookup policy:
 
@@ -1036,8 +1022,6 @@ Current successful response shapes:
 - The default example configs keep that ES caller allowlist operator-only:
   - `spiffe://execution.internal/operator/local`
 - `.docs/system_overview/configuration.md`, section "Callers the repository's configs allow", lists every repo-owned config, script and runbook that adds a caller to the AGS and ES allowlists, and the callers each adds
-- The first repo-owned non-operator ES caller activation path is Control Plane at:
-  - `spiffe://execution.internal/service/control-plane`
 - `:prepare` validates request shape, fetches the artifact discovery record from ARS, follows that record to aggregate evidence and payload references, verifies the evidence record with `internal/contracts/evidence`, enforces the current EGS runtime-trust payload against the evidence signer key, reads the configured workload-zone Vault blob from ARS through `internal/contracts/runtimeconfig`, derives the bounded workload-vault handoff directly from that runtime config plus ES `workload_vault_auth.default_mode` and optional Vault CA trust material, and returns bounded preflight success only.
 - `:prepare` evaluates ES Admission Policy Layer v0 before success. When an
   enabled ES admission policy requires payload inspection, `:prepare` may read
@@ -1070,24 +1054,13 @@ Current successful response shapes:
   - `static-script` artifacts
   - Docker target platform when a target platform is present
   - no required runtime capabilities
-- The bounded `control-plane-normal-shell/v1` runtime profile is an explicit prepare/submit-time opt-in using `invocation.annotations["execution_substrate.runtime_profile"]`.
-- The `control-plane-normal-shell/v1` profile:
-  - still requires a `static-script` artifact and Docker target platform
-  - requires `network_access=true`
-  - requires explicit ES config under `execution.runtime_profiles.control_plane_normal_shell`
-  - uses the configured profile image instead of `execution.base_image`
-  - keeps any profile-image tool contents, supported-local image checks, and proof-only shims outside the ES public execution contract; those remain current-slice runtime support and proof scaffolding only
-  - for the repo-owned supported-local runtime surface, requires the configured local profile image to remain available across repeated client runs by disabling Nomad Docker image cleanup in the supported single-node Nomad baseline and by refusing submit-ready when that guardrail is absent
-  - injects `EXEC_CODEX_CLI_PATH`, `EXEC_CODEX_CREDENTIAL_SOURCE`, `EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH`, and `EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD` as non-secret runtime metadata
-  - relies on the existing `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, `VAULT_ADDR`, `EXEC_WORKLOAD_VAULT_AUTH_*`, and workload-zone Vault CA trust handoff for workload-side Vault login and credential-material reads
-- ES does not read the configured Codex credential secret, return it through an API, or broker Vault or Codex tokens for this profile.
-- Successful submit returns the bounded `authority_handoff` read fact assembled from the same selected runtime profile, runtime identity handoff, workload-vault plan, workload-zone Vault config reference, and profile credential-location metadata ES hands to the submitted runtime.
+- ES has one runtime profile, `static-script/default`. The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.
+- Successful submit returns the bounded `authority_handoff` read fact assembled from the same selected runtime profile, runtime identity handoff, workload-vault plan, and workload-zone Vault config reference ES hands to the submitted runtime.
 - `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
   not runtime-config authority or live credential truth.
 - Status returns `authority_handoff` when ES can recover those non-secret facts from the submitted runtime spec. This recovery does not create a run store and does not expose Nomad job IDs, allocation IDs, or task-state detail.
-- The supported-local proof image may realize the configured Codex CLI path with a deterministic proof-only shim. That proves the ES runtime contract for the CP normal-shell path without claiming real upstream Codex service behavior.
-- The producer contract declaration lets clients verify before submission that this ES instance declares `governed-execution-producer/v1`, whether submit is enabled, whether `control-plane-normal-shell/v1` is enabled in config, and that status/cancel JSON plus successful logs/result responses require the current outcome-evidence carriers.
-- The current producer declaration disabled-reason vocabulary distinguishes absent submit configuration with `submit_not_configured` from a configured producer whose optional runtime profile is off with `profile_not_enabled` on that profile entry.
+- The producer contract declaration lets clients verify before submission that this ES instance declares `governed-execution-producer/v1`, whether submit is enabled, and that status/cancel JSON plus successful logs/result responses require the current outcome-evidence carriers.
+- The current producer declaration names absent submit configuration with the disabled reason `submit_not_configured`.
 - The current producer declaration `non_authority` classifications include `not_run_existence_proof` so clients do not mistake static compatibility metadata for live lifecycle observation.
 - The producer contract declaration is not service health, submit readiness, artifact-specific admission proof, run authority, lifecycle truth, credential truth, policy truth, lifecycle write coordination, or scheduler API.
 - ES must not absorb CP attempt/review/checkpoint/finalization semantics.
@@ -1140,10 +1113,6 @@ Current successful response shapes:
   ordinary JSON. This bounded structural defense does not cover reflection,
   `unsafe`, malicious same-package code, arbitrary serializers, secure erasure,
   or authorize logging the aggregate.
-- The complete `control-plane-normal-shell/v1` direct literal submitted-job and
-  authority-handoff golden is ES profile-coverage evidence only. It is
-  source-distinct from the B1 default golden and is neither current CP request
-  bytes nor CP authority over ES semantics.
 - B2's finite assurance is source-bounded and reviewable, not a general
   analyzer. Reliable keyed-submit runtime remains unwired, and native Linux
   runtime validation of the combined candidate remains pending.
@@ -1219,14 +1188,13 @@ Current successful response shapes:
 `Temporary compatibility edge`
 
 - `POST /v1/executions:prepare` is an active milestone surface, not a declared long-term public execution API.
-- `GET /v1/executions:contract` is a current compatibility-gate declaration for CP/IM consumers; it is not a broad capability registry or replacement for readiness checks.
+- `GET /v1/executions:contract` is a current compatibility-gate declaration for consumers; it is not a broad capability registry or replacement for readiness checks.
 - The current container path conventions under `/execution/...` and the current runtime environment variable names are active today, but should not be treated as permanent by default.
 - The current `/execution/run/result` convention and retained tar.gz bundle shape are active for the bounded terminal-result slice, but should not be treated as a general runtime-output platform by default.
 - The current `GET /v1/executions/{run_id}/result` route, public `run_id` lookup, and retained `application/gzip` bundle retrieval shape are the active CP-consumed compatibility path for the bounded terminal-result slice.
 - The current internal execution-locator policy (`run_id -> exec-<run_id>`) and projected-allocation model are current slice mechanics, not a general scheduler abstraction.
 - The current `authority_handoff` JSON field layout, evidence-source labels, and current endpoint/path/env names are compatibility-heavy read vocabulary on reopened request/runtime-identity seams.
 - The current `outcome_evidence` JSON field layout, successful logs/result evidence headers, and observation labels are current-slice read vocabulary, not durable scheduler, log, result, or cancellation architecture.
-- `control-plane-normal-shell/v1` is a bounded compatibility-heavy runtime contract for one CP-owned normal-shell attempt path. It should not be generalized into an arbitrary image/toolchain marketplace or used to absorb CP orchestration semantics into ES.
 
 ### Reopened seams
 
@@ -1706,11 +1674,6 @@ Current workload-visible handoff:
 - when the resolved workload-zone Vault config includes CA material, ES stages:
   - `VAULT_CACERT=/execution/run/platform/workload-vault-ca.pem`
   - `SSL_CERT_FILE=/execution/run/platform/workload-ca-bundle.pem`
-- for `control-plane-normal-shell/v1` only, non-secret Codex credential-location environment inputs:
-  - `EXEC_CODEX_CLI_PATH`
-  - `EXEC_CODEX_CREDENTIAL_SOURCE=workload_vault`
-  - `EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH`
-  - `EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD`
 
 Current ES read handoff surface:
 
@@ -1729,14 +1692,9 @@ Current ES read handoff surface:
   - `jwt_audience`
   - optional CA trust file env/path labels when CA trust material was staged
 - `authority_handoff.runtime_config_refs.workload_zone_vault_config.digest`
-- for `control-plane-normal-shell/v1` only, `authority_handoff.codex_credential_location`
-  - `cli_path`
-  - `credential_source = "workload_vault"`
-  - `vault_secret_path`
-  - `vault_secret_field`
 - `authority_handoff.evidence` labels whether each fact came from the submitted runtime spec, submitted runtime environment, or submitted runtime metadata.
 
-This surface is intentionally non-secret and read-only. It does not state that a workload successfully contacted the endpoint, obtained a JWT-SVID, logged into Vault, holds a Vault token, read a Codex token, or has a live lease.
+This surface is intentionally non-secret and read-only. It does not state that a workload successfully contacted the endpoint, obtained a JWT-SVID, logged into Vault, holds a Vault token, read a secret, or has a live lease.
 
 F0 classifies `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the bounded
 workload-visible discovery contract only. It is not raw SPIRE socket exposure,
@@ -1754,7 +1712,6 @@ Current runtime rules:
 - The backing workspace is not caller-controlled.
 - Caller mounts must not overlap the ES-owned runtime subtree that backs the discovered endpoint.
 - ES also injects non-secret Vault auth metadata through environment variables.
-- ES injects non-secret Codex credential-location metadata only when the bounded Control Plane normal-shell profile is selected.
 - ES does not apply per-workload selector overrides when shaping that Vault auth metadata in the current slice.
 - the slice-1 first implementation slice narrows workload runtime compatibility to platform-controlled non-root workloads:
   - helper runs as `0:0`
@@ -1849,7 +1806,6 @@ The following active edges are compatibility-heavy enough to keep in one place:
 - `ES` currently uses `/v1/executions:prepare` as an active milestone surface rather than a declared long-term public execution API.
 - `internal/contracts/evidence` now separates signed `claims` content from the `seal` envelope, but the package still remains the active shared artifact kernel and therefore still concentrates substantial cross-service meaning.
 - `ES` currently uses `/execution/staged`, `/execution/run`, `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, and the current ES-owned runtime-identity backing layout as active runtime conventions.
-- `ES` currently supports `control-plane-normal-shell/v1` as one bounded annotation-selected runtime-profile overlay for a CP-owned normal-shell attempt path, not as a general runtime-profile framework.
 - `CGS` currently uses `id.conf` as a local policy input format.
 
 ## 12. Reopened Redesign Seams

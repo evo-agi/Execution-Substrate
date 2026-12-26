@@ -99,11 +99,9 @@ execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCVE31431Vulner
 execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest
 
 # es/app: a go command in the system directories of the harness PATH defeats
-# the missing-Go fixture of this one subtest in each test. The runner image
-# has such a go command. The three other subtests of each test stay in the
-# gate.
+# the missing-Go fixture of this one subtest. The runner image has such a go
+# command. The three other subtests of the test stay in the gate.
 execution-substrate/es/app TestSupportedLocalSetupExactGoPreflightBeforeMutation/local_build_path_rejects_missing_Go_before_mutation
-execution-substrate/es/app TestSupportedLocalProofExactGoPreflightBeforeMutation/local_build_path_rejects_missing_Go_before_mutation
 
 # es/app: the mounted-source witness binds its evidence to a source-identity
 # envelope that an operator supplies from a governed source checkout, in the
@@ -278,6 +276,13 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSl
 # Giving the file to another account needs root, so the test skips itself in
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
+
+# Scripts package: the ES upgrade's drop-retired-profile writes es.json again
+# with the owner and group it had, since ES reads it through its group
+# (scripts/remote_alpha_upgrade_es_drop_retired_profile_test.go). Giving the
+# file to another account needs root, so the test skips itself in the step
+# "Test".
+skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESDropRetiredProfileKeepsTheOwnerAsRoot
 
 # Scripts package: the host updates refuse a host where one of Nomad's or the
 # update window's files or folders is not root's alone

@@ -922,7 +922,7 @@ client {
 # that driver is enabled and the Docker plugin is limited (audit INF-02): no
 # privileged containers, and only the capabilities the helper uses to prepare
 # a run and drop to the workload user. ES's bind mounts need volumes enabled.
-# Runtime profile images must survive image garbage collection.
+# ES's local base image must survive image garbage collection.
 plugin "docker" {
   config {
     allow_privileged = false
@@ -1886,7 +1886,7 @@ if [[ "${SUPPORTED_SUBSTRATE_READY}" == "1" ]]; then
 else
   echo "- That Nomad config enables ACLs, but this run did not qualify Nomad, so it makes no claim that ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only) holds Nomad's management token."
 fi
-echo "- That Nomad config disables Docker image cleanup so local runtime-profile images survive completed allocations for repeated supported-local client runs."
+echo "- That Nomad config disables Docker image cleanup so ES's local base image survives completed allocations for repeated supported-local client runs."
 echo "- That Nomad config enables only the Docker driver, refuses privileged containers and allows only the capabilities ES's runtime helper uses; it and Nomad's data directory are root-owned."
 echo "- That Nomad config serves its API and RPC over TLS 1.3 only, with a certificate this script issued in ${NOMAD_TLS_DIR} (key root-only; the CA's key was destroyed after signing). A rerun keeps it until fewer than ${NOMAD_TLS_RENEW_DAYS} days remain, then issues a new one: update nomad.server_spki_sha256 and restart ES after that."
 if [[ "${SUPPORTED_SUBSTRATE_READY}" == "1" ]]; then

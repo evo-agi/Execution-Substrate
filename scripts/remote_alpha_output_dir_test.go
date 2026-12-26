@@ -38,7 +38,6 @@ var remoteAlphaOutputDirCopies = []string{
 	"scripts/internal/remote_alpha_harden_ars_service.sh",
 	"scripts/internal/remote_alpha_harden_egs_service.sh",
 	"scripts/internal/remote_alpha_migrate_vault_service_user.sh",
-	"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh",
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh",
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh",
 	"scripts/internal/remote_alpha_vault_workload_auth_bootstrap.sh",

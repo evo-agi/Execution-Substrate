@@ -213,67 +213,10 @@ func assertDefaultAuthorityHandoff(t *testing.T, handoff *admission.ExecutionAut
 	if handoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != stack.workloadZoneVaultDigest {
 		t.Fatalf("unexpected runtime config refs %+v", handoff.RuntimeConfigRefs)
 	}
-	if handoff.CodexCredentialLocation != nil {
-		t.Fatalf("did not expect codex credential location for default profile: %+v", handoff.CodexCredentialLocation)
-	}
 	if handoff.Evidence.Source != "submitted_runtime_spec" ||
 		handoff.Evidence.IdentityHandoff != "submitted_runtime_environment" ||
 		handoff.Evidence.RuntimeConfigRefs != "submitted_runtime_metadata" {
 		t.Fatalf("unexpected authority evidence %+v", handoff.Evidence)
-	}
-}
-
-func TestSubmitFlowAllowsConfiguredControlPlaneCallerHandoff(t *testing.T) {
-	stack := startSubmitStackWithOptions(t, submitStackOptions{
-		allowedAGSCallerPrefixes:       []string{"operator/local", "service/control-plane"},
-		allowedExecutionCallerPrefixes: []string{"operator/local", "service/control-plane"},
-		publishCallerPath:              "service/control-plane",
-		executionCallerPath:            "service/control-plane",
-	})
-
-	discovery := stack.loadDiscovery(t, stack.publishResponse.ArtifactDigest)
-	var evidence map[string]any
-	readJSONBlob(t, stack.arsRootDir, discovery.Evidence.Digest, &evidence)
-	publication := evidence["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)
-	invoker := publication["invoker"].(map[string]any)
-	if got := invoker["service"]; got != "service/control-plane" {
-		t.Fatalf("expected control-plane invoker service, got %v", got)
-	}
-	if got := invoker["principal"]; got != "spiffe://execution.internal/service/control-plane" {
-		t.Fatalf("expected control-plane invoker principal, got %v", got)
-	}
-
-	response := submitExecutionRequest(t, stack, buildSubmitRequestBody(t, stack))
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", response.StatusCode, strings.TrimSpace(string(mustReadBody(t, response.Body))))
-	}
-
-	var payload admission.SubmitResult
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatalf("decode submit response: %v", err)
-	}
-	if !payload.Success || !payload.Submitted {
-		t.Fatalf("expected successful control-plane submission, got %+v", payload)
-	}
-
-	jobID := stack.nomad.waitForExecutionJob(t, payload.RunID)
-	if jobID != "exec-"+payload.RunID {
-		t.Fatalf("expected job id %q, got %q", "exec-"+payload.RunID, jobID)
-	}
-
-	statusResponse := executionStatusRequestWithCaller(t, stack, payload.RunID, "service/control-plane")
-	defer statusResponse.Body.Close()
-	if statusResponse.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 from control-plane status, got %d body=%s", statusResponse.StatusCode, strings.TrimSpace(string(mustReadBody(t, statusResponse.Body))))
-	}
-	var statusPayload admission.ExecutionStatusResult
-	if err := json.NewDecoder(statusResponse.Body).Decode(&statusPayload); err != nil {
-		t.Fatalf("decode control-plane status response: %v", err)
-	}
-	if !statusPayload.Success || statusPayload.RunID != payload.RunID {
-		t.Fatalf("expected control-plane status for run %q, got %+v", payload.RunID, statusPayload)
 	}
 }
 

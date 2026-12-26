@@ -131,11 +131,11 @@ func TestPublishValidOperatorCallerSucceeds(t *testing.T) {
 	}
 }
 
-func TestPublishAllowsConfiguredControlPlaneCaller(t *testing.T) {
-	stack := startDependencyStackWithAGSAllowedCallers(t, []string{"service/control-plane"})
+func TestPublishAllowsConfiguredServiceCaller(t *testing.T) {
+	stack := startDependencyStackWithAGSAllowedCallers(t, []string{"service/release-bot"})
 	defer stack.shutdownAll(t)
 
-	response := publishArtifactRequest(t, stack, "service/control-plane", false, nil)
+	response := publishArtifactRequest(t, stack, "service/release-bot", false, nil)
 	defer response.Body.Close()
 
 	if response.StatusCode != http.StatusOK {
@@ -151,10 +151,10 @@ func TestPublishAllowsConfiguredControlPlaneCaller(t *testing.T) {
 	readJSONBlob(t, stack.rootDir, discovery.Evidence.Digest, &artifactEvidence)
 	publication := artifactEvidence["claims"].(map[string]any)["package"].(map[string]any)["publication"].(map[string]any)
 	invoker := publication["invoker"].(map[string]any)
-	if got := invoker["service"]; got != "service/control-plane" {
+	if got := invoker["service"]; got != "service/release-bot" {
 		t.Fatalf("expected invoker service derived from configured caller path, got %v", got)
 	}
-	if got := invoker["principal"]; got != "spiffe://execution.internal/service/control-plane" {
+	if got := invoker["principal"]; got != "spiffe://execution.internal/service/release-bot" {
 		t.Fatalf("expected invoker principal derived from configured caller identity, got %v", got)
 	}
 }

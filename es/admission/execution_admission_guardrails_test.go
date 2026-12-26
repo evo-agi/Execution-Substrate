@@ -35,29 +35,28 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 	file := mustParseAdmissionSource(t, "resolved_execution_plan.go")
 	source := mustReadAdmissionSource(t, "resolved_execution_plan.go")
 	privateTypes := map[string]bool{
-		"submitConfigSnapshot":            false,
-		"resolvedTaskResources":           false,
-		"resolvedRuntimeProfile":          false,
-		"resolvedWorkloadVaultPlan":       false,
-		"resolvedMountPlan":               false,
-		"resolvedRuntimeMountInputs":      false,
-		"resolvedRestartPolicy":           false,
-		"resolvedReschedulePolicy":        false,
-		"resolvedJobEnvelope":             false,
-		"resolvedCodexCredentialLocation": false,
-		"resolvedAuthorityPlan":           false,
-		"resolvedPlanFacts":               false,
-		"resolvedExecutionPlan":           false,
-		"resolvedTrustMaterial":           false,
-		"validatedMountArchive":           false,
-		"validatedMountEntry":             false,
-		"resolvedMaterialFacts":           false,
-		"resolvedExecutionMaterial":       false,
-		"hostMaterializationContext":      false,
-		"normalizedSubmitPlacementFacts":  false,
-		"resolvedRunProjection":           false,
-		"resolvedNomadJobProjection":      false,
-		"resolvedExecution":               false,
+		"submitConfigSnapshot":           false,
+		"resolvedTaskResources":          false,
+		"resolvedRuntimeProfile":         false,
+		"resolvedWorkloadVaultPlan":      false,
+		"resolvedMountPlan":              false,
+		"resolvedRuntimeMountInputs":     false,
+		"resolvedRestartPolicy":          false,
+		"resolvedReschedulePolicy":       false,
+		"resolvedJobEnvelope":            false,
+		"resolvedAuthorityPlan":          false,
+		"resolvedPlanFacts":              false,
+		"resolvedExecutionPlan":          false,
+		"resolvedTrustMaterial":          false,
+		"validatedMountArchive":          false,
+		"validatedMountEntry":            false,
+		"resolvedMaterialFacts":          false,
+		"resolvedExecutionMaterial":      false,
+		"hostMaterializationContext":     false,
+		"normalizedSubmitPlacementFacts": false,
+		"resolvedRunProjection":          false,
+		"resolvedNomadJobProjection":     false,
+		"resolvedExecution":              false,
 	}
 	formatMethods := 0
 
@@ -537,7 +536,7 @@ func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 				return validatePlanPayloadProjectionSources(sources)
 			},
 			mutate: func(sources map[string]string) {
-				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", "\tresult.Evidence.Source = \"payload_digest:\" + projection.runtimeProfileName\n\treturn result\n}\n\nfunc buildExecutionAuthorityHandoff", 1)
+				sources["authorityhandoff.go"] = strings.Replace(sources["authorityhandoff.go"], "\t\tAuthorityPath: executionAuthorityPathWorkloadVault,\n", "\t\tAuthorityPath: \"payload_digest:\" + projection.runtimeProfileName,\n", 1)
 			},
 		},
 		{
@@ -8699,7 +8698,6 @@ func planExpectedPostFreezeInventory(target productionBuildTarget) planPostFreez
 	inventory := planPostFreezeInventory{
 		reachable: planInventoryWords(`
 es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff
-es/admission/authorityhandoff.go:executionAuthorityCodexCredential
 es/admission/authorityhandoff.go:executionAuthorityMetadata
 es/admission/authorityhandoff.go:newExecutionAuthorityHandoffProjectionFromResolvedPlan
 es/admission/execution_roots.go:classifyExecutionRootCoordinateRelation
@@ -9235,7 +9233,7 @@ func validatePlanSemanticProducerFreeze(pkg *typedProductionPackage, fixture ...
 		}
 		retainedFieldWrites = append(retainedFieldWrites, occurrence)
 	}
-	wantHydrationWrites := 34 // Exact reviewed assignments in privateReplayReader.plan.
+	wantHydrationWrites := 29 // Exact reviewed assignments in privateReplayReader.plan.
 	if len(fixture) == 1 {
 		wantHydrationWrites = fixture[0].hydrationWrites
 	}
@@ -11184,7 +11182,7 @@ func TestPrepareRejectsUnsupportedRuntimeProfileWithoutRunState(t *testing.T) {
 	fixture = fixture.withPayload(t, policyPayload)
 	request := fixture.prepareRequest()
 	request.Invocation.Annotations = map[string]string{
-		runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
+		runtimeProfileAnnotationKey: retiredControlPlaneNormalShellProfile,
 	}
 
 	arsCalls := map[string]int{}
@@ -11410,7 +11408,6 @@ func TestPublicSubmitAndLifecycleDTOsExcludeCPRunControlGrammar(t *testing.T) {
 		ExecutionAuthorityIdentityHandoff{},
 		ExecutionAuthorityWorkloadVault{},
 		ExecutionAuthorityRuntimeConfigRefs{},
-		ExecutionAuthorityCodexCredential{},
 		ExecutionAuthorityEvidence{},
 	)
 
@@ -11464,7 +11461,6 @@ func TestPublicResultAuthorityAndOutcomeDTOsExcludeRunControlAndLiveAuthorityFie
 		ExecutionAuthorityWorkloadVault{},
 		ExecutionAuthorityRuntimeConfigRefs{},
 		ExecutionAuthorityRuntimeConfigRef{},
-		ExecutionAuthorityCodexCredential{},
 		ExecutionAuthorityEvidence{},
 	)
 
@@ -11520,15 +11516,6 @@ func TestPublicResultAuthorityAndOutcomeDTOsExcludeRunControlAndLiveAuthorityFie
 		}
 	}
 
-	for _, result := range []any{SubmitResult{}, ExecutionStatusResult{}} {
-		assertJSONKeyPathsWritten(t, result, "current control-plane normal-shell credential-location compatibility field",
-			"authority_handoff.codex_credential_location",
-			"authority_handoff.codex_credential_location.credential_source",
-			"authority_handoff.codex_credential_location.vault_secret_path",
-			"authority_handoff.codex_credential_location.vault_secret_field",
-			"authority_handoff.evidence.codex_credential_location",
-		)
-	}
 }
 
 func TestRuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t *testing.T) {
@@ -11544,7 +11531,6 @@ func TestRuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t
 		ExecutionAuthorityWorkloadVault{},
 		ExecutionAuthorityRuntimeConfigRefs{},
 		ExecutionAuthorityRuntimeConfigRef{},
-		ExecutionAuthorityCodexCredential{},
 		ExecutionAuthorityEvidence{},
 		ProducerContractDeclaration{},
 		GovernedExecutionProducerContractDeclaration{},
@@ -11566,27 +11552,15 @@ func TestRuntimeIdentityVaultPublicDTOsExcludeCredentialLeaseAndRawSPIREFields(t
 			"authority_handoff.identity_handoff.jwt_svid_target",
 			"authority_handoff.workload_vault",
 			"authority_handoff.runtime_config_refs",
-			"authority_handoff.codex_credential_location",
-			"authority_handoff.codex_credential_location.vault_secret_path",
-			"authority_handoff.codex_credential_location.vault_secret_field",
 			"authority_handoff.evidence.workload_vault",
 			"authority_handoff.evidence.runtime_config_refs",
-			"authority_handoff.evidence.codex_credential_location",
 		)
 	}
 }
 
 func TestAuthorityHandoffCarriesOnlyNonSecretRuntimeIdentityVaultMetadata(t *testing.T) {
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{
-			name: runtimeProfileControlPlaneNormalShell,
-			env: map[string]string{
-				codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-				codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-				codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-				codexCredentialVaultSecretFieldEnvKey: "runtime_profile_key_label",
-			},
-		},
+		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
 		runtimeIdentityHandoff{
 			endpointEnvKey: runtimeIdentityEndpointEnvKey,
 			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
@@ -11915,60 +11889,6 @@ func TestDefaultAuthorityHandoffExcludesLiveCredentialAndRetainedResultAuthority
 	)
 }
 
-func TestControlPlaneNormalShellAuthorityHandoffOnlyCarriesCredentialLocationCompatibility(t *testing.T) {
-	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{
-			name: runtimeProfileControlPlaneNormalShell,
-			env: map[string]string{
-				codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-				codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-				codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-				codexCredentialVaultSecretFieldEnvKey: "api_key",
-			},
-		},
-		runtimeIdentityHandoff{
-			endpointEnvKey: runtimeIdentityEndpointEnvKey,
-			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
-		},
-		esconfig.ResolvedWorkloadVaultAuthPlan{
-			Mode:        esconfig.WorkloadVaultAuthModeVaultIdentityJWT,
-			Address:     "https://vault.internal:8200",
-			AuthMount:   "jwt",
-			AuthRole:    "execution",
-			JWTAudience: "vault",
-		},
-		testWorkloadZoneVaultConfigDigest,
-		stagedWorkloadTrustMaterial{},
-	))
-	if handoff.CodexCredentialLocation == nil ||
-		handoff.CodexCredentialLocation.CredentialSource != codexCredentialSourceWorkloadVault ||
-		handoff.CodexCredentialLocation.VaultSecretPath != "proof-secrets/data/codex-runtime-profile" ||
-		handoff.CodexCredentialLocation.VaultSecretField != "api_key" {
-		t.Fatalf("expected current non-secret credential-location compatibility metadata, got %+v", handoff.CodexCredentialLocation)
-	}
-
-	payload := mustMarshalAdmissionTestJSON(t, handoff)
-	assertTextOmitsAll(t, payload,
-		`"token"`,
-		`"lease"`,
-		`"approval"`,
-		`"vault_token"`,
-		`"codex_token"`,
-		`"credential_material"`,
-		`"credential_value"`,
-		`"secret_material"`,
-		`"secret_value"`,
-		`"scheduler_id"`,
-		`"operator_authorization"`,
-		`"workflow"`,
-		`"workflow_id"`,
-		`"checkpoint"`,
-		`"finalization"`,
-		`"retained_result_authority"`,
-		`"retained_result_id"`,
-	)
-}
-
 func TestOutcomeEvidenceLabelsRemainBoundedCompatibilityVocabulary(t *testing.T) {
 	projection := LifecycleProjection{Source: lifecycleProjectionSourceNomad, Revision: "opaque-c3-read-token"}
 
@@ -12052,7 +11972,6 @@ func TestLifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
 		ExecutionAuthorityWorkloadVault{},
 		ExecutionAuthorityRuntimeConfigRefs{},
 		ExecutionAuthorityRuntimeConfigRef{},
-		ExecutionAuthorityCodexCredential{},
 		ExecutionAuthorityEvidence{},
 	)
 
@@ -12122,19 +12041,14 @@ func TestLifecycleCompatibilityDTOsAndEvidenceStayNonAuthority(t *testing.T) {
 		"authority_handoff.runtime_profile",
 		"authority_handoff.workload_vault",
 		"authority_handoff.runtime_config_refs",
-		"authority_handoff.codex_credential_location",
 		"authority_handoff.evidence.source",
 		"authority_handoff.evidence.runtime_profile",
 		"authority_handoff.evidence.workload_vault",
 		"authority_handoff.evidence.runtime_config_refs",
-		"authority_handoff.evidence.codex_credential_location",
 	)
 
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
-	}
-	if runtimeProfileControlPlaneNormalShell != "control-plane-normal-shell/v1" {
-		t.Fatalf("control-plane normal-shell profile compatibility name changed to %q", runtimeProfileControlPlaneNormalShell)
 	}
 
 	projection := lifecycleProjectionFromNomad(42, 314)
@@ -12291,37 +12205,6 @@ func TestLifecycleProjectionAuthorityLabelsStayNomadReadModelOnly(t *testing.T) 
 		"proof payload",
 		"raw log payload",
 	)
-}
-
-func TestControlPlaneNormalShellProfileKeepsImageAndMetadata(t *testing.T) {
-	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
-		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
-	}
-	if runtimeProfileControlPlaneNormalShell != "control-plane-normal-shell/v1" {
-		t.Fatalf("control-plane normal-shell profile compatibility name changed to %q", runtimeProfileControlPlaneNormalShell)
-	}
-
-	profile, err := resolveExecutionRuntimeProfile(controlPlaneNormalShellProfileExecutionConfig(), PrepareRequest{
-		Invocation: ArtifactInvocation{
-			Annotations: map[string]string{
-				runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
-			},
-		},
-	}, preparedArtifact{
-		manifest: Manifest{
-			ArtifactType: "static-script",
-		},
-		networkAccess: true,
-	})
-	if err != nil {
-		t.Fatal("expected existing control-plane normal-shell profile to resolve")
-	}
-	if profile.name != runtimeProfileControlPlaneNormalShell ||
-		profile.image != "execution-substrate/control-plane-normal-shell:test" ||
-		profile.env[codexCLIPathEnvKey] != "/usr/local/bin/codex" ||
-		profile.env[codexCredentialSourceEnvKey] != codexCredentialSourceWorkloadVault {
-		t.Fatal("expected existing profile image and non-secret metadata compatibility")
-	}
 }
 
 func TestRuntimeSupportFixtureIsHermetic(t *testing.T) {

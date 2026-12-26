@@ -7,8 +7,8 @@ model decision for Milestone 2C.1.
 
 It answers only the questions needed to keep ES public admission, execution
 handoff, lifecycle projection, retained-result ownership, runtime handoff, and
-current CP compatibility explicit for the current governed execution path. It
-does not settle:
+current client compatibility explicit for the current governed execution path.
+It does not settle:
 
 - Workstream D policy/authorization redesign
 - Workstream E runtime-config ownership redesign beyond the E0
@@ -115,12 +115,10 @@ evidence.
   approval, hold/resume/reject, Temporal, or workflow grammar,
   `authority_handoff` remains non-secret handoff evidence only,
   `lifecycle_projection` remains Nomad-backed with `source=nomad` and an
-  opaque same-run read-coordination `revision`, current
-  status/logs/result/cancel compatibility remains unchanged, and
-  `control-plane-normal-shell/v1`
-  compatibility remains unchanged. It does not redesign runtime behavior,
-  retained results, runtime identity, Vault handoff, Nomad integration, or
-  Control Plane behavior.
+  opaque same-run read-coordination `revision`, and current
+  status/logs/result/cancel compatibility remains unchanged. It does not
+  redesign runtime behavior, retained results, runtime identity, Vault
+  handoff, Nomad integration, or Control Plane behavior.
 - Submit idempotency, submit correlation, and recovery are a target-only
   reopened seam documented in
   `.docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md`.
@@ -182,8 +180,9 @@ evidence.
 - C3 is the focused tests/docs guardrail slice for retained-result and
   `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
   C3 pins that retained result bundles remain ES-owned opaque output artifacts
-  and that CP may materialize, review, checkpoint, and finalize retained result
-  contents semantically, but CP does not own the retained bundle as run-control
+  and that a client may materialize, review, checkpoint, and finalize retained
+  result contents semantically, but does not own the retained bundle as
+  run-control
   state. Retained result references, paths, manifests, archives, `.out`
   copies, and materialized workspaces are evidence/projection or
   implementation detail, not orchestration authority.
@@ -196,9 +195,8 @@ evidence.
   handoff remains workload-side and non-secret; ES does not become a Vault
   token broker or Codex credential broker. `outcome_evidence` remains bounded
   evidence/projection; current labels remain compatibility surfaces.
-  `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
+  The `execution_substrate.runtime_profile` annotation remains preserved unless
+  an explicit migration/versioning plan exists.
 - C4 is the focused tests/docs guardrail slice for runtime identity and Vault
   handoff boundaries. C4 is guardrail work, not runtime redesign and not live
   helper execution. Runtime identity acquisition is workload-side or
@@ -218,16 +216,15 @@ evidence.
   socket access to workloads as public ES grammar.
   `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the workload-facing identity
   endpoint contract rather than raw SPIRE socket access. Runtime identity and
-  Vault handoff evidence remains non-authoritative and redacted. CP may
-  consume runtime identity/Vault handoff evidence, but CP does not own
+  Vault handoff evidence remains non-authoritative and redacted. A client may
+  consume runtime identity/Vault handoff evidence, but does not own
   credential acquisition, Vault tokens, SPIRE identity issuance, or ES runtime
   handoff boundaries. IM and Maintenance Agent may report
   diagnostics/readiness/status, but do not own runtime identity or Vault
-  authority. `control-plane-normal-shell/v1` and
-  `execution_substrate.runtime_profile` compatibility remain preserved unless
-  an explicit migration/versioning plan exists. Existing workload-auth Remote
-  Alpha helpers remain bounded operator/support surfaces, not ES token
-  brokerage or production Vault readiness.
+  authority. The `execution_substrate.runtime_profile` annotation remains
+  preserved unless an explicit migration/versioning plan exists. Existing
+  workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
+  not ES token brokerage or production Vault readiness.
 - C5 is the focused tests/docs guardrail slice for current
   status/logs/result/cancel compatibility and non-authority posture. C5 is
   guardrail work, not runtime redesign, live proof, or remote validation.
@@ -244,8 +241,8 @@ evidence.
   must not be newly sanitized, interpreted, or promoted into authority.
 - C6 is ES Admission Policy Layer v0. C6 is a Workstream C admission
   extension, not the Workstream D CGS/EGS policy-language redesign. ES owns
-  final admission policy for ES-bound executions. Control Plane may later
-  preflight or render ES policy decisions, but CP is not the final ES
+  final admission policy for ES-bound executions. A client may preflight or
+  render ES policy decisions, but no client is the final ES
   admission gate. IM remains readiness, provenance, and diagnostics only.
   C6 adds a small ES-local, replaceable policy-evaluation seam in the shared
   `:prepare`/`:submit` admission path with typed context, decision, policy ID,
@@ -484,10 +481,9 @@ evidence.
   storage/registration/discoverability authority, EGS trust publication, CP
   orchestration semantics, runtime credential minting/brokerage/storage, or
   semantic interpretation of retained result contents.
-- Control Plane owns orchestration, Temporal workflow state, review,
-  checkpoint, finalization, intervention, and operator-facing control
-  semantics. CP consumes accepted ES surfaces but does not define ES core
-  contracts.
+- Orchestration, workflow state, review, checkpoint, finalization,
+  intervention, and operator-facing control semantics belong to a
+  consumer, not to ES, and no consumer defines ES core contracts.
 - ES must not absorb CP attempt/review/checkpoint/finalization semantics.
 - IM readiness/profile/support-bundle/provenance artifacts remain
   evidence/projection/diagnostics only; they do not become ES or CP authority.
@@ -502,12 +498,10 @@ evidence.
 - ES resolves payload bytes through designed ARS discovery and explicit
   evidence/payload relationships. It does not treat `artifact_digest` as the
   payload locator by hidden equality.
-- `invocation.annotations["execution_substrate.runtime_profile"]` and the
-  bounded `control-plane-normal-shell/v1` profile remain explicit compatibility
-  edges on a reopened ES runtime/package seam.
-- `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
+- `invocation.annotations["execution_substrate.runtime_profile"]` remains an
+  explicit compatibility edge on a reopened ES runtime/package seam.
+- The `execution_substrate.runtime_profile` annotation remains preserved
+  unless an explicit migration/versioning plan exists.
 - `lifecycle_projection`, `authority_handoff`, and `outcome_evidence` remain
   bounded additive read surfaces. They do not become scheduler identity, write
   coordination, credential truth, approval truth, or CP lifecycle state.
@@ -516,9 +510,9 @@ evidence.
   workload-zone Vault semantics.
 - ES retained results remain opaque output bundles. They do not become CP
   checkpoint, review, finalization, or orchestration state.
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 
 ## 3. Surface classes used here
 
@@ -557,11 +551,11 @@ evidence.
 | Payload/runtime package resolution | `stable contract` | ES resolves payload bytes through designed ARS discovery plus explicit evidence/payload relationships, cross-checks those facts against aggregate evidence, and keeps descriptor/manifest support outside ES hot-path public grammar. |
 | Workload-zone Vault runtime-config lookup | `bounded slice rule` | ES is the current consumer and lookup orchestrator during `:prepare` and `:submit`: it reads the validated startup ref, fetches the ARS blob by digest, and decodes typed `internal/contracts/runtimeconfig` data. Runtime-config semantics live in that contract surface, ARS owns blob read by digest only, and no ACS hop exists. |
 | Current `/execution/...` runtime path conventions | `temporary compatibility edge` | `/execution/staged`, `/execution/run`, `/execution/run/result`, and the run-scoped runtime-identity backing tree remain current runtime/package conventions only. |
-| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations["execution_substrate.runtime_profile"]` plus `control-plane-normal-shell/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`. |
+| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations["execution_substrate.runtime_profile"]` selects the runtime profile. ES has one, `static-script/default`, which an omitted or empty annotation means; any other value fails `:prepare`/`:submit`. |
 | `authority_handoff` read surface | `bounded slice rule` | Additive non-secret runtime handoff evidence on submit/status for facts ES selected and handed off. |
 | `outcome_evidence` read surface | `bounded slice rule` | Additive response evidence on status/cancel JSON and successful logs/result responses for current Nomad or retained-result observations. |
 | Retained opaque result bundles | `stable contract` | ES retains opaque output bundles outside staging and serves them through the current bounded result surface without interpreting their contents as CP state. |
-| Current CP governed path consumption | `temporary compatibility edge` | Preserve AGS publish plus ES contract/prepare/submit/status/logs/result/cancel over HTTPS+mTLS for the current CP consumer path without importing CP orchestration grammar into ES. |
+| Current governed path consumption | `temporary compatibility edge` | Preserve AGS publish plus ES contract/prepare/submit/status/logs/result/cancel over HTTPS+mTLS for current clients without importing a consumer's orchestration grammar into ES. |
 | Runtime identity handoff ownership | `bounded slice rule` | Current handoff is ES-selected and platform-delivered. `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is bounded workload-visible discovery only; the supervisor/helper implements the endpoint; SPIRE owns JWT-SVID issuance; Vault owns token/secret/lease issuance after workload-side login. |
 
 ES does not own:
@@ -577,15 +571,15 @@ ES does not own:
 
 | Edge | Reason | Scope | Affected contract or boundary | Visibility | Removal condition |
 | --- | --- | --- | --- | --- | --- |
-| Current CP governed execution consumer path | Preserve the first repo-owned non-operator governed execution path while Workstream C clarifies ES-owned public semantics. | AGS publish plus ES `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `POST /v1/executions:submit`, `GET /v1/executions/{run_id}/status`, `GET /v1/executions/{run_id}/logs`, `GET /v1/executions/{run_id}/result`, and `POST /v1/executions/{run_id}:cancel` over HTTPS+mTLS for the current CP consumer path only. | ES public execution contract and ES/CP consumer boundary. | `system-visible` | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |
+| Current governed execution client path | Preserve the governed execution path that clients use while Workstream C clarifies ES-owned public semantics. | AGS publish plus ES `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `POST /v1/executions:submit`, `GET /v1/executions/{run_id}/status`, `GET /v1/executions/{run_id}/logs`, `GET /v1/executions/{run_id}/result`, and `POST /v1/executions/{run_id}:cancel` over HTTPS+mTLS only. | ES public execution contract and ES consumer boundary. | `system-visible` | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |
 | `GET /v1/executions:contract` producer declaration | Preserve the current producer-side compatibility gate without promoting it into broad runtime authority. | Read-only declaration of the current governed-execution producer contract, runtime-profile enablement, and mandatory outcome-evidence carriers only. | ES public execution contract and ES/CP/IM compatibility boundary. | `system-visible` | Remove or change only after a replacement compatibility-gate surface or explicit versioning/deprecation plan is documented first. |
 | `POST /v1/executions:prepare` bounded preflight surface | Preserve artifact-specific preflight proof without widening it into hidden orchestration or proto-run creation. | Request validation, upstream composition, evidence/trust/runtime-config verification, and bounded preflight success only. | ES public execution contract and ES admission boundary. | `system-visible` | Remove or change only after a documented replacement preparation model, deprecation path, or explicit versioning plan exists. |
-| `invocation.annotations["execution_substrate.runtime_profile"]` plus `control-plane-normal-shell/v1` and the current `static-script` overlay | Preserve the accepted CP normal-shell runtime selection path without widening it into a package-kind redesign or CP control-plane transfer. | Annotation-selected ES runtime-profile choice and the bounded `static-script` runtime overlay for the current CP normal-shell attempt slice only. | ES request contract and ES runtime-boundary contract. | `system-visible` | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and coordinated compatibility/versioning plan are documented first. |
+| `invocation.annotations["execution_substrate.runtime_profile"]` | Preserve runtime-profile selection by annotation without widening it into a package-kind redesign. | Annotation-selected ES runtime-profile choice only; `static-script/default` is the one profile, and it is selected by leaving the annotation out. | ES request contract and ES runtime-boundary contract. | `system-visible` | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and coordinated compatibility/versioning plan are documented first. |
 | Current `/execution/staged`, `/execution/run`, `/execution/run/result`, and run-scoped runtime-identity path conventions | Preserve the current execution-package/runtime layout while the runtime/package seam remains reopened. | Current container-visible runtime paths, retained-result directory convention, and runtime-identity backing-tree conventions only. | ES runtime package boundary and ES runtime handoff boundary. | `local-runtime-only` | Remove or change only after a documented runtime-boundary redesign re-derives the execution-package layout and reserved-path conventions first. |
-| Current `authority_handoff` field names and evidence-source labels | Preserve the current CP/IM-consumable runtime handoff evidence vocabulary while the request/runtime-identity seam remains open. | Submit/status `authority_handoff` JSON field names, nested shape, and evidence labels only. | ES public execution contract and ES runtime handoff boundary. | `system-visible` | Remove or change only after a documented replacement handoff vocabulary and explicit compatibility/versioning plan exist. |
+| Current `authority_handoff` field names and evidence-source labels | Preserve the current client-visible runtime handoff evidence vocabulary while the request/runtime-identity seam remains open. | Submit/status `authority_handoff` JSON field names, nested shape, and evidence labels only. | ES public execution contract and ES runtime handoff boundary. | `system-visible` | Remove or change only after a documented replacement handoff vocabulary and explicit compatibility/versioning plan exist. |
 | Current `authority_handoff.runtime_config_refs` digest evidence | Preserve the non-secret handoff evidence that identifies which workload-zone Vault config digest ES selected without promoting it into authority. | `authority_handoff.runtime_config_refs.workload_zone_vault_config.digest` only. It is evidence, not runtime-config authority, live credential truth, or token/lease truth. | ES public execution contract, Workstream E runtime-config boundary, and ES runtime handoff boundary. | `system-visible` | Remove or change only after a documented replacement handoff-evidence vocabulary and explicit compatibility/versioning plan exist. |
 | Current `outcome_evidence` JSON field layout and successful logs/result evidence headers | Preserve the current consumer evidence-parsing vocabulary while lifecycle observation remains bounded to the current Nomad/retained-result slice. | Status/cancel JSON `outcome_evidence`, successful logs/result outcome headers, and the current observation/access-class labels only. | ES public lifecycle contract. | `system-visible` | Remove or change only after a documented replacement observation vocabulary and explicit compatibility/versioning plan exist. |
-| Current `GET /v1/executions/{run_id}/result` route plus retained `application/gzip` bundles keyed by public `run_id` | Preserve the current retained-result retrieval path while the longer-term result-materialization seam remains open. | Public result-route path, `run_id`-keyed lookup, `application/gzip` media type, opaque tar.gz result-bundle behavior, and the current CP-consumed result retrieval path only. | ES public result contract, retained-result boundary, and ES/CP consumer boundary. | `system-visible` | Remove or change only after a documented replacement result-retrieval surface or explicit compatibility/versioning plan exists. |
+| Current `GET /v1/executions/{run_id}/result` route plus retained `application/gzip` bundles keyed by public `run_id` | Preserve the current retained-result retrieval path while the longer-term result-materialization seam remains open. | Public result-route path, `run_id`-keyed lookup, `application/gzip` media type, opaque tar.gz result-bundle behavior, and the current result retrieval path only. | ES public result contract, retained-result boundary, and ES consumer boundary. | `system-visible` | Remove or change only after a documented replacement result-retrieval surface or explicit compatibility/versioning plan exists. |
 
 ### 4D. Current relationship map
 
@@ -738,8 +732,8 @@ facts confer zero staging, provider, runtime, publication or lifecycle
 authority. Static guards restrict the composer and its internal imports to
 the selected private call graph. Public structural reliable-request refusal,
 unkeyed Submit, authentication-before-existence-disclosure, conflict privacy
-and bounded CP compatibility remain current invariants. ES owns admission and
-runtime facts and Nomad owns the current accepted-execution lifecycle.
+and bounded client compatibility remain current invariants. ES owns admission
+and runtime facts and Nomad owns the current accepted-execution lifecycle.
 Coordinator durable programme progression is a separate strategic
 responsibility. IM and MA are supplementary. Bridge does not establish run
 truth. Operational startup, public ingress and first-effect authorization
@@ -821,7 +815,7 @@ remain outside this candidate.
   package-kind redesign or transfer CP control semantics into ES.
 - Do not turn retained result bundles into CP checkpoint/review/finalization
   state or ES-owned orchestration state.
-- Any change that breaks the current CP path, runtime-profile annotation/path,
+- Any change that breaks the current client path, runtime-profile annotation,
   `authority_handoff` vocabulary, `outcome_evidence` vocabulary, or current
   result-route path/lookup/`application/gzip` bundle behavior requires an explicit
   compatibility, drain, migration, or versioning plan first.
@@ -860,37 +854,35 @@ C3 guardrail tests are intentionally narrow. They may assert retained result
 ownership, result-route compatibility shape, public result and
 authority-handoff grammar exclusions, bounded `outcome_evidence` label
 compatibility, non-secret `authority_handoff` posture, runtime identity/Vault
-handoff non-broker posture, and `control-plane-normal-shell/v1` compatibility.
-They must not redesign retained results, runtime identity, Vault handoff, Nomad
-integration, Control Plane behavior, logs/result/cancel behavior, AGS, ARS, or
+handoff non-broker posture, and the runtime-profile annotation. They must not
+redesign retained results, runtime identity, Vault handoff, Nomad integration,
+Control Plane behavior, logs/result/cancel behavior, AGS, ARS, or
 Infrastructure Manager behavior.
 
 C4 guardrail tests are intentionally narrow. They may assert runtime identity
 and Vault handoff public DTO exclusions, non-secret `authority_handoff`
 credential-location/configuration metadata, workload-zone Vault config as
 non-secret metadata, `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as the workload-facing
-endpoint contract, Remote Alpha workload-auth evidence as evidence/projection
-only, and unchanged `control-plane-normal-shell/v1` compatibility. They must
-not redesign runtime identity, Vault handoff, retained results, lifecycle,
-Nomad integration, AGS, ARS, Control Plane, Infrastructure Manager, or
-Maintenance Agent behavior, and they must not run live Vault, SPIRE,
-reset/unseal, workload-auth, renewal, CP proof, IM refresh, support-bundle,
-binary deployment, or remote mutation helpers.
+endpoint contract, and Remote Alpha workload-auth evidence as
+evidence/projection only. They must not redesign runtime identity, Vault
+handoff, retained results, lifecycle, Nomad integration, AGS, ARS, Control
+Plane, Infrastructure Manager, or Maintenance Agent behavior, and they must
+not run live Vault, SPIRE, reset/unseal, workload-auth, renewal, CP proof, IM
+refresh, support-bundle, binary deployment, or remote mutation helpers.
 
 C5 guardrail tests are intentionally narrow. They may assert current
 status/logs/result/cancel response envelopes, successful logs/result
 outcome-evidence headers, bounded `outcome_evidence` label compatibility,
 opaque `lifecycle_projection` read-coordination posture, backend-ID
 non-authority, non-secret `authority_handoff` posture where it appears near
-status/cancel, raw logs/result payload opacity, generated-artifact
-non-authority, and unchanged `control-plane-normal-shell/v1` compatibility.
-They must not redesign status, logs, result, cancel, retained results,
-runtime identity, Vault handoff, lifecycle, submit, Nomad integration, AGS,
-ARS, Control Plane, Infrastructure Manager, or Maintenance Agent behavior.
-They must not require new sanitization or interpretation of raw logs/result
-payloads, and they must not run live proof, remote validation, Vault, SPIRE,
-reset/unseal, workload-auth, renewal, CP proof, IM refresh, support-bundle,
-binary deployment, or remote mutation helpers.
+status/cancel, raw logs/result payload opacity, and generated-artifact
+non-authority. They must not redesign status, logs, result, cancel, retained
+results, runtime identity, Vault handoff, lifecycle, submit, Nomad
+integration, AGS, ARS, Control Plane, Infrastructure Manager, or Maintenance
+Agent behavior. They must not require new sanitization or interpretation of
+raw logs/result payloads, and they must not run live proof, remote
+validation, Vault, SPIRE, reset/unseal, workload-auth, renewal, CP proof, IM
+refresh, support-bundle, binary deployment, or remote mutation helpers.
 
 ## 7. Resolved-plan truth and finite source inventories
 
@@ -926,9 +918,8 @@ mode, timeout, CPU and memory, runtime-profile name and selected image,
 artifact/payload/derivation/output identities, one typed runtime command,
 semantic environment, ordered governed mounts, network access, current
 authority inputs, runtime-support digest, runtime-identity tmpfs size, and the
-fixed job envelope. Its authority plan contains runtime-profile identity, the
-genuinely optional Codex credential-location subcomponent, workload Vault plan,
-configuration digest, and trust-presence facts.
+fixed job envelope. Its authority plan contains runtime-profile identity,
+workload Vault plan, configuration digest, and trust-presence facts.
 
 Raw payload, runtime-support, parsed mount, and trust bytes are owned by the
 separate private `resolvedExecutionMaterial`. Cleaned staging root, qualified

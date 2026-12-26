@@ -212,7 +212,7 @@ client_next_step_for_category() {
       fi
       ;;
     "$(client_category_substrate)")
-      printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
+      printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
       ;;
     "$(client_category_execution)")
       case "${cause}" in

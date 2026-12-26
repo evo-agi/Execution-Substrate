@@ -76,30 +76,6 @@ func TestExecutionConfigEffectiveRuntimeIdentityTmpfsSizeUsesExplicitValue(t *te
 	}
 }
 
-func TestExecutionConfigValidateAllowsEnabledControlPlaneNormalShellProfile(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeProfiles: RuntimeProfilesConfig{
-			ControlPlaneNormalShell: ControlPlaneNormalShellProfileConfig{
-				Enabled:                    true,
-				Image:                      "execution-substrate/control-plane-normal-shell:supported-local",
-				CodexCLIPath:               "/usr/local/bin/codex",
-				CredentialVaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-				CredentialVaultSecretField: "api_key",
-			},
-		},
-		RetainedResultAuth: RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/tmp/es-auth/key"},
-	}
-
-	if err := cfg.Validate("execution"); err != nil {
-		t.Fatalf("expected enabled control-plane normal-shell profile to validate, got %v", err)
-	}
-}
-
 func TestRetainedResultAuthConfigRequiresCanonicalExplicitInputs(t *testing.T) {
 	valid := ExecutionConfig{
 		StagingRootDir:             "/tmp/es-stage",
@@ -174,7 +150,6 @@ func TestRetainedResultSubmitExamplesPassFullConfigValidation(t *testing.T) {
 	for _, name := range []string{
 		"es.json",
 		"es.configured_literal_policy_demo.json",
-		"es.operator_and_control_plane.json",
 	} {
 		t.Run(name, func(t *testing.T) {
 			data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", name)))
@@ -242,71 +217,6 @@ func TestPlacementUsesExecutionRootsWithoutPadding(t *testing.T) {
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "retained_result_auth.key_file") {
 			t.Fatalf("key inside normalized execution root was accepted: %v", err)
 		}
-	}
-}
-
-func TestExecutionConfigValidateRejectsIncompleteControlPlaneNormalShellProfile(t *testing.T) {
-	cfg := ExecutionConfig{
-		StagingRootDir:             "/tmp/es-stage",
-		ResultsRootDir:             "/tmp/es-results",
-		BaseImage:                  "alpine:3.20",
-		RuntimeSupportBinary:       "/usr/local/bin/es-runtime-support",
-		SPIREWorkloadAPISocketPath: "/run/spire/sockets/agent.sock",
-		RuntimeProfiles: RuntimeProfilesConfig{
-			ControlPlaneNormalShell: ControlPlaneNormalShellProfileConfig{
-				Enabled: true,
-			},
-		},
-	}
-
-	err := cfg.Validate("execution")
-	if err == nil {
-		t.Fatalf("expected validation error for incomplete control-plane normal-shell profile")
-	}
-	if !strings.Contains(err.Error(), "control_plane_normal_shell.image") {
-		t.Fatalf("expected profile image validation error, got %v", err)
-	}
-
-	cfg.RuntimeProfiles.ControlPlaneNormalShell.Image = "execution-substrate/control-plane-normal-shell:supported-local"
-	cfg.RuntimeProfiles.ControlPlaneNormalShell.CodexCLIPath = "codex"
-	err = cfg.Validate("execution")
-	if err == nil || !strings.Contains(err.Error(), "codex_cli_path") {
-		t.Fatalf("expected codex_cli_path validation error, got %v", err)
-	}
-}
-
-func TestExecutionConfigValidateRejectsInvalidControlPlaneNormalShellCredentialFields(t *testing.T) {
-	profile := ControlPlaneNormalShellProfileConfig{
-		Enabled:                    true,
-		Image:                      "execution-substrate/control-plane-normal-shell:supported-local",
-		CodexCLIPath:               "/usr/local/bin/codex",
-		CredentialVaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-		CredentialVaultSecretField: "api_key",
-	}
-	for _, tc := range []struct {
-		name string
-		want string
-		edit func(*ControlPlaneNormalShellProfileConfig)
-	}{
-		{"missing codex CLI path", "control_plane_normal_shell.codex_cli_path is required when enabled", func(p *ControlPlaneNormalShellProfileConfig) { p.CodexCLIPath = "" }},
-		{"missing credential secret path", "control_plane_normal_shell.credential_vault_secret_path is required when enabled", func(p *ControlPlaneNormalShellProfileConfig) { p.CredentialVaultSecretPath = "" }},
-		{"credential secret path with leading slash", "control_plane_normal_shell.credential_vault_secret_path must be a Vault API path without a leading slash", func(p *ControlPlaneNormalShellProfileConfig) {
-			p.CredentialVaultSecretPath = "/proof-secrets/data/codex-runtime-profile"
-		}},
-		{"credential secret path with traversal", "control_plane_normal_shell.credential_vault_secret_path must not contain path traversal segments", func(p *ControlPlaneNormalShellProfileConfig) {
-			p.CredentialVaultSecretPath = "proof-secrets/../codex-runtime-profile"
-		}},
-		{"missing credential secret field", "control_plane_normal_shell.credential_vault_secret_field is required when enabled", func(p *ControlPlaneNormalShellProfileConfig) { p.CredentialVaultSecretField = "" }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := validSubmitTestConfig().Execution
-			cfg.RuntimeProfiles.ControlPlaneNormalShell = profile
-			tc.edit(&cfg.RuntimeProfiles.ControlPlaneNormalShell)
-			err := cfg.Validate("execution")
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Validate() = %v, want an error containing %q", err, tc.want)
-			}
-		})
 	}
 }
 
@@ -1094,8 +1004,8 @@ func assertConfigValidationErrorOmitsLiteral(t *testing.T, err error, unsafeLite
 func TestConfigValidateAllowsNarrowSPIFFEPathPrefixes(t *testing.T) {
 	cfg := validTestConfig()
 	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{
-		"service/control-plane",
-		"service/control-plane/provider",
+		"service/release-bot",
+		"service/release-bot/provider",
 		"operator/local",
 	}
 
@@ -1116,17 +1026,17 @@ func TestConfigValidateRejectsBroadOrMalformedSPIFFEPathPrefixes(t *testing.T) {
 		{name: "dotdot", prefix: ".."},
 		{name: "single segment service", prefix: "service"},
 		{name: "single segment operator", prefix: "operator"},
-		{name: "leading slash", prefix: "/service/control-plane"},
-		{name: "trailing slash", prefix: "service/control-plane/"},
-		{name: "empty middle segment", prefix: "service//control-plane"},
-		{name: "dot segment", prefix: "service/./control-plane"},
-		{name: "dotdot segment", prefix: "service/../control-plane"},
-		{name: "full spiffe uri", prefix: "spiffe://execution.internal/service/control-plane"},
+		{name: "leading slash", prefix: "/service/release-bot"},
+		{name: "trailing slash", prefix: "service/release-bot/"},
+		{name: "empty middle segment", prefix: "service//release-bot"},
+		{name: "dot segment", prefix: "service/./release-bot"},
+		{name: "dotdot segment", prefix: "service/../release-bot"},
+		{name: "full spiffe uri", prefix: "spiffe://execution.internal/service/release-bot"},
 		// Since the shared rule in internal/callerallowlist (PR 27 red-team R6):
 		// prefixes no canonical caller path can match.
-		{name: "leading whitespace", prefix: " service/control-plane"},
-		{name: "space inside a segment", prefix: "service/control plane"},
-		{name: "query", prefix: "service/control-plane?x"},
+		{name: "leading whitespace", prefix: " service/release-bot"},
+		{name: "space inside a segment", prefix: "service/release bot"},
+		{name: "query", prefix: "service/release-bot?x"},
 		{name: "percent encoding", prefix: "service/control%2Dplane"},
 		{name: "non-ASCII letter", prefix: "service/contröl-plane"},
 	}
@@ -1658,6 +1568,47 @@ func validTestConfig() Config {
 	}
 }
 
+// A config written for the retired control-plane-normal-shell/v1 profile is
+// refused at startup, enabled or not, so an operator removes the block instead
+// of believing it still has an effect.
+func TestLoadRefusesTheRetiredRuntimeProfileBlock(t *testing.T) {
+	load := func(t *testing.T, change func(execution map[string]any)) error {
+		t.Helper()
+		data, err := os.ReadFile(testutil.Path(filepath.Join(".examples", "config", "es.json")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc = testutil.WithFreshSigningKeys(t, doc)
+		change(doc["execution"].(map[string]any))
+		if data, err = json.Marshal(doc); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Load(writeTempConfig(t, string(data)))
+		return err
+	}
+	if err := load(t, func(map[string]any) {}); err != nil {
+		t.Fatalf("control: the example without the block must load: %v", err)
+	}
+	for _, enabled := range []bool{true, false} {
+		err := load(t, func(execution map[string]any) {
+			execution["runtime_profiles"] = map[string]any{"control_plane_normal_shell": map[string]any{
+				"enabled":                       enabled,
+				"image":                         "execution-substrate/control-plane-normal-shell:supported-local",
+				"codex_cli_path":                "/usr/local/bin/codex",
+				"credential_vault_secret_path":  "proof-secrets/data/codex-runtime-profile",
+				"credential_vault_secret_field": "api_key",
+			}}
+		})
+		if err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("enabled=%t: Load error = %v, want an unknown field refusal", enabled, err)
+		}
+	}
+}
+
 func validTestConfigJSON() string {
 	return `{
   "http": {
@@ -1908,9 +1859,6 @@ func TestEverySubmitSettingAloneMakesSubmitConfigured(t *testing.T) {
 		"execution.base_image":                     func(c *Config) { c.Execution.BaseImage = "alpine:3.20" },
 		"execution.runtime_support_binary":         func(c *Config) { c.Execution.RuntimeSupportBinary = "/usr/local/bin/es-runtime-support" },
 		"execution.spire_workload_api_socket_path": func(c *Config) { c.Execution.SPIREWorkloadAPISocketPath = "/run/spire/sockets/agent.sock" },
-		"execution.runtime_profiles.control_plane_normal_shell.enabled": func(c *Config) {
-			c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled = true
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := validTestConfig()

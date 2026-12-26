@@ -106,7 +106,6 @@ var publicJSONFieldRecords = []jsonFieldRecord{
 	{"ExecutionAuthorityHandoff", "IdentityHandoff", "admission.ExecutionAuthorityIdentityHandoff", "identity_handoff", "identity_handoff", false, "ExecutionAuthorityIdentityHandoff"},
 	{"ExecutionAuthorityHandoff", "WorkloadVault", "admission.ExecutionAuthorityWorkloadVault", "workload_vault", "workload_vault", false, "ExecutionAuthorityWorkloadVault"},
 	{"ExecutionAuthorityHandoff", "RuntimeConfigRefs", "admission.ExecutionAuthorityRuntimeConfigRefs", "runtime_config_refs", "runtime_config_refs", false, "ExecutionAuthorityRuntimeConfigRefs"},
-	{"ExecutionAuthorityHandoff", "CodexCredentialLocation", "*admission.ExecutionAuthorityCodexCredential", "codex_credential_location", "codex_credential_location,omitempty", true, "ExecutionAuthorityCodexCredential"},
 	{"ExecutionAuthorityHandoff", "Evidence", "admission.ExecutionAuthorityEvidence", "evidence", "evidence", false, "ExecutionAuthorityEvidence"},
 	{"ExecutionAuthorityRuntimeProfile", "Name", "string", "name", "name", false, ""},
 	{"ExecutionAuthorityIdentityHandoff", "Mode", "string", "mode", "mode", false, ""},
@@ -124,16 +123,11 @@ var publicJSONFieldRecords = []jsonFieldRecord{
 	{"ExecutionAuthorityWorkloadVault", "TLSBundlePath", "string", "tls_bundle_path", "tls_bundle_path,omitempty", true, ""},
 	{"ExecutionAuthorityRuntimeConfigRefs", "WorkloadZoneVaultConfig", "admission.ExecutionAuthorityRuntimeConfigRef", "workload_zone_vault_config", "workload_zone_vault_config", false, "ExecutionAuthorityRuntimeConfigRef"},
 	{"ExecutionAuthorityRuntimeConfigRef", "Digest", "string", "digest", "digest", false, ""},
-	{"ExecutionAuthorityCodexCredential", "CLIPath", "string", "cli_path", "cli_path", false, ""},
-	{"ExecutionAuthorityCodexCredential", "CredentialSource", "string", "credential_source", "credential_source", false, ""},
-	{"ExecutionAuthorityCodexCredential", "VaultSecretPath", "string", "vault_secret_path", "vault_secret_path", false, ""},
-	{"ExecutionAuthorityCodexCredential", "VaultSecretField", "string", "vault_secret_field", "vault_secret_field", false, ""},
 	{"ExecutionAuthorityEvidence", "Source", "string", "source", "source", false, ""},
 	{"ExecutionAuthorityEvidence", "RuntimeProfile", "string", "runtime_profile", "runtime_profile", false, ""},
 	{"ExecutionAuthorityEvidence", "IdentityHandoff", "string", "identity_handoff", "identity_handoff", false, ""},
 	{"ExecutionAuthorityEvidence", "WorkloadVault", "string", "workload_vault", "workload_vault", false, ""},
 	{"ExecutionAuthorityEvidence", "RuntimeConfigRefs", "string", "runtime_config_refs", "runtime_config_refs", false, ""},
-	{"ExecutionAuthorityEvidence", "CodexCredentialLocation", "string", "codex_credential_location", "codex_credential_location,omitempty", true, ""},
 	{"ExecutionCancelResult", "Success", "bool", "success", "success", false, ""},
 	{"ExecutionCancelResult", "RunID", "string", "run_id", "run_id", false, ""},
 	{"ExecutionCancelResult", "Status", "string", "status", "status", false, ""},
@@ -159,7 +153,6 @@ var publicJSONOwners = map[string]reflect.Type{
 	"ExecutionAuthorityWorkloadVault":     reflect.TypeOf(ExecutionAuthorityWorkloadVault{}),
 	"ExecutionAuthorityRuntimeConfigRefs": reflect.TypeOf(ExecutionAuthorityRuntimeConfigRefs{}),
 	"ExecutionAuthorityRuntimeConfigRef":  reflect.TypeOf(ExecutionAuthorityRuntimeConfigRef{}),
-	"ExecutionAuthorityCodexCredential":   reflect.TypeOf(ExecutionAuthorityCodexCredential{}),
 	"ExecutionAuthorityEvidence":          reflect.TypeOf(ExecutionAuthorityEvidence{}),
 	"ExecutionCancelResult":               reflect.TypeOf(ExecutionCancelResult{}),
 	"ErrorResponse":                       reflect.TypeOf(ErrorResponse{}),
@@ -201,8 +194,8 @@ var providerJSONOwners = map[string]reflect.Type{
 }
 
 func TestCompactPublicJSONFieldInventory(t *testing.T) {
-	if len(publicJSONFieldRecords) != 79 {
-		t.Fatalf("public execution field record count = %d, want 79", len(publicJSONFieldRecords))
+	if len(publicJSONFieldRecords) != 73 {
+		t.Fatalf("public execution field record count = %d, want 73", len(publicJSONFieldRecords))
 	}
 	assertJSONFieldInventory(t, publicJSONFieldRecords, publicJSONOwners)
 }
@@ -211,8 +204,8 @@ func TestCompactProviderJSONFieldInventory(t *testing.T) {
 	if len(providerJSONFieldRecords) != 19 {
 		t.Fatalf("Nomad provider field record count = %d, want 19", len(providerJSONFieldRecords))
 	}
-	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 98 {
-		t.Fatalf("direct semantic field record count = %d, want 98", got)
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 92 {
+		t.Fatalf("direct semantic field record count = %d, want 92", got)
 	}
 	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }
@@ -404,10 +397,10 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 
 	wantValues := map[string]ast.Expr{
-		"controlPlaneNormalShellNomadJobGolden":              nil,
-		"controlPlaneNormalShellAuthorityHandoffGolden":      nil,
-		"controlPlaneNormalShellNomadJobTokenLedger":         nil,
-		"controlPlaneNormalShellAuthorityHandoffTokenLedger": nil,
+		"fullRequestNomadJobGolden":              nil,
+		"fullRequestAuthorityHandoffGolden":      nil,
+		"fullRequestNomadJobTokenLedger":         nil,
+		"fullRequestAuthorityHandoffTokenLedger": nil,
 	}
 	var owningTest *ast.FuncDecl
 	for _, declaration := range file.Decls {
@@ -429,7 +422,7 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 				}
 			}
 		case *ast.FuncDecl:
-			if typed.Name.Name == "TestControlPlaneNormalShellLiteralNomadJobAndAuthorityHandoff" {
+			if typed.Name.Name == "TestFullRequestLiteralNomadJobAndAuthorityHandoff" {
 				if owningTest != nil {
 					t.Fatal("B2 golden owning test is duplicated")
 				}
@@ -439,16 +432,16 @@ func TestGoldenDeclarationsAndDirectEqualityAreLocal(t *testing.T) {
 	}
 
 	for _, name := range []string{
-		"controlPlaneNormalShellNomadJobGolden",
-		"controlPlaneNormalShellAuthorityHandoffGolden",
+		"fullRequestNomadJobGolden",
+		"fullRequestAuthorityHandoffGolden",
 	} {
 		literal, ok := wantValues[name].(*ast.BasicLit)
 		if !ok || literal.Kind != token.STRING {
 			t.Fatalf("%s must be one direct string literal", name)
 		}
 	}
-	assertDirectTokenLedger(t, wantValues["controlPlaneNormalShellNomadJobTokenLedger"], 14)
-	assertDirectTokenLedger(t, wantValues["controlPlaneNormalShellAuthorityHandoffTokenLedger"], 1)
+	assertDirectTokenLedger(t, wantValues["fullRequestNomadJobTokenLedger"], 14)
+	assertDirectTokenLedger(t, wantValues["fullRequestAuthorityHandoffTokenLedger"], 1)
 	if owningTest == nil || owningTest.Body == nil {
 		t.Fatal("B2 golden owning test is missing")
 	}

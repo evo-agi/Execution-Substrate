@@ -64,9 +64,7 @@ part of WI-3d, and its design goes into the grants contract before any code.
 ## 3. Runs without an identity
 
 After WI-3b this holds for every run, because no grant can name an identity
-yet. It lands after the runtime profile `control-plane-normal-shell/v1` is
-removed. That profile needs a credential, so ES would have to refuse each of
-its runs.
+yet.
 
 What the run no longer gets:
 
@@ -128,9 +126,8 @@ What changes around it:
   `vault-workload-auth-summary.json`. It stops asking for them before the
   scripts that write them leave.
 - The compatibility plan that the decision asks for (section 11.9) is short.
-  Infrastructure Manager does not read `authority_handoff` in its code, and
-  ES's support for the Control Plane caller is removed before WI-3b lands. So
-  the new shape needs no transition. WI-3b checks both again before it lands.
+  Infrastructure Manager does not read `authority_handoff` in its code. So the
+  new shape needs no transition. WI-3b checks that again before it lands.
 - The grants contract says in two places that every run receives the shared
   workload identity. Both change with WI-3b, and a test holds them, and the
   status of this page, to what ES gives a run.

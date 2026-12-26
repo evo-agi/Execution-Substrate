@@ -41,9 +41,8 @@ or the Workstream F runtime-identity redesign.
   and documented. AGS publication claims and ARS descriptor/manifest/index/support
   tuples do not replace that identity surface.
 - The current runtime-profile compatibility key is
-  `execution_substrate.runtime_profile`, and the current bounded opt-in profile
-  name is `control-plane-normal-shell/v1`. Both remain outside the shared
-  kernel and retain only temporary compatibility status.
+  `execution_substrate.runtime_profile`. It remains outside the shared kernel
+  and retains only temporary compatibility status.
 - AGS publication claims, ARS discoverability/index shapes, ES public
   execution/lifecycle grammar, and the long-term workload-zone Vault
   runtime-config owner remain service-owned or reopened elsewhere.
@@ -52,9 +51,8 @@ or the Workstream F runtime-identity redesign.
   evidence, support bundles, retained bundles, reports, traces, logs,
   summaries, proof artifacts, and semantic interpretation of retained-result
   contents remain outside the shared kernel and outside ES run authority.
-- This A0 decision preserves the current `control-plane-normal-shell/v1`
-  compatibility edge. It does not change the runtime path, runtime-profile
-  selection mechanism, or `static-script` overlay behavior.
+- This A0 decision does not change the runtime path or the runtime-profile
+  selection mechanism.
 
 ## 3. Surface classes used here
 
@@ -94,8 +92,8 @@ In the code, the types of a service-owned contract that another service's Go cod
 
 | Surface | Reason | Scope | Removal condition |
 | --- | --- | --- | --- |
-| Current CP governed execution consumer path | Preserve the first repo-owned non-operator governed execution path while Workstream C remains open. | AGS publish plus ES `:prepare`, `:submit`, `status`, `logs`, `result`, and `cancel` over HTTPS+mTLS for the current CP consumer path only. | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |
-| `invocation.annotations["execution_substrate.runtime_profile"]` plus `control-plane-normal-shell/v1` | Preserve the accepted CP normal-shell runtime selection path without widening it into the shared kernel. | Annotation-selected ES runtime-profile choice and the bounded `static-script` overlay behavior for the current CP normal-shell attempt slice only. | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and a coordinated compatibility/versioning plan are documented. |
+| Current governed execution client path | Preserve the governed execution path that clients use while Workstream C remains open. | AGS publish plus ES `:prepare`, `:submit`, `status`, `logs`, `result`, and `cancel` over HTTPS+mTLS only. | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |
+| `invocation.annotations["execution_substrate.runtime_profile"]` | Preserve runtime-profile selection by annotation without widening it into the shared kernel. | Annotation-selected ES runtime-profile choice only. | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and a coordinated compatibility/versioning plan are documented. |
 | ES evidence verification reuses the AGS artifact-signer trust settings already configured for provenance verification | Keep the current verifier setup coherent while the long-term evidence-verifier split remains under review. | Current `key_id` and algorithm reuse for ES evidence verification only. It does not merge AGS publication ownership with ES admission ownership. | Remove when a separate documented evidence-verifier contract or config split is adopted and migrated. |
 
 ### 4D. Implementation-only/current-slice details
@@ -137,9 +135,9 @@ In the code, the types of a service-owned contract that another service's Go cod
 - Do not treat generated evidence, support bundles, retained bundles, reports,
   traces, logs, summaries, proof artifacts, or `.out` workspaces as shared
   kernel authority.
-- Do not change or remove the bounded `control-plane-normal-shell/v1`
-  compatibility path in Workstream A. Runtime-profile replacement belongs to an
-  ES-owned compatibility/versioning plan in a later slice.
+- Do not change runtime-profile selection in Workstream A. Runtime-profile
+  replacement belongs to an ES-owned compatibility/versioning plan in a later
+  slice.
 - Do not use Workstream A to widen the workload-zone Vault runtime-config
   surface. That surface is active and adjacent, but its long-term owner remains
   a separate reopened seam.
