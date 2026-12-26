@@ -27,6 +27,7 @@ client_require_readable_file_or_die "${PHASE}" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "${PHASE}" "CALLER_KEY" "${CALLER_KEY}"
 client_require_json_file_or_die "${PHASE}" "PUBLISH_JSON" "${PUBLISH_JSON}"
 
+publish_response_existed_before="false"
 tmp_response=""
 tmp_stderr=""
 cleanup() {
@@ -41,6 +42,9 @@ trap '' PIPE
 client_create_temporary_file "${PHASE}" tmp_response
 client_create_temporary_file "${PHASE}" tmp_stderr
 
+if [[ -n "${PUBLISH_RESPONSE:-}" && -f "${PUBLISH_RESPONSE}" ]]; then
+  publish_response_existed_before="true"
+fi
 client_print_request_line POST "${PUBLISH_URL}" "${PUBLISH_JSON}" "${AGS_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 publish_status=""
@@ -48,10 +52,14 @@ if client_run_request POST "${PUBLISH_URL}" "${PUBLISH_JSON}" "${tmp_response}" 
   :
 else
   curl_exit=$?
-  if [[ -n "${PUBLISH_RESPONSE:-}" ]]; then
-    cp "${tmp_response}" "${PUBLISH_RESPONSE}" 2>/dev/null || true
-  fi
+  client_save_failed_response "${PUBLISH_RESPONSE:-}" "${tmp_response}"
   client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${PUBLISH_URL}"
+  if [[ "${CLIENT_RESPONSE_SAVE_FAILED}" == "true" ]]; then
+    client_print_response_save_failure "${PHASE}" "${PUBLISH_RESPONSE}"
+  fi
+  if client_saved_answer_was_left_alone "${PUBLISH_RESPONSE:-}" "${publish_response_existed_before}"; then
+    client_print_unchanged_saved_answer "${PUBLISH_RESPONSE}"
+  fi
   exit "${curl_exit}"
 fi
 

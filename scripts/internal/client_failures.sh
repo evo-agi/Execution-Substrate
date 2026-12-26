@@ -38,6 +38,10 @@ client_subshell_prepare() {
 # trap knows whether the caller still has to be told.
 CLIENT_FAILURE_REPORTED="false"
 
+# The outcome of client_save_failed_response for the caller's response file.
+CLIENT_RESPONSE_SAVE_FAILED="false"
+CLIENT_RESPONSE_SAVED_PART="false"
+
 # client_default_signals SIGNAL... lets these signals end the script, as they do
 # without a trap.
 #
@@ -230,8 +234,8 @@ client_next_step_for_category() {
   local retry_tail="."
   local auth_retry="."
   local policy_retry=""
-  local policy_after_grant="ask them"
-  local policy_grant_owner="manage them"
+  local policy_after_grant="ask the operator"
+  local policy_grant_owner="manage workload grants"
   local conflict_advice=""
   local certificate_retry=""
   local certificate_verify_note=""
@@ -447,8 +451,78 @@ client_interrupted_submit_next_step() {
   fi
 }
 
+# client_stopped_before_submit_next_step is for an execution loop that a
+# signal stopped before it sent submit: no run exists, so the loop can be
+# started again.
+client_stopped_before_submit_next_step() {
+  local category
+  local diagnostics
+  local reference
+
+  category="$(client_subshell_prepare; client_category_readiness)"
+  reference="$(client_subshell_prepare; client_troubleshooting_reference)"
+  diagnostics="$(client_subshell_prepare; client_diagnostics_instruction_for_category "${category}" 2>/dev/null || true)"
+  printf '%s\n' "Because nothing was submitted, no run exists; the execution loop can be started again. ${diagnostics} ${reference}"
+}
+
 client_print_submit_response_save_failure() {
   printf 'submit: could not save the response to %s\n' "$1" >&2 || true
+}
+
+client_print_response_save_failure() {
+  printf '%s: could not save the response to %s\n' "$1" "$2" >&2 || true
+}
+
+client_print_unchanged_saved_answer() {
+  printf '%s was not changed; it holds the answer to an earlier call\n' "$1" >&2 || true
+}
+
+# client_saved_answer_was_left_alone RESPONSE_PATH EXISTED_BEFORE is true when
+# an answer file was there before the call and the failed request left it
+# alone.
+client_saved_answer_was_left_alone() {
+  local response_path=$1
+  local existed_before=$2
+
+  if [[ -z "${response_path}" || "${existed_before}" != "true" ]]; then
+    return 1
+  fi
+  if [[ "${CLIENT_RESPONSE_SAVED_PART}" == "true" || ! -f "${response_path}" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# client_save_failed_response RESPONSE_PATH TMP_RESPONSE applies the saved
+# answer rules after a failed request: an empty answer replaces nothing, a
+# part of an answer is saved, and a folder in its place or an answer that
+# cannot be written sets CLIENT_RESPONSE_SAVE_FAILED. It sets
+# CLIENT_RESPONSE_SAVED_PART when it copied a non-empty answer.
+client_save_failed_response() {
+  local response_path=$1
+  local tmp_response=$2
+  local response_parent=""
+
+  CLIENT_RESPONSE_SAVE_FAILED="false"
+  CLIENT_RESPONSE_SAVED_PART="false"
+  if [[ -z "${response_path}" ]]; then
+    return 0
+  fi
+  if [[ -d "${response_path}" ]]; then
+    CLIENT_RESPONSE_SAVE_FAILED="true"
+  elif [[ -s "${tmp_response}" ]]; then
+    if cp "${tmp_response}" "${response_path}" 2>/dev/null; then
+      CLIENT_RESPONSE_SAVED_PART="true"
+    else
+      CLIENT_RESPONSE_SAVE_FAILED="true"
+    fi
+  elif [[ ! -e "${response_path}" ]]; then
+    if ! response_parent="$(client_subshell_prepare; dirname -- "${response_path}")"; then
+      CLIENT_RESPONSE_SAVE_FAILED="true"
+    elif [[ ! -d "${response_parent}" ]]; then
+      CLIENT_RESPONSE_SAVE_FAILED="true"
+    fi
+  fi
 }
 
 client_print_accepted_run_follow_up() {
@@ -648,10 +722,11 @@ PY
 
 client_submit_response_run_id() {
   local path=$1
+  local strict=${2:-}
   local extracted
   local run_id
 
-  if ! extracted="$(client_subshell_prepare; python3 -I - <<'PY' "$path"
+  if ! extracted="$(client_subshell_prepare; python3 -I - <<'PY' "$path" "${strict}"
 import json
 import pathlib
 import sys
@@ -662,6 +737,12 @@ except Exception:
     raise SystemExit(1)
 if not isinstance(payload, dict):
     raise SystemExit(1)
+if sys.argv[2] == "strict":
+    for key in ("error", "message", "code"):
+        if key in payload:
+            raise SystemExit(1)
+    if "success" in payload and payload["success"] is not True:
+        raise SystemExit(1)
 run_id = payload.get("run_id")
 if not isinstance(run_id, str) or run_id == "":
     raise SystemExit(1)
@@ -1156,12 +1237,13 @@ client_next_step_for_http_failure() {
   local status=$2
   local code=$3
   local category=$4
+  local include_retry=${5:-true}
 
   if client_http_failure_may_have_started_submit "${phase}" "${status}" "${code}"; then
     client_next_step_for_submit_ambiguity "${category}"
     return 0
   fi
-  client_next_step_for_category "${category}" "${phase}" "${code}"
+  client_next_step_for_category "${category}" "${phase}" "${code}" "${include_retry}"
 }
 
 client_transport_failure_advice_suffix() {
@@ -1192,6 +1274,7 @@ client_next_step_for_transport_failure() {
   local curl_exit=$2
   local detail=$3
   local category=$4
+  local include_retry=${5:-true}
   local advice
   local suffix
   local cause
@@ -1221,11 +1304,11 @@ client_next_step_for_transport_failure() {
   fi
   if client_transport_failure_is_certificate_verify_failure "${curl_exit}"; then
     cause="$(client_subshell_prepare; client_transport_failure_certificate_verify_cause "${curl_exit}")"
-    advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "${cause}")"
+    advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "${cause}" "${include_retry}")"
     printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
-  advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}")"
+  advice="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "" "${include_retry}")"
   printf '%s%s\n' "${advice}" "${suffix}"
 }
 
@@ -1236,8 +1319,12 @@ client_print_failure_report() {
   local next_step=$4
   local status=${5:-}
   local code=${6:-}
+  local heading=${7:-}
 
-  printf '%s: failed\n' "${phase}" >&2
+  if [[ -z "${heading}" ]]; then
+    heading="${phase}: failed"
+  fi
+  printf '%s\n' "${heading}" >&2
   printf 'failure category: %s\n' "${category}" >&2
   if [[ -n "${status}" ]]; then
     printf 'http status: %s\n' "${status}" >&2
@@ -1296,6 +1383,7 @@ client_report_transport_failure() {
   local curl_exit=$2
   local stderr_path=$3
   local url=$4
+  local include_retry=${5:-true}
   local detail
   local category
   local next_step
@@ -1307,7 +1395,7 @@ client_report_transport_failure() {
     detail="curl failed for ${url}"
   fi
   category="$(client_subshell_prepare; client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
-  next_step="$(client_subshell_prepare; client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}" "${include_retry}")"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]] && ! client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
     printf 'curl stderr:\n' >&2
@@ -1319,6 +1407,7 @@ client_report_http_failure() {
   local phase=$1
   local status=$2
   local response_path=$3
+  local include_retry=${4:-true}
   local code
   local message
   local body
@@ -1333,7 +1422,7 @@ client_report_http_failure() {
   fi
 
   category="$(client_subshell_prepare; client_category_for_http_failure "${phase}" "${status}" "${code}" "${body}")"
-  next_step="$(client_subshell_prepare; client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}" "${include_retry}")"
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
@@ -1344,9 +1433,10 @@ client_report_local_failure() {
   local category=$2
   local message=$3
   local next_step=${4:-}
+  local include_retry=${5:-true}
 
   if [[ -z "${next_step}" ]]; then
-    next_step="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}")"
+    next_step="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}" "" "${include_retry}")"
   fi
   client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}"
 }
@@ -1354,9 +1444,10 @@ client_report_local_failure() {
 client_require_env_or_die() {
   local phase=$1
   local name=$2
+  local include_retry=${3:-true}
 
   if [[ -z "${!name:-}" ]]; then
-    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${name} is required"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${name} is required" "" "${include_retry}"
     exit 1
   fi
 }
@@ -1365,9 +1456,11 @@ client_require_readable_file_or_die() {
   local phase=$1
   local label=$2
   local path=$3
+  local include_retry=${4:-true}
 
   if [[ ! -r "${path}" ]]; then
-    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${label} must point to a readable file: ${path}"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" \
+      "${label} must point to a readable file: ${path}" "" "${include_retry}"
     exit 1
   fi
 }
@@ -1376,8 +1469,9 @@ client_require_json_file_or_die() {
   local phase=$1
   local label=$2
   local path=$3
+  local include_retry=${4:-true}
 
-  client_require_readable_file_or_die "${phase}" "${label}" "${path}"
+  client_require_readable_file_or_die "${phase}" "${label}" "${path}" "${include_retry}"
 
   if ! python3 -I - <<'PY' "${path}"
 import json
@@ -1387,7 +1481,7 @@ import sys
 json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 PY
   then
-    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${label} must contain valid JSON: ${path}"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${label} must contain valid JSON: ${path}" "" "${include_retry}"
     exit 1
   fi
 }
@@ -1395,9 +1489,11 @@ PY
 client_validate_run_id_or_die() {
   local phase=$1
   local run_id=$2
+  local include_retry=${3:-true}
 
   if ! client_run_id_is_valid "${run_id}"; then
-    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "RUN_ID must match run-<16 hex characters>: ${run_id}"
+    client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" \
+      "RUN_ID must match run-<16 hex characters>: ${run_id}" "" "${include_retry}"
     exit 1
   fi
 }
@@ -1491,12 +1587,13 @@ client_validate_integer_setting() {
   local value=$3
   local min=$4
   local max=$5
+  local include_retry=${6:-true}
   local message
 
   if (LC_ALL=C; [[ "${value}" =~ ^(0|[1-9][0-9]{0,9})$ ]]) && (( 10#${value} >= min && 10#${value} <= max )); then
     return 0
   fi
   message="${name} must be a whole number from ${min} to ${max}: ${value}"
-  client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${message}"
+  client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${message}" "" "${include_retry}"
   exit 1
 }

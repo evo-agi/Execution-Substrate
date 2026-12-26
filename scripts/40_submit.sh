@@ -39,6 +39,7 @@ ACCEPTED_RUN_ID=""
 ACCEPTED_REPORTED="false"
 ACCEPTED_COMPLETE="false"
 submit_response_save_failed="false"
+submit_response_existed_before="false"
 
 cleanup() {
   local exit_code=$?
@@ -47,7 +48,7 @@ cleanup() {
   local next_step
   local save_failed="false"
   local accepted_run_id=""
-  local response_parent=""
+  local run_id_word=""
 
   trap '' INT TERM HUP
   # On macOS /bin/bash 3.2.57, trap '' PIPE here is a no-op when PIPE was
@@ -63,7 +64,11 @@ cleanup() {
   fi
   if [[ -z "${accepted_run_id}" && "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
     if [[ -z "${submit_status}" || "${submit_status}" == "202" ]]; then
-      if accepted_run_id="$(client_subshell_prepare; client_submit_response_run_id "${tmp_response}" 2>/dev/null)"; then
+      run_id_word=""
+      if [[ -z "${submit_status}" ]]; then
+        run_id_word="strict"
+      fi
+      if accepted_run_id="$(client_subshell_prepare; client_submit_response_run_id "${tmp_response}" "${run_id_word}" 2>/dev/null)"; then
         :
       else
         accepted_run_id=""
@@ -89,21 +94,8 @@ cleanup() {
       fi
     fi
   elif [[ "${SUBMIT_IN_FLIGHT}" == "true" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
-    if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-      if [[ -d "${SUBMIT_RESPONSE}" ]]; then
-        save_failed="true"
-      elif [[ -s "${tmp_response}" ]]; then
-        if ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
-          save_failed="true"
-        fi
-      elif [[ ! -e "${SUBMIT_RESPONSE}" ]]; then
-        if ! response_parent="$(client_subshell_prepare; dirname -- "${SUBMIT_RESPONSE}")"; then
-          save_failed="true"
-        elif [[ ! -d "${response_parent}" ]]; then
-          save_failed="true"
-        fi
-      fi
-    fi
+    client_save_failed_response "${SUBMIT_RESPONSE:-}" "${tmp_response}"
+    save_failed="${CLIENT_RESPONSE_SAVE_FAILED}"
     rm -f "${tmp_response}" "${tmp_stderr}"
     client_cleanup_request_status_files
     category="$(client_subshell_prepare; client_category_readiness)"
@@ -112,6 +104,9 @@ cleanup() {
     client_print_failure_report "${PHASE}" "${category}" "${message}" "${next_step}" "${submit_status}"
     if [[ "${save_failed}" == "true" ]]; then
       client_print_submit_response_save_failure "${SUBMIT_RESPONSE}"
+    fi
+    if client_saved_answer_was_left_alone "${SUBMIT_RESPONSE:-}" "${submit_response_existed_before}"; then
+      client_print_unchanged_saved_answer "${SUBMIT_RESPONSE}"
     fi
   else
     rm -f "${tmp_response}" "${tmp_stderr}"
@@ -137,6 +132,9 @@ write_stdout_payload() {
 client_create_temporary_file "${PHASE}" tmp_response
 client_create_temporary_file "${PHASE}" tmp_stderr
 
+if [[ -n "${SUBMIT_RESPONSE:-}" && -f "${SUBMIT_RESPONSE}" ]]; then
+  submit_response_existed_before="true"
+fi
 client_print_request_line POST "${SUBMIT_URL}" "${SUBMIT_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 submit_request_ok="false"
@@ -147,24 +145,14 @@ else
   curl_exit=$?
 fi
 if [[ "${submit_request_ok}" != "true" ]]; then
-  if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
-    if [[ -d "${SUBMIT_RESPONSE}" ]]; then
-      submit_response_save_failed="true"
-    elif [[ -s "${tmp_response}" ]]; then
-      if ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
-        submit_response_save_failed="true"
-      fi
-    elif [[ ! -e "${SUBMIT_RESPONSE}" ]]; then
-      if ! submit_response_parent="$(client_subshell_prepare; dirname -- "${SUBMIT_RESPONSE}")"; then
-        submit_response_save_failed="true"
-      elif [[ ! -d "${submit_response_parent}" ]]; then
-        submit_response_save_failed="true"
-      fi
-    fi
-  fi
+  client_save_failed_response "${SUBMIT_RESPONSE:-}" "${tmp_response}"
+  submit_response_save_failed="${CLIENT_RESPONSE_SAVE_FAILED}"
   client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${SUBMIT_URL}"
   if [[ -n "${SUBMIT_RESPONSE:-}" && "${submit_response_save_failed}" == "true" ]]; then
     client_print_submit_response_save_failure "${SUBMIT_RESPONSE}"
+  fi
+  if client_saved_answer_was_left_alone "${SUBMIT_RESPONSE:-}" "${submit_response_existed_before}"; then
+    client_print_unchanged_saved_answer "${SUBMIT_RESPONSE}"
   fi
   exit "${curl_exit}"
 fi

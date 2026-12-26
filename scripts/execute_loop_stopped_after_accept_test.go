@@ -2,9 +2,11 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -76,6 +78,12 @@ func TestExecuteLoopSignaledAfterTheRunEnded(t *testing.T) {
 			}
 			if want := "The run has ended. Do not submit it again. See how it ended with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh."; summary.NextStep != want {
 				t.Errorf("next step %q, want %q", summary.NextStep, want)
+			}
+			if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+				t.Errorf("%d execution failure reports for an ended run, want 1:\n%s", got, run.output)
+			}
+			if strings.Contains(run.output, "execution loop: stopped\n") {
+				t.Errorf("an ended run report has the stopped heading:\n%s", run.output)
 			}
 		})
 	}
@@ -166,7 +174,7 @@ func TestExecuteLoopReportsWhenASignalStopsPolling(t *testing.T) {
 					summary.RunID != "run-0123456789abcdef" {
 					t.Fatalf("summary %+v, want a loop stopped after acceptance with next %q:\n%s", summary, wantNext, output)
 				}
-				if got := strings.Count(output, "execution: failed\n"); got != 1 {
+				if got := strings.Count(output, "execution loop: stopped\n"); got != 1 {
 					t.Errorf("%d execution failure reports, want 1:\n%s", got, output)
 				}
 				if got := strings.Count(output, "failure category: "+endedRunExecutionFailureCategory+"\n"); got != 1 {
@@ -188,6 +196,217 @@ func TestExecuteLoopReportsWhenASignalStopsPolling(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestExecuteLoopStoppedBeforeSubmitReportsItsPhase(t *testing.T) {
+	for _, phase := range []struct {
+		name   string
+		marker string
+	}{
+		{"publish", "STUB_PUBLISH_WAIT_MARKER"},
+		{"prepare", "STUB_PREPARE_WAIT_MARKER"},
+	} {
+		phase := phase
+		for _, signal := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"SIGINT", syscall.SIGINT},
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGHUP", syscall.SIGHUP},
+		} {
+			phase, signal := phase, signal
+			t.Run(phase.name+"_"+signal.name, func(t *testing.T) {
+				t.Parallel()
+				ws := newClientStubWorkspace(t)
+				spec := executeLoopSpec(t, t.TempDir(), true)
+				run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+					[]string{spec},
+					map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs")},
+					phase.marker, signal.sig, false, false)
+				wantCalls := "POST /v1/artifacts:publish"
+				if phase.name == "prepare" {
+					wantCalls += "\nPOST /v1/executions:prepare"
+				}
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+					t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, wantCalls, run.output)
+				}
+				summary := readExecuteLoopSummary(t, run)
+				wantMessage := stoppedBeforeSubmitMessage(phase.name)
+				wantNext := stoppedBeforeSubmitNextStep()
+				if summary.OK ||
+					summary.FailedPhase != phase.name ||
+					summary.FailureCategory != readinessCategory ||
+					summary.Message != wantMessage ||
+					summary.NextStep != wantNext ||
+					summary.RunID != "" ||
+					summary.ErrorCode != "" ||
+					summary.HTTPStatus != nil {
+					t.Fatalf("summary %+v, want a stop during %s with next %q:\n%s",
+						summary, phase.name, wantNext, run.output)
+				}
+				heading := phase.name + ": failed\n"
+				if got := strings.Count(run.output, heading); got != 1 {
+					t.Errorf("%d stopped-during-%s reports, want 1:\n%s", got, phase.name, run.output)
+				}
+				for _, want := range []string{
+					"failure category: " + readinessCategory + "\n",
+					"message: " + wantMessage + "\n",
+					"next: " + wantNext + "\n",
+				} {
+					if got := strings.Count(run.output, want); got != 1 {
+						t.Errorf("output holds %q %d times, want 1:\n%s", want, got, run.output)
+					}
+				}
+				for _, wrong := range []string{
+					"execution loop failed",
+					"failure category: " + inputCategory,
+					"Check request JSON",
+					"Publish under a new intent digest",
+					"change the payload",
+					"the operator",
+					"execution: failed",
+				} {
+					if strings.Contains(run.output, wrong) {
+						t.Errorf("stopped-during-%s output contains %q:\n%s", phase.name, wrong, run.output)
+					}
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+		}
+	}
+}
+
+func TestExecuteLoopInputFailuresKeepTheInternalFailure(t *testing.T) {
+	tracebackLine := regexp.MustCompile(`line [0-9]+, in <module>`)
+	wantNext, err := runClientFailuresFunction(t, "client_next_step_for_category", inputCategory, "internal")
+	if err != nil {
+		t.Fatalf("expected internal next step: %v %s", err, wantNext)
+	}
+	for _, tc := range []struct {
+		name       string
+		change     func(t *testing.T, spec map[string]any)
+		wantOutput func(t *testing.T, specPath string) string
+	}{
+		{
+			name: "spec without intent",
+			change: func(t *testing.T, spec map[string]any) {
+				delete(spec, "intent")
+			},
+			wantOutput: func(t *testing.T, specPath string) string {
+				return "input spec must contain intent\n"
+			},
+		},
+		{
+			name: "payload_path names no file",
+			change: func(t *testing.T, spec map[string]any) {
+				spec["payload_path"] = "./missing.tar.gz"
+			},
+			wantOutput: func(t *testing.T, specPath string) string {
+				realDir, err := filepath.EvalSymlinks(filepath.Dir(specPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return "payload_path must point to a file: " + filepath.Join(realDir, "missing.tar.gz") + "\n"
+			},
+		},
+		{
+			name: "spec without publish.derivation",
+			change: func(t *testing.T, spec map[string]any) {
+				publish, ok := spec["publish"].(map[string]any)
+				if !ok {
+					t.Fatal("full spec has no publish object")
+				}
+				delete(publish, "derivation")
+			},
+			wantOutput: func(t *testing.T, specPath string) string {
+				return "Traceback (most recent call last):\n  File \"<stdin>\", line N, in <module>\nKeyError: 'derivation'\n"
+			},
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			specPath := executeLoopSpec(t, t.TempDir(), true)
+			body, err := os.ReadFile(specPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var spec map[string]any
+			if err := json.Unmarshal(body, &spec); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(t, spec)
+			body, err = json.Marshal(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(specPath, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{specPath},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs")})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			// The line number of a traceback moves with every change of the program.
+			output := tracebackLine.ReplaceAllString(run.output, "line N, in <module>")
+			if want := tc.wantOutput(t, specPath); output != want {
+				t.Fatalf("output\n  %q\nwant\n  %q", output, want)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.OK ||
+				summary.FailedPhase != "internal" ||
+				summary.FailureCategory != inputCategory ||
+				summary.Message != "execution loop failed" ||
+				summary.ErrorCode != "" ||
+				summary.HTTPStatus != nil ||
+				summary.NextStep != wantNext ||
+				summary.RunID != "" {
+				t.Fatalf("summary %+v, want the internal invalid-input failure with next %q", summary, wantNext)
+			}
+		})
+	}
+	t.Run("refused output folder", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		base := filepath.Join(ws.dir, "refused-base")
+		if err := os.Mkdir(base, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(base, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		realBase, err := filepath.EvalSymlinks(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		specPath := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, specPath},
+			map[string]string{"WORKDIR_BASE": base, "AGS_URL": ""})
+		if run.exitCode != 1 {
+			t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+		}
+		if len(run.calls) != 0 {
+			t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+		}
+		wantOutput := "internal: failed\nfailure category: " + inputCategory + "\n" +
+			"message: the output folder " + realBase + " is refused: " + realBase +
+			" can be changed by every account\n" +
+			"next: Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry.\n"
+		if run.output != wantOutput {
+			t.Fatalf("output\n  %q\nwant\n  %q", run.output, wantOutput)
+		}
+		if len(run.workdirs) != 0 {
+			t.Fatalf("made workdirs %v after a refused output folder", run.workdirs)
+		}
+		if _, err := os.Stat(filepath.Join(base, "summary.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused output folder has a summary: %v", err)
+		}
+	})
 }
 
 func installFailingSummaryPython(t *testing.T, ws clientStubWorkspace) {
@@ -251,7 +470,7 @@ func TestExecuteLoopSaysInOneLineWhenItCannotWriteSummary(t *testing.T) {
 		if got := strings.Count(run.output, summaryLine); got != 1 {
 			t.Errorf("summary failure line appears %d times, want 1:\n%s", got, run.output)
 		}
-		reportIndex := strings.Index(run.output, "execution: failed\n")
+		reportIndex := strings.Index(run.output, "execution loop: stopped\n")
 		summaryIndex := strings.Index(run.output, summaryLine)
 		if reportIndex < 0 || summaryIndex < 0 || summaryIndex < reportIndex {
 			t.Errorf("report is not printed before the summary failure line:\n%s", run.output)

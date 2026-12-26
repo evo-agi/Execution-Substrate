@@ -1226,11 +1226,25 @@ Operator helper ownership in the current slice:
   or the ended-run sentence once the run has ended, and puts the category's repair advice
   after it without a retry instruction or an instruction to publish, to submit, or to change
   the payload, the script or the request; the exit handler prints that report for every failed
-  loop with a run ID unless a whole report was already printed; `scripts/40_submit.sh` ends an
-  accepted submit with the run ID and the follow-up sentence on stdout or stderr, reads the run
-  ID from the saved answer when a signal stops it before it has read the answer, saves that
+  loop with a run ID unless a whole report was already printed; a loop stopped while a run still
+  works prints its heading as `execution loop: stopped` while `summary.json` `failed_phase` stays
+  `execution`, and a loop stopped before submit names the phase that ran (`publish`, `prepare` or
+  `setup`), says nothing was submitted, and prints the same report once on stderr; `scripts/40_submit.sh`
+  ends an accepted submit with the run ID and the follow-up sentence on stdout or stderr, reads the
+  run ID from the saved answer when a signal stops it before it has read the answer, saves that
   answer to `SUBMIT_RESPONSE` when set, and refuses a `SUBMIT_RESPONSE` folder with the same
-  `submit: could not save the response to ...` message as its normal path
+  `submit: could not save the response to ...` message as its normal path. When no HTTP status was
+  read, `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` accept a saved answer only when it
+  holds a valid `run_id`, has no `error`, `code` or `message` field, and either has no `success`
+  field or has its `success` field as JSON `true`; with a recorded `202` status those answers are
+  still accepted. After a failed request, `scripts/20_publish.sh`,
+  `scripts/30_prepare.sh` and `scripts/40_submit.sh` save a partial answer, leave an empty answer
+  out, report a response file or folder they cannot write in one line as `<phase>: could not save
+  the response to ...`, and when an older saved answer was there before the call and stays, say
+  `<file> was not changed; it holds the answer to an earlier call` on stderr after the report.
+- `scripts/50_lifecycle.sh` gives a refused status, logs or cancel request the category advice of
+  an accepted run, without retry, publish, submit or change instructions; its advice for
+  `execution_not_found`, `logs_unavailable` and exit codes is unchanged.
 - the compact troubleshooting matrix for those categories lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; later helpers point operators there for the matching logs, readiness checks, staging-inspection guidance, and next action
 - `scripts/50_lifecycle.sh` now observes execution strictly through public ES lifecycle endpoints rather than through Nomad job/eval IDs.
 
