@@ -2385,7 +2385,7 @@ cannot establish deployment isolation against an arbitrary same-UID process.
 Actual key isolation and exposure remain environment-bound
 operational/rollout acceptance gates. Development-source acceptance does not
 establish deployment isolation or remove those gates.
-Key exclusion uses the same effective `Clean(TrimSpace(root))` staging and
+Key exclusion uses the same effective `Clean(root)` staging and
 results paths as root custody; an already canonical key path and every
 component of its derived parent are opened exactly, without another trim.
 The supported-local setup and proof wrapper accept the two non-secret IDs and

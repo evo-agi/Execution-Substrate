@@ -14448,7 +14448,7 @@ func TestRetainedResultReviewDocsContract(t *testing.T) {
 		{standingAdmissionRulesPath, []string{"before staging traversal or candidate creation", "natural `0750` result run-directory creation"}},
 		{".docs/execution_lifecycle/contracts.md", []string{"even if retained staging later", "only an absent final and record", "derived parent are opened exactly", "held final descriptor must itself satisfy"}},
 		{".docs/execution_lifecycle/implementation.md", []string{"before traversing staging", "full metadata policy before response buffering", "active process mask"}},
-		{".docs/system_overview/configuration.md", []string{"effective `Clean(TrimSpace(root))`", "space in a parent component"}},
+		{".docs/system_overview/configuration.md", []string{"effective `Clean(root)`", "space in a parent component"}},
 		{".docs/system_overview/capability_probing.md", []string{"natural owner and exact `0750` mode", "restrictive process mask or owner mismatch"}},
 	}
 	for _, check := range checks {

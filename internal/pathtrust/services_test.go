@@ -818,8 +818,12 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 		{"a runtime directory below a folder its group can write", ars, func(t *testing.T, h hostConfig) {
 			chmod(t, filepath.Dir(h.paths["storage.runtime_dir"]), 0o775)
 		}, "has mode 0775: remove its group and other write permission, or move storage.runtime_dir (.docs/system_overview/configuration.md, \"Paths a service trusts\")" + runtimeDirAdvice},
-		{"an execution root with white space around it", es, func(t *testing.T, h hostConfig) {
-			h.set(t, "execution.staging_root_dir", " "+h.paths["execution.staging_root_dir"]+"/ ")
+		{"an execution root with a space in its folder name", es, func(t *testing.T, h hostConfig) {
+			folder := filepath.Join(filepath.Dir(h.paths["execution.staging_root_dir"]), "with space")
+			if err := os.Mkdir(folder, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h.set(t, "execution.staging_root_dir", folder)
 		}, ""},
 		{"an execution root its group can write", es, func(t *testing.T, h hostConfig) {
 			chmod(t, h.paths["execution.results_root_dir"], 0o770)
@@ -845,9 +849,10 @@ func TestHostCheckJudgesLikeTheServices(t *testing.T) {
 	}
 }
 
-// ES takes white space off an execution root, and the host check has to take
-// off the same characters: Python counts more of them as white space than Go,
-// and the two would then look at different folders.
+// ES refuses a configured execution root with white space around it, and the
+// host check still trims the characters ES trims from an execution root:
+// Python counts more of them as white space than Go, and the two would then
+// look at different folders.
 func TestHostCheckTrimsAnExecutionRootLikeES(t *testing.T) {
 	const field = "execution.staging_root_dir"
 	es := services[3]
@@ -863,16 +868,30 @@ func TestHostCheckTrimsAnExecutionRootLikeES(t *testing.T) {
 		root + "\u200b":        root + "\u200b",
 	} {
 		h.set(t, field, value)
-		paths, _ := h.trusted(t, es)
-		opened := ""
-		for _, path := range paths {
-			if path.Name == field {
-				opened = path.Value
+		cfg, loadErr := esconfig.Load(h.path)
+		if strings.TrimSpace(value) != value {
+			wantErr := field + " must not have white space around the value"
+			t.Logf("%q: Load() error: %v", value, loadErr)
+			if loadErr == nil || loadErr.Error() != wantErr {
+				t.Errorf("%q: Load() = %v, want %q", value, loadErr, wantErr)
+			}
+		} else {
+			if loadErr != nil {
+				t.Fatalf("%q: Load() = %v, want nil", value, loadErr)
+			}
+			opened := ""
+			for _, path := range cfg.TrustedPaths() {
+				if path.Name == field {
+					opened = path.Value
+				}
+			}
+			if opened != want {
+				t.Errorf("%q: ES trusts %q, want %q", value, opened, want)
 			}
 		}
 		output, code := pathtrust.HostCheck(t, "--list", "es", h.path)
-		if opened != want || code != 0 || !strings.Contains("\n"+output, "\n"+field+"\t"+want+"\n") {
-			t.Errorf("%q: want %q, ES opens %q, and the host check (exit %d) reads\n%s", value, want, opened, code, output)
+		if code != 0 || !strings.Contains("\n"+output, "\n"+field+"\t"+want+"\n") {
+			t.Errorf("%q: want host check to name %q, and the host check (exit %d) reads\n%s", value, want, code, output)
 		}
 	}
 }

@@ -227,11 +227,9 @@ func TestRetainedResultRootParentIsOutsideSupportedPlacement(t *testing.T) {
 }
 
 // The placement check compares paths with the execution roots as ES opens
-// them: without white space around them.
+// them, and the execution roots cannot carry white space around them.
 func TestPlacementUsesExecutionRootsWithoutPadding(t *testing.T) {
 	valid := validSubmitTestConfig()
-	valid.Execution.StagingRootDir = "/tmp/es-stage "
-	valid.Execution.ResultsRootDir = " /tmp/es-results "
 	valid.Execution.RetainedResultAuth.KeyFile = "/tmp/es-auth /key"
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("distinct canonical key parent was rejected: %v", err)
@@ -241,6 +239,22 @@ func TestPlacementUsesExecutionRootsWithoutPadding(t *testing.T) {
 		cfg.Execution.RetainedResultAuth.KeyFile = keyPath
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "retained_result_auth.key_file") {
 			t.Fatalf("key inside normalized execution root was accepted: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		field string
+		set   func(*Config)
+	}{
+		{"execution.staging_root_dir", func(c *Config) { c.Execution.StagingRootDir = " /tmp/es-stage " }},
+		{"execution.results_root_dir", func(c *Config) { c.Execution.ResultsRootDir = " /tmp/es-results " }},
+	} {
+		cfg := validSubmitTestConfig()
+		tc.set(&cfg)
+		err := cfg.Validate()
+		t.Logf("Validate() with padded %s: %v", tc.field, err)
+		want := tc.field + " must not have white space around the value"
+		if err == nil || err.Error() != want {
+			t.Fatalf("Validate() with padded %s = %v, want %q", tc.field, err, want)
 		}
 	}
 }
@@ -2306,10 +2320,9 @@ func TestStateDirIsOptionalAndOutsideTheExecutionRoots(t *testing.T) {
 	paddedRoots := submit
 	paddedRoots.Execution.StagingRootDir = " /abs/path/es-staging "
 	paddedRoots.Execution.ResultsRootDir = " /abs/path/es-results "
-	for _, state := range []string{`{"dir": "/abs/path/es-staging/state"}`, `{"dir": "/abs/path/es-results/state"}`} {
-		if err := withState(t, paddedRoots, state).Validate(); err == nil || !strings.Contains(err.Error(), "state.dir must be outside execution.") {
-			t.Fatalf("state %s with padded execution roots: %v", state, err)
-		}
+	err = withState(t, paddedRoots, `{"dir": "/abs/path/es-staging/state"}`).Validate()
+	if err == nil || err.Error() != "execution.staging_root_dir must not have white space around the value" {
+		t.Fatalf("padded execution roots with state.dir: %v, want the padded staging root refusal", err)
 	}
 	if err := withState(t, submit, `{"dir": "/abs/path/es-staging-state"}`).Validate(); err != nil {
 		t.Fatalf("control: a sibling whose name starts with a root's name: %v", err)

@@ -53,7 +53,8 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 	)
 	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## CGS"),
 		"`key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach (\"Folders that runs reach\"), to an externally provisioned regular file",
-		"exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way;",
+		"exclusion compares the key path with the effective `Clean(root)` staging/results roots "+
+			"and with the folder of the SPIRE socket's path, cleaned in the same way;",
 		"failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair (\"Paths a service trusts\")",
 		"### Folders that runs reach With submit configured, three folders of the host are open to runs: `execution.staging_root_dir` and `execution.results_root_dir`, which hold what runs read and write, and the folder of `execution.spire_workload_api_socket_path`, which ES binds into every run but those on `agent/v1`. ES refuses a config in which `state.dir` or any file of \"Paths a service trusts\" lies inside one of the three, or one of the three inside it: a run could read a key there, or replace it. The refusal names the field and the folder's field. ES compares the names of the paths, so name the socket by a path with no link in it.",
 	)

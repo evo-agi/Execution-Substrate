@@ -346,7 +346,7 @@ func newSubmitConfigSnapshot(cfg esconfig.Config) submitConfigSnapshot {
 	return submitConfigSnapshot{
 		stagingRootDir:             cfg.Execution.StagingRootDir,
 		resultsRootDir:             cfg.Execution.ResultsRootDir,
-		baseImage:                  strings.TrimSpace(cfg.Execution.BaseImage),
+		baseImage:                  cfg.Execution.BaseImage,
 		runtimeIdentityTmpfsSize:   cfg.Execution.EffectiveRuntimeIdentityTmpfsSize(),
 		runtimeSupportBinary:       cfg.Execution.RuntimeSupportBinary,
 		spireWorkloadAPISocketPath: cfg.Execution.SPIREWorkloadAPISocketPath,

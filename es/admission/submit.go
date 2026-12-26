@@ -383,7 +383,7 @@ func newNomadClient(cfg esconfig.NomadConfig) (*nomadClient, error) {
 
 	return &nomadClient{
 		baseURL:    baseURL,
-		datacenter: strings.TrimSpace(cfg.Datacenter),
+		datacenter: cfg.Datacenter,
 		token:      token,
 		client: &http.Client{
 			Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second,
