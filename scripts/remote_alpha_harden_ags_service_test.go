@@ -66,8 +66,12 @@ case "$1" in
     ;;
   show)
     service="$2"
-    if [ "$4" = DropInPaths ]; then
+    if [ "$service" = -p ]; then
+      echo /nonexistent/units
       exit 0
+    fi
+    if [ "$4" = Names ]; then
+      printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
       ags.service)

@@ -958,16 +958,17 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 		if service == "es" {
 			return
 		}
-		t.Run("the drop-in cannot be replaced", func(t *testing.T) {
+		t.Run("a folder has the name of the drop-in", func(t *testing.T) {
 			t.Parallel()
 			host := newHardeningToolHost(t, service)
 			if err := os.MkdirAll(host.dropIn, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			output, err := host.run(t)
-			write := slices.Index(hardeningToolSteps[service], "write_dropin: write DIR/"+service+".service.d/10-account.conf")
-			host.requireStopped(t, output, err, hardeningToolSteps[service][:write+1])
-			assertContainsAll(t, "output", output, host.dropInNotWritten())
+			// Before the first change.
+			checked := slices.Index(hardeningToolSteps[service], "verify_runtime_paths: read health-env.json operator_key")
+			host.requireStopped(t, output, err, hardeningToolSteps[service][:checked+1])
+			assertContainsAll(t, "output", output, "cannot look at "+host.dropIn+": Is a directory; "+service+".service was not restarted\n")
 		})
 	})
 }
@@ -1138,8 +1139,15 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 		if service != "es" {
 			check("the service cannot be enabled", "", "HARDENING_TEST_FAIL=main: systemctl enable "+service+".service")
 		}
-		check("the service is not active", "es.service is not active",
-			"HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^ActiveState=.*/ActiveState=failed/'")
+		t.Run("the service is not active", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			output, err := host.run(t, "HARDENING_TEST_AT_RESTART=HARDENING_TEST_UNIT_CHANGE='s/^ActiveState=.*/ActiveState=failed/'")
+			host.requireFailedChecks(t, output, err, "es.service is not active")
+			if service != "es" {
+				assertContainsAll(t, "output", output, service+".service is not active; read why with: systemctl status "+service+".service\n")
+			}
+		})
 		if service != "es" {
 			t.Run("systemd cannot load its files again", func(t *testing.T) {
 				t.Parallel()
@@ -1815,6 +1823,29 @@ func TestRemoteAlphaESConfigTLSPrepLeavesNoPartOfASummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	if left = append(left, hidden...); len(left) != 0 {
+		t.Errorf("the tool left %q", left)
+	}
+}
+
+// --summary-path can name a file that only the run itself makes.
+func TestRemoteAlphaESConfigTLSPrepKeepsAFileThatTheRunMade(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	key := filepath.Join(host.dir, "es-tls", "es-server-key.pem")
+	host.body = strings.TrimSuffix(host.body, "\n") + fmt.Sprintf(" --summary-path %q\n", key)
+	output, err := host.run(t)
+	if err == nil {
+		t.Errorf("the tool passed and printed:\n%s", output)
+	}
+	assertContainsAll(t, "output", output, "cannot make "+key+" for the summary of this run: File exists; run this tool again with another --summary-path\n")
+	if got := mustRead(t, key); got != "server key\n" {
+		t.Errorf("the server key is now:\n%s", got)
+	}
+	left, err := filepath.Glob(filepath.Join(host.dir, "es-tls", ".*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
 		t.Errorf("the tool left %q", left)
 	}
 }

@@ -2038,7 +2038,9 @@ summary = {
 }
 
 # The file gets its name only when it is whole: the next run removes a summary,
-# and leaves a file alone that it cannot read as one.
+# and leaves a file alone that it cannot read as one. What lies at the path by
+# now was made during the run, so it stays: --summary-path can name a TLS file
+# by mistake.
 summary_path.parent.mkdir(parents=True, exist_ok=True)
 new_path = summary_path.with_name(f".{summary_path.name}.{os.urandom(8).hex()}.tmp")
 try:
@@ -2046,10 +2048,11 @@ try:
         new_file.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
         new_file.flush()
         os.fsync(new_file.fileno())
-    os.rename(new_path, summary_path)
-except BaseException:
+    os.link(new_path, summary_path)
+except OSError as exc:
+    sys.exit(f"cannot make {summary_path} for the summary of this run: {exc.strerror}; run this tool again with another --summary-path")
+finally:
     new_path.unlink(missing_ok=True)
-    raise
 PY
 }
 

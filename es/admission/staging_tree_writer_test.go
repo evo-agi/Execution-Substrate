@@ -53,8 +53,8 @@ func TestMountStagingHoldsOnlyTheFoldersOnTheWay(t *testing.T) {
 	if err := custody.ensureDirectory(contents, governedMountDirMode); err != nil {
 		t.Fatal(err)
 	}
-	before, most := openCustodyTestDescriptorCount(t), 0
-	beforeStagingChildRegistrationStatForTest = func(string, int, bool) { most = max(most, openCustodyTestDescriptorCount(t)-before) }
+	before, most := openCustodyTestDescriptorCount(t, custody), 0
+	beforeStagingChildRegistrationStatForTest = func(string, int, bool) { most = max(most, openCustodyTestDescriptorCount(t, custody)-before) }
 	defer func() { beforeStagingChildRegistrationStatForTest = nil }()
 	if err := materializeValidatedMountEntries(t.Context(), custody, contents, entries); err != nil {
 		t.Fatal(err)
@@ -63,7 +63,7 @@ func TestMountStagingHoldsOnlyTheFoldersOnTheWay(t *testing.T) {
 	if most != 65 {
 		t.Errorf("staging held %d descriptors at once, want 65", most)
 	}
-	if after := openCustodyTestDescriptorCount(t); after != before {
+	if after := openCustodyTestDescriptorCount(t, custody); after != before {
 		t.Errorf("%d descriptors before, %d after", before, after)
 	}
 	for index := range entries {
@@ -108,12 +108,12 @@ func TestMountStagingThatStopsClosesItsFolders(t *testing.T) {
 			if err := custody.ensureDirectory("mounts/00/contents", governedMountDirMode); err != nil {
 				t.Fatal(err)
 			}
-			before := openCustodyTestDescriptorCount(t)
+			before := openCustodyTestDescriptorCount(t, custody)
 			entries := []validatedMountEntry{{name: "a/b/c", mode: governedMountFileMode, contents: []byte("kept")}, last}
 			if err := materializeValidatedMountEntries(t.Context(), custody, "mounts/00/contents", entries); err == nil {
 				t.Fatal("staging accepted the entry")
 			}
-			if after := openCustodyTestDescriptorCount(t); after != before {
+			if after := openCustodyTestDescriptorCount(t, custody); after != before {
 				t.Fatalf("%d descriptors before, %d after", before, after)
 			}
 			if _, err := os.Lstat(filepath.Join(layout.mountsStageRootDir, "00", "x")); !os.IsNotExist(err) {
@@ -156,7 +156,7 @@ func TestMountStagingRefusesByItsOwnRecord(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			before := openCustodyTestDescriptorCount(t)
+			before := openCustodyTestDescriptorCount(t, custody)
 			writer, err := custody.newTreeWriter(contents, governedMountDirMode)
 			if err != nil {
 				t.Fatal(err)
@@ -172,7 +172,7 @@ func TestMountStagingRefusesByItsOwnRecord(t *testing.T) {
 			if err := writer.close(); err != nil {
 				t.Error(err)
 			}
-			if after := openCustodyTestDescriptorCount(t); after != before {
+			if after := openCustodyTestDescriptorCount(t, custody); after != before {
 				t.Errorf("%d descriptors before, %d after", before, after)
 			}
 			if tc.want == "was replaced" {

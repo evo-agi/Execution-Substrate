@@ -292,14 +292,14 @@ func replaceWithSymlink(t *testing.T, target, link string) {
 
 // vaultResetShell sources the reset helper with sudo, systemctl and pgrep as
 // stand-ins (sudo runs the command as the test user; pgrep reports what the
-// test asks), then runs body.
+// test asks) and with no Vault that answers, then runs body.
 func vaultResetShell(t *testing.T, pgrepFinds bool, body string) (string, error) {
 	t.Helper()
 	pgrep := "pgrep() { return 1; }"
 	if pgrepFinds {
 		pgrep = "pgrep() { return 0; }"
 	}
-	script := fmt.Sprintf("source %q\nsudo() { \"$@\"; }\nsystemctl() { :; }\n%s\nSERVICE_NAME=vault\n%s\n",
+	script := fmt.Sprintf("source %q\nsudo() { \"$@\"; }\nsystemctl() { :; }\nvault_status_json() { return 1; }\n%s\nSERVICE_NAME=vault\n%s\n",
 		filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"), pgrep, body)
 	cmd := exec.Command("/bin/bash", "-c", script)
 	cmd.Dir = executionSubstrateRepoRoot
@@ -944,11 +944,11 @@ var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/internal/nomad_acl.sh":                                   1,
 	"scripts/internal/remote_alpha_deploy_es_binaries.sh":             6,
 	"scripts/internal/remote_alpha_es_service_tls_renew.sh":           6,
-	"scripts/internal/remote_alpha_harden_ags_service.sh":             11,
-	"scripts/internal/remote_alpha_harden_ars_service.sh":             7,
-	"scripts/internal/remote_alpha_harden_egs_service.sh":             7,
+	"scripts/internal/remote_alpha_harden_ags_service.sh":             10,
+	"scripts/internal/remote_alpha_harden_ars_service.sh":             6,
+	"scripts/internal/remote_alpha_harden_egs_service.sh":             6,
 	"scripts/internal/remote_alpha_host_firewall.sh":                  7,
-	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     3,
+	"scripts/internal/remote_alpha_migrate_vault_service_user.sh":     2,
 	"scripts/internal/remote_alpha_operator_healthcheck_tls_renew.sh": 1,
 	"scripts/internal/remote_alpha_prepare_es_config_tls.sh":          5,
 	"scripts/internal/remote_alpha_stage_es_config_tls_prep.sh":       3,

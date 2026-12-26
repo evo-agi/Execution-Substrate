@@ -293,6 +293,7 @@ func signTestJWTSVID(t *testing.T, key *rsa.PrivateKey, claims map[string]any) s
 // from the role's addresses. CI installs Vault 2.2.2, so this runs there; it
 // skips itself only where no vault binary is on PATH.
 func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault(t *testing.T) {
+	// Not parallel: it starts a real Vault on a port picked by opening and closing a listener.
 	vaultBin, err := exec.LookPath("vault")
 	if err != nil {
 		t.Skip("needs the vault binary on PATH (CI installs Vault 2.2.2)")
@@ -492,6 +493,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault(t *testing.
 // revoked and the configuration is back; then the run stops before any
 // configuration, revokes the short-lived token and leaves nothing open.
 func TestRemoteAlphaVaultWorkloadAuthBootstrapSignalsWithRealVault(t *testing.T) {
+	// Not parallel: its rows share one real Vault on a port picked by opening and closing a listener.
 	vaultBin, err := exec.LookPath("vault")
 	if err != nil {
 		t.Skip("needs the vault binary on PATH (CI installs Vault 2.2.2)")
