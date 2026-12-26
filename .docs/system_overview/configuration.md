@@ -115,18 +115,22 @@ can write.
 - On Linux the rule also follows the mounts on the way to a path, by the table
   that the kernel shows the service (`/proc/self/mountinfo`; the check needs
   Linux 5.8 or later). A bind mount shows a file or folder under a second name,
-  so the folders above its source are held to the rule too. A FUSE file system
-  shows the owners and modes that the user who runs it chooses, so that user
-  must be root or the service's user, also when the FUSE file system lies over
-  the source of a bind mount and hides it. A mount goes or moves with the file
-  or folder that it was mounted on, so it must not lie directly in a folder
-  that its group or others can write, sticky bit or not. Where it lies over
-  another mount at the same place, that one must show a whole file system.
-  So a launcher cannot start a service whose file or folder it mounts directly
-  in `/tmp`: that folder has the sticky bit in the container's image too. The
-  check goes into every folder on the way, and into the path when it is one,
-  so an automount there mounts its file system, and the check judges what the
-  service will find.
+  so the folders above its source are held to the rule too. When another mount
+  hides the source, the next bind mount takes what has the source's name then,
+  so the way to that name is held to the rule as it is now, with its folders
+  and its mounts. What hides the source must be a whole file system and no
+  other bind mount. A symbolic link must not have the name, and in a folder
+  with the sticky bit that others can write, something of root's or of the
+  service's user must have it. A FUSE file system shows the owners and modes
+  that the user who runs it chooses, so that user must be root or the service's
+  user. A mount goes or moves with the file or folder that it was mounted on,
+  so it must not lie directly in a folder that its group or others can write,
+  sticky bit or not. Where it lies over another mount at the same place, that
+  one must show a whole file system. So a launcher cannot start a service whose
+  file or folder it mounts directly in `/tmp`: that folder has the sticky bit
+  in the container's image too. The check goes into every folder on the way,
+  and into the path when it is one, so an automount there mounts its file
+  system, and the check judges what the service will find.
 - In a container a service sees only what is bound into it, below folders that
   Docker makes, and neither the host's mounts nor a link in the host's path,
   which Docker follows before the service starts. So `scripts/02_start_ars.sh`
@@ -160,7 +164,8 @@ What the rule does not cover:
   user its files as their own: keep no path of a service on one.
 - The rule follows a bind mount only to a source that the table of mounts
   shows. Where only a part of a file system is mounted, nothing shows the
-  folders above that part: let only root and the service's user write them.
+  folders above that part, and nothing shows what a mount hides: let only root
+  and the service's user write those folders.
 - `execution.spire_workload_api_socket_path` is not on the list: ES does not
   open the socket, and the SPIRE agent may run as another user. Let only root
   and the agent's user write the folders above it.

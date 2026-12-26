@@ -861,9 +861,9 @@ print("host check ownership scenarios ok")
 // preference and missing places, check_fuse's type and user_id boundaries, what
 // check_mount says of two mounts at one place, check_mounts' followed set and
 // source or hidden calls, a mount that came during the check, a source that was
-// moved, how check_hidden goes down to a hidden source, that check_above
-// refuses a mount in a folder that others can write, and that it calls
-// check_mounts only on Linux.
+// moved, how check_hidden holds the way to a hidden source and its place to the
+// rule, that check_above refuses a mount in a folder that others can write, and
+// that it calls check_mounts only on Linux.
 func TestLocalStartRulesHostCheckMountRules(t *testing.T) {
 	t.Parallel()
 	repo := executionPlatformRepoRoot(t)
@@ -1213,8 +1213,8 @@ def fake_check_mount(given_path, called, mount, table):
     events.append(("mount", called, mount.id, table == [m1], given_path is path))
 def fake_check_above(given_path, called, value, seen, followed_set):
     events.append(("above", called, value, seen, sorted(followed_set), given_path is path))
-def fake_check_hidden(given_path, called, source, shown_by, table):
-    events.append(("hidden", called, source, shown_by.id, table == [m1], given_path is path))
+def fake_check_hidden(given_path, called, source, shown_by, table, followed_set):
+    events.append(("hidden", called, source, shown_by.id, table == [m1], given_path is path and followed_set is followed))
 def fake_source(mount, here, table):
     events.append(("source", mount.id, here is shown[mount.id], table == [m1]))
     if mount.id == 1:
@@ -1301,20 +1301,22 @@ finally:
     module.check_mounts = saved_check_mounts
 
 class Seen:
-    st_uid = 0
     def __init__(self, mode, uid=0):
         self.st_mode, self.st_uid = mode, uid
-PLAIN, LINK, FILE = stat.S_IFDIR | 0o755, stat.S_IFLNK | 0o777, stat.S_IFREG | 0o600
-# / holds /disk, and /disk/a/kept is the source. Mount 3 lies on /disk/a, and
-# mount 4, which user 999 runs, on /disk too.
+PLAIN, LINK, FILE, OPEN, STICKY = stat.S_IFDIR | 0o755, stat.S_IFLNK | 0o777, stat.S_IFREG | 0o600, stat.S_IFDIR | 0o775, stat.S_IFDIR | 0o1777
+# / holds /disk, and /disk/a/kept is the source. Mount 3 lies on /disk/a, mount
+# 7 on the source, and mount 4, which user 999 runs, on /disk too.
 root = Mount(1, "0:1", "/", "/", parent=1)
 disk = Mount(2, "0:2", "/", "/disk", parent=1)
 cover = Mount(3, "0:3", "/", "/disk/a", parent=2)
 theirs = Mount(4, "0:4", "/", "/disk", "fuse", "user_id=999", parent=2)
+# Mount 8 shows a folder of a file system on /disk/a that nothing else shows.
+other = Mount(8, "0:8", "/theirs", "/disk/a", parent=2)
 # Mount 5 lies on mount 6 at the same place, and that one shows a folder.
 over = Mount(5, "0:5", "/", "/disk/a", parent=6)
 under = Mount(6, "0:6", "/theirs", "/disk/a", parent=2)
-source_mounts = [root, disk, cover, theirs, over, under]
+at_source = Mount(7, "0:7", "/", "/disk/a/kept", parent=2)
+source_mounts = [root, disk, cover, theirs, over, under, at_source, other]
 def hidden_with(places, mounts=source_mounts, shown_by=disk):
     looked = []
     def seen(place):
@@ -1324,50 +1326,84 @@ def hidden_with(places, mounts=source_mounts, shown_by=disk):
         if isinstance(places[place], Exception):
             raise places[place]
         return places[place]
-    saved_look, saved_table = module.look, module.mount_table
-    module.look, module.mount_table = seen, lambda: source_mounts
+    followed, led = set(), []
+    saved = module.look, module.mount_table, module.check_mounts
+    def lead(given_path, called, value, seen, followed_set):
+        if given_path is not path or (called, value) != ("CALLED", "/disk/a/kept") or followed_set is not followed:
+            raise AssertionError(f"check_mounts got {given_path!r}, {called!r}, {value!r}, {followed_set!r}")
+        led.append([(at.place, at.info, at.mount) for at in seen])
+        saved[2](given_path, called, value, seen, followed_set)
+    module.look, module.mount_table, module.check_mounts = seen, lambda: source_mounts, lead
     try:
-        module.check_hidden(path, "CALLED", "/disk/a/kept", shown_by, mounts)
+        module.check_hidden(path, "CALLED", "/disk/a/kept", shown_by, mounts, followed)
+        # Every mount on the way is held to the rule and followed.
+        if led != [[(place, *places[place]) for place in looked if place in places]]:
+            raise AssertionError(f"check_hidden followed {led!r} after {looked!r}")
         return "accepted", looked
     except (module.Refusal, OSError) as error:
         return str(error), looked
     finally:
-        module.look, module.mount_table = saved_look, saved_table
+        module.look, module.mount_table, module.check_mounts = saved
 moved = "CALLED, is not there, and no other mount hides it: start the service again when nobody moves it" + guide
+def no_place(folder):
+    return f"{folder}, above CALLED, is a folder that other users can write, and its sticky bit does not protect the place of a source that another mount hides: name storage.root_dir elsewhere" + guide
 way = ["/", "/disk", "/disk/a", "/disk/a/kept"]
 there = {"/": (Seen(PLAIN), 1), "/disk": (Seen(PLAIN), 2), "/disk/a": (Seen(PLAIN), 2), "/disk/a/kept": (Seen(FILE), 2)}
+def inside(mode, kept=None):
+    """Mount 3 hides the folder above the source with one of this mode, which holds kept."""
+    return {"/disk/a": (Seen(mode), 3), "/disk/a/kept": kept and (kept, 3)}
 for name, change, want, steps in (
     ("nothing hides it", {}, moved, 4),
     ("nothing is there", {"/disk/a/kept": None}, moved, 4),
     ("a folder above it is gone", {"/disk/a": None}, moved, 3),
-    ("another mount hides a folder above it", {"/disk/a": (Seen(PLAIN, 999), 3)}, "accepted", 3),
-    ("another mount hides it", {"/disk/a/kept": (Seen(FILE, 999), 3)}, "accepted", 4),
-    ("a file system of another user hides the mount that shows it", {"/disk": (Seen(PLAIN), 4)},
-     "/disk, on the way to CALLED, is a FUSE file system that user 999 runs: that user decides what it shows, so name storage.root_dir on another file system" + guide, 2),
+    ("another mount hides a folder above it", inside(PLAIN), "accepted", 4),
+    ("another mount hides a folder above it and has something by its name", inside(PLAIN, Seen(FILE, 999)), "accepted", 4),
+    ("another mount hides it", {"/disk/a/kept": (Seen(PLAIN, 999), 7)}, "accepted", 4),
+    ("the folder that hides it is another user's", {"/disk/a": (Seen(PLAIN, 999), 3)},
+     "/disk/a, above CALLED, belongs to user 999: give it to root or to user 100, the user ARS runs as or to user 200, who starts it" + guide, 4),
+    ("the folder that hides it is one that its group can write", inside(OPEN),
+     "/disk/a, above CALLED, has mode 0775: remove its group and other write permission, or move storage.root_dir" + guide, 4),
+    ("nothing has its name in a folder with the sticky bit", inside(STICKY), no_place("/disk/a"), 4),
+    ("another user's file has its name in a folder with the sticky bit", inside(STICKY, Seen(FILE, 999)), no_place("/disk/a"), 4),
+    ("the service's file has its name in a folder with the sticky bit", inside(STICKY, Seen(FILE, 100)), "accepted", 4),
+    ("a link has its name", inside(PLAIN, Seen(LINK)),
+     "CALLED, is hidden by another mount, and a link has its name there: name storage.root_dir by a path with no link in it" + guide, 4),
+    ("a file system of another user hides the mount that shows it", {"/disk": (Seen(PLAIN), 4), "/disk/a": None},
+     "/disk, on the way to CALLED, is a FUSE file system that user 999 runs: that user decides what it shows, so name storage.root_dir on another file system" + guide, 3),
     ("a folder above it cannot be looked at", {"/disk/a": OSError(5, "Input/output error")}, "[Errno 5] Input/output error", 3),
-    ("a file is above it", {"/disk/a/kept": NotADirectoryError(20, "Not a directory")}, moved, 4),
+    ("a file is above it", {"/disk/a": (Seen(FILE), 3), "/disk/a/kept": NotADirectoryError(20, "Not a directory")},
+     "/disk/a, above CALLED, is not a folder: name storage.root_dir by a path of folders only" + guide, 4),
     ("a folder above it is a link", {"/disk/a": (Seen(LINK), 2)},
-     "/disk/a, above CALLED, is a symbolic link: name storage.root_dir by a path with no link in it" + guide, 3),
+     "/disk/a, above CALLED, is a symbolic link: name storage.root_dir by a path with no link in it" + guide, 4),
     ("a folder above it is another user's", {"/disk/a": (Seen(PLAIN, 999), 2)},
-     "/disk/a, above CALLED, belongs to user 999: give it to root or to user 100, the user ARS runs as or to user 200, who starts it" + guide, 3),
+     "/disk/a, above CALLED, belongs to user 999: give it to root or to user 100, the user ARS runs as or to user 200, who starts it" + guide, 4),
     ("a folder above the mount that shows it is one that others can write", {"/": (Seen(stat.S_IFDIR | 0o777), 1)},
-     "/, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir" + guide, 1),
-    ("another mount hides a folder above it, in a folder that others can write", {"/disk": (Seen(stat.S_IFDIR | 0o1777), 2), "/disk/a": (Seen(PLAIN), 3)},
-     "/disk, above CALLED, is a folder that other users can write, and its sticky bit does not protect /disk/a, which is mounted in it: name storage.root_dir elsewhere" + guide, 3),
-    ("another mount hides a folder above it, over one that shows a folder", {"/disk/a": (Seen(PLAIN), 5)},
-     "/disk/a, on the way to CALLED, holds two mounts, one over the other, and the lower one shows /theirs of its file system: unmount one of them" + guide, 3),
-    ("a mount that the table does not have", {"/disk/a": (Seen(PLAIN), 99)},
-     f"{table_path} has no complete record of the mounts on the way to /disk/a/kept", 3),
+     "/, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir" + guide, 4),
+    ("another mount hides a folder above it, in a folder that others can write", {"/disk": (Seen(STICKY), 2), **inside(PLAIN)},
+     "/disk, above CALLED, is a folder that other users can write, and its sticky bit does not protect /disk/a, which is mounted in it: name storage.root_dir elsewhere" + guide, 4),
+    ("another mount hides a folder above it, over one that shows a folder", {"/disk/a": (Seen(PLAIN), 5), "/disk/a/kept": None},
+     "/disk/a, on the way to CALLED, holds two mounts, one over the other, and the lower one shows /theirs of its file system: unmount one of them" + guide, 4),
+    ("a mount of another folder hides a folder above it", {"/disk/a": (Seen(PLAIN), 8), "/disk/a/kept": None},
+     "CALLED, is hidden by the mount on /disk/a, which shows /theirs of its file system: unmount one of them" + guide, 4),
+    ("a mount that the table does not have", {"/disk/a": (Seen(PLAIN), 99), "/disk/a/kept": None},
+     f"{table_path} has no complete record of the mounts on the way to /disk/a/kept", 4),
 ):
     got, looked = hidden_with({key: value for key, value in {**there, **change}.items() if value})
     if got != want or looked != way[:steps]:
         raise AssertionError(f"check_hidden, {name}: {got!r} after {looked!r}, want {want!r} after {way[:steps]!r}")
+no_way = f"{table_path} has no complete record of the mounts on the way to /disk/a/kept"
 got, _ = hidden_with(there, [disk])
-if got != f"{table_path} has no complete record of the mounts on the way to /disk/a/kept":
+if got != no_way:
     raise AssertionError(f"check_hidden without the parent mount: {got!r}")
-got, _ = hidden_with({**there, "/disk": (Seen(PLAIN), 4)}, shown_by=theirs)
-if "is a FUSE file system that user 999 runs" not in got:
-    raise AssertionError(f"check_hidden in another user's file system: {got!r}")
+hides_it = {key: value for key, value in {**there, **inside(PLAIN)}.items() if value}
+for name, mounts, want in (
+    ("with the mount that hides it", [root, disk, cover], "accepted"),
+    ("without the mount that hides it", [root, disk], no_way),
+    ("with another mount by the ID of the one that hides it", [root, disk, Mount(3, "0:3", "/", "/elsewhere", parent=1)], no_way),
+):
+    got, _ = hidden_with(hides_it, mounts)
+    if got != want:
+        raise AssertionError(f"check_hidden {name}: {got!r}, want {want!r}")
 print("host check mount scenarios ok")
 `
 	runLocalStartRulesPythonOK(t, program, filepath.Join(repo, "scripts", "internal", "service_paths_host_check.py"), workspace)

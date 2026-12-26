@@ -29,10 +29,11 @@ the operator, who starts that container and so controls it anyway. ES does
 not judge the owner of a file there, so this check is the one that does.
 
 On Linux a bind mount is followed to its source, whose folders are held to
-the same rule, and a FUSE file system on the way, or one that hides such a
-source, must be run by root or the service's user. A mount on the way must
-also be sure to stay where it is (internal/pathtrust, mounts_linux.go). The
-container does not see the host's mounts, so this check is the one that does.
+the same rule, and so is the way to the name of a source that another mount
+hides. A FUSE file system there must be run by root or the service's user,
+and a mount there must be sure to stay where it is (internal/pathtrust,
+mounts_linux.go). The container does not see the host's mounts, so this check
+is the one that does.
 It learns the owner, mode and mount of a file or folder in one look, and goes
 from the root folder down.
 
@@ -256,11 +257,15 @@ def check_above(path: TrustedPath, called: str, value: str, seen: list[Sight], f
     """Hold the folders above value to the rule, and the mounts on the way to it.
 
     value is the path itself or the source of a mount on the way to it, called
-    is what a refusal calls it, and seen is what look_along found.
+    is what a refusal calls it, and seen is what look_along found, without
+    value when nothing stands there.
     """
-    for folder, at in reversed(list(zip(seen, seen[1:]))):
+    for index, folder in reversed(list(enumerate(seen))):
+        if folder.place == value:
+            continue
         check_folder(path, called, folder.place, folder.info)
-        check_point(path, called, folder, at)
+        for at in seen[index + 1:index + 2]:
+            check_point(path, called, folder, at)
     if sys.platform == "linux":
         check_mounts(path, called, value, seen, followed)
 
@@ -422,7 +427,7 @@ def check_mounts(path: TrustedPath, called: str, value: str, seen: list[Sight], 
             check_source(path, f"{source}, {mounted_from}", source, shown, followed)
             continue
         for place, shown_by in missing:
-            check_hidden(path, f"{place}, {mounted_from}", place, shown_by, table)
+            check_hidden(path, f"{place}, {mounted_from}", place, shown_by, table, followed)
 
 
 def check_source(path: TrustedPath, called: str, source: str, shown: os.stat_result, followed: set[int]) -> None:
@@ -440,32 +445,50 @@ def check_source(path: TrustedPath, called: str, source: str, shown: os.stat_res
     check_above(path, called, source, seen, followed)
 
 
-def check_hidden(path: TrustedPath, called: str, source: str, shown_by: Mount, table: list[Mount]) -> None:
+def check_hidden(path: TrustedPath, called: str, source: str, shown_by: Mount, table: list[Mount], followed: set[int]) -> None:
     """Accept the source of a mount that is not where the table has it when another mount hides it there.
 
-    The check goes from the root folder down to source. As long as the mounts
-    that lead there hold what it finds, each folder must follow the rule:
-    below one that does not, a missing source proves nothing. The first thing
-    that another mount holds hides the rest.
+    The next mount from there takes what the name then leads to. So the whole
+    way to that name is held to the rule as it is now, through what hides the
+    source, and nobody else may be able to put a link or folder of their own in
+    its place. Only a whole file system may hide it: a bind mount can itself
+    come from below what it hides, or from the mount whose source this is, and
+    then the next one is made without it.
     """
-    above = None
-    for step in way_to(source):
-        try:
-            at = Sight(step, *look(step))
-        except (FileNotFoundError, NotADirectoryError):
-            break
-        if above:
-            check_point(path, called, above, at)
-        above = at
-        shows = mount_of(step, source, shown_by, table)
-        if at.mount != shows.id:
-            (hides,), among = records_of([at.mount], source)
-            check_mount(path, called, hides, among)
-            return
-        check_mount(path, called, shows, table)
-        if step != source:
-            check_folder(path, called, step, at.info)
-    path.refuse(f"{called}, is not there, and no other mount hides it: start the service again when nobody moves it")
+    seen, there = [], False
+    try:
+        for step in way_to(source):
+            seen.append(Sight(step, *look(step)))
+        there = True
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    check_above(path, called, source, seen, followed)
+    by_id = {mount.id: mount for mount in table}
+    hidden = [at for at in seen if at.mount != mount_of(at.place, source, shown_by, table).id]
+    if not hidden:
+        path.refuse(f"{called}, is not there, and no other mount hides it: start the service again when nobody moves it")
+    for at in hidden:
+        by = by_id.get(at.mount)
+        if by is None or not is_at(by.point, at.place):
+            raise no_record(source)
+        if by.root != "/":
+            path.refuse(f"{called}, is hidden by the mount on {by.point}, which shows {by.root} of its file system: unmount one of them")
+    check_place(path, called, seen, there)
+
+
+def check_place(path: TrustedPath, called: str, seen: list[Sight], there: bool) -> None:
+    """Refuse the end of the way to a hidden source when another user can decide what is there.
+
+    In a folder with the sticky bit, anyone can make what is missing, and who
+    owns what is there can replace it. there says that the last one seen is at
+    the source's place, and not a folder above it. A link leads to where the
+    check did not look.
+    """
+    folder, last = seen[-2 if there else -1], seen[-1].info
+    if there and stat.S_ISLNK(last.st_mode):
+        path.refuse(f"{called}, is hidden by another mount, and a link has its name there: name {path.name} by a path with no link in it")
+    if others_can_write(folder.info) and not (there and last.st_uid in path.owners):
+        path.refuse(f"{folder.place}, above {called}, is a folder that other users can write, and its sticky bit does not protect the place of a source that another mount hides: name {path.name} elsewhere")
 
 
 def mount_of(step: str, source: str, shown_by: Mount, table: list[Mount]) -> Mount:

@@ -21,8 +21,7 @@ import (
 // name, its source, are held to the rule as well: whoever can write one of
 // them can put something else there for the next mount to take. And a FUSE
 // file system shows the owners and modes that the user who runs it chooses,
-// so that user must be root or the service's user. That goes for a FUSE file
-// system that hides a source too.
+// so that user must be root or the service's user.
 //
 // The table of mounts does not always show the source: a container sees the
 // folders bound into it and not the host's. The launchers' check looks at
@@ -66,7 +65,7 @@ func (s Service) checkMounts(name, called, path string, seen []sight, followed m
 			continue
 		}
 		for _, place := range missing {
-			if err := s.checkHidden(name, place, table); err != nil {
+			if err := s.checkHidden(name, place, table, followed); err != nil {
 				return err
 			}
 		}
@@ -90,49 +89,68 @@ func (s Service) checkSource(name, source string, shown fs.FileInfo, followed ma
 }
 
 // checkHidden accepts the source of a mount that is not where the table has it
-// when another mount hides it there. It goes from the root folder down to the
-// source. As long as the mounts that lead there hold what it finds, each
-// folder must follow the rule: below one that does not, a missing source
-// proves nothing. The first thing that another mount holds hides the rest.
-func (s Service) checkHidden(name string, source place, table []mountinfo.Record) error {
+// when another mount hides it there. The next mount from there takes what the
+// name then leads to. So the whole way to that name is held to the rule as it
+// is now, through what hides the source, and nobody else may be able to put a
+// link or folder of their own in its place. Only a whole file system may hide
+// it: a bind mount can itself come from below what it hides, or from the mount
+// whose source this is, and then the next one is made without it.
+func (s Service) checkHidden(name string, source place, table []mountinfo.Record, followed map[uint64]bool) error {
 	called := source.path + ", which " + name + " is mounted from"
-	var above sight
-	for _, step := range wayTo(source.path) {
-		info, id, err := look(step)
-		if notThere(err) {
-			break
-		}
+	seen, missed := lookAlong(source.path)
+	if missed != nil && !notThere(missed) {
+		return missed
+	}
+	if err := s.checkAbove(name, called, source.path, seen, followed); err != nil {
+		return err
+	}
+	hidden := false
+	for _, at := range seen {
+		shows, err := source.mountOf(at.path, table)
 		if err != nil {
 			return err
 		}
-		at := sight{step, info, id}
-		if above.info != nil {
-			if err := checkPoint(name, called, above, at); err != nil {
-				return err
-			}
+		if at.mount == shows.ID {
+			continue
 		}
-		above = at
-		shows, err := source.mountOf(step, table)
-		if err != nil {
-			return err
+		hidden = true
+		by := withID(table, at.mount)
+		if by < 0 || !isAt(table[by].MountPoint, at.path) {
+			return noRecord(source.path)
 		}
-		holds, among := []mountinfo.Record{shows}, table
-		if id != shows.ID {
-			if holds, among, err = recordsOf([]uint64{id}, source.path); err != nil {
-				return err
-			}
+		if table[by].Root != "/" {
+			return refuse("%s, is hidden by the mount on %s, which shows %s of its file system: unmount one of them", called, table[by].MountPoint, table[by].Root)
 		}
-		if err := s.checkMount(name, called, holds[0], among); err != nil || id != shows.ID {
-			return err
+	}
+	if !hidden {
+		return refuse("%s, is not there, and no other mount hides it: start %s again when nobody moves it", called, s)
+	}
+	return s.checkPlace(name, called, seen, missed == nil)
+}
+
+// checkPlace refuses the end of the way to a hidden source when another user
+// can decide what is there: in a folder with the sticky bit, anyone can make
+// what is missing, and who owns what is there can replace it. there says that
+// the last one seen is at the source's place, and not a folder above it. A link
+// leads to where the check did not look.
+func (s Service) checkPlace(name, called string, seen []sight, there bool) error {
+	folder, last := seen[len(seen)-1], seen[len(seen)-1]
+	if there {
+		folder = seen[len(seen)-2]
+		if last.info.Mode()&fs.ModeSymlink != 0 {
+			return refuse("%s, is hidden by another mount, and a link has its name there: name %s by a path with no link", called, name)
 		}
-		if step == source.path {
-			break
-		}
-		if err := s.checkFolder(name, called, step, info); err != nil {
+	}
+	if !groupOrOthersCanWrite(folder.info.Mode()) {
+		return nil
+	}
+	if there {
+		owner, err := ownerOf(last.path, last.info)
+		if err != nil || s.trusts(owner) {
 			return err
 		}
 	}
-	return refuse("%s, is not there, and no other mount hides it: start %s again when nobody moves it", called, s)
+	return refuse("%s, above %s, is a folder that other users can write, and its sticky bit does not protect the place of a source that another mount hides: name %s elsewhere", folder.path, called, name)
 }
 
 // checkMount refuses mount when another user decides what it shows, or can make
@@ -144,7 +162,7 @@ func (s Service) checkMount(name, called string, mount mountinfo.Record, table [
 		return err
 	}
 	for range table {
-		on := slices.IndexFunc(table, func(other mountinfo.Record) bool { return other.ID == mount.ParentID })
+		on := withID(table, mount.ParentID)
 		switch {
 		case on < 0 && mount.MountPoint != "/": // what holds the root folder can be out of sight
 			return noRecord(mount.MountPoint)
@@ -205,6 +223,11 @@ func recordsOf(ids []uint64, path string) (mounts, table []mountinfo.Record, err
 		}
 	}
 	return nil, nil, noRecord(path)
+}
+
+// withID is the index of the mount id in table, or -1.
+func withID(table []mountinfo.Record, id uint64) int {
+	return slices.IndexFunc(table, func(record mountinfo.Record) bool { return record.ID == id })
 }
 
 // isAt says that path is folder or lies below it.
@@ -305,7 +328,7 @@ func (p place) mountOf(step string, table []mountinfo.Record) (mountinfo.Record,
 		if isAt(mount.MountPoint, step) {
 			return mount, nil
 		}
-		parent := slices.IndexFunc(table, func(other mountinfo.Record) bool { return other.ID == mount.ParentID })
+		parent := withID(table, mount.ParentID)
 		if parent < 0 {
 			break
 		}
