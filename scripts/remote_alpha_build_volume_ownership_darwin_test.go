@@ -7,13 +7,16 @@ package scripts_test
 // TestScriptsBuildsRefuseAVolumeThatIgnoresOwnership reads crafted bytes.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // statfs of / reads as the root file system: mounted on /, local, the root
@@ -22,17 +25,53 @@ import (
 // the path judge refuses a folder on it, while the same image attached with
 // -owners on and a folder on the system's own volume pass.
 func TestScriptsBuildsReadMacOSVolumeOwnership(t *testing.T) {
-	work := t.TempDir()
+	t.Parallel()
+	// The real path, because "hdiutil info" lists the image by it.
+	work, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	image := filepath.Join(work, "volume.dmg")
-	hdiutil := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("/usr/bin/hdiutil", args...)
+	// Never with -quiet, which keeps back what hdiutil says of a failure.
+	hdiutil := func(ctx context.Context, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "/usr/bin/hdiutil", args...)
 		cmd.Dir = work
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("hdiutil %v: %v\n%s", args, err, out)
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	// detach takes the image from the system again. Now and then something in
+	// macOS still uses the disk for a moment. A detach then fails (exit status
+	// 16, resource busy) and can have unmounted the volume all the same, so
+	// the next one has to name the disk and not the folder where it was
+	// mounted. detach tries for a minute, and only then does the test fail.
+	detach := func(t *testing.T, disk string) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		said := ""
+		for args := []string{"detach", disk}; ; args = []string{"detach", "-force", disk} {
+			out, err := hdiutil(ctx, args...)
+			if err == nil {
+				return
+			}
+			said += fmt.Sprintf("hdiutil %v: %v\n%s\n", args, err, out)
+			// Another disk can get the name once the image is gone, so look
+			// for the image before each further try.
+			attached, err := hdiutil(ctx, "info")
+			if err == nil && !strings.Contains(attached, image) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Errorf("the disk image is still attached after a minute:\n%s", said)
+				return
+			case <-time.After(3 * time.Second):
+			}
 		}
 	}
-	hdiutil("create", "-quiet", "-size", "8m", "-fs", "HFS+", "-volname", "esowners", image)
+	if out, err := hdiutil(t.Context(), "create", "-size", "8m", "-fs", "HFS+", "-volname", "esowners", image); err != nil {
+		t.Fatalf("hdiutil create: %v\n%s", err, out)
+	}
 	const probe = `
 mnt = sys.argv[2]
 me = os.geteuid()
@@ -55,18 +94,20 @@ print(json.dumps({"root": [flags, on], "volume": [vflags, von],
 			if err := os.Mkdir(mnt, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			hdiutil("attach", "-quiet", "-nobrowse", "-noautoopen", "-noverify", "-owners", owners, "-mountpoint", mnt, image)
-			t.Cleanup(func() {
-				detach := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", mnt)
-				detach.Dir = work
-				if out, err := detach.CombinedOutput(); err != nil {
-					force := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", "-force", mnt)
-					force.Dir = work
-					if out2, err2 := force.CombinedOutput(); err2 != nil {
-						t.Errorf("hdiutil detach: %v %s; -force: %v %s", err, out, err2, out2)
-					}
-				}
-			})
+			attached, err := hdiutil(t.Context(), "attach", "-nobrowse", "-noautoopen", "-noverify", "-owners", owners, "-mountpoint", mnt, image)
+			if err != nil {
+				t.Fatalf("hdiutil attach: %v\n%s", err, attached)
+			}
+			disk := regexp.MustCompile(`(?m)^/dev/disk[0-9]+`).FindString(attached)
+			if disk == "" {
+				detach(t, mnt)
+				t.Fatalf("hdiutil attach names no disk:\n%s", attached)
+			}
+			t.Cleanup(func() { detach(t, disk) })
+			// detach relies on this list.
+			if listed, err := hdiutil(t.Context(), "info"); err != nil || !strings.Contains(listed, image) {
+				t.Fatalf("hdiutil info does not list the attached image %s: %v\n%s", image, err, listed)
+			}
 			realMnt, err := filepath.EvalSymlinks(mnt)
 			if err != nil {
 				t.Fatal(err)

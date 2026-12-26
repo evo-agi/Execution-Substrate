@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 func p0vLocalRuntimePath() string {
@@ -317,9 +319,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDoesNotInvokeGit(t
 	h := setupP0vRuntimeHarness(t, "success")
 	marker := filepath.Join(t.TempDir(), "fake-git-invoked")
 	fakeGit := filepath.Join(h.binDir, "git")
-	if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\n: > "+marker+"\nprintf '%s\\n' 0123456789abcdef0123456789abcdef01234567\n"), 0o755); err != nil {
-		t.Fatalf("write fake git: %v", err)
-	}
+	testutil.WriteExecutable(t, fakeGit, []byte("#!/bin/sh\n: > "+marker+"\nprintf '%s\\n' 0123456789abcdef0123456789abcdef01234567\n"), 0o755)
 	payload, output, err := runP0vRuntime(t, h, "--ssh-target", "ds@m75q-test", "--format", "json")
 	requireExitCode(t, err, 0, output)
 	assertJSONPathEquals(t, payload, "provenance.source_revision", nil)
@@ -822,7 +822,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorPureFunctions(t *testing.T) {
-	// Not parallel: it looks through the whole temporary folder for residue.
+	// Not parallel: it looks through the shared temporary folder for residue.
 	tmpDir := t.TempDir()
 	// Certificates made by Go's x509 package, so that the collector's DER
 	// decoding is checked against real certificates and not only against the

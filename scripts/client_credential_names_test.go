@@ -23,6 +23,7 @@ var retiredClientCredentialName = regexp.MustCompile(`\bOPERATOR_(?:CERT|KEY)\b`
 var datedHistoryEntry = regexp.MustCompile(`^- \*\*\d{4}-\d{2}-\d{2}:\*\*`)
 
 func TestClientHelpersReadOnlyTheCallerCredentialNames(t *testing.T) {
+	t.Parallel()
 	scripts := clientScriptsForMacOSBash(t)
 	for rel := range macOSBashOnlyScripts {
 		scripts = append(scripts, rel)
@@ -45,6 +46,7 @@ func TestClientHelpersReadOnlyTheCallerCredentialNames(t *testing.T) {
 // that records their replacement, so a reader who still sets them finds out
 // why the helpers ignore them.
 func TestDocsNameTheRetiredClientCredentialOnlyInHistory(t *testing.T) {
+	t.Parallel()
 	docs := []string{repoPath("README.md")}
 	for _, dir := range []string{".docs", ".runbooks"} {
 		err := filepath.WalkDir(repoPath(dir), func(path string, entry fs.DirEntry, err error) error {
@@ -93,6 +95,7 @@ func TestDocsNameTheRetiredClientCredentialOnlyInHistory(t *testing.T) {
 // The shapes the two matchers above claim to catch, and the neighbours they
 // must leave alone.
 func TestRetiredClientCredentialMatchersCatchTheirShapes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		line string
 		want bool

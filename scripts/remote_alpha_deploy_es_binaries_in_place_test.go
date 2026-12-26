@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 const esBinaryRunsAnotherBinary = "es.service still runs another binary than the payload's es: restart es.service, then run apply again"
@@ -23,9 +25,7 @@ func putESBinaryDeploymentPayloadInPlace(t *testing.T, f esBinaryDeploymentFixtu
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(live, data, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, live, data, 0o755)
 	}
 }
 
@@ -36,9 +36,7 @@ func keepESBinaryDeploymentMainProcess(t *testing.T, f esBinaryDeploymentFixture
 	if err := os.Remove(f.ProcExePath); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(f.ProcExePath, []byte(data), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, f.ProcExePath, []byte(data), 0o755)
 }
 
 func esBinaryDeploymentBlockers(t *testing.T, summary map[string]any) []string {
@@ -271,13 +269,9 @@ func TestRemoteAlphaESBinaryDeploymentApplyReadsTheRunningBinaryFromProc(t *test
 
 			// The process starts from the live path, which holds a shell. The
 			// payload is that same shell when ES counts as restarted onto it.
-			if err := os.WriteFile(fixture.LiveESBinaryPath, shell, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testutil.WriteExecutable(t, fixture.LiveESBinaryPath, shell, 0o755)
 			if restarted {
-				if err := os.WriteFile(filepath.Join(fixture.PayloadDir, "es"), shell, 0o755); err != nil {
-					t.Fatal(err)
-				}
+				testutil.WriteExecutable(t, filepath.Join(fixture.PayloadDir, "es"), shell, 0o755)
 			}
 			main := exec.Command(fixture.LiveESBinaryPath, "-c", "read -r _")
 			main.Dir = tmpDir

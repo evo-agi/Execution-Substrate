@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // A bash regular expression (=~) is matched by the C library, where a range
@@ -32,6 +34,7 @@ import (
 // subshell form.
 // (backlog SCRIPT-LOCALE-2; strategy/duet-wave5-6-reports-triage.md §3.2.)
 func TestEveryBashRegexMatchRunsInTheCLocale(t *testing.T) {
+	t.Parallel()
 	sitesByFile := map[string]int{}
 	err := filepath.WalkDir(executionSubstrateRepoRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -85,6 +88,7 @@ func TestEveryBashRegexMatchRunsInTheCLocale(t *testing.T) {
 // judged as code, and a variable that holds an operator is not seen. Of the
 // quotes it reads only those around a C-locale opening.
 func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, source string
 		sites        int
@@ -191,7 +195,9 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"BASH_REMATCH read inside the same subshell", "(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]] && echo \"${BASH_REMATCH[1]}\")", 1, []string{bashRegexSubshellRematch}},
 		{"BASH_REMATCH read at the top level after a call", "f() {\n  (LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\n}\nf\necho \"${BASH_REMATCH[1]}\"", 1, nil},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			sites, problems := bashRegexLocaleProblems(tc.source)
 			var whys []string
 			for _, problem := range problems {
@@ -402,6 +408,7 @@ func bashOpeningIsText(line string, open int) bool {
 // 08 passed the Nomad CPU override; under en_US.UTF-8, "١٢٠" passed the
 // rollback check and "²" the supported-local Nomad port.
 func TestRangeChecksRefuseNonASCIIDigitsAndReadLeadingZerosAsDecimal(t *testing.T) {
+	t.Parallel()
 	const utf8Locale = "en_US.UTF-8"
 	// The UTF-8 rows mean something only where bash's =~ outside the C locale
 	// takes these digits for [0-9]: on Linux, whose C library is glibc, that
@@ -428,9 +435,7 @@ func TestRangeChecksRefuseNonASCIIDigitsAndReadLeadingZerosAsDecimal(t *testing.
 		t.Fatal(err)
 	}
 	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	type check struct {
 		name string
 		// run returns what the check took (the value later steps use) and

@@ -13,6 +13,7 @@ import (
 // after the accepted submit on an unbound variable, for which bash 3.2 gives
 // the EXIT trap the status 0. The loop must not end with 0 all the same.
 func TestExecuteLoopEndsWithAnErrorWhenTimeoutIsNull(t *testing.T) {
+	t.Parallel()
 	ws := newClientStubWorkspace(t)
 	spec := executeLoopSpec(t, t.TempDir(), false)
 	raw, err := os.ReadFile(spec)
@@ -48,11 +49,14 @@ func TestExecuteLoopEndsWithAnErrorWhenTimeoutIsNull(t *testing.T) {
 // Once ES has said that the run ended, a stopped loop must not say that it
 // goes on, and never that the request is to be checked and sent again.
 func TestExecuteLoopSignaledAfterTheRunEnded(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, before string }{
 		{"before it waits for the logs", "LOGS_RETRY_DEADLINE="},
 		{"while it records the failure", `NEXT_STEP="${next_step}"`},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ws := newClientStubWorkspace(t)
 			run := submitSignalCase{before: tc.before, signal: syscall.SIGTERM}.run(t, ws, "scripts/60_execute_loop.sh",
 				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
