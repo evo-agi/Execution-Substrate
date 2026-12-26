@@ -550,10 +550,13 @@ func hardeningProcFolder(t *testing.T, service, account, binary, config string) 
 		}
 		program := "/tmp/fake-" + other
 		if other == service {
-			var err error
-			if program, err = filepath.EvalSymlinks(binary); err != nil {
+			// The kernel shows the file itself, whatever links lead to it. Not
+			// every test makes the file.
+			folder, err := filepath.EvalSymlinks(filepath.Dir(binary))
+			if err != nil {
 				t.Fatal(err)
 			}
+			program = filepath.Join(folder, filepath.Base(binary))
 		}
 		if err := os.Symlink(program, filepath.Join(proc, pid, "exe")); err != nil {
 			t.Fatal(err)
