@@ -380,7 +380,7 @@ def source_of(mount: Mount, table: list[Mount]) -> tuple[str, list[str]]:
     return source, hidden
 
 
-def check_folder(args: list[str]) -> None:
+def check_named_folder(args: list[str]) -> None:
     if len(args) != 3 or not UID.match(args[2]):
         raise Refusal("usage: service_paths_host_check.py --folder <name> <folder> <numeric UID of the user who keeps state in it>")
     name, value, uid = args[0], args[1], int(args[2])
@@ -398,7 +398,7 @@ def main(args: list[str]) -> int:
     try:
         if args[:1] == ["--folder"]:
             label = "Bring-up"
-            check_folder(args[1:])
+            check_named_folder(args[1:])
             return 0
         listing = args[:1] == ["--list"]
         if listing:
