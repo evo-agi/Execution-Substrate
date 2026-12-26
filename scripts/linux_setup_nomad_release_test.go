@@ -393,6 +393,35 @@ func TestLinuxSetupInstallsNomadsUnitOnlyWhereOnlyRootCanChangeIt(t *testing.T) 
 	}
 }
 
+// Each step of installing Nomad's unit looks at how it ended by itself. The
+// test calls the function where bash does not stop at a step that fails.
+func TestLinuxSetupInstallsNomadsUnitWholeOrStops(t *testing.T) {
+	for name, test := range map[string]struct{ setup, atReload, log string }{
+		"no temporary folder":     {setup: "mktemp() { return 1; }"},
+		"no text for the unit":    {setup: "cat() { return 1; }"},
+		"no unit file":            {setup: "install() { return 1; }"},
+		"systemd does not reload": {setup: ":", atReload: "return 1", log: "systemctl daemon-reload\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_unit_files_are_roots") + linuxSetupFunction(t, "nomad_binary_is_roots") +
+				"NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/units/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n" +
+				"umask 022\nmkdir local units\nprintf '#!/bin/bash\\necho Nomad v2.1.1\\n' >local/nomad\nchmod 755 local local/nomad\n"
+			output, err := setupHarness(t, root, functions, test.setup+"\ninstall_nomad_release || echo stopped\n", "MACHINE=x86_64", "DIGEST="+nomadAMD64Digest, "ARCHIVE_VERSION=2.1.1", "AT_RELOAD="+test.atReload)
+			log, _ := os.ReadFile(filepath.Join(root, "log"))
+			if err != nil || output != "stopped\n" || string(log) != test.log {
+				t.Fatalf("%v\n%s\nand the setup did %q", err, output, log)
+			}
+			if _, err := os.Lstat(filepath.Join(root, "units", "nomad.service")); (err == nil) != (test.log != "") {
+				t.Errorf("the unit file: %v", err)
+			}
+			if left, _ := os.ReadDir(filepath.Join(root, "tmp")); len(left) != 0 {
+				t.Errorf("the unit stayed in the temporary folder: %v", left)
+			}
+		})
+	}
+}
+
 func TestLinuxSetupInstallsTheUpdateWindowFromACopyOnlyRootCanChange(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
