@@ -223,11 +223,11 @@ func isAt(folder, path string) bool {
 // than a folder.
 func look(path string) (fs.FileInfo, uint64, error) {
 	const flags = unix.O_PATH | unix.O_NOFOLLOW
-	file, err := openFile(path, flags, 0)
+	file, err := openFile(path, flags)
 	if err != nil {
 		return nil, 0, lookError(err)
 	}
-	inside, notInside := openFile(path, flags|unix.O_DIRECTORY, 0)
+	inside, notInside := openFile(path, flags|unix.O_DIRECTORY)
 	if notInside == nil {
 		file.Close()
 		file = inside
@@ -257,7 +257,7 @@ const mountTable = "/proc/self/mountinfo"
 
 // These are variables for the tests.
 var (
-	openFile      = os.OpenFile
+	openFile      = func(path string, flags int) (*os.File, error) { return os.OpenFile(path, flags, 0) }
 	statx         = unix.Statx
 	lstat         = func(path string) (fs.FileInfo, error) { return os.Lstat(path) }
 	readTableFile = func() ([]byte, error) { return os.ReadFile(mountTable) }

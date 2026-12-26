@@ -115,10 +115,11 @@ func TestCheckRefusesAMountThatComesDuringTheCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer func() { openFile = os.OpenFile }()
-	openFile = func(name string, flags int, mode fs.FileMode) (*os.File, error) {
+	real := openFile
+	defer func() { openFile = real }()
+	openFile = func(name string, flags int) (*os.File, error) {
 		come(name)
-		return os.OpenFile(name, flags, mode)
+		return real(name, flags)
 	}
 	setup := fmt.Sprintf(`
 import ctypes, os
@@ -162,12 +163,13 @@ os.open = come
 // not one that it can judge: an automount may have failed there.
 func TestCheckNeedsToGoIntoAFolder(t *testing.T) {
 	state := newLayout(t).state
-	defer func() { openFile = os.OpenFile }()
-	openFile = func(name string, flags int, mode fs.FileMode) (*os.File, error) {
+	real := openFile
+	defer func() { openFile = real }()
+	openFile = func(name string, flags int) (*os.File, error) {
 		if name == state && flags&unix.O_DIRECTORY != 0 {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 		}
-		return os.OpenFile(name, flags, mode)
+		return real(name, flags)
 	}
 	if got, want := verdict(Service("ARS").Check(made(state))), "check execution.staging_root_dir: look at "+state+": open "+state+": no such file or directory"; got != want {
 		t.Errorf("the service: got  %s\nwant %s", got, want)
