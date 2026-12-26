@@ -77,6 +77,41 @@ show_other() {
 }
 `
 
+// serviceStartedUnits are shell functions of the same stand-in for the units that
+// start with the host. Each line in SERVICE_DROPIN_TEST_STARTED, or in the other
+// one when systemd knows it only after the reload, has a unit, one of its
+// settings and what systemctl shows for it.
+const serviceStartedUnits = `
+started() {
+  cat <<EOF
+default.target Wants=multi-user.target
+$SERVICE_DROPIN_TEST_STARTED
+EOF
+  if loaded; then
+    cat <<EOF
+$SERVICE_DROPIN_TEST_STARTED_AFTER_RELOAD
+EOF
+  fi
+}
+show_started() {
+  for unit; do :; done
+  started | while IFS=' =' read -r of name value; do
+    case "$of $* " in
+      "$unit "*" -p $name "*)
+        cat <<EOF
+$value
+EOF
+        ;;
+    esac
+  done
+}
+`
+
+// systemctlExecStart is how systemd shows a command.
+func systemctlExecStart(words ...string) string {
+	return "{ path=" + words[0] + " ; argv[]=" + strings.Join(words, " ") + " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+}
+
 // systemctlWords is how systemd shows a list of paths.
 func systemctlWords(paths ...string) string {
 	words := make([]string, len(paths))
@@ -118,7 +153,7 @@ setting() {
   sed -n "s/^$1=//p" %[3]q | tail -n 1
 }
 loaded() { [ -e %[3]q ]; }
-`+serviceOtherUnits+`
+`+serviceOtherUnits+serviceStartedUnits+`
 case "$*" in
   "show %[4]s.service -p "*)
     # Like systemd, it shows what it is asked for, in an order of its own.
@@ -146,6 +181,7 @@ case "$*" in
     done
     ;;
   "show -p UnitPath --value") echo "${SERVICE_DROPIN_TEST_UNIT_PATH-%[7]s}" ;;
+  "show -p "*" --value -- "*) show_started "$@" ;;
   "show "*) show_other "$@" ;;
   "list-dependencies --reverse --all --plain --full %[4]s.service") list_needing %[4]s.service ;;
   daemon-reload | enable* | stop* | reset-failed* | restart* | start*)
@@ -188,7 +224,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_second_unit | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -772,6 +808,72 @@ func TestRemoteAlphaServiceIsEnabledOnlyForTargets(t *testing.T) {
 					}
 					h.requireSystemctl(t, h.restarted()...)
 				}
+			})
+		}
+	}
+}
+
+// A second unit that starts the service with the host has nothing of what the
+// helper sets, so the helper changes nothing while there is one.
+func TestRemoteAlphaServiceHasNoSecondUnit(t *testing.T) {
+	const wanted = "multi-user.target Wants=second.service\n"
+	for _, helper := range serviceDropinHelpers {
+		unit := helper.service + ".service"
+		binary, config := "/usr/local/lib/execution-substrate/bin/"+helper.service, "/etc/execution-substrate/"+helper.service+".json"
+		same := systemctlExecStart(binary, "-config", config)
+		for _, tc := range []struct {
+			name string
+			// started and afterReload are lines for serviceStartedUnits.
+			started, afterReload string
+			// second is the unit that the helper names.
+			second string
+		}{
+			{name: "the unit itself", started: "multi-user.target Wants=" + unit + "\n" + unit + " ExecStart=" + same},
+			{name: "a wanted unit", started: wanted + "second.service ExecStart=" + same, second: "second.service"},
+			{name: "a required unit", started: "multi-user.target Requires=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that has to run", started: "multi-user.target Requisite=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a bound unit", started: "multi-user.target BindsTo=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that is kept up", started: "multi-user.target Upholds=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that a timer starts", started: "multi-user.target Wants=second.timer\nsecond.timer Triggers=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that another service wants", started: "multi-user.target Requires=-.slice\nmulti-user.target Wants=other.service a.service\nother.service ExecStart=" + systemctlExecStart("/usr/bin/other") + "\nother.service Wants=multi-user.target second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit with a backslash in its name", started: "multi-user.target Wants=" + systemctlWords(`a\x2db.service`) + "\n" + `a\x2db.service ExecStart=` + same, second: `'a\x2db.service'`},
+			{name: "a unit with a shell between", started: wanted + "second.service ExecStart=" + systemctlExecStart("/bin/sh", "-c", `exec "`+binary+`" --config='`+config+`'`), second: "second.service"},
+			{name: "a unit that systemd knows only after the reload", afterReload: wanted + "second.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that nothing asks for", started: "second.service ExecStart=" + same},
+			{name: "another config file", started: wanted + "second.service ExecStart=" + systemctlExecStart(binary, "-config", "/etc/second.json")},
+			{name: "a config file with a longer name", started: wanted + "second.service ExecStart=" + systemctlExecStart(binary, "-config", config+".old")},
+			{name: "a config file in a folder with a longer name", started: wanted + "second.service ExecStart=" + systemctlExecStart(binary, "-config", "/srv"+config)},
+			{name: "another program", started: wanted + "second.service ExecStart=" + systemctlExecStart("/usr/bin/other", "-config", config)},
+			{name: "a program with a longer name", started: wanted + "second.service ExecStart=" + systemctlExecStart(binary+"-check", "-config", config)},
+			{name: "a program in a folder with a longer name", started: wanted + "second.service ExecStart=" + systemctlExecStart("/srv"+binary, "-config", config)},
+		} {
+			t.Run(tc.name+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				before := folderTree(t, filepath.Dir(h.folder))
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_STARTED="+tc.started, "SERVICE_DROPIN_TEST_STARTED_AFTER_RELOAD="+tc.afterReload)
+				want := tc.second + " starts with the host too, and runs the same program with the same config file as " + unit + ", but without what this tool sets; run systemctl disable --now " + tc.second + ", and run this tool again"
+				switch {
+				case tc.second == "":
+					if err != nil {
+						t.Errorf("the helper failed: %v\n%s", err, output)
+					}
+					h.requireSystemctl(t, h.restarted()...)
+				case tc.afterReload != "":
+					h.requireLateRefusal(t, output, err, want)
+				default:
+					h.requireRefusal(t, before, output, err, want)
+				}
+			})
+		}
+		for name, tc := range map[string]struct{ call, asked string }{
+			"systemd does not tell what a unit asks for": {"show -p Requires -p Requisite -p Wants -p BindsTo -p Upholds -p Triggers --value -- default.target", "default.target"},
+			"systemd does not tell what a unit runs":     {"show -p ExecStart --value -- second.service", "second.service"},
+		} {
+			t.Run(name+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				before := folderTree(t, filepath.Dir(h.folder))
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_STARTED="+wanted, "SERVICE_DROPIN_TEST_FAIL="+tc.call)
+				h.requireRefusal(t, before, output, err, "cannot ask systemd about "+tc.asked)
 			})
 		}
 	}

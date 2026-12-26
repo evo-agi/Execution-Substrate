@@ -1245,6 +1245,42 @@ if problem:
 REMOTE_ALPHA_UNIT_FILES_PY
 }
 
+# A second unit for the same service has nothing of what this tool sets, and at
+# the next boot it can be the one that gets the port.
+remote_alpha_ars_hardening_refuse_second_unit() {
+  python3 -I - "${REMOTE_ALPHA_SERVICE_NAME}.service" "${REMOTE_ALPHA_BINARY_PATH}" "${REMOTE_ALPHA_CONFIG_PATH}" <<'REMOTE_ALPHA_SECOND_UNIT_PY'
+import re
+import shlex
+import subprocess
+import sys
+
+unit, *same = sys.argv[1:]
+
+
+def show(name, *settings):
+    asked = [word for setting in settings for word in ("-p", setting)]
+    shown = subprocess.run(["systemctl", "show", *asked, "--value", "--", name], stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
+    if shown.returncode:
+        sys.exit(f"cannot ask systemd about {shlex.quote(name)}; {unit} was not restarted")
+    return shown.stdout
+
+
+# The host starts this, and then all that a unit here asks for or triggers.
+names = ["default.target"]
+for name in names:
+    # Whole words, because a longer path is another program or another file.
+    if name != unit and {*same}.issubset(re.split(r"[^\w./-]+", show(name, "ExecStart"))):
+        name = shlex.quote(name)
+        sys.exit(
+            f"{name} starts with the host too, and runs the same program with the same config file as {unit}, but without what this tool "
+            f"sets; run systemctl disable --now {name}, and run this tool again; {unit} was not restarted"
+        )
+    # systemctl shows a list as words of a shell.
+    asks = shlex.split(show(name, "Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers"))
+    names += dict.fromkeys(other for other in asks if other not in names)
+REMOTE_ALPHA_SECOND_UNIT_PY
+}
+
 # systemd takes the service's account from this file, so the file gets its name
 # only when it is whole and on disk. It holds no secret, and every account may
 # read it.
@@ -1993,6 +2029,7 @@ remote_alpha_ars_hardening_main() {
 
   # Before the first change.
   remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  remote_alpha_ars_hardening_refuse_second_unit || return 1
   remote_alpha_ars_hardening_refuse_bound_units || return 1
   remote_alpha_ars_hardening_refuse_restarting_units || return 1
 
@@ -2036,6 +2073,7 @@ remote_alpha_ars_hardening_main() {
   fi
   # systemd knows only now of what changed on disk since its last reload.
   remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  remote_alpha_ars_hardening_refuse_second_unit || return 1
   remote_alpha_ars_hardening_refuse_bound_units || return 1
   remote_alpha_ars_hardening_refuse_restarting_units || return 1
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false

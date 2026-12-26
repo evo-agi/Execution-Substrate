@@ -5753,10 +5753,23 @@ file whenever it looks at the files above, and stops. An earlier `systemctl
 enable` can have enabled the other unit, which then starts with the host and
 has nothing of what the helper sets. So read the file that the link leads to,
 and run `systemctl disable` for the service while the link is still there. That
-disables the other unit, and can remove the link. See that `systemctl
-is-enabled` does not say `enabled` for the other unit any more, and stop it if
-it runs. Then put the file itself in the link's place, and run the helper
-again.
+disables the other unit in most cases, and can remove the link. Stop the other
+unit if it runs. Then put the file itself in the link's place, and run the
+helper again.
+
+A second unit for the same service would start with the host too, without what
+the helper sets, and could be the one that gets the port. So whenever a helper
+looks at the files above, it also asks systemd what starts with the host:
+`default.target`, each unit that it asks for, directly or through other units,
+and what a timer, a socket or a path among these starts. When another service
+there runs the same program with the same config file, the helper names it and
+stops. Disable and stop that service with `systemctl disable --now`, and run
+the helper again. When the helper still names it, another unit asks for it or
+starts it, and `systemctl show -p
+RequiredBy,RequisiteOf,WantedBy,BoundBy,UpheldBy,TriggeredBy` shows for the
+service which one; change that unit. The helpers do not see what a program
+starts by itself, what `udev` starts for a device, or what a unit asks for with
+`Upholds=` where systemd does not tell it (249).
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,
