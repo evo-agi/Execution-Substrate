@@ -43,6 +43,7 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 		"resolvedRuntimeMountInputs":      false,
 		"resolvedRestartPolicy":           false,
 		"resolvedReschedulePolicy":        false,
+		"resolvedAgentContainer":          false,
 		"resolvedJobEnvelope":             false,
 		"resolvedCodexCredentialLocation": false,
 		"resolvedAuthorityPlan":           false,
@@ -496,7 +497,7 @@ func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 			name:     "payload sourced from artifact identity",
 			validate: validatePlanBoundedSourceInventories,
 			mutate: func(sources map[string]string) {
-				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "payloadDigest:           prepared.artifact.payloadDigest", "payloadDigest:           prepared.admittedRequest.Invocation.ArtifactDigest", 1)
+				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "prepared.artifact.payloadDigest,", "prepared.admittedRequest.Invocation.ArtifactDigest,", 1)
 			},
 		},
 		{
@@ -1340,7 +1341,7 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 			return fmt.Errorf("provider projection rereads forbidden post-freeze source %q", forbidden)
 		}
 	}
-	if strings.Count(resolved, "payloadDigest:           prepared.artifact.payloadDigest") != 1 {
+	if strings.Count(strings.Join(strings.Fields(resolved), " "), "payloadDigest: prepared.artifact.payloadDigest,") != 1 {
 		return fmt.Errorf("payload digest must have one cross-checked plan producer")
 	}
 	jobBuilderSection, err := planSourceSection(submit, "func buildNomadJobSpec", "func newNomadClient")
@@ -1386,6 +1387,17 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 	for _, literal := range wantLiterals {
 		if !reflect.DeepEqual(literalSites[literal], []string{"executionpackage.go:newResolvedRuntimeCommand"}) {
 			return fmt.Errorf("runtime command grammar inventory changed for %q: %v", literal, literalSites[literal])
+		}
+	}
+	for literal, count := range map[string]int{"--no-identity": 1, "--private-dir": 2, "--closed-dir": 3} {
+		sites := literalSites[literal]
+		if len(sites) != count {
+			return fmt.Errorf("agent supervisor option inventory changed for %q: %v", literal, sites)
+		}
+		for _, site := range sites {
+			if site != "executionpackage.go:agentSupervisorOptions" {
+				return fmt.Errorf("agent supervisor option inventory changed for %q: %v", literal, sites)
+			}
 		}
 	}
 	producerSites, err := planCompositeLiteralSites(map[string]string{"executionpackage.go": executionPackage, "resolved_execution_plan.go": resolved}, "resolvedRuntimeCommand")
@@ -1701,7 +1713,7 @@ func planGrammarLiteralSites(fileName string, source string) (map[string][]strin
 		return nil, err
 	}
 	parents := astParentMap(file)
-	wanted := map[string]bool{"supervisor": true, "--payload-archive": true, "--work-dir": true, "--result-dir": true, "--entrypoint": true, "--timeout-seconds": true, "--": true}
+	wanted := map[string]bool{"supervisor": true, "--payload-archive": true, "--work-dir": true, "--result-dir": true, "--entrypoint": true, "--timeout-seconds": true, "--": true, "--no-identity": true, "--private-dir": true, "--closed-dir": true}
 	sites := make(map[string][]string, len(wanted))
 	ast.Inspect(file, func(node ast.Node) bool {
 		literal, ok := node.(*ast.BasicLit)
@@ -1798,6 +1810,8 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 				"es/admission/execution_roots.go:provisionExecutionRoots":       3,
 				"es/admission/results.go:Service.readRetainedResultPair":        1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/results.go:Service.readRunFolderOnce":             1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
 				"es/admission/submit.go:Service.Submit":                         1,
 			},
 		},
@@ -1811,6 +1825,8 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			functionName: "openStagingTreeFromQualifiedRoot",
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/results.go:Service.readRunFolderOnce":             1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
 			},
 		},
 		{
@@ -1876,7 +1892,11 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			label:        "qualified staging descriptor duplication",
 			receiverName: "qualifiedExecutionRoots",
 			functionName: "duplicateStagingQualifiedDirectory",
-			want:         map[string]int{"es/admission/results.go:Service.retainTerminalResultWithHooks": 1},
+			want: map[string]int{
+				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
+				"es/admission/results.go:Service.readRunFolderOnce":             1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
+			},
 		},
 		{
 			label:        "qualified results descriptor duplication",
@@ -3137,8 +3157,11 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 	// type. A generic body is the one place where code handles a value without
 	// naming its type, so each is a listed, reviewed declaration.
 	genericInventories := map[string][]string{
-		admissionPath: {"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]",
-			"es/admission/stable_mount_table.go:readStableMountTable[T any]"},
+		admissionPath: {
+			"es/admission/reliable_submit_replay_intent.go:<package> type replayPresence[T any]",
+			"es/admission/results.go:readWithRetries[T any]",
+			"es/admission/stable_mount_table.go:readStableMountTable[T any]",
+		},
 	}
 	validateGenerics := func(views []typedProductionView, importPath string) error {
 		want := genericInventories[importPath]
@@ -8800,6 +8823,7 @@ es/admission/staging_custody.go:writeAllDescriptor
 es/admission/staging_custody_darwin.go:platformOpenAtNoFollow
 es/admission/staging_custody_darwin.go:platformStatSnapshotStable
 es/admission/submit.go:Service.Submit#post-freeze
+es/admission/submit.go:applyAgentContainer
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
 es/admission/submit.go:nomadTaskMeta
@@ -8807,9 +8831,9 @@ es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 18
+builtin.append 20
 builtin.copy 3
-builtin.delete 1
+builtin.delete 3
 builtin.len 39
 builtin.make 9
 bytes:bytes.NewReader 1
@@ -8891,6 +8915,7 @@ es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->call-throug
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:stagingCustody.reopenStagedFile->call-through-fail 3
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-beforeStagingHandoffValidationForTest 1
+es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->call-through-syncDirectory 2
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->context:(context.Context).Err 1
 es/admission/staging_custody.go:stagingCustody.revalidateBeforeHandoff->reviewed-package-global.beforeStagingHandoffValidationForTest 2
 es/admission/staging_custody.go:stagingCustody.createFile->call-through-afterCreate 1
@@ -8957,9 +8982,9 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 		sort.Strings(linuxDynamic)
 		inventory.dynamic = linuxDynamic
 		inventory.external = planInventoryOccurrences(`
-builtin.append 20
+builtin.append 22
 builtin.copy 3
-builtin.delete 1
+builtin.delete 3
 builtin.len 48
 builtin.make 13
 bytes:bytes.NewReader 1
@@ -10933,7 +10958,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	)
 	lifecycleSource := mustReadAdmissionSource(t, "lifecycle.go")
 	assertAdmissionFoundationContainsAll(t, "terminal result attempt remains independent", lifecycleSource,
-		"s.maybeRetainTerminalResult(locator, submitter, allocation)",
+		"s.maybeRetainTerminalResult(locator, submitter)",
 	)
 	assertAdmissionFoundationOmitsAll(t, "lifecycle cannot mutate staging", lifecycleSource,
 		"maybeCleanupSuccessfulStageRoot", "representsUnambiguousSuccessfulCompletion", "openClaimedStagingCustody", "custody.cleanup()", "StagingRootDir",
@@ -11670,9 +11695,7 @@ func TestLifecycleProjectionAndCancelReceiptsHideNomadIdentifiers(t *testing.T) 
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,"Meta":{"` + runSubmitterMetaKey + `":"` + testGrantCaller + `","execution_substrate.authority_handoff.schema":"v1","execution_substrate.authority_handoff.runtime_profile":"static-script/default","execution_substrate.authority_handoff.workload_zone_vault_config_digest":"` + testWorkloadZoneVaultConfigDigest + `"},"TaskGroups":[{"Tasks":[{"Name":"task","Env":{"EXEC_WORKLOAD_IDENTITY_ENDPOINT":"unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint","VAULT_ADDR":"https://vault.internal:8200","EXEC_WORKLOAD_VAULT_AUTH_MODE":"vault_identity_jwt","EXEC_WORKLOAD_VAULT_AUTH_MOUNT":"jwt","EXEC_WORKLOAD_VAULT_AUTH_ROLE":"execution","EXEC_WORKLOAD_VAULT_JWT_AUDIENCE":"vault"}}]}]}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ModifyIndex":20}]`))
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-new":
-				_, _ = w.Write([]byte(`{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":7}]}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}}]`))
 			case r.Method == http.MethodDelete && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"EvalID":"eval-1"}`))
 			default:
@@ -11738,9 +11761,7 @@ func TestLifecycleProjectionRevisionIsOpaqueNomadReadCoordinationOnly(t *testing
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":42,` + testSubmitterJobMeta + `}`))
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-c2-latest","ModifyIndex":314}]`))
-			case r.Method == http.MethodGet && r.URL.Path == "/v1/allocation/alloc-c2-latest":
-				_, _ = w.Write([]byte(`{"ID":"alloc-c2-latest","ClientStatus":"running","ModifyIndex":2718,"TaskStates":{"task":{"State":"running"}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-c2-latest","ClientStatus":"running","ModifyIndex":2718,"TaskStates":{"task":{"State":"running"}}}]`))
 			default:
 				t.Fatalf("unexpected nomad request %s %q", r.Method, r.URL.Path)
 			}

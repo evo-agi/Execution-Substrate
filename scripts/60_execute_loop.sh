@@ -886,7 +886,7 @@ deadline_at=$(( $(date +%s) + deadline_seconds ))
 while true; do
   now="$(date +%s)"
   if [[ "${TERMINAL}" != "true" ]] && (( now > deadline_at )); then
-    fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout"
+    fail_local_phase "execution" "$(client_category_execution)" "execution status polling timed out" "execution_timeout" "" "$(client_next_step_for_category "$(client_category_execution)" "execution" "execution_timeout")"
   fi
 
   status_http=""
@@ -948,7 +948,8 @@ while true; do
         LOGS_AVAILABLE="true"
         ;;
       409)
-        if [[ "${logs_code}" != "logs_unavailable" ]]; then
+        # How the run ends comes first: once it has ended, ES refuses such logs again.
+        if [[ "${logs_code}" != "logs_unavailable" && "${logs_code}" != "logs_too_large" && "${logs_code}" != "logs_incomplete" ]]; then
           write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
         fi
         ;;
@@ -973,10 +974,15 @@ while true; do
       LOGS_AVAILABLE="true"
       ;;
     409)
-      if [[ "${logs_code}" != "logs_unavailable" ]]; then
+      if [[ "${logs_code}" == "logs_incomplete" || "${logs_code}" == "logs_too_large" ]]; then
+        # Asking again gives the same answer. A run that failed is reported as
+        # that, below.
+        if [[ "${EXIT_CODE_JSON}" == "0" ]]; then
+          write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "execution logs refused"
+        fi
+      elif [[ "${logs_code}" != "logs_unavailable" ]]; then
         write_phase_http_error "logs" "${logs_http}" "${logs_response_path}" "unexpected logs response"
-      fi
-      if [[ "${TERMINAL}" == "true" ]]; then
+      elif [[ "${TERMINAL}" == "true" ]]; then
         if [[ -n "${LOGS_RETRY_DEADLINE}" ]] && (( $(date +%s) <= LOGS_RETRY_DEADLINE )); then
           sleep "${POLL_INTERVAL_SECONDS}"
           continue
@@ -1007,7 +1013,7 @@ while true; do
     fail_local_phase "execution" "$(client_category_execution)" "terminal execution did not report an exit code" "execution_failed" "${status_http}"
   fi
   if [[ "${EXIT_CODE_JSON}" != "0" ]]; then
-    fail_local_phase "execution" "$(client_category_execution)" "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}"
+    fail_local_phase "execution" "$(client_category_execution)" "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}" "$(client_next_step_for_category "$(client_category_execution)" "execution" "exit_code_${EXIT_CODE_JSON}")"
   fi
 
   if [[ "${FETCH_RESULT:-0}" == "1" ]]; then

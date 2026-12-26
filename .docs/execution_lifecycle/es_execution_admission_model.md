@@ -557,7 +557,7 @@ evidence.
 | Payload/runtime package resolution | `stable contract` | ES resolves payload bytes through designed ARS discovery plus explicit evidence/payload relationships, cross-checks those facts against aggregate evidence, and keeps descriptor/manifest support outside ES hot-path public grammar. |
 | Workload-zone Vault runtime-config lookup | `bounded slice rule` | ES is the current consumer and lookup orchestrator during `:prepare` and `:submit`: it reads the validated startup ref, fetches the ARS blob by digest, and decodes typed `internal/contracts/runtimeconfig` data. Runtime-config semantics live in that contract surface, ARS owns blob read by digest only, and no ACS hop exists. |
 | Current `/execution/...` runtime path conventions | `temporary compatibility edge` | `/execution/staged`, `/execution/run`, `/execution/run/result`, and the run-scoped runtime-identity backing tree remain current runtime/package conventions only. |
-| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations["execution_substrate.runtime_profile"]` plus `control-plane-normal-shell/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`. |
+| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations["execution_substrate.runtime_profile"]` plus `control-plane-normal-shell/v1` or `agent/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`. |
 | `authority_handoff` read surface | `bounded slice rule` | Additive non-secret runtime handoff evidence on submit/status for facts ES selected and handed off. |
 | `outcome_evidence` read surface | `bounded slice rule` | Additive response evidence on status/cancel JSON and successful logs/result responses for current Nomad or retained-result observations. |
 | Retained opaque result bundles | `stable contract` | ES retains opaque output bundles outside staging and serves them through the current bounded result surface without interpreting their contents as CP state. |
@@ -636,16 +636,16 @@ ES does not own:
    fixed public messages, bounded result-retention logging, selected structured
    Nomad response handling, and the second literal profile golden. The three
    governed logs use only `es result retention failed run_id=%s` and the
-   validated run ID. Registration, projected-allocation-list, and
-   allocation-detail JSON use a 256 KiB one-document boundary with unknown
-   fields allowed and non-success bodies suppressed. `fetchJob` remains
+   validated run ID. Registration and projected-allocation-list JSON use a
+   256 KiB one-document boundary with unknown fields allowed and non-success
+   bodies suppressed. `fetchJob` remains
    explicitly unbounded but one-document because no rule bounds Nomad's echo
    of the job, which carries ES's own job fields and environment entries
    besides caller-environment aggregates (those are bounded by the 256 KiB
    `:prepare` and `:submit` request body); successful authenticated public Logs
-   remain unbounded
-   opaque bytes. This is not a universal provider-response or workload-output
-   limit. `preparedAdmission` ordinary formatting is fixed-redacted and its
+   are opaque bytes of at most 64 MiB, and say whether they are complete
+   (contracts.md section 8). This is not a
+   universal provider-response limit. `preparedAdmission` ordinary formatting is fixed-redacted and its
    ordinary JSON is `{}`; the protection does not claim reflection, `unsafe`,
    malicious same-package, arbitrary-serialization, or secure-erasure safety.
    The rejected 2.9 MB position-indexed B2 guard is not accepted assurance.
@@ -754,7 +754,7 @@ remain outside this candidate.
 | Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. The [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record) accepts three additions, each in its own change: Cedar rules that ES evaluates itself, rules that the owner signs and an ES-owned record of each admission decision, which may come while ES still decides by v0; none of them is implemented. What that record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |
 | Runtime-profile selection vocabulary and whether it remains annotation based | `reopened seam` | The current annotation plus profile name are compatibility edges, not the final ES runtime-selection model. |
 | Lifecycle vocabulary beyond the current projection | `reopened seam` | Current public status remains centered on the bounded Nomad-backed projection; any richer lifecycle vocabulary must be re-derived before becoming public contract. |
-| Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and latest-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
+| Internal execution-locator and projected-allocation policies | `reopened seam` | `run_id -> exec-<run_id>` and single-allocation selection remain active current-slice lookup mechanics, not settled lifecycle architecture. |
 | Long-term execution-package layout and `/execution/...` conventions | `reopened seam` | The current runtime package layout is localized inside ES, but its long-term path and reserved-directory conventions remain open. |
 | Retained-result route evolution and result-reference vocabulary | `reopened seam` | The current public lookup is `GET /v1/executions/{run_id}/result`; any later result reference vocabulary must be a documented safe handle scoped to `run_id` or another explicit result reference, not a raw path, scheduler ID, support/proof path, or artifact-discovery/index leak. |
 | Result payload identity, artifact identity, and CP materialization semantics | `reopened seam` | Retained bundle bytes remain ES-owned opaque output material. This decision does not settle whether future result payload identity differs from artifact identity, how artifact discovery/index should expose result material, or how CP materializes retrieved content beyond CP-owned review/checkpoint/finalization semantics. |
