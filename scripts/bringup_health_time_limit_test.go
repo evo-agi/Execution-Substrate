@@ -455,26 +455,28 @@ func TestBringupRefusesInvalidReadyTimeout(t *testing.T) {
 			}
 		}
 	}
+	commands := []struct {
+		script string
+		extra  string
+	}{
+		{"bash scripts/01_bringup.sh check", "ARS_URL is required"},
+		{"bash scripts/01_bringup.sh up", "ARS_CONFIG is required"},
+		{"bash scripts/10_health_check.sh", "ARS_URL is required"},
+	}
+	// Both ends of the range pass: each command gets as far as its next check.
 	for _, value := range []string{"1", "3600"} {
-		for _, row := range helpUsage {
-			result := runBringupScript(t, row.script, nil, "READY_TIMEOUT_SECONDS="+value)
-			label := row.script + " READY_TIMEOUT_SECONDS=" + value
-			requireBringupExitCode(t, label, result.err, 0)
+		for _, tc := range commands {
+			result := runBringupScript(t, tc.script, nil, "READY_TIMEOUT_SECONDS="+value)
+			label := tc.script + " READY_TIMEOUT_SECONDS=" + value
+			requireBringupExitCode(t, label, result.err, 1)
 			requireBringupNoTraceback(t, label, result)
-			if !strings.Contains(result.stdout, row.want) {
-				t.Errorf("%s usage lacks %q:\n%s", label, row.want, result.stdout)
+			if !strings.Contains(result.stderr, tc.extra) || strings.Contains(result.stderr, "READY_TIMEOUT_SECONDS") {
+				t.Errorf("%s did not reach the environment check: %s", label, result.stderr)
 			}
 		}
 	}
 	for _, value := range invalid {
-		for _, tc := range []struct {
-			script string
-			extra  string
-		}{
-			{"bash scripts/01_bringup.sh check", "ARS_CONFIG is required"},
-			{"bash scripts/01_bringup.sh up", "ARS_CONFIG is required"},
-			{"bash scripts/10_health_check.sh", "ARS_URL is required"},
-		} {
+		for _, tc := range commands {
 			result := runBringupScript(t, tc.script, nil, "READY_TIMEOUT_SECONDS="+value)
 			label := tc.script + " READY_TIMEOUT_SECONDS=" + value
 			requireBringupExitCode(t, label, result.err, 1)

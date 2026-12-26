@@ -607,6 +607,22 @@ func TestClientStopActiveRequestStopsPIDWrittenBeforeStop(t *testing.T) {
 	}
 }
 
+// When the temporary folder is gone already, the stop has nothing to do and
+// says nothing.
+func TestClientStopActiveRequestIsQuietWithoutItsFolder(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	script := "source scripts/internal/client_failures.sh\n" +
+		"CLIENT_REQUEST_PID_FILE=\"${PID_FILE}\"\n" +
+		"client_stop_active_request\n" +
+		"printf 'stop_rc=%s\\n' \"$?\"\n"
+	run := runClientFailuresScript(t, ws, script, map[string]string{
+		"PID_FILE": filepath.Join(ws.dir, "gone", "request.pid"),
+	})
+	if run.exitCode != 0 || run.output != "stop_rc=0\n" {
+		t.Fatalf("exit code %d, output %q, want 0 and only the status line", run.exitCode, run.output)
+	}
+}
+
 const openingShellStandIn = `#!/bin/sh
 if [ "${1:-}" != "-c" ]; then
   exec /bin/sh "$@"
