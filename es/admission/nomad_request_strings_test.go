@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"slices"
@@ -357,6 +358,43 @@ func TestValidatePrepareRequestRefusesMemoryBelowNomadMinimum(t *testing.T) {
 		}
 		if got != test.want {
 			t.Errorf("memory_mb %d: got %q, want %q", test.memory, got, test.want)
+		}
+	}
+}
+
+// ES takes no larger number for a run's time, CPU or memory than the private
+// keyed path does, on any runtime profile, so nothing behind it has to
+// compute with one.
+func TestValidatePrepareRequestRefusesTimeCPUAndMemoryAboveTheMost(t *testing.T) {
+	fixture := newPreparedArtifactFixture(t)
+	for _, test := range []struct {
+		name string
+		set  func(request *PrepareRequest, value int)
+	}{
+		{"timeout_seconds", func(request *PrepareRequest, value int) { request.TimeoutSeconds = value }},
+		{"resources.cpu", func(request *PrepareRequest, value int) {
+			request.Resources = &ExecutionResources{CPU: value, MemoryMB: 64}
+		}},
+		{"resources.memory_mb", func(request *PrepareRequest, value int) {
+			request.Resources = &ExecutionResources{CPU: 100, MemoryMB: value}
+		}},
+	} {
+		for _, value := range []int{math.MaxInt32, math.MaxInt32 + 1, 9_223_372_037, math.MaxInt64} {
+			for _, annotations := range []map[string]string{nil, agentProfileAnnotation()} {
+				request := fixture.prepareRequest()
+				request.Invocation.Annotations = annotations
+				test.set(&request, value)
+				err := validatePrepareRequest(&request)
+				if value <= math.MaxInt32 {
+					if err != nil {
+						t.Errorf("%s %d is refused: %+v", test.name, value, err)
+					}
+					continue
+				}
+				if want := (&Error{Status: http.StatusBadRequest, Code: "invalid_request", Message: test.name + " must be at most 2147483647"}); !reflect.DeepEqual(err, want) {
+					t.Errorf("%s %d: got %+v, want %+v", test.name, value, err, want)
+				}
+			}
 		}
 	}
 }
