@@ -33,15 +33,21 @@ import (
 // already being looked at.
 func (s Service) checkMounts(name, called, path string, seen []sight, followed map[uint64]bool) error {
 	var ids []uint64
-	roots := map[uint64]fs.FileInfo{} // what each mount shows where it is mounted
+	first := map[uint64]sight{} // of each mount, what the check saw first
 	for _, at := range slices.Backward(seen) {
-		ids, roots[at.mount] = append(ids, at.mount), at.info
+		ids, first[at.mount] = append(ids, at.mount), at
 	}
 	mounts, table, err := recordsOf(ids, path)
 	if err != nil {
 		return err
 	}
 	for _, mount := range mounts {
+		// A mount that came after the look at its mount point shows a root
+		// folder there that the check has not seen.
+		if first[mount.ID].path != mount.MountPoint {
+			return refuse("%s, on the way to %s, was mounted during the check: start %s again", mount.MountPoint, called, s)
+		}
+		shown := first[mount.ID].info
 		if followed[mount.ID] {
 			continue
 		}
@@ -49,12 +55,12 @@ func (s Service) checkMounts(name, called, path string, seen []sight, followed m
 		if err := s.checkMount(name, called, mount, table); err != nil {
 			return err
 		}
-		source, missing, err := sourceOf(mount, roots[mount.ID], table)
+		source, missing, err := sourceOf(mount, shown, table)
 		if err != nil {
 			return err
 		}
 		if source != "" {
-			if err := s.checkSource(name, source, roots[mount.ID], followed); err != nil {
+			if err := s.checkSource(name, source, shown, followed); err != nil {
 				return err
 			}
 			continue
@@ -210,10 +216,21 @@ func isAt(folder, path string) bool {
 // mount that holds it. Both are of the same moment, because they are asked of
 // the one thing that the open finds. The kernel knows the ID, so whoever
 // serves the file system is not asked for it.
+//
+// An automount mounts its file system on a folder when someone goes into that
+// folder. look goes in, as the service will, so it finds what the service will
+// find there. An open does that with O_DIRECTORY, and fails on anything else
+// than a folder.
 func look(path string) (fs.FileInfo, uint64, error) {
-	file, err := os.OpenFile(path, unix.O_PATH|unix.O_NOFOLLOW, 0)
+	const flags = unix.O_PATH | unix.O_NOFOLLOW
+	file, err := openFile(path, flags, 0)
 	if err != nil {
 		return nil, 0, lookError(err)
+	}
+	inside, notInside := openFile(path, flags|unix.O_DIRECTORY, 0)
+	if notInside == nil {
+		file.Close()
+		file = inside
 	}
 	defer file.Close()
 	var stat unix.Statx_t
@@ -224,6 +241,9 @@ func look(path string) (fs.FileInfo, uint64, error) {
 	var info fs.FileInfo
 	if err == nil {
 		info, err = file.Stat()
+	}
+	if err == nil && info.IsDir() {
+		err = notInside
 	}
 	if err != nil {
 		// Something is there, whatever its file system says: %v, so that the
@@ -237,6 +257,7 @@ const mountTable = "/proc/self/mountinfo"
 
 // These are variables for the tests.
 var (
+	openFile      = os.OpenFile
 	statx         = unix.Statx
 	lstat         = func(path string) (fs.FileInfo, error) { return os.Lstat(path) }
 	readTableFile = func() ([]byte, error) { return os.ReadFile(mountTable) }
