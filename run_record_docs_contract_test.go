@@ -69,15 +69,15 @@ var runRecordText = []string{
 	"- While the claim of a keyed submit can still send the run, and the run has no end record, its record stays open and not confirmed, and a later send belongs to that same record. It becomes never taken, or is closed without a report, only once the claim can send nothing more.",
 	"### The final report",
 	"- ES stores a final report only when the run is over: nothing of it still works or writes, and its workload will not start again. While the runtime holds the run, that takes the runtime's word, also when the run has an end record. A runtime that lost contact with the run has not said so. Neither has one that only says that it is to stop the run. Until the run is over, `status` does not say that it is, and ES keeps no output of it.",
-	"- The exit code is the one in the run's end record, whatever the runtime reports. ES's own supervisor leaves that file as its last act, in a folder that the workload cannot write to ([the lifecycle contracts](contracts.md), section 12A).",
+	"- The exit code is the one in the run's end record, whatever the runtime reports. ES's own supervisor writes that file once the run has ended, in a folder that the workload cannot write to ([the lifecycle contracts](contracts.md), section 12A).",
 	"- Without an end record the exit code is the runtime's, but never a `0`. A runtime can report that for a run that it lost sight of. So ES never says without an end record that a run ended well.",
 	"- ES stores one final report and never changes it.",
-	"- When the runtime says that it does not hold the run, an end record alone is enough for the final report, because the supervisor writes it last and the workload of a run starts at most once. The report then holds the exit code, and nothing that only the runtime could say.",
+	"- When the runtime says that it does not hold the run, an end record alone is enough for the final report, because the supervisor writes it only once the run has ended, and the workload of a run starts at most once. The report then holds the exit code, and nothing that only the runtime could say.",
 	"- When the runtime says that it does not hold the run and there is no end record, ES goes on asking for as long as that runtime keeps a finished run. For a keyed submit that time does not begin while its claim can still send the run. Then ES closes the record without a report. ES then does not know how the run ended, and never says that it succeeded, failed or did not exist.",
 	"- A runtime that does not answer changes nothing in the record. Neither does an end record that is there and that ES cannot read.",
 	"### The kept output",
 	"- ES copies output only of a run whose final report it stored while the runtime still held the run. Without a final report ES cannot know that the output is complete. When the runtime no longer held the run, nobody could tell ES that the run's container was gone, or, after the database was restored from a copy, that ES had not deleted some of the output before.",
-	"- ES keeps an output whole or not at all. An output over its size limit, one that the runtime removed before ES could copy it, or one that the rule above kept ES from copying is recorded as not kept, with that reason.",
+	"- ES keeps an output whole or not at all. How large a log and a result may be, and how ES knows that a log is complete, is in [the lifecycle contracts](contracts.md), sections 8 and 9. An output over its limit, a log that ES does not know to be complete, an output that the runtime removed before ES could copy it, or one that the rule above kept ES from copying is recorded as not kept, with that reason.",
 	"- ES writes the file and has the disk hold it before the record names it. ES serves a kept log only when the record names it and its bytes match.",
 	"- A kept result stays the retained bundle with its own authenticated record ([the lifecycle contracts](contracts.md), section 9). The run record names the same bytes by their digest. When the two differ, ES serves no result.",
 	"- ES keeps the log that `logs` serves, today the standard output of the run's task, and no other.",
@@ -92,7 +92,7 @@ var runRecordText = []string{
 	"- The record decides who may ask. `status`, `logs`, `result` and `cancel` answer only the submitter that it names. Any other caller gets exactly the answer for a run that does not exist, before ES asks the runtime or reads any output.",
 	"- A run without a record is one that an older ES submitted, one whose record the owner trimmed, or one whose record was lost with the database. ES then decides as today, by the submitter in the runtime's own copy of the run and in the record of the kept result. ES therefore goes on writing the submitter in both, where the runtime has a place for it. For a runtime that has none, such a run is not found.",
 	"- `status` comes from the runtime until the record has a final report, and from the record after that. The answer then says that it is ES's stored copy, whose report it is and when ES read it.",
-	"- `logs` comes from the runtime until ES has kept the log, and from the kept log after that. A log that ES could not keep still comes from the runtime for as long as the runtime has it. `result` serves only a kept result, as today.",
+	"- `logs` comes from the runtime until ES has kept the log, and from the kept log after that. A log that ES could not keep still comes from the runtime, by today's rules, for as long as the runtime has it. `result` serves only a kept result, as today.",
 	"- While there is no final report and the runtime says that it does not hold the run, and after the record was closed without a report, `status` says that ES does not know what became of the run. For a run that was never taken, it says that the run never started.",
 	"- An output that ES can no longer give, because it was not kept or was deleted, gets an answer that says so and why. It is not reported as a run that does not exist. ES does not fetch an output again that it has deleted.",
 	"- `cancel` sends the runtime nothing once there is a final report or the run was never taken. In every other case ES sends the stop, also for a record closed without a report. One refusal stays: ES does not cancel a keyed run whose receipt it cannot record ([submit and recovery](submit_idempotency_correlation_and_recovery.md), section 18).",
@@ -137,7 +137,7 @@ var runRecordText = []string{
 	"3. The pass, the final report and the kept result. `status` answers from a final report.",
 	"4. The kept log, and deleting output after its time. They come together, so that ES never keeps a log without an end.",
 	"5. A second runtime, on the interface between ES and a runtime.",
-	"Steps 3 and 4 also need the size limits on results and logs. The schema of the installation database goes up by one format in step 2, and `run_record_docs_contract_test.go` fails when a table that it does not know joins that schema, so the code cannot land while this page still says that nothing is implemented.",
+	"The schema of the installation database goes up by one format in step 2, and `run_record_docs_contract_test.go` fails when a table that it does not know joins that schema, so the code cannot land while this page still says that nothing is implemented.",
 	"## 12. Open questions for the owner",
 	"- Whether the owner may read every run through ES, and not only the runs that they submitted. A page that shows all runs needs it.",
 	"- Whether ES is ever to make a statement about a run that is signed or shown to others. Section 10 says what holds for one.",
@@ -170,10 +170,6 @@ var runRecordPointers = []struct {
 	{
 		".docs/mvp.md",
 		"Do not widen it into an ES-owned lifecycle model. The accepted [run record](execution_lifecycle/run_record.md) is not implemented; once it is, status answers from it only for a run that has ended, never started, or is no longer held by the runtime.",
-	},
-	{
-		"PLANS.md",
-		"- Give ES a run record, its own record of how each run began and ended (`.docs/execution_lifecycle/run_record.md`). It is not implemented.",
 	},
 	{
 		"README.md",
@@ -249,6 +245,31 @@ func TestRunRecordContractIsDocumented(t *testing.T) {
 		assertContainsAll(t, "what "+pointer.path+" says about the run record", compactText(mustRead(t, pointer.path)), pointer.text)
 	}
 	assertContainsAll(t, "the Workstream C record accepts the run record", workstreamRecord(t, "C"), runRecordDecision)
+}
+
+// runRecordSections lists the sections of other pages whose rules the run record
+// takes over by their number.
+var runRecordSections = []struct {
+	path    string
+	heading string
+}{
+	{".docs/execution_lifecycle/contracts.md", "## 8. Logs contract"},
+	{".docs/execution_lifecycle/contracts.md", "## 9. Result contract"},
+	{".docs/execution_lifecycle/contracts.md", "## 12. Allocation-selection contract"},
+	{".docs/execution_lifecycle/contracts.md", "## 12A. One start per run"},
+	{submitRecoveryDoc, "## 18. Selected Public Wiring"},
+	{".docs/execution_lifecycle/design.md", "## 6. Current lifecycle invariants"},
+	{".docs/system_overview/naming.md", "## 1. Who chooses a name"},
+}
+
+// TestRunRecordRefersToSectionsThatExist fails when a section that the page
+// takes a rule from is renumbered, renamed or dropped.
+func TestRunRecordRefersToSectionsThatExist(t *testing.T) {
+	for _, section := range runRecordSections {
+		if !slices.Contains(strings.Split(mustRead(t, section.path), "\n"), section.heading) {
+			t.Errorf("%s has no heading %q: %s refers to that section by its number, so change both", section.path, section.heading, runRecordDoc)
+		}
+	}
 }
 
 // controlStateTables lists the tables of ES's installation database that are

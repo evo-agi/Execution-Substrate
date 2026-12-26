@@ -136,17 +136,17 @@ Rules for all parts:
   only says that it is to stop the run. Until the run is over, `status` does not
   say that it is, and ES keeps no output of it.
 - The exit code is the one in the run's end record, whatever the runtime
-  reports. ES's own supervisor leaves that file as its last act, in a folder
-  that the workload cannot write to ([the lifecycle contracts](contracts.md),
-  section 12A).
+  reports. ES's own supervisor writes that file once the run has ended, in a
+  folder that the workload cannot write to
+  ([the lifecycle contracts](contracts.md), section 12A).
 - Without an end record the exit code is the runtime's, but never a `0`. A
   runtime can report that for a run that it lost sight of. So ES never says
   without an end record that a run ended well.
 - ES stores one final report and never changes it.
 - When the runtime says that it does not hold the run, an end record alone is
-  enough for the final report, because the supervisor writes it last and the
-  workload of a run starts at most once. The report then holds the exit code,
-  and nothing that only the runtime could say.
+  enough for the final report, because the supervisor writes it only once the run
+  has ended, and the workload of a run starts at most once. The report then holds
+  the exit code, and nothing that only the runtime could say.
 - When the runtime says that it does not hold the run and there is no end
   record, ES goes on asking for as long as that runtime keeps a finished run.
   For a keyed submit that time does not begin while its claim can still send the
@@ -162,9 +162,12 @@ Rules for all parts:
   complete. When the runtime no longer held the run, nobody could tell ES that
   the run's container was gone, or, after the database was restored from a copy,
   that ES had not deleted some of the output before.
-- ES keeps an output whole or not at all. An output over its size limit, one
-  that the runtime removed before ES could copy it, or one that the rule above
-  kept ES from copying is recorded as not kept, with that reason.
+- ES keeps an output whole or not at all. How large a log and a result may be,
+  and how ES knows that a log is complete, is in
+  [the lifecycle contracts](contracts.md), sections 8 and 9. An output over its
+  limit, a log that ES does not know to be complete, an output that the runtime
+  removed before ES could copy it, or one that the rule above kept ES from
+  copying is recorded as not kept, with that reason.
 - ES writes the file and has the disk hold it before the record names it. ES
   serves a kept log only when the record names it and its bytes match.
 - A kept result stays the retained bundle with its own authenticated record
@@ -209,8 +212,9 @@ after the handoff refuses nothing: ES logs it and tries again on its next pass.
   the record after that. The answer then says that it is ES's stored copy, whose
   report it is and when ES read it.
 - `logs` comes from the runtime until ES has kept the log, and from the kept log
-  after that. A log that ES could not keep still comes from the runtime for as
-  long as the runtime has it. `result` serves only a kept result, as today.
+  after that. A log that ES could not keep still comes from the runtime, by
+  today's rules, for as long as the runtime has it. `result` serves only a kept
+  result, as today.
 - While there is no final report and the runtime says that it does not hold the
   run, and after the record was closed without a report, `status` says that ES
   does not know what became of the run. For a run that was never taken, it says
@@ -351,11 +355,10 @@ Each step is one change with its own tests:
    ES never keeps a log without an end.
 5. A second runtime, on the interface between ES and a runtime.
 
-Steps 3 and 4 also need the size limits on results and logs. The schema of the
-installation database goes up by one format in step 2, and
-`run_record_docs_contract_test.go` fails when a table that it does not know
-joins that schema, so the code cannot land while this page still says that
-nothing is implemented.
+The schema of the installation database goes up by one format in step 2, and
+`run_record_docs_contract_test.go` fails when a table that it does not know joins
+that schema, so the code cannot land while this page still says that nothing is
+implemented.
 
 ## 12. Open questions for the owner
 
