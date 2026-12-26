@@ -513,6 +513,10 @@ func testStoredFormFuzzBindingSkipPaths() map[string]string {
 		"the stored original holds none"
 	skip["resolvedExecution.material.mounts[].countedEntries"] = "counted archive quota is derived from compressedBytes and not encoded; " +
 		"a change of it leaves the bytes the same"
+	skip["resolvedExecution.plan.jobEnvelope.agentContainer"] = "always empty in a keyed submission: the build of a binding refuses the container settings of an agent; " +
+		"TestReliableBindingRefusesTheAgentProfile holds this"
+	skip["resolvedExecution.plan.authority.withoutIdentity"] = "always false in a keyed submission: the build of a binding refuses a run without an identity; " +
+		"TestReliableBindingRefusesTheAgentProfile holds this"
 	skip["reliableBindingFamily.validated"] = "constructor validation guard, not canonical bytes; build refuses when false"
 	skip["privateBindingKey.validated"] = "constructor validation guard, not canonical bytes; build refuses when false"
 	return skip

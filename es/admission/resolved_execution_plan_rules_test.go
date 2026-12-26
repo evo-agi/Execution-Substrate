@@ -114,6 +114,7 @@ func TestResolvedPlanRulesOutcomeEvidenceWireContract(t *testing.T) {
 
 func TestResolvedPlanRulesProducerContractDeclaresDisabledReasonMatrix(t *testing.T) {
 	enabledConfig := producerContractSubmitConfig(true)
+	enabledConfig.Execution.RuntimeProfiles.Agent.Enabled = true
 	enabledDeclaration := producerContractDeclaration(enabledConfig)
 	if !enabledDeclaration.GovernedExecution.Enabled {
 		t.Fatalf("configured producer declaration is disabled: %+v", enabledDeclaration.GovernedExecution)
@@ -121,11 +122,12 @@ func TestResolvedPlanRulesProducerContractDeclaresDisabledReasonMatrix(t *testin
 	if enabledDeclaration.GovernedExecution.DisabledReason != "" {
 		t.Fatalf("configured producer declaration names disabled reason %q", enabledDeclaration.GovernedExecution.DisabledReason)
 	}
-	if len(enabledDeclaration.GovernedExecution.RuntimeProfiles) != 2 {
-		t.Fatalf("runtime profile count = %d, want 2", len(enabledDeclaration.GovernedExecution.RuntimeProfiles))
+	if len(enabledDeclaration.GovernedExecution.RuntimeProfiles) != 3 {
+		t.Fatalf("runtime profile count = %d, want 3", len(enabledDeclaration.GovernedExecution.RuntimeProfiles))
 	}
 	if enabledDeclaration.GovernedExecution.RuntimeProfiles[0].Name != runtimeProfileDefaultStaticScript ||
-		enabledDeclaration.GovernedExecution.RuntimeProfiles[1].Name != runtimeProfileControlPlaneNormalShell {
+		enabledDeclaration.GovernedExecution.RuntimeProfiles[1].Name != runtimeProfileControlPlaneNormalShell ||
+		enabledDeclaration.GovernedExecution.RuntimeProfiles[2].Name != runtimeProfileAgent {
 		t.Fatalf("runtime profile order changed: %+v", enabledDeclaration.GovernedExecution.RuntimeProfiles)
 	}
 	for _, profile := range enabledDeclaration.GovernedExecution.RuntimeProfiles {
@@ -142,6 +144,7 @@ func TestResolvedPlanRulesProducerContractDeclaresDisabledReasonMatrix(t *testin
 	disabledConfig.Execution.RuntimeSupportBinary = ""
 	disabledConfig.Execution.SPIREWorkloadAPISocketPath = ""
 	disabledConfig.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled = false
+	disabledConfig.Execution.RuntimeProfiles.Agent.Enabled = false
 	disabledDeclaration := producerContractDeclaration(disabledConfig)
 	if disabledDeclaration.GovernedExecution.Enabled {
 		t.Fatal("unconfigured producer declaration is enabled")
@@ -167,6 +170,10 @@ func TestResolvedPlanRulesProducerContractDeclaresDisabledReasonMatrix(t *testin
 	controlPlane := profileOffDeclaration.GovernedExecution.RuntimeProfiles[1]
 	if controlPlane.Status != "disabled" || controlPlane.DisabledReason != "profile_not_enabled" {
 		t.Fatalf("control-plane profile = %+v", controlPlane)
+	}
+	agent := profileOffDeclaration.GovernedExecution.RuntimeProfiles[2]
+	if agent.Status != "disabled" || agent.DisabledReason != "profile_not_enabled" {
+		t.Fatalf("agent profile = %+v", agent)
 	}
 }
 
