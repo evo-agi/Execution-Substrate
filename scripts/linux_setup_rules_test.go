@@ -394,6 +394,8 @@ func TestLinuxSetupRulesDockerGroupAndReadiness(t *testing.T) {
 			{"already a member", "operator sudo docker", "0", "", "Reusing existing docker group membership", 0},
 			{"not a member", "operator sudo", "1", "usermod -aG docker operator", "", 0},
 			{"group name only contains docker", "operator docker-root", "1", "usermod -aG docker operator", "", 0},
+			{"group name ends with docker", "operator rootless-docker", "1", "usermod -aG docker operator", "", 0},
+			{"group name in capitals", "operator DOCKER", "1", "usermod -aG docker operator", "", 0},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				dir := t.TempDir()
@@ -499,7 +501,7 @@ func TestLinuxSetupRulesWarnsAboutExistingNomadProcesses(t *testing.T) {
 	}{
 		{"no nomad process", "", "", "Existing Nomad processes detected"},
 		{"leftover nomad process", "123 root /usr/local/bin/nomad agent\n456 root /bin/bash\n",
-			"123 root /usr/local/bin/nomad agent", ""},
+			"123 root /usr/local/bin/nomad agent", "456 root"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			script := "set -euo pipefail\n" +
@@ -597,7 +599,7 @@ func TestLinuxSetupRulesTokenFormAndRandomSecret(t *testing.T) {
 				t.Fatalf("save_nomad_management_token failed: %v stdout=%q stderr=%q", err, stdout, stderr)
 			}
 			secret := strings.TrimSpace(stdout)
-			if len(secret) != 36 {
+			if len(secret) != 36 || secret[14] != '4' {
 				t.Fatalf("saved secret %q is not one UUID", secret)
 			}
 			secrets = append(secrets, secret)
@@ -620,6 +622,8 @@ func TestLinuxSetupRulesWaitLeaderLimit(t *testing.T) {
 			"  SECONDS=$((SECONDS + 1))\n" +
 			"}\n" +
 			"NOMAD_LEADER_WAIT_SECONDS=3\n" +
+			// An ordinary variable, so the real clock doesn't move it too.
+			"unset SECONDS\nSECONDS=0\n" +
 			LinuxSetupRulesFunction(t, "wait_for_nomad_leader") +
 			"\nif wait_for_nomad_leader; then\n" +
 			"  echo accepted\n" +
@@ -655,6 +659,8 @@ func TestLinuxSetupRulesWaitLeaderLimit(t *testing.T) {
 			"  SECONDS=$((SECONDS + 1))\n" +
 			"}\n" +
 			"NOMAD_LEADER_WAIT_SECONDS=3\n" +
+			// An ordinary variable, so the real clock doesn't move it too.
+			"unset SECONDS\nSECONDS=0\n" +
 			LinuxSetupRulesFunction(t, "wait_for_nomad_leader") +
 			"\nif ! wait_for_nomad_leader; then\n" +
 			"  exit 1\n" +
@@ -1367,43 +1373,54 @@ func TestLinuxSetupRulesNomadGossipRejectsMalformedKeyAndKeyring(t *testing.T) {
 		t.Fatal(err)
 	}
 	gossipBlock := LinuxSetupRulesBlock(t, "# BEGIN nomad_gossip ", "# END nomad_gossip\n")
-	t.Run("malformed key from openssl", func(t *testing.T) {
-		dir := t.TempDir()
-		keyring := filepath.Join(dir, "server", "serf.keyring")
-		script := "set -euo pipefail\n" +
-			LinuxSetupRulesStatFunction() +
-			LinuxSetupRulesMvFunction() +
-			gossipBlock +
-			"openssl() {\n" +
-			"  printf '%s\\n' \"${FAKE_KEY}\"\n" +
-			"}\n" +
-			"if nomad_gossip_issue \"${KEYRING}\"; then\n" +
-			"  echo accepted\n" +
-			"  exit 0\n" +
-			"fi\n" +
-			"echo refused\n" +
-			"exit 1\n"
-		stdout, stderr, err := LinuxSetupRulesRunBash(t, script, "",
-			"KEYRING="+keyring,
-			"FAKE_KEY=not-a-base64-key",
-			"REAL_MV="+realMv,
-			"REAL_STAT="+realStat,
-		)
-		if got := LinuxSetupRulesExitCode(t, err); got != 1 {
-			t.Fatalf("exit status = %d, want 1: stdout=%q stderr=%q", got, stdout, stderr)
-		}
-		LinuxSetupRulesRequireContains(t, "malformed key", stdout+stderr, "refused")
-		if _, err := os.Lstat(keyring); !os.IsNotExist(err) {
-			t.Fatalf("malformed key wrote a keyring: %v", err)
-		}
-		entries, err := os.ReadDir(filepath.Dir(keyring))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(entries) != 0 {
-			t.Fatalf("malformed key left files in the keyring folder: %v", entries)
-		}
-	})
+	for _, malformed := range []struct {
+		name string
+		key  string
+	}{
+		{"not base64", "not-a-base64-key"},
+		{"23 bytes in base64", base64.StdEncoding.EncodeToString(make([]byte, 23))},
+		{"48 bytes in base64", base64.StdEncoding.EncodeToString(make([]byte, 48))},
+		{"44 characters outside base64", strings.Repeat("-", 43) + "="},
+		{"text before the key", "key: " + base64.StdEncoding.EncodeToString(make([]byte, 32))},
+	} {
+		t.Run("malformed key from openssl/"+malformed.name, func(t *testing.T) {
+			dir := t.TempDir()
+			keyring := filepath.Join(dir, "server", "serf.keyring")
+			script := "set -euo pipefail\n" +
+				LinuxSetupRulesStatFunction() +
+				LinuxSetupRulesMvFunction() +
+				gossipBlock +
+				"openssl() {\n" +
+				"  printf '%s\\n' \"${FAKE_KEY}\"\n" +
+				"}\n" +
+				"if nomad_gossip_issue \"${KEYRING}\"; then\n" +
+				"  echo accepted\n" +
+				"  exit 0\n" +
+				"fi\n" +
+				"echo refused\n" +
+				"exit 1\n"
+			stdout, stderr, err := LinuxSetupRulesRunBash(t, script, "",
+				"KEYRING="+keyring,
+				"FAKE_KEY="+malformed.key,
+				"REAL_MV="+realMv,
+				"REAL_STAT="+realStat,
+			)
+			if got := LinuxSetupRulesExitCode(t, err); got != 1 {
+				t.Fatalf("exit status = %d, want 1: stdout=%q stderr=%q", got, stdout, stderr)
+			}
+			LinuxSetupRulesRequireContains(t, "malformed key", stdout+stderr, "refused")
+			if _, err := os.Lstat(keyring); !os.IsNotExist(err) {
+				t.Fatalf("malformed key wrote a keyring: %v", err)
+			}
+			entries, err := os.ReadDir(filepath.Dir(keyring))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("malformed key left files in the keyring folder: %v", entries)
+			}
+		})
+	}
 	t.Run("keyring form", func(t *testing.T) {
 		key := func(n int) string {
 			return base64.StdEncoding.EncodeToString(make([]byte, n))
