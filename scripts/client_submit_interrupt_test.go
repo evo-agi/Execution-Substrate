@@ -1245,7 +1245,7 @@ func TestExecuteLoopWritesSummaryWhenSignalArrivesBeforeExitHandler(t *testing.T
 				t.Fatalf("output holds %d failure summaries, want 1:\n%s", got, run.output)
 			}
 			summary := readExecuteLoopSummary(t, run)
-			wantNext := outcomeNextStep(endedRunID, false, acceptedRunAdviceInput, "input")
+			wantNext := outcomeNextStep(endedRunID, false, acceptedRunAdviceForgotten, "input")
 			if summary.OK ||
 				summary.FailedPhase != "execution" ||
 				summary.FailureCategory != inputCategory ||

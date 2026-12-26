@@ -35,6 +35,9 @@ const (
 		"required runtime-profile images, Nomad leader/client readiness, and ES submit config."
 	acceptedRunAdviceReadiness = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state."
 	acceptedRunAdviceInput     = "Check request JSON, env vars, readable file paths, and run_id values."
+	acceptedRunAdviceForgotten = "Check the run_id, and ask with the caller identity that submitted the run: " +
+		"ES gives every other caller this answer. If both are right, Nomad no longer shows the run, " +
+		"and its workload may still be running: ask the operator to check that before you submit it as a new run."
 )
 
 func endedRunOutcomeNextStep(runID string) string {
@@ -64,8 +67,11 @@ func TestAcceptedRunCategoryAdviceDoesNotAskForAnotherRequest(t *testing.T) {
 		if category == readinessCategory {
 			causes = []string{"", "logs_unavailable", "result_unavailable"}
 		}
+		if category == endedRunExecutionFailureCategory {
+			causes = []string{"", "exit_code_7", "execution_timeout"}
+		}
 		if category == inputCategory {
-			causes = []string{"", "curl_certificate_verify", "curl_certificate_verify_60"}
+			causes = []string{"", "curl_certificate_verify", "curl_certificate_verify_60", "execution_not_found"}
 		}
 		for _, cause := range causes {
 			cause := cause
@@ -792,7 +798,7 @@ func TestExecuteLoopPostAcceptanceFailuresNameTheRun(t *testing.T) {
 			env:          map[string]string{"STUB_STATUS_STATUS": "404", "STUB_STATUS_BODY": status404Body},
 			wantPhase:    "execution",
 			wantCategory: inputCategory,
-			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceInput, "input"),
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceForgotten, "input"),
 		},
 		{
 			name: "status with no answer before the run ended",
@@ -831,7 +837,7 @@ func TestExecuteLoopPostAcceptanceFailuresNameTheRun(t *testing.T) {
 			},
 			wantPhase:    "logs",
 			wantCategory: inputCategory,
-			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceInput, "input"),
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceForgotten, "input"),
 		},
 		{
 			name: "logs with no answer while the run runs",

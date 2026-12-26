@@ -132,6 +132,7 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		inputRetry     = "Check request JSON, env vars, readable file paths, and run_id values before retrying "
 	)
 	logsAdvice := logsUnavailableAdvice + clientFailureAdviceEnd("readiness")
+	forgottenAdvice := "Check the run_id, and ask with the caller identity that submitted the run: ES gives every other caller this answer. If both are right, Nomad no longer shows the run, and its workload may still be running: ask the operator to check that before you submit it as a new run." + clientFailureAdviceEnd("input")
 	for _, tc := range []struct {
 		name         string
 		phase        string
@@ -148,6 +149,8 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		{"prepare trust_model_unavailable", "prepare", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
 		{"submit trust_model_unavailable", "submit", "503", "trust_model_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
 		{"logs_unavailable", "logs", "409", "logs_unavailable", readinessCategory, logsAdvice, "restore service health"},
+		{"status execution_not_found", "lifecycle", "404", "execution_not_found", inputCategory, forgottenAdvice, "request JSON"},
+		{"logs execution_not_found", "logs", "404", "execution_not_found", inputCategory, forgottenAdvice, "request JSON"},
 		// Unchanged neighbours: what the registry does not hold, or holds in
 		// a form ES refuses, is still about the artifact, and a refused
 		// request is about the request, not about CA_CERT.
@@ -823,6 +826,91 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	}
 	if strings.Contains(run.output, "logs: failed") {
 		t.Errorf("ended run with gone logs is reported as a failure:\n%s", run.output)
+	}
+}
+
+// Two exit codes come from the runtime supervisor and not from the workload:
+// 123 for a run that came too late to start and 125 for a second start that it
+// refused (es/runtimehelper). The run's log does not explain them, so the
+// helpers do.
+func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
+	const (
+		late      = "Unless the workload itself exits with 123, it never ran: a run may start only within an hour of its admission, and this one could start only later. Submit it as a new run."
+		again     = "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run."
+		otherwise = "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes."
+	)
+	adviceEnd := " Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	for exitCode, advice := range map[string]string{"123": late, "125": again, "7": otherwise, "12": otherwise} {
+		t.Run(exitCode, func(t *testing.T) {
+			// The loop names its run first. Where the advice itself says when to
+			// submit the run anew, "Do not submit it again" is left out.
+			lead := endedRunOutcomeNextStep("run-0123456789abcdef") + " "
+			if advice != otherwise {
+				lead = strings.Replace(lead, " Do not submit it again.", "", 1)
+			}
+			ws := newClientStubWorkspace(t)
+			lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "STUB_EXIT_CODE": exitCode})
+			loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_EXIT_CODE": exitCode})
+			for _, run := range []struct {
+				clientScriptRun
+				message string
+				lead    string
+			}{
+				{lifecycle, "message: execution run-0123456789abcdef reached terminal state with exit_code=" + exitCode + "\n", ""},
+				{loop, "message: terminal exit code is " + exitCode + "\n", lead},
+			} {
+				if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
+					t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
+				}
+				if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, run.lead+advice+adviceEnd) {
+					t.Errorf("next step %q, want %q", next, run.lead+advice+adviceEnd)
+				}
+			}
+		})
+	}
+}
+
+// ES reports a run as running also when it cannot know that the run ended. A
+// caller who waited in vain must learn that, and that the workload may be done.
+func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
+	const advice = "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	ws := newClientStubWorkspace(t)
+	specPath := executeLoopSpec(t, t.TempDir(), false)
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The loop waits for as long as the run may take.
+	short := strings.Replace(string(spec), `"timeout_seconds":60`, `"timeout_seconds":1`, 1)
+	if short == string(spec) {
+		t.Fatalf("the input sets no timeout_seconds of 60: %s", spec)
+	}
+	if err := os.WriteFile(specPath, []byte(short), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const running = "the workload runs"
+	lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil,
+		map[string]string{"RUN_ID": "run-0123456789abcdef", "WAIT_FOR_TERMINAL": "1", "TIMEOUT_SECONDS": "0", "STUB_RUNNING_LOGS": running})
+	loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, specPath},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_RUNNING_LOGS": running})
+	for _, run := range []struct {
+		clientScriptRun
+		message string
+		lead    string
+	}{
+		{lifecycle, "message: timed out waiting for execution run-0123456789abcdef to become terminal within 0s\n", ""},
+		{loop, "message: execution status polling timed out\n", acceptedRunOutcomeNextStep("run-0123456789abcdef") + " "},
+	} {
+		if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
+			t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
+		}
+		if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, run.lead+advice) {
+			t.Errorf("next step %q, want %q", next, run.lead+advice)
+		}
+	}
+	if !strings.Contains(loop.output, "execution_timeout") {
+		t.Errorf("the loop names no execution_timeout:\n%s", loop.output)
 	}
 }
 
