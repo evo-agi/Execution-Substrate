@@ -2930,7 +2930,9 @@ selected root refuses before coordinate arithmetic or effects; its mountpoint
 and the configured spelling are never substitute coordinates. The accepted
 opaque envelope is an exact `mnt|net|uts|ipc|pid|user|cgroup|time` kind plus a
 canonical decimal inode label, without numeric interpretation or a separate
-ES width limit. Malformed or other non-path roots reject, and recognizing such
+ES width limit. A root that begins with `/` but is no clean path, such as that of
+a removed bind source, is opaque too.
+Malformed or other non-path roots reject, and recognizing such
 records does not authorize `nsfs` as a configured execution-root filesystem.
 Darwin uses `F_GETPATH`/`fstatfs`/bounded
 `getfsstat` and rejects same-FSID distinct presentations. Ambiguous

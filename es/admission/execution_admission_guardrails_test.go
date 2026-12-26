@@ -10938,6 +10938,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 		"linuxMountInfoByteLimit   = 8 << 20", "linuxMountInfoRecordLimit = 65536",
 		"os.Open(\"/proc/self/mountinfo\")", "unix.STATX_BASIC_STATS | unix.STATX_MNT_ID",
 		"/proc/self/fd/%d", "parseLinuxMountInfo", "linuxHasDescendantMount",
+		"mountinfo.ReadTable(file, linuxMountInfoByteLimit)",
 	)
 	if strings.Count(linuxRootSource, "os.Open(\"/proc/self/mountinfo\")") != 1 {
 		t.Fatal("Linux mountinfo acquisition must have exactly one source read site")

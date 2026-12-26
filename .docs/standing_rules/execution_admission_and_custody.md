@@ -983,7 +983,11 @@ is retained as opaque, where `<kind>` is exactly `mnt`, `net`, `uts`, `ipc`,
 but not numerically interpreted or given a separate ES width limit.
 `pid_for_children` and `time_for_children` are not root kinds because the
 kernel's namespace-object rendering uses their canonical `pid` and `time`
-operations. Malformed `nsfs` labels and every other non-path root class reject.
+operations. A root that begins with `/` but is not component-clean is opaque
+too, and its record keeps no root value. The kernel writes such roots for a bind
+mount whose source was removed or replaced (`/a//deleted`) and for a cgroup
+outside the process's own (`/..`).
+Malformed `nsfs` labels and every other non-path root class reject.
 Opaque records still count toward byte/record limits, ID and parent/cycle
 integrity, stacking, and canonical descendant-mount checks. If descriptor
 selection names an opaque record, proof refuses before device shortcuts,

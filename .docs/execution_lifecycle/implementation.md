@@ -1323,7 +1323,9 @@ records stay in count, uniqueness, graph, stacking, and descendant checks.
 Only pathname roots reach source-coordinate joining. A selected opaque root
 returns a dedicated refusal before device comparison or path arithmetic, and
 the implementation never manufactures a path or substitutes mountpoint or
-configuration. The parser continues rejecting duplicate IDs, nontrivial
+configuration. A root that begins with `/` but is no clean path, such as that of
+a removed bind source, is kept without a value and is opaque in the same way.
+The parser continues rejecting duplicate IDs, nontrivial
 cycles, non-top self-parent records, malformed paths/labels/escapes, unsupported
 non-path classes, incomplete masks, mismatched devices, and ambiguous/unstable
 input. `execution_roots_darwin.go` binds `F_GETPATH`,

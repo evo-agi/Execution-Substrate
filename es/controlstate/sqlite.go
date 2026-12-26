@@ -673,12 +673,12 @@ func checkFolder(dir string) error {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
 	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+	info, parents := checkParents(dir)
+	if info == nil {
+		if parents == nil || errors.Is(parents, fs.ErrNotExist) {
 			return fmt.Errorf("%w: the folder %s does not exist", ErrUnsafe, dir)
 		}
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return parents
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
@@ -686,24 +686,25 @@ func checkFolder(dir string) error {
 	if err := checkOwnerAndMode(dir, info); err != nil {
 		return err
 	}
-	if err := checkParents(dir); err != nil {
-		return err
+	if parents != nil {
+		return parents
 	}
 	return checkFileSystem(dir, "put state.dir on one of them")
 }
 
 // checkParents holds the folders above dir to the parent-folder rule
 // (internal/pathtrust): whoever could write one of them could put an older
-// copy of the installation database in dir's place.
-func checkParents(dir string) error {
-	err := pathtrust.Service("ES").CheckAbove("the state folder", dir)
+// copy of the installation database in dir's place. info is what stands at
+// dir, also beside an error, and nil when nothing does.
+func checkParents(dir string) (info fs.FileInfo, err error) {
+	info, err = pathtrust.Service("ES").CheckAbove("the state folder", dir)
 	if err == nil {
-		return nil
+		return info, nil
 	}
 	if errors.As(err, new(pathtrust.Refusal)) {
-		return fmt.Errorf("%w: %v", ErrUnsafe, err)
+		return info, fmt.Errorf("%w: %v", ErrUnsafe, err)
 	}
-	return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	return info, fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
 
 // checkFile accepts a regular file with one link, owned by this process's

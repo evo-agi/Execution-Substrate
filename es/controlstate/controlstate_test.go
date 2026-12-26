@@ -1697,6 +1697,31 @@ func TestOpenInitAndRestoreRefuseAParentOthersCanWriteOrALink(t *testing.T) {
 			})
 		}
 	}
+	t.Run("which refusal comes first", func(t *testing.T) {
+		open := filepath.Join(t.TempDir(), "open")
+		dir := filepath.Join(open, "state")
+		if err := os.Mkdir(open, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, missing := range []string{dir, filepath.Join(dir, "state")} {
+			if _, err := Open(ctx, missing); !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), "the folder "+missing+" does not exist") {
+				t.Fatalf("a missing folder: %v", err)
+			}
+		}
+		if err := os.Chmod(open, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		above := open + ", above the state folder, has mode 0777"
+		if _, err := Open(ctx, dir); !errors.Is(err, ErrUnsafe) || !strings.Contains(err.Error(), above) {
+			t.Fatalf("a missing folder below one that anyone can write: %v", err)
+		}
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(ctx, dir); !errors.Is(err, ErrUnsafe) || strings.Contains(err.Error(), above) || !strings.Contains(err.Error(), dir+" has mode 0755") {
+			t.Fatalf("both folders are wrong: %v", err)
+		}
+	})
 	t.Run("a link above the state folder", func(t *testing.T) {
 		real := filepath.Join(t.TempDir(), "real")
 		dir := filepath.Join(real, "state")
