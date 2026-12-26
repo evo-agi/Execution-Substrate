@@ -195,11 +195,11 @@ client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code: the
-  # HTTP service codes logs_unavailable, result_unavailable and
-  # execution_not_found, the curl certificate-verify causes
-  # curl_certificate_verify and curl_certificate_verify_60, exit_code_<code> of
-  # a run that has ended, or execution_timeout when the helper stopped waiting
-  # for a run's end.
+  # HTTP service codes logs_unavailable, logs_incomplete, logs_too_large,
+  # result_unavailable, result_too_large and execution_not_found, the curl
+  # certificate-verify causes curl_certificate_verify and
+  # curl_certificate_verify_60, exit_code_<code> of a run that has ended, or
+  # execution_timeout when the helper stopped waiting for a run's end.
   local cause=${3:-}
   # "false" leaves out every retry instruction: a run that ES accepted goes
   # on, so its next step follows the run instead of asking for the request
@@ -224,6 +224,8 @@ client_next_step_for_category() {
     policy_after_grant="ask them, or publish the artifact again without network access under a new intent digest and run that one:"
     policy_after_grant="${policy_after_grant} under the same intent digest that publish is refused with artifact_fact_conflict,"
     policy_after_grant="${policy_after_grant} because the registry keeps the first registration, which is the artifact ES just refused."
+    policy_after_grant="${policy_after_grant} No grant gives a run on agent/v1 the network yet,"
+    policy_after_grant="${policy_after_grant} so for such a run only publishing again helps."
     policy_after_grant="${policy_after_grant} For a content denial, change the script or command"
     conflict_advice=" For artifact_fact_conflict, retrying unchanged is refused again:"
     conflict_advice="${conflict_advice} the artifact registry keeps the first registration of an artifact digest,"
@@ -267,6 +269,12 @@ client_next_step_for_category() {
           ;;
         exit_code_125)
           printf '%s\n' "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        logs_too_large|result_too_large)
+          printf '%s\n' "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
+          ;;
+        logs_incomplete)
+          printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
           ;;
         execution_timeout)
           printf '%s\n' "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. ${diagnostics} ${reference}"
@@ -984,7 +992,7 @@ client_category_for_http_failure() {
   fi
 
   case "${code}" in
-    invalid_request|invalid_run_id|unsupported_execution_mode|unsupported_artifact_type|unsupported_capabilities|mount_conflict|execution_not_found|artifact_fact_conflict)
+    invalid_request|invalid_run_id|unsupported_execution_mode|unsupported_artifact_type|unsupported_capabilities|mount_conflict|execution_not_found|artifact_fact_conflict|resource_limit_exceeded)
       client_category_input
       ;;
     artifact_evidence_not_found|artifact_evidence_invalid|signer_not_allowed|signer_revoked|artifact_revoked|mount_artifact_invalid)
@@ -992,6 +1000,9 @@ client_category_for_http_failure() {
       ;;
     network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
       client_category_policy
+      ;;
+    logs_incomplete|logs_too_large|result_too_large)
+      client_category_execution
       ;;
     workload_zone_vault_unavailable)
       client_category_runtime_config

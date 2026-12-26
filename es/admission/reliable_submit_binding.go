@@ -401,7 +401,7 @@ func bindingNetworkValid(resolved resolvedExecution) bool {
 
 func bindingAuthorityValid(resolved resolvedExecution) bool {
 	auth := resolved.plan.authority
-	if auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !isLabeledSHA256Digest(auth.workloadZoneVaultConfigDigest) ||
+	if auth.withoutIdentity || auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !isLabeledSHA256Digest(auth.workloadZoneVaultConfigDigest) ||
 		auth.workloadVault.mode != "vault_identity_jwt" || strings.TrimSpace(auth.workloadVault.address) == "" ||
 		strings.TrimSpace(auth.workloadVault.authMount) == "" || strings.TrimSpace(auth.workloadVault.authRole) == "" ||
 		strings.TrimSpace(auth.workloadVault.jwtAudience) == "" ||
@@ -433,9 +433,27 @@ func bindingTmpfsValid(resolved resolvedExecution) bool {
 	return resolved.plan.runtimeIdentityTmpfsSize > 0
 }
 
+// bindingExpectedJobEnvelope returns the job settings a bound run on the named
+// profile must have. It lists the profiles by name: the binding and the
+// private replay format record no agent container and no run without an
+// identity, so a run on the agent profile has no expected envelope and is
+// never bound.
+func bindingExpectedJobEnvelope(profileName string) (resolvedJobEnvelope, bool) {
+	switch profileName {
+	case runtimeProfileDefaultStaticScript, runtimeProfileControlPlaneNormalShell:
+		return defaultResolvedJobEnvelope(), true
+	default:
+		return resolvedJobEnvelope{}, false
+	}
+}
+
 func bindingJobEnvelopeValid(resolved resolvedExecution) bool {
-	actual, fixed := resolved.plan.jobEnvelope, defaultResolvedJobEnvelope()
-	return actual.jobType == fixed.jobType && actual.groupName == fixed.groupName && actual.groupCount == fixed.groupCount &&
+	fixed, ok := bindingExpectedJobEnvelope(resolved.plan.runtimeProfile.name)
+	if !ok {
+		return false
+	}
+	actual := resolved.plan.jobEnvelope
+	return actual.agentContainer == fixed.agentContainer && actual.jobType == fixed.jobType && actual.groupName == fixed.groupName && actual.groupCount == fixed.groupCount &&
 		actual.taskName == fixed.taskName && actual.driver == fixed.driver && actual.user == fixed.user &&
 		actual.privileged == fixed.privileged && slices.Equal(actual.securityOptions, fixed.securityOptions) &&
 		actual.restartPolicy == fixed.restartPolicy && actual.reschedulePolicy == fixed.reschedulePolicy

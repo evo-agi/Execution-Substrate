@@ -862,6 +862,8 @@ check_docker_ready() {
   echo "docker: ready (docker info succeeded)"
 }
 
+# runtime_profile_images_from_es_config prints one line for each enabled
+# runtime profile that names an image: its configuration key and the image.
 runtime_profile_images_from_es_config() {
   local config_path=$1
   python3 -I - <<'PY' "$config_path"
@@ -894,15 +896,14 @@ def object_block(value, field):
 
 execution = object_block(cfg.get("execution"), "execution")
 runtime_profiles = object_block(execution.get("runtime_profiles"), "execution.runtime_profiles")
-normal_shell = object_block(
-    runtime_profiles.get("control_plane_normal_shell"),
-    "execution.runtime_profiles.control_plane_normal_shell",
-)
-if normal_shell.get("enabled") is True:
-    image = normal_shell.get("image")
-    if not isinstance(image, str) or not image.strip():
-        raise SystemExit("runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
-    print(image.strip())
+
+for key in ("control_plane_normal_shell", "agent"):
+    profile = object_block(runtime_profiles.get(key), f"execution.runtime_profiles.{key}")
+    if profile.get("enabled") is True:
+        image = profile.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise SystemExit(f"runtime profile image: missing execution.runtime_profiles.{key}.image")
+        print(f"{key} {image.strip()}")
 PY
 }
 
@@ -999,6 +1000,7 @@ PY
 check_runtime_profile_images_once() {
   local config_path=$1
   local images
+  local key
   local image
   local status=0
 
@@ -1008,12 +1010,12 @@ check_runtime_profile_images_once() {
     return 0
   fi
 
-  while IFS= read -r image; do
+  while read -r key image; do
     if [[ -z "${image}" ]]; then
       continue
     fi
     if ! docker image inspect "${image}" >/dev/null 2>&1; then
-      echo "runtime profile image: missing ${image} (execution.runtime_profiles.control_plane_normal_shell.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
+      echo "runtime profile image: missing ${image} (execution.runtime_profiles.${key}.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
       status=1
       continue
     fi
@@ -1052,7 +1054,7 @@ except ValueError:
 if not isinstance(payload, dict):
     print(f"{WHAT} is not a JSON object{REQUEST}", file=sys.stderr)
     raise SystemExit(1)
-images = [line.strip() for line in sys.argv[2].splitlines() if line.strip()]
+images = [line.split(None, 1)[1].strip() for line in sys.argv[2].splitlines() if line.strip()]
 config = payload.get("config")
 if config is None:
     config = {}

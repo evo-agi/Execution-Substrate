@@ -13,13 +13,16 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runlimit"
 	"execution-substrate/es/internal/staticarchive"
 )
 
@@ -32,6 +35,12 @@ const (
 	activeRunTraversalDirMode      = 0o711
 	activePlatformTraversalDirMode = 0o711
 	activeTrustFileMode            = 0o644
+	privateDirMode                 = 0o700
+	// supervisorProcs and reservedThreads are for reserveThreads. The
+	// supervisor does one thing at a time. Beside it, it waits for two
+	// processes, a signal and a timer, and passes on what the run prints.
+	supervisorProcs                = 2
+	reservedThreads                = 9
 	normalizedDirMode              = 0o750
 	normalizedFileMode             = 0o640
 	normalizedExecFileMode         = 0o750
@@ -52,15 +61,22 @@ func runSupervisor(args []string) error {
 		return fmt.Errorf("runtime supervisor must start as 0:0")
 	}
 
-	paths, err := runtimePathsFromEnvironment()
-	if err != nil {
-		return err
+	var paths runtimePaths
+	if cfg.noIdentity {
+		if err := refuseIdentityEnvironment(os.Environ()); err != nil {
+			return err
+		}
+	} else {
+		var err error
+		if paths, err = runtimePathsFromEnvironment(); err != nil {
+			return err
+		}
 	}
 	executablePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve runtime support path: %w", err)
 	}
-	platformDir := filepath.Join(filepath.Dir(cfg.workDir), "platform")
+	platformDir := platformDirectory(cfg)
 	if err := claimOnlyStart(platformDir, executablePath); err != nil {
 		return err
 	}
@@ -68,43 +84,75 @@ func runSupervisor(args []string) error {
 	// recorded the end.
 	signalCh := make(chan os.Signal, 1)
 	defer signal.Stop(signalCh)
-	return recordEnd(platformDir, superviseRun(cfg, paths, executablePath, signalCh))
+	stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
+	// The end goes on record before the log. Something can kill the supervisor
+	// while it waits for the log, and that must not change how the run ended.
+	ended := recordEnd(platformDir, outcome)
+	if stdout != nil {
+		if err := finishRunLog(stdout, platformDir, stopped, signalCh); err != nil {
+			reportLogError(err)
+		}
+	}
+	return ended
 }
 
-// superviseRun starts the workload and returns once it has ended and the
-// supervisor has done everything for it but the record of its end.
-func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh chan os.Signal) error {
+// superviseRun prepares the run's folders, starts the workload and returns once
+// it has ended and the supervisor has done everything for it but the records of
+// its end and of its log. stdout is nil when the workload cannot have printed
+// anything. stopped says that Nomad told the supervisor to stop, and kills the
+// container soon.
+func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh chan os.Signal) (stdout *stdoutRelay, stopped bool, outcome error) {
 	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
-		return err
+		return nil, false, err
 	}
-
-	helperCmd := exec.Command(executablePath, "helper")
-	helperCmd.Stdout = os.Stdout
-	helperCmd.Stderr = os.Stderr
-	helperCmd.Env = os.Environ()
-	if err := helperCmd.Start(); err != nil {
-		return fmt.Errorf("start runtime identity helper: %w", err)
+	reserveThreads()
+	stdout, err := startStdoutRelay(os.Stdout)
+	if err != nil {
+		return nil, false, err
 	}
-	helperErrCh := make(chan error, 1)
-	go func() {
-		helperErrCh <- helperCmd.Wait()
-	}()
+	stopped, outcome = superviseWorkload(cfg, paths, executablePath, stdout.writer, signalCh)
+	return stdout, stopped, outcome
+}
 
-	if err := waitForHelperReadiness(paths.endpointPath, helperErrCh); err != nil {
-		terminateProcess(helperCmd.Process)
-		return err
+// superviseWorkload starts the workload and returns once it has ended and its
+// files are handed back.
+func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath string, stdout *os.File, signalCh chan os.Signal) (stopped bool, outcome error) {
+	// Without an identity there is no helper: its channel stays nil, which no
+	// receive below ever gets a value from, and stopHelper has nothing to do.
+	var helperErrCh chan error
+	stopHelper := func() {}
+	if !cfg.noIdentity {
+		helperCmd := exec.Command(executablePath, "helper")
+		helperCmd.Stdout = stdout
+		helperCmd.Stderr = os.Stderr
+		helperCmd.Env = os.Environ()
+		if err := helperCmd.Start(); err != nil {
+			return false, fmt.Errorf("start runtime identity helper: %w", err)
+		}
+		helperErrCh = make(chan error, 1)
+		go func() {
+			helperErrCh <- helperCmd.Wait()
+		}()
+		stopHelper = func() {
+			terminateProcess(helperCmd.Process)
+			<-helperErrCh
+		}
+
+		if err := waitForHelperReadiness(paths.endpointPath, helperErrCh); err != nil {
+			terminateProcess(helperCmd.Process)
+			return false, err
+		}
 	}
 
 	workloadArgs := append([]string{"exec-workload", "--entrypoint", cfg.entrypoint, "--work-dir", cfg.workDir, "--"}, cfg.workloadArgv...)
 	workloadCmd := exec.Command(executablePath, workloadArgs...)
-	workloadCmd.Stdout = os.Stdout
+	workloadCmd.Stdout = stdout
 	workloadCmd.Stderr = os.Stderr
 	workloadCmd.Env = os.Environ()
 	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
 	if err := workloadCmd.Start(); err != nil {
-		terminateProcess(helperCmd.Process)
-		<-helperErrCh
-		return fmt.Errorf("start workload process: %w", err)
+		stopHelper()
+		return false, fmt.Errorf("start workload process: %w", err)
 	}
 	workloadErrCh := make(chan error, 1)
 	go func() {
@@ -122,29 +170,53 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath strin
 			terminateProcess(workloadCmd.Process)
 			<-workloadErrCh
 			if helperErr == nil {
-				return fmt.Errorf("runtime identity helper exited unexpectedly")
+				return false, fmt.Errorf("runtime identity helper exited unexpectedly")
 			}
-			return fmt.Errorf("runtime identity helper exited: %w", helperErr)
+			return false, fmt.Errorf("runtime identity helper exited: %w", helperErr)
 		case workloadErr := <-workloadErrCh:
 			workloadOutcome := workloadExitError(workloadErr)
 			normalizationErr := postWorkloadNormalizationPhase(cfg)
-			terminateProcess(helperCmd.Process)
-			<-helperErrCh
-			return combineWorkloadAndNormalizationError(workloadOutcome, normalizationErr)
+			stopHelper()
+			return false, combineWorkloadAndNormalizationError(workloadOutcome, normalizationErr)
 		case sig := <-signalCh:
 			terminateProcess(workloadCmd.Process)
-			terminateProcess(helperCmd.Process)
+			stopHelper()
 			<-workloadErrCh
-			<-helperErrCh
-			return newExitError(128+int(sig.(syscall.Signal)), fmt.Errorf("received %s", sig.String()))
+			return true, newExitError(128+int(sig.(syscall.Signal)), fmt.Errorf("received %s", sig.String()))
 		case <-timeoutCh:
 			terminateProcess(workloadCmd.Process)
-			terminateProcess(helperCmd.Process)
+			stopHelper()
 			<-workloadErrCh
-			<-helperErrCh
-			return newExitError(workloadTimeoutExit, fmt.Errorf("workload timed out after %d seconds", cfg.timeoutSeconds))
+			return false, newExitError(workloadTimeoutExit, fmt.Errorf("workload timed out after %d seconds", cfg.timeoutSeconds))
 		}
 	}
+}
+
+// reserveThreads makes the Go runtime start the threads the supervisor can need
+// until the run ends, and keep them. Threads count toward the container's
+// process limit. A workload can use that up, and the runtime ends a program
+// that needs a thread and cannot start one: the run's files would then never
+// be handed back.
+func reserveThreads() {
+	runtime.GOMAXPROCS(supervisorProcs)
+	var started, ended sync.WaitGroup
+	release := make(chan struct{})
+	started.Add(reservedThreads)
+	ended.Add(reservedThreads)
+	for range reservedThreads {
+		go func() {
+			defer ended.Done()
+			// A goroutine that waits while it is locked to its thread keeps the
+			// thread to itself, so each of them needs one of its own.
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			started.Done()
+			<-release
+		}()
+	}
+	started.Wait()
+	close(release)
+	ended.Wait()
 }
 
 type supervisorConfig struct {
@@ -153,7 +225,15 @@ type supervisorConfig struct {
 	resultDir      string
 	entrypoint     string
 	timeoutSeconds int
-	workloadArgv   []string
+	// noIdentity says that the run has no workload identity: the supervisor
+	// starts no identity helper, and no workload when its environment holds
+	// part of an identity.
+	noIdentity bool
+	// privateDirs are created empty for the workload alone.
+	privateDirs []string
+	// closedDirs are closed to the workload before it starts.
+	closedDirs   []string
+	workloadArgv []string
 }
 
 func parseSupervisorArgs(args []string) (supervisorConfig, error) {
@@ -166,6 +246,9 @@ func parseSupervisorArgs(args []string) (supervisorConfig, error) {
 	fs.StringVar(&cfg.resultDir, "result-dir", "", "path to the workload result directory")
 	fs.StringVar(&cfg.entrypoint, "entrypoint", "", "path to the runtime entrypoint")
 	fs.IntVar(&cfg.timeoutSeconds, "timeout-seconds", 0, "maximum workload execution time in seconds")
+	fs.BoolVar(&cfg.noIdentity, "no-identity", false, "run the workload without a workload identity")
+	fs.Func("private-dir", "path to a directory to create for the workload alone; may be repeated", appendDirectoryArgument(&cfg.privateDirs))
+	fs.Func("closed-dir", "path to a directory to close to the workload; may be repeated", appendDirectoryArgument(&cfg.closedDirs))
 	if err := fs.Parse(args); err != nil {
 		return supervisorConfig{}, err
 	}
@@ -181,8 +264,44 @@ func parseSupervisorArgs(args []string) (supervisorConfig, error) {
 	if strings.TrimSpace(cfg.entrypoint) == "" {
 		return supervisorConfig{}, fmt.Errorf("--entrypoint is required")
 	}
+	if cfg.timeoutSeconds < 0 || cfg.timeoutSeconds > runlimit.Maximum {
+		return supervisorConfig{}, fmt.Errorf("--timeout-seconds must be from 0 to %d", runlimit.Maximum)
+	}
 	cfg.workloadArgv = fs.Args()
 	return cfg, nil
+}
+
+func appendDirectoryArgument(directories *[]string) func(string) error {
+	return func(value string) error {
+		if !filepath.IsAbs(value) {
+			return fmt.Errorf("directory %q must be an absolute path", value)
+		}
+		*directories = append(*directories, value)
+		return nil
+	}
+}
+
+// platformDirectory is the folder of the run in which ES and the supervisor
+// leave each other files. The workload cannot write there.
+func platformDirectory(cfg supervisorConfig) string {
+	return filepath.Join(filepath.Dir(cfg.workDir), "platform")
+}
+
+// refuseIdentityEnvironment ends a run without an identity whose environment
+// still holds part of one: a workload identity endpoint, a workload-zone
+// Vault setting or a credential location. ES sets none of them for such a
+// run, so one that is there comes from the image, or shows a fault in ES.
+func refuseIdentityEnvironment(environment []string) error {
+	for _, entry := range environment {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == identityEndpointEnvKey ||
+			strings.HasPrefix(key, "EXEC_WORKLOAD_VAULT_") ||
+			strings.HasPrefix(key, "EXEC_CODEX_") ||
+			strings.HasPrefix(key, "VAULT_") {
+			return fmt.Errorf("a run without an identity must not have the environment variable %s: remove it from the image", key)
+		}
+	}
+	return nil
 }
 
 func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
@@ -190,6 +309,53 @@ func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
 	if err != nil {
 		return err
 	}
+	if !cfg.noIdentity {
+		if err := prepareIdentityWorkspace(paths); err != nil {
+			return err
+		}
+	}
+
+	platformDir := platformDirectory(cfg)
+	if err := validateStablePlatformDir(platformDir, targetUID, targetGID); err != nil {
+		return fmt.Errorf("validate platform runtime dir: %w", err)
+	}
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, !cfg.noIdentity); err != nil {
+		return err
+	}
+	for _, dir := range cfg.closedDirs {
+		if err := closeToWorkload(dir); err != nil {
+			return fmt.Errorf("close directory to workload: %w", err)
+		}
+	}
+
+	if err := prepareWorkloadOwnedDir(cfg.resultDir, 0o755); err != nil {
+		return fmt.Errorf("prepare workload result dir: %w", err)
+	}
+	for _, dir := range cfg.privateDirs {
+		if err := prepareWorkloadOwnedDir(dir, privateDirMode); err != nil {
+			return fmt.Errorf("prepare private workload dir %s: %w", dir, err)
+		}
+	}
+
+	if err := os.RemoveAll(cfg.workDir); err != nil {
+		return fmt.Errorf("clear workload runtime dir: %w", err)
+	}
+	if err := os.MkdirAll(cfg.workDir, 0o755); err != nil {
+		return fmt.Errorf("create workload runtime dir: %w", err)
+	}
+	if err := extractWorkloadArchive(cfg.payloadArchive, cfg.workDir); err != nil {
+		return err
+	}
+	if err := sanitizeWorkloadTree(cfg.workDir); err != nil {
+		return err
+	}
+	if err := os.Chmod(cfg.entrypoint, 0o755); err != nil {
+		return fmt.Errorf("chmod workload entrypoint: %w", err)
+	}
+	return nil
+}
+
+func prepareIdentityWorkspace(paths runtimePaths) error {
 	if err := os.MkdirAll(paths.workspaceRoot, 0o711); err != nil {
 		return fmt.Errorf("create runtime identity workspace root: %w", err)
 	}
@@ -217,60 +383,79 @@ func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
 	if err := os.Chmod(paths.internalDir, 0o700); err != nil {
 		return fmt.Errorf("chmod runtime identity internal dir: %w", err)
 	}
-	if err := materializeHelperPrivateSPIRESocket(paths); err != nil {
-		return err
-	}
+	return materializeHelperPrivateSPIRESocket(paths)
+}
 
-	platformDir := filepath.Join(filepath.Dir(cfg.workDir), "platform")
-	if err := validateStablePlatformDir(platformDir, targetUID, targetGID); err != nil {
-		return fmt.Errorf("validate platform runtime dir: %w", err)
+// prepareWorkloadOwnedDir creates dir empty, for the workload to write.
+func prepareWorkloadOwnedDir(dir string, mode os.FileMode) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear: %w", err)
 	}
-	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
-		return err
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return fmt.Errorf("create: %w", err)
 	}
-
-	if err := prepareResultDir(cfg.resultDir); err != nil {
-		return err
+	if err := os.Chown(dir, workloadUID, workloadGID); err != nil {
+		return fmt.Errorf("chown: %w", err)
 	}
-
-	if err := os.RemoveAll(cfg.workDir); err != nil {
-		return fmt.Errorf("clear workload runtime dir: %w", err)
-	}
-	if err := os.MkdirAll(cfg.workDir, 0o755); err != nil {
-		return fmt.Errorf("create workload runtime dir: %w", err)
-	}
-	if err := extractWorkloadArchive(cfg.payloadArchive, cfg.workDir); err != nil {
-		return err
-	}
-	if err := sanitizeWorkloadTree(cfg.workDir); err != nil {
-		return err
-	}
-	if err := os.Chmod(cfg.entrypoint, 0o755); err != nil {
-		return fmt.Errorf("chmod workload entrypoint: %w", err)
+	if err := os.Chmod(dir, mode); err != nil {
+		return fmt.Errorf("chmod: %w", err)
 	}
 	return nil
 }
 
-func prepareResultDir(resultDir string) error {
-	if err := os.RemoveAll(resultDir); err != nil {
-		return fmt.Errorf("clear workload result dir: %w", err)
+// closeToWorkload closes the folder dir to everyone but its owner and root.
+// It leaves the owner in place: Nomad's folders belong to the user Nomad runs
+// as, which reads a run's logs there and need not be root. A folder that is
+// not there is an error like any other: the container is then not the one
+// this supervisor was told to prepare.
+func closeToWorkload(dir string) error {
+	owner, err := directoryOwner(dir)
+	if err != nil {
+		return err
 	}
-	if err := os.MkdirAll(resultDir, 0o755); err != nil {
-		return fmt.Errorf("create workload result dir: %w", err)
+	if owner == workloadUID {
+		return fmt.Errorf("%s belongs to the workload user %d", dir, workloadUID)
 	}
-	if err := os.Chown(resultDir, workloadUID, workloadGID); err != nil {
-		return fmt.Errorf("chown workload result dir: %w", err)
-	}
-	if err := os.Chmod(resultDir, 0o755); err != nil {
-		return fmt.Errorf("chmod workload result dir: %w", err)
-	}
-	return nil
+	return os.Chmod(dir, privateDirMode)
 }
 
-func prepareActiveWorkloadVisibility(workDir string, platformDir string) error {
+// takeBackPrivateDir gives a private folder of the workload to uid and gid
+// and closes it to everyone else. It does not look inside: the content is the
+// workload's, and nothing of it is retained.
+func takeBackPrivateDir(dir string, uid int, gid int) error {
+	if _, err := directoryOwner(dir); err != nil {
+		return err
+	}
+	if err := os.Lchown(dir, uid, gid); err != nil {
+		return err
+	}
+	return os.Chmod(dir, privateDirMode)
+}
+
+// directoryOwner is the user ID that the folder dir belongs to. A link to a
+// folder is an error.
+func directoryOwner(dir string) (int, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return 0, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() {
+		return 0, fmt.Errorf("%s is not a directory", dir)
+	}
+	return int(stat.Uid), nil
+}
+
+// prepareActiveWorkloadVisibility opens the run root to the workload, and
+// with trustFiles also the trust files that the environment names. Without
+// them the platform folder stays closed.
+func prepareActiveWorkloadVisibility(workDir string, platformDir string, trustFiles bool) error {
 	runRoot := filepath.Dir(workDir)
 	if err := os.Chmod(runRoot, activeRunTraversalDirMode); err != nil {
 		return fmt.Errorf("prepare workload traversal for run root: %w", err)
+	}
+	if !trustFiles {
+		return nil
 	}
 
 	workloadTrustPaths, err := workloadVisibleTrustPaths(platformDir)
@@ -340,7 +525,7 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 	if err != nil {
 		return err
 	}
-	platformDir := filepath.Join(filepath.Dir(cfg.workDir), "platform")
+	platformDir := platformDirectory(cfg)
 	if err := normalizePostWorkloadTree(platformDir, targetUID, targetGID); err != nil {
 		return fmt.Errorf("normalize platform runtime dir: %w", err)
 	}
@@ -349,6 +534,11 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 	}
 	if err := normalizePostWorkloadTree(cfg.resultDir, targetUID, targetGID); err != nil {
 		return fmt.Errorf("normalize workload result dir: %w", err)
+	}
+	for _, dir := range cfg.privateDirs {
+		if err := takeBackPrivateDir(dir, targetUID, targetGID); err != nil {
+			return fmt.Errorf("take back private workload dir: %w", err)
+		}
 	}
 	if err := restoreStableRunRoot(filepath.Dir(cfg.workDir), targetUID, targetGID); err != nil {
 		return fmt.Errorf("normalize runtime run dir: %w", err)
