@@ -46,6 +46,12 @@ var macHostRetirementNotes = []struct {
 		"- the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)",
 		"No host is qualified for that path now.",
 		"and the supported-local proof workspaces that `scripts/73_supported_local_proof.sh` writes live under `.out/es-proof-<id>/`;",
+		"- on the Apple Silicon Mac that was the supported local reference host until 2026-12-18 " +
+			"([host qualification](supported_linux_host_qualification.md) section 5), Lima `qemu` + Ubuntu 24.04 arm64 " +
+			"qualified under the real `nomad.service` path without override, while the investigated Ubuntu 24.04 " +
+			"VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles exposed no usable natural-compute " +
+			"inputs there; `dmidecode` and `cpufrequtils` only confirmed that gap and did not make those profiles " +
+			"supported",
 	}},
 	{".docs/system_overview/capability_probing.md", []string{
 		"ES makes no operational supported-local linux/arm64 claim since the owner retired the Mac VM as an ES host on 2026-12-18. These tests are not an automatic local source-preservation or integration pre-commit gate.",
@@ -67,7 +73,12 @@ var macHostRetirementNotes = []struct {
 // currentMacHostClaims are wordings that present the Mac VM, or a profile on
 // it, as a current ES host, a qualified profile or a claimed operating
 // environment. No Markdown file may use them, in any letter case, except the
-// two entries of the dated workstream decision record below.
+// two entries of the dated workstream decision record below. The search
+// matches the wording, not whether the sentence tells history or denies the
+// claim, so history and denials have to be worded differently: write that
+// Lima `qemu` + Ubuntu 24.04 arm64 on the Apple Silicon Mac was the supported
+// local reference profile until 2026-12-18, not that on the Mac VM it is the
+// known supported local reference profile now.
 var currentMacHostClaims = []string{
 	"current supported local reference",
 	"canonical host-side supported-local proof wrapper",

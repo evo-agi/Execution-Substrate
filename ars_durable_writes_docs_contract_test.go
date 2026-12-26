@@ -64,7 +64,7 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"Each record and each mark therefore also names the artifact digest of a registration whose index write was under way then (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it did not answer with success before its writes stopped; publish it again once the host rebooted`.",
 		"After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed or interrupted sync did not write is unknown.",
 		"The publisher, whom AGS answered `503`, publishes again; ARS answers that as registered when the registration that reached the disk has the same digests, and as a conflict (`409`) when it has others.",
-		"Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when that registration's own sync failed or was interrupted, only once ARS starts after a reboot of the host (the sync rule above).",
+		"Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when any sync failed or was interrupted while that registration was being written, only once ARS starts after a reboot of the host (the sync rule above).",
 		"Where ARS cannot read a boot ID in the kernel's form (a host without that file, such as macOS for an ARS that runs there directly), or a record names none, ARS cannot see a reboot: its log line then ends `reboot the host, then remove <files> and restart ARS`, and its writes stay stopped until the operator has removed the files it names, the run mark among them.",
 		"For each record ARS could not write, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`, and it keeps its writes stopped while it runs.",
 		"When it could write none of them, its run mark still stops an ARS restarted in the same boot, as long as that one finds no filled runtime record at the path of the lost one. Without the run mark, or with a record at that path that someone else filled with 4096 spaces, the restarted ARS writes again, and serves the index it finds, and only a reboot before that restart prevents it.",
@@ -116,7 +116,18 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"Until then an ARS from the current tree does not start on the box. Those three lines go in a drop-in of their own, such as `/etc/systemd/system/ars.service.d/20-runtime-directory.conf`, not in `10-account.conf`, because a later run of this step writes `10-account.conf` again with only `User`, `Group` and `UMask`. One upgrade step changes the binary, the `ars.json` field and that drop-in together: `scripts/remote_alpha_upgrade_service.sh` with `--service ars` (`.docs/system_overview/remote_supported_host_alpha.md`, section \"Remote Service Upgrade\").",
 	)
 	assertContainsAll(t, "remote_supported_host_alpha.md ARS step runtime directory", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
-		"- systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf` An ARS built from the current tree also needs `storage.runtime_dir`, which this step neither sets nor gives a directory for; the box's ARS upgrade adds it to `ars.json`, and the directory in its own drop-in, as `.docs/system_overview/configuration.md` describes at the end of its list of this step's inputs. That upgrade is `scripts/remote_alpha_upgrade_service.sh` with `--service ars` (section \"Remote Service Upgrade\"). `Current invariant`:",
+		"- systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf` "+
+			"ARS reads the shared paths above only until the host is hardened: "+
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's pre-hardening `ars.json` "+
+			"still names the shared TLS directory, copies them into `/etc/execution-substrate/ars-tls`, "+
+			"and rewrites `ars.json` to the dedicated paths. After that step, and on any later run, "+
+			"ARS reads only the dedicated paths under `/etc/execution-substrate/ars-tls`. "+
+			"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it. "+
+			"An ARS built from the current tree also needs `storage.runtime_dir`, which this step neither sets nor gives a directory for; "+
+			"the box's ARS upgrade adds it to `ars.json`, and the directory in its own drop-in, as "+
+			"`.docs/system_overview/configuration.md` describes at the end of its list of this step's inputs. "+
+			"That upgrade is `scripts/remote_alpha_upgrade_service.sh` with `--service ars` "+
+			"(section \"Remote Service Upgrade\"). `Current invariant`:",
 	)
 	assertContainsAll(t, standingHostRuntimePath+" ARS runtime directory", compactText(mustRead(t, standingHostRuntimePath)),
 		"so Docker refuses the check while an ARS container still exists (`02_start_ars.sh` first stops the container it replaces with `docker stop`, which gives a running ARS 10 s to end by itself, because an ARS killed in a sync leaves the next one with its writes stopped (`.docs/system_overview/contracts.md` section 6), and then removes it; `scripts/01_bringup.sh` does the same for a container whose launcher is gone).",
@@ -385,5 +396,18 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 		`if ! pid_is_running "${pid}"; then`,
 		`docker stop "${container_name}" >/dev/null 2>&1 || true`,
 		`docker rm -f "${container_name}" >/dev/null 2>&1 || true`,
+	)
+}
+
+// ARS knows a reboot by the host's boot ID, and does not support a container
+// that shows its own boot ID.
+func TestARSBootIDContainerSupportIsDocumented(t *testing.T) {
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	assertContainsAll(t, "configuration ARS boot ID", configuration,
+		"ARS knows a reboot by `/proc/sys/kernel/random/boot_id`.",
+		"systemd-nspawn, LXC and some other container systems show each container a boot ID of its own",
+		"so a restart of the container looks like a reboot.",
+		"ARS does not support such a container.",
+		"Docker shows the host's boot ID.",
 	)
 }

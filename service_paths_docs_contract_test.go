@@ -52,6 +52,7 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file. Whoever writes the config chooses the key.",
 	)
 	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## CGS"),
+		"the launcher `scripts/05_start_es.sh` refuses `execution.staging_root_dir`, `execution.results_root_dir` and `execution.spire_workload_api_socket_path` when they have white space around them or hold a colon, a control character, U+FFFD or a lone surrogate, which ES, Python and `docker run -v` could read as different paths",
 		"`key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach (\"Folders that runs reach\"), to an externally provisioned regular file",
 		"exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way;",
 		"failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair (\"Paths a service trusts\")",
@@ -189,4 +190,22 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 	if got := strings.Join(rows["ES"][1], " "); got != "state.dir" {
 		t.Errorf("the table's folders of ES are %q, want state.dir, which es/controlstate checks", got)
 	}
+}
+
+// The host path check follows a bind mount to its source, whose folders the
+// service's user must be able to enter, and the bring-up runbook names the
+// oldest kernel whose statx tells a path's mount ID, which the check compares
+// with /proc/self/mountinfo.
+func TestPathsAServiceTrustsBindMountSourcesAndLinux58AreDocumented(t *testing.T) {
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	assertContainsAll(t, "configuration bind mount source folders", configuration,
+		"A service on the host must be allowed to enter the folders above the source",
+		"of a bind mount that one of its paths goes through:",
+		"the service's user needs search permission on these folders, or the service refuses to start.",
+	)
+	runbook := compactText(mustRead(t, ".runbooks/system/Governed Execution ES System Bring-Up.md"))
+	assertContainsAll(t, "bring-up runbook oldest kernel", runbook,
+		"- Linux 5.8 or later as the host kernel (the oldest kernel whose `statx` tells a path's mount ID,",
+		"which the trusted-path check compares with `/proc/self/mountinfo`)",
+	)
 }

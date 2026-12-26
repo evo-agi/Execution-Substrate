@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"reflect"
 	"sort"
 	"strconv"
@@ -23,6 +24,17 @@ type versionFieldOccurrence struct {
 	key    versionFieldKey
 	line   int
 	reason string
+}
+
+type payloadSchemaFile struct {
+	path    string
+	dir     string
+	syntax  *ast.File
+	imports map[string]string
+}
+
+type payloadSchemaIndex struct {
+	packageTypes map[string]map[string]ast.Expr
 }
 
 // refusedVersionFieldNames lists JSON field names that name a format or its
@@ -73,16 +85,16 @@ func TestNoNewVersionFieldsOutsideSchemaObject(t *testing.T) {
 
 // checkPayloadSchemaFields parses every non-test Go file in files, finds every
 // struct field whose JSON name names a format or its version outside a schema
-// object (including a string "schema" field), refuses any occurrence not
-// covered by allowed, and refuses any entry in allowed that is no longer
-// present.
+// object or whose JSON name is "schema" but whose type is not a struct with
+// JSON fields "name" and "version", refuses any occurrence not covered by
+// allowed, and refuses any entry in allowed that is no longer present.
 func checkPayloadSchemaFields(files []string, read func(string) ([]byte, error), allowed []versionFieldKey) error {
 	sortedFiles := append([]string(nil), files...)
 	sort.Strings(sortedFiles)
 
 	fset := token.NewFileSet()
-	checked := 0
-	var occurrences []versionFieldOccurrence
+	var parsedFiles []payloadSchemaFile
+	dirPackages := make(map[string]string)
 	for _, file := range sortedFiles {
 		if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			continue
@@ -95,19 +107,34 @@ func checkPayloadSchemaFields(files []string, read func(string) ([]byte, error),
 		if err != nil {
 			return fmt.Errorf("parse %s for the payload schema field check: %v", file, err)
 		}
-		checked++
+		dir := path.Dir(file)
+		parsedFiles = append(parsedFiles, payloadSchemaFile{
+			path:   file,
+			dir:    dir,
+			syntax: syntax,
+		})
+		dirPackages[dir] = syntax.Name.Name
+	}
+	if len(parsedFiles) == 0 {
+		return fmt.Errorf("the repository file list holds no non-test Go file: the payload schema field check would pass without looking at anything")
+	}
+
+	index := payloadSchemaIndexForFiles(parsedFiles, dirPackages)
+
+	var occurrences []versionFieldOccurrence
+	for i := range parsedFiles {
+		parsed := &parsedFiles[i]
 		walker := &versionFieldWalker{
-			fset: fset,
-			file: file,
+			fset:     fset,
+			file:     parsed.path,
+			index:    index,
+			fileInfo: parsed,
 		}
-		walker.walkChildren(syntax)
+		walker.walkChildren(parsed.syntax)
 		if walker.err != nil {
 			return walker.err
 		}
 		occurrences = append(occurrences, walker.findings...)
-	}
-	if checked == 0 {
-		return fmt.Errorf("the repository file list holds no non-test Go file: the payload schema field check would pass without looking at anything")
 	}
 
 	allowedCounts := make(map[versionFieldKey]int, len(allowed))
@@ -164,14 +191,64 @@ func checkPayloadSchemaFields(files []string, read func(string) ([]byte, error),
 	return nil
 }
 
+func payloadSchemaIndexForFiles(parsedFiles []payloadSchemaFile, dirPackages map[string]string) *payloadSchemaIndex {
+	index := &payloadSchemaIndex{
+		packageTypes: make(map[string]map[string]ast.Expr),
+	}
+	for dir := range dirPackages {
+		index.packageTypes[dir] = make(map[string]ast.Expr)
+	}
+	for i := range parsedFiles {
+		parsed := &parsedFiles[i]
+		types := index.packageTypes[parsed.dir]
+		for _, decl := range parsed.syntax.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				typeSpec, ok := spec.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				types[typeSpec.Name.Name] = typeSpec.Type
+			}
+		}
+	}
+	for i := range parsedFiles {
+		parsed := &parsedFiles[i]
+		parsed.imports = make(map[string]string)
+		for _, spec := range parsed.syntax.Imports {
+			importPath, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				continue
+			}
+			dir := payloadSchemaImportDir(importPath)
+			qualifier := dirPackages[dir]
+			if spec.Name != nil {
+				qualifier = spec.Name.Name
+			}
+			parsed.imports[qualifier] = dir
+		}
+	}
+	return index
+}
+
+func payloadSchemaImportDir(importPath string) string {
+	return path.Clean(strings.TrimPrefix(importPath, "execution-substrate/"))
+}
+
 type versionFieldWalker struct {
-	fset      *token.FileSet
-	file      string
-	typeStack []string
-	funcName  string
-	varName   string
-	findings  []versionFieldOccurrence
-	err       error
+	fset       *token.FileSet
+	file       string
+	index      *payloadSchemaIndex
+	fileInfo   *payloadSchemaFile
+	localTypes map[string]ast.Expr
+	typeStack  []string
+	funcName   string
+	varName    string
+	findings   []versionFieldOccurrence
+	err        error
 }
 
 func (w *versionFieldWalker) currentOwner() string {
@@ -209,8 +286,11 @@ func (w *versionFieldWalker) walk(n ast.Node) {
 	switch node := n.(type) {
 	case *ast.FuncDecl:
 		prev := w.funcName
+		prevLocal := w.localTypes
 		w.funcName = funcDeclName(node)
+		w.localTypes = collectLocalTypes(node.Body)
 		w.walkChildren(node)
+		w.localTypes = prevLocal
 		w.funcName = prev
 	case *ast.TypeSpec:
 		w.typeStack = append(w.typeStack, node.Name.Name)
@@ -257,7 +337,7 @@ func (w *versionFieldWalker) checkStruct(st *ast.StructType) {
 		if !hasTag || ignored || tagName == "" {
 			continue
 		}
-		reason := refusedVersionFieldReason(tagName, field.Type, schemaObj)
+		reason := w.refusedVersionFieldReason(tagName, field.Type, schemaObj)
 		if reason == "" {
 			continue
 		}
@@ -280,17 +360,84 @@ func (w *versionFieldWalker) checkStruct(st *ast.StructType) {
 	}
 }
 
-func refusedVersionFieldReason(tagName string, fieldType ast.Expr, inSchemaObject bool) string {
+func (w *versionFieldWalker) refusedVersionFieldReason(tagName string, fieldType ast.Expr, inSchemaObject bool) string {
 	if refusedVersionFieldNames[tagName] {
 		return "is not allowed"
 	}
 	if tagName == "version" && !inSchemaObject {
 		return "is not allowed outside a schema object"
 	}
-	if tagName == "schema" && isStringType(fieldType) {
-		return "has type string"
+	if tagName == "schema" && !w.isSchemaObjectType(fieldType) {
+		return "is not a struct whose JSON fields are \"name\" and \"version\""
 	}
 	return ""
+}
+
+func collectLocalTypes(body ast.Node) map[string]ast.Expr {
+	types := make(map[string]ast.Expr)
+	ast.Inspect(body, func(n ast.Node) bool {
+		typeSpec, ok := n.(*ast.TypeSpec)
+		if !ok {
+			return true
+		}
+		types[typeSpec.Name.Name] = typeSpec.Type
+		return true
+	})
+	return types
+}
+
+func (w *versionFieldWalker) isSchemaObjectType(expr ast.Expr) bool {
+	return w.isSchemaObjectExpr(expr, make(map[ast.Expr]bool))
+}
+
+func (w *versionFieldWalker) isSchemaObjectExpr(expr ast.Expr, seen map[ast.Expr]bool) bool {
+	for {
+		switch t := expr.(type) {
+		case *ast.ParenExpr:
+			expr = t.X
+		case *ast.StarExpr:
+			expr = t.X
+		default:
+			goto resolved
+		}
+	}
+resolved:
+	switch t := expr.(type) {
+	case *ast.StructType:
+		return isSchemaObject(t)
+	case *ast.Ident:
+		if rhs, ok := w.localTypes[t.Name]; ok {
+			return w.followSchemaType(rhs, seen)
+		}
+		if rhs, ok := w.index.packageTypes[w.fileInfo.dir][t.Name]; ok {
+			return w.followSchemaType(rhs, seen)
+		}
+		return false
+	case *ast.SelectorExpr:
+		ident, ok := t.X.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		pkgKey, ok := w.fileInfo.imports[ident.Name]
+		if !ok {
+			return false
+		}
+		rhs, ok := w.index.packageTypes[pkgKey][t.Sel.Name]
+		if !ok {
+			return false
+		}
+		return w.followSchemaType(rhs, seen)
+	default:
+		return false
+	}
+}
+
+func (w *versionFieldWalker) followSchemaType(rhs ast.Expr, seen map[ast.Expr]bool) bool {
+	if seen[rhs] {
+		return false
+	}
+	seen[rhs] = true
+	return w.isSchemaObjectExpr(rhs, seen)
 }
 
 func isSchemaObject(st *ast.StructType) bool {
@@ -343,21 +490,6 @@ func parseJSONTag(tagLit *ast.BasicLit) (name string, hasTag bool, ignored bool,
 	}
 	name, _, _ = strings.Cut(raw, ",")
 	return name, true, false, nil
-}
-
-func isStringType(expr ast.Expr) bool {
-	for {
-		switch t := expr.(type) {
-		case *ast.ParenExpr:
-			expr = t.X
-		case *ast.StarExpr:
-			expr = t.X
-		case *ast.Ident:
-			return t.Name == "string"
-		default:
-			return false
-		}
-	}
 }
 
 func funcDeclName(fn *ast.FuncDecl) string {
@@ -500,6 +632,12 @@ func TestCheckPayloadSchemaFields(t *testing.T) {
 			want:    "payload schema field check failed:\na/p.go:8: struct field JSON name \"version\" in NotSchema is not allowed outside a schema object: " + advice,
 		},
 		{
+			name:    "refuses embedded struct field with refused tag",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\ntype Embedded struct{}\n\ntype Payload struct {\n\tEmbedded `json:\"contract\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:6: struct field JSON name \"contract\" in Payload is not allowed: " + advice,
+		},
+		{
 			name:    "refuses nested anonymous struct inside a named struct",
 			files:   []string{"a/p.go"},
 			sources: map[string]string{"a/p.go": "package a\n\ntype Outer struct {\n\tInner struct {\n\t\tSchemaVersion string `json:\"schema_version\"`\n\t} `json:\"inner\"`\n}\n"},
@@ -509,13 +647,55 @@ func TestCheckPayloadSchemaFields(t *testing.T) {
 			name:    "refuses schema field of type string",
 			files:   []string{"a/p.go"},
 			sources: map[string]string{"a/p.go": "package a\n\ntype Payload struct {\n\tSchema string `json:\"schema\"`\n}\n"},
-			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload has type string: " + advice,
+			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
 		},
 		{
 			name:    "refuses schema field of type pointer to string",
 			files:   []string{"a/p.go"},
 			sources: map[string]string{"a/p.go": "package a\n\ntype Payload struct {\n\tSchema *string `json:\"schema,omitempty\"`\n}\n"},
-			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload has type string: " + advice,
+			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field of named string type",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\ntype FormatName string\n\ntype Payload struct {\n\tSchema FormatName `json:\"schema\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:6: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field of type byte slice",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\ntype Payload struct {\n\tSchema []byte `json:\"schema\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field of type any",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\ntype Payload struct {\n\tSchema any `json:\"schema\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field whose struct is missing version",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\ntype Payload struct {\n\tSchema struct {\n\t\tName string `json:\"name\"`\n\t} `json:\"schema\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:4: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field whose named type is cyclic",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\ntype First Second\ntype Second First\n\ntype Payload struct {\n\tSchema First `json:\"schema\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:7: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field whose type comes from outside the repository",
+			files:   []string{"a/p.go"},
+			sources: map[string]string{"a/p.go": "package a\n\nimport \"fmt\"\n\ntype Payload struct {\n\tSchema fmt.Stringer `json:\"schema\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:6: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
+		},
+		{
+			name:    "refuses schema field whose imported type is missing",
+			files:   []string{"a/p.go", "b/schema.go"},
+			sources: map[string]string{"a/p.go": "package a\n\nimport \"execution-substrate/b\"\n\ntype Payload struct {\n\tSchema b.Missing `json:\"schema\"`\n}\n", "b/schema.go": "package b\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n}\n"},
+			want:    "payload schema field check failed:\na/p.go:6: struct field JSON name \"schema\" in Payload is not a struct whose JSON fields are \"name\" and \"version\": " + advice,
 		},
 		{
 			name:    "refuses tag with option such as omitempty",
@@ -553,6 +733,58 @@ func TestCheckPayloadSchemaFields(t *testing.T) {
 			sources: map[string]string{
 				"a/p.go":      "package a\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n\tIgnored string `json:\"-\"`\n\tlocal   int\n}\n\ntype Payload struct {\n\tSchema        Schema `json:\"schema\"`\n\tPolicyVersion string `json:\"policy_version\"`\n\tInline        struct {\n\t\tVersion string `json:\"version\"`\n\t\tName    string `json:\"name\"`\n\t} `json:\"inline\"`\n}\n",
 				"a/p_test.go": "package a\n\ntype TestOnly struct {\n\tSchemaVersion string `json:\"schema_version\"`\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field holding anonymous struct with name and version",
+			files: []string{"a/p.go"},
+			sources: map[string]string{
+				"a/p.go": "package a\n\ntype Payload struct {\n\tSchema struct {\n\t\tName    string `json:\"name\"`\n\t\tVersion string `json:\"version\"`\n\t} `json:\"schema\"`\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field of pointer to named schema object",
+			files: []string{"a/p.go"},
+			sources: map[string]string{
+				"a/p.go": "package a\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n}\n\ntype Payload struct {\n\tSchema *Schema `json:\"schema\"`\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field of parenthesized pointer to named schema object",
+			files: []string{"a/p.go"},
+			sources: map[string]string{
+				"a/p.go": "package a\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n}\n\ntype Payload struct {\n\tSchema (*Schema) `json:\"schema\"`\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field whose named schema object is in another file",
+			files: []string{"a/p.go", "a/schema.go"},
+			sources: map[string]string{
+				"a/p.go":      "package a\n\ntype Payload struct {\n\tSchema Schema `json:\"schema\"`\n}\n",
+				"a/schema.go": "package a\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field whose named schema object is declared in the function",
+			files: []string{"a/p.go"},
+			sources: map[string]string{
+				"a/p.go": "package a\n\nfunc encode() any {\n\ttype schema struct {\n\t\tName    string `json:\"name\"`\n\t\tVersion string `json:\"version\"`\n\t}\n\treturn struct {\n\t\tSchema schema `json:\"schema\"`\n\t}{}\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field whose named schema object is in an imported package",
+			files: []string{"a/p.go", "b/schema.go"},
+			sources: map[string]string{
+				"a/p.go":      "package a\n\nimport \"execution-substrate/b\"\n\ntype Payload struct {\n\tSchema b.Schema `json:\"schema\"`\n}\n",
+				"b/schema.go": "package b\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n}\n",
+			},
+		},
+		{
+			name:  "accepts schema field whose named schema object is imported under an alias",
+			files: []string{"a/p.go", "b/schema.go"},
+			sources: map[string]string{
+				"a/p.go":      "package a\n\nimport s \"execution-substrate/b\"\n\ntype Payload struct {\n\tSchema s.Schema `json:\"schema\"`\n}\n",
+				"b/schema.go": "package b\n\ntype Schema struct {\n\tName    string `json:\"name\"`\n\tVersion string `json:\"version\"`\n}\n",
 			},
 		},
 		{

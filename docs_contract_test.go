@@ -8114,6 +8114,57 @@ func TestRetainedResultBundleClarificationIsDocumented(t *testing.T) {
 	)
 }
 
+// TestReadingRetainedResultAsUntrustedDataIsDocumented pins the untrusted-result
+// rule and its two commands beside the retained-result contract text around
+// them.
+func TestReadingRetainedResultAsUntrustedDataIsDocumented(t *testing.T) {
+	contractsPath := ".docs/execution_lifecycle/contracts.md"
+	runbookPath := ".docs/supported_local_cp_consumer_runbook.md"
+	contractsRaw := mustRead(t, contractsPath)
+	runbookRaw := mustRead(t, runbookPath)
+
+	before := compactDocSection(t, contractsRaw, "### Runtime output convention", "### Reading a result safely")
+	assertContainsAll(t, contractsPath+" retained result neighbours", before,
+		"ES packages retained result content opaquely and does not parse Control Plane semantics, checkpoint decisions,",
+		"review outcomes, or finalization metadata from those files.",
+		"Host staging paths, Nomad allocation IDs, and Docker bind-mount sources are not part of the client-facing result contract.",
+	)
+	reading := compactDocSection(t, contractsRaw, "### Reading a result safely", "### Lookup and retention contract")
+	assertDocTextIs(t, contractsPath+" reading a result safely", "TestReadingRetainedResultAsUntrustedDataIsDocumented", reading, []string{
+		"### Reading a result safely",
+		"Treat a result as data from somebody else. Git reads the settings of the repository it is started in, some of which name programs it starts, such as",
+		"`core.fsmonitor` and `diff.external`, so a person, script or editor running `git status` or `git diff` there can run a program",
+		"the workload chose outside the sandbox;",
+		"the same holds for an editor or build tool started in the folder. To take commits out, clone with",
+		"`git clone --no-local --no-checkout /path/to/result /path/to/clean` and work in the clone.",
+		"Git tries to ignore the hooks and dangerous settings of a repository it clones from, and `--no-local` makes it do so for a folder of your own too.",
+		"Unpack the bundle as yourself; don't add the folder to `safe.directory`.",
+		"The files in the clone are still the workload's: don't build them or open them in an editor that runs project tasks outside a sandbox.",
+		"To read files without Git, run",
+		"`tar -xOzf /path/to/result.tar.gz path/to/file`. Any review step built later must follow this rule, with a test that uses a result with such a setting.",
+	})
+	assertContainsAll(t, contractsPath+" reading a result safely", reading,
+		"Git tries to ignore the hooks and dangerous settings of a repository it clones from, and `--no-local` makes it do so for a folder of your own too.",
+		"Unpack the bundle as yourself; don't add the folder to `safe.directory`.",
+		"The files in the clone are still the workload's: don't build them or open them in an editor that runs project tasks outside a sandbox.",
+	)
+	assertContainsNone(t, contractsPath+" reading a result safely", reading,
+		"`git-upload-pack` does not honor the result's hooks or dangerous settings",
+		"`--no-local` is needed for another user's folder",
+	)
+
+	after := compactDocSection(t, runbookRaw, "If `/execution/run/result` contains result files for a terminal run", "## 9. Blocker routing")
+	assertDocTextIs(t, runbookPath+" retained result reading paragraph", "TestReadingRetainedResultAsUntrustedDataIsDocumented", after, []string{
+		"If `/execution/run/result` contains result files for a terminal run and ES still returns `result_not_found`,",
+		"that is an ES-side retention issue to investigate. If the result directory was never written, route first to the workload or CP runner.",
+		"Treat a retained result as data from somebody else: a Git repository in it can make a person,",
+		"script or editor running `git status` or `git diff`, or an editor or build tool started in the",
+		"folder, run a program the workload chose outside the sandbox. Fetch commits into a clean clone or",
+		"read files without Git, as",
+		"[Reading a result safely](execution_lifecycle/contracts.md#reading-a-result-safely) describes.",
+	})
+}
+
 func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	mvpRaw := mustRead(t, ".docs/mvp.md")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
@@ -12737,9 +12788,6 @@ func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ars`",
 		"`/etc/execution-substrate/ars.json`",
-		"`/etc/execution-substrate/tls/ars-server-cert.pem`",
-		"`/etc/execution-substrate/tls/ars-server-key.pem`",
-		"`/etc/execution-substrate/tls/runtime-ca.pem`",
 		"`/etc/execution-substrate/ars-tls`",
 		"`/etc/execution-substrate/ars-tls/ars-server-cert.pem`",
 		"`/etc/execution-substrate/ars-tls/ars-server-key.pem`",
@@ -12766,6 +12814,51 @@ func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing
 			t.Fatalf("remote ARS hardening docs missing %q", required)
 		}
 	}
+
+	documents := []struct {
+		path string
+		text string
+	}{
+		{".docs/system_overview/remote_supported_host_alpha.md", remote},
+		{".docs/system_overview/configuration.md", configuration},
+	}
+	requiredInEach := []string{
+		"source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem` - " +
+			"source client CA / runtime root CA at the time of the hardening " +
+			"`/etc/execution-substrate/tls/runtime-ca.pem`",
+		"ARS reads the shared paths above only until the host is hardened: " +
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+			"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths.",
+		"After that step, and on any later run, ARS reads only the dedicated paths under `/etc/execution-substrate/ars-tls`.",
+		"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it.",
+		"keeps ARS config, the pre-hardening source TLS material, and ARS writable state root-owned",
+	}
+	forbidden := []string{
+		"current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`",
+		"current source server key `/etc/execution-substrate/tls/ars-server-key.pem`",
+		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
+		"current source TLS material",
+		"The shared TLS paths above are read only while a host is hardened: " +
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+			"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths.",
+	}
+	for _, document := range documents {
+		assertContainsAll(t, document.path, document.text, requiredInEach...)
+		assertContainsNone(t, document.path, document.text, forbidden...)
+	}
+	arsSharedTLS := "ARS reads the shared paths above only until the host is hardened: " +
+		"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+		"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+		"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths. " +
+		"After that step, and on any later run, ARS reads only the dedicated paths under " +
+		"`/etc/execution-substrate/ars-tls`. AGS keeps reading " +
+		"`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it."
+	assertContainsAll(t, ".docs/system_overview/configuration.md ARS shared TLS", configuration, arsSharedTLS)
+	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md ARS shared TLS", remote, arsSharedTLS)
 }
 
 func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing.T) {
@@ -12835,9 +12928,6 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/egs`",
 		"`/etc/execution-substrate/egs.json`",
-		"`/etc/execution-substrate/tls/egs-server-cert.pem`",
-		"`/etc/execution-substrate/tls/egs-server-key.pem`",
-		"`/etc/execution-substrate/tls/runtime-ca.pem`",
 		"`/etc/execution-substrate/egs-tls`",
 		"`/etc/execution-substrate/egs-tls/egs-server-cert.pem`",
 		"`/etc/execution-substrate/egs-tls/egs-server-key.pem`",
@@ -12867,6 +12957,51 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 			t.Fatalf("remote EGS hardening docs missing %q", required)
 		}
 	}
+
+	documents := []struct {
+		path string
+		text string
+	}{
+		{".docs/system_overview/remote_supported_host_alpha.md", remote},
+		{".docs/system_overview/configuration.md", configuration},
+	}
+	requiredInEach := []string{
+		"source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem` - " +
+			"source client CA / runtime root CA at the time of the hardening " +
+			"`/etc/execution-substrate/tls/runtime-ca.pem`",
+		"EGS reads the shared paths above only until the host is hardened: " +
+			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
+		"After that step, and on any later run, EGS reads only the dedicated paths under `/etc/execution-substrate/egs-tls`.",
+		"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it.",
+		"keeps EGS config, the pre-hardening source TLS material, and the inline signer material in that config root-owned",
+	}
+	forbidden := []string{
+		"current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`",
+		"current source server key `/etc/execution-substrate/tls/egs-server-key.pem`",
+		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
+		"current source TLS material",
+		"The shared TLS paths above are read only while a host is hardened: " +
+			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
+	}
+	for _, document := range documents {
+		assertContainsAll(t, document.path, document.text, requiredInEach...)
+		assertContainsNone(t, document.path, document.text, forbidden...)
+	}
+	egsSharedTLS := "EGS reads the shared paths above only until the host is hardened: " +
+		"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+		"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+		"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths. " +
+		"After that step, and on any later run, EGS reads only the dedicated paths under " +
+		"`/etc/execution-substrate/egs-tls`. AGS keeps reading " +
+		"`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it."
+	assertContainsAll(t, ".docs/system_overview/configuration.md EGS shared TLS", configuration, egsSharedTLS)
+	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md EGS shared TLS", remote, egsSharedTLS)
 }
 
 func TestRemoteSupportedHostAlphaESConfigTLSPrepSliceIsDocumented(t *testing.T) {
@@ -13134,11 +13269,11 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"The default staged-wrapper path must perform a noninteractive `sudo -n` preflight and fail cleanly with structured `sudo_unavailable` evidence",
 		"An explicit `--interactive-sudo` mode may be used only from a visible terminal when a bounded password handoff is authorized.",
 		"`install: cannot stat`",
-		"preserving the accepted live `es.service` identity for the current host slice",
-		"current post-migration binary refreshes must instead preserve the accepted long-lived `User=es`, `Group=es`, `UMask=0027` posture",
-		"current post-migration binary refreshes must block any root-like service identity",
+		"preserving the accepted live `es.service` identity on the host",
+		"current binary deployments must instead preserve the accepted long-lived `User=es`, `Group=es`, `UMask=0027` posture",
+		"current binary deployments must block any root-like service identity",
 		"`plan.service_identity_matches_current_supported_posture=true`",
-		"Historical earlier-slice artifacts may preserve the then live `root(default)` service identity",
+		"Historical artifacts from earlier deployments may preserve the then live `root(default)` service identity",
 		"restart `es.service` at most once",
 		"validate `/health` plus `GET /v1/executions:contract` afterward",
 	} {
@@ -13146,6 +13281,18 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 			t.Fatalf("remote ES binary deployment docs missing %q", required)
 		}
 	}
+	assertContainsAll(t, "configuration.md ES binary deployment limits", configuration,
+		"this tool replaces only the live ES binary and its runtime helper",
+		"it does not change writable-state or service-user posture",
+		"must preserve the accepted live `es.service` identity on the host and must not change `User=`, `Group=`, or `UMask=`",
+		"Current reruns must instead preserve the accepted `User=es`, `Group=es`, `UMask=0027` posture and must not treat that accepted service identity as drift",
+		"current apply evidence must preserve `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift",
+	)
+	assertContainsAll(t, "remote_supported_host_alpha.md ES binary deployment limits", remote,
+		"replaces the ES binary and its runtime helper on the host with ones built from this repository",
+		"current binary deployments must instead preserve the accepted long-lived "+
+			"`User=es`, `Group=es`, `UMask=0027` posture and must not treat that accepted service identity as drift",
+	)
 
 	// What the staging record says of a run, the health wait after the
 	// restart, the summary root writes for the staged wrapper, and the
@@ -16211,6 +16358,40 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 	}
 }
 
+// The configuration page records what Nomad's Docker driver still lets a
+// holder of ES's token do, that Nomad accepts the job and fails the task when
+// it starts, which versions refuse the host namespace modes, the other task
+// options it allows, and that ES builds its own jobs so no caller can set them.
+func TestNomadDockerDriverLimitsAreDocumented(t *testing.T) {
+	configuration := mustRead(t, ".docs/system_overview/configuration.md")
+	limits := compactDocSection(t, configuration, "Known limits of this lock:", "### Docker requirements")
+	assertContainsAll(t, "Nomad Docker driver limits", limits,
+		"The supported Nomad refuses privileged containers, capabilities beyond the seven above, "+
+			"drivers other than Docker and, from Nomad 2.0.4 on, the four modes in the last point below.",
+		"these options, among others, still run for any holder of ES's token (audit INF-02):",
+		"Nomad accepts the job: if it refuses a container option, the task fails when it starts",
+		"a job for a driver the node does not offer is placed on no node",
+		"`network_mode = \"container:<name>\"` (the container joins the network of another container)",
+		"`devices` (host device nodes mapped into the container)",
+		"`cgroupns` (the container's cgroup namespace)",
+		"`logging` (the container's logging driver and its options)",
+		"an image from any registry (`image`)",
+		"on Nomad versions before 2.0.4, `pid_mode = \"host\"`, `ipc_mode = \"host\"`",
+		"(the container joins the host IPC namespace), `userns_mode = \"host\"` and `uts_mode = \"host\"` (the container shares the host's name).",
+		"Nomad 2.0.4 is the first version that refuses these four:",
+		"it accepts the job, and the task fails when it starts.",
+		"No caller can set any of these fields: ES makes the job itself in `buildNomadJobSpec` (`es/admission/submit.go`)",
+		"the ES API takes no Docker task configuration, image, task user or host mount source from a request.",
+		"Nomad's Docker plugin has no setting that refuses the options that still run.",
+	)
+	assertContainsNone(t, "stale Nomad Docker driver limits", limits,
+		"on Nomad 2.0.0 only",
+		"Nomad 2.1.1 refuses all three",
+		"The supported Nomad refuses only privileged containers, capabilities beyond the seven above, and drivers other than Docker",
+		"Nomad 2.0.4 is the first version that refuses these three:",
+	)
+}
+
 // Live trust (backlog SEC-1): ES asks EGS for the trust model at each
 // admission, so the documents that described a trust model loaded once at
 // startup say so, and none says the old rule.
@@ -16354,6 +16535,9 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Step 7's command reads the v2 route, as ES does since SEC-1.
 		"Step 7's command asks EGS for the list on the v2 trust route, with a fresh nonce, as ES has done since SEC-1, which removed ES's reader of the v1 route; an EGS without that route answers 404, and the command says to upgrade EGS.",
 		"for each of 28 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file that cannot be read, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, an answer that ends before its `Content-Length`, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
+	assertContainsAll(t, "revocation runbook never-started unit", runbook,
+		"A unit that was never started (inactive with start time 0) is `not in effect`, not an error.",
+	)
 	assertContainsNone(t, "revocation runbook live trust steps", runbook,
 		"for each of 21 inputs it cannot read",
 		"for each of 26 inputs it cannot read",
@@ -16687,6 +16871,65 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 	} {
 		if got := workflowLineSources(test.line); got != test.sources {
 			t.Errorf("workflowLineSources(%q) = %v, want %v (%s)", test.line, got, test.sources, test.why)
+		}
+	}
+}
+
+// callerSPIFFEWorkloadIdentity matches the wording that called a caller a
+// "SPIFFE workload identity": ES checks the SPIFFE ID of a caller, which is
+// not the identity of a workload. White space, including a line break, may
+// stand between the words.
+var callerSPIFFEWorkloadIdentity = regexp.MustCompile(`(?i)SPIFFE\s+workload\s+identity`)
+
+// TestDocsDoNotCallACallerASPIFFEWorkloadIdentity searches every file under
+// .docs for the old wording, also when a line break stands between its words.
+func TestDocsDoNotCallACallerASPIFFEWorkloadIdentity(t *testing.T) {
+	for _, text := range []string{
+		"the caller has a SPIFFE workload identity",
+		"the caller has a Spiffe\nworkload identity",
+		"the caller has a SPIFFE\nworkload identity",
+		"the caller has a SPIFFE workload\nidentity",
+		"the caller has a SPIFFE\n\n  workload\n  identity",
+	} {
+		if !callerSPIFFEWorkloadIdentity.MatchString(text) {
+			t.Errorf("the search misses %q", text)
+		}
+	}
+	for _, text := range []string{
+		"the caller has a SPIFFE ID",
+		"the workload has a workload identity",
+		"the SPIFFE workload identities are listed",
+	} {
+		if callerSPIFFEWorkloadIdentity.MatchString(text) {
+			t.Errorf("the search refuses %q", text)
+		}
+	}
+
+	var searched []string
+	err := filepath.WalkDir(".docs", func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		path = filepath.ToSlash(path)
+		searched = append(searched, path)
+		if match := callerSPIFFEWorkloadIdentity.FindString(mustRead(t, path)); match != "" {
+			t.Errorf("%s calls a caller a SPIFFE workload identity: %q", path, match)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk .docs: %v", err)
+	}
+	for _, want := range []string{
+		".docs/execution_lifecycle/reliable_submit_operational_handoff.md",
+		".docs/system_overview/boundaries.md",
+		".docs/system_overview/contracts.md",
+	} {
+		if !slices.Contains(searched, want) {
+			t.Errorf("the search did not read %s (it read %d files)", want, len(searched))
 		}
 	}
 }

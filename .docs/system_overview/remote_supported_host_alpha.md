@@ -5881,7 +5881,7 @@ is:
 - `sudo scripts/remote_alpha_harden_ars_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-ARS config, the current source TLS material, and ARS writable state root-owned
+ARS config, the pre-hardening source TLS material, and ARS writable state root-owned
 before the slice is applied, and `ds` must still not rely on passwordless sudo
 for this path. It rewrites `ars.json`, so it holds the user identity helper's
 lock for its whole run and refuses, changing nothing, while another tool holds
@@ -5993,9 +5993,9 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - config path `/etc/execution-substrate/ars.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - ARS bind `https://127.0.0.1:8442`
-- current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/ars-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated ARS-readable TLS dir `/etc/execution-substrate/ars-tls`
 - ARS-readable server cert `/etc/execution-substrate/ars-tls/ars-server-cert.pem`
 - ARS-readable server key `/etc/execution-substrate/ars-tls/ars-server-key.pem`
@@ -6005,6 +6005,15 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - systemd unit path `/etc/systemd/system/ars.service`
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
+
+ARS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
+pre-hardening `ars.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
+paths. After that step, and on any later run, ARS reads only the dedicated
+paths under `/etc/execution-substrate/ars-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
@@ -6050,9 +6059,9 @@ The repo-owned host-local hardening command for that EGS de-root step is:
 - `sudo scripts/remote_alpha_harden_egs_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-EGS config, the current source TLS material, and the inline signer material in
-that config root-owned before the slice is applied, and `ds` must still not
-rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
+EGS config, the pre-hardening source TLS material, and the inline signer
+material in that config root-owned before the slice is applied, and `ds` must
+still not rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
 the user identity helper's lock for its whole run and refuses, changing
 nothing, while another tool holds it.
 
@@ -6203,9 +6212,9 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - config path `/etc/execution-substrate/egs.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - EGS bind `https://127.0.0.1:8443`
-- current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/egs-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated EGS-readable TLS dir `/etc/execution-substrate/egs-tls`
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
@@ -6217,6 +6226,15 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - systemd unit path `/etc/systemd/system/egs.service`
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
+
+EGS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
+pre-hardening `egs.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
+paths. After that step, and on any later run, EGS reads only the dedicated
+paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 ## Remote ES Config/TLS Ownership Prep Slice
 
@@ -6554,9 +6572,10 @@ service-user migration, and they do not claim full ES/runtime de-root.
 
 ## Remote ES Binary Deployment Surface
 
-Remote Supported-Host Alpha may now carry one bounded repo-side operator
-surface for resolving live ES/runtime-helper binary parity against the current
-repo snapshot before any writable-state or service-user mutation is attempted.
+Remote Supported-Host Alpha may now carry one repo-side operator surface that
+replaces the ES binary and its runtime helper on the host with ones built from
+this repository before any writable-state or service-user mutation is
+attempted.
 
 This surface is intentionally limited to:
 
@@ -6565,8 +6584,8 @@ This surface is intentionally limited to:
 - default non-mutating `--check-only` plus explicit `--apply` for any later
   live operator use
 - preserving the accepted ES config/TLS ownership prep bridge
-- preserving the accepted live `es.service` identity for the current host
-  slice without changing `User=`, `Group=`, or `UMask=`
+- preserving the accepted live `es.service` identity on the host without
+  changing `User=`, `Group=`, or `UMask=`
 - preserving ES public contracts, lifecycle semantics, retained-result
   semantics, `authority_handoff`, staging/results ownership, and all current
   bounded runtime compatibility edges
@@ -6574,16 +6593,16 @@ This surface is intentionally limited to:
 
 Historical note:
 
-- the earlier live-host-evidenced binary-parity apply happened before the
-  later bounded service-user migration, so those earlier apply summaries
-  honestly record `root(default)`
-- current post-migration binary refreshes must instead preserve the accepted
-  long-lived `User=es`, `Group=es`, `UMask=0027` posture and must not treat
-  that accepted service identity as drift
-- current post-migration binary refreshes must block any root-like service
-  identity instead of silently preserving it; if operators ever need to return
-  to a root-era service posture, that is a separate rollback/service-user
-  surface rather than a binary-deployment helper mode
+- the earlier live-host-evidenced binary deployment apply happened before the
+  later service-user migration, so those earlier apply summaries honestly
+  record `root(default)`
+- current binary deployments must instead preserve the accepted long-lived
+  `User=es`, `Group=es`, `UMask=0027` posture and must not treat that
+  accepted service identity as drift
+- current binary deployments must block any root-like service identity
+  instead of silently preserving it; if operators ever need to return to a
+  root-era service posture, that is a separate rollback/service-user surface
+  rather than a binary-deployment helper mode
 
 The preferred public repo-side/operator surface is:
 
@@ -7031,11 +7050,11 @@ artifacts:
 - `es-binary-deployment-apply-summary.json` when `--apply` is used
 
 Those local artifacts are deployment evidence and provenance only. They are
-not governed proof. Historical earlier-slice artifacts may preserve the then
-live `root(default)` service identity, while current post-migration artifacts
-must preserve the accepted `User=es`, `Group=es`, `UMask=0027` service
-identity instead of treating it as drift. Those artifacts still do not by
-themselves authorize writable-state or service-user mutation.
+not governed proof. Historical artifacts from earlier deployments may preserve
+the then live `root(default)` service identity, while current deployment
+artifacts must preserve the accepted `User=es`, `Group=es`, `UMask=0027`
+service identity instead of treating it as drift. Those artifacts still do
+not by themselves authorize writable-state or service-user mutation.
 
 ## Historical Remote ES Writable-State Ownership Surface — Retired
 

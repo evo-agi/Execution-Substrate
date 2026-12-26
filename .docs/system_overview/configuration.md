@@ -119,6 +119,9 @@ can write.
   shows the owners and modes that the user who runs it chooses, so that user
   must be root or the service's user, also when the FUSE file system lies over
   the source of a bind mount and hides it.
+- A service on the host must be allowed to enter the folders above the source
+  of a bind mount that one of its paths goes through: the service's user needs
+  search permission on these folders, or the service refuses to start.
 - In a container a service sees only what is bound into it, below folders that
   Docker makes, and neither the host's mounts nor a link in the host's path,
   which Docker follows before the service starts. So `scripts/02_start_ars.sh`
@@ -278,6 +281,10 @@ until then this section describes current behavior.
 - `storage.root_dir` must point to a writable directory
 - `storage.index_file` must point to a writable file path
 - `storage.runtime_dir` must point to an existing directory in which ARS's identity can create, read and write its runtime record `ars-sync-state`; ARS does not start otherwise. The record must be a regular file, not a symbolic link, and group and others must not be able to write the directory or the record (`contracts.md` section 6). ARS records a failed sync there first, and marks each sync there while it runs, so that a restart before the host reboots keeps its writes stopped (`contracts.md` section 6). It belongs to one ARS, which locks the record while it runs, so that a second ARS with the same directory does not start, and is meant to be on a file system that only a reboot clears, apart from the storage: on Linux a directory under `/run`. Under systemd, give it with `RuntimeDirectory=` and `RuntimeDirectoryPreserve=yes`, or with a `tmpfiles.d` rule, because otherwise systemd removes the directory when ARS stops, and an ARS started after a kill finds the run mark of the killed one without its runtime record and keeps its writes stopped until the host reboots, also when no sync was under way. The record carries the host's boot ID, so a directory that survives a reboot also works, as in a supported-local proof root, which keeps it at `<proof root>/ars-runtime`
+- ARS knows a reboot by `/proc/sys/kernel/random/boot_id`. systemd-nspawn, LXC and
+  some other container systems show each container a boot ID of its own, so a
+  restart of the container looks like a reboot. ARS does not support such a
+  container. Docker shows the host's boot ID.
 - `http.shutdown_timeout_seconds` must stay well below the time that whatever stops ARS waits before it kills it: when ARS is stopped, it lets its requests go on for that long and then still waits for the sync under way, and an ARS killed in a sync leaves the next one with its writes stopped until the host reboots (`contracts.md` section 6). `docker stop`, which the bring-up scripts use, waits 10 s; the example config sets 5
 - in bring-up, ARS runs as the operator's UID and primary GID; before starting ARS, `scripts/02_start_ars.sh` (and `scripts/01_bringup.sh up`, before any service) refuses unless `storage.root_dir` and `storage.index_file` are absolute and in normal form (ARS opens them exactly as written, while its mounts use the normal form), creates a missing storage root as the operator, refuses unless the index file exists as a regular file, not a symbolic link, refuses unless `storage.runtime_dir` is absolute and in normal form and creates it as the operator with mode `0700` when it is missing, refuses a runtime directory, or a runtime record in it, that group or others can write, as ARS does, or that an account other than ARS's identity owns (root may own the directory), refuses a runtime directory that is a symbolic link (whoever owns the link could point it elsewhere before ARS starts), then, before anything is written into them, holds ARS's paths to the rule in "Paths a service trusts" on the host, and last does what ARS does with its storage in a short-lived container that runs exactly as ARS will: the same image, the same UID:GID with no supplementary groups, the same mounts, and ARS's container name, so Docker refuses the check while an ARS container still exists. In it, the check first opens ARS's runtime record in the runtime directory for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup, refuses one that is a symbolic link or not a regular file, and takes the lock that ARS holds on it while it runs, so that it refuses beside a running ARS, whatever that ARS's container is called, before it touches the storage. It then searches every directory on the way to the storage root and the index directory, creates and removes a file in the index directory and in every storage directory, finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write), reads the index and every stored file, refuses any symbolic link or special file below the storage root (ARS never creates one), and last writes a new `0600` copy of the index with the same content, syncs it, and renames it over the old index (refusing, removing the copy, and leaving the old index in place if the sync fails), unless the runtime record or a marker holds a failed or interrupted sync or the run mark of an ARS that did not end in order is there, because an ARS whose writes are stopped writes no index and its index stays as it is. The kernel decides each step for that identity. The check starts no process per directory and takes seconds even at ARS's full `sha256/xx/yy` fan-out of 65,794 directories, and `scripts/01_bringup.sh up` starts ARS's readiness wait only once ARS's launcher has passed its own run of the check
 - `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in "Paths a service trusts". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either
@@ -671,6 +678,10 @@ turns into `operator/local`.
   `.docs/execution_lifecycle/contracts.md`, section 5B. No setting turns
   grants off: a configuration without grants admits only runs that request
   no network.
+  - A list of allowed hosts and ports limits where a run connects, not what
+    it sends: a program that may talk to a site where anyone can store
+    something, such as a code host, can send data there. Allow such a host
+    only for runs that hold nothing secret. ES has no such list yet (WI-4).
   - A rule's `signer_key_id` must be `verification.provenance.key_id`, the
     only key ES admits artifact evidence from, and its `runtime_profile`
     must be `static-script/default`, `control-plane-normal-shell/v1` or
@@ -753,6 +764,11 @@ turns into `operator/local`.
   - `execution.runtime_profiles.agent.max_memory_mb`
   - `execution.runtime_profiles.agent.max_processes`
 - `execution.staging_root_dir` is a writable host-local staging root
+  - the launcher `scripts/05_start_es.sh` refuses `execution.staging_root_dir`,
+    `execution.results_root_dir` and `execution.spire_workload_api_socket_path`
+    when they have white space around them or hold a colon, a control character,
+    U+FFFD or a lone surrogate, which ES, Python and `docker run -v` could read
+    as different paths
   - the current slice-0 operator path requires that host path to be mounted into the ES container at the exact same absolute path with no translation
   - that same-path requirement is a current deployment constraint of the bounded Nomad/Docker slice, not a client-facing governed-execution contract
   - submit-enabled startup creates missing directory components without
@@ -1364,21 +1380,35 @@ Known limits of this lock:
 - The lock governs Nomad's API, not Docker. Root and members of the `docker`
   group can start containers directly and are outside it.
 - ES's submit token still controls job shape within the Docker limits. The
-  supported Nomad refuses only privileged containers, capabilities beyond the
-  seven above, and drivers other than Docker. Checked on Nomad 2.1.1 and
-  2.0.0, it still runs, for any holder of ES's token (audit INF-02):
+  supported Nomad refuses privileged containers, capabilities beyond the
+  seven above, drivers other than Docker and, from Nomad 2.0.4 on, the four
+  modes in the last point below. Nomad accepts the job: if it
+  refuses a container option, the task fails when it starts, and a job for a
+  driver the node does not offer is placed on no node. Checked on Nomad 2.1.1
+  and 2.0.0, these options, among others, still run for any holder of ES's
+  token (audit INF-02):
   - bind mounts of host paths, `/` included, with the task user `0:0`;
   - `network_mode = "host"` (the container shares the host's network,
-    including loopback services such as Nomad's API);
+    including loopback services such as Nomad's API), and
+    `network_mode = "container:<name>"` (the container joins the network of
+    another container);
   - `devices` (host device nodes mapped into the container);
   - `security_opt`, for example `seccomp=unconfined`;
-  - on Nomad 2.0.0 only, `pid_mode = "host"`, `ipc_mode = "host"` (the
-    container joins the host IPC namespace) and `userns_mode = "host"`
-    (Nomad 2.1.1 refuses all three).
+  - `cgroupns` (the container's cgroup namespace);
+  - `logging` (the container's logging driver and its options);
+  - an image from any registry (`image`);
+  - on Nomad versions before 2.0.4, `pid_mode = "host"`, `ipc_mode = "host"`
+    (the container joins the host IPC namespace), `userns_mode = "host"` and
+    `uts_mode = "host"` (the container shares the host's name).
+    Nomad 2.0.4 is the first version that refuses these four: it accepts the
+    job, and the task fails when it starts.
 
-  Nomad's Docker plugin has no setting that refuses these options. ES's own
-  admission decides job shape; a stricter design for job shape and the task
-  user is tracked separately.
+  No caller can set any of these fields: ES makes the job itself in
+  `buildNomadJobSpec` (`es/admission/submit.go`), and the ES API takes no
+  Docker task configuration, image, task user or host mount source from a
+  request. Nomad's Docker plugin has no setting that refuses the options that
+  still run. ES's own admission decides job shape; a stricter design for job
+  shape and the task user is tracked separately.
 
 ### Docker requirements
 
@@ -1554,9 +1584,9 @@ repo-derived ARS runtime inputs remain:
 - config path `/etc/execution-substrate/ars.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - ARS bind `https://127.0.0.1:8442`
-- current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/ars-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated ARS-readable TLS dir `/etc/execution-substrate/ars-tls`
 - ARS-readable server cert `/etc/execution-substrate/ars-tls/ars-server-cert.pem`
 - ARS-readable server key `/etc/execution-substrate/ars-tls/ars-server-key.pem`
@@ -1569,6 +1599,15 @@ repo-derived ARS runtime inputs remain:
 - systemd unit path `/etc/systemd/system/ars.service`
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
+
+ARS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
+pre-hardening `ars.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
+paths. After that step, and on any later run, ARS reads only the dedicated
+paths under `/etc/execution-substrate/ars-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 An ARS built from the current tree also needs `storage.runtime_dir` (see the
 ARS section above), which this landed step neither sets in `ars.json` nor
@@ -1591,8 +1630,8 @@ Service Upgrade").
 The repo-owned host-local hardening command for that landed ARS de-root step is
 `scripts/remote_alpha_harden_ars_service.sh`. It must be run as root,
 typically through `sudo`, because the live Alpha posture keeps ARS config, the
-current source TLS material, and ARS writable state root-owned before the slice
-is applied and `ds` must still not rely on passwordless sudo for this path. It
+pre-hardening source TLS material, and ARS writable state root-owned before the
+slice is applied and `ds` must still not rely on passwordless sudo for this path. It
 rewrites `ars.json` under the user identity helper's lock
 (`.docs/system_overview/remote_supported_host_alpha.md`, "Applying, rollback
 and evidence").
@@ -1669,9 +1708,9 @@ repo-derived EGS runtime inputs remain:
 - config path `/etc/execution-substrate/egs.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - EGS bind `https://127.0.0.1:8443`
-- current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/egs-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated EGS-readable TLS dir `/etc/execution-substrate/egs-tls`
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
@@ -1687,11 +1726,20 @@ repo-derived EGS runtime inputs remain:
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
 
+EGS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
+pre-hardening `egs.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
+paths. After that step, and on any later run, EGS reads only the dedicated
+paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
+
 The repo-owned host-local hardening command for that EGS de-root step is
 `scripts/remote_alpha_harden_egs_service.sh`. It must be run as root,
 typically through `sudo`, because the live Alpha posture keeps EGS config, the
-current source TLS material, and the inline signer material in that config
-root-owned before the slice is applied and `ds` must still not rely on
+pre-hardening source TLS material, and the inline signer material in that
+config root-owned before the slice is applied and `ds` must still not rely on
 passwordless sudo for this path. It rewrites `egs.json` under the user
 identity helper's lock
 (`.docs/system_overview/remote_supported_host_alpha.md`, "Applying, rollback
@@ -2167,31 +2215,31 @@ keys, JWT-SVIDs, Vault tokens, API keys, private keys, secret payloads, or raw
 retained-result bundles. Its output is not ES `/health`, not submit
 readiness, not runtime-profile readiness, and not a new happy-path proof.
 
-Remote Supported-Host Alpha may now also extend that current bounded hardening
-work with one separate ES binary-parity deployment slice.
+Remote Supported-Host Alpha may now also extend that current hardening work
+with one separate ES binary deployment tool that replaces the ES binary and
+its runtime helper on the host with ones built from this repository.
 
-`Bounded slice rule`: this earlier slice resolved only live ES/runtime-helper
-binary parity against the repo snapshot before the later writable-state and
-service-user steps.
+`Bounded slice rule`: this tool replaces only the live ES binary and its
+runtime helper on the host with ones built from this repository; it does not
+change writable-state or service-user posture.
 
-`Current invariant`: binary-parity refresh must preserve the accepted live
-`es.service` identity for the current host slice and must not change
-`User=`, `Group=`, or `UMask=` while only the binaries at the accepted live
-paths are updated to a repo-built linux/amd64 snapshot.
+`Current invariant`: the ES binary deployment must preserve the accepted live
+`es.service` identity on the host and must not change `User=`, `Group=`, or
+`UMask=` while only the binaries at the accepted live paths are updated to
+ones built from this repository for linux/amd64.
 
-`Historical bounded evidence`: the earlier live-host-evidenced apply for this
-slice happened before the later bounded service-user migration, so those
-earlier apply summaries honestly record `root(default)` at that step. Current
-post-migration reruns must instead preserve the accepted `User=es`,
-`Group=es`, `UMask=0027` posture and must not treat that accepted service
-identity as drift.
+`Historical evidence`: the earlier live-host-evidenced apply of this
+deployment happened before the later service-user migration, so those earlier
+apply summaries honestly record `root(default)` at that time. Current reruns
+must instead preserve the accepted `User=es`, `Group=es`, `UMask=0027` posture
+and must not treat that accepted service identity as drift.
 
 `Current invariant`: this helper no longer accepts a root-like live
 `es.service` identity. If operators ever need to return to a root-era service
 posture, that must happen through a separate rollback/service-user surface
 rather than through binary deployment.
 
-This slice must:
+This deployment must:
 
 - use only the repo-owned linux/amd64 `es` and `es-runtime-support`
   artifacts that the stage step builds unprivileged from commit `HEAD`, in
@@ -2203,15 +2251,15 @@ This slice must:
 - compare those local artifact hashes and sizes to the live host binaries
 - treat a live hash mismatch as `deployment_needed`, not as a host failure by
   itself
-- preserve the accepted live `es.service` identity for the current host slice
-  through the binary refresh
+- preserve the accepted live `es.service` identity on the host through the
+  binary deployment
 - preserve the current AGS, ARS, and EGS service postures
 - preserve the current direct HTTPS/mTLS ES `/health` plus
   `GET /v1/executions:contract` path
 - preserve the current staging/results ownership and service-user posture
 - avoid broader proof reruns
 
-The active repo-derived inputs for this slice remain:
+The active repo-derived inputs for this deployment remain:
 
 - service name `es`
 - binary path `/usr/local/lib/execution-substrate/bin/es`
@@ -2220,7 +2268,7 @@ The active repo-derived inputs for this slice remain:
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - systemd unit path `/etc/systemd/system/es.service`
 
-The preferred repo-side/operator wrapper for that slice is:
+The preferred repo-side/operator wrapper for that deployment is:
 
 - `scripts/remote_alpha_deploy_es_binaries.sh`
 
@@ -2233,7 +2281,7 @@ The repo-side ES binary deployment wrapper must refuse the same six
 built or sent, with the same message and exit status.
 
 When the wrapper stages through `--ssh-target`, it must upload only the
-minimal helper tree and payload files needed by this bounded slice, and it
+minimal helper tree and payload files needed by this deployment, and it
 must preserve the exact relative paths the root-owned install step later
 consumes:
 
@@ -2260,7 +2308,7 @@ The summary schema for this host-local deployment record is:
 
 - `execution-substrate.remote-alpha.es-binary-deployment-summary.v1`
 
-The current host-local non-secret apply summary for that deployment step is:
+The current host-local non-secret apply summary for that deployment is:
 
 - `/var/tmp/execution-substrate-remote-alpha/es-binary-deployment-summary.json`
 
@@ -2285,7 +2333,7 @@ and a boolean `plan.deployment_needed`. Apply may change only:
 
 Apply must install both binaries atomically as `root:root` mode `0755`, create
 a pre-mutation backup, restart `es.service` at most once, preserve the
-accepted live `es.service` identity for the current host slice, and validate
+accepted live `es.service` identity on the host, and validate
 `/health` plus `GET /v1/executions:contract` afterward. After the restart it
 probes `/health` until ES answers it as ready (HTTP 200 with
 `"status": "healthy"` and `"ready": true`), with no try starting more than
@@ -2294,11 +2342,11 @@ in time, or one it can no longer probe, is a blocker. So is an `es.service`
 whose main process does not run the payload's `es`. When both binaries are
 already the payload's, apply installs nothing, makes no backup and restarts
 nothing, but makes the same checks. Historical earlier apply evidence may
-still show `root(default)` because that slice ran before
-service-user migration; current post-migration apply evidence must preserve
-`User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is
-a bounded binary deployment record only; it is not governed proof, not
-writable-state evidence, and not service-user migration evidence.
+still show `root(default)` because that deployment ran before the
+service-user migration; current apply evidence must preserve `User=es`,
+`Group=es`, `UMask=0027` instead of treating it as drift. This is a bounded
+binary deployment record only; it is not governed proof, not writable-state
+evidence, and not service-user migration evidence.
 
 Check-only and apply summaries for the current helper should expose
 `plan.service_identity_matches_current_supported_posture=true` when the live
