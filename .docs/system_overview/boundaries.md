@@ -210,16 +210,17 @@ Those absences are current facts, not design commitments.
   public run ID. This is a three-call source inventory, not process-wide log
   noninterference; generic HTTP/TLS errors and observability route identifiers
   remain outside it.
-- Submit registration, projected-allocation list, and allocation-detail
-  responses use a 256 KiB one-document compatible JSON boundary. Unknown Nomad
-  fields remain accepted and non-success bodies are not read for diagnostics.
+- Submit registration and projected-allocation list responses use a 256 KiB
+  one-document compatible JSON boundary. Unknown Nomad fields remain accepted
+  and non-success bodies are not read for diagnostics.
   Job lookup remains explicitly unbounded but one-document because no rule
   bounds Nomad's echo of the job in the job summary: caller-environment
   aggregates are bounded by the 256 KiB `:prepare` and `:submit` request body,
   but the echo also carries ES's own job fields and environment entries.
-  Successful authenticated public Logs remain unbounded opaque workload
-  output. ES selects no universal provider-response or workload-output limit
-  in B2.
+  Successful authenticated public Logs are opaque workload output of at most
+  64 MiB. ES refuses a longer or an incomplete log of a run that has ended
+  unless the caller allows an incomplete one, and then says so. ES selects no
+  universal provider-response limit.
 - `preparedAdmission` embeds the existing private formatter marker first. Its
   ordinary formatting and formatted standard-library logging are fixed to
   `<private execution value redacted>`, and ordinary JSON is `{}`. This does
@@ -284,7 +285,7 @@ Keep the bounded supported-local proof honest about what this repo bootstraps fo
 **Explicit non-ownership**
 
 - Long-lived Nomad, Vault, or SPIRE lifecycle management for a real environment
-- Production Vault policy, secrets-engine, auth-method, or token lifecycle management
+- Production Vault policy, secrets-engine, auth-method, or token lifecycle management. The Vault that keeps the services' own secrets is not part of this proof: its setup is `scripts/vault_setup.sh` ([secret store](secret_store.md), section 7)
 - General machine orchestration, shared ecosystem infra reconciliation, or cross-repo environment ownership
 
 **Boundary note**
@@ -542,6 +543,11 @@ a temporary compatibility edge; whole-root reclamation remains reopened.
   - exposes only non-secret Codex credential-location metadata to the workload
   - relies on the existing platform-owned runtime identity endpoint plus workload-side Vault login for credential material acquisition
   - carries workload-zone Vault CA trust material when the runtime config supplies it, without becoming a Vault token broker
+- One bounded opt-in runtime profile for agents, `agent/v1`: selected by the
+  same annotation, realized by an ES-configured image pinned by digest, held to
+  the owner's limits on time, CPU, memory and processes, and handed no runtime
+  identity, no workload-zone Vault settings and, until WI-4, no network
+  (`.docs/execution_lifecycle/contracts.md`, section 6)
 
 **Explicit non-ownership**
 
@@ -985,10 +991,13 @@ Provide a separate authorize-only decision surface for workload credential acces
 | Package / layer | Current role | Boundary note |
 | --- | --- | --- |
 | `internal/contracts/evidence` | Active shared kernel for the aggregate AGS -> ARS -> ES artifact-evidence path | Cross-service kernel and redesign pressure point, but not a standalone service boundary |
+| `internal/contracts/signedstatement` | The message that AGS and EGS sign about a document, and that ES rebuilds to check their signatures (`contracts.md`, section 3, "Signed statements") | The format only; each document, its canonical bytes and who may sign it stay with the contract that owns it |
 | `internal/httpx` | Cross-cutting transport helper for strict JSON request decoding, text responses, JSON responses, and method negotiation headers | Support layer only; it standardizes low-level HTTP mechanics without owning auth, lifecycle, or domain behavior |
 | `internal/observability` | Cross-cutting utility for request tracing, dependency logging, and trace propagation decisions | Support layer only; it does not own business behavior or define service authority |
-| `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, and ES: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. `internal/callerauth/callerauthtest` is test support that only test files import |
+| `internal/callerauth` | Cross-cutting caller authentication for ARS, AGS, EGS, CGS, and ES: reads the caller's SPIFFE ID from the verified client certificate and applies the one rule in `contracts.md` section 3A, including the bootstrap-issuer refusal | Authentication only; every allowlist, route, and policy decision (authorization) stays service-local. It also tells ES when a caller sends more before its request is answered, because it alone reads the connections ES accepts. `internal/callerauth/callerauthtest` is test support that only test files import |
 | `internal/callerallowlist` | Cross-cutting path-prefix allowlist rule for ARS, AGS, and ES: checks each configured prefix against the canonical SPIFFE ID path of `contracts.md` section 3A, with at least two segments, and matches an authenticated caller's path against the prefixes | Shape of a valid prefix and the match only; which prefixes each service configures and which routes they open stay service-local |
+| `internal/pathtrust` | Cross-cutting startup check for ARS, AGS, EGS, and ES: refuses a secret, trust anchor, state folder or program that someone other than root or the service's user could replace through a folder above it (`configuration.md`, "Paths a service trusts") | The rule only; each service's `config` package lists its own paths, and the launchers apply the same rule on the host with `scripts/internal/service_paths_host_check.py`, which `internal/pathtrust` tests against the services |
+| `internal/mountinfo` | Cross-cutting reader of the records of Linux's table of mounts, for `internal/pathtrust` and for the proof in `es/admission` that ES's execution roots do not overlap | Support layer only; it parses one record and decides nothing |
 | service contract packages (`ars/contract`, `egs/contract`) | The types of a service-owned contract that another service's code reads: ARS's registration and discovery records, and EGS's signed runtime-trust payload with its canonical bytes | Owned by the service whose folder holds it, not shared kernel; it imports no service code, so a consumer does not link the owner's server or storage. `service_layout_test.go` allows production cross-service imports only through these packages, apart from the exceptions it lists by file; tests may also start another service through its `app` and `config` packages |
 | service bootstrap / config entrypoints | Service-local startup wiring, config loading, auth setup, and dependency client construction | Support layer; may reveal coupling, but does not by itself define a service boundary |
 

@@ -305,11 +305,13 @@ This is intentionally not a general output platform. It does not create callback
 - `GET /v1/executions:contract` is active today as a bounded producer-side compatibility declaration, not as a broad capability registry.
 - Submission is currently async-only.
 - `control-plane-normal-shell/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path. It exists to give the CP-owned remote normal-shell attempt path a governed ES-owned runtime-profile-selection and runtime-identity-delivery contract without moving CP orchestration or review semantics into ES.
+- `agent/v1` is a second explicit opt-in runtime-profile overlay on the same path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the existing profiles serve callers whose runs need an identity and carry no owner limits.
 - `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
   compatibility remain preserved unless an explicit migration/versioning plan
   exists.
-- The current slice assumes one meaningful allocation per execution.
-- ES keeps one explicit internal projected-allocation rule that selects the latest allocation by `ModifyIndex` for detailed status/log lookup only; that internal rule does not define public `lifecycle_projection.revision` semantics.
+- A run's workload starts at most once. Nomad can start the run's container again without asking ES, so the runtime supervisor, not the job's restart settings, enforces this ([contracts](contracts.md) section 12A).
+- The current slice assumes one meaningful allocation per execution: the one that ran the workload.
+- ES keeps one explicit internal projected-allocation rule that selects one allocation for detailed status/log lookup only, and counts a run as over when its job is `dead` and every one of its allocations has ended, with exit code `0` only when the runtime supervisor recorded it ([contracts](contracts.md) section 12); that internal rule does not define public `lifecycle_projection.revision` semantics.
 - The current logs surface is intentionally narrow: task `task`, stdout only, plain text.
 - The current result surface is intentionally narrow: a retained tar.gz bundle of `/execution/run/result` for the `static-script` slice.
 - The current `GET /v1/executions/{run_id}/result` route, public `run_id` lookup, and opaque tar.gz bundle encoding remain the bounded compatibility retrieval path for that retained bundle surface.
@@ -357,7 +359,7 @@ list above describes current behavior until those changes land.
 - `:prepare` is both an active public surface and an explicitly bounded preflight surface, which creates ongoing design tension about its long-term role.
 - ES currently depends on aggregate evidence as the only first-class admission input, which means lifecycle admission now rises or falls with the evidence-native publish/store path.
 - Lifecycle lookup currently depends on an explicit ES-owned execution-locator policy whose current mapping is `run_id -> exec-<run_id>`.
-- Projected-allocation selection is coherent only because the current slice assumes no meaningful retry or reschedule behavior.
+- Projected-allocation selection is coherent only because a run's workload starts at most once.
 - Runtime identity handoff depends on reserved path and workspace conventions that are active but not settled.
 - `:submit` now localizes its current staging, result directory, and package-resolution behavior behind one internal execution-package layout, but the current `/execution/...` runtime path conventions, result directory convention, and mount layout remain bounded slice rules rather than settled architecture.
 - ES is coherent today as a thin admission and Nomad handoff boundary, but it still carries redesign pressure around how much lifecycle minimalism is fundamental versus merely bounded.
@@ -492,13 +494,15 @@ calls retain only the fixed event `es result retention failed run_id=%s` and a
 validated public run ID.
 
 The B2 control-response policy is deliberately non-universal. Submit
-registration, projected-allocation list, and allocation detail use the existing
-256 KiB acquisition boundary and exactly one unknown-field-compatible JSON
-document. Job lookup remains unbounded but one-document because no rule bounds
+registration and the projected-allocation list use the existing 256 KiB
+acquisition boundary and exactly one unknown-field-compatible JSON document.
+Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
-remain unbounded opaque workload bytes. The private
+are opaque workload bytes of at most 64 MiB. A longer log, or an incomplete one
+of a run that has ended, is refused unless the caller allows it, and is then
+marked as incomplete (contracts.md section 8). The private
 `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and
 ordinary `{}` JSON, and a second complete source-distinct direct literal golden
 covers the `control-plane-normal-shell/v1` provider job and handoff as ES
@@ -620,6 +624,7 @@ ES currently reserves and/or stages these runtime areas as part of submission:
 
 Design-level meaning:
 
+- A run on `agent/v1` has none of this interaction: ES hands it no endpoint, no workload-vault metadata and no trust material, and its handoff fact says so.
 - ES injects the canonical endpoint-discovery environment convention, currently retains a temporary legacy alias, and backs the discovered endpoint with an ES-owned runtime subtree.
 - For `control-plane-normal-shell/v1`, ES also injects non-secret Codex CLI location metadata, workload-vault credential-location metadata, and any configured workload-zone Vault CA trust material. The workload remains responsible for using the existing identity endpoint and workload-vault auth metadata to read the credential material; ES does not become a Vault or Codex token broker.
 - Runtime identity and workload credential handoff remain non-secret and
@@ -655,7 +660,7 @@ This file should remain the high-level lifecycle design map.
 
 - The role and future of `:prepare`
 - The internal execution-locator policy behind `run_id` lookup
-- Latest-allocation lifecycle projection
+- Single-allocation lifecycle projection
 - The current execution-package layout and `/execution/...` runtime path conventions inside `:submit`
 - The current `/execution/run/result` terminal result convention
 - Runtime identity reserved-path and endpoint conventions

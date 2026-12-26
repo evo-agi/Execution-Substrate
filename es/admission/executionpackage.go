@@ -2,12 +2,14 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"execution-substrate/internal/pathtrust"
 )
 
 const (
@@ -22,6 +24,8 @@ const (
 	executionRuntimeWorkDir        = executionRuntimeRunRoot + "/work"
 	executionRuntimeResultDir      = executionRuntimeRunRoot + "/result"
 	executionRuntimeEntrypointPath = executionRuntimeWorkDir + "/entrypoint"
+	executionRuntimeHomeDir        = executionRuntimeRunRoot + "/home"
+	executionRuntimeTemporaryDir   = executionRuntimeRunRoot + "/tmp"
 	executionRuntimeSupportName    = "es-runtime-support"
 	executionRuntimeSupportPath    = executionRuntimePlatformDir + "/" + executionRuntimeSupportName
 	executionWorkloadVaultCAName   = "workload-vault-ca.pem"
@@ -75,7 +79,10 @@ type resolvedRuntimeCommand struct {
 	arguments  []string
 }
 
-func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int) resolvedRuntimeCommand {
+// newResolvedRuntimeCommand is the supervisor's command line for a run.
+// supervisorOptions are the options only some runs have
+// (agentSupervisorOptions).
+func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int, supervisorOptions ...string) resolvedRuntimeCommand {
 	arguments := []string{
 		"supervisor",
 		"--payload-archive", executionRuntimePayloadRoot + "/" + executionPayloadArchiveName,
@@ -83,11 +90,27 @@ func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int) resolv
 		"--result-dir", executionRuntimeResultDir,
 		"--entrypoint", executionRuntimeEntrypointPath,
 		"--timeout-seconds", strconv.Itoa(timeoutSeconds),
-		"--",
 	}
+	arguments = append(arguments, supervisorOptions...)
+	arguments = append(arguments, "--")
 	return resolvedRuntimeCommand{
 		executable: executionRuntimeSupportPath,
 		arguments:  append(arguments, workloadArgv...),
+	}
+}
+
+// agentSupervisorOptions tell the supervisor of a run on the agent profile
+// that the run has no identity, which folders to create for the workload
+// alone, and which to close to it: those Nomad's Docker driver mounts into
+// every container. Nomad's own API socket is in /secrets.
+func agentSupervisorOptions() []string {
+	return []string{
+		"--no-identity",
+		"--private-dir", executionRuntimeHomeDir,
+		"--private-dir", executionRuntimeTemporaryDir,
+		"--closed-dir", "/alloc",
+		"--closed-dir", "/local",
+		"--closed-dir", "/secrets",
 	}
 }
 
@@ -144,10 +167,6 @@ func (l executionPackageLayout) mountStageDir(index int) string {
 	return filepath.Join(l.mountsStageRootDir, fmt.Sprintf("%02d", index))
 }
 
-func (l executionPackageLayout) mountArchivePath(index int) string {
-	return filepath.Join(l.mountStageDir(index), executionPayloadArchiveName)
-}
-
 func (l executionPackageLayout) mountContentsDir(index int) string {
 	return filepath.Join(l.mountStageDir(index), "contents")
 }
@@ -162,10 +181,6 @@ func (l executionPackageLayout) workloadTLSBundleStagePath() string {
 
 func (l executionPackageLayout) workloadVaultCACertRuntimePath() string {
 	return pathJoin(l.runtimePlatformDir, executionWorkloadVaultCAName)
-}
-
-func (l executionPackageLayout) workloadTLSBundleRuntimePath() string {
-	return pathJoin(l.runtimePlatformDir, executionWorkloadTLSBundleName)
 }
 
 func (l executionPackageLayout) stageWorkloadVaultTrustMaterial(custody *stagingCustody, material resolvedTrustMaterial) (stagedWorkloadTrustMaterial, error) {
@@ -223,11 +238,14 @@ func appendNormalizedPEMBundle(base []byte, extra []byte) []byte {
 	return combined
 }
 
-func readSystemCABundle() ([]byte, error) {
-	if configured := strings.TrimSpace(os.Getenv("SSL_CERT_FILE")); configured != "" {
-		content, err := captureStableRegularFile(configured, maxSystemCABundleBytes)
+// readSystemCABundle reads the system's CAs from configured, the file that
+// SSL_CERT_FILE named when ES started (esconfig.Config.SystemCABundleFile),
+// or, when that is empty, from the first usable one of the usual files.
+func readSystemCABundle(configured string) ([]byte, error) {
+	if configured != "" {
+		content, err := captureTrustedFile(pathtrust.Path{Name: "environment variable SSL_CERT_FILE", Value: configured}, maxSystemCABundleBytes)
 		if err != nil {
-			return nil, fmt.Errorf("configured system CA bundle is not a stable bounded regular file: %w", err)
+			return nil, fmt.Errorf("configured system CA bundle: %w", err)
 		}
 		normalized := normalizePEMBytesForRuntimeFile(content)
 		if len(normalized) == 0 || int64(len(normalized)) > maxSystemCABundleBytes {
@@ -272,20 +290,27 @@ func (l executionPackageLayout) runtimeMountSpecs(inputs resolvedRuntimeMountInp
 			"target":   l.runtimeRunRoot,
 			"readonly": false,
 		},
-		map[string]any{
-			"type":     "tmpfs",
-			"target":   l.runtimeIdentity.workspaceDir(),
-			"readonly": false,
-			"tmpfs_options": map[string]any{
-				"size": inputs.identityTmpfsSize,
+	}
+	// The layout of a run without a workload identity has no identity handoff
+	// (newResolvedRunProjection), so its job mounts neither the identity
+	// workspace nor the folder of the SPIRE socket.
+	if l.runtimeIdentity != (runtimeIdentityHandoff{}) {
+		mounts = append(mounts,
+			map[string]any{
+				"type":     "tmpfs",
+				"target":   l.runtimeIdentity.workspaceDir(),
+				"readonly": false,
+				"tmpfs_options": map[string]any{
+					"size": inputs.identityTmpfsSize,
+				},
 			},
-		},
-		map[string]any{
-			"type":     "bind",
-			"source":   inputs.spireSourceDir,
-			"target":   l.runtimeIdentity.spireSourceDirPath(),
-			"readonly": true,
-		},
+			map[string]any{
+				"type":     "bind",
+				"source":   inputs.spireSourceDir,
+				"target":   l.runtimeIdentity.spireSourceDirPath(),
+				"readonly": true,
+			},
+		)
 	}
 
 	for _, mount := range stagedMounts {
@@ -299,7 +324,7 @@ func (l executionPackageLayout) runtimeMountSpecs(inputs resolvedRuntimeMountInp
 	return mounts
 }
 
-func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
+func materializeExecutionInputs(ctx context.Context, custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
 	stage := stagedExecutionInputs{layout: run.layout}
 	if err := stage.layout.stagePayload(custody, material.payloadBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
@@ -307,7 +332,7 @@ func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjecti
 	if err := stage.layout.stageCapturedRuntimeSupportBinary(custody, material.runtimeSupportBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
 	}
-	mounts, mountErr := materializeValidatedRuntimeMounts(custody, stage.layout, run.mounts, material.mounts)
+	mounts, mountErr := materializeValidatedRuntimeMounts(ctx, custody, stage.layout, run.mounts, material.mounts)
 	if mountErr != nil {
 		return stagedExecutionInputs{}, mountErr
 	}

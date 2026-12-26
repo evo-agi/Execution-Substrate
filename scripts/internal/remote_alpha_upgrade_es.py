@@ -50,6 +50,7 @@ prints key or token material.
 
 import argparse
 import base64
+import contextlib
 import ctypes
 import errno
 import fcntl
@@ -423,7 +424,14 @@ def atomic_replace(path, data, uid, gid, mode):
         os.unlink(tmp)
         raise
     os.close(fd)
-    os.rename(tmp, path)
+    try:
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
     dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(dir_fd)
@@ -500,26 +508,48 @@ def restore_files(backup_dir):
     """Put every backed-up file back with its bytes, owner and mode.
 
     The whole backup is verified before anything is written. Files that
-    were absent at backup time are left as they are and reported."""
+    were absent at backup time are left as they are and reported. Every
+    other file is tried: a failure is recorded with its path and error, and
+    the next file follows."""
     manifest = load_backup(backup_dir)
-    restored, left = [], []
+    restored, left, failed = [], [], []
     for entry in manifest["files"]:
         if not entry["exists"]:
             left.append(entry["path"])
             continue
         try:
-            current, _ = file_record(entry["path"])
-        except Refusal:
-            current = {}  # a link or a non-file now stands there: replace it
-        same = all(current.get(k) == entry[k] for k in ("exists", "sha256", "mode", "uid", "gid"))
-        if not same:
-            copy, _ = read_regular_file(os.path.join(backup_dir, "files", entry["copy"]))
-            atomic_replace(entry["path"], copy, entry["uid"], entry["gid"], int(entry["mode"], 8))
-        after, _ = file_record(entry["path"])
-        if after.get("sha256") != entry["sha256"] or after.get("mode") != entry["mode"]:
-            raise Refusal(f"{entry['path']} does not match its backup after the restore")
+            try:
+                current, _ = file_record(entry["path"])
+            except Refusal:
+                current = {}  # a link or a non-file now stands there: replace it
+            same = all(current.get(k) == entry[k] for k in ("exists", "sha256", "mode", "uid", "gid"))
+            if not same:
+                copy, _ = read_regular_file(os.path.join(backup_dir, "files", entry["copy"]))
+                atomic_replace(entry["path"], copy, entry["uid"], entry["gid"], int(entry["mode"], 8))
+            after, _ = file_record(entry["path"])
+            if any(after.get(k) != entry[k] for k in ("sha256", "mode", "uid", "gid")):
+                raise Refusal(f"{entry['path']} does not match its backup after the restore")
+        except Exception as exc:  # noqa: BLE001 - every file is tried and recorded
+            failed.append({"path": entry["path"], "error": str(exc)})
+            continue
         restored.append({"path": entry["path"], "changed": not same})
-    return {"restored": restored, "absent_at_backup": left}
+    result = {"restored": restored, "absent_at_backup": left}
+    if failed:
+        result["failed"] = failed
+    return result
+
+
+def restore_failed_message(failed):
+    """One line naming the files that are not back: at most five, then how
+    many others there are."""
+    shown = ", ".join(item["path"] for item in failed[:5])
+    others = len(failed) - 5
+    more = f" and {others} others" if others > 0 else ""
+    return f"restore failed: {len(failed)} path(s) not back: {shown}{more}"
+
+
+def empty_restore_result():
+    return {"restored": [], "absent_at_backup": [], "removed": []}
 
 
 # A service config binds a path namespace to one client CA
@@ -536,11 +566,14 @@ USER_CA_CERT = "/etc/execution-substrate/user-ca/ca-cert.pem"
 USER_IDENTITY_WAY = ("revoke every user name and then run revoke --name <the last one> --remove-ca --apply with "
                      "scripts/remote_alpha_user_identity.sh (see the user identity runbook), then run this again")
 # The helper, the recovery reissue of the Remote Alpha Linux recovery
-# runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh)
-# and the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) change es.json,
-# ags.json and the client CA files only while they hold this lock. restore,
-# rollback and apply hold it from their first read of those files to their
-# last write, so no allow, revoke, rotation or AGS upgrade lands in between.
+# runbook, the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh),
+# the service upgrade (scripts/remote_alpha_upgrade_service.sh), the ES
+# config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh) and
+# the ARS and EGS hardening (scripts/remote_alpha_harden_ars_service.sh,
+# scripts/remote_alpha_harden_egs_service.sh) change the service configs and
+# the client CA files only while they hold this lock. restore, rollback and
+# apply hold it from their first read of those files to their last write, so
+# none of the others' changes lands in between.
 USER_IDENTITY_LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
 
 # Go's encoding/json matches a key to a struct field without regard to case,
@@ -651,8 +684,9 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep the ES upgrade, "
-                      "the user identity helper, the signing key rotation, the AGS upgrade and the recovery reissue "
-                      f"out; nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
+                      "the user identity helper, the signing key rotation, the service upgrade, the ES config/TLS "
+                      "preparation, the ARS and EGS hardening and the recovery reissue out; nothing was changed. "
+                      f"Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each "
                       "process that has it open), remove it and run this again: the next run makes it 0600")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -660,8 +694,12 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply, rollback or restore of this upgrade, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the signing key rotation "
-                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the AGS upgrade "
-                      f"(scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"(scripts/remote_alpha_rotate_signing_keys.sh), of the service upgrade "
+                      f"(scripts/remote_alpha_upgrade_service.sh), of the host updates "
+                      f"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS preparation "
+                      f"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) "
+                      f"or of the recovery reissue, or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)")
@@ -769,7 +807,10 @@ def cmd_backup(args):
 def cmd_restore(args):
     take_user_identity_lock()
     refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
-    print(json.dumps(restore_files(args.backup_dir)))
+    result = restore_files(args.backup_dir)
+    print(json.dumps(result))
+    if result.get("failed"):
+        raise Refusal(restore_failed_message(result["failed"]))
 
 
 def cmd_migrate_config(args):
@@ -1001,24 +1042,37 @@ class Completed:
 
 def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1):
     """Run a command in a process group of its own. When it times out, or a
-    signal interrupts the wait, the whole group is ended and drained before
-    the exception goes on, so no descendant keeps changing the host during
-    a rollback. Descendants left after a normal exit are ended too. umask:
-    the child's, when not -1."""
-    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, env=env, cwd=cwd, start_new_session=True, umask=umask)
+    signal arrives before or while it starts, interrupts the wait, or arrives
+    while descendants left after a normal exit are ended, the whole group is
+    ended and drained before the exception goes on, so no descendant keeps
+    changing the host during a rollback. umask: the child's, when not -1."""
+    proc = None
+    drained = False
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except BaseException as exc:
-        stop_process_group(proc)
-        if isinstance(exc, subprocess.TimeoutExpired):
-            raise Refusal(f"{' '.join(args[:3])} did not finish within {timeout} s") from None
+        try:
+            with hold_interrupts():
+                proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, env=env, cwd=cwd,
+                                        start_new_session=True, umask=umask)
+            stdout, stderr = proc.communicate(timeout=timeout)
+            if group_alive(proc.pid):
+                stop_process_group(proc)
+            drained = True
+            if check and proc.returncode != 0:
+                raise Refusal(f"{' '.join(args[:3])} failed: {(stderr or stdout).strip()[:400]}")
+            return Completed(args, proc.returncode, stdout, stderr)
+        except BaseException as exc:
+            if proc is not None and not drained:
+                stop_process_group(proc)
+                drained = True
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise Refusal(f"{' '.join(args[:3])} did not finish within {timeout} s") from None
+            raise
+    except Interrupted:
+        if proc is not None and not drained:
+            stop_process_group(proc)
+            drained = True
         raise
-    if group_alive(proc.pid):
-        stop_process_group(proc)
-    if check and proc.returncode != 0:
-        raise Refusal(f"{' '.join(args[:3])} failed: {(stderr or stdout).strip()[:400]}")
-    return Completed(args, proc.returncode, stdout, stderr)
 
 
 def stop_service(name):
@@ -1106,14 +1160,29 @@ def service_health():
     return {url: ready_answer(url, tls) if url.endswith("/health") else curl_status(url, tls) for url in health_urls()}
 
 
+NOT_READY = "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200"
+
+
 def healthy(result):
     """Whether ES's and AGS's /health answer ready and ES's contract 200."""
     return bool(result) and all(answer == ("ready" if url.endswith("/health") else "200") for url, answer in result.items())
 
 
-def services_active():
+def services_answer():
+    """The state of each service that got an answer, and why there are fewer
+    answers than services: None when every service has one. When systemd can't
+    be reached, is-active prints nothing on its standard output and ends with
+    1, and its exit code isn't 0 either when a service isn't active."""
     proc = run(["systemctl", "is-active", *SERVICES])
-    return dict(zip(SERVICES, proc.stdout.split()))
+    states = proc.stdout.split()
+    if len(states) == len(SERVICES):
+        return dict(zip(SERVICES, states)), None
+    why = (proc.stderr or "").strip()[:200] or f"exit code {proc.returncode} and no message"
+    return dict(zip(SERVICES, states)), f"systemctl is-active answered for {len(states)} of {len(SERVICES)} services: {why}"
+
+
+def services_active():
+    return services_answer()[0]
 
 
 def es_unit_problems():
@@ -1208,11 +1277,15 @@ def load_payload(payload_dir, commit):
     The directory and its files must be root:root and not writable by group
     or others, so no other account can change them after the check. Every
     file's SHA-256 must match provenance.json, which must name the commit,
-    and each installed binary must name it in its own Go build info."""
+    and each installed binary must name it in its own Go build info. The
+    directory is judged by its name and then from inside, by its entry ".",
+    as build_path_problems judges a folder."""
     if not valid_commit(commit):
         raise Refusal("the commit must be a full lower-case 40-character SHA-1")
-    st = os.lstat(payload_dir)
-    if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022 or not owned_by_root(st):
+    st = inside = os.lstat(payload_dir)
+    if stat.S_ISDIR(st.st_mode):
+        inside = os.stat(os.path.join(payload_dir, "."))
+    if any(not stat.S_ISDIR(look.st_mode) or look.st_mode & 0o022 or not owned_by_root(look) for look in (st, inside)):
         raise Refusal("the payload directory must be a directory that root owns (root:root) and group and others cannot write")
     data, pst = read_regular_file(os.path.join(payload_dir, "provenance.json"))
     if pst.st_mode & 0o022 or not owned_by_root(pst):
@@ -1464,7 +1537,7 @@ def inspect_host(payload_dir, commit):
     try:
         report["health"] = service_health()
         if not healthy(report["health"]):
-            block("health", "ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200 (healthcheck runbook step 4)")
+            block("health", f"{NOT_READY} (healthcheck runbook step 4)")
     except (Refusal, OSError, ValueError) as exc:
         block("health", str(exc))
 
@@ -1621,18 +1694,40 @@ def load_created(backup_dir):
 
 
 def remove_created(created):
-    removed = []
+    """Remove every path apply created. The folder has the last word on each:
+    a path it still lists, or a folder that can't be read or lists nothing, is a
+    failed removal: the folder is there and holds at least nomad.hcl, which the
+    restore has just put back."""
+    removed, failed = [], []
     for path in created:
+        folder, name = os.path.split(host(path))
         try:
-            st = os.lstat(host(path))
-        except FileNotFoundError:
+            try:
+                st = os.lstat(host(path))
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISDIR(st.st_mode):
+                    shutil.rmtree(host(path))
+                else:
+                    os.unlink(host(path))
+            folder_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(folder_fd)  # so that a power cut can't bring it back
+            finally:
+                os.close(folder_fd)
+            names = os.listdir(folder)
+            if not names:  # a failed read can look like an empty folder
+                raise Refusal("its folder lists nothing, not even nomad.hcl")
+            if name in names:
+                raise Refusal("removed, although its folder still lists it" if st else
+                              "no such file, although its folder lists it")
+        except Exception as exc:  # noqa: BLE001 - every path is tried and recorded
+            failed.append({"path": path, "error": str(exc)})
             continue
-        if stat.S_ISDIR(st.st_mode):
-            shutil.rmtree(host(path))
-        else:
-            os.unlink(host(path))
-        removed.append(path)
-    return removed
+        if st is not None:
+            removed.append(path)
+    return {"removed": removed, "failed": failed}
 
 
 def acl_setup_sudo():
@@ -1783,6 +1878,14 @@ def live_nomad_addr():
     return nomad_https_addr() if text.endswith(NOMAD_TLS_BLOCK.encode()) else nomad_http_addr()
 
 
+class RestoreFailed(Refusal):
+    """A restore that did not finish; result holds what it did before."""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
 def restore_host(backup_dir, log):
     """Put back every file the backup holds and remove every path apply
     created, then start Nomad and ES. Nomad's ACL policies stay as provision
@@ -1790,33 +1893,100 @@ def restore_host(backup_dir, log):
     # The whole backup is verified before a service is touched.
     load_backup(backup_dir)
     created = load_created(backup_dir)
+    result = empty_restore_result()
     # Nothing is put back under a running service: if either will not stop,
     # the restore stops here and reports it.
     stop_service("es")
     stop_service("nomad")
     log("es and nomad stopped for the restore")
-    result = restore_files(backup_dir)
-    result["removed"] = remove_created(created)
+    files = restore_files(backup_dir)
+    removed = remove_created(created)
+    result["restored"] = files["restored"]
+    result["absent_at_backup"] = files["absent_at_backup"]
+    result["removed"] = removed["removed"]
+    failed = list(files.get("failed", [])) + list(removed.get("failed", []))
+    if failed:
+        result["failed"] = failed
+    if failed:
+        # Old and new files side by side must not start, and a host with a
+        # failed removal is not left running either.
+        log(f"restore from {backup_dir} is incomplete: {len(failed)} path(s) not back; es and nomad stay stopped")
+        raise RestoreFailed(restore_failed_message(failed), result)
     log(f"files restored from {backup_dir}; removed {result['removed']}")
-    run(["systemctl", "start", "nomad"], timeout=120, check=True)
-    addr = live_nomad_addr()
-    leader = bool(wait_for(lambda: nomad_leader_named(addr), LEADER_WAIT_SECONDS))
-    run(["systemctl", "start", "es"], timeout=120, check=True)
+    try:
+        run(["systemctl", "start", "nomad"], timeout=120, check=True)
+        addr = live_nomad_addr()
+        leader = bool(wait_for(lambda: nomad_leader_named(addr), LEADER_WAIT_SECONDS))
+        run(["systemctl", "start", "es"], timeout=120, check=True)
+    except Exception as exc:  # noqa: BLE001 - reported with what was put back
+        raise RestoreFailed(str(exc), result) from None
     log("nomad and es started")
     # ES's /health does not ask Nomad, so a Nomad without a leader fails
     # the restore here rather than passing unseen.
     if not leader:
-        raise Refusal(f"Nomad named no leader at {addr} within {LEADER_WAIT_SECONDS} s of the restore")
+        raise RestoreFailed(f"Nomad named no leader at {addr} within {LEADER_WAIT_SECONDS} s of the restore", result)
     log(f"nomad has a named leader at {addr}")
     return result
 
 
+def host_state():
+    """The services, the health answers and an active Nomad without a leader,
+    each read once and without waiting. A read that fails, or that has no
+    answer for some services, is named in "error"; what could be read is still
+    reported."""
+    state, errors = {}, []
+    for name, read in (("services", services_answer), ("health", lambda: (service_health(), None))):
+        try:
+            state[name], problem = read()
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            problem = exc
+        if problem is not None:
+            errors.append(f"{name}: {problem}")
+    # Nomad can stay active without a leader, for example on a full disk, and
+    # no health answer shows it. Named only when there is none, so the report
+    # of a good state stays as it was.
+    if state.get("services", {}).get("nomad") == "active":
+        try:
+            addr = live_nomad_addr()
+            if not nomad_leader_named(addr):
+                state["nomad_leader"] = f"none at {addr}"
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            errors.append(f"nomad: {exc}")
+    if errors:
+        state["error"] = "; ".join(errors)
+    return state
+
+
+def state_problem(state):
+    """Why a state that host_state read is not one check would accept, or
+    None. It judges only what the report shows. ES's /health asks neither
+    Nomad nor Docker, so a stopped service counts by itself."""
+    if "error" in state:
+        return f"the host's state could not be read in full ({state['error']})"
+    stopped = [name for name in SERVICES if state["services"].get(name) != "active"]
+    if stopped:
+        return f"not every service is active ({', '.join(stopped)})"
+    if not healthy(state["health"]):
+        return NOT_READY
+    if "nomad_leader" in state:
+        return "Nomad is active but names no leader"
+    return None
+
+
 def health_after_restore():
+    """Wait until ES and AGS are ready, then look at the host once more. That
+    last look, the one the report shows, decides: a service can stop right
+    after its ready answer. A wait that ends with an exception counts as a
+    state that could not be read."""
+    waited = None
     try:
-        ok = wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
-        return bool(ok), {"services": services_active(), "health": service_health()}
+        wait_for(lambda: healthy(service_health()), ES_WAIT_SECONDS)
     except Exception as exc:  # noqa: BLE001 - reported, never raised
-        return False, {"error": str(exc)}
+        waited = exc
+    state = host_state()
+    if waited is not None:
+        state.setdefault("error", f"health: {waited}")
+    return state_problem(state) is None, state
 
 
 class Interrupted(Exception):
@@ -1831,10 +2001,37 @@ def ignore_interrupts():
         signal.signal(signum, signal.SIG_IGN)
 
 
+HELD_INTERRUPTS = None
+
+
+@contextlib.contextmanager
+def hold_interrupts():
+    """Record the first interrupt signal and set any later one aside while a
+    command is being started, then raise Interrupted once the command exists
+    or could not start. Signal dispositions stay as they are inside, so a
+    child forked there starts with the same signal settings as before."""
+    global HELD_INTERRUPTS
+    HELD_INTERRUPTS = 0
+    try:
+        yield
+    finally:
+        signum = HELD_INTERRUPTS
+        if signum:
+            ignore_interrupts()
+        HELD_INTERRUPTS = None
+        if signum:
+            raise Interrupted(f"signal {signum}")
+
+
 def raise_interrupted(signum, _frame):
     # The first signal ends the forward path. Any later one is ignored from
     # this point, so it cannot break off the drain of a command or the
     # rollback.
+    global HELD_INTERRUPTS
+    if HELD_INTERRUPTS is not None:
+        if HELD_INTERRUPTS == 0:
+            HELD_INTERRUPTS = signum
+        return
     ignore_interrupts()
     raise Interrupted(f"signal {signum}")
 
@@ -1868,6 +2065,21 @@ def cmd_check(args):
     say(json.dumps(report, indent=2, sort_keys=True))
     if blockers:
         raise Refusal(f"{len(blockers)} blocker(s); nothing was changed")
+
+
+def report_and_record(report, summary_path):
+    """Print the report, then write it to summary.json. In this order, because
+    a full or read-only disk, which can be what broke the run, must not keep
+    the report from being seen. Returns where the report is, for the last line,
+    and whether the summary was written."""
+    report["output_lost"] = OUTPUT["lost"]
+    say(json.dumps(report, indent=2, sort_keys=True))
+    report["output_lost"] = OUTPUT["lost"]
+    try:
+        write_summary(summary_path, report)
+    except OSError as exc:
+        return f"summary.json could not be written ({exc}); keep the report above, it is the only copy", False
+    return f"summary {summary_path}", True
 
 
 def cmd_apply(args):
@@ -1933,20 +2145,34 @@ def cmd_apply(args):
         report["failure"] = repr(failure)
         try:
             report["rollback"] = restore_host(backup_dir, log)
+        except RestoreFailed as rexc:
+            report["result"] = "rollback_failed"
+            report["rollback"] = rexc.result
+            report["rollback_failure"] = repr(rexc)
+            report["after_rollback"] = host_state()
         except Exception as rexc:  # noqa: BLE001
             report["result"] = "rollback_failed"
+            report["rollback"] = empty_restore_result()
             report["rollback_failure"] = repr(rexc)
+            report["after_rollback"] = host_state()
         else:
             ok, report["after_rollback"] = health_after_restore()
             report["result"] = "rolled_back" if ok else "rolled_back_unhealthy"
-        report["output_lost"] = OUTPUT["lost"]
-        write_summary(summary_path, report)
-        say(json.dumps(report, indent=2, sort_keys=True))
-        raise Refusal(f"apply failed; result {report['result']}; summary {summary_path}")
-    report["after"] = {"services": services_active(), "health": service_health()}
-    report["output_lost"] = OUTPUT["lost"]
-    write_summary(summary_path, report)
-    say(json.dumps(report, indent=2, sort_keys=True))
+            if not ok:
+                report["after_rollback_problem"] = state_problem(report["after_rollback"])
+        where, _ = report_and_record(report, summary_path)
+        raise Refusal(f"apply failed; result {report['result']}; {where}")
+    report["after"] = host_state()
+    problem = state_problem(report["after"])
+    if problem is not None:
+        # In place, but not a good end, also for a reader of the file alone.
+        report["result"] = "applied_unhealthy"
+        report["after_problem"] = problem
+    where, recorded = report_and_record(report, summary_path)
+    if problem is not None:
+        raise Refusal(f"the upgrade is in place, but {problem}, after it; {where}")
+    if not recorded:
+        raise Refusal(f"apply finished with result {report['result']}; {where}")
     log("summary written to " + summary_path)
 
 
@@ -1961,17 +2187,24 @@ def cmd_rollback(args):
     # cannot: apply refuses a box with a binding, holds the lock from its first
     # read, and its backup is its own).
     refuse_split_trust(load_backup(args.backup_dir), args.backup_dir)
-    result = restore_host(args.backup_dir, say)
+    try:
+        result = restore_host(args.backup_dir, say)
+    except RestoreFailed as exc:
+        say(json.dumps({"restored": exc.result, "after": host_state()}, indent=2, sort_keys=True))
+        raise Refusal(str(exc)) from None
+    except Exception as exc:  # noqa: BLE001
+        say(json.dumps({"restored": empty_restore_result(), "after": host_state()}, indent=2, sort_keys=True))
+        raise Refusal(str(exc)) from None
     ok, after = health_after_restore()
     say(json.dumps({"restored": result, "after": after}, indent=2, sort_keys=True))
     if not ok:
-        raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")
+        raise Refusal(f"{state_problem(after)}, after the rollback")
 
 
 # --- go build info ---
 # Go build info, read from a binary without running it: the Go version, the
 # main package and the build settings, as `go version -m` prints them. The
-# AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py), the ES upgrade
+# service upgrade (scripts/internal/remote_alpha_upgrade_service.py), the ES upgrade
 # (scripts/internal/remote_alpha_upgrade_es.py) and the ES binary deployment's
 # build (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
 # block word for word, and a test holds them together. It raises the
@@ -2037,6 +2270,7 @@ def go_build_info(blob):
     if len(modinfo) >= 33 and modinfo[-17] == ord("\n"):
         modinfo = modinfo[16:-16]
     try:
+        version = version.decode("utf-8")
         lines = modinfo.decode("utf-8").splitlines()
         main = next((line.split("\t")[1] for line in lines if line.startswith("path\t")), None)
         pairs = [line[len("build\t"):].partition("=")[::2] for line in lines if line.startswith("build\t")]
@@ -2045,7 +2279,7 @@ def go_build_info(blob):
         raise Refusal("the Go build info is not readable") from None
     if len(settings) != len(pairs):
         raise Refusal("the Go build info repeats a build setting")
-    return version.decode("utf-8"), main, settings
+    return version, main, settings
 
 
 def build_stamp(blob, what):
@@ -2173,7 +2407,7 @@ def build_settings_problem(blob, what):
 # the binaries (files) come from the clone too, each read once and compared
 # with the commit's tree by its git blob hash and mode before the clone's
 # last comparison, so they are the commit's by construction and never the
-# caller's worktree copies. The AGS upgrade (scripts/internal/remote_alpha_upgrade_ags.py),
+# caller's worktree copies. The service upgrade (scripts/internal/remote_alpha_upgrade_service.py),
 # the ES upgrade (scripts/internal/remote_alpha_upgrade_es.py) and the ES
 # binary deployment's build
 # (scripts/internal/remote_alpha_deploy_es_binaries_build.py) carry this
@@ -2440,8 +2674,10 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     up from the folder reached so far, which after a link is where the link
     led. Every folder and link reached is judged, so a link in the middle of
     a path, and the folder that holds it, are judged too, however many links
-    the path passes through (RT95-1 of the red-team of PR 95). On macOS a
-    folder or file on a volume that ignores ownership is refused
+    the path passes through (RT95-1 of the red-team of PR 95). A folder is
+    judged by its name first, so that no other account can put something else
+    there, and then from inside, by its entry ".", as the build finds it. On
+    macOS a folder or file on a volume that ignores ownership is refused
     (build_volume_problem, RT95-4)."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return [f"{path!r} is not an absolute path"]
@@ -2450,9 +2686,10 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     volumes = set()
 
     def judge(shown, st, sticky):
-        if (shown, sticky) in judged:
+        look = (shown, sticky, st.st_dev, st.st_ino)
+        if look in judged:
             return
-        judged.add((shown, sticky))
+        judged.add(look)
         # Once for each volume reached, by its first folder or file: a
         # link lies on the volume of the folder that holds it.
         if BUILD_VOLUME_FLAGS and not stat.S_ISLNK(st.st_mode) and st.st_dev not in volumes:
@@ -2502,6 +2739,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                 names = [part for part in target.split("/") if part] + names
             elif stat.S_ISDIR(st.st_mode):
                 judge(shown, st, True)
+                judge(shown, os.stat(os.path.join(shown, ".")), True)
                 real = shown
             elif names:
                 return found() + [f"{shown} is not a folder"]
@@ -2510,11 +2748,13 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         if names:
             if kind == "file":
                 return found() + [f"{path} does not exist"]
-            mode = stat.S_IMODE(os.lstat(real).st_mode)
+            mode = stat.S_IMODE(os.stat(os.path.join(real, ".")).st_mode)
             if mode & 0o022 and mode & stat.S_ISVTX:
                 problems.append(f"{path} does not exist, and another account could make it first in {real}")
             return found()
-        st = os.lstat(real)
+        st = inside = os.lstat(real)
+        if stat.S_ISDIR(st.st_mode):
+            inside = os.stat(os.path.join(real, "."))
     except OSError as exc:
         return found() + [f"{exc.filename or path}: {exc.strerror}"]
     # Where the path leads, judged as the path itself.
@@ -2526,6 +2766,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         return found() + [f"{real} is not a folder"]
     else:
         judge(real, st, sticky_ok)
+        judge(real, inside, sticky_ok)
     if walk:
         def walk_error(exc):
             problems.append(f"{exc.filename}: {exc.strerror}")
@@ -2534,7 +2775,9 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
             for name in dirs + files:
                 entry = os.path.join(top, name)
                 try:
-                    st = os.lstat(entry)
+                    st = inside = os.lstat(entry)
+                    if stat.S_ISDIR(st.st_mode):
+                        inside = os.stat(os.path.join(entry, "."))
                 except OSError as exc:
                     problems.append(f"{entry}: {exc.strerror}")
                     continue
@@ -2544,6 +2787,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     problems.append(f"{entry} is neither a folder nor a regular file")
                 else:
                     judge(entry, st, False)
+                    judge(entry, inside, False)
     return found()
 
 
@@ -2666,11 +2910,17 @@ def blob_problem(path, mode, oid):
         return "is missing"
     except OSError:
         return "differs from the commit"
-    with os.fdopen(fd, "rb") as handle:
-        st = os.fstat(handle.fileno())
+    try:
+        st = os.fstat(fd)
         if mode not in (b"100644", b"100755") or not stat.S_ISREG(st.st_mode) or \
                 bool(st.st_mode & stat.S_IXUSR) != (mode == b"100755"):
             return "differs from the commit"
+        handle = os.fdopen(fd, "rb")
+        fd = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    with handle:
         data = handle.read()
     digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % len(data) + data)
     return None if digest.hexdigest() == oid else "differs from the commit"

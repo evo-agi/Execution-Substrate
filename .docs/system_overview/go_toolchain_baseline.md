@@ -109,14 +109,43 @@ only on macOS and runs no test. Another step fails when `gofmt -l .` names a
 file or exits with an error, so every Go file of the repository, whatever its
 build constraints, has to be as `gofmt` of that Go version writes it.
 
+The runner builds, vets and tests with cgo on, and the CGO-free builds of
+section 4 have it off. Four more steps are for those builds. Two run
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...` and
+`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...`. The third fails when a
+package of the module, or a package that one of them imports outside a test,
+has a file that uses cgo on either architecture, unless it is `net`, `os/user`
+or `runtime/cgo` of the standard library: the first two have a second version
+that works without cgo, and a CGO-free build does not need the third. It
+covers what the module imports with cgo on and what it imports with cgo off.
+The two builds do not see every such package: with cgo off, `./...` leaves out
+a package whose files all use cgo, and a package may have other files for that
+case, which build and then fail when they run. The fourth fails when either
+CGO-free build has other packages than the build with cgo on linux/amd64, the
+one that the workflow vets and tests. Without it, `./...` would leave out a
+command whose files all have a build constraint that a CGO-free build does not
+meet, and the two builds would pass.
+
+The tests run with cgo on, so they use the cgo code of `net` and `os/user`,
+and a CGO-free build uses the other code of those two packages. `syscall`
+works differently too: in a program that is linked with cgo,
+`AllThreadsSyscall` and `AllThreadsSyscall6` always fail with `ENOTSUP`, and
+the functions that set user and group IDs call the C library.
+`es-runtime-support` drops its privileges with these functions, so a test that
+calls that code in its own process fails on this runner. The `es/app` tests
+check the drop in a container, with an `es-runtime-support` that they build
+with cgo off.
+
 Before the tests, the workflow installs Nomad 2.1.1, Vault 2.2.2 and
 SPIRE 1.14.4 from release downloads that it checks against reviewed SHA-256
 values, and pulls the container images that the tests run by reviewed digest.
 It pulls them from `public.ecr.aws/docker/library`, the copy of the Docker
 official images on Amazon ECR Public, which serves them under the same
 digests, and tags each with the name that the tests use.
-ECR Public takes one pull a second from a client that has not signed in, so
-a pull that fails waits and tries again, five tries in all.
+When ECR Public refuses a pull, the step asks `mirror.gcr.io/library`,
+Google's cache of Docker Hub images, for the same digest. When both refuse,
+it waits and tries again, five tries in all. Docker checks what it receives
+against the digest, so neither registry can serve other content.
 It reads the SPIRE value from `scripts/internal/spire_release.sha256`, the pin
 file that `scripts/72_supported_local_setup.sh` and
 `scripts/73_supported_local_proof.sh` check SPIRE against, so CI and those
@@ -264,7 +293,13 @@ self-check runs in the job of the shard `scripts-gate`, after its units, so
 that a run of the workflow takes three macOS runners and not four: GitHub runs
 only a few macOS jobs of an account at a time. `go_test_gate.py` takes that
 package pattern as an optional third argument; without it the gate covers
-every package of the module. Each
+every package of the module. The Linux workflow checks the macOS list as well,
+in the job that builds and vets, with `go_test_gate.py check-list` for
+`GOOS=darwin GOARCH=arm64`. That step fails when a line is not of one of the
+two kinds, names a package that `./scripts/...` does not name, or names a test
+that no test file of its package holds for macOS. So a wrong line fails within
+minutes and without a macOS runner. The step builds and runs no test: whether
+a listed test still fails, or still skips itself, shows only on macOS. Each
 macOS shard job has a limit of 120 minutes, so a test binary that hangs there
 also reaches the gate's limit of 60 minutes inside the job. The job
 `test on macOS`, the check that the branch rules require, checks the records

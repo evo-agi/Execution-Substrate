@@ -51,11 +51,15 @@ itself. [Components](#components) below says what each part does.
    and its evidence from ARS and checks them against the signed runtime trust
    that EGS publishes. ES asks EGS for that trust at each admission, so a
    revocation applies to the next request. Missing or
-   corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
-   runs them and then hands the run off.
+   corrupt evidence means the request is refused. `prepare` runs these checks
+   on the requested package without starting anything; `submit` runs them and
+   then hands the run off. For a mount, `prepare` checks only the form of the
+   mount request: its digest, target path and declared target. It does not look
+   up a mounted artifact, its signature or a revocation; `submit` does.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
-   container. A workload that needs secrets gets an identity from SPIRE and
-   logs in to Vault itself, so ES does not handle the workload's tokens or
+   container. Every run but those on the agent runtime profile gets an identity
+   from SPIRE before its workload starts. A workload that needs secrets logs in
+   to Vault with it itself, so ES does not handle the workload's tokens or
    secrets.
 4. **Observe.** The caller reads status, logs and the retained result through
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
@@ -179,7 +183,7 @@ High-level layout:
 
 - `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
 - `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, the services' way to the store that holds their secrets in `internal/secretstore/`, the limit for configured timeouts in `internal/timeoutlimit/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs
@@ -224,5 +228,7 @@ Supporting references:
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
 - [.docs/execution_lifecycle/run_record.md](.docs/execution_lifecycle/run_record.md) for the planned run record: what ES itself is to keep about each run it admits
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
+- [.docs/system_overview/secret_store.md](.docs/system_overview/secret_store.md) for how the services get their secrets and signatures from a secret store
+- [.docs/system_overview/named_workload_identities.md](.docs/system_overview/named_workload_identities.md) for the planned build of named workload identities: the order of the work, SPIRE, Vault and what the owner has to do
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
 - [.docs/system_overview/capability_probing.md](.docs/system_overview/capability_probing.md) for capability-sensitive validation rules

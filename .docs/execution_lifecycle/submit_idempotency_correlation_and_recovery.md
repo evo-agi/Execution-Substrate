@@ -62,6 +62,9 @@ unauthorized, unavailable-correlation, same-caller run-reference disclosure
 policy, and Coordinator-progression eligibility. The private persistence source
 in the same package adds a backend-neutral claim-store port, durable semantic
 service, durable-record codec, shared conformance suite, and SQLite
+implementation. The port covers claim establish/load/CAS, fresh load, progress
+writes, replay-key use, operational admission, operational writer turns,
+operational expiry and replay-object allocation; SQLite remains its only
 implementation. It is not wired to current submit. It implements no public DTO,
 producer declaration field, staging behavior, Nomad behavior, recovery route,
 runtime configuration, or runtime integration.
@@ -524,7 +527,8 @@ and trust presence/bytes are mandatory additional effect-shaping checks; they
 do not add model categories or change its masks. The builder applies the
 existing aggregate captured-material budget first. It revalidates each
 already captured compressed mount sequentially with the existing governed
-mount parser and the same per-mount and aggregate body/stream limits, and
+mount parser and the same per-mount and aggregate body/stream limits and shared
+file-and-folder limit, and
 compares ordered parsed names, kinds, full normalized modes, content lengths
 and bytes. It does not refetch, reread signed evidence, write staging, invent
 a signed digest, run a third archive interpreter, or reinterpret a stored name
@@ -980,7 +984,7 @@ missing, revoked or mixed keys and unauthorized callers remain nondisclosing
 refusals. A refused unmarked first-effect cut withholds run/receipt and
 reports denied or unavailable while its
 earlier acknowledged or uncertain write disposition remains accurate. A retry
-that attempts no cut, such as recovery or a stamped-but-unmarked retry,
+that attempts no cut, such as recovery or the retry of a marked claim,
 returns the stored run to its authenticated original caller and sends no
 trust request.
 
@@ -1239,9 +1243,10 @@ one-document because no rule bounds Nomad's echo of the job, which carries
 ES's own job fields and environment entries besides caller-environment
 aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request
 body); and
-successful authenticated public Logs remain unbounded opaque workload output.
+successful authenticated public Logs are opaque workload output of at most
+64 MiB (contracts.md section 8).
 Non-success Nomad bodies are not public or ordinary-log diagnostics. B2 does
-not select a universal provider-response or workload-output limit.
+not select a universal provider-response limit.
 `preparedAdmission` is fixed-redacted under ordinary formatting and remains
 `{}` under ordinary JSON; that bounded defense does not cover reflection,
 `unsafe`, malicious same-package code, arbitrary serialization, or secure
@@ -1391,6 +1396,19 @@ The section 10 classes map as follows.
 | conflict | 409 | `rejected` | `submit_key_conflict` | no |
 | expired or unavailable correlation | 410 | the class its tombstone recorded (`accepted`, `rejected` or `unknown`); `unknown` for a key that names another installation | `submit_key_expired` | no |
 | unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
+
+After a `pending` answer the caller resends the same body and key. The resend
+goes on with the same run where the earlier attempt stopped, also after the
+end of the ES process
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
+There is one exception: a claim that was stored for another Nomad or job
+template than ES is set up for now, for example before an upgrade of Nomad. ES
+sends nothing for it and cannot read what became of it, so it answers `pending`
+even if Nomad accepted the job. A claim with a receipt or a recorded refusal
+keeps that answer. Any other one answers `submit_key_expired` with `unknown`
+once it has expired. For such a claim `pending` does not prove that the work
+did not run, so the caller checks that in Nomad before sending it under a new
+key.
 
 A 410 answer does not change on resend; with `unknown`, the caller checks
 whether the work ran before sending it under a new key. Another body under an

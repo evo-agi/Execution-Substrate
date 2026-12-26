@@ -3,12 +3,23 @@
 package admission
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
+
+func descriptorInventoryDirectoryForTest() string { return "/dev/fd" }
+
+func descriptorPathForTest(fd int) (string, bool) {
+	path, err := darwinDescriptorPath(fd)
+	if err != nil {
+		return "", false
+	}
+	return path, true
+}
 
 func TestDarwinStagingCustodyUsesNoFollowAnyAndExclusiveRename(t *testing.T) {
 	root := physicalTestTempDir(t)
@@ -94,7 +105,7 @@ func TestDarwinStagingCustodyRevalidationRefusesRootReplacementAndRetainsIt(t *t
 	if err := os.WriteFile(filepath.Join(root, runID, "replacement"), []byte("retain"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err == nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err == nil {
 		t.Fatal("handoff revalidation accepted a replaced visible run root")
 	}
 	if content, err := os.ReadFile(filepath.Join(root, runID, "replacement")); err != nil || string(content) != "retain" {

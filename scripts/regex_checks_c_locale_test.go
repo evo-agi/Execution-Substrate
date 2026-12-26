@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // A bash regular expression (=~) is matched by the C library, where a range
@@ -32,6 +34,7 @@ import (
 // subshell form.
 // (backlog SCRIPT-LOCALE-2; strategy/duet-wave5-6-reports-triage.md §3.2.)
 func TestEveryBashRegexMatchRunsInTheCLocale(t *testing.T) {
+	t.Parallel()
 	sitesByFile := map[string]int{}
 	err := filepath.WalkDir(executionSubstrateRepoRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -82,8 +85,10 @@ func TestEveryBashRegexMatchRunsInTheCLocale(t *testing.T) {
 
 // The shapes the scan claims to judge, each with the verdict it gives. It is
 // a text scan, not a bash parser: a =~ inside a quoted string or an eval is
-// judged as code, and a variable that holds an operator is not seen.
+// judged as code, and a variable that holds an operator is not seen. Of the
+// quotes it reads only those around a C-locale opening.
 func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, source string
 		sites        int
@@ -106,6 +111,23 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		// written as a test of its own.
 		{"a match in a second test of the same subshell", `(LC_ALL=C; [[ -n $a ]] && [[ $b =~ ^[0-9]+$ ]])`, 1, []string{bashRegexOutsideCLocale}},
 		{"a match after a bracket expression in the same test", `(LC_ALL=C; [[ $a =~ [[:space:]] || $b =~ ^x$ ]])`, 2, []string{bashRegexOutsideCLocale}},
+		// The opening counts only as code: one that is text in a string opens
+		// no subshell for a match after the string.
+		{"a match after a double-quoted opening", `echo "(LC_ALL=C; [["; [[ $b =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a match in a test that compares with a quoted opening", `[[ $s == '(LC_ALL=C; [[' && $b =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a match after the last line of a string that ends in an opening", "echo \"a\n(LC_ALL=C; [[\"; [[ $b =~ ^[0-9]+$ ]]", 1, []string{bashRegexOutsideCLocale}},
+		{"a match after a quoted opening and an escaped quote", `echo "\"(LC_ALL=C; [[ \""; [[ $b =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a match after a single-quoted opening and a backslash", `echo '(LC_ALL=C; [[ \'; [[ $b =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a match after an escaped opening", `echo \(LC_ALL=C; [[ $b =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
+		{"a quoted value before the match", `(LC_ALL=C; [[ "$v" =~ ^[0-9]+$ && 'a' == "$w" ]])`, 1, nil},
+		{"a string before the subshell", `echo "it's" && (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])`, 1, nil},
+		{"an escaped quote before the subshell", `echo \" && (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]])`, 1, nil},
+		{"a subshell in a single-quoted script", `ssh host '(LC_ALL=C; [[ "$v" =~ ^[0-9]+$ ]])'`, 1, nil},
+		{"a subshell in a double-quoted script", `ssh host "(LC_ALL=C; [[ \"\$v\" =~ ^[0-9]+\$ ]])"`, 1, nil},
+		{"a subshell in a quoted command substitution", `v="$( (LC_ALL=C; [[ $v =~ ^[0-9]+$ ]]) && echo yes)"`, 1, nil},
+		// Refused although it works: the scan takes the inner quotes for the
+		// ends of the outer ones.
+		{"a quoted value in a quoted command substitution", `v="$( (LC_ALL=C; [[ "$v" =~ ^[0-9]+$ ]]) && echo yes)"`, 1, []string{bashRegexOutsideCLocale}},
 		{"another locale in the subshell", `(LC_ALL=C.UTF-8; [[ $v =~ ^[0-9]+$ ]])`, 1, []string{bashRegexOutsideCLocale}},
 		{"LC_ALL=C only as a command prefix", `LC_ALL=C [[ $v =~ ^[0-9]+$ ]]`, 1, []string{bashRegexOutsideCLocale}},
 		// A plain assignment would change the locale for the rest of the
@@ -173,7 +195,9 @@ func TestBashRegexLocaleScanJudgesItsShapes(t *testing.T) {
 		{"BASH_REMATCH read inside the same subshell", "(LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]] && echo \"${BASH_REMATCH[1]}\")", 1, []string{bashRegexSubshellRematch}},
 		{"BASH_REMATCH read at the top level after a call", "f() {\n  (LC_ALL=C; [[ $v =~ ^([0-9]+)$ ]])\n}\nf\necho \"${BASH_REMATCH[1]}\"", 1, nil},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			sites, problems := bashRegexLocaleProblems(tc.source)
 			var whys []string
 			for _, problem := range problems {
@@ -210,7 +234,8 @@ var (
 // comments and what is wrong with them. A =~ is in the C locale when, on its
 // own line, it stands in the first test of a "(LC_ALL=C; [[" opening, that
 // is, no "]]" comes between that opening and it (the subshell cannot close
-// inside its first test, however the line goes on after it); or,
+// inside its first test, however the line goes on after it) and the opening
+// is not text in a string that ends before it (bashOpeningIsText); or,
 // outside a heredoc, when an earlier line of the same function (opened at
 // the start of a line, closed by a line that starts with "}") is a local
 // that sets LC_ALL=C; or, inside a heredoc, when an earlier line of the same
@@ -316,7 +341,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 			sites++
 			before := line[:offset+at]
 			open := strings.LastIndex(before, bashCLocaleOpening)
-			inSubshell := open >= 0 && !strings.Contains(before[open:], "]]")
+			inSubshell := open >= 0 && !strings.Contains(before[open:], "]]") && !bashOpeningIsText(before, open)
 			if !scopeCLocale && !inSubshell {
 				outside = true
 			}
@@ -343,6 +368,38 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 	return sites, problems
 }
 
+// bashOpeningIsText reports whether the C-locale opening at line[open:] is
+// text for whatever stands at the end of line, and so opens no subshell for
+// it: its parenthesis is escaped, the quote it stands in closes before the
+// end, or a quote that opens after it is still open there, as on the last
+// line of a longer string. An opening and a match in one quoted string are a
+// script for another shell and stay together. It reads one line and knows
+// only ', " and \: it takes the inner quotes of "$( … "$v" … )" for the ends
+// of the outer ones.
+func bashOpeningIsText(line string, open int) bool {
+	if open > 0 && line[open-1] == '\\' {
+		return true
+	}
+	var quote byte
+	quoted := false // the quote that is open now holds the opening
+	for i := 0; i < len(line); i++ {
+		if i == open {
+			quoted = quote != 0
+		}
+		switch c := line[i]; {
+		case c == '\\' && quote != '\'':
+			i++
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case c == quote && quoted:
+			return true
+		case c == quote:
+			quote = 0
+		}
+	}
+	return quote != 0 && !quoted
+}
+
 // The four range checks that took a value when their arithmetic failed now
 // refuse a value with a non-ASCII digit, in the C locale and in a UTF-8
 // one, read a leading 0 as decimal, and hand later steps a plain decimal
@@ -351,6 +408,7 @@ func bashRegexLocaleProblems(source string) (int, []bashRegexLocaleProblem) {
 // 08 passed the Nomad CPU override; under en_US.UTF-8, "١٢٠" passed the
 // rollback check and "²" the supported-local Nomad port.
 func TestRangeChecksRefuseNonASCIIDigitsAndReadLeadingZerosAsDecimal(t *testing.T) {
+	t.Parallel()
 	const utf8Locale = "en_US.UTF-8"
 	// The UTF-8 rows mean something only where bash's =~ outside the C locale
 	// takes these digits for [0-9]: on Linux, whose C library is glibc, that
@@ -377,9 +435,7 @@ func TestRangeChecksRefuseNonASCIIDigitsAndReadLeadingZerosAsDecimal(t *testing.
 		t.Fatal(err)
 	}
 	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, filepath.Join(fakeBin, "nomad"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
 	type check struct {
 		name string
 		// run returns what the check took (the value later steps use) and
