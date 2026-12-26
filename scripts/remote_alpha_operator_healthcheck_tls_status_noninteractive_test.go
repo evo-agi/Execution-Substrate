@@ -822,7 +822,7 @@ print("ok")
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveRemoteCollectorPureFunctions(t *testing.T) {
-	// Not parallel: it looks through the whole temporary folder for residue.
+	// Not parallel: it looks through the shared temporary folder for residue.
 	tmpDir := t.TempDir()
 	// Certificates made by Go's x509 package, so that the collector's DER
 	// decoding is checked against real certificates and not only against the

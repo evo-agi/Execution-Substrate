@@ -1942,6 +1942,7 @@ func spireAgentGuardCheck(doc map[string]any, name string) (string, string) {
 // Without root, TestRemoteAlphaSPIREAgentTimerInstallChecks covers the same
 // check by expecting root as the owner of directories the test user owns.
 func TestRemoteAlphaSPIREAgentPinRefusesACopyDirectoryAnotherAccountOwns(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give the directory another owner")
 	}
@@ -1968,6 +1969,7 @@ func TestRemoteAlphaSPIREAgentPinRefusesACopyDirectoryAnotherAccountOwns(t *test
 }
 
 func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
+	t.Parallel()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -1984,6 +1986,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	}
 
 	t.Run("inspect_plans_an_install", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		_, doc := a.run("inspect")
 		if doc["ok"] != true || !strings.Contains(strings.Join(func() []string {
@@ -1997,12 +2000,14 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("pin_refuses_its_own_file_when_group_writable", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.chmod(a.module, 0o664)
 		_, doc := a.run("inspect")
 		refusal(t, doc, "pin installs a copy of it for the refresh timer only when")
 	})
 	t.Run("pin_refuses_a_copy_directory_others_can_write", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		d := filepath.Join(a.root, "usr/local/libexec")
 		if err := os.Mkdir(d, 0o755); err != nil {
@@ -2013,12 +2018,14 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		refusal(t, doc, d+" is ")
 	})
 	t.Run("pin_refuses_when_the_parent_of_the_copy_directories_is_writable", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.chmod(filepath.Join(a.root, "usr/local"), 0o775)
 		_, doc := a.run("inspect")
 		refusal(t, doc, filepath.Join(a.root, "usr/local")+" is ")
 	})
 	t.Run("status_flags_a_copy_others_can_write", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.enabledTimer()
 		_, doc := a.run("timer-check-0666")
@@ -2027,6 +2034,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("timer_check_ok", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.enabledTimer()
 		_, doc := a.run("timer-check-0644")
@@ -2035,6 +2043,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("status_flags_a_disabled_timer", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		_, doc := a.run("timer-check-0644")
 		if state, detail := spireAgentGuardCheck(doc, "refresh timer"); state != "attention" || !strings.Contains(detail, "is disabled and inactive") {
@@ -2042,6 +2051,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("status_flags_a_stopped_timer", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.units[spireAgentHelperRefreshUnit+".timer"]["UnitFileState"] = "enabled"
 		_, doc := a.run("timer-check-0644")
@@ -2050,6 +2060,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("install_that_systemd_does_not_load_is_rolled_back_and_disabled", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.units[spireAgentHelperRefreshUnit+".service"] = map[string]string{"LoadState": "not-found"}
 		_, doc := a.run("install")
@@ -2068,6 +2079,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("install_whose_files_change_before_the_check_fails", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.extra["reload_mutates"] = filepath.Join(a.root, "etc/systemd/system", spireAgentHelperRefreshUnit+".service")
 		_, doc := a.run("install")
@@ -2083,6 +2095,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		return code, res, msg
 	}
 	t.Run("refresh_writes_the_server_bundle", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		code, res, msg := refreshDoc(t, a, "refresh")
 		if code != 0 || res != "ok" || !strings.HasPrefix(msg, "refreshed") {
@@ -2093,6 +2106,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_waits_for_no_one_holding_the_lock", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		code, res, msg := refreshDoc(t, a, "refresh-locked")
 		if code != 1 || res != "refused" || !strings.Contains(msg, "another run of this helper holds the lock") {
@@ -2103,6 +2117,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_refuses_a_config_spire_does_not_confirm", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.write(filepath.Join(a.root, "validate-rc"), "1", 0o644)
 		code, res, msg := refreshDoc(t, a, "refresh")
@@ -2111,6 +2126,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_refuses_a_bundle_path_that_is_a_symlink", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		target := filepath.Join(a.root, "elsewhere.pem")
 		a.write(target, "", 0o644)
@@ -2127,6 +2143,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_refuses_a_missing_bundle_directory", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		bundle := filepath.Join(a.root, "etc/spire/missing/bootstrap-bundle.pem")
 		a.layout["bundle_path"] = bundle
@@ -2139,6 +2156,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 
 	// systemd must run the unit files pin wrote, and nothing else.
 	t.Run("status_flags_a_drop_in", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.enabledTimer()
 		dropin := a.unitPath(".service") + ".d/override.conf"
@@ -2149,6 +2167,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("status_flags_a_unit_systemd_loads_from_elsewhere", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.enabledTimer()
 		elsewhere := filepath.Join(a.root, "run/systemd/system", spireAgentHelperRefreshUnit+".timer")
@@ -2159,6 +2178,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("status_flags_a_unit_systemd_has_not_reloaded", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.enabledTimer()
 		a.units[spireAgentHelperRefreshUnit+".service"]["NeedDaemonReload"] = "yes"
@@ -2168,18 +2188,21 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("pin_refuses_to_install_around_a_drop_in", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.units[spireAgentHelperRefreshUnit+".timer"]["DropInPaths"] = a.unitPath(".timer") + ".d/x.conf"
 		_, doc := a.run("inspect")
 		refusal(t, doc, spireAgentHelperRefreshUnit+".timer has drop-ins")
 	})
 	t.Run("pin_refuses_a_unit_systemd_loads_from_elsewhere", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.units[spireAgentHelperRefreshUnit+".service"]["FragmentPath"] = filepath.Join(a.root, "run/systemd/transient", spireAgentHelperRefreshUnit+".service")
 		_, doc := a.run("inspect")
 		refusal(t, doc, "which pin does not manage")
 	})
 	t.Run("pin_reloads_systemd_when_it_has_not_loaded_the_files", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.enabledTimer()
 		_, doc := a.run("inspect-seeded")
@@ -2197,6 +2220,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	// this run writes, or the timer it enables when it writes none. The rest
 	// of the line stays the same in every case, and names every file it writes.
 	t.Run("plan_ending_matches_what_a_failed_install_puts_back", func(t *testing.T) {
+		t.Parallel()
 		for _, c := range []struct {
 			name, ending string
 			setup        func(t *testing.T, a *spireAgentGuardRoot)
@@ -2260,6 +2284,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 			},
 		} {
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentGuardRoot(t, python, openssl)
 				if c.setup != nil {
 					c.setup(t, a)
@@ -2298,6 +2323,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("install_whose_unit_gains_a_drop_in_is_rolled_back", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.extra["on_reload"] = map[string]any{spireAgentHelperRefreshUnit + ".service": map[string]string{"DropInPaths": "/run/systemd/system/x.service.d/y.conf"}}
 		_, doc := a.run("install")
@@ -2312,6 +2338,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("install_that_systemd_has_not_loaded_fails", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		a.extra["on_reload"] = map[string]any{spireAgentHelperRefreshUnit + ".timer": map[string]string{"NeedDaemonReload": "yes"}}
 		_, doc := a.run("install")
@@ -2323,6 +2350,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	// root runs: status flags each one, as pin refuses it.
 	for _, rel := range []string{"usr/local", "usr/local/libexec", "usr/local/libexec/es"} {
 		t.Run("status_flags_a_writable_helper_directory_"+strings.ReplaceAll(rel, "/", "_"), func(t *testing.T) {
+			t.Parallel()
 			a := newSPIREAgentGuardRoot(t, python, openssl)
 			a.enabledTimer()
 			if _, doc := a.run("timer-check-0644"); func() string { s, _ := spireAgentGuardCheck(doc, "refresh timer"); return s }() != "ok" {
@@ -2402,6 +2430,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}},
 	} {
 		t.Run("status_hint_follows_pin_"+c.name, func(t *testing.T) {
+			t.Parallel()
 			a := newSPIREAgentGuardRoot(t, python, openssl)
 			a.enabledTimer()
 			if _, doc := a.run("timer-check-0644"); func() string { s, _ := spireAgentGuardCheck(doc, "refresh timer"); return s }() != "ok" {
@@ -2453,6 +2482,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		failAt int
 	}{{"status_read", 1}, {"hint_read", 3}} {
 		t.Run("systemctl_failure_in_the_"+c.name+"_fails_the_timer_row", func(t *testing.T) {
+			t.Parallel()
 			a := newSPIREAgentGuardRoot(t, python, openssl)
 			a.enabledTimer()
 			if _, doc := a.run("timer-check-0644"); func() string { s, _ := spireAgentGuardCheck(doc, "refresh timer"); return s }() != "ok" {
@@ -2484,6 +2514,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	// RuntimeDirectory=): refresh creates it 0700 and refuses one that is
 	// not this user's or that others can write.
 	t.Run("refresh_creates_its_lock_directory", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		if code, res, msg := refreshDoc(t, a, "refresh"); code != 0 || res != "ok" {
 			t.Fatalf("refresh: %d %s %s", code, res, msg)
@@ -2494,6 +2525,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_refuses_a_lock_directory_others_can_write", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		d := filepath.Join(a.root, "run/es-lock")
 		if err := os.Mkdir(d, 0o700); err != nil {
@@ -2509,6 +2541,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_refuses_a_lock_directory_that_is_a_symlink", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		target := filepath.Join(a.root, "elsewhere-dir")
 		if err := os.Mkdir(target, 0o700); err != nil {
@@ -2526,6 +2559,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("a_bundle_file_written_but_unreadable_is_a_failure_that_says_so", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		_, doc := a.run("write-then-unreadable")
 		if doc["ok"] != false || doc["kind"] != "Failure" || !strings.Contains(doc["reason"].(string), "was written but does not read back as the server bundle (cannot open it)") {
@@ -2534,6 +2568,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 	})
 	// The bundle file: an oversized one is replaced, not a reason to refuse.
 	t.Run("refresh_replaces_an_oversized_bundle_file", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		bundle := a.layout["bundle_path"].(string)
 		a.write(bundle, strings.Repeat("#", 1<<20+1), 0o644)
@@ -2545,6 +2580,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 		}
 	})
 	t.Run("refresh_refuses_more_certificates_than_it_accepts", func(t *testing.T) {
+		t.Parallel()
 		a := newSPIREAgentGuardRoot(t, python, openssl)
 		var b strings.Builder
 		for i := 0; i < 17; i++ {
@@ -2567,6 +2603,7 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 // is refused before anything is parsed or written, and the next run with a
 // normal bundle succeeds.
 func TestRemoteAlphaSPIREAgentServerBundleIsBounded(t *testing.T) {
+	t.Parallel()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -2620,6 +2657,7 @@ func TestRemoteAlphaSPIREAgentServerBundleIsBounded(t *testing.T) {
 // followed by more than 1 MiB of blank lines (which the PEM parser would
 // accept) is refused while it is read, before anything is written.
 func TestRemoteAlphaSPIREAgentServerBundleOutputIsBounded(t *testing.T) {
+	t.Parallel()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -2645,6 +2683,7 @@ func TestRemoteAlphaSPIREAgentServerBundleOutputIsBounded(t *testing.T) {
 // output bound; written in 64-character lines they would exceed the 1 MiB
 // that the helper reads back, so refresh refuses and writes nothing.
 func TestRemoteAlphaSPIREAgentBundleFileSizeIsCheckedBeforeWriting(t *testing.T) {
+	t.Parallel()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -2714,6 +2753,7 @@ func spireAgentGuardBigCACert(t *testing.T, padding int) []byte {
 // OnCalendar= leaves it LoadState=bad-setting, active, with no next run.
 // (Re-check 26, S26-2, and re-check 25, N25-1.)
 func TestRemoteAlphaSPIREAgentStatusFlagsAUnitSystemdDoesNotLoad(t *testing.T) {
+	t.Parallel()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -2725,6 +2765,7 @@ func TestRemoteAlphaSPIREAgentStatusFlagsAUnitSystemdDoesNotLoad(t *testing.T) {
 	for _, suffix := range []string{".service", ".timer"} {
 		for _, load := range []string{"bad-setting", "error", "masked"} {
 			t.Run(suffix[1:]+"_"+load, func(t *testing.T) {
+				t.Parallel()
 				a := newSPIREAgentGuardRoot(t, python, openssl)
 				a.enabledTimer()
 				a.units[spireAgentHelperRefreshUnit+suffix]["LoadState"] = load
@@ -2750,6 +2791,7 @@ func TestRemoteAlphaSPIREAgentStatusFlagsAUnitSystemdDoesNotLoad(t *testing.T) {
 // Rules held by the guard tests, one readable rule function per rule in the
 // fake-command rules driver.
 func TestRemoteAlphaSPIREAgentGuardRules(t *testing.T) {
+	t.Parallel()
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -2786,6 +2828,7 @@ func TestRemoteAlphaSPIREAgentGuardRules(t *testing.T) {
 	for _, raw := range order {
 		name, _ := raw.(string)
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			res, ok := got[name].(map[string]any)
 			if !ok || res["ok"] != true {
 				t.Fatalf("%s: %v", name, res)

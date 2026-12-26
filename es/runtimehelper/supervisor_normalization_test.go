@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runstart"
 )
 
 func TestPostWorkloadNormalizationPhaseEmitsMarkerAfterSuccessfulNormalization(t *testing.T) {
@@ -177,6 +178,19 @@ func TestCombineWorkloadAndNormalizationErrorMarksSuccessfulWorkloadAsFailed(t *
 	}
 	if !strings.Contains(err.Error(), "post-workload normalization failed") {
 		t.Fatalf("expected normalization failure context, got %v", err)
+	}
+}
+
+// A workload can end with a code that the supervisor also uses. The record of the
+// end tells the two apart, so the code stays the workload's.
+func TestAWorkloadThatFailsKeepsItsExitCode(t *testing.T) {
+	for _, code := range []int{7, runStartedLateExit, runstart.StartedAgainExit} {
+		for _, normalizationErr := range []error{nil, errors.New("marker validation failed")} {
+			err := combineWorkloadAndNormalizationError(newExitError(code, errors.New("the workload exited")), normalizationErr)
+			if got := exitCodeOf(err); got != code {
+				t.Errorf("the workload ended with %d and the supervisor ends with %d (normalization: %v)", code, got, normalizationErr)
+			}
+		}
 	}
 }
 
