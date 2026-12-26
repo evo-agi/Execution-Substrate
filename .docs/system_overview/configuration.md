@@ -116,12 +116,12 @@ can write.
   that the kernel shows the service (`/proc/self/mountinfo`; the check needs
   Linux 5.8 or later). A bind mount shows a file or folder under a second name,
   so the folders above its source are held to the rule too. When another mount
-  hides the source, the next bind mount takes what has the source's name then,
-  so the way to that name is held to the rule as it is now, with its folders
-  and its mounts. What hides the source must be a whole file system and no
-  other bind mount. A symbolic link must not have the name, and in a folder
-  with the sticky bit that others can write, something of root's or of the
-  service's user must have it. A FUSE file system shows the owners and modes
+  hides the source and no other name shows it, the service does not start: the
+  next bind mount takes what has the source's name then, and nothing shows what
+  that will be. Unmount the one that hides it, or bind the source under its own
+  name. In a systemd unit that hides a folder with `TemporaryFileSystem=` or
+  `ProtectHome=tmpfs`, `BindPaths=` therefore has to show a path below that
+  folder under the same name. A FUSE file system shows the owners and modes
   that the user who runs it chooses, so that user must be root or the service's
   user. A mount goes or moves with the file or folder that it was mounted on,
   so it must not lie directly in a folder that its group or others can write,

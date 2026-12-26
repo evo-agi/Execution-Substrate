@@ -64,10 +64,8 @@ func (s Service) checkMounts(name, called, path string, seen []sight, followed m
 			}
 			continue
 		}
-		for _, place := range missing {
-			if err := s.checkHidden(name, place, table, followed); err != nil {
-				return err
-			}
+		if len(missing) > 0 {
+			return s.checkHidden(name, missing[0], table)
 		}
 	}
 	return nil
@@ -88,69 +86,35 @@ func (s Service) checkSource(name, source string, shown fs.FileInfo, followed ma
 	return s.checkAbove(name, called, source, seen, followed)
 }
 
-// checkHidden accepts the source of a mount that is not where the table has it
-// when another mount hides it there. The next mount from there takes what the
-// name then leads to. So the whole way to that name is held to the rule as it
-// is now, through what hides the source, and nobody else may be able to put a
-// link or folder of their own in its place. Only a whole file system may hide
-// it: a bind mount can itself come from below what it hides, or from the mount
-// whose source this is, and then the next one is made without it.
-func (s Service) checkHidden(name string, source place, table []mountinfo.Record, followed map[uint64]bool) error {
+// checkHidden refuses the source of a mount that is not where the table has it.
+// When another mount hides it there, the next mount from that name takes what
+// the name then leads to. Nothing in the table says what that will be: it
+// depends on every mount on that way, on those that are made again before it,
+// and on who has put something there.
+func (s Service) checkHidden(name string, source place, table []mountinfo.Record) error {
 	called := source.path + ", which " + name + " is mounted from"
-	seen, missed := lookAlong(source.path)
-	if missed != nil && !notThere(missed) {
-		return missed
-	}
-	if err := s.checkAbove(name, called, source.path, seen, followed); err != nil {
-		return err
-	}
-	hidden := false
-	for _, at := range seen {
-		shows, err := source.mountOf(at.path, table)
+	for _, step := range wayTo(source.path) {
+		_, holds, err := look(step)
+		if notThere(err) {
+			break
+		}
 		if err != nil {
 			return err
 		}
-		if at.mount == shows.ID {
-			continue
-		}
-		hidden = true
-		by := withID(table, at.mount)
-		if by < 0 || !isAt(table[by].MountPoint, at.path) {
-			return noRecord(source.path)
-		}
-		if table[by].Root != "/" {
-			return refuse("%s, is hidden by the mount on %s, which shows %s of its file system: unmount one of them", called, table[by].MountPoint, table[by].Root)
-		}
-	}
-	if !hidden {
-		return refuse("%s, is not there, and no other mount hides it: start %s again when nobody moves it", called, s)
-	}
-	return s.checkPlace(name, called, seen, missed == nil)
-}
-
-// checkPlace refuses the end of the way to a hidden source when another user
-// can decide what is there: in a folder with the sticky bit, anyone can make
-// what is missing, and who owns what is there can replace it. there says that
-// the last one seen is at the source's place, and not a folder above it. A link
-// leads to where the check did not look.
-func (s Service) checkPlace(name, called string, seen []sight, there bool) error {
-	folder, last := seen[len(seen)-1], seen[len(seen)-1]
-	if there {
-		folder = seen[len(seen)-2]
-		if last.info.Mode()&fs.ModeSymlink != 0 {
-			return refuse("%s, is hidden by another mount, and a link has its name there: name %s by a path with no link", called, name)
-		}
-	}
-	if !groupOrOthersCanWrite(folder.info.Mode()) {
-		return nil
-	}
-	if there {
-		owner, err := ownerOf(last.path, last.info)
-		if err != nil || s.trusts(owner) {
+		shows, err := source.mountOf(step, table)
+		if err != nil {
 			return err
 		}
+		if holds == shows.ID {
+			continue
+		}
+		by := withID(table, holds)
+		if by < 0 || !isAt(table[by].MountPoint, step) {
+			return noRecord(source.path)
+		}
+		return refuse("%s, is hidden by the mount on %s: unmount that one, or bind the source under its own name", called, table[by].MountPoint)
 	}
-	return refuse("%s, above %s, is a folder that other users can write, and its sticky bit does not protect the place of a source that another mount hides: name %s elsewhere", folder.path, called, name)
+	return refuse("%s, is not there, and no other mount hides it: start %s again when nobody moves it", called, s)
 }
 
 // checkMount refuses mount when another user decides what it shows, or can make

@@ -121,9 +121,10 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 	if !withOwnMounts(t) {
 		return
 	}
-	const unseen = "the mount table shows no source, which is accepted"
 	const odd = "/a b\\c\td\ne"
-	const noPlace = "is a folder that other users can write, and its sticky bit does not protect the place of a source that another mount hides: name storage.root_dir elsewhere"
+	const hidden = ", which storage.root_dir is mounted from, is hidden by the mount on "
+	const hiddenHere = ", which storage.root_dir {path} is mounted from on this host, is hidden by the mount on "
+	const advice = ": unmount that one, or bind the source under its own name"
 	for _, test := range []struct {
 		name    string
 		arrange func(m mountTest) Path
@@ -245,25 +246,7 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			m.tmpfs(m.own)
 			return folder(m.one)
 		}, "", ""},
-		{"mounts that lie on the way to each other's hidden sources", func(m mountTest) Path {
-			first, second := m.shared+"/kept", m.own+"/kept"
-			m.tmpfs(first)
-			m.mkdir(first + "/x/there")
-			m.tmpfs(second)
-			m.mkdir(second + "/y/there")
-			chmod(m.t, first, 0o755)
-			chmod(m.t, second, 0o755)
-			m.bind(first+"/x", m.one)
-			m.bind(second+"/y", m.two)
-			m.bind(first, m.two+"/there")
-			m.bind(second, m.one+"/there")
-			m.tmpfs(m.two + "/there/x")
-			m.tmpfs(m.one + "/there/y")
-			m.tmpfs(m.shared)
-			m.tmpfs(m.own)
-			return folder(m.one)
-		}, "", ""},
-		{unseen + ": a mount of a folder whose name only starts alike", func(m mountTest) Path {
+		{"a hidden source, and a mount of a folder whose name only starts alike", func(m mountTest) Path {
 			m.mkdir(m.top + "/shar/ed/kept")
 			m.bind(m.shared+"/kept", m.one)
 			m.bind(m.top+"/shar", m.two)
@@ -271,8 +254,8 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			chmod(m.t, m.two+"/ed", 0o775)
 			m.tmpfs(m.shared)
 			return folder(m.one)
-		}, "", ""},
-		{unseen + ": a mount of another device", func(m mountTest) Path {
+		}, "{shared}/kept" + hidden + "{shared}" + advice, "{shared}/kept" + hiddenHere + "{shared}" + advice},
+		{"a hidden source, and a mount of another device", func(m mountTest) Path {
 			m.tmpfs(m.own)
 			m.mkdir(m.own + "/x")
 			m.tmpfs(m.two)
@@ -282,79 +265,45 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			m.bind(m.own+"/x", m.two+"/x")
 			m.tmpfs(m.own)
 			return folder(m.one)
-		}, "", ""},
-		{unseen + ": another mount hides it", func(m mountTest) Path {
+		}, "{own}/x" + hidden + "{own}" + advice, "{own}/x" + hiddenHere + "{own}" + advice},
+		{"a hidden source", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
 			return folder(m.one)
-		}, "", ""},
-		{unseen + ": something else has its name", func(m mountTest) Path {
-			m.bind(m.shared+"/kept", m.one)
-			m.tmpfs(m.shared)
-			m.mkdir(m.shared + "/kept")
-			return folder(m.one)
-		}, "", ""},
-		{unseen + ": something else has its name in a folder with the sticky bit", func(m mountTest) Path {
+		}, "{shared}/kept" + hidden + "{shared}" + advice, "{shared}/kept" + hiddenHere + "{shared}" + advice},
+		{"a hidden source, where something else has its name", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
 			m.mkdir(m.shared + "/kept")
-			chmod(m.t, m.shared, 0o777|os.ModeSticky)
 			return folder(m.one)
-		}, "", ""},
-		{"a hidden source whose name another user has in a folder with the sticky bit", func(m mountTest) Path {
+		}, "{shared}/kept" + hidden + "{shared}" + advice, "{shared}/kept" + hiddenHere + "{shared}" + advice},
+		{"a hidden source, where something else has its name in a folder with the sticky bit", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
 			m.mkdir(m.shared + "/kept")
 			chmod(m.t, m.shared, 0o777|os.ModeSticky)
-			if err := os.Chown(m.shared+"/kept", nobody, nobody); err != nil {
-				m.t.Fatal(err)
-			}
 			return folder(m.one)
-		}, "{shared}, above {shared}/kept, which storage.root_dir is mounted from, " + noPlace, "{shared}, above {shared}/kept, which storage.root_dir {path} is mounted from on this host, " + noPlace},
-		{"a hidden source whose name nothing has in a folder with the sticky bit", func(m mountTest) Path {
-			m.bind(m.shared+"/kept", m.one)
-			m.mount("tmpfs", m.shared, "tmpfs", 0) // The root folder is like /tmp.
-			return folder(m.one)
-		}, "{shared}, above {shared}/kept, which storage.root_dir is mounted from, " + noPlace, "{shared}, above {shared}/kept, which storage.root_dir {path} is mounted from on this host, " + noPlace},
-		{"a hidden source whose name a link has", func(m mountTest) Path {
+		}, "{shared}/kept" + hidden + "{shared}" + advice, "{shared}/kept" + hiddenHere + "{shared}" + advice},
+		{"a hidden source, where a link has its name", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
 			symlink(m.t, m.own+"/kept", m.shared+"/kept")
 			return folder(m.one)
-		}, "{shared}/kept, which storage.root_dir is mounted from, is hidden by another mount, and a link has its name there: name storage.root_dir by a path with no link",
-			"{shared}/kept, which storage.root_dir {path} is mounted from on this host, is hidden by another mount, and a link has its name there: name storage.root_dir by a path with no link in it"},
-		{"a source that a folder hides that its group can write", func(m mountTest) Path {
-			m.bind(m.own+"/kept", m.one)
-			m.bind(m.shared, m.own)
-			return folder(m.one)
-		}, "{own}, above {own}/kept, which storage.root_dir is mounted from, has mode 0775: its group and others must not write it",
-			"{own}, above {own}/kept, which storage.root_dir {path} is mounted from on this host, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
-		{"a source that a folder of another user hides", func(m mountTest) Path {
-			m.bind(m.shared+"/kept", m.one)
-			m.tmpfs(m.shared)
-			if err := os.Chown(m.shared, nobody, nobody); err != nil {
-				m.t.Fatal(err)
-			}
-			return folder(m.one)
-		}, "{shared}, above {shared}/kept, which storage.root_dir is mounted from, belongs to user 65534: every folder above it must belong to root or to ARS's user 0",
-			"{shared}, above {shared}/kept, which storage.root_dir {path} is mounted from on this host, belongs to user 65534: give it to root"},
+		}, "{shared}/kept" + hidden + "{shared}" + advice, "{shared}/kept" + hiddenHere + "{shared}" + advice},
 		{"a mount of a folder below its own place, which hides its source", func(m mountTest) Path {
 			m.bind(m.own+"/kept/below", m.own+"/kept")
 			return folder(m.own + "/kept")
-		}, "{own}/kept/below, which storage.root_dir is mounted from, is hidden by the mount on {own}/kept, which shows {root}/own/kept/below of its file system: unmount one of them",
-			"{own}/kept/below, which storage.root_dir {path} is mounted from on this host, is hidden by the mount on {own}/kept, which shows {root}/own/kept/below of its file system: unmount one of them"},
+		}, "{own}/kept/below" + hidden + "{own}/kept" + advice, "{own}/kept/below" + hiddenHere + "{own}/kept" + advice},
 		{"a source that a mount of another folder hides", func(m mountTest) Path {
 			m.bind(m.own+"/kept", m.one)
 			m.bind(m.two, m.own)
 			return folder(m.one)
-		}, "{own}/kept, which storage.root_dir is mounted from, is hidden by the mount on {own}, which shows {root}/at/two of its file system: unmount one of them",
-			"{own}/kept, which storage.root_dir {path} is mounted from on this host, is hidden by the mount on {own}, which shows {root}/at/two of its file system: unmount one of them"},
+		}, "{own}/kept" + hidden + "{own}" + advice, "{own}/kept" + hiddenHere + "{own}" + advice},
 		{"a mount that hides the source of the mount it comes from", func(m mountTest) Path {
 			m.bind(m.own+"/kept", m.two)
 			m.bind(m.two+"/below", m.own) // This one's source shows through the first.
 			return folder(m.own)
-		}, "{own}/kept, which storage.root_dir is mounted from, is hidden by the mount on {own}, which shows {root}/own/kept/below of its file system: unmount one of them",
-			"{own}/kept, which storage.root_dir {path} is mounted from on this host, is hidden by the mount on {own}, which shows {root}/own/kept/below of its file system: unmount one of them"},
+		}, "{own}/kept" + hidden + "{own}" + advice, "{own}/kept" + hiddenHere + "{own}" + advice},
 		{"a hidden source, where a file has the name of a folder above it", func(m mountTest) Path {
 			m.bind(m.shared+"/kept/below", m.one)
 			m.tmpfs(m.shared)
@@ -362,14 +311,12 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 				m.t.Fatal(err)
 			}
 			return folder(m.one)
-		}, "{shared}/kept, above {shared}/kept/below, which storage.root_dir is mounted from, is not a folder",
-			"{shared}/kept, above {shared}/kept/below, which storage.root_dir {path} is mounted from on this host, is not a folder: name storage.root_dir by a path of folders only"},
-		{"a source that another mount hides below a folder that its group can write", func(m mountTest) Path {
+		}, "{shared}/kept/below" + hidden + "{shared}" + advice, "{shared}/kept/below" + hiddenHere + "{shared}" + advice},
+		{"a source with another mount on it", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared + "/kept")
 			return folder(m.one)
-		}, "{shared}, above {shared}/kept, which storage.root_dir is mounted from, has mode 0775: its group and others must not write it",
-			"{shared}, above {shared}/kept, which storage.root_dir {path} is mounted from on this host, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
+		}, "{shared}/kept" + hidden + "{shared}/kept" + advice, "{shared}/kept" + hiddenHere + "{shared}/kept" + advice},
 		{"a hidden source that lies in a bind mount itself", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.two)
 			m.tmpfs(m.two + "/below")
@@ -378,8 +325,27 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			m.bind(m.two+"/below/kept", m.one)
 			m.tmpfs(m.two + "/below/kept")
 			return folder(m.one)
-		}, "{shared}, above {shared}/kept, which storage.root_dir is mounted from, has mode 0775: its group and others must not write it",
-			"{shared}, above {shared}/kept, which storage.root_dir {path} is mounted from on this host, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
+		}, "{two}/below/kept" + hidden + "{two}/below/kept" + advice, "{two}/below/kept" + hiddenHere + "{two}/below/kept" + advice},
+		{"a source in a bind mount whose own source is hidden", func(m mountTest) Path {
+			m.bind(m.own+"/kept", m.two)
+			m.bind(m.two+"/below", m.one)
+			m.tmpfs(m.own)
+			return folder(m.one)
+		}, "{own}/kept" + hidden + "{own}" + advice, "{own}/kept" + hiddenHere + "{own}" + advice},
+		{"a hidden source that is mounted under its own name as well", func(m mountTest) Path {
+			m.bind(m.own+"/kept", m.one)
+			m.tmpfs(m.own)
+			m.mkdir(m.own + "/kept")
+			m.bind(m.one, m.own+"/kept")
+			return folder(m.one)
+		}, "", ""},
+		{"a hidden source that is mounted under its own name", func(m mountTest) Path {
+			m.bind(m.own+"/kept", m.one)
+			m.tmpfs(m.own)
+			m.mkdir(m.own + "/kept")
+			m.bind(m.one, m.own+"/kept")
+			return folder(m.own + "/kept")
+		}, "", ""},
 		{"a mount in a folder with the sticky bit", func(m mountTest) Path {
 			chmod(m.t, m.shared, 0o777|os.ModeSticky)
 			m.tmpfs(m.shared + "/kept")
@@ -740,9 +706,10 @@ func TestCheckRefusesAFileSystemThatAnotherUserRuns(t *testing.T) {
 	}
 }
 
-// A FUSE file system that hides the source of a bind mount is held to the same
-// rule as one on the way to the path. The test mounts tmpfs in its place and
-// changes what the table of mounts says about it, so it needs no FUSE.
+// A FUSE file system on the way to the source of a bind mount is held to the
+// same rule as one on the way to the path, and one that hides the source is
+// refused like any other mount that does. The test mounts tmpfs in its place
+// and changes what the table of mounts says about it, so it needs no FUSE.
 func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 	if !withOwnMounts(t) {
 		return
@@ -754,51 +721,28 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 		// the table calls a FUSE file system of user.
 		arrange func(m mountTest) (path, fuse string)
 		user    int
-		// want is what {fuse} is on the way to, or "" when the path is
-		// accepted. {host} is what the host check adds.
-		want string
+		// hidden is a source that hider hides, and to is what the file system
+		// is on the way to. All are empty when the path is accepted.
+		hidden, hider, to string
 	}{
 		{"over the folder above the source", func(m mountTest) (string, string) {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
 			return m.one, m.shared
-		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
-		{"over the source itself", func(m mountTest) (string, string) {
-			m.bind(m.own+"/kept", m.one)
-			m.tmpfs(m.own + "/kept")
-			return m.one, m.own + "/kept"
-		}, other, "{own}/kept, which storage.root_dir{host} is mounted from"},
-		{"with something else by the source's name", func(m mountTest) (string, string) {
-			m.bind(m.shared+"/kept", m.one)
-			m.tmpfs(m.shared)
-			m.mkdir(m.shared + "/kept")
-			return m.one, m.shared
-		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
-		{"without a folder above the source", func(m mountTest) (string, string) {
-			m.bind(m.shared+"/kept/below", m.one)
-			m.tmpfs(m.shared)
-			return m.one, m.shared
-		}, other, "{shared}/kept/below, which storage.root_dir{host} is mounted from"},
+		}, other, "{shared}/kept", "{shared}", ""},
 		{"inside root's own file system, which hides the source", func(m mountTest) (string, string) {
 			m.bind(m.shared+"/kept/below", m.one)
 			m.tmpfs(m.shared)
 			m.mkdir(m.shared + "/kept")
 			m.tmpfs(m.shared + "/kept")
 			return m.one, m.shared + "/kept"
-		}, other, "{shared}/kept/below, which storage.root_dir{host} is mounted from"},
-		{"with root's own file system by the source's name", func(m mountTest) (string, string) {
-			m.bind(m.shared+"/kept", m.one)
-			m.tmpfs(m.shared)
-			m.mkdir(m.shared + "/kept")
-			m.tmpfs(m.shared + "/kept")
-			return m.one, m.shared
-		}, other, "{shared}/kept, which storage.root_dir{host} is mounted from"},
+		}, other, "{shared}/kept/below", "{shared}", ""},
 		{"over the source of the source", func(m mountTest) (string, string) {
 			m.bind(m.own+"/kept", m.two)
 			m.bind(m.two+"/below", m.one)
 			m.tmpfs(m.own)
 			return m.one, m.own
-		}, other, "{own}/kept, which storage.root_dir{host} is mounted from"},
+		}, other, "{own}/kept", "{own}", ""},
 		{"over one of two names of the source, when nothing shows the other", func(m mountTest) (string, string) {
 			m.tmpfs(m.own)
 			m.mkdir(m.own + "/x")
@@ -807,7 +751,7 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 			m.tmpfs(m.own)
 			m.tmpfs(m.two)
 			return m.one, m.two
-		}, other, "{two}/x, which storage.root_dir{host} is mounted from"},
+		}, other, "{own}/x", "{own}", ""},
 		{"over one of two names of the source, when the other shows it", func(m mountTest) (string, string) {
 			m.tmpfs(m.own)
 			m.mkdir(m.own + "/x")
@@ -815,12 +759,12 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 			m.bind(m.own, m.two)
 			m.tmpfs(m.own)
 			return m.one, m.own
-		}, other, ""},
+		}, other, "", "", ""},
 		{"of root", func(m mountTest) (string, string) {
 			m.bind(m.shared+"/kept", m.one)
 			m.tmpfs(m.shared)
 			return m.one, m.shared
-		}, 0, ""},
+		}, 0, "{shared}/kept", "{shared}", ""},
 		{"and one that hides nothing but lies above the source", func(m mountTest) (string, string) {
 			m.tmpfs(m.two)
 			m.mkdir(m.two + "/disk")
@@ -830,7 +774,7 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 			chmod(m.t, m.two+"/disk", 0o755)
 			m.bind(m.two+"/disk/kept", m.one)
 			return m.one, m.two
-		}, other, "{two}/disk/kept, which storage.root_dir{host} is mounted from"},
+		}, other, "", "", "{two}/disk/kept"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := newMountTest(t)
@@ -844,11 +788,15 @@ func TestCheckRefusesAFileSystemThatHidesASource(t *testing.T) {
 				t.Fatalf("the test changed the record of %s, not of %s", mount, fuse)
 			}
 			refusal := func(host, end string) string {
-				if test.want == "" {
-					return ""
+				from := ", which storage.root_dir" + host + " is mounted from" + end + ", is "
+				want := ""
+				switch {
+				case test.hidden != "":
+					want = test.hidden + from + "hidden by the mount on " + test.hider + ": unmount that one, or bind the source under its own name"
+				case test.to != "":
+					want = fmt.Sprintf("%s, on the way to %s%sa FUSE file system that user %d runs: that user decides what it shows, so name storage.root_dir on another file system", fuse, test.to, from, test.user)
 				}
-				way := strings.NewReplacer("{shared}", m.shared, "{own}", m.own, "{two}", m.two, "{host}", host).Replace(test.want)
-				return fmt.Sprintf("%s, on the way to %s%s, is a FUSE file system that user %d runs: that user decides what it shows, so name storage.root_dir on another file system", fuse, way, end, test.user)
+				return strings.NewReplacer("{shared}", m.shared, "{own}", m.own, "{two}", m.two).Replace(want)
 			}
 			if got, want := verdict(Service("ARS").Check(folder(path))), refusal("", ""); got != want {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
@@ -950,105 +898,71 @@ func TestCheckReadsTheTableAgain(t *testing.T) {
 	}
 }
 
-// A source that is not where the table has it is accepted only when another
-// mount hides it, below folders that follow the rule.
+// A source that is not where the table has it is refused, and the refusal says
+// whether another mount hides it.
 func TestCheckGoesDownToAHiddenSource(t *testing.T) {
-	const notThere = ", is not there, and no other mount hides it: start "
-	const noPlace = "is a folder that other users can write, and its sticky bit does not protect the place of a source that another mount hides: name storage.root_dir elsewhere"
+	const notThere = "{source}, is not there, and no other mount hides it: start {who} again when nobody moves it"
+	const hidden = "{source}, is hidden by the mount on {folder}/%s: unmount that one, or bind the source under its own name"
 	for _, test := range []struct {
 		name string
 		// source is where the table has it, below a folder that holds the
-		// folder "other", the file "secret", "open/other", where the group
-		// can write "open", "sticky/other", where "sticky" is like /tmp, and
-		// "links/other", a link.
-		// cover is where another mount lies, if one does.
-		source, cover string
-		// want is what a service says, and host what the host check says;
-		// both empty when they accept the path. {source} is what they call
-		// the source, and {root} is folder in its file system.
-		want, host string
+		// folder "other", which holds "kept", and the file "secret".
+		source string
+		// covers are where other mounts lie.
+		covers []string
+		want   string
 	}{
-		{"nothing is there", "none", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
-		{"the folder that would hold it is missing", "none/kept", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
-		{"another folder is there", "other", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
-		{"a file is there", "secret", "", "{source}" + notThere + "ARS again when nobody moves it", "{source}" + notThere + "the service again when nobody moves it"},
-		{"another mount hides it", "other", "other", "", ""},
-		{"another mount hides the folder that would hold it", "other/kept", "other", "", ""},
-		{"another mount hides it below a folder that its group can write", "open/other", "open/other",
-			"{folder}/open, above {source}, has mode 0775: its group and others must not write it",
-			"{folder}/open, above {source}, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
-		{"another mount with a folder that its group can write hides it", "open/other", "open",
-			"{folder}/open, above {source}, has mode 0775: its group and others must not write it",
-			"{folder}/open, above {source}, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
-		{"another mount without a folder above it hides it", "other/none/kept", "other", "", ""},
-		{"another mount hides it in a folder with the sticky bit", "sticky/other/kept", "sticky/other",
-			"{folder}/sticky, above {source}, is a folder that other users can write, and its sticky bit does not protect {folder}/sticky/other, which is mounted in it: name storage.root_dir elsewhere",
-			"{folder}/sticky, above {source}, is a folder that other users can write, and its sticky bit does not protect {folder}/sticky/other, which is mounted in it: name storage.root_dir elsewhere"},
-		{"another mount hides it with what the service's user has in a folder with the sticky bit", "sticky/other", "sticky", "", ""},
-		{"another mount hides it with nothing in a folder with the sticky bit", "sticky/none", "sticky", "{folder}/sticky, above {source}, " + noPlace, "{folder}/sticky, above {source}, " + noPlace},
-		{"another mount hides it with a link", "links/other", "links",
-			"{source}, is hidden by another mount, and a link has its name there: name storage.root_dir by a path with no link",
-			"{source}, is hidden by another mount, and a link has its name there: name storage.root_dir by a path with no link in it"},
-		{"the mount of a folder below its own place hides it", "state/below", "",
-			"{source}, is hidden by the mount on {folder}/state, which shows {root}/state/below of its file system: unmount one of them",
-			"{source}, is hidden by the mount on {folder}/state, which shows {root}/state/below of its file system: unmount one of them"},
+		{"nothing is there", "none", nil, notThere},
+		{"the folder that would hold it is missing", "none/kept", nil, notThere},
+		{"a file has the name of the folder that would hold it", "secret/kept", nil, notThere},
+		{"another folder is there", "other", nil, notThere},
+		{"a file is there", "secret", nil, notThere},
+		{"another mount hides it", "other", []string{"other"}, fmt.Sprintf(hidden, "other")},
+		{"another mount hides the folder that would hold it", "other/kept", []string{"other"}, fmt.Sprintf(hidden, "other")},
+		{"another mount without a folder above it hides it", "other/none/kept", []string{"other"}, fmt.Sprintf(hidden, "other")},
+		{"two mounts hide it", "other/kept", []string{"other", "other/kept"}, fmt.Sprintf(hidden, "other")},
+		{"the mount of a folder below its own place hides it", "state/below", nil, fmt.Sprintf(hidden, "state")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			l := newLayout(t)
-			for _, folder := range []string{"/other", "/open", "/open/other", "/sticky", "/sticky/other", "/links"} {
-				if err := os.Mkdir(l.folder+folder, 0o755); err != nil {
-					t.Fatal(err)
-				}
+			if err := os.MkdirAll(l.folder+"/other/kept", 0o755); err != nil {
+				t.Fatal(err)
 			}
-			symlink(t, l.folder+"/other", l.folder+"/links/other")
-			chmod(t, l.folder+"/open", 0o775)
-			chmod(t, l.folder+"/sticky", 0o777|fs.ModeSticky)
 			source := l.folder + "/" + test.source
 			mounts := []saidMount{{holds: l.state, point: l.state, shows: source, facts: "ext4 disk rw"}}
-			if test.cover != "" {
-				cover := l.folder + "/" + test.cover
-				mounts = append(mounts, saidMount{holds: cover, point: cover, facts: "tmpfs tmpfs rw"})
+			for _, cover := range test.covers {
+				mounts = append(mounts, saidMount{holds: l.folder + "/" + cover, point: l.folder + "/" + cover, facts: "tmpfs tmpfs rw"})
 			}
-			root := rootOf(t, l.folder)
 			setup := withSaidMounts(t, mounts...)
 			called := source + ", which storage.root_dir"
-			fill := strings.NewReplacer("{root}", root, "{folder}", l.folder, "{source}", called+" is mounted from").Replace
+			fill := strings.NewReplacer("{folder}", l.folder, "{source}", called+" is mounted from", "{who}", "ARS").Replace
 			if got, want := verdict(Service("ARS").Check(folder(l.state))), fill(test.want); got != want {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
 			}
-			fill = strings.NewReplacer("{root}", root, "{folder}", l.folder, "{source}", called+" "+l.state+" is mounted from on this host").Replace
-			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), fill(test.host); got != want {
+			fill = strings.NewReplacer("{folder}", l.folder, "{source}", called+" "+l.state+" is mounted from on this host", "{who}", "the service").Replace
+			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), fill(test.want); got != want {
 				t.Errorf("the host check: got  %s\nwant %s", got, want)
 			}
 		})
 	}
 }
 
-// The mounts that lead to a source are held to the rule as well, however many
-// there are, and the table must have each of them.
+// What shows a source can itself lie on other mounts, however many there are,
+// and the table must have each of them.
 func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
 	for _, test := range []struct {
 		name string
-		// facts are those of the mounts on a, a/b and a/b/c, which holds the
-		// source. lost says that the table lacks what the first lies on, and
-		// below is what a mount shows that the last one lies over.
-		facts      [3]string
+		// lost says that the table lacks what the first of the mounts on a,
+		// a/b and a/b/c, which holds the source, lies on.
 		lost       bool
-		below      string
 		want, host string
 	}{
-		{"three file systems of root", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false, "",
+		{"the table has all", false,
 			"{folder}/a/b/c/none, which storage.root_dir is mounted from, is not there, and no other mount hides it: start ARS again when nobody moves it",
 			"{folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is not there, and no other mount hides it: start the service again when nobody moves it"},
-		{"the last is another user's", [3]string{"ext4 x rw", "ext4 x rw", "fuse.x x rw,user_id=65534"}, false, "",
-			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, is a FUSE file system that user 65534 runs: that user decides what it shows, so name storage.root_dir on another file system",
-			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is a FUSE file system that user 65534 runs: that user decides what it shows, so name storage.root_dir on another file system"},
-		{"the table lacks one", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, true, "",
-			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a",
-			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a"},
-		{"the last lies over one that shows a folder", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false, "/a/shown",
-			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, holds two mounts, one over the other, and the lower one shows /shown of its file system: unmount one of them",
-			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, holds two mounts, one over the other, and the lower one shows /shown of its file system: unmount one of them"},
+		{"the table lacks one", true,
+			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none",
+			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			l := newLayout(t)
@@ -1056,57 +970,13 @@ func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
 				t.Fatal(err)
 			}
 			var mounts []saidMount
-			for i, folder := range []string{"/a", "/a/b", "/a/b/c"} {
-				mounts = append(mounts, saidMount{holds: l.folder + folder, point: l.folder + folder, facts: test.facts[i]})
+			for _, folder := range []string{"/a", "/a/b", "/a/b/c"} {
+				mounts = append(mounts, saidMount{holds: l.folder + folder, point: l.folder + folder, facts: "ext4 x rw"})
 			}
 			if test.lost {
 				mounts[0].over = &saidMount{}
 			}
-			if test.below != "" {
-				mounts[2].over = &saidMount{shows: l.folder + test.below, facts: "ext4 x rw"}
-			}
 			setup := withSaidMounts(t, append(mounts, saidMount{holds: l.state, point: l.state, shows: l.folder + "/a/b/c/none", facts: "ext4 x rw"})...)
-			fill := strings.NewReplacer("{folder}", l.folder, "{state}", l.state).Replace
-			if got, want := verdict(Service("ARS").Check(folder(l.state))), fill(test.want); got != want {
-				t.Errorf("the service: got  %s\nwant %s", got, want)
-			}
-			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), fill(test.host); got != want {
-				t.Errorf("the host check: got  %s\nwant %s", got, want)
-			}
-		})
-	}
-}
-
-// A mount on the way to a hidden source has a source too, and the folders above
-// that one are held to the rule.
-func TestCheckFollowsTheMountsThatLeadToAHiddenSource(t *testing.T) {
-	for _, test := range []struct {
-		name       string
-		mode       fs.FileMode // of the folder that holds the source of the mount on the way
-		want, host string
-	}{
-		{"only its owner can write", 0o755, "", ""},
-		{"its group can write", 0o775,
-			"{folder}/from, above {folder}/from/kept, which storage.root_dir is mounted from, has mode 0775: its group and others must not write it",
-			"{folder}/from, above {folder}/from/kept, which storage.root_dir {state} is mounted from on this host, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			l := newLayout(t)
-			for _, folder := range []string{"/from/kept", "/at/disk/source"} {
-				if err := os.MkdirAll(l.folder+folder, 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-			chmod(t, l.folder+"/from", test.mode)
-			at := func(folder, shows, facts string) saidMount {
-				return saidMount{holds: l.folder + folder, point: l.folder + folder, shows: shows, facts: facts}
-			}
-			setup := withSaidMounts(t,
-				at("/at", l.folder+"/from/kept", "ext4 disk rw"),
-				at("/at/disk", "", "ext4 other rw"),
-				saidMount{holds: l.state, point: l.state, shows: l.folder + "/at/disk/source", facts: "ext4 other rw"},
-				at("/at/disk/source", "", "tmpfs tmpfs rw"), // hides the source
-				at("/from/kept", "", "tmpfs tmpfs rw"))
 			fill := strings.NewReplacer("{folder}", l.folder, "{state}", l.state).Replace
 			if got, want := verdict(Service("ARS").Check(folder(l.state))), fill(test.want); got != want {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
@@ -1128,23 +998,18 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 		name string
 		mode fs.FileMode // of the folder that holds the mount
 		over *saidMount
-		// hides says that the mount hides the source of another one, which
-		// holds the path. Otherwise it holds the path itself.
-		hides bool
-		want  string
+		want string
 	}{
-		{"in a folder that only its owner can write", 0o755, nil, false, ""},
-		{"in a folder with the sticky bit", 0o777 | fs.ModeSticky, nil, false,
+		{"in a folder that only its owner can write", 0o755, nil, ""},
+		{"in a folder with the sticky bit", 0o777 | fs.ModeSticky, nil,
 			"{folder}, above {called}, is a folder that other users can write, and its sticky bit does not protect {state}, which is mounted in it: name storage.root_dir elsewhere"},
-		{"in a folder with the sticky bit that its group can write", 0o775 | fs.ModeSticky, nil, false,
+		{"in a folder with the sticky bit that its group can write", 0o775 | fs.ModeSticky, nil,
 			"{folder}, above {called}, is a folder that other users can write, and its sticky bit does not protect {state}, which is mounted in it: name storage.root_dir elsewhere"},
-		{"in a folder with the sticky bit that only its owner can write", 0o755 | fs.ModeSticky, nil, false, ""},
-		{"over a whole file system", 0o755, whole(nil), false, ""},
-		{"over a folder", 0o755, &saidMount{shows: "theirs", facts: "ext4 disk rw"}, false, twoMounts},
-		{"over a whole file system over a folder", 0o755, whole(&saidMount{shows: "theirs", facts: "ext4 disk rw"}), false, twoMounts},
-		{"over a file system that another user runs", 0o755, &saidMount{facts: "fuse.x x rw,user_id=65534"}, false, stranger},
-		{"over a folder, and hides a source", 0o755, &saidMount{shows: "theirs", facts: "ext4 disk rw"}, true, twoMounts},
-		{"over a whole file system, and hides a source", 0o755, whole(nil), true, ""},
+		{"in a folder with the sticky bit that only its owner can write", 0o755 | fs.ModeSticky, nil, ""},
+		{"over a whole file system", 0o755, whole(nil), ""},
+		{"over a folder", 0o755, &saidMount{shows: "theirs", facts: "ext4 disk rw"}, twoMounts},
+		{"over a whole file system over a folder", 0o755, whole(&saidMount{shows: "theirs", facts: "ext4 disk rw"}), twoMounts},
+		{"over a file system that another user runs", 0o755, &saidMount{facts: "fuse.x x rw,user_id=65534"}, stranger},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			l := newLayout(t)
@@ -1153,19 +1018,8 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 					on.shows = l.folder + "/" + on.shows
 				}
 			}
-			path, mounts := l.state, []saidMount{{holds: l.state, point: l.state, facts: "ext4 disk rw", over: test.over}}
-			called, host := "storage.root_dir", " "+path+" on this host"
-			if test.hides {
-				path = l.folder + "/shown"
-				if err := os.Mkdir(path, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				mounts = []saidMount{{holds: path, point: path, shows: l.state + "/kept", facts: "ext4 disk rw"}, mounts[0]}
-				called = l.state + "/kept, which storage.root_dir"
-				host = " " + path + " is mounted from on this host"
-			}
 			chmod(t, l.folder, test.mode)
-			setup := withSaidMounts(t, mounts...)
+			setup := withSaidMounts(t, saidMount{holds: l.state, point: l.state, facts: "ext4 disk rw", over: test.over})
 			fill := func(called string) string {
 				records, err := readMountTable()
 				if err != nil {
@@ -1180,14 +1034,10 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 				want := strings.ReplaceAll(test.want, "{folder}/theirs", shown+"/theirs")
 				return strings.NewReplacer("{folder}", l.folder, "{state}", l.state, "{called}", called).Replace(want)
 			}
-			service := called
-			if test.hides {
-				service += " is mounted from"
-			}
-			if got, want := verdict(Service("ARS").Check(folder(path))), fill(service); got != want {
+			if got, want := verdict(Service("ARS").Check(folder(l.state))), fill("storage.root_dir"); got != want {
 				t.Errorf("the service: got  %s\nwant %s", got, want)
 			}
-			if got, want := hostVerdict(t, setup, path, os.Geteuid()), fill(called+host); got != want {
+			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), fill("storage.root_dir "+l.state+" on this host"); got != want {
 				t.Errorf("the host check: got  %s\nwant %s", got, want)
 			}
 		})
@@ -1258,24 +1108,19 @@ func TestCheckNeedsTheRecordOfTheMountThatHidesASource(t *testing.T) {
 	hides := len(table) - 1
 	shows, elsewhere := table[withID(table, table[hides].ParentID)], slices.Clone(table)
 	elsewhere[hides].MountPoint = l.folder + "/elsewhere"
+	const incomplete = "/proc/self/mountinfo has no complete record of the mounts on the way to {source}"
 	for _, test := range []struct {
 		name  string
 		table []mountinfo.Record
 		want  string
 	}{
-		{"it is there", table, "accepted"},
-		{"it is not there", table[:hides], "refused"},
-		{"another mount has its ID", elsewhere, "refused"},
+		{"it is there", table, "{source}, which k is mounted from, is hidden by the mount on {state}: unmount that one, or bind the source under its own name"},
+		{"it is not there", table[:hides], incomplete},
+		{"another mount has its ID", elsewhere, incomplete},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, want := "accepted", test.want
-			if want != got {
-				want = "/proc/self/mountinfo has no complete record of the mounts on the way to " + l.state + "/kept"
-			}
-			if err := Service("ARS").checkHidden("k", place{l.state + "/kept", shows}, test.table, map[uint64]bool{}); err != nil {
-				got = err.Error()
-			}
-			if got != want {
+			want := strings.NewReplacer("{source}", l.state+"/kept", "{state}", l.state).Replace(test.want)
+			if got := verdict(Service("ARS").checkHidden("k", place{l.state + "/kept", shows}, test.table)); got != want {
 				t.Errorf("got  %s\nwant %s", got, want)
 			}
 		})
