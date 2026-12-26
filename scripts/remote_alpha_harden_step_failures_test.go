@@ -1872,17 +1872,27 @@ func TestRemoteAlphaHardeningProbesTakeNoSettingsOfRoots(t *testing.T) {
 			}
 			host := newHardeningToolHost(t, service)
 			host.body = strings.TrimSuffix(host.body, "\n") + mode + "\n"
-			asked := filepath.Join(host.dir, "asked")
-			if output, err := host.run(t, fmt.Sprintf(`HARDENING_TEST_AT_PROBE=printf '%%s\n' "$1 $2 $3" >>%q`, asked)); err != nil {
-				t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
+			if output, err := host.run(t, host.recordCurlArguments()); err != nil {
+				t.Fatalf("the tool%s ended with %v and printed:\n%s", mode, err, output)
 			}
-			// curl takes -q only as its first argument.
-			want := strings.Repeat("-q --noproxy *\n", len(hardeningToolHealthChecks[service])+len(hardeningToolProbes[service]))
-			if got := mustRead(t, asked); got != want {
-				t.Errorf("curl%s began with the arguments:\n%s\nwant:\n%s", mode, got, want)
-			}
+			host.requireCurlTakesNoSettings(t, service)
 		}
 	})
+}
+
+// recordCurlArguments has the stand-in for curl save how each call begins.
+func (host *hardeningToolHost) recordCurlArguments() string {
+	return fmt.Sprintf(`HARDENING_TEST_AT_PROBE=printf '%%s\n' "$1 $2 $3" >>%q`, filepath.Join(host.dir, "asked"))
+}
+
+// requireCurlTakesNoSettings checks what recordCurlArguments saved. curl takes
+// -q only as its first argument.
+func (host *hardeningToolHost) requireCurlTakesNoSettings(t *testing.T, service string) {
+	t.Helper()
+	want := strings.Repeat("-q --noproxy *\n", len(hardeningToolHealthChecks[service])+len(hardeningToolProbes[service]))
+	if got := mustRead(t, filepath.Join(host.dir, "asked")); got != want {
+		t.Errorf("curl began with the arguments:\n%s\nwant:\n%s", got, want)
+	}
 }
 
 // hardeningToolHealthChecks are the addresses of the health checks, by their
@@ -2571,12 +2581,13 @@ func TestRemoteAlphaHardeningCountsOnlyTheServicesAnswers(t *testing.T) {
 			ca, caKey, _ := remoteAlphaGenerateCA(t, now, now.Add(time.Hour))
 			certificate, _ := remoteAlphaGenerateLeaf(t, ca, caKey, name, x509.ExtKeyUsageClientAuth, now, now.Add(time.Hour))
 			writeFile(t, filepath.Join(host.dir, "tls", service+"-server-cert.pem"), certificate, 0o600)
-			output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+name+map[string]string{"ars": ":8442/health", "egs": ":8443/health"}[service],
+			output, err := host.run(t, host.recordCurlArguments(), "HARDENING_TEST_ANSWER_AT="+name+map[string]string{"ars": ":8442/health", "egs": ":8443/health"}[service],
 				`HARDENING_TEST_ANSWER={"status":"healthy","ready":true,"service":"`+map[string]string{"ars": "artifact-registry", "egs": "execution-governance"}[service]+`","additional_properties":{"dependencies":{"storage":"healthy"}}}\n200`)
 			host.requireAnswersCount(t, output, err, service, true)
 			if got := string(mustRead(t, host.summary)); !strings.Contains(got, "https://"+name) {
 				t.Errorf("the tool did not ask %s", name)
 			}
+			host.requireCurlTakesNoSettings(t, service)
 		})
 	}
 }
