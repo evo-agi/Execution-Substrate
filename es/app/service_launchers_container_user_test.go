@@ -3643,7 +3643,7 @@ fi
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantEvents := "docker storage-check\ndocker image\ndocker stop\ndocker rm\ndocker container\n" +
+	wantEvents := "docker storage-check\ndocker image\ndocker stop\ndocker rm\ndocker container\ndocker container\n" +
 		"docker launcher-storage-check\ndocker ars\n"
 	if !strings.Contains(string(eventBytes), wantEvents) {
 		t.Fatalf("bring-up up events = %q, want its own storage check, then the launcher's, then ARS", eventBytes)
