@@ -99,6 +99,7 @@ User=ars
 Group=ars
 UMask=0022
 ExecStart={ path=/tmp/fake-ars ; argv[]=/tmp/fake-ars ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-ars ; argv[]=/tmp/fake-ars ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
@@ -112,6 +113,7 @@ User=egs
 Group=egs
 UMask=0022
 ExecStart={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/egs.service
 ActiveState=active
 SubState=running
@@ -125,6 +127,7 @@ User=es
 Group=es
 UMask=0022
 ExecStart={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/es.service
 ActiveState=active
 SubState=running

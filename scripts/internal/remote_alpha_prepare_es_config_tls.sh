@@ -117,6 +117,39 @@ except BlockingIOError:
 REMOTE_ALPHA_USER_IDENTITY_LOCK_PY
 }
 
+# Removes the summary of an earlier run, so that a run that stops early leaves
+# none behind. It takes a file for one by its schema_version, whose last part
+# may differ. Any other file stays, because --summary-path can name a config by
+# mistake.
+remote_alpha_remove_earlier_summary() {
+  python3 -I - "$1" "${2%.v*}.v" <<'REMOTE_ALPHA_EARLIER_SUMMARY_PY'
+import json
+import os
+import stat
+import sys
+
+path, schema = sys.argv[1:]
+try:
+    earlier = None
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        with open(path, "rb") as file:
+            earlier = json.load(file)
+except FileNotFoundError:
+    sys.exit()
+except (ValueError, RecursionError):
+    pass
+except OSError as exc:
+    sys.exit(f"cannot read {path}: {exc.strerror}; nothing was changed")
+version = earlier.get("schema_version") if isinstance(earlier, dict) else None
+if not isinstance(version, str) or not version.startswith(schema):
+    sys.exit(f"{path} is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away")
+try:
+    os.unlink(path)
+except OSError as exc:
+    sys.exit(f"cannot remove {path}, the summary of an earlier run: {exc.strerror}; nothing was changed; give another --summary-path")
+REMOTE_ALPHA_EARLIER_SUMMARY_PY
+}
+
 # Copy of remote_alpha_write_service_file from
 # scripts/internal/remote_alpha_service_file.sh, which explains it;
 # TestRemoteAlphaServiceFileCopiesMatch keeps the two identical.
@@ -793,18 +826,21 @@ remote_alpha_es_config_tls_prep_verify_runtime_paths() {
 }
 
 remote_alpha_es_config_tls_prep_assert_unit_execstart() {
-  local exec_start=""
+  local exec_start="" words=""
 
   exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart 2>/dev/null || true)"
   if [[ -z "${exec_start}" ]]; then
     echo "failed to read ExecStart for ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     return 1
   fi
-  if [[ "${exec_start}" != *"${REMOTE_ALPHA_BINARY_PATH}"* ]]; then
-    echo "es.service ExecStart does not contain expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
+  # systemd starts the program in path=, whatever name the arguments give it.
+  if [[ "${exec_start}" != *"{ path=${REMOTE_ALPHA_BINARY_PATH} ; "* ]]; then
+    echo "es.service ExecStart does not start expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
     return 1
   fi
-  if [[ "${exec_start}" != *"${REMOTE_ALPHA_CONFIG_PATH}"* ]]; then
+  # As words, so that es.json.old is not taken for es.json.
+  words=" ${exec_start//[=[:space:]]/ } "
+  if [[ "${words}" != *" ${REMOTE_ALPHA_CONFIG_PATH} "* ]]; then
     echo "es.service ExecStart does not contain expected config path ${REMOTE_ALPHA_CONFIG_PATH}" >&2
     return 1
   fi
@@ -1307,8 +1343,10 @@ remote_alpha_es_config_tls_prep_sockets() {
 # of the service connects. Fails when a socket of another process listens there.
 # While one socket listens on an address, no other program gets the connections,
 # so the answers of the probes are those of the service when this is the same
-# before the first probe and at the last look. Right after a restart the service
-# may not listen yet, so this waits for it.
+# before the first probe and at the last look. The probes take nothing from
+# root's .curlrc or proxy variables (curl -q --noproxy), which could send them
+# elsewhere. Right after a restart the service may not listen yet, so this waits
+# for it.
 remote_alpha_es_config_tls_prep_listener() {
   local service=$1 url=$2 resolve=$3
   local try="" pid="" listening=""
@@ -1395,10 +1433,11 @@ values = {
     "sub_state": "",
     "effective_user": "",
     "effective_group": "",
+}
+if sys.argv[4]:
     # Whether the main process of the service has held the port that the probes
     # ask since before the first of them.
-    "holds_port": False,
-}
+    values["holds_port"] = False
 
 for raw in show_output.splitlines():
     if "=" not in raw:
@@ -1421,7 +1460,7 @@ for raw in show_output.splitlines():
         values["active"] = value == "active"
     elif key == "SubState":
         values["sub_state"] = value
-    elif key == "MainPID":
+    elif key == "MainPID" and "holds_port" in values:
         values["holds_port"] = answered == value and set(sockets) <= set(held)
 
 print(json.dumps(values, sort_keys=True))
@@ -1440,7 +1479,7 @@ remote_alpha_es_config_tls_prep_health_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if ! curl -q --noproxy '*' --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1541,7 +1580,7 @@ remote_alpha_es_config_tls_prep_contract_probe_meta() {
   operator_cert="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_es_config_tls_prep_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if ! curl -q --noproxy '*' --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1675,33 +1714,6 @@ print(json.dumps({
     "inspection_mode": mode,
     "items": items,
 }, sort_keys=True))
-PY
-}
-
-# A run that stops after this leaves no summary of an earlier run behind. No
-# backup exists yet, so any other file at that path stays, and the run stops:
-# --summary-path can name a config by mistake.
-remote_alpha_es_config_tls_prep_remove_earlier_summary() {
-  python3 -I - "$1" "${remote_alpha_es_config_tls_prep_summary_schema_version%.v*}.v" <<'PY'
-import json
-import os
-import stat
-import sys
-
-path, schema = sys.argv[1:]
-try:
-    earlier = None
-    if stat.S_ISREG(os.lstat(path).st_mode):
-        with open(path, "rb") as file:
-            earlier = json.load(file)
-except FileNotFoundError:
-    sys.exit()
-except (ValueError, RecursionError):
-    pass
-version = earlier.get("schema_version") if isinstance(earlier, dict) else None
-if not isinstance(version, str) or not version.startswith(schema):
-    sys.exit(f"{path} is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away")
-os.unlink(path)
 PY
 }
 
@@ -2123,6 +2135,7 @@ except OSError as exc:
     sys.exit(f"cannot make {summary_path} for the summary of this run: {exc.strerror}; run this tool again with another --summary-path")
 finally:
     new_path.unlink(missing_ok=True)
+print("fail" if blockers else "pass")
 PY
 }
 
@@ -2140,9 +2153,12 @@ remote_alpha_es_config_tls_prep_main() {
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
   local service_account_status=""
-  local check_only_ok=""
+  local verdict=""
   local restart_result="not_run"
   local es_listener=""
+
+  # Nobody else can write to what this makes, whatever the caller's umask.
+  umask g-w,o-w
 
   remote_alpha_es_config_tls_prep_require_pinned_slice_inputs || return 1
   remote_alpha_es_config_tls_prep_defaults
@@ -2164,7 +2180,7 @@ remote_alpha_es_config_tls_prep_main() {
   # Only apply writes backups; check-only must leave the backup root alone.
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "check_only" ]]; then
     remote_alpha_prepare_output_dir "${remote_alpha_es_config_tls_prep_backup_root_dir}" || return 1
-    remote_alpha_es_config_tls_prep_remove_earlier_summary "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
+    remote_alpha_remove_earlier_summary "${REMOTE_ALPHA_SUMMARY_PATH}" "${remote_alpha_es_config_tls_prep_summary_schema_version}" || return 1
   fi
   remote_alpha_es_config_tls_prep_require_command curl || return 1
   remote_alpha_es_config_tls_prep_require_command systemctl || return 1
@@ -2272,7 +2288,7 @@ remote_alpha_es_config_tls_prep_main() {
     ds_not_in_docker_group="$(remote_alpha_es_config_tls_prep_ds_not_in_docker_group)"
     passwordless_sudo_for_ds="$(remote_alpha_es_config_tls_prep_passwordless_sudo_for_ds)"
 
-    remote_alpha_es_config_tls_prep_write_summary \
+    verdict="$(remote_alpha_es_config_tls_prep_write_summary \
       "${check_only_report_path}" \
       "${source_runtime_meta_path}" \
       "${runtime_meta_path}" \
@@ -2296,13 +2312,10 @@ remote_alpha_es_config_tls_prep_main() {
       "${pre_es_meta_path}" \
       "" \
       "${remote_alpha_es_config_tls_prep_backup_root_dir}" \
-      "${restart_result}"
+      "${restart_result}")" || return 1
 
-    cat "${check_only_report_path}"
-    check_only_ok="$(remote_alpha_es_config_tls_prep_json_field "${check_only_report_path}" "result.ok" 2>/dev/null || true)"
-    if [[ "${check_only_ok}" != "true" ]]; then
-      return 1
-    fi
+    cat "${check_only_report_path}" || return 1
+    [[ "${verdict}" == "pass" ]] || return 1
     return 0
   fi
 
@@ -2364,7 +2377,7 @@ remote_alpha_es_config_tls_prep_main() {
   # Record broader host-posture facts in the summary, but do not make them a
   # correctness precondition for this ES config/TLS ownership prep slice.
 
-  remote_alpha_es_config_tls_prep_write_summary \
+  verdict="$(remote_alpha_es_config_tls_prep_write_summary \
     "${REMOTE_ALPHA_SUMMARY_PATH}" \
     "${source_runtime_meta_path}" \
     "${runtime_meta_path}" \
@@ -2388,15 +2401,15 @@ remote_alpha_es_config_tls_prep_main() {
     "${pre_es_meta_path}" \
     "${backup_meta_path}" \
     "${remote_alpha_es_config_tls_prep_backup_root_dir}" \
-    "${restart_result}" || return 1
+    "${restart_result}")" || return 1
 
   chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
 
   # On stdout after failed checks too: the wrapper that starts this over SSH
   # fetches the summary only when this run says that it wrote it.
   printf '%s\n' "${REMOTE_ALPHA_SUMMARY_PATH}"
-  # The summary holds the one verdict on this run, so the exit status follows it.
-  if [[ "$(remote_alpha_es_config_tls_prep_json_field "${REMOTE_ALPHA_SUMMARY_PATH}" "result.ok" 2>/dev/null || true)" != "true" ]]; then
+  # The verdict of the summary, but not read back from there.
+  if [[ "${verdict}" != "pass" ]]; then
     echo "remote alpha ES config/TLS prep finished with validation failures; see ${REMOTE_ALPHA_SUMMARY_PATH}" >&2
     return 1
   fi

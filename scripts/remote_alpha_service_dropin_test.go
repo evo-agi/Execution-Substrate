@@ -185,7 +185,7 @@ case "$*" in
   "show -p "*" --value -- "*) show_started "$@" ;;
   "show ags.service "* | "show ars.service "* | "show egs.service "* | "show es.service "*)
     # The other services are stopped.
-    printf 'User=%%s\nGroup=%%s\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n' "${2%%.service}" "${2%%.service}"
+    printf 'User=%%s\nGroup=%%s\nExecStartEx={ flags= }\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n' "${2%%.service}" "${2%%.service}"
     ;;
   "show default.target "*) echo '%[8]s' ;;
   "show "*) show_other "$@" ;;
@@ -210,6 +210,10 @@ case "$*" in
 esac
 echo root:root
 `, serviceDropinPID, h.probed(), helper.service))
+	writeExecutable(t, h.bin, "readlink", fmt.Sprintf(`#!/bin/sh
+[ "$*" = "/proc/%s/exe" ] || exec /usr/bin/readlink "$@"
+echo /usr/local/lib/execution-substrate/bin/%s
+`, serviceDropinPID, helper.service))
 	// The process has the umask that systemd loaded last.
 	writeExecutable(t, h.bin, "cat", fmt.Sprintf(`#!/bin/sh
 [ "$*" = "/proc/%[1]s/status /proc/%[1]s/cmdline" ] || exec /bin/cat "$@"

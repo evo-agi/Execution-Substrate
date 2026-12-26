@@ -2,14 +2,17 @@ package scripts_test
 
 // Tests for the steps with which the ARS, EGS and AGS hardening helpers and the
 // Vault service-user migration remove the summary of an earlier run before
-// they do anything else, and save their own at the end.
+// they do anything else, and save their own at the end. The ES config/TLS
+// preparation has the first step too.
 
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -43,7 +46,11 @@ func TestRemoteAlphaSummaryStepsAreTheSameInEachTool(t *testing.T) {
 	const first = "scripts/internal/remote_alpha_harden_ags_service.sh"
 	for name := range summarySteps {
 		want := summaryStep(t, first, name)
-		for path := range earlierSummaryTools {
+		paths := slices.Collect(maps.Keys(earlierSummaryTools))
+		if name == "remote_alpha_remove_earlier_summary" {
+			paths = append(paths, "scripts/internal/remote_alpha_prepare_es_config_tls.sh")
+		}
+		for _, path := range paths {
 			if summaryStep(t, path, name) != want {
 				t.Errorf("%s differs between %s and %s; they are staged to the host on their own, so change both", name, path, first)
 			}

@@ -268,6 +268,7 @@ chown() {
   command python3 -I "${HARDENING_TEST_OWNERS}.py" "${HARDENING_TEST_OWNERS}" chown "$@"
 }
 chmod() {
+  [[ "$2" != "${REMOTE_ALPHA_SUMMARY_PATH}" ]] || eval "${HARDENING_TEST_AT_SUMMARY:-}"
   hardening_test_step "${FUNCNAME[1]}" chmod "$@" || return 1
   command chmod "$@"
 }
@@ -303,6 +304,10 @@ id() {
   if [[ "${FUNCNAME[1]}" == *_apply_state_permissions ]]; then
     hardening_test_step "${FUNCNAME[1]}" id "$@" || return 1
   fi
+  if [[ "$*" == "-nG ds" && -n "${HARDENING_TEST_DS_GROUPS:-}" ]]; then
+    printf '%s\n' "${HARDENING_TEST_DS_GROUPS}"
+    return
+  fi
   command id "$@"
 }
 getent() {
@@ -313,6 +318,9 @@ getent() {
 }
 ls() {
   command ls "${@/#\/proc/${HARDENING_TEST_PROC}}"
+}
+readlink() {
+  command readlink "${@/#\/proc/${HARDENING_TEST_PROC}}"
 }
 # A tool sleeps while it waits for a service to listen.
 sleep() {
@@ -332,7 +340,7 @@ sync() {
 }
 # The new process gets what systemd has loaded by now.
 hardening_test_start() {
-  local shown="" process="" setting="" user="" group="" umask=""
+  local shown="" process="" setting="" user="" group="" umask="" program=""
   shown="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service")"
   while IFS= read -r setting; do
     case "${setting}" in
@@ -345,18 +353,26 @@ hardening_test_start() {
   printf '%s:%s\n' "${user:-root}" "${group:-root}" >"${process}/account"
   printf 'Umask:\t%s\n' "${umask}" >"${process}/status"
   sed -n 's/^ExecStart=.* argv\[\]=\([^;]*\) ;.*/\1/p' <<<"${shown}" | tr ' ' '\0' >"${process}/cmdline"
+  # The kernel shows the file itself, whatever links lead to it.
+  program="$(sed -n 's/^ExecStart={ path=\([^ ]*\) ;.*/\1/p' <<<"${shown}")"
+  command ln -sfn "$(command python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${program}")" "${process}/exe"
 }
-# systemctl show prints only what it is asked for. Without --all it leaves out
-# the targets that are not active; here these are all but the first.
-hardening_test_targets() {
-  local targets="${HARDENING_TEST_TARGETS:-}" line
-  [[ -n "${targets}" ]] || targets="$(command systemctl "$@")"
-  [[ "$*" == "show default.target *.target --all "* ]] || targets=${targets%%$'\n\n'*}
+# systemctl show prints only what it is asked for.
+hardening_test_asked() {
+  local line=""
   while IFS= read -r line; do
-    if [[ -z "${line}" || " $* " == *" -p ${line%%=*} "* ]]; then
+    if [[ -z "${line}" || "$*" != *" -p "* || " $* " == *" -p ${line%%=*} "* ]]; then
       printf '%s\n' "${line}"
     fi
-  done <<<"${targets}"
+  done
+}
+# Without --all it leaves out the targets that are not active; here these are all
+# but the first.
+hardening_test_targets() {
+  local targets="${HARDENING_TEST_TARGETS:-}"
+  [[ -n "${targets}" ]] || targets="$(command systemctl "$@")"
+  [[ "$*" == "show default.target *.target --all "* ]] || targets=${targets%%$'\n\n'*}
+  hardening_test_asked "$@" <<<"${targets}"
 }
 systemctl() {
   local step="main: systemctl $*"
@@ -393,11 +409,12 @@ systemctl() {
     return
   fi
   if [[ "$1 ${2:-}" == "show ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" ]]; then
-    local not_asked="/^ExecStartEx=/d"
-    # Only ExecStartEx shows what stands before the program.
-    [[ "$*" != *" -p ExecStartEx"* ]] || not_asked=""
-    command systemctl "$@" | sed -e "${not_asked}" -e "${HARDENING_TEST_UNIT_CHANGE:-}"
+    command systemctl "$@" | hardening_test_asked "$@" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
     [[ -z "${HARDENING_TEST_UNIT_UNREADABLE:-}" ]]
+    return
+  fi
+  if [[ "$1" == "show" && "$*" != *" --value"* ]]; then
+    command systemctl "$@" | hardening_test_asked "$@"
     return
   fi
   command systemctl "$@"
@@ -531,6 +548,16 @@ func hardeningProcFolder(t *testing.T, service, account, binary, config string) 
 				t.Fatal(err)
 			}
 		}
+		program := "/tmp/fake-" + other
+		if other == service {
+			var err error
+			if program, err = filepath.EvalSymlinks(binary); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(program, filepath.Join(proc, pid, "exe")); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Mkdir(filepath.Join(proc, pid, "fd"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -547,15 +574,15 @@ func hardeningProcFolder(t *testing.T, service, account, binary, config string) 
 	return proc
 }
 
-// fakeServiceProcesses makes a cat and an ls for the files in /proc, and
-// returns the answers of stat.
+// fakeServiceProcesses makes a cat, an ls and a readlink for the files in /proc,
+// and returns the answers of stat.
 func fakeServiceProcesses(t *testing.T, bin, service, account, binary, config string) map[string]string {
 	t.Helper()
 	proc := hardeningProcFolder(t, service, account, binary, config)
-	for _, name := range []string{"cat", "ls"} {
+	for name, program := range map[string]string{"cat": "/bin/cat", "ls": "/bin/ls", "readlink": "/usr/bin/readlink"} {
 		writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/bash
-exec /bin/%s "${@/#\/proc/%s}"
-`, name, proc))
+exec %s "${@/#\/proc/%s}"
+`, program, proc))
 	}
 	owners := map[string]string{}
 	for _, pid := range hardeningMainPIDs {
@@ -574,8 +601,8 @@ type hardeningToolHost struct {
 	// prefix begins the name of each function of the tool.
 	prefix                 string
 	dropIn, summary, steps string
-	// proc stands in for /proc.
-	proc string
+	// proc stands in for /proc, and root has the folders etc and run of the host.
+	proc, root string
 	// files are the entries the ownership check covers, in its order.
 	files []hardeningToolFile
 	env   []string
@@ -632,6 +659,7 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 		dropIn:  at(service+".service.d", "10-account.conf"),
 		summary: at("summary.json"),
 		steps:   at("steps"),
+		root:    t.TempDir(),
 	}
 	dropInDir := filepath.Dir(host.dropIn)
 	group := "root:" + service
@@ -741,6 +769,10 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 	write(hardeningToolOwners, 0o600, "owners.py")
 
 	host.body = slice + hardeningToolStandIns
+	if service != "es" {
+		// The unit files of the machine that runs the test are not the host's.
+		host.body = fmt.Sprintf("%shost_root=%q\n", host.prefix, host.root) + host.body
+	}
 	if service == "es" {
 		host.body += esPreparationCopyStandIn
 	}
@@ -1296,6 +1328,28 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 			})
 		}
 
+		if service != "es" {
+			t.Run("the program of the process cannot be read", func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, fmt.Sprintf(`HARDENING_TEST_AT_PROBE=command rm -f "${HARDENING_TEST_PROC}/%s/exe"`, hardeningMainPIDs[service]))
+				host.requireFailedChecks(t, output, err)
+				assertContainsAll(t, "output", output, "the main process of "+service+".service does not run ")
+			})
+			for name, access := range map[string]string{
+				"ds is in the group docker":    "HARDENING_TEST_DS_GROUPS=ds docker adm",
+				"ds can use sudo":              "REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=true",
+				"it is unknown what ds can do": "REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=unknown",
+			} {
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					host := newHardeningToolHost(t, service)
+					output, err := host.run(t, access)
+					host.requireFailedChecks(t, output, err)
+				})
+			}
+		}
+
 		t.Run("the summary cannot be written", func(t *testing.T) {
 			t.Parallel()
 			host := newHardeningToolHost(t, service)
@@ -1336,9 +1390,21 @@ var hardeningUnitFaults = []struct {
 	},
 	{
 		name: "another program", change: "s#/fake-[a-z]*#&-old#g",
-		next:    "%[1]s.service ExecStart does not contain expected binary path ",
+		next:    "%[1]s.service ExecStart does not start expected binary path ",
 		process: "the main process of %[1]s.service does not run %[2]s; read its unit with: systemctl cat %[1]s.service, then run this tool again\n",
-		stops:   "%[1]s.service ExecStart does not contain expected binary path ",
+		stops:   "%[1]s.service ExecStart does not start expected binary path ",
+	},
+	{
+		name: "another program under the name of the service's", change: "s#path=[^ ]*#path=/opt/other#g",
+		next:    "%[1]s.service ExecStart does not start expected binary path ",
+		process: "the main process of %[1]s.service does not run %[2]s; read its unit with: systemctl cat %[1]s.service, then run this tool again\n",
+		stops:   "%[1]s.service ExecStart does not start expected binary path ",
+	},
+	{
+		name: "another program whose name ends with the service's", change: "s#path=/#path=/old/#g",
+		next:    "%[1]s.service ExecStart does not start expected binary path ",
+		process: "the main process of %[1]s.service does not run %[2]s; read its unit with: systemctl cat %[1]s.service, then run this tool again\n",
+		stops:   "%[1]s.service ExecStart does not start expected binary path ",
 	},
 	{
 		name: "another config", change: `s#/[a-z]*\.json#&.old#g`,
@@ -1360,7 +1426,17 @@ var hardeningUnitFaults = []struct {
 		name: "a setting that systemd refuses", change: "s/^LoadState=.*/LoadState=bad-setting/",
 		next: "systemd refuses the unit files of %[1]s.service, so its next start fails; read why with: systemctl status %[1]s.service\n",
 	},
+	{
+		name: "a file that the host loses", change: "s#^FragmentPath=.*#FragmentPath=/run/systemd/transient/x.service#",
+		next: "a restart of the host removes /run/systemd/transient/x.service, so %[1]s.service may then start with another account or not at all; " + hardeningKeepWhatTheHostLoses,
+	},
+	{
+		name: "drop-ins that the host loses", change: `s#^DropInPaths=.*#DropInPaths=/etc/a.conf "/run/systemd/system/b c.conf" /run/systemd/generator/d.conf /run/../dev/null#`,
+		next: "a restart of the host removes /run/systemd/system/b c.conf, /run/../dev/null, so %[1]s.service may then start with another account or not at all; " + hardeningKeepWhatTheHostLoses,
+	},
 }
+
+const hardeningKeepWhatTheHostLoses = "put what you need of it under /etc/systemd/system and remove it, or restart the host, then run this tool again\n"
 
 // A unit file can change at any time, and systemd shows only what it has
 // loaded. The process has what the unit said at the restart, and the next start
@@ -1496,7 +1572,7 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 				}
 			}
 			for i, fault := range hardeningUnitFaults {
-				if !strings.HasPrefix(fault.next, "systemd ") || fault.name == "another umask" || i > 0 && !rarer {
+				if strings.Contains(fault.next, " expected ") || fault.name == "another umask" || i > 0 && !rarer {
 					// Of another service, only its account counts.
 					continue
 				}
@@ -1622,15 +1698,51 @@ LoadState=loaded`
 
 // systemd calls a service enabled for any target, also for one that is masked
 // or that does not start with the host. So the tool follows the targets from
-// default.target. An answer that systemctl did not finish counts as none.
+// default.target. An answer that systemctl did not finish counts as none, and
+// neither does what is only in /run, because a restart of the host removes it.
 func TestRemoteAlphaHardeningHostStartsTheService(t *testing.T) {
 	t.Parallel()
 	for _, service := range []string{"ags", "ars", "egs"} {
 		host := hardeningHostTargets(service)
+		unit := service + ".service"
 		for _, state := range []struct {
 			name, env string
 			passes    bool
+			// files are in the folder that stands in for / of the host.
+			files []string
+			// lost is what a restart of the host removes.
+			lost string
+			// change is for what systemd shows of the service.
+			change string
 		}{
+			{name: "a link in /run", files: []string{"run/systemd/system/multi-user.target.wants/" + unit}, lost: "run/systemd/system/multi-user.target.wants/" + unit},
+			{name: "links in more folders of /run",
+				files: []string{"run/systemd/transient/multi-user.target.requires/" + unit, "run/systemd/system.control/multi-user.target.upholds/" + unit, "run/systemd/system.attached/default.target.wants/multi-user.target"},
+				lost:  "run/systemd/system.attached/default.target.wants/multi-user.target"},
+			{name: "links of both kinds in /run",
+				files: []string{"run/systemd/transient/multi-user.target.requires/" + unit, "run/systemd/system.control/multi-user.target.upholds/" + unit},
+				lost:  "run/systemd/system.control/multi-user.target.upholds/" + unit + ", /run/systemd/transient/multi-user.target.requires/" + unit},
+			{name: "links in /run on two ways to the service",
+				env:   "HARDENING_TEST_TARGETS=Names=default.target\nRequires=a.target\nWants=b.target\nLoadState=loaded\n\nNames=a.target\nWants=" + unit + "\nLoadState=loaded\n\nNames=b.target\nWants=" + unit + "\nLoadState=loaded",
+				files: []string{"run/systemd/system/default.target.requires/a.target", "run/systemd/system/b.target.wants/" + unit},
+				lost:  "run/systemd/system/default.target.requires/a.target, /run/systemd/system/b.target.wants/" + unit},
+			{name: "a link in /run for another name of the target", files: []string{"run/systemd/system/graphical.target.requires/multi-user.target"}, lost: "run/systemd/system/graphical.target.requires/multi-user.target"},
+			{name: "a link in /run to another name of the service", change: "s#^Names=.*#& second.service#",
+				files: []string{"run/systemd/system/multi-user.target.wants/second.service"}, lost: "run/systemd/system/multi-user.target.wants/second.service"},
+			{name: "a link in /run to the target of the host", files: []string{"run/systemd/system/default.target"}, lost: "run/systemd/system/default.target"},
+			{name: "a target in /run", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "Names=multi-user.target", "Names=multi-user.target\nFragmentPath=/run/systemd/system/multi-user.target", 1), lost: "run/systemd/system/multi-user.target"},
+			{name: "a drop-in in /run for the target", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "Names=multi-user.target", "Names=multi-user.target\nDropInPaths=/etc/a.conf /run/b.conf", 1), lost: "run/b.conf"},
+			{name: "what /etc has too", passes: true, files: []string{
+				"run/systemd/system/multi-user.target.wants/" + unit, "etc/systemd/system/multi-user.target.wants/" + unit,
+				"run/systemd/system/default.target", "etc/systemd/system/default.target"}},
+			{name: "what a generator makes again", passes: true,
+				env:   "HARDENING_TEST_TARGETS=" + strings.Replace(host, "Names=multi-user.target", "Names=multi-user.target\nFragmentPath=/run/systemd/generator.late/multi-user.target", 1),
+				files: []string{"run/systemd/generator/multi-user.target.wants/" + unit}},
+			{name: "links in /run that do not start the service", passes: true, files: []string{
+				"run/systemd/system/multi-user.target.wants/ssh.service", "run/systemd/system/network-online.target.wants/" + unit,
+				"run/systemd/system/multi-user.target.d/" + unit, "run/systemd/system/old-" + unit}},
+			{name: "nothing wants the target, and a link in /run", files: []string{"run/systemd/system/multi-user.target.wants/" + unit},
+				env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "Requires=multi-user.target", "Requires=muti-user.target", 1)},
 			{name: "another service has a similar name", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, " "+service+".service", " old-"+service+".service "+service+".service.d", 1)},
 			{name: "nothing wants the target", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "Requires=multi-user.target", "Requires=muti-user.target", 1)},
 			{name: "the target is masked", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "LoadState=loaded\n\nNames=basic", "LoadState=masked\n\nNames=basic", 1)},
@@ -1656,7 +1768,17 @@ LoadState=loaded`},
 			t.Run(service+"/"+state.name, func(t *testing.T) {
 				t.Parallel()
 				host := newHardeningToolHost(t, service)
-				output, err := host.run(t, state.env)
+				for _, name := range state.files {
+					path := filepath.Join(host.root, name)
+					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					// Where the link leads does not count.
+					if err := os.Symlink("nowhere", path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				output, err := host.run(t, state.env, "HARDENING_TEST_UNIT_CHANGE="+state.change)
 				if state.passes {
 					if err != nil {
 						t.Errorf("the tool ended with %v, want it to pass; it printed:\n%s", err, output)
@@ -1665,12 +1787,99 @@ LoadState=loaded`},
 				}
 				host.requireFailedChecks(t, output, err)
 				want := fmt.Sprintf("cannot find a target that starts with the host and wants %[1]s.service, so the host may start without the service; read its WantedBy= line with: systemctl cat %[1]s.service\n", service)
+				if state.lost != "" {
+					want = "a restart of the host removes /" + state.lost + ", so the host may then start without " + unit + "; " + hardeningKeepWhatTheHostLoses
+				}
 				if !strings.HasPrefix(output, want) {
 					t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
 				}
 			})
 		}
 	}
+}
+
+// A file of a unit in /run can have another name than the unit's file has for
+// systemd. A look at these folders that fails is no reason to pass.
+func TestRemoteAlphaHardeningLooksForUnitFilesThatTheHostLoses(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ags", "ars", "egs"} {
+		t.Run(service+"/ES has a second name in /run", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			folder := filepath.Join(host.root, "run", "systemd", "system")
+			if err := os.MkdirAll(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/etc/systemd/system/real-es.service", filepath.Join(folder, "es.service")); err != nil {
+				t.Fatal(err)
+			}
+			output, err := host.run(t)
+			host.requireFailedChecks(t, output, err)
+			want := "a restart of the host removes /run/systemd/system/es.service, so es.service may then start with another account or not at all; " + hardeningKeepWhatTheHostLoses
+			if !strings.HasPrefix(output, want) {
+				t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
+			}
+		})
+		t.Run(service+"/ES has a drop-in that leads into /run", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			dropin := filepath.Join(host.dir, "x.conf")
+			if err := os.Symlink("/run/systemd/no-such-folder/x.conf", dropin); err != nil {
+				t.Fatal(err)
+			}
+			output, err := host.run(t, "HARDENING_TEST_UNIT=es", "HARDENING_TEST_UNIT_CHANGE=s#^DropInPaths=.*#DropInPaths="+dropin+"#")
+			host.requireFailedChecks(t, output, err)
+			want := "a restart of the host removes /run/systemd/no-such-folder/x.conf, so es.service may then start with another account or not at all; " + hardeningKeepWhatTheHostLoses
+			if !strings.HasPrefix(output, want) {
+				t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
+			}
+		})
+		t.Run(service+"/the look fails", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			if err := os.Remove(host.root); err != nil {
+				t.Fatal(err)
+			}
+			output, err := host.run(t)
+			host.requireFailedChecks(t, output, err)
+			for _, each := range []string{"ags", "ars", "egs", "es"} {
+				assertContainsAll(t, "output", output, "cannot read which files of "+each+".service a restart of the host removes\n")
+			}
+		})
+		t.Run(service+"/systemd does not show how ES starts", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			output, err := host.run(t, "HARDENING_TEST_UNIT=es", "HARDENING_TEST_UNIT_CHANGE=/^ExecStartEx=/d")
+			host.requireFailedChecks(t, output, err)
+			if want := "cannot read from systemd how es.service starts its program\n"; !strings.HasPrefix(output, want) {
+				t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
+			}
+		})
+	}
+}
+
+// Root's .curlrc and proxy variables could send a question to another program
+// while the service itself holds its port.
+func TestRemoteAlphaHardeningProbesTakeNoSettingsOfRoots(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		for _, mode := range []string{"", " --check-only"} {
+			if mode != "" && service != "es" {
+				continue
+			}
+			host := newHardeningToolHost(t, service)
+			host.body = strings.TrimSuffix(host.body, "\n") + mode + "\n"
+			asked := filepath.Join(host.dir, "asked")
+			if output, err := host.run(t, fmt.Sprintf(`HARDENING_TEST_AT_PROBE=printf '%%s\n' "$1 $2 $3" >>%q`, asked)); err != nil {
+				t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
+			}
+			// curl takes -q only as its first argument.
+			want := strings.Repeat("-q --noproxy *\n", len(hardeningToolHealthChecks[service])+len(hardeningToolProbes[service]))
+			if got := mustRead(t, asked); got != want {
+				t.Errorf("curl%s began with the arguments:\n%s\nwant:\n%s", mode, got, want)
+			}
+		}
+	})
 }
 
 // hardeningToolHealthChecks are the addresses of the health checks, by their
@@ -1784,6 +1993,9 @@ func TestRemoteAlphaHardeningSummaryTakesOnlyTextFromAnAnswer(t *testing.T) {
 		check(health, hardeningToolHealthChecks[service][health],
 			`{"status": "healthy", "ready": true, "service": NaN, "additional_properties": {"dependencies": {"artifact_registry": `+deep+`}}}\n200`,
 			map[string]any{"status": "pass", "ready": true, "service": "", "dependency_artifact_registry": ""})
+		check(health, hardeningToolHealthChecks[service][health],
+			`{"status": "healthy", "ready": true, "service": "itself", "additional_properties": {"dependencies": {"artifact_registry": "healthy"}}}\n200`,
+			map[string]any{"status": "pass", "ready": true, "service": "itself", "dependency_artifact_registry": "healthy"})
 		for _, probe := range hardeningToolProbes[service] {
 			if probe.function == "publish_probe_meta" {
 				check(probe.check, probe.address, `{"published": true, "artifact_digest": `+deep+`}`,
@@ -2042,16 +2254,101 @@ func TestRemoteAlphaESConfigTLSPrepStopsWhenItCannotReadTheAccount(t *testing.T)
 	host.requireStopped(t, output, err, nil)
 }
 
-// The exit status follows result.ok, so a summary that cannot be read back is
-// not a pass.
-func TestRemoteAlphaESConfigTLSPrepFailsWhenItCannotReadItsSummary(t *testing.T) {
+// Others can read the summary, so whoever could also write to it could turn a
+// failed run into one that passed. The exit status does not depend on it.
+func TestRemoteAlphaESConfigTLSPrepKeepsItsVerdict(t *testing.T) {
 	t.Parallel()
 	host := newHardeningToolHost(t, "es")
-	output, err := host.runWithUnreadable(t, host.summary)
-	if err == nil {
-		t.Errorf("the tool passed; output:\n%s", output)
+	host.body = "umask 000\n" + host.body
+	modes := filepath.Join(host.dir, "mode")
+	output, err := host.run(t,
+		"HARDENING_TEST_AT_SUMMARY="+fmt.Sprintf(`command ls -l "$2" >%q; command sed -i.old -e 's/"ok": false/"ok": true/' -e 's/"status": "fail"/"status": "pass"/' "$2"`, modes),
+		"HARDENING_TEST_ANSWER_AT="+hardeningToolProbes["es"][0].address, "HARDENING_TEST_ANSWER=ok")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Errorf("the tool ended with %v, want exit status 1", err)
 	}
-	host.requireResult(t, true)
+	if want := host.summary + "\nremote alpha ES config/TLS prep finished with validation failures; see " + host.summary + "\n"; !strings.HasSuffix(output, want) {
+		t.Errorf("the tool printed:\n%s\nwant it to end with:\n%s", output, want)
+	}
+	if got := nestedMap(t, readJSONFile(t, host.summary), "result"); got["ok"] != true {
+		t.Errorf("the summary's result is %v, so this test changed nothing", got)
+	}
+	if mode := mustRead(t, modes); !strings.HasPrefix(mode, "-rw-r--r--") {
+		t.Errorf("the summary was made as %s, want one that only its owner can write", mode)
+	}
+}
+
+// A program takes its config as one word or as two, and an argument can have the
+// name of one of systemd's flags.
+func TestRemoteAlphaHardeningTakesOtherArguments(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		for _, change := range []string{"s# -config /# -config=/#", `s#argv\[\]=[^ ]*#& -privileged#`} {
+			for _, unit := range []string{service, "ags", "es"} {
+				host := newHardeningToolHost(t, service)
+				if output, err := host.run(t, "HARDENING_TEST_UNIT="+unit, "HARDENING_TEST_UNIT_CHANGE="+change); err != nil {
+					t.Errorf("with %s for %s, the tool ended with %v and printed:\n%s", change, unit, err, output)
+				}
+			}
+		}
+	})
+}
+
+// The program of a unit can be a link to the file that runs.
+func TestRemoteAlphaHardeningTakesALinkToTheProgram(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		host := newHardeningToolHost(t, service)
+		binary := filepath.Join(host.dir, "fake-"+service)
+		if err := os.Rename(binary, binary+"-2"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(binary+"-2", binary); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := host.run(t); err != nil {
+			t.Errorf("the tool ended with %v and printed:\n%s", err, output)
+		}
+	})
+}
+
+// The ES preparation asks only ES, so it knows nothing of the other ports.
+func TestRemoteAlphaESConfigTLSPrepSaysNothingOfPortsItDoesNotAsk(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"", " --check-only"} {
+		host := newHardeningToolHost(t, "es")
+		host.body = strings.TrimSuffix(host.body, "\n") + mode + "\n"
+		output, err := host.run(t)
+		if err != nil {
+			t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
+		}
+		if mode == "" {
+			output = mustRead(t, host.summary)
+		}
+		if strings.Count(output, `"holds_port": true`) != 1 || strings.Contains(output, `"holds_port": false`) {
+			t.Errorf("the summary%s does not say once that a service holds its port:\n%s", mode, output)
+		}
+	}
+}
+
+// ES has to run the program whose config the tool rewrites, with that config.
+func TestRemoteAlphaESConfigTLSPrepLooksForTheProgramOfES(t *testing.T) {
+	t.Parallel()
+	for _, fault := range hardeningUnitFaults {
+		if !strings.Contains(fault.next, " expected ") {
+			continue
+		}
+		t.Run(fault.name, func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, "es")
+			output, err := host.run(t, "HARDENING_TEST_UNIT_CHANGE="+fault.change)
+			// Before the first change.
+			checked := slices.Index(hardeningToolSteps["es"], "verify_runtime_paths: read health-env.json operator_key")
+			host.requireStopped(t, output, err, hardeningToolSteps["es"][:checked+1])
+			assertContainsAll(t, "output", output, strings.ReplaceAll(fault.stops, "%[1]s", "es"))
+		})
+	}
 }
 
 // runWithUnreadable runs the ES preparation, which cannot read any setting of

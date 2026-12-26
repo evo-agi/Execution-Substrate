@@ -4,6 +4,8 @@ if [[ -z "${REPO_ROOT:-}" ]]; then
 fi
 
 remote_alpha_egs_hardening_summary_schema_version="execution-substrate.remote-alpha.egs-service-hardening-summary.v2"
+# Where the folders /etc and /run of the host are; a test has its own.
+remote_alpha_egs_hardening_host_root=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -956,12 +958,13 @@ remote_alpha_egs_hardening_assert_unit_execstart() {
     echo "failed to read ExecStart for ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     return 1
   fi
-  # As words, so that egs-old is not taken for egs.
-  words=" ${exec_start//[=[:space:]]/ } "
-  if [[ "${words}" != *" ${REMOTE_ALPHA_BINARY_PATH} "* ]]; then
-    echo "egs.service ExecStart does not contain expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
+  # systemd starts the program in path=, whatever name the arguments give it.
+  if [[ "${exec_start}" != *"{ path=${REMOTE_ALPHA_BINARY_PATH} ; "* ]]; then
+    echo "egs.service ExecStart does not start expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
     return 1
   fi
+  # As words, so that egs.json.old is not taken for egs.json.
+  words=" ${exec_start//[=[:space:]]/ } "
   if [[ "${words}" != *" ${REMOTE_ALPHA_CONFIG_PATH} "* ]]; then
     echo "egs.service ExecStart does not contain expected config path ${REMOTE_ALPHA_CONFIG_PATH}" >&2
     return 1
@@ -1413,8 +1416,10 @@ remote_alpha_egs_hardening_sockets() {
 # of the service connects. Fails when a socket of another process listens there.
 # While one socket listens on an address, no other program gets the connections,
 # so the answers of the probes are those of the service when this is the same
-# before the first probe and at the last look. Right after a restart the service
-# may not listen yet, so this waits for it.
+# before the first probe and at the last look. The probes take nothing from
+# root's .curlrc or proxy variables (curl -q --noproxy), which could send them
+# elsewhere. Right after a restart the service may not listen yet, so this waits
+# for it.
 remote_alpha_egs_hardening_listener() {
   local service=$1 url=$2 resolve=$3
   local try="" pid="" listening=""
@@ -1471,7 +1476,7 @@ remote_alpha_egs_hardening_service_meta() {
   local listener=$2
   local unit="${service}.service"
   local binary_path="" config_path="" umask=""
-  local shown="" enabled="" targets="" pid="" process_account="" process="" sockets=""
+  local shown="" enabled="" targets="" files="" pid="" process_account="" program="" process="" sockets=""
 
   if [[ "${service}" == "${REMOTE_ALPHA_SERVICE_NAME}" ]]; then
     binary_path="${REMOTE_ALPHA_BINARY_PATH}"
@@ -1481,23 +1486,29 @@ remote_alpha_egs_hardening_service_meta() {
 
   # A read that fails gives nothing, so that it never looks like a service that
   # runs as root by default.
-  shown="$(systemctl show "${unit}" -p User -p Group -p UMask -p ExecStart -p FragmentPath -p LoadState -p ActiveState -p SubState -p MainPID 2>/dev/null)" || shown=""
+  shown="$(systemctl show "${unit}" -p Names -p User -p Group -p UMask -p ExecStart -p ExecStartEx -p FragmentPath -p DropInPaths -p LoadState -p ActiveState -p SubState -p MainPID 2>/dev/null)" || shown=""
   enabled="$(systemctl is-enabled "${unit}" 2>/dev/null)" || true
-  targets="$(systemctl show default.target '*.target' --all -p Names -p LoadState -p Requires -p Wants -p BindsTo -p Upholds 2>/dev/null)" || targets=""
+  targets="$(systemctl show default.target '*.target' --all -p Names -p LoadState -p FragmentPath -p DropInPaths -p Requires -p Wants -p BindsTo -p Upholds 2>/dev/null)" || targets=""
+  # The unit files, and the links from one unit to another.
+  files="$(cd "${remote_alpha_egs_hardening_host_root}/" && printf '%s\n' {etc,run}/systemd/{system,system.attached,system.control,transient}/{*,*.{wants,requires,upholds}/*})" || files=""
   pid="$(sed -n 's/^MainPID=//p' <<<"${shown}")"
   if [[ "${pid:-0}" != "0" ]]; then
     process_account="$(stat -c '%U:%G' "/proc/${pid}" 2>/dev/null)" || true
+    program="$(readlink "/proc/${pid}/exe" 2>/dev/null)" || true
     process="$(cat "/proc/${pid}/status" "/proc/${pid}/cmdline" 2>/dev/null | tr '\0' ' ')" || true
   fi
   sockets="$(remote_alpha_egs_hardening_sockets "${pid}")"
 
   python3 -I - "${service}" "${umask}" "${binary_path}" "${config_path}" \
-    "${shown}" "${enabled}" "${targets}" "${process_account}" "${process}" \
+    "${shown}" "${enabled}" "${targets}" "${files}" "${process_account}" "${program}" "${process}" \
     "${listener}" "${sockets}" <<'PY'
 import json
+import os
+import re
+import shlex
 import sys
 
-service, umask, binary_path, config_path, shown, enabled, targets, process_account, process, listener, held = sys.argv[1:]
+service, umask, binary_path, config_path, shown, enabled, targets, files, process_account, program, process, listener, held = sys.argv[1:]
 name = f"{service}.service"
 account = f"{service}:{service}"
 own = bool(binary_path)
@@ -1509,16 +1520,54 @@ for block in targets.split("\n\n"):
     target = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
     if target.get("LoadState") == "loaded":
         loaded.update(dict.fromkeys(target.get("Names", "").split(), target))
-# What starts with the host: default.target, and what a target of these pulls in.
-# A masked target pulls in nothing. What basic.target pulls in does not count:
-# services start after it, and systemd can leave out one that is wanted there.
-started, found = {"basic.target"}, ["default.target"]
-while found:
-    word = found.pop()
-    if word not in started:
-        started.add(word)
-        for key in ("Requires", "Wants", "BindsTo", "Upholds"):
-            found += loaded.get(word, {}).get(key, "").split()
+loaded[name] = unit
+# A restart of the host empties /run. What /etc has under the same name stays.
+files = [path.split("/", 1) for path in files.splitlines()]
+passing = {path for folder, path in files if folder == "run"}.difference(path for folder, path in files if folder == "etc")
+passing = {f"/run/{path}": path.split("/")[2:] for path in sorted(passing)}
+
+
+def names(word):
+    return {word, *loaded.get(word, {}).get("Names", "").split()}
+
+
+def passing_links(owner, word):
+    """The links in /run with which one unit asks for the other."""
+    links = [[f"{one}.{kind}", other] for one in names(owner) for kind in ("wants", "requires", "upholds") for other in names(word)]
+    return [path for path, end in passing.items() if end in links]
+
+
+def passing_files(word):
+    """The files of a unit in /run. The generators make theirs there again."""
+    unit = loaded.get(word, {})
+    used = [unit.get("FragmentPath", ""), *shlex.split(unit.get("DropInPaths", ""))]
+    # A link there can lead out of /run, and one elsewhere into it.
+    used = [path for file in used for path in (file, os.path.realpath(file)) if re.match("/run/(?!systemd/generator)", path)]
+    return list(dict.fromkeys(used + [path for path, end in passing.items() if end[0] in names(word)]))
+
+
+def start_of_host(again):
+    """What starts with the host: default.target, and what a target of these pulls
+    in. A masked target pulls in nothing. What basic.target pulls in does not count:
+    services start after it, and systemd can leave out one that is wanted there.
+    With again, what the next restart of the host removes does not count either;
+    the second value names it."""
+    started, found, removed = {"basic.target"}, ["default.target"], []
+    while found:
+        word = found.pop()
+        if word not in started:
+            started.add(word)
+            files = passing_files(word)
+            for key in ("Requires", "Wants", "BindsTo", "Upholds"):
+                for wanted in loaded.get(word, {}).get(key, "").split():
+                    gone = again and (files or passing_links(word, wanted))
+                    if gone:
+                        removed += gone
+                    else:
+                        found.append(wanted)
+    return started, ", ".join(dict.fromkeys(removed))
+
+
 process_umask = next((line[6:].strip() for line in process.splitlines() if line.startswith("Umask:")), "")
 
 faults = []
@@ -1530,14 +1579,28 @@ else:
         faults.append(f"systemd refuses the unit files of {name}, so its next start fails; read why with: systemctl status {name}")
     if f"{user}:{group}" != account:
         faults.append(f"systemd gives {name} the account {user}:{group} instead of {account}; {says}")
+    # Only ExecStartEx shows "+" and "!". The program of the tool's own service
+    # has its own check.
+    if not own and "ExecStartEx" not in unit:
+        faults.append(f"cannot read from systemd how {name} starts its program")
+    elif not own and re.search("flags=[^;]*(privileged|no-setuid)", unit["ExecStartEx"]):
+        faults.append(f"{name} starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit")
     if umask and unit.get("UMask") != umask:
         faults.append(f"systemd gives {name} the umask {unit.get('UMask')} instead of {umask}; {says}")
+    # printf prints a pattern that nothing matches as it is.
+    if not files:
+        faults.append(f"cannot read which files of {name} a restart of the host removes")
+    keep = "put what you need of it under /etc/systemd/system and remove it, or restart the host, then run this tool again"
+    if passing_files(name):
+        faults.append(f"a restart of the host removes {', '.join(passing_files(name))}, so {name} may then start with another account or not at all; {keep}")
     if own and not active:
         faults.append(f"{name} is not active; read why with: systemctl status {name}")
     if own and enabled != "enabled":
         faults.append(f"systemctl is-enabled {name} says {enabled or 'nothing'} instead of enabled, so the service does not start with the host; read its unit with: systemctl cat {name}")
-    elif own and name not in started:
+    elif own and name not in start_of_host(False)[0]:
         faults.append(f"cannot find a target that starts with the host and wants {name}, so the host may start without the service; read its WantedBy= line with: systemctl cat {name}")
+    elif own and name not in start_of_host(True)[0]:
+        faults.append(f"a restart of the host removes {start_of_host(True)[1]}, so the host may then start without {name}; {keep}")
 
     again = f"read its unit with: systemctl cat {name}, then run this tool again"
     if not own:
@@ -1548,8 +1611,8 @@ else:
     elif own:
         if umask and process_umask != umask:
             faults.append(f"the main process of {name} has the umask {process_umask or 'that cannot be read'}, not {umask}; {again}")
-        words = process.replace("=", " ").split()
-        if binary_path not in words or config_path not in words:
+        # The kernel names the file that runs, the arguments can give another name.
+        if program != os.path.realpath(binary_path) or config_path not in process.replace("=", " ").split():
             faults.append(f"the main process of {name} does not run {binary_path} with {config_path}; {again}")
 answered, *sockets = listener.split() or [""]
 if listener and not (answered == unit.get("MainPID") and set(sockets) <= set(held.split())):
@@ -1597,7 +1660,7 @@ remote_alpha_egs_hardening_health_probe_meta() {
   fi
 
   if [[ ${#curl_args[@]} -gt 0 ]]; then
-    if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+    if ! curl -q --noproxy '*' --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
       --cacert "${ca_cert}" \
       --cert "${operator_cert}" \
       --key "${operator_key}" \
@@ -1627,7 +1690,7 @@ print(json.dumps({
 PY
       return 1
     fi
-  elif ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  elif ! curl -q --noproxy '*' --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1795,7 +1858,7 @@ remote_alpha_egs_hardening_publish_probe_meta() {
 
   remote_alpha_egs_hardening_write_publish_request "${request_path}"
 
-  if curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if curl -q --noproxy '*' --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1862,7 +1925,7 @@ remote_alpha_egs_hardening_contract_probe_meta() {
   operator_cert="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_egs_hardening_json_field "${health_env_meta_path}" "operator_key")"
 
-  if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
+  if ! curl -q --noproxy '*' --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
