@@ -889,7 +889,7 @@ Implementation details and current slice constraints must not be promoted into s
 
 - host staging roots, bind-mount source paths, local proof workspaces, guest scratch, and generated helper artifacts
 - internal Nomad job IDs such as `exec-<run_id>`
-- latest-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
+- single-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
 - proof-only Codex shim behavior and supported-local proof bootstrap details
 - shell helpers and examples as client contracts
 
@@ -966,6 +966,7 @@ Current runtime-profile annotation:
 - `execution_substrate.runtime_profile`
   - omitted or empty: the current default `static-script` runtime behavior
   - `control-plane-normal-shell/v1`: opt in to the bounded Control Plane normal-shell runtime profile
+  - `agent/v1`: opt in to the agent runtime profile
 
 Current lifecycle lookup policy:
 
@@ -1118,9 +1119,8 @@ Current successful response shapes:
 - The three governed result-retention failures use only
   `es result retention failed run_id=%s` and the validated public run ID. This
   is a finite call-site contract, not process-wide log noninterference.
-- Nomad Submit registration, projected-allocation list, and allocation-detail
-  JSON are limited to 256 KiB and exactly one compatible JSON document. Unknown
-  provider fields remain accepted. Known oversized bodies are refused before
+- Nomad Submit registration and projected-allocation list JSON are limited to
+  256 KiB and exactly one compatible JSON document. Unknown provider fields remain accepted. Known oversized bodies are refused before
   reading, unknown/chunked bodies use a limit-plus-one read, exact equality is
   accepted, and non-success bodies are not consumed as diagnostics.
 - Nomad job lookup remains explicitly unbounded but one-document because the
@@ -1128,8 +1128,11 @@ Current successful response shapes:
   that echo: caller-environment aggregates are bounded by the 256 KiB
   `:prepare` and `:submit` request body, but the echo also carries ES's own
   job fields and environment entries. Successful authenticated public Logs
-  likewise remain unbounded byte-identical opaque workload output. B2 does not
-  select a universal control-response or workload-output size policy.
+  are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES
+  refuses a longer log with `409 logs_too_large` and an incomplete one with
+  `409 logs_incomplete`, unless the request has `allow_incomplete=true`
+  (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no
+  universal control-response size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary
   formatting and formatted standard-library logging and remains `{}` under
   ordinary JSON. This bounded structural defense does not cover reflection,
@@ -1194,7 +1197,8 @@ Current successful response shapes:
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`
   - result bundles are retained opaque output artifacts keyed by `run_id`, not lifecycle-state records
-  - ES uses one explicit projected-allocation policy that currently chooses the latest allocation in the current no-retry, no-reschedule slice
+  - ES uses one explicit projected-allocation policy, and a run is `terminal` only once its job is `dead` and every one of its allocations has ended: an allocation that Nomad reports `lost`, or whose task it lost sight of, has not, and an exit code `0` counts only when the runtime supervisor recorded it (`.docs/execution_lifecycle/contracts.md` section 12)
+  - a run's workload starts at most once, also when Nomad starts the run's container again, and not later than an hour after ES admitted the run (`.docs/execution_lifecycle/contracts.md` section 12A)
 
 ### Ownership boundary
 
@@ -1773,6 +1777,10 @@ Current runtime rules:
 `Current invariant`
 
 - Runtime identity handoff is currently ES-selected and platform-delivered.
+- A run on the agent runtime profile, `agent/v1`, gets no runtime identity
+  handoff: no endpoint, no helper, no SPIRE channel and no workload-zone Vault
+  settings (`.docs/execution_lifecycle/contracts.md`, section 6). The other
+  invariants here are about every other run.
 - ES owns handoff selection, env injection, reserved path layout, mounts, and
   Nomad job construction for the current slice.
 - ES reserves the runtime-identity workspace and validates that caller mount targets do not overlap it.

@@ -268,6 +268,10 @@ case "$1" in
     exit 0
     ;;
   show)
+    if [ "$*" = "show --property=UnitPath --value" ]; then
+      echo "${SERVICE_DROPIN_TEST_UNIT_PATH-%s}"
+      exit 0
+    fi
     service_name="$2"
     if [ "$service_name" != "vault" ] && [ "$service_name" != "vault.service" ]; then
       show_other "$@"
@@ -315,6 +319,7 @@ case "$1" in
 Restart=on-failure
 RestartUSec=100ms
 MainPID=${REMOTE_ALPHA_TEST_VAULT_MAIN_PID-%s}
+Names=${SERVICE_DROPIN_TEST_NAMES-vault.service}
 DropInPaths=${dropins}
 BoundBy=${bound_by}
 PropagatesStopTo=${REMOTE_ALPHA_TEST_VAULT_PROPAGATES_STOP_TO:-}
@@ -322,7 +327,7 @@ User=${REMOTE_ALPHA_TEST_SYSTEMD_USER-${user}}
 Group=${REMOTE_ALPHA_TEST_SYSTEMD_GROUP-${group}}
 UMask=${REMOTE_ALPHA_TEST_SYSTEMD_UMASK-${umask}}
 ExecStart={ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=%s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
-FragmentPath=%s
+FragmentPath=${SERVICE_DROPIN_TEST_UNIT_FILE-%s}
 ActiveState=${REMOTE_ALPHA_TEST_VAULT_ACTIVE_STATE:-active}
 SubState=${REMOTE_ALPHA_TEST_VAULT_SUB_STATE:-running}
 EOF
@@ -330,7 +335,7 @@ EOF
     ;;
 esac
 exit 1
-`, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, serviceDropinPID, fixture.VaultConfigPath, fixture.ServiceUnitPath))
+`, filepath.Dir(fixture.ServiceUnitPath), fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, fixture.ServiceDropInPath, serviceDropinPID, fixture.VaultConfigPath, fixture.ServiceUnitPath))
 	writeExecutable(t, dir, "stat", fmt.Sprintf(`#!/bin/sh
 [ "$*" = '-c %%U:%%G /proc/%s' ] || exec /usr/bin/stat "$@"
 if [ -n "${REMOTE_ALPHA_TEST_VAULT_PROCESS_ACCOUNT+x}" ]; then

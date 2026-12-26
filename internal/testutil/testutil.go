@@ -1,7 +1,8 @@
 // Package testutil holds helpers that only tests use: the repository root,
 // reading and searching the repository's documents, giving an example
-// configuration fresh signing keys, and running a test as root. Only test files import it, which a test
-// of this package checks.
+// configuration fresh signing keys, running a test as root, and writing a
+// program so that it can be started at once. Only test files import it, which
+// a test of this package checks.
 //
 // go test runs the tests of a package in the package's directory. A test
 // outside the repository root therefore names a repository file through
@@ -25,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -221,4 +223,27 @@ func ContinueAsRoot(t *testing.T) bool {
 		t.Fatal("the test did not run as root")
 	}
 	return false
+}
+
+// WriteExecutable writes data to path with mode while holding syscall.ForkLock
+// for reading. Another goroutine's fork inherits an open write file descriptor
+// until the child's exec, and then starting the file fails with ETXTBSY; the
+// lock stops a fork from happening between opening and closing the file.
+func WriteExecutable(t testing.TB, path string, data []byte, mode os.FileMode) {
+	t.Helper()
+	if err := WriteExecutableOrError(path, data, mode); err != nil {
+		t.Fatalf("write executable %s: %v", path, err)
+	}
+}
+
+// WriteExecutableOrError is WriteExecutable returning the error, for a
+// stand-in that is written outside a test's own goroutine or before one runs.
+func WriteExecutableOrError(path string, data []byte, mode os.FileMode) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	return writeExecutableFile(path, data, mode)
+}
+
+var writeExecutableFile = func(path string, data []byte, mode os.FileMode) error {
+	return os.WriteFile(path, data, mode)
 }

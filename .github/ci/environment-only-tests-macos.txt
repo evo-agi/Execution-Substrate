@@ -65,7 +65,7 @@ execution-substrate/scripts TestRemoteAlphaOperatorRecoverySessionVaultWorkloadA
 execution-substrate/scripts TestRemoteAlphaOperatorRecoverySessionVaultWorkloadAuthBootstrapPrepareRunsBeforeHelperExecution
 
 # The box helper that these tests run, require_vault_owned_raft_dir in
-# scripts/remote_alpha_reset_disposable_vault.sh:410, reads the owner of the
+# scripts/remote_alpha_reset_disposable_vault.sh, reads the owner of the
 # raft directory with "sudo stat -c '%U'", which is the stat of GNU
 # coreutils. The stat of macOS has no -c. The helper runs only on the box.
 # The tests themselves read the owner with the stat of the host. The other
@@ -147,7 +147,8 @@ execution-substrate/scripts TestRemoteAlphaUpgradeESRestoreAsksAgain
 # collector and its stage run only on the box. The first five tests need PID
 # namespaces (os.unshare, os.setns and os.CLONE_NEWPID), the next four read
 # /proc, the next five need os.waitid, which the Python of macOS does not
-# offer, and the two firewall subtests read /proc/net/tcp.
+# offer, and the two firewall subtests and the test of the Vault reset helper
+# read /proc/net/tcp.
 skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSStatusChildNamespaceRealCollectorDeath
 skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSStatusChildNamespaceRealDeafAnchor
 skips-itself execution-substrate/scripts TestRemoteAlphaESServiceTLSStatusChildNamespaceRealDescendants
@@ -164,6 +165,7 @@ skips-itself execution-substrate/scripts TestRemoteAlphaOperatorHealthcheckTLSSt
 skips-itself execution-substrate/scripts TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRealProcessLimit
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSource/ipv4
 skips-itself execution-substrate/scripts TestRemoteAlphaHostFirewallHostVaultSource/ipv6
+skips-itself execution-substrate/scripts TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault
 
 # The host firewall's real-kernel and real-sshd tests, for the reason that
 # environment-only-tests.txt gives: the first three build network namespaces

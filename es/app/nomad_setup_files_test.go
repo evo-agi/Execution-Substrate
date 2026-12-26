@@ -227,7 +227,7 @@ func TestLinuxSetupTakesBackTheFilesNomadReadsAsRoot(t *testing.T) {
 			t.Fatalf("a temporary file was left: %v", names)
 		}
 	}
-	requireRegularFile(t, nomadHCL, renderedNomadConfig(t, data, config)+"\n", 0o640)
+	requireRegularFile(t, nomadHCL, firstStartNomadConfig(t, data, config)+"\n", 0o640)
 	if backup, err := os.ReadFile(nomadHCL + ".execution-substrate.bak.20261127000000"); err != nil || string(backup) != "# the operator's own config\n" {
 		t.Fatalf("the operator's nomad.hcl was not backed up: %q %v", backup, err)
 	}

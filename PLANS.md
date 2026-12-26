@@ -257,7 +257,7 @@ Implementation details and current slice constraints not to promote into stable 
 
 - host staging roots, bind-mount source paths, `.out/` proof workspaces, generated helper artifacts, and guest `/tmp` scratch
 - the internal Nomad job naming rule `exec-<run_id>`
-- the latest-allocation projection rule, stdout-only log retrieval, single task named `task`, async-only submit, and no-retry/no-reschedule slice, except that the status response may expose an opaque lifecycle projection revision without exposing the underlying selection rule or scheduler IDs
+- the single-allocation projection rule, stdout-only log retrieval, single task named `task`, async-only submit, and no-retry/no-reschedule slice, except that the status response may expose an opaque lifecycle projection revision without exposing the underlying selection rule or scheduler IDs
 - proof-only Codex shim behavior and supported-local proof bootstrap details
 - helper scripts and examples as client contracts; the HTTPS API and documented runtime handoff are the client-facing surfaces
 
@@ -302,6 +302,7 @@ The following are useful current implementation facts and should remain visible 
   - the profile requires network access, a dedicated configured runtime image, an absolute configured Codex CLI path inside that image, and a configured workload-vault secret path/field for Codex credential material
   - ES injects only non-secret metadata for that Codex material; the workload uses the existing platform-owned runtime identity endpoint and workload-vault auth env to fetch the material itself
   - ES does not fetch, mint, broker, store, rotate, parse, or validate Codex tokens
+- ES has an opt-in agent profile, `agent/v1`, with the owner's limits and no identity (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.
 - The current slice-0 operator path now targets one Linux host/VM, runs ARS/EGS/AGS/ES as containers, keeps Nomad server/client and Docker on that same host, and treats Docker host networking as temporary compatibility scaffolding rather than final control-plane network architecture.
 - The current slice-0 operator path now requires strict client-cert authentication at the hot-path TLS boundary, including `/health`, and ARS now rejects the configured bootstrap issuer on both read and write paths like the rest of the hot path.
 - ARS, AGS, EGS, CGS, and ES authenticate callers through the one shared package `internal/callerauth` (contract: `.docs/system_overview/contracts.md` section 3A). Only a verified client certificate whose chain is still within its validity period at each request, and whose leaf is an end-entity certificate with exactly one URI SAN that is a conforming SPIFFE ID in the trust domain `execution.internal` and not a workload identity, identifies a caller; authorization stays in each service.

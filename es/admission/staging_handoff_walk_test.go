@@ -171,6 +171,37 @@ func TestHandoffValidationRefusesAStagingRootReplacedWhileItRuns(t *testing.T) {
 	}
 }
 
+// Each directory is synced before its last check, and the staging root before
+// the last look at the run root's name in it, so a change made while the disk
+// works is refused too.
+func TestHandoffValidationRefusesAChangeMadeWhileItSyncs(t *testing.T) {
+	for change, synced := range []string{"inner or other", "other or inner", "outer", "the run root", "the staging root"} {
+		t.Run(synced, func(t *testing.T) {
+			custody, root := walkFixture(t)
+			want := "staging directory changed during handoff validation"
+			if synced == "the staging root" {
+				want = "visible staging root no longer names the held root"
+			}
+			calls := 0
+			custody.syncDirectory = func(fd int) error {
+				if calls++; calls != change+1 {
+					return nil
+				}
+				if synced == "the staging root" {
+					return errors.Join(os.Rename(root, root+"-moved"), os.Mkdir(root, 0o755))
+				}
+				return unix.Mkdirat(fd, "new", 0o755)
+			}
+			if err := custody.revalidateBeforeHandoff(t.Context()); err == nil || err.Error() != want {
+				t.Fatalf("got %v, want %q", err, want)
+			}
+			if calls != change+1 {
+				t.Fatalf("the validation stopped at sync %d, want %d", calls, change+1)
+			}
+		})
+	}
+}
+
 // A directory's own state can't show every replacement: here its name in the
 // parent leads to another directory, and it has not changed since it was
 // entered.
