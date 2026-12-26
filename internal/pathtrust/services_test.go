@@ -577,6 +577,7 @@ var noPath = strings.Fields(`
 	execution.base_image
 	execution.retained_result_auth.key_id
 	execution.retained_result_auth.store_id
+	execution.runtime_profiles.agent.image
 	execution.runtime_profiles.control_plane_normal_shell.codex_cli_path
 	execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_field
 	execution.runtime_profiles.control_plane_normal_shell.credential_vault_secret_path

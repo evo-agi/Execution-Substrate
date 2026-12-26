@@ -5711,25 +5711,95 @@ makes the same checks. When it fails before it has restarted Vault, it puts
 the old drop-in back, or leaves none when there was none. So Vault keeps its
 account then, also when something else restarts it.
 
-systemd runs what a drop-in says as root, and it reads several folders for
-them. So all four look at the folder of their own drop-in and at each folder
-from which systemd has loaded one for the service (`systemctl show <service> -p
-DropInPaths`), and at each entry in these folders. They look before they change
-anything of the service, and once more after systemd has loaded the new
-drop-in. When a folder or an entry is a link, belongs to another account than
-root, or can be written by others than root, the tool names it and stops; the
-plan of the Vault migration has it as the blocker `service_dropin`. Read the
-file, and then replace it with a new file of root's, or remove it. A new owner
-and mode for the old file are not enough, because whoever had it open can still
-write to it. For Vault, replace the file and do not remove it: by a drop-in
-that names the Vault user, the migration knows a Vault that ran as that user
-before. The folder of the tool's own drop-in gets mode `0755`, whether it is
-new or not and whatever the caller's umask is.
+systemd runs as root what a service's unit file and its drop-ins say, and it
+looks for them in several folders (`systemctl show -p UnitPath`). So all four
+tools look at:
 
-The helpers do not set a umask of their own: the summary folder that they
-create must stay readable for the accounts that read it. Each of the four
-removes the summary of an earlier run when it starts, so a run that stops early
-leaves none that says it passed.
+- the unit file that systemd has loaded, the folders where it looks for units,
+  and each file there that it would load for the service with its next reload,
+  also by another name that a link there gives the service;
+- the folders in which an entry makes systemd start another unit with the
+  service (`<service>.service.wants`, `.requires` and `.upholds`), wherever it
+  looks for one;
+- the folder of the tool's own drop-in, each folder from which systemd has
+  loaded a drop-in for the service, and each one from which it would take one,
+  with each entry in these folders;
+- every folder above these.
+
+They look before they change anything of the service, and once more after
+systemd has loaded the new drop-in. When one of these belongs to another
+account than root, or can be written by others than root, the tool names it and
+stops; the plan of the Vault migration has it as the blocker `unit_files`. They
+do not look at what else systemd reads: the files of other units, also of those
+that it starts with the service, and its own settings and generators. The tools
+follow a link of root's to where it leads, through every folder on the way.
+Only a folder of drop-ins and the entries in it may not be links. A sticky
+folder that everyone can write passes when it is only above the others, because
+nobody else can replace what root has there.
+
+The three helpers then enable the service, which the Vault migration does not.
+`systemctl enable` does what the service's files say below `[Install]`: with
+`Alias=` the service gets another name, for which systemd takes files too, and
+with `RequiredBy=` another unit needs it. So a helper enables only a service
+whose unit file and drop-ins have nothing there but `WantedBy=` with targets,
+because a start with a target changes nothing in what the helper has looked at.
+Each time it looks at these files, it also names the first other line that it
+finds there, and stops. Take that line out, and run the helper again.
+
+`systemctl enable` also follows the links to a unit file, out of the folders
+for units and back in. When one of them ends in the name of another unit, it
+can enable that unit instead. So when the unit file is a link, each link on the
+way has to end in the service's own name. Otherwise a helper names the unit
+file whenever it looks at the files above, and stops. An earlier `systemctl
+enable` can have enabled the other unit, which then starts with the host and
+has nothing of what the helper sets. So read the file that the link leads to,
+and run `systemctl disable` for the service while the link is still there. That
+disables the other unit in most cases, and can remove the link. Stop the other
+unit if it runs. Then put the file itself in the link's place, and run the
+helper again.
+
+A second unit for the same service would start with the host too, without what
+the helper sets, and could be the one that gets the port. So whenever a helper
+looks at the files above, it also asks systemd what starts with the host:
+`default.target`, the service itself, and each unit that one of these asks for,
+directly or through other units, that a timer, a socket or a path among them
+starts, or that `OnSuccess=` or `OnFailure=` starts when one of them ends. When
+the `ExecStart=` of another service there has the same program and the same
+config file, the helper names it and stops. Disable and stop that service with
+`systemctl disable --now`, and run the helper again. When the helper still
+names it, another unit asks for it or starts it, and `systemctl show -p
+RequiredBy,RequisiteOf,WantedBy,BoundBy,UpheldBy,TriggeredBy,OnSuccessOf,OnFailureOf`
+shows for the service which one; change that unit. After you change or remove a
+unit yourself, run `systemctl daemon-reload`. The helpers compare the paths as
+`ExecStart=` writes them, so they do not see a unit that names the program or
+the config file through a link or a variable. They also do not see what a
+program starts by itself, what `udev` starts for a device, what a socket with
+`Accept=yes` starts for a connection, or what a unit asks for with `Upholds=`
+where systemd does not tell it (249).
+
+Read a file that the tool names, and then replace it with a new file of root's.
+A drop-in can also go. A new owner and mode for the old file are not enough,
+because whoever had it open can still write to it. In a folder, first look for
+what root did not put there. When only a link leads to the folder, such as one
+into somebody's home, leave the folder to its owner and replace the link with a
+file or folder of root's. For Vault, replace a drop-in and do not remove it: by
+one that names the Vault user, the migration knows a Vault that ran as that
+user before. The folder of the tool's own drop-in gets mode `0755`, whether it
+is new or not and whatever the caller's umask is.
+
+A wide umask of the caller's does not let a group or others write to what these
+four tools make. They leave the right to read to the caller's umask, because
+the summary folder that they create must stay readable for the accounts that
+read it. Each of the four removes the summary of an earlier run when it starts,
+so a run that stops early leaves none that says it passed. It knows such a
+summary by its `schema_version`. When `--summary-path` names any other file,
+such as a config, that file stays, and the tool stops before it changes
+anything. Give another path then, or move that file away. At its end each tool
+saves its summary only where nothing is. A file that the run itself has made
+there, such as the drop-in, stays, and the tool fails and says that it has no
+summary: run it again with another path. An apply of the Vault migration needs
+two different files for `--summary-path` and `--preflight-path`, because it
+writes its plan before its summary.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it
@@ -5759,17 +5829,18 @@ name the units; the plan of the Vault migration has them as the blocker
 with them. Any other unit that needs the service sees one restart, as with
 `systemctl restart`, unless it ends by itself when the service does.
 
-A unit that needs the service can end by itself when the service does. Without
-`Restart=` it then stays down: start it after the run. When systemd restarts it
-(`Restart=`), it starts the service with it, and that cancels a stop that still
-runs. So both tools also refuse, at the same two moments, while a unit runs that
-needs the service, itself or through other units, and that systemd restarts less
-than a second after its end (`RestartSec=`; without one, 100 ms). They name the
-units and their delays; the plan of the Vault migration has them as the blocker
-`restarting_units`. Stop them, run the tool, and start them again, or give them
-a longer `RestartSec=`. When the service needs longer to end than such a unit's
-delay, its stop can still be canceled. The tool then restarts the service and
-fails; stop the unit that started it, and run the tool again.
+A unit that needs the service can end by itself when the service does. It then
+stays down when systemd does not restart it (`Restart=`): start it after the
+run. When systemd does, it starts the service with it, and that cancels a stop
+that still runs. So both tools also refuse, at the same two moments, while a
+unit runs that needs the service, itself or through other units, and that
+systemd restarts less than a second after its end (`RestartSec=`; without one,
+100 ms). They name the units and their delays; the plan of the Vault migration
+has them as the blocker `restarting_units`. Stop them, run the tool, and start
+them again, or give them a longer `RestartSec=`. When the service needs longer
+to end than such a unit's delay, its stop can still be canceled. The tool then
+restarts the service and fails; stop the unit that started it, and run the tool
+again.
 
 The checks at the end of a run fail for a service that you stopped for it, such
 as ES. Start that service then, and look at its health yourself.
@@ -7548,7 +7619,9 @@ Required behavior for this helper:
   operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
   that does not exist. No other setting of the operator reaches the CLI: no
   other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
-  saved HCP session
+  saved HCP session. Once the helper has found this host's Vault at an IP
+  address, the CLI gets that address, and the name in `VAULT_TLS_SERVER_NAME`
+  to check the certificate with, because a name can have more addresses
 - when Vault runs, ask it for its status before the confirmation of
   `--execute-reset`, and refuse when no answer comes with that address and CA
   file. When another Vault still answers there once the service has stopped,
@@ -7556,10 +7629,40 @@ Required behavior for this helper:
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output. Ask the operator to be ready for the new key and token before the
-  stop, and wait for nobody between the start and the init, because anyone who
-  reaches a Vault that is not initialized can initialize it
-- stop the new Vault again when the reset ends before that init has succeeded:
-  no answer, a failed start or init, Ctrl-C
+  stop, and ask nothing between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it. Only `sudo` may
+  still ask for a password there, on a host where it does so every time
+- stop the new Vault again when the reset ends before that init has succeeded,
+  whatever ends it. A helper that was killed or suspended cannot do that, nor
+  one that lost its connection where `sudo` needs a password. So before the
+  start, in the same `sudo`, the helper gives systemd a small service that waits
+  180 seconds and then stops Vault, and takes it back after the init. It is no
+  timer, because systemd counts the time of one set with `--on-active` from zero
+  again when it reloads. A restart of the service, as after an update of a
+  library, does not begin the 180 seconds again, and systemd starts it again when
+  it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
+  fails, as it does while systemd re-executes itself. Each Vault unit has its own
+  service, for example `remote-alpha-vault-reset-guard-vault.service`. Without
+  it the helper does not start Vault. The helper asks systemd once for the name
+  of the unit, before it changes anything, and refuses without an answer
+- do the same when `--unseal-only` starts Vault, until Vault has said that it is
+  initialized. Then take back that service also when an earlier run has left it
+- let one `--execute-reset` or `--unseal-only` at a time run on the host, and
+  refuse while another one has not ended, also when that one waits for the
+  operator, is suspended or has lost its connection: it could stop Vault later,
+  or take back what stops the new Vault of the other. A run locks the folder
+  `/run/systemd/system` from its beginning to its end. Every account on the host
+  can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system`
+  shows the process
+- never end well while systemd still stops Vault, or has stopped it: say so
+  after the init, before the operator stores the key, and again as the last
+  thing, before asking for the key
+- run the init and ask for the unseal key only when the process of this host's
+  Vault unit holds the other end of a connection to the address, because another
+  Vault's certificate can come from the same CA. Look right before the unseal and
+  right after it whether that Vault has run ever since. Do not ask for the key
+  when it has not, and when it ends while the Vault CLI asks for the key, say
+  that another process may have the key
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7599,14 +7702,14 @@ Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
 
-After a lost connection, do not count on that stop. The helper can end before
-it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
-stop it at all: after a lost connection `sudo` asks for the password again,
-even when it was given shortly before. The helper also cannot stop it when it
-is killed outright (`kill -9`). A new Vault that was stopped starts again with
-the host when its service is enabled. In all of these cases, run
-`--execute-reset` again without delay, or keep Vault stopped with
-`sudo systemctl disable --now vault`.
+After an `--execute-reset` that ended before the init, run it again without
+delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The
+stopped Vault starts again with the host when its service is enabled, and with
+another unit that wants it.
+
+After an `--unseal-only` that ended early, systemd may stop Vault within 180
+seconds. Run `--unseal-only` again, which prevents that. The
+`sudo vault operator unseal` below does not.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
