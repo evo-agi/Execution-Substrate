@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -23,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -42,9 +45,181 @@ type BringupChecksRulesRun struct {
 
 var BringupChecksRulesStandIns = struct {
 	sync.Mutex
-	dir   string
-	files map[string]string
+	dir       string
+	files     map[string]string
+	remaining int
 }{files: map[string]string{}}
+
+var BringupChecksRulesSharedStandInsTests = []string{
+	"TestBringupChecksRulesCurlTLSGetToFile",
+	"TestBringupChecksRulesCheckServiceReadyOnce",
+	"TestBringupChecksRulesWaitForServiceReady",
+	"TestBringupChecksRulesWaitForNomadReady",
+	"TestBringupChecksRulesWaitForNomadLeader",
+	"TestBringupChecksRulesCheckNomadReadyOnce",
+	"TestBringupChecksRulesCheckDockerReady",
+	"TestBringupChecksRulesRuntimeProfileImages",
+	"TestBringupChecksRulesRuntimeProfileGCDurability",
+	"TestBringupChecksRulesCheckWorkloadZoneVaultBlob",
+}
+
+// BringupChecksRulesPatternParts splits a -run pattern as the testing package
+// does: at the top-level slashes and alternations, outside classes and groups.
+func BringupChecksRulesPatternParts(pattern string) [][]string {
+	var alternatives [][]string
+	var current []string
+	charClass := 0
+	parens := 0
+	for i := 0; i < len(pattern); {
+		switch pattern[i] {
+		case '[':
+			charClass++
+		case ']':
+			if charClass > 0 {
+				charClass--
+			}
+		case '(':
+			if charClass == 0 {
+				parens++
+			}
+		case ')':
+			if charClass == 0 && parens > 0 {
+				parens--
+			}
+		case '\\':
+			if i+1 < len(pattern) {
+				i++
+			}
+		case '/':
+			if charClass == 0 && parens == 0 {
+				current = append(current, pattern[:i])
+				pattern = pattern[i+1:]
+				i = 0
+				continue
+			}
+		case '|':
+			if charClass == 0 && parens == 0 {
+				current = append(current, pattern[:i])
+				alternatives = append(alternatives, current)
+				current = nil
+				pattern = pattern[i+1:]
+				i = 0
+				continue
+			}
+		}
+		i++
+	}
+	current = append(current, pattern)
+	return append(alternatives, current)
+}
+
+func BringupChecksRulesPatternMatches(pattern string, name string) (bool, bool) {
+	if pattern == "" {
+		return true, false
+	}
+	for _, parts := range BringupChecksRulesPatternParts(pattern) {
+		if len(parts) == 0 {
+			return true, false
+		}
+		matched, err := regexp.MatchString(parts[0], name)
+		if err == nil && matched {
+			return true, len(parts) > 1
+		}
+	}
+	return false, false
+}
+
+func BringupChecksRulesSelectedSharedStandInsTests() int {
+	run := ""
+	if flagValue := flag.Lookup("test.run"); flagValue != nil {
+		run = flagValue.Value.String()
+	}
+	skip := ""
+	if flagValue := flag.Lookup("test.skip"); flagValue != nil {
+		skip = flagValue.Value.String()
+	}
+	count := 0
+	for _, name := range BringupChecksRulesSharedStandInsTests {
+		matched, _ := BringupChecksRulesPatternMatches(run, name)
+		if !matched {
+			continue
+		}
+		skipped, partial := BringupChecksRulesPatternMatches(skip, name)
+		if skip != "" && skipped && !partial {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+// BringupChecksRulesUseSharedStandIns counts the shared tests this run
+// selected and removes the shared stand-in folder after the last of them.
+func BringupChecksRulesUseSharedStandIns(t *testing.T) {
+	t.Helper()
+	BringupChecksRulesStandIns.Lock()
+	if BringupChecksRulesStandIns.remaining == 0 {
+		BringupChecksRulesStandIns.remaining = BringupChecksRulesSelectedSharedStandInsTests()
+	}
+	BringupChecksRulesStandIns.Unlock()
+	t.Cleanup(func() {
+		BringupChecksRulesStandIns.Lock()
+		defer BringupChecksRulesStandIns.Unlock()
+		if BringupChecksRulesStandIns.remaining > 0 {
+			BringupChecksRulesStandIns.remaining--
+		}
+		failFast := false
+		if flagValue := flag.Lookup("test.failfast"); flagValue != nil && flagValue.Value.String() == "true" {
+			failFast = true
+		}
+		if failFast && t.Failed() {
+			BringupChecksRulesStandIns.remaining = 0
+		}
+		if BringupChecksRulesStandIns.remaining != 0 {
+			return
+		}
+		dir := BringupChecksRulesStandIns.dir
+		BringupChecksRulesStandIns.dir = ""
+		BringupChecksRulesStandIns.files = map[string]string{}
+		if dir == "" {
+			return
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove shared stand-in folder %s: %v", dir, err)
+		}
+	})
+}
+
+func TestBringupChecksRulesSharedStandInsFolderIsRemoved(t *testing.T) {
+	temp := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run", "^TestBringupChecksRulesCheckDockerReady$", "-test.count=1")
+	command.Dir = executionSubstrateRepoRoot
+	environ := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "TMPDIR=") {
+			continue
+		}
+		environ = append(environ, entry)
+	}
+	command.Env = append(environ, "TMPDIR="+temp)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shared stand-in test run failed: %v\n%s", err, output)
+	}
+	entries, err := os.ReadDir(temp)
+	if err != nil {
+		t.Fatalf("read temporary folder: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("temporary folder still holds %v", names)
+	}
+}
 
 const BringupChecksRulesStandInDispatcher = `set -u
 name="${0##*/}"
@@ -114,10 +289,6 @@ func BringupChecksRulesMktempStandIn(t *testing.T) string {
 		t.Fatalf("find mktemp: %v", err)
 	}
 	return "#!/bin/bash\nexec " + real + " \"${BCR_MKTEMP_TEMPLATE:?}\"\n"
-}
-
-func BringupChecksRulesPathString(path string) string {
-	return path
 }
 
 func BringupChecksRulesExecute(t *testing.T, script string, env map[string]string, bins map[string]string, args ...string) BringupChecksRulesRun {
@@ -1112,6 +1283,7 @@ func TestBringupChecksRulesCurlTLSStatusFile(t *testing.T) {
 }
 
 func TestBringupChecksRulesCurlTLSGetToFile(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	body := []byte("healthy body\n")
 	bodyFile := filepath.Join(dir, "body")
@@ -1228,6 +1400,7 @@ func BringupChecksRulesRunServiceReady(t *testing.T, env map[string]string, url 
 }
 
 func TestBringupChecksRulesCheckServiceReadyOnce(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	caFile := filepath.Join(dir, "ca.pem")
 	nomadCA := filepath.Join(dir, "nomad-ca.pem")
@@ -1368,6 +1541,7 @@ exit 0
 `
 
 func TestBringupChecksRulesWaitForServiceReady(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	caFile := filepath.Join(dir, "ca.pem")
 	callerCert := filepath.Join(dir, "caller-cert.pem")
@@ -1627,6 +1801,7 @@ func BringupChecksRulesNomadDetailHandler(counter *atomic.Int64) http.HandlerFun
 }
 
 func TestBringupChecksRulesWaitForNomadReady(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	material := BringupChecksRulesNewTLSMaterial(t)
 	var detailRequests atomic.Int64
 	serverURL := BringupChecksRulesStartTLSServer(t, BringupChecksRulesNomadDetailHandler(&detailRequests), material, 0)
@@ -1683,6 +1858,7 @@ func TestBringupChecksRulesWaitForNomadReady(t *testing.T) {
 }
 
 func TestBringupChecksRulesWaitForNomadLeader(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	material := BringupChecksRulesNewTLSMaterial(t)
 	t.Run("default timeout accepts a quoted leader", func(t *testing.T) {
 		env, bins, dir := BringupChecksRulesNewNomadFixture(t, "https://nomad.example:4646", material)
@@ -2135,6 +2311,7 @@ func BringupChecksRulesNomadLogURLs(t *testing.T, path string) []string {
 }
 
 func TestBringupChecksRulesCheckNomadReadyOnce(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	material := BringupChecksRulesNewTLSMaterial(t)
 	var detailRequests atomic.Int64
 	serverURL := BringupChecksRulesStartTLSServer(t, BringupChecksRulesNomadDetailHandler(&detailRequests), material, 0)
@@ -2241,6 +2418,7 @@ exit "${BCR_DOCKER_EXIT:-0}"
 `
 
 func TestBringupChecksRulesCheckDockerReady(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	t.Run("success", func(t *testing.T) {
 		logFile := filepath.Join(dir, "docker-ok.log")
@@ -2278,6 +2456,7 @@ func BringupChecksRulesProfileConfig(t *testing.T, execution any) string {
 }
 
 func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	t.Run("extracts trimmed image of enabled profile", func(t *testing.T) {
 		path := BringupChecksRulesProfileConfig(t, map[string]any{
@@ -2428,6 +2607,7 @@ func BringupChecksRulesGCPolicyEnv(t *testing.T, agentSelfPath string, logFile s
 }
 
 func TestBringupChecksRulesRuntimeProfileGCDurability(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	profilePath := BringupChecksRulesProfileConfig(t, map[string]any{
 		"runtime_profiles": map[string]any{
 			"control_plane_normal_shell": map[string]any{"enabled": true, "image": "image:tag"},
@@ -2982,8 +3162,8 @@ func TestBringupChecksRulesSubmitConfigSummary(t *testing.T) {
 			t.Skip("root can write to a 0555 folder")
 		}
 		f := BringupChecksRulesNewSubmitFixture(t)
-		staging := BringupChecksRulesPathString(f.staging)
-		results := BringupChecksRulesPathString(f.results)
+		staging := f.staging
+		results := f.results
 		path := BringupChecksRulesWriteSubmitConfig(t, f, "", nil)
 		t.Cleanup(func() {
 			_ = os.Chmod(staging, 0o755)
@@ -3322,6 +3502,7 @@ func (f *BringupChecksRulesVaultFixture) BringupChecksRulesEnv(status string) ma
 }
 
 func TestBringupChecksRulesCheckWorkloadZoneVaultBlob(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	validBlob := []byte(`{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"r","jwt_audience":"v"}}`)
 	resolve := "ars.example:8443:127.0.0.1"
 	bins := map[string]string{"curl": BringupChecksRulesCurlStandIn}
