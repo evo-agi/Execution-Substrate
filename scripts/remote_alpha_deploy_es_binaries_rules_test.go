@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1688,6 +1689,57 @@ cp "$src" "$mapped" || exit 1
 			}
 		}
 	})
+	for name, tc := range map[string]struct {
+		planted int
+		blocker string
+		check   string
+		stat    string
+	}{
+		"check report is no JSON": {planted: 2, blocker: "check-only output was malformed", check: "{not json\n"},
+		"staged tree is not root's": {
+			planted: 2, blocker: "failed root-owned or non-writable validation",
+			stat: "#!/bin/sh\ncase \"$2\" in %a) echo 755 ;; *) echo ds ;; esac\n",
+		},
+		"staged tree can't be listed":   {planted: 2, blocker: "could not verify remote staged", stat: "#!/bin/sh\nexit 1\n"},
+		"upload folder can't be made":   {planted: 0, blocker: "could not prepare remote upload root for staged"},
+		"artifact folder can't be made": {planted: 1, blocker: "could not prepare remote artifact root for staged"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkPath := filepath.Join(tmpDir, "check.json")
+			summaryPath := filepath.Join(tmpDir, "summary.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, summaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkPath, summaryPath)
+			DeployESRulesUseFastRemoteInstallAndStat(t, h)
+			outputDir := filepath.Join(tmpDir, "output")
+			runID := fmt.Sprintf("rules-planted-%d", tc.planted)
+			uploadRoot, artifactRoot, _ := DeployESRulesStageRoots(runID)
+			if tc.planted < 2 {
+				closed := filepath.Join(fakeRemotePath(h.remoteRoot, []string{uploadRoot, artifactRoot}[tc.planted]), "closed")
+				if err := errors.Join(os.MkdirAll(filepath.Join(closed, "folder"), 0o700), os.Chmod(closed, 0o500)); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+			}
+			if tc.check != "" {
+				writeFile(t, checkPath, []byte(tc.check), 0o600)
+			}
+			if tc.stat != "" {
+				writeExecutable(t, h.remoteBin, "stat", tc.stat)
+			}
+			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), DeployESRulesStageShell(runID, outputDir, "", ""))
+			if err == nil {
+				t.Fatalf("stage passed although a step on the host failed:\n%s", output)
+			}
+			record := DeployESRulesReadJSONMap(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			blocker, _ := record["sudo_or_preflight_blocker"].(string)
+			if record["wrapper_tooling_error"] != true || record["checker_ran"] != (tc.check != "") || record["apply_ran"] != false || !strings.Contains(blocker, tc.blocker) {
+				t.Fatalf("record is %v", record)
+			}
+		})
+	}
 	t.Run("blocker detail keeps the first message", func(t *testing.T) {
 		t.Parallel()
 		body := `

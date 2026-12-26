@@ -618,6 +618,7 @@ func TestDiagnosticsRulesRuntimeConfigChecksReportTheirOutcomes(t *testing.T) {
 			"EGS_URL":                     "https://egs.stub.test:8446",
 			"ES_CONFIG":                   configPath,
 			"NOMAD_ADDR":                  "https://nomad.stub.test:4646",
+			"VERIFY_RUNTIME_CONFIG":       "0",
 			"STUB_DIAGNOSTICS_BLOB_READY": "1",
 		}
 		args := []string{"--category", "runtime-config", "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
@@ -1236,6 +1237,18 @@ func TestDiagnosticsRulesOutputDirectoryDefaultsAndOverrides(t *testing.T) {
 			t.Errorf("output base %s was written after a failed step, err %v", base, err)
 		}
 	})
+	for _, category := range []string{"readiness", "runtime-config", "substrate"} {
+		t.Run("aborts_when_a_log_cannot_be_copied_after_the_checks_of_"+category, func(t *testing.T) {
+			stub := newDiagnosticsRulesStub(t)
+			writeExecutable(t, filepath.Join(stub.ws.dir, "rules-bin"), "cp", "#!/bin/sh\necho 'cp stand-in: no space left' >&2\nexit 1\n")
+			args := []string{"--category", category, "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
+			extra := map[string]string{"BRINGUP_DIR": clientDiagnosticsRulesCopyLogs(t, stub.ws), "NOMAD_ADDR": "https://nomad.stub.test:4646"}
+			run := stub.clientDiagnosticsRulesRun(t, "scripts/70_diagnostics.sh", args, extra)
+			if run.exitCode == 0 || strings.Contains(run.output, "diagnostics bundle ready") || !strings.Contains(run.output, "cp stand-in: no space left") {
+				t.Errorf("exit code %d after a failed copy:\n%s", run.exitCode, run.output)
+			}
+		})
+	}
 	t.Run("refuses_output_base_that_is_a_file", func(t *testing.T) {
 		stub := newDiagnosticsRulesStub(t)
 		file := clientDiagnosticsRulesWriteFile(t, filepath.Join(stub.ws.dir, "not-a-dir"), "x\n", 0o600)
@@ -1932,6 +1945,8 @@ func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
 		"ES_CONFIG":                    configPath,
 		"NOMAD_ADDR":                   fixture.url,
 		"NOMAD_CACERT":                 fixture.caPath,
+		"BRINGUP_PROFILE":              "prepare-only",
+		"VERIFY_RUNTIME_CONFIG":        "0",
 		"NOMAD_TOKEN_FILE":             tokenFile,
 		"STUB_DIAGNOSTICS_BLOB_READY":  "1",
 		"STUB_DIAGNOSTICS_NOMAD_READY": "1",
@@ -1961,6 +1976,18 @@ func TestDiagnosticsRulesSubstrateBundleCanBeComplete(t *testing.T) {
 		if !strings.Contains(nomadReadiness, text) {
 			t.Errorf("nomad readiness output lacks %q:\n%s", text, nomadReadiness)
 		}
+	}
+	walked := filepath.WalkDir(bundleDir, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		if strings.Contains(clientDiagnosticsRulesReadFile(t, path), "11111111-1111-1111-1111-111111111111") {
+			t.Errorf("bundle file %s holds the Nomad token", path)
+		}
+		return nil
+	})
+	if walked != nil {
+		t.Fatal(walked)
 	}
 	submitConfig := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "checks/es-submit-config.txt"))
 	if !strings.Contains(submitConfig, "ready=true") {

@@ -423,13 +423,13 @@ date() {
 
 func runResetVaultRulesShell(t *testing.T, helper, program, stdin string, env []string) (string, string, int) {
 	t.Helper()
-	body := "set -euo pipefail\nsource \"$1\"\n" + buildResetVaultRulesShellFunctions(env) + program
+	body := "source \"$1\"\n" + buildResetVaultRulesShellFunctions(env) + program
 	return runResetVaultRulesCommand(t, "/bin/bash", []string{"-c", body, "reset-vault-rules", helper}, t.TempDir(), env, stdin)
 }
 
 func runResetVaultRulesMain(t *testing.T, helper string, args []string, overrides, stdin string, env []string) (string, string, int) {
 	t.Helper()
-	body := "set -euo pipefail\nhelper=$1\nshift\nsource \"$helper\"\n" + buildResetVaultRulesShellFunctions(env) + overrides + "\nmain \"$@\""
+	body := "helper=$1\nshift\nsource \"$helper\"\n" + buildResetVaultRulesShellFunctions(env) + overrides + "\nmain \"$@\""
 	commandArgs := append([]string{"-c", body, "reset-vault-rules", helper}, args...)
 	return runResetVaultRulesCommand(t, "/bin/bash", commandArgs, t.TempDir(), env, stdin)
 }
@@ -3302,5 +3302,45 @@ main`
 	stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
 	if code != 1 || stdout != "" || !strings.Contains(stderr, "unknown mode: unexpected") {
 		t.Fatalf("unknown mode: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestResetVaultRulesRaftFolderGuessNeedsExactlyOneCandidate(t *testing.T) {
+	t.Parallel()
+	helper := filepath.Join(resetHelperCheckout(t), "remote_alpha_reset_disposable_vault.sh")
+	for name, tc := range map[string]struct {
+		folders []string
+		want    string
+		warns   bool
+	}{
+		"none":          {},
+		"one":           {folders: []string{"b/data/raft"}, want: "b/data/raft"},
+		"two":           {folders: []string{"a/raft", "b/raft"}, warns: true},
+		"one too deep":  {folders: []string{"a/x/y/raft"}},
+		"two, one root": {folders: []string{"a/raft", "a/data/raft"}, warns: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := mustResetVaultRulesTempDir(t)
+			for _, folder := range tc.folders {
+				if err := os.MkdirAll(filepath.Join(base, folder), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t), "HOME="+base, "GUESS_BASE="+base,
+				"RESET_RULES_CALLS="+filepath.Join(base, "calls"), "RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t))
+			program := `find() { /usr/bin/find "$@"; }
+eval "$(declare -f detect_single_raft_directory_candidate |
+  sed "s#/opt/vault /var/lib/vault /srv/vault#$GUESS_BASE/a $GUESS_BASE/b#")"
+detect_single_raft_directory_candidate`
+			stdout, stderr, code := runResetVaultRulesShell(t, helper, program, "", env)
+			want := tc.want
+			if want != "" {
+				want = filepath.Join(base, want)
+			}
+			if code != 0 || stdout != want || strings.Contains(stderr, "multiple raft directory candidates") != tc.warns {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want %q and a warning %v", code, stdout, stderr, want, tc.warns)
+			}
+		})
 	}
 }

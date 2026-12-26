@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1432,19 +1433,10 @@ func TestBringupChecksRulesWaitForServiceReady(t *testing.T) {
 		}
 	})
 	t.Run("timeout writes its error to stderr and returns failure", func(t *testing.T) {
-		env, logFile := makeEnv(t, []byte("{\"status\":\"healthy\",\"ready\":true}\n"))
-		run := BringupChecksRulesCall(t, "wait_for_service_ready", []string{"artifact-registry", "https://svc.example:8443", "", "0"}, env, bins)
-		if run.exitCode == 0 {
-			t.Fatalf("timed-out wait succeeded")
-		}
-		if run.stdout != "" {
-			t.Fatalf("timed-out wait wrote stdout %q", run.stdout)
-		}
-		if strings.TrimSpace(run.stderr) != "" {
-			t.Fatalf("timed-out wait wrote stderr %q", run.stderr)
-		}
-		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
-			t.Fatalf("zero timeout made a curl call: %v", err)
+		env, _ := makeEnv(t, []byte("{\"status\":\"unhealthy\",\"ready\":false}\n"))
+		run := BringupChecksRulesCall(t, "wait_for_service_ready", []string{"artifact-registry", "https://svc.example:8443", "", "2"}, env, bins)
+		if run.exitCode == 0 || run.stdout != "" || !strings.Contains(run.stderr, "status=unhealthy ready=false") {
+			t.Fatalf("timed-out wait: exit=%d stdout=%q stderr=%q", run.exitCode, run.stdout, run.stderr)
 		}
 	})
 }
@@ -1649,6 +1641,14 @@ func TestBringupChecksRulesWaitForNomadReady(t *testing.T) {
 			t.Fatalf("wait output %q / %q", run.stdout, run.stderr)
 		}
 	})
+	t.Run("timeout writes its error to stderr and returns failure", func(t *testing.T) {
+		env, bins, _ := BringupChecksRulesNewNomadFixture(t, serverURL, material)
+		env["BCR_NOMAD_FAIL_PATH"] = "/v1/status/leader"
+		run := BringupChecksRulesCall(t, "wait_for_nomad_ready", []string{"2"}, env, bins)
+		if run.exitCode == 0 || run.stdout != "" || !strings.Contains(run.stderr, "forced failure for") {
+			t.Fatalf("timed-out wait: exit=%d stdout=%q stderr=%q", run.exitCode, run.stdout, run.stderr)
+		}
+	})
 	t.Run("zero timeout checks nothing", func(t *testing.T) {
 		env, bins, dir := BringupChecksRulesNewNomadFixture(t, serverURL, material)
 		run := BringupChecksRulesCall(t, "wait_for_nomad_ready", []string{"0"}, env, bins)
@@ -1819,14 +1819,17 @@ func TestBringupChecksRulesNomadReadySummaryPreDetailRules(t *testing.T) {
 	material := BringupChecksRulesNewTLSMaterial(t)
 	leader, nodes, agent := BringupChecksRulesDefaultSummary()
 	closedURL := BringupChecksRulesClosedURL(t)
+	var goodRequests atomic.Int64
+	goodURL := BringupChecksRulesSummaryDetailServer(t, material, BringupChecksRulesNomadNodeDetailDefault, &goodRequests)
+	BringupChecksRulesRequireSuccess(t, BringupChecksRulesRunSummary(t, goodURL, material, leader, nodes, agent))
 	t.Run("leader must be a non-empty JSON string", func(t *testing.T) {
 		for _, badLeader := range []string{"\"\"\n", "\"   \"\n", "null\n", "123\n", "[\"x\"]\n"} {
-			run := BringupChecksRulesRunSummary(t, closedURL, material, badLeader, nodes, agent)
+			run := BringupChecksRulesRunSummary(t, goodURL, material, badLeader, nodes, agent)
 			BringupChecksRulesRequireRefusal(t, run, "nomad: leader missing")
 		}
 	})
 	t.Run("dev mode Nomad is refused", func(t *testing.T) {
-		run := BringupChecksRulesRunSummary(t, closedURL, material, leader, nodes, `{"config":{"DevMode":true}}`)
+		run := BringupChecksRulesRunSummary(t, goodURL, material, leader, nodes, `{"config":{"DevMode":true}}`)
 		BringupChecksRulesRequireRefusal(t, run, "nomad: agent is running in -dev mode")
 	})
 	t.Run("node list read failures", func(t *testing.T) {
@@ -2075,7 +2078,16 @@ func TestBringupChecksRulesNomadReadySummaryNodeRules(t *testing.T) {
 		}
 	})
 	t.Run("plain http address is refused", func(t *testing.T) {
-		run := BringupChecksRulesRunSummary(t, "http://127.0.0.1:1", material, leader, nodes, agent)
+		var requests atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			_, _ = io.WriteString(w, BringupChecksRulesNomadNodeDetailDefault)
+		}))
+		defer server.Close()
+		run := BringupChecksRulesRunSummary(t, server.URL, material, leader, nodes, agent)
+		if got := requests.Load(); got != 0 {
+			t.Fatalf("the token went out over plain http in %d requests", got)
+		}
 		BringupChecksRulesRequireRefusal(t, run, "nomad: NOMAD_ADDR must use https")
 	})
 	t.Run("detail request failure is reported as unavailable", func(t *testing.T) {
