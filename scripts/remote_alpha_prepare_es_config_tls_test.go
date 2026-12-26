@@ -168,6 +168,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=/etc/systemd/system/ags.service
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       ars.service)
@@ -178,6 +179,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       egs.service)
@@ -188,6 +190,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=/etc/systemd/system/egs.service
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       *)
