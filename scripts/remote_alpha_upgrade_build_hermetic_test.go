@@ -1070,7 +1070,8 @@ print(json.dumps(out))`
 // (O97-1 and O97-2 of check 7). The probe cuts the real wait to 0.3 s, and
 // go is a script that sleeps.
 func TestAGSAndESUpgradesRunGoBuildInItsOwnGroupAndKillTheGroup(t *testing.T) {
-	// The probe cuts the wait for go to 0.3 s to test the timeout path, so the test stays sequential.
+	t.Parallel()
+	// The probe cuts the wait for go to 0.3 s to test the timeout path.
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -1135,7 +1136,9 @@ print(json.dumps(out))`
 	}
 	for _, script := range []string{upgradeServicePython, upgradeESPython} {
 		for _, how := range []string{"limit", "interrupt", "limit, group gone", "interrupt, group gone"} {
+			script, how := script, how
 			t.Run(filepath.Base(script)+"/"+how, func(t *testing.T) {
+				t.Parallel()
 				var got result
 				upgradeProbe(t, script, probe, &got, nil, goBin, how)
 				if got.Other != "" {
