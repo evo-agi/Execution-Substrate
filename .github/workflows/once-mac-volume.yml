@@ -1,0 +1,57 @@
+# TEMPORARY, on a branch of its own that is never merged: how often does the
+# clean-up of TestScriptsBuildsReadMacOSVolumeOwnership find its disk image
+# busy, and which process holds it? With and without the tests of
+# scripts/bringup_private_folder_test.go before it.
+name: once-mac-volume
+
+on:
+  push:
+    branches: [claude/probe-mac-volume]
+
+permissions:
+  contents: read
+
+jobs:
+  volume:
+    runs-on: macos-26
+    timeout-minutes: 80
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run
+        run: |
+          go test -c -o "$RUNNER_TEMP/s.test" ./scripts
+          cd scripts
+          failed=0
+          round() { # name, tests, times
+            local bad=0 n
+            for n in $(seq "$3"); do
+              "$RUNNER_TEMP/s.test" -test.run "$2" >"$RUNNER_TEMP/out.txt" 2>&1 || { bad=$((bad + 1)); grep -E -- '--- FAIL|hdiutil' "$RUNNER_TEMP/out.txt" | head -4; date; }
+            done
+            echo "ROUND $1: $bad of $3 failed"
+            failed=$((failed + bad))
+          }
+          V='^TestScriptsBuildsReadMacOSVolumeOwnership$' P='^(TestScriptsBuildsReadMacOSVolumeOwnership|TestPrivateFolder.*|TestNewPrivateFile.*)$'
+          round "alone" "$V" 10
+          round "with the folder tests" "$P" 10
+          round "alone again" "$V" 10
+          round "with the folder tests again" "$P" 10
+          for n in 1 2 3; do yes >/dev/null & done
+          round "alone, under load" "$V" 8
+          kill $(jobs -p) || true
+          if ((failed == 0)); then
+            "$RUNNER_TEMP/s.test" -test.timeout 60m >"$RUNNER_TEMP/out.txt" 2>&1 || true
+            grep -E -- '^--- FAIL|hdiutil' "$RUNNER_TEMP/out.txt" | head -20 || true
+          fi
+      - name: Who held it
+        if: always()
+        run: |
+          sudo log show --last 75m --style compact --predicate '(process == "diskarbitrationd" OR process == "diskimagesiod" OR process == "diskimages-helper" OR process == "kernel") AND (eventMessage CONTAINS[c] "dissent" OR eventMessage CONTAINS[c] "unmount" OR eventMessage CONTAINS[c] "busy")' | cut -c1-300 | tail -200
