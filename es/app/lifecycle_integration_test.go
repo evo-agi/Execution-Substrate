@@ -423,6 +423,13 @@ exit 7
 
 func submitExecution(t *testing.T, stack *submitStack, cpu int, memoryMB int) admission.SubmitResult {
 	t.Helper()
+	return submitExecutionWithTimeLimit(t, stack, cpu, memoryMB, 0)
+}
+
+// submitExecutionWithTimeLimit submits a run that may take timeoutSeconds, or
+// for as long as it wants when that is 0.
+func submitExecutionWithTimeLimit(t *testing.T, stack *submitStack, cpu int, memoryMB int, timeoutSeconds int) admission.SubmitResult {
+	t.Helper()
 
 	requestBody := mustMarshalJSON(t, admission.PrepareRequest{
 		SchemaVersion: "v1",
@@ -435,7 +442,8 @@ func submitExecution(t *testing.T, stack *submitStack, cpu int, memoryMB int) ad
 				"APP_MODE": "test",
 			},
 		},
-		Mode: admission.ExecutionModeAsync,
+		Mode:           admission.ExecutionModeAsync,
+		TimeoutSeconds: timeoutSeconds,
 		Resources: &admission.ExecutionResources{
 			CPU:      cpu,
 			MemoryMB: memoryMB,

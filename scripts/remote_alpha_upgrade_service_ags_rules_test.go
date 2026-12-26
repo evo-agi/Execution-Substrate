@@ -169,7 +169,9 @@ func buildWithOpenUmask(t *testing.T, r *agsBuildRepo, goBin, out string) (strin
 // top-level value, nesting too deep to read, or more than a mebibyte must be
 // refused with nothing changed.
 func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
+	t.Parallel()
 	t.Run("a number below the float range", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": -1e999`), 0o640)
 		before := h.tree()
@@ -182,6 +184,7 @@ func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
 	})
 
 	t.Run("half a surrogate pair in an array", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), "\"notes\": [\"\\ud800\"]"), 0o640)
 		before := h.tree()
@@ -194,6 +197,7 @@ func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
 	})
 
 	t.Run("not a JSON object", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.write(agsUpgradeConfig, []byte("[]\n"), 0o640)
 		before := h.tree()
@@ -206,6 +210,7 @@ func TestAGSUpgradeRefusesStrictJSONOddities(t *testing.T) {
 	})
 
 	t.Run("nested too deeply", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.write(agsUpgradeConfig, withMember(t, h.read(agsUpgradeConfig), `"note": [[]]`), 0o640)
 		before := h.tree()
@@ -243,6 +248,7 @@ sys.exit(m.main(sys.argv[2:]))
 	})
 
 	t.Run("an allowlist entry that is not a string", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		withAGSConfig(t, h, func(doc map[string]any) {
 			doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", 1}}
@@ -257,6 +263,7 @@ sys.exit(m.main(sys.argv[2:]))
 	})
 
 	t.Run("larger than the config limit", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		data := h.read(agsUpgradeConfig)
 		data = append(data, bytes.Repeat([]byte(" "), (1<<20)+1-len(data))...)
@@ -277,6 +284,7 @@ sys.exit(m.main(sys.argv[2:]))
 // another account, the payload owned by another group, and an upper-case
 // commit are all refused with nothing changed.
 func TestAGSUpgradeRefusesPayloadAndHostOwnershipRules(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		prepare  func(h *agsHost) []string
@@ -337,7 +345,9 @@ func TestAGSUpgradeRefusesPayloadAndHostOwnershipRules(t *testing.T) {
 			return []string{"--commit", strings.ToUpper(agsUpgradeCommit)}
 		}, []string{"the commit must be a full lower-case 40-character SHA-1"}},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newAGSRuleHost(t)
 			extra := tc.prepare(h)
 			before := h.tree()
@@ -357,7 +367,9 @@ func TestAGSUpgradeRefusesPayloadAndHostOwnershipRules(t *testing.T) {
 // --config or with either flag using = are accepted; a missing OPERATOR_KEY,
 // a second link at healthcheck.env, port 65536 and a curl failure are refused.
 func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
+	t.Parallel()
 	t.Run("a unit with no ExecStart", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.mark("execstart-ags", "ExecStart=\n")
 		before := h.tree()
@@ -374,7 +386,9 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 		{"-config with =", "-config=/etc/execution-substrate/ags.json"},
 		{"--config with =", "--config=/etc/execution-substrate/ags.json"},
 	} {
+		tc := tc
 		t.Run("the unit starts the binary with "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := newAGSRuleHost(t)
 			h.mark("execstart-ags", "ExecStart={ path=/usr/local/lib/execution-substrate/bin/ags ; argv[]=/usr/local/lib/execution-substrate/bin/ags "+
 				tc.flag+" ; ignore_errors=no }\n")
@@ -383,6 +397,7 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 	}
 
 	t.Run("healthcheck.env without OPERATOR_KEY", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.write("etc/execution-substrate/healthcheck.env",
 			[]byte("CA_CERT=/etc/x/ca_cert\nOPERATOR_CERT=/etc/x/operator_cert\n"), 0o640)
@@ -396,6 +411,7 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 	})
 
 	t.Run("healthcheck.env with a second link", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		if err := os.Link(h.path("etc/execution-substrate/healthcheck.env"),
 			h.path("etc/execution-substrate/healthcheck-copy.env")); err != nil {
@@ -411,6 +427,7 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 	})
 
 	t.Run("a port one over the highest", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		withAGSConfig(t, h, func(doc map[string]any) { doc["http"].(map[string]any)["port"] = 65536 })
 		before := h.tree()
@@ -423,6 +440,7 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 	})
 
 	t.Run("curl failing reports the error", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		curl := filepath.Join(h.bin, "curl")
 		if err := os.WriteFile(curl, []byte("#!/bin/sh\necho 'fake curl: certificate verify failed' >&2\nprintf '\\n000'\nexit 7\n"), 0o755); err != nil {
@@ -452,6 +470,7 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 // modes; the backup folder's name ends with the commit's first twelve digits;
 // and apply says where it wrote the summary.
 func TestAGSUpgradeBackupModesAndName(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	report, stderr, code := h.apply()
 	if code != 0 || report["result"] != "upgraded" {
@@ -493,6 +512,7 @@ func TestAGSUpgradeBackupModesAndName(t *testing.T) {
 // copy, a hash, size, owner or mode that does not match the copies, and a
 // hidden backup folder; each changes nothing.
 func TestAGSUpgradeRollbackRefusesBackupMetadata(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -601,6 +621,7 @@ func TestAGSUpgradeRollbackRefusesBackupMetadata(t *testing.T) {
 // leaves a folder named like one in place and names it too, and leaves a file
 // not named like one alone.
 func TestAGSUpgradeRollbackRemovesTemporaryFilesAndKeepsFolders(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -640,7 +661,9 @@ func TestAGSUpgradeRollbackRemovesTemporaryFilesAndKeepsFolders(t *testing.T) {
 // apply writes ags.json only when an entry moves, and reads the binary again
 // before replacing it.
 func TestAGSUpgradeApplyChecksBeforeWriting(t *testing.T) {
+	t.Parallel()
 	t.Run("an ags.json whose entry already moved is not replaced", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		doc := agsConfigDoc(t, h.read(agsUpgradeConfig))
 		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/release-bot"}}
@@ -665,6 +688,7 @@ func TestAGSUpgradeApplyChecksBeforeWriting(t *testing.T) {
 	})
 
 	t.Run("the binary changed before its write stops apply", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		oldConfig := h.read(agsUpgradeConfig)
 		resume := h.pausedRun("backup-written", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
@@ -687,11 +711,13 @@ func TestAGSUpgradeApplyChecksBeforeWriting(t *testing.T) {
 // holds the lock. A user identity lock path that is not a regular file is
 // refused. apply does not wait when AGS already answers.
 func TestAGSUpgradeLocksAndRefusalBeforeInspection(t *testing.T) {
+	t.Parallel()
 	applyArgs := func(h *agsHost) []string {
 		return []string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}
 	}
 
 	t.Run("a check while apply holds the backup root lock sees it running", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		resume := h.pausedRun("locked", applyArgs(h)...)
 		report, _, code := h.check()
@@ -706,6 +732,7 @@ func TestAGSUpgradeLocksAndRefusalBeforeInspection(t *testing.T) {
 	})
 
 	t.Run("check names no temporary files while another run holds the lock", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		root := h.path(agsUpgradeBackupRoot)
 		if err := os.MkdirAll(root, 0o700); err != nil {
@@ -728,6 +755,7 @@ func TestAGSUpgradeLocksAndRefusalBeforeInspection(t *testing.T) {
 	})
 
 	t.Run("a lock file that is not a regular file is refused", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		if err := syscall.Mkfifo(h.path(agsUpgradeLock), 0o600); err != nil {
 			t.Fatal(err)
@@ -741,6 +769,7 @@ func TestAGSUpgradeLocksAndRefusalBeforeInspection(t *testing.T) {
 	})
 
 	t.Run("apply does not wait when AGS already answers", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		cmd := h.command(applyArgs(h)...)
 		for i, entry := range cmd.Env {
@@ -771,6 +800,7 @@ func TestAGSUpgradeLocksAndRefusalBeforeInspection(t *testing.T) {
 // A rollback that cannot make AGS healthy reports rolled_back_unhealthy,
 // exits 1, puts the files back, and a second rollback refuses that backup.
 func TestAGSUpgradeRollbackUnhealthyResultAndSecondRollback(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	oldConfig := h.read(agsUpgradeConfig)
 	h.upgrade()
@@ -803,6 +833,7 @@ func TestAGSUpgradeRollbackUnhealthyResultAndSecondRollback(t *testing.T) {
 // A summary that cannot be written is reported on its own line and fails
 // apply; the backup is then named as an upgrade that did not finish.
 func TestAGSUpgradeSummaryWriteFailureFailsApply(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT=write-summary.json")
 	report, stderr, code := h.apply()
@@ -826,7 +857,9 @@ func TestAGSUpgradeSummaryWriteFailureFailsApply(t *testing.T) {
 // failing git command is refused with what git said; and the checkout itself
 // is refused as the payload folder.
 func TestAGSUpgradeBuildRules(t *testing.T) {
+	t.Parallel()
 	t.Run("payload folder and provenance modes", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		out := filepath.Join(t.TempDir(), "payload")
@@ -842,6 +875,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 	})
 
 	t.Run("payload folder mode under an open umask", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		outParent := t.TempDir()
@@ -856,6 +890,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 	})
 
 	t.Run("the checker's build info is checked too", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		if err := os.WriteFile(filepath.Join(r.state, "build-goversion"),
@@ -873,6 +908,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 	})
 
 	t.Run("a dangling link at the payload path", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		out := filepath.Join(t.TempDir(), "payload")
@@ -886,6 +922,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 	})
 
 	t.Run("more than twenty problems say how many are left out", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		for i := range 21 {
@@ -905,6 +942,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 	})
 
 	t.Run("a git command that fails", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		if err := os.WriteFile(filepath.Join(r.repo, ".git", "HEAD"),
@@ -921,6 +959,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 	})
 
 	t.Run("the payload folder is the checkout", func(t *testing.T) {
+		t.Parallel()
 		r := newAGSBuildRepo(t)
 		goBin := r.fakeGo("go1.26.12", r.commit, "false")
 		_, stderr, code := r.build(goBin, r.repo, r.commit)
@@ -934,6 +973,7 @@ func TestAGSUpgradeBuildRules(t *testing.T) {
 // symbolic link, a symbolic link in the scripts folder, and a file of a kind
 // other than a folder or a regular file.
 func TestAGSUpgradeBuildGuardRefusesSymlinkedCloneAndOddEntries(t *testing.T) {
+	t.Parallel()
 	runHelper := func(t *testing.T, helper string) (string, int) {
 		t.Helper()
 		out := filepath.Join(t.TempDir(), "payload")
@@ -994,6 +1034,7 @@ func TestAGSUpgradeBuildGuardRefusesSymlinkedCloneAndOddEntries(t *testing.T) {
 // remove_temp_files leaves a folder named like a temporary file in place and
 // names it instead of unlinking it.
 func TestAGSUpgradeRemoveTempFilesKeepsAFolder(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	folder := filepath.Join(dir, ".ags.ags-upgrade.rulefolder")
 	if err := os.Mkdir(folder, 0o755); err != nil {
@@ -1032,6 +1073,7 @@ print(json.dumps({"removed": removed, "kept": kept}))`
 // lock_problems reports no running run when this run holds the backup root's
 // lock.
 func TestAGSUpgradeLockProblemsKnowsThisRunHoldsTheLock(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	driver := `import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
@@ -1057,6 +1099,7 @@ print(json.dumps(m.lock_problems()))`
 // take_step stops a non-best-effort step after a recorded signal instead of
 // returning success.
 func TestAGSUpgradeTakeStepStopsOnRecordedSignal(t *testing.T) {
+	t.Parallel()
 	driver := `import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
@@ -1094,6 +1137,7 @@ print(json.dumps(answer))`
 // apply checks the file it wrote after the rename, before it goes on to the
 // next file or restarts AGS.
 func TestAGSUpgradeApplyChecksTheFileItWrote(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	oldConfig := h.read(agsUpgradeConfig)
 	stdout, stderr, code := runAGSRulePaused(t, h, "temp-written:ags.json", func() error {
@@ -1139,7 +1183,9 @@ func TestAGSUpgradeApplyChecksTheFileItWrote(t *testing.T) {
 // A restore step that fails fails the rollback, and a restored file that
 // changed again fails its restore step.
 func TestAGSUpgradeRollbackFailsWhenARestoreStepFails(t *testing.T) {
+	t.Parallel()
 	t.Run("a restore step fails after the file is back", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		oldConfig := h.read(agsUpgradeConfig)
 		h.upgrade()
@@ -1156,6 +1202,7 @@ func TestAGSUpgradeRollbackFailsWhenARestoreStepFails(t *testing.T) {
 	})
 
 	t.Run("a restored file changed again", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.upgrade()
 		dir := h.onlyBackup()
@@ -1211,7 +1258,9 @@ func writeAGSRuleRecord(t *testing.T, path string, doc map[string]any) {
 // A rollback of a backup that a stopped or failed rollback left behind and a
 // file changed since refuses with the advice for that state.
 func TestAGSUpgradeRollbackNamesStoppedAndFailedStaleBackups(t *testing.T) {
+	t.Parallel()
 	t.Run("a stopped rollback and a changed file", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.upgrade()
 		dir := h.onlyBackup()
@@ -1231,6 +1280,7 @@ func TestAGSUpgradeRollbackNamesStoppedAndFailedStaleBackups(t *testing.T) {
 	})
 
 	t.Run("a failed rollback and a changed file", func(t *testing.T) {
+		t.Parallel()
 		h := newAGSRuleHost(t)
 		h.upgrade()
 		dir := h.onlyBackup()
@@ -1252,6 +1302,7 @@ func TestAGSUpgradeRollbackNamesStoppedAndFailedStaleBackups(t *testing.T) {
 // A rollback that cannot write its ending record fails the run and the
 // backup stays named as a rollback that did not finish.
 func TestAGSUpgradeRollbackRecordWriteFailureFailsRollback(t *testing.T) {
+	t.Parallel()
 	h := newAGSRuleHost(t)
 	oldConfig := h.read(agsUpgradeConfig)
 	h.upgrade()

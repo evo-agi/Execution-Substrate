@@ -554,7 +554,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"so it collects only named, classified evidence files and never the workspace.",
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
-			"Submit registration, projected-allocation list, and allocation-detail JSON use the existing 256 KiB transport boundary and one compatible JSON document",
+			"Submit registration and projected-allocation list JSON use the existing 256 KiB transport boundary and one compatible JSON document",
 			"B2 therefore selects neither a universal provider-response limit nor a public Logs byte/oversize policy.",
 		}},
 		{standingAdmissionRulesPath, "B2 preparedAdmission redaction and assurance", []string{

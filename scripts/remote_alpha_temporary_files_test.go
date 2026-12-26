@@ -47,6 +47,7 @@ func requireTemporaryFolderUsedAndEmpty(t *testing.T, folder, log string) {
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, mode string
 		signal     bool
@@ -56,7 +57,9 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewLeavesNoTemporaryFiles(t *testing
 		{name: "refused renewal", mode: "--execute-renew"},
 		{name: "status, stopped by a signal", mode: "--status", signal: true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fixture := setupRemoteAlphaOperatorHealthcheckTLSFixture(t, false, "spiffe://execution.internal/operator/local")
 			folder, log := toolTemporaryFolder(t, fixture.localBin)
 			if tc.signal {
@@ -83,6 +86,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewLeavesNoTemporaryFiles(t *testing
 // The step that backs up the operator's certificate and key has to notice each
 // failure itself, because its caller's "|| return" turns errexit off.
 func TestRemoteAlphaOperatorHealthcheckTLSRenewBackupStopsAtAFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, failing, kind, says string }{
 		{name: "nothing fails"},
 		{name: "no backup folder", failing: "mktemp */operator-healthcheck-tls-renew-*", says: "cannot make a backup folder in "},
@@ -98,7 +102,9 @@ func TestRemoteAlphaOperatorHealthcheckTLSRenewBackupStopsAtAFailure(t *testing.
 		{name: "the key's folder is a file", kind: "in a file", says: "/key.pem/key.pem: "},
 		{name: "the key's folder is closed", kind: "in a closed folder", says: "/closed/key.pem: Permission denied"},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if tc.kind == "in a closed folder" && os.Geteuid() == 0 {
 				t.Skip("no folder is closed to root")
 			}
@@ -372,6 +378,7 @@ remote_alpha_es_service_tls_renew_main "$@" || exit $?
 }
 
 func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("the renewal runs on the Linux host, with its openssl and install")
 	}
@@ -463,6 +470,7 @@ func TestRemoteAlphaESServiceTLSRenewLeavesNoTemporaryFiles(t *testing.T) {
 // Anything else that has no copy stops the renewal before it makes or replaces
 // a file.
 func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "linux" {
 		t.Skip("the renewal runs on the Linux host, with its openssl and install")
 	}
@@ -566,6 +574,7 @@ func TestRemoteAlphaESServiceTLSRenewKeepsACopyOfWhatItReplaces(t *testing.T) {
 // failure itself. The check ends with 1 also when it finds a blocker, as it
 // does here, so only what it prints and writes tells a failure from that.
 func TestRemoteAlphaRuntimeSecurityBoundaryCheckLeavesNoTemporaryFiles(t *testing.T) {
+	t.Parallel()
 	const untouched = "not the check's file\n"
 	for _, tc := range []struct {
 		name    string
@@ -723,6 +732,7 @@ exec %[3]q "$@"
 }
 
 func TestRemoteAlphaTemporaryFolderDocs(t *testing.T) {
+	t.Parallel()
 	assertContainsAll(t, "docs on the tools' temporary folder",
 		compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
 		"- Status and renew remove the helper's private temporary folder when the helper ends, also when it fails or a signal such as Ctrl-C stops it.",

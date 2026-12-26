@@ -556,6 +556,7 @@ func setupTempFolderCleanupVaultWorkloadAuthCheck(t *testing.T) (func(*testing.T
 }
 
 func TestRemoteAlphaTempFolderCleanupForEveryHelper(t *testing.T) {
+	t.Parallel()
 	rows := []struct {
 		name    string
 		rawName string
@@ -608,6 +609,7 @@ func TestRemoteAlphaTempFolderCleanupForEveryHelper(t *testing.T) {
 	for _, helper := range helpers {
 		helper := helper
 		t.Run(helper.name, func(t *testing.T) {
+			t.Parallel()
 			run, verify := helper.setup(t)
 			ordinaryDir := makeTempFolderPath(t, t.TempDir(), "ordinary")
 			baseline := run(t, ordinaryDir)
@@ -659,6 +661,7 @@ func TestRemoteAlphaTempFolderCleanupForEveryHelper(t *testing.T) {
 }
 
 func TestRemoteAlphaTempFolderCleanupHostFirewallClearsReturnTrap(t *testing.T) {
+	t.Parallel()
 	fakeBin := setupTempFolderCleanupHostFirewallFakes(t)
 	baseEnv := hostFirewallBaseEnv(t, fakeBin,
 		"REMOTE_ALPHA_HOST_FIREWALL_PROBE_IMAGE=alpine:3.20",
@@ -876,6 +879,7 @@ func trapLinePastesQuotedVariableIntoRM(line string) bool {
 }
 
 func TestRemoteAlphaTempFolderCleanupRefusesQuotedTrapVariableInRM(t *testing.T) {
+	t.Parallel()
 	patterns := []struct {
 		name string
 		line string
@@ -900,6 +904,7 @@ func TestRemoteAlphaTempFolderCleanupRefusesQuotedTrapVariableInRM(t *testing.T)
 	for _, pattern := range patterns {
 		pattern := pattern
 		t.Run(pattern.name, func(t *testing.T) {
+			t.Parallel()
 			if got := trapLinePastesQuotedVariableIntoRM(pattern.line); got != pattern.want {
 				t.Fatalf("trapLinePastesQuotedVariableIntoRM(%q) = %v, want %v", pattern.line, got, pattern.want)
 			}
@@ -908,6 +913,7 @@ func TestRemoteAlphaTempFolderCleanupRefusesQuotedTrapVariableInRM(t *testing.T)
 }
 
 func TestRemoteAlphaTempFolderCleanupScriptsHaveNoQuotedTrapVariableInRM(t *testing.T) {
+	t.Parallel()
 	root := executionSubstrateRepoRoot
 	dirs := []string{
 		filepath.Join(root, "scripts"),
