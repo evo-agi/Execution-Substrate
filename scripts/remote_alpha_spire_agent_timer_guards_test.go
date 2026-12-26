@@ -29,6 +29,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 const spireAgentGuardDriver = `import base64, contextlib, dataclasses, errno, fcntl, grp, hashlib
@@ -1872,9 +1874,7 @@ func (a *spireAgentGuardRoot) chmod(path string, mode os.FileMode) {
 
 func (a *spireAgentGuardRoot) write(path, content string, mode os.FileMode) {
 	a.t.Helper()
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
-		a.t.Fatal(err)
-	}
+	testutil.WriteExecutable(a.t, path, []byte(content), mode)
 	a.chmod(path, mode)
 }
 

@@ -30,6 +30,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/knownkeys"
 	"execution-substrate/internal/testports"
+	"execution-substrate/internal/testutil"
 )
 
 const (
@@ -396,9 +397,7 @@ func newRotationHost(t *testing.T) *rotationHost {
 		"systemctl": fmt.Sprintf(rotationFakeSystemctl, h.state, h.root),
 		"curl":      fmt.Sprintf(rotationFakeCurl, h.state),
 	} {
-		if err := os.WriteFile(filepath.Join(h.bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, filepath.Join(h.bin, name), []byte(script), 0o755)
 	}
 	h.fakeOpenSSL("")
 	for _, pid := range []string{"4101", "4102", "4103", "4104"} {
@@ -543,9 +542,7 @@ func (h *rotationHost) fakeOpenSSL(seedHex string) {
 	}
 	script := fmt.Sprintf("#!/bin/bash\nenv > %q.$$\nexport %s=1 FAKE_STATE=%q FAKE_OPENSSL_SEED_HEX=%q\nexec %q \"$@\"\n",
 		filepath.Join(h.state, "openssl-env"), fakeOpenSSLEnv, h.state, seedHex, self)
-	if err := os.WriteFile(filepath.Join(h.root, "usr/bin/openssl"), []byte(script), 0o755); err != nil {
-		h.t.Fatal(err)
-	}
+	testutil.WriteExecutable(h.t, filepath.Join(h.root, "usr/bin/openssl"), []byte(script), 0o755)
 }
 
 func (h *rotationHost) path(rel string) string { return filepath.Join(h.root, rel) }
@@ -553,9 +550,7 @@ func (h *rotationHost) path(rel string) string { return filepath.Join(h.root, re
 func (h *rotationHost) write(rel string, data []byte, mode os.FileMode) {
 	h.t.Helper()
 	path := h.path(rel)
-	if err := os.WriteFile(path, data, mode); err != nil {
-		h.t.Fatal(err)
-	}
+	testutil.WriteExecutable(h.t, path, data, mode)
 	if err := os.Chmod(path, mode); err != nil {
 		h.t.Fatal(err)
 	}
@@ -2271,9 +2266,7 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, data, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testutil.WriteExecutable(t, path, data, 0o755)
 			for p := path; p != filepath.Dir(filepath.Dir(root)); p = filepath.Dir(p) {
 				if err := os.Chmod(p, 0o755); err != nil {
 					t.Fatal(err)

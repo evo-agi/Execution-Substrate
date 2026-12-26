@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // linuxSetupFunction returns one function of the Linux setup.
@@ -237,9 +239,7 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 					t.Fatal(err)
 				}
 				if version != "" {
-					if err := os.WriteFile(filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\n[[ $* == version ]] && echo 'Nomad v"+version+"' && echo more\n"), 0o755); err != nil {
-						t.Fatal(err)
-					}
+					testutil.WriteExecutable(t, filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\n[[ $* == version ]] && echo 'Nomad v"+version+"' && echo more\n"), 0o755)
 				}
 			}
 			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_unit_files_are_roots") +
