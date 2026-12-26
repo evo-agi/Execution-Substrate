@@ -1001,7 +1001,9 @@ deadline_at=$(( $(client_subshell_prepare; date +%s) + deadline_seconds ))
 while true; do
   now="$(client_subshell_prepare; date +%s)"
   if [[ "${TERMINAL}" != "true" ]] && (( now > deadline_at )); then
-    fail_local_phase "execution" "$(client_subshell_prepare; client_category_execution)" "execution status polling timed out" "execution_timeout"
+    fail_local_phase "execution" "$(client_subshell_prepare; client_category_execution)" \
+      "execution status polling timed out" "execution_timeout" "" \
+      "$(client_subshell_prepare; client_next_step_for_run_after_accept "${RUN_ID}" "${TERMINAL}" "$(client_subshell_prepare; client_category_execution)" "execution" "execution_timeout")"
   fi
 
   status_http=""
@@ -1124,7 +1126,8 @@ while true; do
   fi
   if [[ "${EXIT_CODE_JSON}" != "0" ]]; then
     fail_local_phase "execution" "$(client_subshell_prepare; client_category_execution)" \
-      "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}"
+      "terminal exit code is ${EXIT_CODE_JSON}" "execution_failed" "${status_http}" \
+      "$(client_subshell_prepare; client_next_step_for_run_after_accept "${RUN_ID}" "${TERMINAL}" "$(client_subshell_prepare; client_category_execution)" "execution" "exit_code_${EXIT_CODE_JSON}")"
   fi
 
   if [[ "${FETCH_RESULT:-0}" == "1" ]]; then
