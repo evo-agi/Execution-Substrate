@@ -684,7 +684,8 @@ def shell_word(path):
 def foreign_on_the_way(path):
     """The first folder, link or file from / to path that another account than
     root can change, or "", and the last link before it, or "". Nothing at path
-    is right too."""
+    is right too. A folder counts as its name shows it, and as its entry "."
+    does: somebody who goes in can come into a file system that is mounted then."""
     names = [name for name in path.split("/") if name]
     at, sticky, link, links = "/", "", "", 0
     while True:
@@ -693,12 +694,13 @@ def foreign_on_the_way(path):
         except (FileNotFoundError, NotADirectoryError):
             return sticky, link
         kind = statmod.S_IFMT(info.st_mode)
+        looks = [info, os.stat(os.path.join(at, "."))] if kind == statmod.S_IFDIR else [info]
         # A link has no mode of its own, and /dev/null stands for no file.
-        writable = info.st_mode & 0o022 and kind not in (statmod.S_IFLNK, statmod.S_IFCHR)
+        writable = [look for look in looks if look.st_mode & 0o022 and kind not in (statmod.S_IFLNK, statmod.S_IFCHR)]
         # What root has in a sticky folder is safe there, a new name is not.
-        sticky = at if writable and info.st_mode & statmod.S_ISVTX and names else ""
+        sticky = at if writable and all(look.st_mode & statmod.S_ISVTX for look in writable) and names else ""
         # Root in production; the test user in tests.
-        if info.st_uid not in (0, os.geteuid()) or writable and not sticky:
+        if any(look.st_uid not in (0, os.geteuid()) for look in looks) or writable and not sticky:
             return at, link
         if kind == statmod.S_IFLNK:
             link = at
@@ -723,10 +725,14 @@ def foreign_dropin(folder):
         return statmod.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
 
     try:
-        if foreign(folder):
+        found = foreign(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    try:
+        if found or foreign(os.path.join(folder, ".")):
             return folder
         entries = sorted(os.listdir(folder))
-    except (FileNotFoundError, NotADirectoryError):
+    except NotADirectoryError:  # a file, which systemd leaves out
         return ""
     return next((path for path in (os.path.join(folder, name) for name in entries) if foreign(path)), "")
 

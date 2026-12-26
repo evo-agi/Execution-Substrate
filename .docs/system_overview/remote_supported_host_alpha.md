@@ -5732,9 +5732,11 @@ stops; the plan of the Vault migration has it as the blocker `unit_files`. They
 do not look at what else systemd reads: the files of other units, also of those
 that it starts with the service, and its own settings and generators. The tools
 follow a link of root's to where it leads, through every folder on the way.
-Only a folder of drop-ins and the entries in it may not be links. A sticky
-folder that everyone can write passes when it is only above the others, because
-nobody else can replace what root has there.
+Only a folder of drop-ins and the entries in it may not be links. A folder has
+to pass by its name and from inside, because a file system can be mounted there
+when somebody goes in, and a tool that cannot go in stops. A sticky folder that
+everyone can write passes when it is only above the others, because nobody else
+can replace what root has there.
 
 The three helpers then enable the service, which the Vault migration does not.
 `systemctl enable` does what the service's files say below `[Install]`: with

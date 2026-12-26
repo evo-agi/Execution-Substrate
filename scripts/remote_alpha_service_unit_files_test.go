@@ -341,17 +341,91 @@ const unitFileEnables = "enables=True"
 
 // unitFilesProblem is what the look says about the unit with ROOT/units and
 // ROOT/more as the folders for units. more has further settings of the look,
-// such as unitFileEnables.
-func unitFilesProblem(t *testing.T, root, unit, dropins, more string) string {
+// such as unitFileEnables, and before is Python that runs before it.
+func unitFilesProblem(t *testing.T, root, unit, dropins, more string, before ...string) string {
 	t.Helper()
 	cmd := exec.Command("python3", "-I", "-", unit, "Names="+unit+" c.service\nFragmentPath="+filepath.Join(root, "units", unit)+"\nDropInPaths="+dropins, filepath.Join(root, "units")+" "+filepath.Join(root, "more"), filepath.Join(root, "own", unit+".d"))
 	cmd.Dir = root
-	cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + "\nimport sys\nprint(unit_file_problem(*sys.argv[1:], " + more + "), end='')\n")
+	cmd.Stdin = strings.NewReader(mustRead(t, remoteAlphaServiceUnitFilesDefinitionPath) + strings.Join(before, "") + "\nimport sys\nprint(unit_file_problem(*sys.argv[1:], " + more + "), end='')\n")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
 	return string(output)
+}
+
+// A file system can be mounted on a folder when somebody goes in, so the look
+// judges a folder by its name and by its entry ".". Here these two have rights
+// and an owner of their own, or the entry gives an error.
+func TestRemoteAlphaServiceUnitFilesAreJudgedFromInside(t *testing.T) {
+	const looks = `
+def two_folders(real):
+    def look(path, **more):
+        says = {FOLDER: NAME, FOLDER + "/.": INSIDE}.get(os.fspath(path))
+        if not says:
+            return real(path, **more)
+        if says == "gone":
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        shown = list(real(FOLDER, **more))
+        shown[0] = statmod.S_IFDIR | int(says.split()[-1], 8)
+        shown[4] += "other" in says
+        return os.stat_result(shown)
+    return look
+os.stat, os.lstat = two_folders(os.stat), two_folders(os.lstat)
+`
+	const loose = " belongs to another account than root, or can be written by others, and systemd looks there for what a-b.service runs"
+	for _, tc := range []struct {
+		name, folder string
+		// above says that a sticky folder is right there, and dropins that the
+		// folder is one of drop-ins.
+		above, dropins bool
+	}{
+		{name: "a folder above", folder: ".", above: true},
+		{name: "a folder for units", folder: "units"},
+		{name: "a folder of units that start with it", folder: "units/a-b.service.wants"},
+		{name: "a folder of drop-ins", folder: "units/a-b.service.d", dropins: true},
+	} {
+		for _, looked := range []struct {
+			name, inside  string
+			right, sticky bool
+		}{
+			{name: "755", inside: "755", right: true},
+			{name: "755", inside: "777"},
+			{name: "755", inside: "775"},
+			{name: "755", inside: "757"},
+			{name: "755", inside: "other 755"},
+			{name: "755", inside: "1777", sticky: true},
+			{name: "755", inside: "gone"},
+			{name: "777", inside: "755"},
+			{name: "other 755", inside: "755"},
+			{name: "1777", inside: "755", sticky: true},
+			{name: "1777", inside: "1777", sticky: true},
+			{name: "1777", inside: "777"},
+			{name: "777", inside: "1777"},
+		} {
+			t.Run(tc.name+", "+looked.name+" with "+looked.inside+" inside", func(t *testing.T) {
+				root, err := filepath.EvalSymlinks(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				makeUnitFiles(t, root, []string{"units/a-b.service 644", "units/a-b.service.wants/ 755", "units/a-b.service.d/ 755", "more/ 755", "own/ 755"})
+				folder, want := filepath.Join(root, tc.folder), ""
+				switch {
+				case looked.right || looked.sticky && tc.above:
+				case looked.inside == "gone":
+					want = "cannot look at " + folder + "/.: No such file or directory"
+				case tc.dropins:
+					want = serviceDropinRefusal(folder, true, true)
+				default:
+					want = folder + loose
+				}
+				got := unitFilesProblem(t, root, "a-b.service", "", unitFileEnables, fmt.Sprintf("\nFOLDER, NAME, INSIDE = %q, %q, %q", folder, looked.name, looked.inside)+looks)
+				if want == "" && got != "" || !strings.HasPrefix(got, want) {
+					t.Errorf("the look says %q, want %q", got, want)
+				}
+			})
+		}
+	}
 }
 
 // What systemctl enable makes of a line below [Install] is a start with a
