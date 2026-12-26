@@ -3,6 +3,7 @@ package reliablesubmit
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -1266,4 +1267,65 @@ func (*typedNilClaimPhase) SameCallerRunRefDisclosure() RunRefDisclosurePolicy {
 }
 func (*typedNilClaimPhase) AcceptedSubmissionReferenceAvailable() bool {
 	return false
+}
+
+// The two numbers are how a stored record keeps the categories of its plan,
+// so a plan must come back from them as it was, and numbers that no plan
+// gives must be refused.
+func TestWitnessMasksGiveTheSameWitnessBack(t *testing.T) {
+	const all = 1<<effectivePlanCategoryCount - 1
+	bit := func(category EffectivePlanCategory) int64 { return 1 << (int(category) - 1) }
+	output := bit(EffectivePlanCategoryOutputIdentity)
+	handoff := bit(EffectivePlanCategoryAuthorityHandoffApplicability)
+
+	for name, wantInapplicable := range map[string]int64{
+		"every category resolved":               0,
+		"output identity inapplicable":          output,
+		"authority handoff inapplicable":        handoff,
+		"both of these categories inapplicable": output | handoff,
+	} {
+		entries := make([]EffectivePlanCategoryCompleteness, 0, len(allEffectivePlanCategories))
+		for _, category := range allEffectivePlanCategories {
+			entry := EffectivePlanCategoryCompleteness{category: category, resolution: EffectivePlanResolved}
+			switch {
+			case wantInapplicable&bit(category) == 0:
+			case category == EffectivePlanCategoryOutputIdentity:
+				entry = OutputIdentityExplicitlyInapplicableForPermittedExecutionKind()
+			default:
+				entry.resolution = EffectivePlanExplicitlyInapplicable
+			}
+			entries = append(entries, entry)
+		}
+		witness, err := NewEffectivePlanWitness(entries...)
+		requireDurableTrue(t, err == nil, "%s: make the witness: %v", name, err)
+
+		resolved, inapplicable, err := witnessMasks(witness)
+		requireDurableTrue(t, err == nil, "%s: witnessMasks: %v", name, err)
+		requireDurableTrue(t, resolved == all&^wantInapplicable && inapplicable == wantInapplicable,
+			"%s: witnessMasks gave %b and %b, want %b and %b", name, resolved, inapplicable, all&^wantInapplicable, wantInapplicable)
+
+		back, err := witnessFromMasks(resolved, inapplicable)
+		requireDurableTrue(t, err == nil, "%s: witnessFromMasks: %v", name, err)
+		requireDurableTrue(t, back == witness, "%s: read back %+v, want %+v", name, back, witness)
+	}
+
+	refused := map[string][2]int64{
+		"no category":                    {0, 0},
+		"a category in both":             {all, handoff},
+		"a category in neither":          {all &^ handoff, 0},
+		"a category too many":            {all | 1<<effectivePlanCategoryCount, 0},
+		"a negative resolved number":     {-1, 0},
+		"a negative inapplicable number": {all &^ handoff, -1},
+	}
+	for _, category := range allEffectivePlanCategories {
+		if category != EffectivePlanCategoryOutputIdentity && category != EffectivePlanCategoryAuthorityHandoffApplicability {
+			refused[fmt.Sprintf("category %d inapplicable", category)] = [2]int64{all &^ bit(category), bit(category)}
+		}
+	}
+	for name, masks := range refused {
+		_, err := witnessFromMasks(masks[0], masks[1])
+		requireDurableTrue(t, errors.Is(err, errInvalidDurableRecord), "%s: error %v, want %v", name, err, errInvalidDurableRecord)
+	}
+	_, _, err := witnessMasks(EffectivePlanWitness{})
+	requireDurableTrue(t, errors.Is(err, errInvalidDurableRecord), "witness without categories: error %v, want %v", err, errInvalidDurableRecord)
 }
