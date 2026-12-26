@@ -3096,13 +3096,9 @@ fi
 	}
 }
 
-// TestBringupDownStopsProcessAsRoot checks, when the test already runs as
-// root, that a real process owned by root is stopped and its root-owned pid
-// file removed.
-func TestBringupDownStopsProcessAsRoot(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("runs as root when the test already is root")
-	}
+// TestBringupDownStopsARealProcess checks that down stops a real process of
+// the caller and removes its pid file, also when the caller is root.
+func TestBringupDownStopsARealProcess(t *testing.T) {
 	w := newTestBringupDownWait(t)
 	pidsDir := filepath.Join(w.bringupDir, "pids")
 	if err := os.MkdirAll(pidsDir, 0o700); err != nil {
@@ -3127,7 +3123,7 @@ func TestBringupDownStopsProcessAsRoot(t *testing.T) {
 		t.Fatalf("down left the pid file: %v", err)
 	}
 	if err := process.Wait(); err == nil {
-		t.Fatal("the root process was not signalled")
+		t.Fatal("the process was not signalled")
 	}
 }
 
