@@ -816,7 +816,7 @@ func TestNomadTruncatedBodiesAreRefusedByCallers(t *testing.T) {
 	}
 }
 
-func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
+func TestSuccessfulPublicTaskLogsAreOpaqueAndMayExceedTheControlLimit(t *testing.T) {
 	want := bytes.Repeat([]byte{0x00, 0xff, 'x', '\n'}, int(maxDependencyJSONResponseBytes/4)+1)
 	if len(want) <= int(maxDependencyJSONResponseBytes) {
 		t.Fatal("public Logs fixture is not above the structured-control limit")
@@ -830,7 +830,7 @@ func TestSuccessfulPublicTaskLogsRemainOpaqueAndUnbounded(t *testing.T) {
 	if publicErr != nil {
 		t.Fatalf("oversized successful public Logs failed: %+v", publicErr)
 	}
-	if !bytes.Equal(got, want) {
+	if !bytes.Equal(got.payload, want) || got.tooLong {
 		t.Fatal("successful public Logs bytes changed")
 	}
 	if !logsProbe.closed {

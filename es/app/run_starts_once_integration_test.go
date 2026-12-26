@@ -33,8 +33,9 @@ const (
 // as a new allocation when it gave up on the first. Each case makes a real
 // Nomad do that to a real run while its workload runs. The workload must have
 // started once, what it wrote must still be there, and ES must report the run
-// as over, with the workload's log. Where Nomad knows how the first start ended,
-// ES shows that exit code, and otherwise the one for a refused start.
+// as over, with the workload's log, which is incomplete when the supervisor was
+// killed before it could leave its record. Where Nomad knows how the first start
+// ended, ES shows that exit code, and otherwise the one for a refused start.
 func TestAContainerThatNomadStartsAgainDoesNotStartTheWorkloadAgain(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -98,7 +99,11 @@ exec sleep 300
 			if !status.Terminal || status.ExitCode == nil || *status.ExitCode != test.wantExit {
 				t.Fatalf("ES does not report the run as over with exit code %d: %+v", test.wantExit, status)
 			}
-			if logs := fetchExecutionLogs(t, stack, submitted.RunID); !strings.Contains(logs, workloadStartedLine) {
+			query, complete := "", "true"
+			if test.keepsState {
+				query, complete = "?allow_incomplete=true", "false"
+			}
+			if logs := requireRunLog(t, stack, submitted.RunID, query, complete); logs != workloadStartedLine+"\n" {
 				t.Fatalf("ES serves the logs of a start that ran nothing: %q", logs)
 			}
 		})
@@ -173,7 +178,7 @@ func refuseALateStart(t *testing.T, stack *submitStack) string {
 	if !status.Terminal || status.ExitCode == nil || *status.ExitCode != startedLateExitCode {
 		t.Fatalf("ES does not report the run as refused for its age: %+v", status)
 	}
-	if logs := fetchExecutionLogs(t, stack, submitted.RunID); logs != "" {
+	if logs := requireRunLog(t, stack, submitted.RunID, "?allow_incomplete=true", "false"); logs != "" {
 		t.Fatalf("a run that started too late wrote a log: %q", logs)
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "result", "ran")); !os.IsNotExist(err) {

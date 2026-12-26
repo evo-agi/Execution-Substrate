@@ -29,6 +29,7 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/internal/runend"
+	"execution-substrate/es/internal/runlog"
 	"execution-substrate/internal/contracts/runtimeconfig"
 )
 
@@ -205,11 +206,13 @@ func TestRetainedResultReviewHermeticTerminalObservationIdempotence(t *testing.T
 			if status.StatusCode != http.StatusOK || !bytes.Contains(statusBody, []byte("terminal")) {
 				t.Fatalf("terminal status %d: status=%d body=%q", attempt, status.StatusCode, statusBody)
 			}
-			logs := executionLogsRequestWithCaller(t, stack, runID, "operator/local")
-			logsBody := mustReadBody(t, logs.Body)
-			_ = logs.Body.Close()
-			if logs.StatusCode != http.StatusOK || !bytes.Contains(logsBody, []byte("synthetic logs")) {
-				t.Fatalf("terminal logs %d: status=%d body=%q", attempt, logs.StatusCode, logsBody)
+			// The record of what the run printed has moved away with the stage.
+			query, complete := "", "true"
+			if phase == 1 {
+				query, complete = "?allow_incomplete=true", "false"
+			}
+			if logs := requireRunLog(t, stack, runID, query, complete); logs != hermeticRunLog {
+				t.Fatalf("terminal logs %d: %q", attempt, logs)
 			}
 			result := executionResultRequestWithCaller(t, stack, runID, "operator/local")
 			resultBody := mustReadBody(t, result.Body)
@@ -276,6 +279,9 @@ type hermeticNomadReads struct {
 	calls, lookups atomic.Int32
 }
 
+// hermeticRunLog is what the run of startHermeticCommittedResult printed.
+const hermeticRunLog = "synthetic logs\n"
+
 // writeCleanRunEnd leaves the record of a run that ended with 0, as its
 // supervisor would. The stand-in Nomads run nothing.
 func writeCleanRunEnd(t *testing.T, stack *submitStack, runID string, allocationID string) {
@@ -336,7 +342,7 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 			_, _ = w.Write(payload)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/client/fs/logs/alloc-success":
 			nomad.calls.Add(1)
-			_, _ = w.Write([]byte("synthetic logs\n"))
+			_, _ = w.Write([]byte(hermeticRunLog))
 		default:
 			t.Errorf("unexpected fake Nomad request %s %q", r.Method, r.URL.Path)
 		}
@@ -355,6 +361,13 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	resultPath := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "result", "summary.txt")
 	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
 		t.Fatalf("write synthetic staged result: %v", err)
+	}
+	// The run's supervisor leaves this record.
+	log := runlog.NewDockerLog()
+	_, _ = log.Write([]byte(hermeticRunLog))
+	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", log.End()))
+	if err := os.WriteFile(filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform", runlog.RecordFileName), record, 0o640); err != nil {
+		t.Fatalf("write synthetic record of the run's log: %v", err)
 	}
 	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")
 	first := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
