@@ -489,6 +489,13 @@ remote_alpha_host_firewall_unconfirmed_marker() {
   printf '%s/unconfirmed\n' "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
 }
 
+# rollback.sh writes this one first and removes it last: while the timer is pending
+# and it is there, the time of the rollback is over and --confirm comes too late.
+remote_alpha_host_firewall_begun_marker() {
+  printf '%s/rollback-begun\n' "${REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR}"
+}
+remote_alpha_host_firewall_begun="the rollback of the last --apply has begun and has not finished yet; when it fails, systemd runs it again after 5 seconds (see: sudo journalctl -u ${remote_alpha_host_firewall_rollback_unit}). Wait for its end, or run --rollback"
+
 # An apply that was neither confirmed nor rolled back and whose timer is
 # gone: a reboot inside the confirm window, or a rollback that could not finish.
 # The sshd drop-in may then be the unconfirmed one.
@@ -544,7 +551,11 @@ remote_alpha_host_firewall_print_host_facts() {
     printf 'unit %s: not installed\n' "${remote_alpha_host_firewall_unit}"
   fi
   if remote_alpha_host_firewall_rollback_pending; then
-    printf 'rollback timer: PENDING (an earlier --apply awaits --confirm)\n'
+    if [[ -f "$(remote_alpha_host_firewall_begun_marker)" ]]; then
+      printf 'rollback timer: OVER, %s\n' "${remote_alpha_host_firewall_begun}"
+    else
+      printf 'rollback timer: PENDING (an earlier --apply awaits --confirm)\n'
+    fi
   elif remote_alpha_host_firewall_unconfirmed_leftover; then
     printf 'rollback timer: GONE, but an earlier --apply was never confirmed or rolled back (a reboot inside the confirm window?)\n'
   else
@@ -726,7 +737,11 @@ remote_alpha_host_firewall_checks() {
   fi
 
   if remote_alpha_host_firewall_rollback_pending; then
-    printf 'no earlier apply awaiting confirm: FAIL (run --confirm or --rollback first)\n'
+    if [[ -f "$(remote_alpha_host_firewall_begun_marker)" ]]; then
+      printf 'no earlier apply awaiting confirm: FAIL (%s)\n' "${remote_alpha_host_firewall_begun}"
+    else
+      printf 'no earlier apply awaiting confirm: FAIL (run --confirm or --rollback first)\n'
+    fi
     failed=1
   elif remote_alpha_host_firewall_unconfirmed_leftover; then
     printf 'no earlier apply awaiting confirm: FAIL (an earlier --apply was never confirmed and its rollback timer is gone, a reboot inside the confirm window or a rollback that could not finish?; its sshd drop-in may still be installed. Run --rollback first, then --apply again)\n'
@@ -772,8 +787,8 @@ remote_alpha_host_firewall_plan() {
 # paths are resolved now, so the transient service does not depend on its
 # PATH. Without the reload sshd goes on with the unconfirmed drop-in, so the
 # script asks up to ten times, as remote_alpha_host_firewall_sshd_reload does.
-# When a step has failed, the script does the others all the same, but it fails and
-# leaves the unconfirmed marker, so that --status shows it.
+# When a step has failed, the script does the others all the same, but it fails, so
+# that systemd runs it again, and leaves its records, so that --status shows it.
 remote_alpha_host_firewall_write_rollback_script() {
   local run_dir=$1
   local nft_path systemctl_path cp_path rm_path sleep_path drop_in service
@@ -787,6 +802,8 @@ remote_alpha_host_firewall_write_rollback_script() {
   {
     printf '#!/bin/sh\n'
     printf '# Restores the state from before es-host-firewall --apply.\n'
+    # Not ":", with which sh would end here when the file cannot be written.
+    printf "true >'%s'\n" "$(remote_alpha_host_firewall_begun_marker)"
     printf 'failed=\n'
     printf "'%s' -f '%s' || failed=\"\$failed rules\"\n" "${nft_path}" "${run_dir}/rollback.nft"
     if [[ -f "${run_dir}/sshd-previous.conf" ]]; then
@@ -799,7 +816,7 @@ remote_alpha_host_firewall_write_rollback_script() {
       "${systemctl_path}" "${service}" "${systemctl_path}" "${service}"
     printf "  [ \"\$tries\" -lt 10 ] || { failed=\"\$failed sshd-reload\"; break; }\n  tries=\$((tries + 1)); '%s' 1\ndone\n" "${sleep_path}"
     printf '[ -z "$failed" ] || { echo "error: the rollback of es-host-firewall could not finish:$failed" >&2; exit 1; }\n'
-    printf "'%s' -f '%s'\n" "${rm_path}" "$(remote_alpha_host_firewall_unconfirmed_marker)"
+    printf "'%s' -f '%s' '%s'\n" "${rm_path}" "$(remote_alpha_host_firewall_begun_marker)" "$(remote_alpha_host_firewall_unconfirmed_marker)"
   } >"${run_dir}/rollback.sh"
   chmod 0700 "${run_dir}/rollback.sh"
 }
@@ -828,7 +845,7 @@ remote_alpha_host_firewall_apply() {
   # Only now, with no apply pending, replace the records of an earlier one.
   install -d -m 0700 -o root -g root "${run_dir}"
   rm -f "${candidate}" "${sshd_candidate}" "${rollback}" "${applied}" "${peers}" \
-    "${run_dir}/rollback.sh" "${run_dir}/sshd-previous.conf" "$(remote_alpha_host_firewall_unconfirmed_marker)"
+    "${run_dir}/rollback.sh" "${run_dir}/sshd-previous.conf" "$(remote_alpha_host_firewall_begun_marker)" "$(remote_alpha_host_firewall_unconfirmed_marker)"
   mv "${work}/candidate.nft" "${candidate}"
   mv "${work}/candidate-sshd.conf" "${sshd_candidate}"
   rm -rf "${work}"
@@ -862,15 +879,16 @@ remote_alpha_host_firewall_apply() {
   date -u +%Y-%m-%dT%H:%M:%SZ >"$(remote_alpha_host_firewall_unconfirmed_marker)"
   # Arm the rollback before loading, so a lockout can never outlive the timer.
   # The timer is a small service that waits, not a timer of systemd: systemd
-  # counts the time of such a timer from zero again when it reloads. The service is
-  # told when to roll back, not how long to wait, because it may be restarted:
-  # needrestart does that after an update of a library, and systemd when it was
-  # killed. For systemd some signals mean an orderly end, so they are named, and
-  # there is no limit to how often. A stop ends the wait. When the rollback has
-  # begun, a stop waits for its end.
+  # counts the time of one set with --on-active from zero again when it reloads. The
+  # service is told when to roll back, not how long to wait, because it may be
+  # restarted: needrestart does that after an update of a library, and systemd when
+  # it was killed or has failed, which a rollback that could not finish does too. For
+  # systemd some signals mean an orderly end, so they are named, and there is no
+  # limit to how often. systemctl isolate leaves the service alone. A stop ends the
+  # wait. When the rollback has begun, a stop waits for its end.
   systemctl reset-failed "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
-  if ! systemd-run --quiet --collect --property=Restart=on-abnormal --property=StartLimitIntervalSec=0 \
-    --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --unit="${remote_alpha_host_firewall_rollback_unit}" \
+  if ! systemd-run --quiet --collect --property=Restart=on-failure --property=RestartSec=5 --property=StartLimitIntervalSec=0 \
+    --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --property=IgnoreOnIsolate=yes --unit="${remote_alpha_host_firewall_rollback_unit}" \
     --description="Roll back an unconfirmed es-host-firewall apply" \
     /bin/sh -c 'while IFS=. read -r now rest <"$3" && [ "$now" -lt "$1" ]; do "$4" 1; done; trap "" TERM; exec /bin/sh "$2"' \
     sh "${deadline}" "${run_dir}/rollback.sh" "${REMOTE_ALPHA_HOST_FIREWALL_CLOCK}" "$(command -v sleep)"; then
@@ -957,6 +975,10 @@ remote_alpha_host_firewall_confirm() {
   printf 'Remote Alpha host firewall: confirm\n'
   if ! remote_alpha_host_firewall_rollback_pending; then
     remote_alpha_host_firewall_die "no apply is awaiting confirm (no waiting rollback timer); nothing was changed"
+    return 1
+  fi
+  if [[ -f "$(remote_alpha_host_firewall_begun_marker)" ]]; then
+    remote_alpha_host_firewall_die "too late, nothing was installed: ${remote_alpha_host_firewall_begun}"
     return 1
   fi
   if [[ ! -f "${candidate}" || ! -f "${rollback}" || ! -f "${applied}" || ! -f "${peers}" \
@@ -1054,8 +1076,13 @@ remote_alpha_host_firewall_status() {
   printf 'Remote Alpha host firewall: status (read-only)\n'
   printf 'settings file: %s\n' "${remote_alpha_host_firewall_settings_file_state}"
   if remote_alpha_host_firewall_rollback_pending; then
-    printf 'rollback timer: PENDING (an apply awaits --confirm)\n'
-    status=3
+    if [[ -f "$(remote_alpha_host_firewall_begun_marker)" ]]; then
+      printf 'rollback timer: OVER, %s\n' "${remote_alpha_host_firewall_begun}"
+      status=1
+    else
+      printf 'rollback timer: PENDING (an apply awaits --confirm)\n'
+      status=3
+    fi
   elif remote_alpha_host_firewall_unconfirmed_leftover; then
     printf 'unconfirmed apply: an --apply of %s was never confirmed or rolled back and its rollback timer is gone (a reboot inside the confirm window, or a rollback that could not finish?). Its sshd drop-in may still be installed; run --rollback, then --apply again\n' \
       "$(cat "$(remote_alpha_host_firewall_unconfirmed_marker)" 2>/dev/null)"

@@ -8320,7 +8320,7 @@ What it owns, and nothing else:
   stays visible: its marker makes `--status` report it and `--plan` and
   `--apply` refuse until `--rollback` runs. At boot the loaded tables are
   the installed ruleset (or none), while the unconfirmed sshd drop-in may
-  still be in place. A rollback that could not finish leaves the marker too
+  still be in place. A rollback that has not finished leaves the marker too
 - `/run/es-host-firewall.lock`, which only root can open: one `--apply`,
   `--confirm` or `--rollback` runs at a time, and a second one refuses
 
@@ -8437,15 +8437,18 @@ Modes:
   checks the drop-in and reloads sshd. Existing sessions stay. The rollback
   timer is the service `es-host-firewall-rollback`, which waits until a fixed
   time and then rolls back. It is no timer of systemd, because systemd counts
-  the time of such a timer from zero again when it reloads. A restart of the
-  service, as after an update of a library, does not begin the time again, and
-  systemd starts it again when it was killed. When the time of the rollback
+  the time of one set with `--on-active` from zero again when it reloads. A
+  restart of the service, as after an update of a library, does not begin the time
+  again, and systemd starts it again when it was killed or has failed. `systemctl
+  isolate` leaves it alone. `systemctl stop` of it, emergency mode and a reboot
+  end it without a rollback. When the time of the rollback
   comes before `--apply` has ended, `--apply` restores the state from before.
   While systemd re-executes itself, it answers nobody: so all modes ask up to
   ten times, and without an answer `--apply` restores the state from before, and
   `--confirm` installs nothing. When the rollback cannot restore the rules or the
-  drop-in, or sshd does not reload, it does the rest, and `--status` says that an
-  apply is left unconfirmed until `--rollback` has run
+  drop-in, or sshd does not reload, it does the rest, and systemd runs it again
+  after 5 seconds, until all of it has worked. Until then `--status` says so, and
+  `--confirm` refuses. `--rollback` ends it too
 - `--confirm`: only from an SSH connection opened after `--apply` and with
   the same settings; installs the ruleset and unit, keeps the drop-in and
   cancels the timer. When the rollback has already begun, it lets the rollback
