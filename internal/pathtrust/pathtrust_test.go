@@ -175,13 +175,19 @@ func TestCheckHoldsEveryPathToTheParentFolderRule(t *testing.T) {
 }
 
 // A missing path is an error of the file system, not a refusal, and names
-// the field and the path; only a folder the service makes may be missing.
+// the field and the first file or folder that is missing; only a folder the
+// service makes may be missing.
 func TestCheckReportsAMissingPath(t *testing.T) {
 	l := newLayout(t)
-	for _, path := range []Path{file(l.folder + "/none"), file(l.folder + "/none/key"), folder(l.folder + "/none"), made(l.secret + "/below-a-file")} {
+	for path, missing := range map[Path]string{
+		file(l.folder + "/none"):         l.folder + "/none: no such file or directory",
+		file(l.folder + "/none/key"):     l.folder + "/none: no such file or directory",
+		folder(l.folder + "/none"):       l.folder + "/none: no such file or directory",
+		made(l.secret + "/below-a-file"): l.secret + "/below-a-file: not a directory",
+	} {
 		err := Service("ARS").Check(path)
-		if err == nil || errors.As(err, new(Refusal)) || !strings.HasPrefix(err.Error(), "check "+path.Name+": ") || !strings.Contains(err.Error(), path.Value) {
-			t.Errorf("%+v: %v", path, err)
+		if want := "check " + path.Name + ": look at " + missing; err == nil || errors.As(err, new(Refusal)) || err.Error() != want {
+			t.Errorf("%+v: got %v, want %s", path, err, want)
 		}
 	}
 }
@@ -195,8 +201,8 @@ func TestCheckAboveReportsAMissingFolder(t *testing.T) {
 	if itself != nil || !errors.Is(err, fs.ErrNotExist) || errors.As(err, new(Refusal)) {
 		t.Fatalf("CheckAbove: %v, %v", itself, err)
 	}
-	if err := Service("ES").checkAbove("the state folder", below, nil); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "check the state folder: ") {
-		t.Fatalf("checkAbove: %v", err)
+	if err := Service("ES").Check(file(below)); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "check tls.key_file: ") {
+		t.Fatalf("Check: %v", err)
 	}
 	if itself, err := Service("ES").CheckAbove("the state folder", l.folder+"/none"); itself != nil || err != nil {
 		t.Fatalf("CheckAbove of a path that is missing itself: %v, %v", itself, err)

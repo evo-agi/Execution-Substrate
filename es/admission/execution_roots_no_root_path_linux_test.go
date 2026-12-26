@@ -15,7 +15,7 @@ import (
 
 // The kernel gives these roots to a mount whose source was removed and to one
 // of a cgroup outside this process's own.
-var rootsThatAreNoPath = []string{"/home/u/key//deleted", "/..", "/../../user.slice"}
+var rootsThatAreNoPath = []string{"/srv/key//deleted", "/..", "/../../user.slice"}
 
 // A mount whose root is no path counts for everything but the one thing that
 // needs a path: where an execution root comes from.

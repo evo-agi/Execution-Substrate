@@ -118,7 +118,12 @@ can write.
   so the folders above its source are held to the rule too. A FUSE file system
   shows the owners and modes that the user who runs it chooses, so that user
   must be root or the service's user, also when the FUSE file system lies over
-  the source of a bind mount and hides it.
+  the source of a bind mount and hides it. A mount goes or moves with the file
+  or folder that it was mounted on, so it must not lie directly in a folder
+  that its group or others can write, sticky bit or not. Where it lies over
+  another mount at the same place, that one must show a whole file system.
+  So a launcher cannot start a service whose file or folder it mounts directly
+  in `/tmp`: that folder has the sticky bit in the container's image too.
 - A table of mounts of more than 8 MiB is refused. The refusal shows its longest
   record, so that the operator finds that mount and unmounts it.
 - In a container a service sees only what is bound into it, below folders that
@@ -1140,6 +1145,13 @@ ES sends its token only to the Nomad whose server key it pins.
   certificates), naming `ca_file`, `cert_file` and `key_file` in
   `/etc/nomad.d/tls`. `scripts/70_linux_setup.sh` writes it, and
   `.examples/config/nomad.hcl` shows it.
+- **First start**: a new Nomad answers only the setup until the setup has
+  bootstrapped its ACLs. `scripts/70_linux_setup.sh` starts it with
+  `verify_https_client = true` and shows Nomad's own certificate, whose key
+  only root can read; then it writes `false` and restarts Nomad. If a run
+  stops before that, every other client gets a TLS error (`certificate
+  required`) until a rerun finishes. A Nomad that ran without ACLs counts as
+  new.
 - **Certificate**: `scripts/70_linux_setup.sh` issues it into
   `/etc/nomad.d/tls` (root-owned, 0755): `ca.pem` and `server.pem` 0644,
   `server-key.pem` 0600. Keys are ECDSA P-256. The server certificate names
@@ -1187,22 +1199,26 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
 
 - **Nomad config**: `acl { enabled = true }`. `scripts/70_linux_setup.sh`
   writes it into the managed `/etc/nomad.d/nomad.hcl`, restarts Nomad when
-  the config changed, and bootstraps the ACL system.
+  the config changed, and bootstraps the ACL system, all before it checks
+  Docker: a run that ends because the operator must log in again for the
+  `docker` group has done this part.
 - **Management token**: Nomad's bootstrap token. `scripts/70_linux_setup.sh`
   generates its secret, writes it root-only (0600) to
-  `/etc/execution-substrate/nomad-acl/management-token` before the bootstrap
-  call, and reuses it on later runs. It bootstraps only once Nomad names a
-  leader, and only once a `/v1/status/leader` request succeeds and names a
-  leader. Before bootstrapping it checks the saved token with
-  `/v1/acl/token/self`; if that request gets no answer, it stops, keeps the
-  token file for a rerun and sends no bootstrap request. If a bootstrap never
-  took effect (no leader yet, a lost response), a rerun of either script
-  offers the saved secret again; Nomad accepts it only while its ACLs are not
-  bootstrapped. Only that script and `scripts/nomad_acl_setup.sh` (as root)
-  read it. It is never given to ES or to an operator check. If Nomad is
+  `/etc/execution-substrate/nomad-acl/management-token` before it starts
+  Nomad, and reuses it on later runs. A run that cannot save the secret does
+  not start Nomad. The setup bootstraps only once a `/v1/status/leader`
+  request succeeds and names a leader. Before that it checks the saved token
+  with `/v1/acl/token/self`; if that request gets no answer, it stops, keeps
+  the token file for a rerun and sends no bootstrap request. If a bootstrap
+  never took effect (no leader yet, a lost response), a rerun of either
+  script offers the saved secret again; Nomad accepts it only while its ACLs
+  are not bootstrapped. Only that script and `scripts/nomad_acl_setup.sh` (as
+  root) read it. It is never given to ES or to an operator check. If Nomad is
   already bootstrapped and the file is lost or holds another token, both
   scripts refuse and leave an existing file as it is; recovery is Nomad's ACL
-  bootstrap reset procedure, done by hand.
+  bootstrap reset procedure, done by hand. If the file was lost, the setup
+  run that refuses has already saved a new secret there, which Nomad does not
+  know: the file alone does not show that Nomad takes its token.
 - **Port holder guard (second guard)**: while Nomad is down, any local
   account can listen on its port. HTTPS stops such a holder from passing
   for Nomad: it has no certificate from Nomad's CA and cannot read Nomad's

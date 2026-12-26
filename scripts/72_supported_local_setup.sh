@@ -1288,7 +1288,7 @@ write_runtime_blob_and_configs() {
   local codex_credential_secret_field=$9
   local tls_dir="${proof_dir}/tls"
   local ars_storage="${proof_dir}/ars-storage"
-  local index_path="${proof_dir}/artifact-index.json"
+  local index_path="${proof_dir}/ars-index/artifact-index.json"
   local staging_root="${proof_dir}/es-staging"
   local results_root="${proof_dir}/es-results"
   local socket_path="${proof_dir}/spire-agent/public/api.sock"
@@ -1439,6 +1439,10 @@ blob_path = ars_storage / "sha256" / digest[7:9] / digest[9:11] / digest
 blob_path.parent.mkdir(parents=True, exist_ok=True)
 blob_path.write_bytes(blob_bytes)
 digest_file.write_text(digest + "\n", encoding="utf-8")
+# ARS's launcher mounts the folder of the index into the container. It is not
+# the proof folder itself: that lies directly in /tmp, where ARS refuses a mount
+# (.docs/system_overview/configuration.md, "Paths a service trusts").
+index_path.parent.mkdir(mode=0o700, exist_ok=True)
 index_path.write_text("{}\n", encoding="utf-8")
 # ARS records a failed sync in its runtime directory first
 # (.docs/system_overview/contracts.md, section 6). A proof root keeps it

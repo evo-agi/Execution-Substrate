@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -24,15 +25,17 @@ func TestCheckRefusesALayoutThatChanges(t *testing.T) {
 		name string
 		// arrange returns the path to check. home belongs to another user.
 		arrange func(m mountTest, home string) string
-		// covers says that a mount over home comes and goes. Otherwise u and
-		// v in home change names.
-		covers bool
+		// how is what changes: u and v in home change names (rename), a file
+		// system that owner runs comes and goes over home (cover), or home and
+		// the folder "open" beside it change names, once (swap).
+		how   string
+		owner int
 	}{
 		{"the folder that holds the source of a mount has two names", func(m mountTest, home string) string {
 			m.mkdir(home + "/u/kept")
 			m.bind(home+"/u/kept", m.one)
 			return m.one
-		}, false},
+		}, "rename", 0},
 		{"a folder and a link have two names", func(m mountTest, home string) string {
 			m.mkdir(home + "/u/kept")
 			if err := os.Symlink(m.own, home+"/v"); err != nil {
@@ -40,7 +43,7 @@ func TestCheckRefusesALayoutThatChanges(t *testing.T) {
 			}
 			m.bind(home+"/u/kept", m.one)
 			return m.one
-		}, false},
+		}, "rename", 0},
 		{"the folder that holds the mount that shows the source has two names", func(m mountTest, home string) string {
 			m.mkdir(home + "/u/disk")
 			m.tmpfs(home + "/u/disk")
@@ -48,15 +51,46 @@ func TestCheckRefusesALayoutThatChanges(t *testing.T) {
 			chmod(m.t, home+"/u/disk", 0o755)
 			m.bind(home+"/u/disk/kept", m.one)
 			return m.one
-		}, false},
+		}, "rename", 0},
 		{"another file system lies over the source", func(m mountTest, home string) string {
 			m.mkdir(home + "/u/kept")
 			m.bind(home+"/u/kept", m.one)
 			return m.one
-		}, true},
+		}, "cover", nobody},
 		{"another file system lies over the path", func(_ mountTest, home string) string {
 			return home
-		}, true},
+		}, "cover", nobody},
+		{"a file system of root lies over the source, in a folder that others can write", func(m mountTest, home string) string {
+			chmod(m.t, m.two, 0o777|fs.ModeSticky)
+			m.mkdir(home + "/u/kept")
+			m.bind(home+"/u/kept", m.one)
+			return m.one
+		}, "cover", 0},
+		{"a file system of root lies over the path, in a folder that others can write", func(m mountTest, home string) string {
+			chmod(m.t, m.two, 0o777|fs.ModeSticky)
+			return home + "/u/kept"
+		}, "cover", 0},
+		{"the folder that holds the path becomes one with the sticky bit", func(m mountTest, home string) string {
+			chmod(m.t, m.two, 0o777|fs.ModeSticky)
+			m.mkdir(home + "/kept")
+			return home + "/kept"
+		}, "swap", 0},
+		{"the folder that holds the source becomes one with the sticky bit", func(m mountTest, home string) string {
+			chmod(m.t, m.two, 0o777|fs.ModeSticky)
+			m.mkdir(home + "/kept")
+			m.bind(home+"/kept", m.one)
+			return m.one
+		}, "swap", 0},
+		{"the source becomes a folder of the other user", func(m mountTest, home string) string {
+			chmod(m.t, m.two, 0o777|fs.ModeSticky)
+			m.mkdir(home + "/kept")
+			m.bind(home+"/kept", m.one)
+			m.mkdir(m.two + "/open/kept")
+			if err := os.Chown(m.two+"/open/kept", nobody, nobody); err != nil {
+				m.t.Fatal(err)
+			}
+			return m.one
+		}, "swap", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m := newMountTest(t)
@@ -68,20 +102,9 @@ func TestCheckRefusesALayoutThatChanges(t *testing.T) {
 			if err := os.Chown(home, nobody, nobody); err != nil {
 				t.Fatal(err)
 			}
-			move := "rename"
-			if test.covers {
-				move = "cover"
-			}
-			tryMoves(t, func() {
-				if test.covers {
-					cover(t, home)
-				} else {
-					rename(t, home)
-				}
-			}, func() error { return Service("ARS").Check(folder(path)) })
-			if got, want := hostVerdict(t, fmt.Sprintf(hostMoves, home, coverSource, nobody, path, os.Geteuid(), move), path, os.Geteuid()), "every check refused"; got != want {
-				t.Errorf("the host check: %s", got)
-			}
+			m.mkdir(m.two + "/open")
+			chmod(t, m.two+"/open", 0o777|fs.ModeSticky)
+			refusesMoves(t, home, test.how, test.owner, folder(path))
 		})
 	}
 }
@@ -97,9 +120,71 @@ func TestCheckLooksOnceAtAFolder(t *testing.T) {
 	}
 	chmod(t, home+"/u", 0o775)
 	setup := withSaidMounts(t, saidMount{holds: home + "/v", point: home + "/u", facts: fmt.Sprintf("fuse.x x rw,user_id=%d", nobody)})
-	path := home + "/u/kept"
-	tryMoves(t, func() { rename(t, home) }, func() error { return Service("ARS").Check(folder(path)) })
-	if got, want := hostVerdict(t, setup+fmt.Sprintf(hostMoves, home, coverSource, nobody, path, os.Geteuid(), "rename"), path, os.Geteuid()), "every check refused"; got != want {
+	refusesMoves(t, home, "rename", 0, folder(home+"/u/kept"), setup)
+}
+
+// The check goes from the root folder down: what it finds in a folder that
+// breaks the rule does not count for another folder that takes its name.
+func TestCheckLooksFromTheRootFolderDown(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// arrange returns the path. home is a folder that others can write,
+		// and "open" beside it one with the sticky bit too.
+		arrange func(t *testing.T, l layout, home string) (path Path, setup string)
+	}{
+		{"the folder that holds the path", func(t *testing.T, _ layout, home string) (Path, string) {
+			if err := os.Mkdir(home+"/kept", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return folder(home + "/kept"), ""
+		}},
+		{"the folder that holds the source", func(t *testing.T, l layout, home string) (Path, string) {
+			return file(l.secret), withSourceOf(t, l.secret, home+"/kept")
+		}},
+		{"the folder that holds the source, and a file has its name", func(t *testing.T, l layout, home string) (Path, string) {
+			if err := os.WriteFile(l.folder+"/open/kept", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return file(l.secret), withSourceOf(t, l.secret, home+"/kept")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l := newLayout(t)
+			home := l.folder + "/home"
+			for folder, mode := range map[string]fs.FileMode{home: 0o777, l.folder + "/open": 0o777 | fs.ModeSticky} {
+				if err := os.Mkdir(folder, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				chmod(t, folder, mode)
+			}
+			path, setup := test.arrange(t, l, home)
+			refusesMoves(t, home, "swap", 0, path, setup)
+		})
+	}
+}
+
+// withSourceOf makes source a second name of file, and says that file is
+// mounted from there.
+func withSourceOf(t *testing.T, file, source string) (hostSetup string) {
+	t.Helper()
+	if err := os.Link(file, source); err != nil {
+		t.Fatal(err)
+	}
+	return withSaidMounts(t, saidMount{holds: file, point: file, shows: source, facts: "ext4 disk rw"})
+}
+
+// refusesMoves fails the test when a service, or the host check, accepts path
+// while home changes. how and owner are as in TestCheckRefusesALayoutThatChanges.
+func refusesMoves(t *testing.T, home, how string, owner int, path Path, hostSetup ...string) {
+	t.Helper()
+	most := 3
+	if how == "swap" {
+		most = 1
+	}
+	moves := map[string]func(){"rename": func() { rename(t, home) }, "cover": func() { cover(t, home) }, "swap": func() { swap(t, home) }}
+	tryMoves(t, moves[how], most, owner, func() error { return Service("ARS").Check(path) })
+	setup := strings.Join(hostSetup, "") + fmt.Sprintf(hostMoves, home, coverSource, owner, path.Name, path.Value, path.Folder, os.Geteuid(), how, most)
+	if got, want := hostVerdict(t, setup, path.Value, os.Geteuid()), "every check refused"; got != want {
 		t.Errorf("the host check: %s", got)
 	}
 }
@@ -114,8 +199,16 @@ func rename(t *testing.T, home string) {
 	}
 }
 
+// swap exchanges the names of home and of the folder "open" beside it.
+func swap(t *testing.T, home string) {
+	t.Helper()
+	if err := unix.Renameat2(unix.AT_FDCWD, home, unix.AT_FDCWD, filepath.Dir(home)+"/open", unix.RENAME_EXCHANGE); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // coverSource is the source of the file systems that cover mounts. The test's
-// table of mounts calls them FUSE file systems of the other user.
+// table of mounts calls them FUSE file systems of the test's owner.
 const coverSource = "theirs"
 
 // cover mounts a file system that shows only folders of root over home, or
@@ -133,9 +226,10 @@ func cover(t *testing.T, home string) {
 	}
 }
 
-// tryMoves runs check with move at each choice of up to three moments: before
-// it, or after one of its looks. hostMoves is the same for the host check.
-func tryMoves(t *testing.T, move func(), check func() error) {
+// tryMoves runs check with move at each choice of up to most moments: before
+// it, or after one of its looks. owner is the user who runs what covers
+// something. hostMoves is the same for the host check.
+func tryMoves(t *testing.T, move func(), most, owner int, check func() error) {
 	t.Helper()
 	moment, moments := 0, []int(nil)
 	look := func() {
@@ -160,7 +254,7 @@ func tryMoves(t *testing.T, move func(), check func() error) {
 	readTableFile = func() ([]byte, error) {
 		defer look()
 		content, err := realTable()
-		return []byte(strings.ReplaceAll(string(content), " - tmpfs "+coverSource+" rw", fmt.Sprintf(" - fuse.x %s rw,user_id=%d", coverSource, nobody))), err
+		return []byte(strings.ReplaceAll(string(content), " - tmpfs "+coverSource+" rw", fmt.Sprintf(" - fuse.x %s rw,user_id=%d", coverSource, owner))), err
 	}
 	var try func(first int)
 	try = func(first int) {
@@ -180,7 +274,7 @@ func tryMoves(t *testing.T, move func(), check func() error) {
 		if done%2 == 1 {
 			move()
 		}
-		if len(moments) == 3 {
+		if len(moments) == most {
 			return
 		}
 		for next := first; next < looks; next++ {
@@ -193,10 +287,11 @@ func tryMoves(t *testing.T, move func(), check func() error) {
 }
 
 // hostMoves is tryMoves in Python, for hostVerdict's setup. It wants home,
-// coverSource, the user, the path, the service's user and the name of the move.
+// coverSource, the owner, the path's name and value and whether it is a
+// folder, the service's user, the name of the move, and how many at most.
 const hostMoves = `
 import ctypes, os
-home, theirs, user, value, uid = %q, %q, %d, %q, %d
+home, theirs, user, name, value, folder, uid = %q, %q, %d, %q, %q, "%t" == "true", %d
 libc = ctypes.CDLL(None, use_errno=True)
 real_open, real_lstat, real_file = os.open, os.lstat, check.get("open", open)
 
@@ -214,7 +309,12 @@ def cover():
         raise OSError(ctypes.get_errno(), "mount")
     os.makedirs(home + "/u/kept", 0o755)
 
-move, moment, moments = %s, 0, []
+def swap():
+    os.rename(home, home + ".other")
+    os.rename(os.path.dirname(home) + "/open", home)
+    os.rename(home + ".other", os.path.dirname(home) + "/open")
+
+move, most, moment, moments = %s, %d, 0, []
 def look():
     global moment
     if moment in moments:
@@ -242,7 +342,7 @@ def then_look(real):
 
 os.open, os.lstat = then_look(real_open), then_look(real_lstat)
 check["open"] = lambda name, *given, **named: Table() if name == check["MOUNT_TABLE"] else real_file(name, *given, **named)
-trusted = check["TrustedPath"]("storage.root_dir", value, True, check["owners_for"]("ars", uid, uid), uid)
+trusted = check["TrustedPath"](name, value, folder, check["owners_for"]("ars", uid, uid), uid)
 checks, accepted = 0, []
 def attempt(first):
     global moment, checks
@@ -256,7 +356,7 @@ def attempt(first):
     looks, checks = moment, checks + 1
     if sum(at < looks for at in moments) %% 2:
         move()
-    if len(moments) == 3:
+    if len(moments) == most:
         return
     for at in range(first, looks):
         moments.append(at)
