@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 // TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService: AGS and EGS do
@@ -95,9 +97,7 @@ func TestSigningKeyRotationWritesOnlyKeysThatTheStoreTried(t *testing.T) {
 					t.Fatal(err)
 				}
 				script := fmt.Sprintf("#!/bin/sh\ncp '%s' '%s'\n", after, settings)
-				if err := os.WriteFile(filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				testutil.WriteExecutable(t, filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755)
 				for _, command := range []string{"check", "apply"} {
 					if err := os.WriteFile(settings, []byte(before), 0o644); err != nil {
 						t.Fatal(err)
@@ -126,9 +126,7 @@ func TestSigningKeyRotationTriesTheKeysInVault(t *testing.T) {
 		h.markWith("user-"+role, v.accounts[role])
 	}
 	script := fmt.Sprintf("#!/usr/bin/env bash\ncd '%s' && exec %s\"$@\"\n", v.folder, line)
-	if err := os.WriteFile(filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755)
 	h.requireReady()
 	v.systemctl(t, "stop")
 	v.systemctl(t, "start")
