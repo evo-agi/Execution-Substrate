@@ -1876,7 +1876,9 @@ cap over persistent charged counters across all purposes admitted to the
 envelope publisher, including prior reservations and orphan sites. Each new
 envelope grant consumes one durable aggregate reservation under the shared
 writer plus the existing actual-key budget. Count an object once by its
-qualified name. Completed or unconfirmed cleanup does not refund a charge.
+qualified name. A file or name left over by a stopped attempt counts against
+this limit until somebody removes it. Completed or unconfirmed cleanup does not
+refund a charge.
 For operational allocation the held-directory scan qualifies every existing leaf by canonical name, regular-file mode, ownership, device, link count and bounded size before creating a new name. Unknown accounting, unexpected names or exceeded bounds refuse new work.
 No expiry, refund, reuse, automatic GC or routine human approval.
 

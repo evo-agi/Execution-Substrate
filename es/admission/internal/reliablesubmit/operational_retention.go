@@ -357,7 +357,7 @@ const operationalExpiryDomain = "ESOHEXP1"
 // checked again, so without X a writer of the database file who holds no key
 // could make a row answer as expired with any class (red-team C, RT112-1).
 func operationalExpiryAuthenticator(keys PrivateReplayKeys, r durableClaimRecord) ([32]byte, error) {
-	resolved, inapplicable, err := sqliteWitnessMasks(r.plan.Witness())
+	resolved, inapplicable, err := witnessMasks(r.plan.Witness())
 	if err != nil || !keys.valid || r.progressRowID <= 0 || r.revision < 2 {
 		return [32]byte{}, errInvalidDurableRecord
 	}

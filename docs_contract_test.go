@@ -3142,6 +3142,99 @@ func TestReliableSubmitPureModelDocsAndSourceContract(t *testing.T) {
 	)
 }
 
+// claimStoreInterfaceMethods returns the methods declared by the private
+// claimStore interface in store.go.
+func claimStoreInterfaceMethods(t *testing.T) []string {
+	t.Helper()
+	const storePath = "es/admission/internal/reliablesubmit/store.go"
+	file, err := parser.ParseFile(token.NewFileSet(), storePath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", storePath, err)
+	}
+	var methods []string
+	found := false
+	for _, declaration := range file.Decls {
+		generic, ok := declaration.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range generic.Specs {
+			typeSpec, ok := spec.(*ast.TypeSpec)
+			if !ok || typeSpec.Name.Name != "claimStore" {
+				continue
+			}
+			interfaceType, ok := typeSpec.Type.(*ast.InterfaceType)
+			if !ok {
+				t.Fatalf("claimStore must be an interface")
+			}
+			for _, field := range interfaceType.Methods.List {
+				if len(field.Names) != 1 {
+					t.Fatalf("claimStore method field must name one method")
+				}
+				methods = append(methods, field.Names[0].Name)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("claimStore interface not found in %s", storePath)
+	}
+	slices.Sort(methods)
+	return methods
+}
+
+// claimStoreDocumentMethods reads the method names from the single claimStore
+// operation list in implementation.md.
+func claimStoreDocumentMethods(t *testing.T, implementation string) []string {
+	t.Helper()
+	const marker = "The `claimStore` port has these operations"
+	if count := strings.Count(implementation, marker); count != 1 {
+		t.Fatalf("implementation.md must hold the claimStore operation list once, found %d", count)
+	}
+	afterMarker := strings.SplitN(implementation, marker, 2)[1]
+	var methods []string
+	for _, raw := range strings.Split(afterMarker, "\n") {
+		line := strings.TrimSpace(raw)
+		if !strings.HasPrefix(line, "- `") {
+			if len(methods) > 0 {
+				break
+			}
+			continue
+		}
+		rest := strings.TrimPrefix(line, "- `")
+		name, _, ok := strings.Cut(rest, "`")
+		if !ok || name == "" {
+			t.Fatalf("claimStore list line must begin with a method name: %q", raw)
+		}
+		methods = append(methods, name)
+	}
+	slices.Sort(methods)
+	return methods
+}
+
+func TestClaimStorePortOperationsAreListedOnce(t *testing.T) {
+	const implementationPath = ".docs/execution_lifecycle/implementation.md"
+	implementation := mustRead(t, implementationPath)
+	listed := claimStoreDocumentMethods(t, implementation)
+	methods := claimStoreInterfaceMethods(t)
+	if !slices.Equal(listed, methods) {
+		t.Fatalf("claimStore operation list differs from the interface methods\nlisted:    %v\ninterface: %v", listed, methods)
+	}
+
+	implementationPurpose := compactDocSection(t, implementation, "## 1. Purpose and status", "## Isolated candidate implementation path")
+	assertContainsAll(t, "implementation purpose points to the claimStore operation list", implementationPurpose,
+		"Its claim-store port operations are listed under `Current keyed-recovery absence` in section 7",
+	)
+	submitDoc := compactText(mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md"))
+	assertContainsAll(t, "submit target points to the claimStore operation list", submitDoc,
+		"The port's operations are listed in `.docs/execution_lifecycle/implementation.md` under `Current keyed-recovery absence`",
+	)
+	standingRules := compactText(mustRead(t, ".docs/standing_rules/execution_admission_and_custody.md"))
+	assertContainsAll(t, "standing rules point to the claimStore operation list", standingRules,
+		"That port's operations are listed in `.docs/execution_lifecycle/implementation.md` under `Current keyed-recovery absence`",
+	)
+}
+
 func TestReliableSubmitPublicOptInAndVersioningDocsContract(t *testing.T) {
 	targetRaw := mustRead(t, ".docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md")
 	statusPurpose := compactDocSection(t, targetRaw, "## 1. Status And Purpose", "## 2. Current Implementation Reality")
@@ -14964,6 +15057,16 @@ func operationalStageRule() []struct{ doc, name, sentence, from, to string } {
 			"never uses it", "empties it now and then"},
 		{claimStorePersistenceDoc, "OpenedWithItsLog", "A database that already has a write-ahead log is moved out of it when the store opens it, and is not opened while another connection keeps the log.",
 			"is not opened while another connection keeps the log", "keeps the log while another connection uses it"},
+		{claimStorePersistenceDoc, "WriteRefusedIdleReadAnswered",
+			"Each later write on a connection is refused when another program has turned the log on meanwhile. " +
+				"A connection that is already idle in the pool still answers its first read: the check reads the journal " +
+				"mode that connection has used so far, and only the read itself finds the log.",
+			"still answers its first read", "also refuses its first read"},
+		{claimStorePersistenceDoc, "IdleConnectionClosed",
+			"`database/sql` looks for idle connections at most once a second, so the pool closes a connection between " +
+				"about one and two seconds after its last use, and an idle connection does not keep a log in use after " +
+				"the program that turned it on ends.",
+			"between about one and two seconds", "after eight seconds"},
 		{claimStorePersistenceDoc, "LeftoverJournalKept", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",
 			"empties", "ignores"},
 		{claimStorePersistenceDoc, "LeftoverJournalEmptiedTooEarly", "So each write transaction empties a journal that is still there, after it has the writer lock and before its first write.",

@@ -735,6 +735,62 @@ func witnessEqual(left EffectivePlanWitness, right EffectivePlanWitness) bool {
 	return true
 }
 
+func witnessMasks(witness EffectivePlanWitness) (int64, int64, error) {
+	if !witness.Valid() {
+		return 0, 0, errInvalidDurableRecord
+	}
+	var resolved int64
+	var inapplicable int64
+	for _, category := range allEffectivePlanCategories {
+		resolution, err := witness.Resolution(category)
+		if err != nil {
+			return 0, 0, err
+		}
+		bit := int64(1 << (int(category) - 1))
+		switch resolution {
+		case EffectivePlanResolved:
+			resolved |= bit
+		case EffectivePlanExplicitlyInapplicable:
+			inapplicable |= bit
+		default:
+			return 0, 0, errInvalidDurableRecord
+		}
+	}
+	return resolved, inapplicable, nil
+}
+
+func witnessFromMasks(resolved int64, inapplicable int64) (EffectivePlanWitness, error) {
+	if resolved < 0 || inapplicable < 0 ||
+		(resolved&inapplicable) != 0 ||
+		(resolved|inapplicable) != 16383 ||
+		(inapplicable&7935) != 0 {
+		return EffectivePlanWitness{}, errInvalidDurableRecord
+	}
+	entries := make([]EffectivePlanCategoryCompleteness, 0, len(allEffectivePlanCategories))
+	for _, category := range allEffectivePlanCategories {
+		bit := int64(1 << (int(category) - 1))
+		switch {
+		case resolved&bit != 0:
+			entry, err := ResolvedCategory(category)
+			if err != nil {
+				return EffectivePlanWitness{}, err
+			}
+			entries = append(entries, entry)
+		case inapplicable&bit != 0 && category == EffectivePlanCategoryOutputIdentity:
+			entries = append(entries, OutputIdentityExplicitlyInapplicableForPermittedExecutionKind())
+		case inapplicable&bit != 0:
+			entry, err := ExplicitlyInapplicableCategory(category)
+			if err != nil {
+				return EffectivePlanWitness{}, err
+			}
+			entries = append(entries, entry)
+		default:
+			return EffectivePlanWitness{}, errInvalidDurableRecord
+		}
+	}
+	return NewEffectivePlanWitness(entries...)
+}
+
 func opaqueRefBytes(ref opaqueRef) []byte {
 	return ref.clone().value
 }

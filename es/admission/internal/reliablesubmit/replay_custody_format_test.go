@@ -412,7 +412,7 @@ func TestReplayCustodyBinaryCustodyEncoders(t *testing.T) {
 	replayRequireOK(t, err)
 	parts, err := parseReplayObject(assessment, 4, &replayDecodeBudget{}, 1, 1)
 	replayRequireOK(t, err)
-	resolved, inapplicable, err := sqliteWitnessMasks(record.plan.Witness())
+	resolved, inapplicable, err := witnessMasks(record.plan.Witness())
 	replayRequireOK(t, err)
 	binding := parts[0].value
 	if len(binding) != 2+len(record.plan.binding.ref.value) || int(binary.BigEndian.Uint16(binding[:2])) != len(record.plan.binding.ref.value) || !bytes.Equal(binding[2:], record.plan.binding.ref.value) || int64(binary.BigEndian.Uint16(parts[1].value)) != resolved || int64(binary.BigEndian.Uint16(parts[2].value)) != inapplicable || !bytes.Equal(parts[3].value, material) {
