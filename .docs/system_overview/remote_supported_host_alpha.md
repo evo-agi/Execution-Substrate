@@ -5878,7 +5878,7 @@ has loaded the drop-in, the AGS, ARS and EGS helpers look again for the
 service's program and config in the unit's `ExecStart=`. When that starts
 another program, does not name the config, or has a `+` or `!` before the
 program, the helper does not restart the service. The ES preparation looks for
-ES's program and config there once, before it changes anything.
+the same in ES's unit once, before it changes anything.
 
 An apply of the ES preparation removes the summary of an earlier run when it
 starts, so that none is left behind when it stops later. The summary stays when

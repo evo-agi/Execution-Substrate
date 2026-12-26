@@ -221,6 +221,7 @@ var hardeningToolFunctions = map[string][]string{
 // systemctl answers from the unit files that it has loaded, and the service's
 // process keeps what it got at the restart. HARDENING_TEST_UNIT_CHANGE is a sed
 // program for what systemd shows of the service, or of HARDENING_TEST_UNIT.
+// A question that matches the pattern HARDENING_TEST_UNIT_UNREADABLE fails.
 const hardeningToolStandIns = `
 hardening_test_step() {
   local caller="${1#remote_alpha_*_hardening_}"
@@ -410,7 +411,7 @@ systemctl() {
   fi
   if [[ "$1 ${2:-}" == "show ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" ]]; then
     command systemctl "$@" | hardening_test_asked "$@" | sed -e "${HARDENING_TEST_UNIT_CHANGE:-}"
-    [[ -z "${HARDENING_TEST_UNIT_UNREADABLE:-}" ]]
+    [[ "$*" != ${HARDENING_TEST_UNIT_UNREADABLE:-} ]]
     return
   fi
   if [[ "$1" == "show" && "$*" != *" --value"* ]]; then
@@ -1280,7 +1281,7 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 			{"the service has another user", "s/^User=.*/User=other/", "", "other:" + own, "other:" + own, "systemd gives %[1]s.service the account other:%[1]s instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
 			{"the service has another group", "s/^Group=.*/Group=other/", "", own + ":other", own + ":other", "systemd gives %[1]s.service the account %[1]s:other instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
 			{"the service runs as root", "s/^User=.*/User=/; s/^Group=.*/Group=/", "", "root:root", "root(default):root(default)", "systemd gives %[1]s.service the account root(default):root(default) instead of %[1]s:%[1]s; find the file that says so with: systemctl cat %[1]s.service\n"},
-			{"the service cannot be read", "", "yes", ":", ":", "cannot read from systemd which account %s.service has\n"},
+			{"the service cannot be read", "", "*", ":", ":", "cannot read from systemd which account %s.service has\n"},
 			{"the service's account is not shown", "/^User=/d; /^Group=/d", "", "root:root", ":", "cannot read from systemd which account %s.service has\n"},
 		} {
 			if account.next == own+":"+own {
@@ -1525,10 +1526,7 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 			}
 		}
 
-		for name, unreadable := range map[string]string{
-			"systemctl fails after its answer":         "HARDENING_TEST_UNIT_UNREADABLE=yes",
-			"systemd does not show the signs it knows": "HARDENING_TEST_UNIT_CHANGE=/^ExecStartEx=/d",
-		} {
+		for name, unreadable := range hardeningUnreadableUnits {
 			t.Run(service+"/from the start/"+name, func(t *testing.T) {
 				t.Parallel()
 				host := newHardeningToolHost(t, service)
@@ -2237,7 +2235,7 @@ func TestRemoteAlphaESConfigTLSPrepStopsWhenItCannotReadTheService(t *testing.T)
 	t.Parallel()
 	for _, mode := range []string{"", " --check-only"} {
 		for name, env := range map[string]string{
-			"systemctl fails":        "HARDENING_TEST_UNIT_UNREADABLE=yes",
+			"systemctl fails":        "HARDENING_TEST_UNIT_UNREADABLE=*-p ActiveState*",
 			"systemctl has no state": "HARDENING_TEST_UNIT_CHANGE=/^ActiveState=/d",
 		} {
 			t.Run(name+mode, func(t *testing.T) {
@@ -2348,20 +2346,32 @@ func TestRemoteAlphaESConfigTLSPrepSaysNothingOfPortsItDoesNotAsk(t *testing.T) 
 // ES has to run the program whose config the tool rewrites, with that config.
 func TestRemoteAlphaESConfigTLSPrepLooksForTheProgramOfES(t *testing.T) {
 	t.Parallel()
-	for _, fault := range hardeningUnitFaults {
-		if !strings.Contains(fault.next, " expected ") {
-			continue
-		}
-		t.Run(fault.name, func(t *testing.T) {
+	stops := func(name, env, want string) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			host := newHardeningToolHost(t, "es")
-			output, err := host.run(t, "HARDENING_TEST_UNIT_CHANGE="+fault.change)
+			output, err := host.run(t, env)
 			// Before the first change.
 			checked := slices.Index(hardeningToolSteps["es"], "verify_runtime_paths: read health-env.json operator_key")
 			host.requireStopped(t, output, err, hardeningToolSteps["es"][:checked+1])
-			assertContainsAll(t, "output", output, strings.ReplaceAll(fault.stops, "%[1]s", "es"))
+			assertContainsAll(t, "output", output, strings.ReplaceAll(want, "%[1]s", "es"))
 		})
 	}
+	for _, fault := range hardeningUnitFaults {
+		if strings.Contains(fault.stops, "ExecStart") {
+			stops(fault.name, "HARDENING_TEST_UNIT_CHANGE="+fault.change, fault.stops)
+		}
+	}
+	for name, unreadable := range hardeningUnreadableUnits {
+		stops(name, unreadable, "failed to read ExecStart for es.service\n")
+	}
+}
+
+// hardeningUnreadableUnits are answers of systemctl that do not say how a
+// service starts.
+var hardeningUnreadableUnits = map[string]string{
+	"systemctl fails after its answer":         "HARDENING_TEST_UNIT_UNREADABLE=*",
+	"systemd does not show the signs it knows": "HARDENING_TEST_UNIT_CHANGE=/^ExecStartEx=/d",
 }
 
 // runWithUnreadable runs the ES preparation, which cannot read any setting of
@@ -2510,7 +2520,7 @@ func TestRemoteAlphaHardeningListenerIsTheMainProcess(t *testing.T) {
 			{"the sockets cannot be read", hardeningFailedRead("cat", "/proc/net/tcp"), ""},
 			{"the sockets that listen cannot be read", hardeningFailedRead("sed", "/ 0A /p"), ""},
 			{"the IPv6 sockets cannot be read", hardeningFailedRead("cat", "/proc/net/tcp6"), ""},
-			{"the main process cannot be read", "HARDENING_TEST_UNIT_UNREADABLE=yes", ""},
+			{"the main process cannot be read", "HARDENING_TEST_UNIT_UNREADABLE=*", ""},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				t.Parallel()

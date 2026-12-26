@@ -826,10 +826,11 @@ remote_alpha_es_config_tls_prep_verify_runtime_paths() {
 }
 
 remote_alpha_es_config_tls_prep_assert_unit_execstart() {
-  local exec_start="" words=""
+  local LC_ALL=C exec_start="" words="" signs='flags=[^;]*(privileged|no-setuid)'
 
-  exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart 2>/dev/null || true)"
-  if [[ -z "${exec_start}" ]]; then
+  # Only ExecStartEx shows "+" and "!".
+  if ! exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart -p ExecStartEx 2>/dev/null)" ||
+    [[ "${exec_start}" != *"ExecStartEx="* ]]; then
     echo "failed to read ExecStart for ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     return 1
   fi
@@ -842,6 +843,11 @@ remote_alpha_es_config_tls_prep_assert_unit_execstart() {
   words=" ${exec_start//[=[:space:]]/ } "
   if [[ "${words}" != *" ${REMOTE_ALPHA_CONFIG_PATH} "* ]]; then
     echo "es.service ExecStart does not contain expected config path ${REMOTE_ALPHA_CONFIG_PATH}" >&2
+    return 1
+  fi
+  # Not with grep: when that is killed, it looks as if there were no sign.
+  if [[ "${exec_start}" =~ ${signs} ]]; then
+    echo "es.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit" >&2
     return 1
   fi
 }
