@@ -124,7 +124,7 @@ func TestHandoffValidationRefusesAChangeMadeWhileItRuns(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			custody, root := walkFixture(t)
-			before := openCustodyTestDescriptorCount(t)
+			before := openCustodyTestDescriptorCount(t, custody)
 			ctx := &steppedContext{Context: t.Context(), step: func(call int) error {
 				if call == test.call {
 					test.change(t, root)
@@ -134,7 +134,7 @@ func TestHandoffValidationRefusesAChangeMadeWhileItRuns(t *testing.T) {
 			if err := custody.revalidateBeforeHandoff(ctx); err == nil || err.Error() != test.want {
 				t.Fatalf("got %v, want %q", err, test.want)
 			}
-			if after := openCustodyTestDescriptorCount(t); after != before {
+			if after := openCustodyTestDescriptorCount(t, custody); after != before {
 				t.Fatalf("a refused validation left descriptors open: %d before, %d after", before, after)
 			}
 		})
@@ -168,6 +168,37 @@ func TestHandoffValidationRefusesAStagingRootReplacedWhileItRuns(t *testing.T) {
 	}
 	if ctx.calls != 7 {
 		t.Fatalf("the validation stopped at step %d, want it to finish every directory first", ctx.calls)
+	}
+}
+
+// Each directory is synced before its last check, and the staging root before
+// the last look at the run root's name in it, so a change made while the disk
+// works is refused too.
+func TestHandoffValidationRefusesAChangeMadeWhileItSyncs(t *testing.T) {
+	for change, synced := range []string{"inner or other", "other or inner", "outer", "the run root", "the staging root"} {
+		t.Run(synced, func(t *testing.T) {
+			custody, root := walkFixture(t)
+			want := "staging directory changed during handoff validation"
+			if synced == "the staging root" {
+				want = "visible staging root no longer names the held root"
+			}
+			calls := 0
+			custody.syncDirectory = func(fd int) error {
+				if calls++; calls != change+1 {
+					return nil
+				}
+				if synced == "the staging root" {
+					return errors.Join(os.Rename(root, root+"-moved"), os.Mkdir(root, 0o755))
+				}
+				return unix.Mkdirat(fd, "new", 0o755)
+			}
+			if err := custody.revalidateBeforeHandoff(t.Context()); err == nil || err.Error() != want {
+				t.Fatalf("got %v, want %q", err, want)
+			}
+			if calls != change+1 {
+				t.Fatalf("the validation stopped at sync %d, want %d", calls, change+1)
+			}
+		})
 	}
 }
 
@@ -227,7 +258,7 @@ func TestHandoffValidationStopsAtTheNextDirectoryOnceItsContextEnds(t *testing.T
 	}
 	custody, _ := walkFixture(t)
 	for end := 1; end <= 7; end++ {
-		before := openCustodyTestDescriptorCount(t)
+		before := openCustodyTestDescriptorCount(t, custody)
 		ctx := &steppedContext{Context: t.Context(), step: func(call int) error {
 			if call == end {
 				return context.Canceled
@@ -240,7 +271,7 @@ func TestHandoffValidationStopsAtTheNextDirectoryOnceItsContextEnds(t *testing.T
 		if ctx.calls != end {
 			t.Fatalf("ended at step %d, stopped at step %d", end, ctx.calls)
 		}
-		if after := openCustodyTestDescriptorCount(t); after != before {
+		if after := openCustodyTestDescriptorCount(t, custody); after != before {
 			t.Fatalf("ended at step %d: %d descriptors before, %d after", end, before, after)
 		}
 	}
@@ -264,9 +295,9 @@ func TestHandoffValidationHoldsOneDescriptorForEachDirectoryOnItsPath(t *testing
 			t.Fatal(err)
 		}
 	}
-	before, most := openCustodyTestDescriptorCount(t), 0
+	before, most := openCustodyTestDescriptorCount(t, custody), 0
 	ctx := &steppedContext{Context: t.Context(), step: func(int) error {
-		most = max(most, openCustodyTestDescriptorCount(t)-before)
+		most = max(most, openCustodyTestDescriptorCount(t, custody)-before)
 		return nil
 	}}
 	if err := custody.revalidateBeforeHandoff(ctx); err != nil {
@@ -275,7 +306,7 @@ func TestHandoffValidationHoldsOneDescriptorForEachDirectoryOnItsPath(t *testing
 	if most != 67 {
 		t.Fatalf("the validation held %d descriptors at once, want 67", most)
 	}
-	if after := openCustodyTestDescriptorCount(t); after != before {
+	if after := openCustodyTestDescriptorCount(t, custody); after != before {
 		t.Fatalf("%d descriptors before, %d after", before, after)
 	}
 }

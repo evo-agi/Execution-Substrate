@@ -150,6 +150,7 @@ remote_alpha_deploy_es_binaries_stage_make_local_payload_tree() {
 }
 
 func TestRemoteAlphaDeployESBinariesCleanupRecord(t *testing.T) {
+	t.Parallel()
 	scenarios := []cleanupRecordScenario{
 		{
 			name:       "success",
@@ -200,6 +201,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecord(t *testing.T) {
 // gone, remote_cleanup_completed is true and transient_staging_removed is
 // false, as it was.
 func TestRemoteAlphaDeployESBinariesCleanupRecordKeepsArtifactForUnfetchedSummary(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -258,6 +260,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordKeepsArtifactForUnfetchedSummar
 // and the folders that may be left, in both sudo modes, on the way out and
 // in the visible interactive cleanup.
 func TestRemoteAlphaDeployESBinariesCleanupRecordWhenCleanupBatchFails(t *testing.T) {
+	t.Parallel()
 	const sshFailure = "simulated ssh failure: connection closed"
 	for _, tc := range []struct {
 		name             string
@@ -359,6 +362,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordWhenCleanupBatchFails(t *testin
 // owner's 0700, and the stand-in sudo opens it to 0700 around its command
 // and closes it again.
 func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentClosed(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -443,6 +447,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentClosed(t *testing.
 // When the parent of the staging folder does not exist, the staging
 // folder is gone and the cleanup is complete.
 func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentMissing(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -506,6 +511,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStagingParentMissing(t *testing
 // its own message and status 1) is "cannot tell", not "gone", and is not
 // reported as a folder left behind.
 func TestRemoteAlphaDeployESBinariesCleanupRecordSudoRefusedInCleanup(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name               string
 		refuseAll          bool
@@ -585,6 +591,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordSudoRefusedInCleanup(t *testing
 // folder on the host and prints no cleanup line; the fields keep their
 // start-commit values.
 func TestRemoteAlphaDeployESBinariesCleanupRecordKeepsStagingOnFailure(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -649,6 +656,7 @@ remote_alpha_deploy_es_binaries_stage_note_cleanup_could_not_run
 // When the local payload fails before any folder is copied to the host,
 // there is nothing to remove there, and the cleanup is complete.
 func TestRemoteAlphaDeployESBinariesCleanupRecordWithNothingCopied(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"noninteractive", "interactive"} {
 		mode := mode
 		t.Run(mode, func(t *testing.T) {
@@ -702,6 +710,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id %s
 // host: both cleanup fields are true, no cleanup batch runs and stderr has no
 // cleanup line.
 func TestRemoteAlphaDeployESBinariesCleanupRecordStopsBeforeAnyHostFolder(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		env        []string
@@ -769,6 +778,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordStopsBeforeAnyHostFolder(t *tes
 // the host: the cleanup keeps root's staging folder, says so once, removes
 // the upload folder, and records both fields false.
 func TestRemoteAlphaDeployESBinariesCleanupRecordApplyConnectionBreakKeepsStaging(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		applyExit      string
@@ -834,6 +844,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordApplyConnectionBreakKeepsStagin
 // says so, both fields are false, and apply can still end and write its
 // summary.
 func TestRemoteAlphaDeployESBinariesCleanupRecordScriptStoppedDuringApply(t *testing.T) {
+	t.Parallel()
 	for _, stop := range []struct {
 		name   string
 		signal syscall.Signal
@@ -1001,6 +1012,7 @@ func prepareCleanupRecordClosedStagingParent(t *testing.T, h *fakeRemoteESBinary
 // the clean-up uses the answer the interactive batch leaves: gone, left, or
 // none when the batch was cut off; with no batch answer nothing is said.
 func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerWithClosedParent(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		operation      string
@@ -1143,6 +1155,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerWithClosedPare
 // when the walk cannot tell, and only the exact answers "gone" and "left"
 // count; absent, empty and cut-off answers differ.
 func TestRemoteAlphaDeployESBinariesCleanupRecordInteractiveAnswerAndWalk(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name          string
 		parentClosed  bool
@@ -1357,6 +1370,7 @@ remote_alpha_deploy_es_binaries_stage_remove_remote_user_owned_roots() {
 // the staging folder. An artifact folder that was made again under the same
 // name while root's helper ran gets nothing.
 func TestRemoteAlphaDeployESBinariesCleanupRecordBatchAnswersOnlyInTheFileItOpened(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, operation string
 		rmFailsAfter    string // the run's removal of the staging folder that fails first; empty: none
@@ -1405,6 +1419,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordBatchAnswersOnlyInTheFileItOpen
 // A batch that cannot open the file of its answer stops before it stages: it
 // could not take the previous answer back.
 func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		operation, when, wantHelper string
 		wantStaged                  bool
@@ -1453,6 +1468,7 @@ func TestRemoteAlphaDeployESBinariesCleanupRecordBatchStopsWithoutItsAnswerFile(
 // the staging folder. The batch looks at that folder after the copying has
 // ended, so its answer "gone" stays true.
 func TestRemoteAlphaDeployESBinariesCleanupRecordStoppedBatchLooksAfterTheCopies(t *testing.T) {
+	t.Parallel()
 	const lastCopied = "/payload/build-provenance.json"
 	const look = "remote-alpha-stage-staging-check"
 	for _, tc := range []struct {
@@ -1539,6 +1555,7 @@ ${script}" "$@"
 // uses nothing in them: it writes there into no file, root copies nothing from
 // there, and root's helper does not start.
 func TestRemoteAlphaDeployESBinariesBatchUsesOnlyTheFoldersOfItsRun(t *testing.T) {
+	t.Parallel()
 	const applyOnly = "FAKE_REMOTE_FAIL_ONLY_AFTER_CHECK=1"
 	const someCopied = "/payload/es-runtime-support"
 	const lastCopied = "/payload/build-provenance.json"
