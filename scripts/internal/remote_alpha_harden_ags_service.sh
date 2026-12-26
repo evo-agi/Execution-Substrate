@@ -4,6 +4,8 @@ if [[ -z "${REPO_ROOT:-}" ]]; then
 fi
 
 remote_alpha_ags_hardening_summary_schema_version="execution-substrate.remote-alpha.ags-service-hardening-summary.v1"
+# Where the folders /etc and /run of the host are; a test has its own.
+remote_alpha_ags_hardening_host_root=""
 
 # Copy of remote_alpha_prepare_output_dir from scripts/internal/remote_alpha_output_dir.sh,
 # which explains it; TestRemoteAlphaOutputDirCopiesMatch keeps the two identical.
@@ -322,7 +324,7 @@ for part in sys.argv[2].split("."):
         value = None
         break
 if value is None:
-    sys.exit(1)
+    sys.exit(f"remote alpha AGS hardening: {sys.argv[1]} has no {sys.argv[2]}")
 if isinstance(value, bool):
     print("true" if value else "false")
 elif isinstance(value, (dict, list)):
@@ -330,22 +332,6 @@ elif isinstance(value, (dict, list)):
 else:
     print(value)
 PY
-}
-
-remote_alpha_ags_hardening_systemctl_state() {
-  local mode=$1
-  local service_name=$2
-  local unit_name="${service_name}"
-
-  if [[ "${unit_name}" != *.service ]]; then
-    unit_name="${unit_name}.service"
-  fi
-
-  if command -v systemctl >/dev/null 2>&1 && systemctl "${mode}" --quiet "${unit_name}" >/dev/null 2>&1; then
-    printf 'true'
-  else
-    printf 'false'
-  fi
 }
 
 remote_alpha_ags_hardening_passwordless_sudo_for_ds() {
@@ -552,13 +538,13 @@ remote_alpha_ags_hardening_verify_runtime_paths() {
     "artifact_registry.client_cert_file" \
     "artifact_registry.client_key_file" \
     "artifact_registry.root_ca_file"; do
-    value="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
 
   for field in "ca_cert" "operator_cert" "operator_key"; do
-    value="$(remote_alpha_ags_hardening_json_field "${health_env_meta_path}" "${field}" 2>/dev/null || true)"
+    value="$(remote_alpha_ags_hardening_json_field "${health_env_meta_path}" "${field}")" || return 1
     [[ -n "${value}" ]] || continue
     paths+=("${field}:${value}")
   done
@@ -574,19 +560,28 @@ remote_alpha_ags_hardening_verify_runtime_paths() {
 }
 
 remote_alpha_ags_hardening_assert_unit_execstart() {
-  local exec_start=""
+  local LC_ALL=C exec_start="" words="" signs='flags=[^;]*(privileged|no-setuid)'
 
-  exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart 2>/dev/null || true)"
-  if [[ -z "${exec_start}" ]]; then
+  # Only ExecStartEx shows "+" and "!".
+  if ! exec_start="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p ExecStart -p ExecStartEx 2>/dev/null)" ||
+    [[ "${exec_start}" != *"ExecStartEx="* ]]; then
     echo "failed to read ExecStart for ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
     return 1
   fi
-  if [[ "${exec_start}" != *"${REMOTE_ALPHA_BINARY_PATH}"* ]]; then
-    echo "ags.service ExecStart does not contain expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
+  # systemd starts the program in path=, whatever name the arguments give it.
+  if [[ "${exec_start}" != *"{ path=${REMOTE_ALPHA_BINARY_PATH} ; "* ]]; then
+    echo "ags.service ExecStart does not start expected binary path ${REMOTE_ALPHA_BINARY_PATH}" >&2
     return 1
   fi
-  if [[ "${exec_start}" != *"${REMOTE_ALPHA_CONFIG_PATH}"* ]]; then
+  # As words, so that ags.json.old is not taken for ags.json.
+  words=" ${exec_start//[=[:space:]]/ } "
+  if [[ "${words}" != *" ${REMOTE_ALPHA_CONFIG_PATH} "* ]]; then
     echo "ags.service ExecStart does not contain expected config path ${REMOTE_ALPHA_CONFIG_PATH}" >&2
+    return 1
+  fi
+  # Not with grep: when that is killed, it looks as if there were no sign.
+  if [[ "${exec_start}" =~ ${signs} ]]; then
+    echo "ags.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit" >&2
     return 1
   fi
 }
@@ -628,20 +623,20 @@ remote_alpha_ags_hardening_apply_permissions() {
   local runtime_meta_path=$1
   local config_path tls_cert_path tls_key_path tls_ca_path ars_cert_path ars_key_path ars_ca_path tls_dir
 
-  config_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "config_path")"
-  tls_cert_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.cert_file")"
-  tls_key_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.key_file")"
-  tls_ca_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")"
-  ars_cert_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "artifact_registry.client_cert_file")"
-  ars_key_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "artifact_registry.client_key_file")"
-  ars_ca_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "artifact_registry.root_ca_file")"
-  tls_dir="$(dirname "${tls_cert_path}")"
+  config_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "config_path")" || return 1
+  tls_cert_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.cert_file")" || return 1
+  tls_key_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.key_file")" || return 1
+  tls_ca_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")" || return 1
+  ars_cert_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "artifact_registry.client_cert_file")" || return 1
+  ars_key_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "artifact_registry.client_key_file")" || return 1
+  ars_ca_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "artifact_registry.root_ca_file")" || return 1
+  tls_dir="$(dirname "${tls_cert_path}")" || return 1
 
-  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${config_path}"
-  chmod 0640 "${config_path}"
+  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${config_path}" || return 1
+  chmod 0640 "${config_path}" || return 1
 
-  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${tls_dir}"
-  chmod 0710 "${tls_dir}"
+  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${tls_dir}" || return 1
+  chmod 0710 "${tls_dir}" || return 1
 
   local file_path=""
   for file_path in \
@@ -651,9 +646,17 @@ remote_alpha_ags_hardening_apply_permissions() {
     "${ars_cert_path}" \
     "${ars_key_path}" \
     "${ars_ca_path}"; do
-    chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${file_path}"
-    chmod 0640 "${file_path}"
+    chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${file_path}" || return 1
+    chmod 0640 "${file_path}" || return 1
   done
+}
+
+remote_alpha_ags_hardening_dropin_content() {
+  cat <<EOF
+[Service]
+User=${REMOTE_ALPHA_SERVICE_USER}
+Group=${REMOTE_ALPHA_SERVICE_GROUP}
+EOF
 }
 
 # See unit_file_problem below.
@@ -936,11 +939,9 @@ REMOTE_ALPHA_SECOND_UNIT_PY
 # only when it is whole and on disk. It holds no secret, and every account may
 # read it.
 remote_alpha_ags_hardening_write_dropin() {
-  local dropin_group="root"
-  local dropin="[Service]
-User=${REMOTE_ALPHA_SERVICE_USER}
-Group=${REMOTE_ALPHA_SERVICE_GROUP}"
+  local dropin_group="root" dropin=""
 
+  dropin="$(remote_alpha_ags_hardening_dropin_content)" || return 1
   install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
   remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
   chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
@@ -958,70 +959,267 @@ remote_alpha_ags_hardening_dropin_gives() {
   done
 }
 
-# The account of the service's main process, as user:group. The unit says only
-# which account systemd would use.
-remote_alpha_ags_hardening_process_account() {
-  local pid=""
-
-  pid="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p MainPID --value)" || return 1
-  stat -c '%U:%G' "/proc/${pid:-0}" 2>/dev/null
-}
-
-remote_alpha_ags_hardening_service_meta() {
-  local service_name=$1
-  local unit_name="${service_name}"
-  if [[ "${unit_name}" != *.service ]]; then
-    unit_name="${unit_name}.service"
-  fi
-
-  python3 -I - "${service_name}" \
-    "$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null || true)" \
-    "$(remote_alpha_ags_hardening_systemctl_state is-enabled "${unit_name}")" <<'PY'
+# The settings that the drop-in file has now. Only the file that write_dropin
+# wrote passes, whole and with nothing added. The AGS, ARS and EGS hardening
+# carry the same program; TestRemoteAlphaHardeningProgramCopiesMatch keeps the
+# three identical.
+remote_alpha_ags_hardening_dropin_meta() {
+  python3 -I - "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "$(remote_alpha_ags_hardening_dropin_content)" <<'PY'
 import json
+import pathlib
 import sys
 
-service_name = sys.argv[1]
-show_output = sys.argv[2]
-enabled = sys.argv[3].strip() == "true"
-
-values = {
-    "service": service_name,
-    "user": "",
-    "group": "",
-    "exec_start": "",
-    "fragment_path": "",
-    "active": False,
-    "enabled": enabled,
-    "sub_state": "",
-    "effective_user": "root(default)",
-    "effective_group": "root(default)",
+path, written = sys.argv[1:]
+try:
+    content = pathlib.Path(path).read_bytes()
+except OSError:
+    content = b""
+settings = dict(
+    line.split("=", 1)
+    for line in content.decode("utf-8", errors="replace").splitlines()
+    if "=" in line
+)
+print(json.dumps({
+    "path": path,
+    "user": settings.get("User", ""),
+    "group": settings.get("Group", ""),
+    "umask": settings.get("UMask", ""),
+    "status": "pass" if content == f"{written}\n".encode() else "fail",
+}, sort_keys=True))
+PY
 }
 
-for raw in show_output.splitlines():
-    if "=" not in raw:
-        continue
-    key, value = raw.split("=", 1)
-    key = key.strip()
-    value = value.strip()
-    if key == "User":
-        values["user"] = value
-    elif key == "Group":
-        values["group"] = value
-    elif key == "ExecStart":
-        values["exec_start"] = value
-    elif key == "FragmentPath":
-        values["fragment_path"] = value
-    elif key == "ActiveState":
-        values["active"] = value == "active"
-    elif key == "SubState":
-        values["sub_state"] = value
+# The sockets that a process holds, by the numbers that the kernel gives them.
+remote_alpha_ags_hardening_sockets() {
+  ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/^[^>]*-> socket:\[\([0-9]*\)\]$/\1/p' || true
+}
 
-if values["user"]:
-    values["effective_user"] = values["user"]
-if values["group"]:
-    values["effective_group"] = values["group"]
+# Prints the main process of a service and its sockets that listen where a probe
+# of the service connects. Fails when a socket of another process listens there.
+# While one socket listens on an address, no other program gets the connections,
+# so the answers of the probes are those of the service when this is the same
+# before the first probe and at the last look. The probes take nothing from
+# root's .curlrc or proxy variables (curl -q --noproxy), which could send them
+# elsewhere. Right after a restart the service may not listen yet, so this waits
+# for it.
+remote_alpha_ags_hardening_listener() {
+  local service=$1 url=$2 resolve=$3
+  local try="" pid="" listening=""
 
-print(json.dumps(values, sort_keys=True))
+  for try in {1..20}; do
+    [[ "${try}" == "1" ]] || sleep 0.25
+    pid="$(systemctl show "${service}.service" -p MainPID 2>/dev/null)" || continue
+    pid="$(sed -n 's/^MainPID=//p' <<<"${pid}")"
+    # A host without IPv6 has no second table.
+    listening="$({ cat /proc/net/tcp && { ! ls /proc/net/tcp6 >/dev/null || cat /proc/net/tcp6; }; } 2>/dev/null)" || continue
+    # 0A is the state of a socket that listens.
+    listening="$(sed -n '/ 0A /p' <<<"${listening}")" || continue
+    if python3 -I - "${url}" "${resolve}" "${pid}" "$(remote_alpha_ags_hardening_sockets "${pid}")" "${listening}" 2>/dev/null <<'PY'
+import ipaddress
+import socket
+import sys
+from urllib.parse import urlsplit
+
+url, resolve, pid, held, listening = sys.argv[1:]
+# As in curl --resolve: NAME:PORT:ADDRESS.
+host = resolve.split(":", 2)[2] if resolve else urlsplit(url).hostname
+port = urlsplit(url).port
+asked = {ipaddress.ip_address(found[4][0]) for found in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+sockets = set()
+for line in listening.splitlines():
+    fields = line.split()
+    address, _, number = fields[1].partition(":")
+    # The kernel writes an address in words of four bytes in the host's order.
+    raw = bytes.fromhex(address)
+    words = [int.from_bytes(raw[at:at + 4], "big").to_bytes(4, sys.byteorder) for at in range(0, len(raw), 4)]
+    address = ipaddress.ip_address(b"".join(words))
+    address = getattr(address, "ipv4_mapped", None) or address
+    if int(number, 16) == port and (address.is_unspecified or address in asked):
+        sockets.add(fields[9])
+if not sockets or not sockets <= set(held.split()):
+    sys.exit(1)
+print(pid, *sorted(sockets))
+PY
+    then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# How a service starts the next time, which its unit files decide, and how it
+# runs now, which its last start decided. Each fault in either is one line on
+# standard error. Another service than AGS passes while it is stopped. The AGS,
+# ARS and EGS hardening carry the same program;
+# TestRemoteAlphaHardeningProgramCopiesMatch keeps the three identical.
+remote_alpha_ags_hardening_service_meta() {
+  local service=$1
+  # What the look before the probes printed; empty for a service without probes.
+  local listener=$2
+  local unit="${service}.service"
+  local binary_path="" config_path="" umask=""
+  local shown="" enabled="" targets="" files="" pid="" process_account="" program="" process="" sockets=""
+
+  if [[ "${service}" == "${REMOTE_ALPHA_SERVICE_NAME}" ]]; then
+    binary_path="${REMOTE_ALPHA_BINARY_PATH}"
+    config_path="${REMOTE_ALPHA_CONFIG_PATH}"
+  fi
+
+  # A read that fails gives nothing, so that it never looks like a service that
+  # runs as root by default.
+  shown="$(systemctl show "${unit}" -p Names -p User -p Group -p UMask -p ExecStart -p ExecStartEx -p FragmentPath -p DropInPaths -p LoadState -p ActiveState -p SubState -p MainPID 2>/dev/null)" || shown=""
+  enabled="$(systemctl is-enabled "${unit}" 2>/dev/null)" || true
+  targets="$(systemctl show default.target '*.target' --all -p Names -p LoadState -p FragmentPath -p DropInPaths -p Requires -p Wants -p BindsTo -p Upholds 2>/dev/null)" || targets=""
+  # The unit files, and the links from one unit to another.
+  files="$(cd "${remote_alpha_ags_hardening_host_root}/" && printf '%s\n' {etc,run}/systemd/{system,system.attached,system.control,transient}/{*,*.{wants,requires,upholds}/*})" || files=""
+  pid="$(sed -n 's/^MainPID=//p' <<<"${shown}")"
+  if [[ "${pid:-0}" != "0" ]]; then
+    process_account="$(stat -c '%U:%G' "/proc/${pid}" 2>/dev/null)" || true
+    program="$(readlink "/proc/${pid}/exe" 2>/dev/null)" || true
+    process="$(cat "/proc/${pid}/status" "/proc/${pid}/cmdline" 2>/dev/null | tr '\0' ' ')" || true
+  fi
+  sockets="$(remote_alpha_ags_hardening_sockets "${pid}")"
+
+  python3 -I - "${service}" "${umask}" "${binary_path}" "${config_path}" \
+    "${shown}" "${enabled}" "${targets}" "${files}" "${process_account}" "${program}" "${process}" \
+    "${listener}" "${sockets}" <<'PY'
+import json
+import os
+import re
+import shlex
+import sys
+
+service, umask, binary_path, config_path, shown, enabled, targets, files, process_account, program, process, listener, held = sys.argv[1:]
+name = f"{service}.service"
+account = f"{service}:{service}"
+own = bool(binary_path)
+unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+user, group = (unit[key] or "root(default)" if key in unit else "" for key in ("User", "Group"))
+active = unit.get("ActiveState") == "active"
+loaded = {}
+for block in targets.split("\n\n"):
+    target = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+    if target.get("LoadState") == "loaded":
+        loaded.update(dict.fromkeys(target.get("Names", "").split(), target))
+loaded[name] = unit
+# A restart of the host empties /run. What /etc has under the same name stays.
+files = [path.split("/", 1) for path in files.splitlines()]
+passing = {path for folder, path in files if folder == "run"}.difference(path for folder, path in files if folder == "etc")
+passing = {f"/run/{path}": path.split("/")[2:] for path in sorted(passing)}
+
+
+def names(word):
+    return {word, *loaded.get(word, {}).get("Names", "").split()}
+
+
+def passing_links(owner, word):
+    """The links in /run with which one unit asks for the other."""
+    links = [[f"{one}.{kind}", other] for one in names(owner) for kind in ("wants", "requires", "upholds") for other in names(word)]
+    return [path for path, end in passing.items() if end in links]
+
+
+def passing_files(word):
+    """The files of a unit in /run. The generators make theirs there again."""
+    unit = loaded.get(word, {})
+    used = [unit.get("FragmentPath", ""), *shlex.split(unit.get("DropInPaths", ""))]
+    # A link there can lead out of /run, and one elsewhere into it.
+    used = [path for file in used for path in (file, os.path.realpath(file)) if re.match("/run/(?!systemd/generator)", path)]
+    return list(dict.fromkeys(used + [path for path, end in passing.items() if end[0] in names(word)]))
+
+
+def start_of_host(again):
+    """What starts with the host: default.target, and what a target of these pulls
+    in. A masked target pulls in nothing. What basic.target pulls in does not count:
+    services start after it, and systemd can leave out one that is wanted there.
+    With again, what the next restart of the host removes does not count either;
+    the second value names it."""
+    started, found, removed = {"basic.target"}, ["default.target"], []
+    while found:
+        word = found.pop()
+        if word not in started:
+            started.add(word)
+            files = passing_files(word)
+            for key in ("Requires", "Wants", "BindsTo", "Upholds"):
+                for wanted in loaded.get(word, {}).get(key, "").split():
+                    gone = again and (files or passing_links(word, wanted))
+                    if gone:
+                        removed += gone
+                    else:
+                        found.append(wanted)
+    return started, ", ".join(dict.fromkeys(removed))
+
+
+process_umask = next((line[6:].strip() for line in process.splitlines() if line.startswith("Umask:")), "")
+
+faults = []
+if not user or not group:
+    faults.append(f"cannot read from systemd which account {name} has")
+else:
+    says = f"find the file that says so with: systemctl cat {name}"
+    if unit.get("LoadState") != "loaded":
+        faults.append(f"systemd refuses the unit files of {name}, so its next start fails; read why with: systemctl status {name}")
+    if f"{user}:{group}" != account:
+        faults.append(f"systemd gives {name} the account {user}:{group} instead of {account}; {says}")
+    # Only ExecStartEx shows "+" and "!". A unit with two programs has it twice,
+    # and an argument can have a line break, so this searches all that systemd
+    # shows. The program of the tool's own service has its own check.
+    if not own and "ExecStartEx" not in unit:
+        faults.append(f"cannot read from systemd how {name} starts its program")
+    elif not own and re.search("flags=[^;]*(privileged|no-setuid)", shown):
+        faults.append(f"{name} starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit")
+    if umask and unit.get("UMask") != umask:
+        faults.append(f"systemd gives {name} the umask {unit.get('UMask')} instead of {umask}; {says}")
+    # printf prints a pattern that nothing matches as it is.
+    if not files:
+        faults.append(f"cannot read which files of {name} a restart of the host removes")
+    keep = "put what you need of it under /etc/systemd/system and remove it, or restart the host, then run this tool again"
+    if passing_files(name):
+        faults.append(f"a restart of the host removes {', '.join(passing_files(name))}, so {name} may then start with another account or not at all; {keep}")
+    if own and not active:
+        faults.append(f"{name} is not active; read why with: systemctl status {name}")
+    if own and enabled != "enabled":
+        faults.append(f"systemctl is-enabled {name} says {enabled or 'nothing'} instead of enabled, so the service does not start with the host; read its unit with: systemctl cat {name}")
+    elif own and name not in start_of_host(False)[0]:
+        faults.append(f"cannot find a target that starts with the host and wants {name}, so the host may start without the service; read its WantedBy= line with: systemctl cat {name}")
+    elif own and name not in start_of_host(True)[0]:
+        faults.append(f"a restart of the host removes {start_of_host(True)[1]}, so the host may then start without {name}; {keep}")
+
+    again = f"read its unit with: systemctl cat {name}, then run this tool again"
+    if not own:
+        again = f"run the tool that sets up {name}, then this one again"
+    if process_account != account:
+        if active or unit.get("MainPID") != "0":
+            faults.append(f"the main process of {name} runs as {process_account or 'no account'}, not as {account}; {again}")
+    elif own:
+        if umask and process_umask != umask:
+            faults.append(f"the main process of {name} has the umask {process_umask or 'that cannot be read'}, not {umask}; {again}")
+        # The kernel names the file that runs, the arguments can give another name.
+        if program != os.path.realpath(binary_path) or config_path not in process.replace("=", " ").split():
+            faults.append(f"the main process of {name} does not run {binary_path} with {config_path}; {again}")
+answered, *sockets = listener.split() or [""]
+if listener and not (answered == unit.get("MainPID") and set(sockets) <= set(held.split())):
+    faults.append(f"the main process of {name} did not hold its port during the whole check, so the answers may come from another program; see what listens there with: ss -ltnp, then run this tool again")
+for fault in faults:
+    print(fault, file=sys.stderr)
+
+process_user, _, process_group = process_account.partition(":")
+print(json.dumps({
+    "service": service,
+    "status": "fail" if faults else "pass",
+    "faults": faults,
+    "user": unit.get("User", ""),
+    "group": unit.get("Group", ""),
+    "effective_user": user,
+    "effective_group": group,
+    "process_user": process_user,
+    "process_group": process_group,
+    "exec_start": unit.get("ExecStart", ""),
+    "fragment_path": unit.get("FragmentPath", ""),
+    "load_state": unit.get("LoadState", ""),
+    "active": active,
+    "sub_state": unit.get("SubState", ""),
+    "enabled": enabled == "enabled",
+}, sort_keys=True))
 PY
 }
 
@@ -1037,7 +1235,7 @@ remote_alpha_ags_hardening_health_probe_meta() {
   operator_cert="$(remote_alpha_ags_hardening_json_field "${health_env_meta_path}" "operator_cert")"
   operator_key="$(remote_alpha_ags_hardening_json_field "${health_env_meta_path}" "operator_key")"
 
-  if curl --fail-with-body --silent --show-error \
+  if curl -q --noproxy '*' --fail-with-body --silent --show-error \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1047,6 +1245,12 @@ remote_alpha_ags_hardening_health_probe_meta() {
 import json
 import pathlib
 import sys
+
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
 
 url = sys.argv[1]
 raw = pathlib.Path(sys.argv[2]).read_bytes()
@@ -1075,18 +1279,22 @@ except UnicodeDecodeError:
     raise SystemExit(1)
 try:
     payload = json.loads(body)
-except ValueError:
+except (ValueError, RecursionError):
     payload = None
 if not isinstance(payload, dict):
     payload = {}
 ready = payload.get("ready") is True
 status = "pass" if ready and payload.get("status") == "healthy" else "fail"
+dependencies = payload.get("additional_properties")
+dependencies = dependencies.get("dependencies") if isinstance(dependencies, dict) else None
+if not isinstance(dependencies, dict):
+    dependencies = {}
 print(json.dumps({
     "status": status,
     "url": url,
     "ready": ready,
-    "service": payload.get("service", ""),
-    "dependency_artifact_registry": ((payload.get("additional_properties") or {}).get("dependencies") or {}).get("artifact_registry", ""),
+    "service": text(payload.get("service")),
+    "dependency_artifact_registry": text(dependencies.get("artifact_registry")),
 }, sort_keys=True))
 PY
     return 0
@@ -1198,7 +1406,7 @@ remote_alpha_ags_hardening_publish_probe_meta() {
 
   remote_alpha_ags_hardening_write_publish_request "${request_path}"
 
-  if curl --fail-with-body --silent --show-error \
+  if curl -q --noproxy '*' --fail-with-body --silent --show-error \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1210,14 +1418,30 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+
+# The summary takes only text from an answer, so that no answer can break it.
+def text(value):
+    return value if isinstance(value, str) else ""
+
+
+# An answer of another form fails this check, and must not end the program: the
+# summary has to say what failed.
+try:
+    payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except (ValueError, RecursionError):
+    payload = None
+error = ""
+if not isinstance(payload, dict):
+    payload = {}
+    error = "the answer is not a JSON object"
 published = payload.get("published") is True
 status = "pass" if published else "fail"
 print(json.dumps({
     "status": status,
     "url": sys.argv[1],
     "published": published,
-    "artifact_digest": payload.get("artifact_digest", ""),
+    "artifact_digest": text(payload.get("artifact_digest")),
+    **({"error": error} if error else {}),
 }, sort_keys=True))
 PY
     return 0
@@ -1237,6 +1461,79 @@ PY
   return 1
 }
 
+# The owner and mode that each file has now, next to what it should have. A
+# service reads the file that a link leads to, so stat follows links, as the
+# chown and chmod above do. ARS and EGS hardening carry the same program;
+# TestRemoteAlphaHardeningProgramCopiesMatch keeps the three identical.
+remote_alpha_ags_hardening_ownership_meta() {
+  local runtime_meta_path=$1
+  local tls_cert_path="" field="" path="" mode=""
+  local expected=()
+
+  tls_cert_path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "tls.cert_file")"
+  for field in \
+    "config_path" \
+    "tls_dir" \
+    "tls.cert_file" \
+    "tls.key_file" \
+    "tls.client_ca_file" \
+    "artifact_registry.client_cert_file" \
+    "artifact_registry.client_key_file" \
+    "artifact_registry.root_ca_file"; do
+    mode="0640"
+    if [[ "${field}" == "tls_dir" ]]; then
+      mode="0710"
+      path="$(dirname "${tls_cert_path}")"
+    else
+      path="$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "${field}")"
+    fi
+    expected+=("${path}" "root:${REMOTE_ALPHA_SERVICE_GROUP}" "${mode}" "$(stat -L -c '%U:%G %a %n' "${path}" 2>/dev/null || true)")
+  done
+
+  python3 -I - "${expected[@]}" <<'PY'
+import json
+import sys
+
+def normalize_mode(mode: str) -> str:
+    mode = (mode or "").strip()
+    if not mode:
+        return ""
+    return mode.zfill(4)
+
+items = []
+overall_ok = True
+args = sys.argv[1:]
+for i in range(0, len(args), 4):
+    path = args[i]
+    expected_owner = args[i + 1]
+    expected_mode = normalize_mode(args[i + 2])
+    stat_output = args[i + 3].strip()
+    actual_owner = ""
+    actual_mode = ""
+    if stat_output:
+        parts = stat_output.split()
+        if len(parts) >= 2:
+            actual_owner = parts[0]
+            actual_mode = normalize_mode(parts[1])
+    status = "pass" if actual_owner == expected_owner and actual_mode == expected_mode else "fail"
+    if status != "pass":
+        overall_ok = False
+    items.append({
+        "path": path,
+        "expected_owner": expected_owner,
+        "expected_mode": expected_mode,
+        "actual_owner": actual_owner,
+        "actual_mode": actual_mode,
+        "status": status,
+    })
+
+print(json.dumps({
+    "status": "pass" if overall_ok else "fail",
+    "items": items,
+}, sort_keys=True))
+PY
+}
+
 remote_alpha_ags_hardening_write_summary() {
   local summary_path=$1
   local runtime_meta_path=$2
@@ -1248,7 +1545,9 @@ remote_alpha_ags_hardening_write_summary() {
   local publish_meta_path=$8
   local ds_not_in_docker_group=$9
   local passwordless_sudo_for_ds=${10}
-  local process_account=${11}
+  local ownership_meta_path=${11}
+  local dropin_meta_path=${12}
+  local overall_ok=${13}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1260,12 +1559,10 @@ remote_alpha_ags_hardening_write_summary() {
     "${publish_meta_path}" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${REMOTE_ALPHA_SERVICE_USER}" \
-    "${REMOTE_ALPHA_SERVICE_GROUP}" \
-    "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
-    "${REMOTE_ALPHA_CONFIG_PATH}" \
+    "${dropin_meta_path}" \
     "${remote_alpha_ags_hardening_summary_schema_version}" \
-    "${process_account}" <<'PY'
+    "${ownership_meta_path}" \
+    "${overall_ok}" <<'PY'
 import json
 import pathlib
 import sys
@@ -1281,20 +1578,16 @@ health = json.loads(pathlib.Path(sys.argv[7]).read_text(encoding="utf-8"))
 publish = json.loads(pathlib.Path(sys.argv[8]).read_text(encoding="utf-8"))
 ds_not_in_docker_group = sys.argv[9]
 passwordless_sudo_for_ds = sys.argv[10]
-service_user = sys.argv[11]
-service_group = sys.argv[12]
-dropin_path = sys.argv[13]
-config_path = sys.argv[14]
-schema_version = sys.argv[15]
-process_user, _, process_group = sys.argv[16].partition(":")
+dropin = json.loads(pathlib.Path(sys.argv[11]).read_text(encoding="utf-8"))
+schema_version = sys.argv[12]
+ownership = json.loads(pathlib.Path(sys.argv[13]).read_text(encoding="utf-8"))
+overall_ok = sys.argv[14] == "true"
 
-tls_files = [
-    runtime["tls"]["cert_file"],
-    runtime["tls"]["key_file"],
-    runtime["tls"]["client_ca_file"],
-    runtime["artifact_registry"]["client_cert_file"],
-    runtime["artifact_registry"]["client_key_file"],
-    runtime["artifact_registry"]["root_ca_file"],
+# What the files have, and not what this helper set, in the order of the
+# ownership check.
+config_file, tls_directory, *tls_files = [
+    {"path": item["path"], "owner": item["actual_owner"], "mode": item["actual_mode"]}
+    for item in ownership["items"]
 ]
 
 summary = {
@@ -1307,8 +1600,8 @@ summary = {
     },
     "service": {
         "name": "ags",
-        "user": process_user,
-        "group": process_group,
+        "user": ags_meta["process_user"],
+        "group": ags_meta["process_group"],
         "binary_path": runtime["binary_path"],
         "config_path": runtime["config_path"],
         "health_url": runtime["health_url"],
@@ -1330,36 +1623,23 @@ summary = {
     },
     "ownership_model": {
         "account": {
-            "user": service_user,
-            "group": service_group,
+            "user": ags_meta["effective_user"],
+            "group": ags_meta["effective_group"],
         },
-        "config_file": {
-            "path": config_path,
-            "owner": f"root:{service_group}",
-            "mode": "0640",
-        },
-        "tls_directory": {
-            "path": str(pathlib.Path(runtime["tls"]["cert_file"]).parent),
-            "owner": f"root:{service_group}",
-            "mode": "0710",
-        },
-        "tls_files": [
-            {
-                "path": path,
-                "owner": f"root:{service_group}",
-                "mode": "0640",
-            }
-            for path in tls_files
-        ],
+        "config_file": config_file,
+        "tls_directory": tls_directory,
+        "tls_files": tls_files,
         "systemd_dropin": {
-            "path": dropin_path,
-            "user": service_user,
-            "group": service_group,
+            "path": dropin["path"],
+            "user": dropin["user"],
+            "group": dropin["group"],
         },
     },
     "validation": {
         "local_health": health,
         "local_publish_probe": publish,
+        "ownership": ownership,
+        "systemd_dropin": dropin,
         "ars_service_posture": ars_meta,
         "egs_service_posture": egs_meta,
         "es_service_posture": es_meta,
@@ -1385,6 +1665,10 @@ summary = {
         "spire_selector_model_changes": "not_claimed",
         "new_remote_happy_path_proof": "not_claimed",
     },
+    "result": {
+        "status": "pass" if overall_ok else "fail",
+        "ok": overall_ok,
+    },
 }
 
 summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1398,7 +1682,8 @@ remote_alpha_ags_hardening_main() {
   local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
-  local process_account=""
+  local service="" listener=""
+  local ags_listener="" ars_listener="" egs_listener="" es_listener=""
   local overall_ok=true
 
   # Nobody else can write to what this makes, whatever the caller's umask.
@@ -1428,7 +1713,8 @@ remote_alpha_ags_hardening_main() {
 
   tmpdir="$(mktemp -d)"
   printf -v tmpdir_literal '%q' "${tmpdir}"
-  trap "rm -rf -- ${tmpdir_literal}" EXIT
+  # The exit status tells how the run went, not whether this cleanup worked.
+  trap "rm -rf -- ${tmpdir_literal} || echo 'cannot remove the temporary folder '${tmpdir_literal}', remove it by hand' >&2" EXIT
 
   runtime_meta_path="${tmpdir}/runtime.json"
   health_env_meta_path="${tmpdir}/health-env.json"
@@ -1463,7 +1749,10 @@ remote_alpha_ags_hardening_main() {
 
   remote_alpha_ags_hardening_ensure_group || return 1
   remote_alpha_ags_hardening_ensure_user || return 1
-  remote_alpha_ags_hardening_apply_permissions "${runtime_meta_path}" || return 1
+  if ! remote_alpha_ags_hardening_apply_permissions "${runtime_meta_path}"; then
+    echo "cannot set the owner and mode of every AGS config and TLS file; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
   if ! remote_alpha_ags_hardening_write_dropin; then
     echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
     return 1
@@ -1480,46 +1769,14 @@ remote_alpha_ags_hardening_main() {
   # systemd knows only now of what changed on disk since its last reload.
   remote_alpha_ags_hardening_refuse_foreign_unit_files || return 1
   remote_alpha_ags_hardening_refuse_second_unit || return 1
+  if ! remote_alpha_ags_hardening_assert_unit_execstart; then
+    echo "${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 
-  remote_alpha_ags_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ags_meta_path}"
-  remote_alpha_ags_hardening_service_meta "ars" >"${ars_meta_path}"
-  remote_alpha_ags_hardening_service_meta "egs" >"${egs_meta_path}"
-  remote_alpha_ags_hardening_service_meta "es" >"${es_meta_path}"
-
-  if [[ "$(remote_alpha_ags_hardening_json_field "${ags_meta_path}" "effective_user" 2>/dev/null || true)" != "${REMOTE_ALPHA_SERVICE_USER}" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${ags_meta_path}" "effective_group" 2>/dev/null || true)" != "${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${ags_meta_path}" "active" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${ags_meta_path}" "enabled" 2>/dev/null || true)" != "true" ]]; then
-    overall_ok=false
-  fi
-
-  if [[ "$(remote_alpha_ags_hardening_json_field "${ars_meta_path}" "effective_user" 2>/dev/null || true)" != "ars" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${ars_meta_path}" "effective_group" 2>/dev/null || true)" != "ars" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${egs_meta_path}" "effective_user" 2>/dev/null || true)" != "egs" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${egs_meta_path}" "effective_group" 2>/dev/null || true)" != "egs" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${es_meta_path}" "effective_user" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
-  if [[ "$(remote_alpha_ags_hardening_json_field "${es_meta_path}" "effective_group" 2>/dev/null || true)" != "es" ]]; then
-    overall_ok=false
-  fi
-
+  ags_listener="$(remote_alpha_ags_hardening_listener ags "$(remote_alpha_ags_hardening_json_field "${runtime_meta_path}" "health_url" 2>/dev/null || true)" "")" || ags_listener="none"
   remote_alpha_ags_hardening_health_probe_meta "${runtime_meta_path}" "${health_env_meta_path}" "${health_result_path}" "${health_error_path}" >"${tmpdir}/health-meta.json" || overall_ok=false
   remote_alpha_ags_hardening_publish_probe_meta "${runtime_meta_path}" "${health_env_meta_path}" "${publish_result_path}" "${publish_error_path}" "${publish_request_path}" >"${tmpdir}/publish-meta.json" || overall_ok=false
 
@@ -1530,13 +1787,6 @@ remote_alpha_ags_hardening_main() {
     overall_ok=false
   fi
 
-  # After the probes, because a service that answers has its final account.
-  process_account="$(remote_alpha_ags_hardening_process_account)" || true
-  if [[ "${process_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
-    echo "the main process of ${REMOTE_ALPHA_SERVICE_NAME}.service runs as ${process_account:-no account}, not as ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; read its unit with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
-    overall_ok=false
-  fi
-
   ds_not_in_docker_group="$(remote_alpha_ags_hardening_ds_not_in_docker_group)"
   passwordless_sudo_for_ds="$(remote_alpha_ags_hardening_passwordless_sudo_for_ds)"
 
@@ -1544,6 +1794,32 @@ remote_alpha_ags_hardening_main() {
     overall_ok=false
   fi
   if [[ "${passwordless_sudo_for_ds}" != "false" ]]; then
+    overall_ok=false
+  fi
+
+  remote_alpha_ags_hardening_ownership_meta "${runtime_meta_path}" >"${tmpdir}/ownership.json"
+  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/ownership.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    overall_ok=false
+  fi
+
+  # After the probes, so that little time is left for a later change: systemd
+  # answers from the unit files it has loaded, not from those on disk.
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load its unit files again, so the account that ${REMOTE_ALPHA_SERVICE_NAME}.service gets at its next start is not known; remove the cause and run this tool again" >&2
+    overall_ok=false
+  fi
+  for service in ags ars egs es; do
+    listener="${service}_listener"
+    remote_alpha_ags_hardening_service_meta "${service}" "${!listener}" >"${tmpdir}/${service}-service.json"
+    if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/${service}-service.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+      overall_ok=false
+    fi
+  done
+  remote_alpha_ags_hardening_assert_unit_execstart || overall_ok=false
+
+  remote_alpha_ags_hardening_dropin_meta >"${tmpdir}/dropin.json"
+  if [[ "$(remote_alpha_ags_hardening_json_field "${tmpdir}/dropin.json" "status" 2>/dev/null || true)" != "pass" ]]; then
+    echo "${REMOTE_ALPHA_SERVICE_DROPIN_PATH} is not as this tool wrote it, and systemd uses it at the next start of ${REMOTE_ALPHA_SERVICE_NAME}.service; find out what changed it and run this tool again" >&2
     overall_ok=false
   fi
 
@@ -1559,7 +1835,9 @@ remote_alpha_ags_hardening_main() {
     "${tmpdir}/publish-meta.json" \
     "${ds_not_in_docker_group}" \
     "${passwordless_sudo_for_ds}" \
-    "${process_account}" || return 1
+    "${tmpdir}/ownership.json" \
+    "${tmpdir}/dropin.json" \
+    "${overall_ok}" || return 1
   remote_alpha_save_summary "${tmpdir}/summary.json" "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
 
   if [[ "${overall_ok}" != "true" ]]; then

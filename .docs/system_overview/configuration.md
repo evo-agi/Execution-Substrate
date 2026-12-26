@@ -1538,9 +1538,10 @@ The host-local summary for that slice is
 `execution-substrate.remote-alpha.ags-service-hardening-summary.v1` at
 `/var/tmp/execution-substrate-remote-alpha/ags-service-hardening-summary.json`.
 It is a hardening slice record, not a new happy-path proof. It must record the
-AGS service user, AGS ownership model, preserved direct HTTPS/mTLS plus
-no-bridge/no-shared-filesystem facts, local AGS health and publish-probe
-results, and explicit non-claim fields:
+AGS service user, AGS ownership model as
+[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record),
+preserved direct HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local
+AGS health and publish-probe results, and explicit non-claim fields:
 
 - `not_claimed.es_runtime_hardening`
 - `not_claimed.submit_runtime_profile_changes`
@@ -1648,9 +1649,11 @@ The host-local summary for that slice is
 `execution-substrate.remote-alpha.ars-service-hardening-summary.v1` at
 `/var/tmp/execution-substrate-remote-alpha/ars-service-hardening-summary.json`.
 It is a hardening slice record, not a new happy-path proof. It must record the
-ARS service user, ARS config/TLS/state ownership model, preserved direct
-HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local ARS health plus
-local AGS health and publish-probe results, and explicit non-claim fields:
+ARS service user, ARS config/TLS/state ownership model as
+[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record),
+preserved direct HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local
+ARS health plus local AGS health and publish-probe results, and explicit
+non-claim fields:
 
 - `not_claimed.es_or_egs_hardening`
 - `not_claimed.es_public_contract_changes`
@@ -1755,12 +1758,13 @@ The host-local summary for that slice is
 `execution-substrate.remote-alpha.egs-service-hardening-summary.v2` at
 `/var/tmp/execution-substrate-remote-alpha/egs-service-hardening-summary.json`.
 It is a hardening slice record, not a new happy-path proof. It must record the
-EGS service user, EGS config/TLS ownership model, the fact that signer,
-runtime-trust, and publication material remain config-local, that EGS has no
-dedicated writable state, preserved direct HTTPS/mTLS plus
-no-bridge/no-shared-filesystem facts, local EGS health plus preserved local AGS
-health/publish and local ES health/contract results, and explicit non-claim
-fields:
+EGS service user, EGS config/TLS ownership model as
+[read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record),
+the fact that signer, runtime-trust, and publication material remain
+config-local, that EGS has no dedicated writable state, preserved direct
+HTTPS/mTLS plus no-bridge/no-shared-filesystem facts, local EGS health plus
+preserved local AGS health/publish and local ES health/contract results, and
+explicit non-claim fields:
 
 - `not_claimed.es_de_root`
 - `not_claimed.es_public_contract_changes`
@@ -2114,13 +2118,17 @@ For that ES prep summary:
   apply path still restarts `es.service` once after rewriting the config/TLS
   ownership slice.
 - `plan.warnings` and `plan.blockers` must capture advisory host-posture facts
-  plus any reasons the current host is not ready for a bounded live apply.
+  plus any reasons the current host is not ready for a bounded live apply. After
+  an apply, `plan.blockers` must name each check that failed, a failed restart
+  of `es.service` included.
 - `ownership_model.prep_account`, `ownership_model.config_file`,
   `ownership_model.tls_directory`, `ownership_model.tls_files`,
   `ownership_model.live_service_posture`, and
   `ownership_model.writable_state` must describe the bounded ES-readable
   ownership model, the unchanged live `root(default)` service posture, and the
-  fact that writable state remains outside this prep slice.
+  fact that writable state remains outside this prep slice. The owners and modes
+  must be the ones
+  [read back from the files](remote_supported_host_alpha.md#how-the-hardening-helpers-stop-and-what-they-record).
 - `backup.status`, `backup.parent_dir`, and `backup.path` must label whether
   apply created the timestamped backup and where it lives.
 - `backup.pre_apply_config_copy` and `backup.snapshot_manifest_path` must point
@@ -2160,7 +2168,8 @@ For that ES prep summary:
   check proves the dedicated `es` prep account remained narrow for this slice.
 - `result.status`, `result.ok`, and `result.non_mutating` must summarize the
   machine-readable outcome without implying that check-only performed any live
-  mutation.
+  mutation. `result.ok` must be `true` only when `plan.blockers` is empty, and
+  the helper exits with status 1 when it is `false`.
 
 That summary must not persist TLS private-key PEM bodies, client-cert private
 keys, JWT-SVIDs, Vault tokens, API keys, private keys, secret payloads, or raw

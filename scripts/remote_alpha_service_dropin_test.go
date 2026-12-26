@@ -157,7 +157,7 @@ loaded() { [ -e %[3]q ]; }
 case "$*" in
   "show %[4]s.service -p "*)
     # Like systemd, it shows what it is asked for, in an order of its own.
-    for name in Restart RestartUSec BoundBy PropagatesStopTo ActiveState Names FragmentPath DropInPaths MainPID UMask User Group; do
+    for name in Restart RestartUSec BoundBy PropagatesStopTo LoadState ActiveState Names FragmentPath DropInPaths MainPID UMask User Group; do
       case "$* " in *" -p $name "*) ;; *) continue ;; esac
       case $name in
         BoundBy)
@@ -172,6 +172,7 @@ case "$*" in
         FragmentPath) value=${SERVICE_DROPIN_TEST_UNIT_FILE-%[6]s} ;;
         Restart) value=on-failure ;;
         RestartUSec) value=100ms ;;
+        LoadState) value=loaded ;;
         ActiveState) value=active ;;
         PropagatesStopTo) value=$SERVICE_DROPIN_TEST_PROPAGATES_STOP_TO ;;
         MainPID) value=${SERVICE_DROPIN_TEST_MAIN_PID-%[5]s} ;;
@@ -182,7 +183,13 @@ case "$*" in
     ;;
   "show -p UnitPath --value") echo "${SERVICE_DROPIN_TEST_UNIT_PATH-%[7]s}" ;;
   "show -p "*" --value -- "*) show_started "$@" ;;
+  "show ags.service "* | "show ars.service "* | "show egs.service "* | "show es.service "*)
+    # The other services are stopped.
+    printf 'User=%%s\nGroup=%%s\nExecStartEx={ flags= }\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n' "${2%%.service}" "${2%%.service}"
+    ;;
+  "show default.target "*) echo '%[8]s' ;;
   "show "*) show_other "$@" ;;
+  "is-enabled "*) echo enabled ;;
   "list-dependencies --reverse --all --plain --full %[4]s.service") list_needing %[4]s.service ;;
   daemon-reload | enable* | stop* | reset-failed* | restart* | start*)
     {
@@ -195,15 +202,24 @@ if [ "$1" = daemon-reload ]; then
   { echo UMask=0022; cat %[1]q; echo "$SERVICE_DROPIN_TEST_OTHER_FILE"; } >%[3]q
 fi
 [ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ] && [ "$*" != "$SERVICE_DROPIN_TEST_FAIL" ]
-`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, serviceUnit, root))
+`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, serviceUnit, root, hardeningHostTargets(helper.service)))
 	writeExecutable(t, h.bin, "stat", fmt.Sprintf(`#!/bin/sh
 case "$*" in
   '-c %%U:%%G /proc/%s') [ ! -e %q ] || { echo "${SERVICE_DROPIN_TEST_PROCESS-%[3]s:%[3]s}"; exit 0; } ;;
-  '-c %%U:%%G /proc/') ;;
   *) exit 1 ;;
 esac
 echo root:root
 `, serviceDropinPID, h.probed(), helper.service))
+	writeExecutable(t, h.bin, "readlink", fmt.Sprintf(`#!/bin/sh
+[ "$*" = "/proc/%s/exe" ] || exec /usr/bin/readlink "$@"
+echo /usr/local/lib/execution-substrate/bin/%s
+`, serviceDropinPID, helper.service))
+	// The process has the umask that systemd loaded last.
+	writeExecutable(t, h.bin, "cat", fmt.Sprintf(`#!/bin/sh
+[ "$*" = "/proc/%[1]s/status /proc/%[1]s/cmdline" ] || exec /bin/cat "$@"
+printf 'Umask:\t%%s\n' "$(sed -n 's/^UMask=//p' %[2]q | tail -n 1)"
+echo /usr/local/lib/execution-substrate/bin/%[3]s -config /etc/execution-substrate/%[3]s.json
+`, serviceDropinPID, filepath.Join(root, "loaded"), helper.service))
 	return h
 }
 
@@ -224,7 +240,7 @@ func (h *serviceDropinHost) main(t *testing.T, env ...string) (string, error) {
 %[1]s_expected_service_dropin_path=%[3]q
 for step in $(compgen -A function remote_alpha_); do
   case "${step}" in
-    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_second_unit | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_process_account | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
+    %[1]s_main | %[1]s_defaults | %[1]s_init_expected_slice_inputs | %[1]s_parse_args | %[1]s_refuse_foreign_unit_files | %[1]s_refuse_second_unit | %[1]s_refuse_bound_units | %[1]s_refuse_restarting_units | %[1]s_write_dropin | %[1]s_dropin_gives | %[1]s_restart_with_own_state | %[1]s_dropin_content | %[1]s_service_meta | remote_alpha_remove_earlier_summary | remote_alpha_save_summary | remote_alpha_write_service_file) ;;
     *) eval "${step}() { return 0; }" ;;
   esac
 done
@@ -234,9 +250,12 @@ done
     tls.cert_file) echo "${REMOTE_ALPHA_TLS_CERT_PATH}" ;;
     tls.key_file) echo "${REMOTE_ALPHA_TLS_KEY_PATH}" ;;
     tls.client_ca_file) echo "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" ;;
-    effective_user | effective_group) echo "${file%%-service.json}" ;;
-    active | enabled) echo true ;;
-    *) echo pass ;;
+    *)
+      case "${file}" in
+        *-service.json) grep -q '"status": "pass"' "$1" && echo pass ;;
+        *) echo pass ;;
+      esac
+      ;;
   esac
 }
 %[1]s_write_summary() { echo 'the summary' >"$1"; [ -z "${SERVICE_DROPIN_TEST_FAIL_SUMMARY:-}" ]; }
@@ -280,7 +299,7 @@ func (h *serviceDropinHost) restarted() []string {
 	if h.helper.service == "ars" {
 		calls = append(calls, "stop --job-mode=ignore-dependencies "+unit+dropin, "state\n", "reset-failed "+unit+dropin)
 	}
-	return append(calls, "restart "+unit+dropin)
+	return append(calls, "restart "+unit+dropin, "daemon-reload"+dropin)
 }
 
 func TestRemoteAlphaServiceDropinIsInPlaceBeforeTheRestart(t *testing.T) {
@@ -463,7 +482,7 @@ func TestRemoteAlphaServiceWithAnotherUmaskFails(t *testing.T) {
 				return
 			}
 			unit := helper.service + ".service"
-			want := "systemd does not take the umask of " + unit + " from " + h.dropin + ", find the file that overrides it with: systemctl cat " + unit + "\n"
+			want := "systemd gives " + unit + " the umask 0022 instead of 0027; find the file that says so with: systemctl cat " + unit + "\n"
 			if err == nil || !strings.HasPrefix(output, want) || !strings.Contains(output, " hardening finished with validation failures; see ") {
 				t.Errorf("the helper ended with %v and said %q; want a failure that starts with %q", err, output, want)
 			}
@@ -1102,14 +1121,18 @@ func TestRemoteAlphaARSStateChangesHandsWhileARSIsStopped(t *testing.T) {
 			}
 			h.requireSystemctl(t, h.restarted()...)
 		})
-		t.Run("a signal after ARS is started, "+signal, func(t *testing.T) {
-			h := newServiceDropinHost(t, helper)
-			output, err := h.main(t, "SERVICE_DROPIN_TEST_PROBE_SIGNAL="+signal)
-			if err == nil || strings.Contains(output, " hardening finished ") {
-				t.Errorf("the helper went on after the signal: %v\n%s", err, output)
-			}
-			h.requireSystemctl(t, h.restarted()...)
-		})
+		for _, helper := range serviceDropinHelpers {
+			t.Run("a signal after the service is started, "+signal+", "+helper.service, func(t *testing.T) {
+				h := newServiceDropinHost(t, helper)
+				output, err := h.main(t, "SERVICE_DROPIN_TEST_PROBE_SIGNAL="+signal)
+				if err == nil || strings.Contains(output, " hardening finished ") {
+					t.Errorf("the helper went on after the signal: %v\n%s", err, output)
+				}
+				// All but the load after the probes.
+				calls := h.restarted()
+				h.requireSystemctl(t, calls[:len(calls)-1]...)
+			})
+		}
 	}
 }
 
@@ -1179,7 +1202,7 @@ func TestRemoteAlphaServiceProcessWithAnotherAccountFails(t *testing.T) {
 // expected.
 func requireServiceProcessFailure(t *testing.T, service, account, summaryPath, output string, err error) {
 	t.Helper()
-	want := "the main process of " + service + ".service runs as " + account + ", not as " + service + ":" + service + "; read its unit with: systemctl cat " + service + ".service\n"
+	want := "the main process of " + service + ".service runs as " + account + ", not as " + service + ":" + service + "; read its unit with: systemctl cat " + service + ".service, then run this tool again\n"
 	if err == nil || !strings.HasPrefix(output, want) || !strings.Contains(output, " hardening finished with validation failures; see ") {
 		t.Errorf("the helper ended with %v and said %q; want a failure that starts with %q", err, output, want)
 	}

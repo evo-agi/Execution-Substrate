@@ -53,6 +53,7 @@ exit 0
 func setupFakeESConfigTLSPrepCommands(t *testing.T, dir, esUnitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, esGroups, dsGroups string, ownerships map[string]string) {
 	t.Helper()
 
+	fakeServiceProcesses(t, dir, "es", "root:root", esBinaryPath, esConfigPath)
 	// The helper runs on Linux, whose sync takes its options.
 	writeExecutable(t, dir, "sync", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "id", fmt.Sprintf(`#!/bin/sh
@@ -152,9 +153,11 @@ exit 2
 User=
 Group=
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=%s ; argv[]=%s -config %s ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       ags.service)
@@ -165,6 +168,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=/etc/systemd/system/ags.service
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       ars.service)
@@ -175,6 +179,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       egs.service)
@@ -185,6 +190,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=/etc/systemd/system/egs.service
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       *)
@@ -195,7 +201,7 @@ EOF
     ;;
 esac
 exit 1
-`, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
+`, esBinaryPath, esBinaryPath, esConfigPath, esBinaryPath, esBinaryPath, esConfigPath, esUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
 `+serviceConfigCurlTimeLimits+`url=""
 wformat=""
@@ -544,7 +550,7 @@ remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
 }
 `+call)
 	if summaryIsFolder {
-		if err == nil || !strings.Contains(string(output), "Is a directory") || strings.Contains(string(output), "stdout: "+summaryPath) {
+		if err == nil || !strings.Contains(string(output), summaryPath+" is not a summary of this tool") || strings.Contains(string(output), "stdout: "+summaryPath) {
 			t.Fatalf("the tool returned %v with a folder at its summary's path, want a failure that says so and names no summary:\n%s", err, output)
 		}
 		return

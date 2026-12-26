@@ -60,18 +60,12 @@ case "$1" in
   daemon-reload|restart|enable)
     exit 0
     ;;
-  is-active)
-    exit 0
-    ;;
   is-enabled)
+    echo enabled
     exit 0
     ;;
   show)
     service="$2"
-    if [ "$4" = MainPID ]; then
-      echo `+serviceDropinPID+`
-      exit 0
-    fi
     if [ "$service" = -p ]; then
       echo /nonexistent/units
       exit 0
@@ -80,44 +74,65 @@ case "$1" in
       printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
+      default.target)
+        cat <<'EOF'
+`+hardeningHostTargets("ags")+`
+EOF
+        ;;
       ags.service)
         cat <<'EOF'
 User=ags
 Group=ags
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=%s ; argv[]=%s -config %s ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
+UMask=0022
 ExecStart={ path=/tmp/fake-ars ; argv[]=/tmp/fake-ars ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-ars ; argv[]=/tmp/fake-ars ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
+UMask=0022
 ExecStart={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/egs.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       es.service)
         cat <<'EOF'
 User=es
 Group=es
+UMask=0022
 ExecStart={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/es.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       *)
@@ -128,7 +143,7 @@ EOF
     ;;
 esac
 exit 1
-`, binaryPath, binaryPath, configPath, unitPath))
+`, binaryPath, binaryPath, configPath, binaryPath, binaryPath, configPath, unitPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
 url=""
 wformat=""
@@ -279,7 +294,19 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ags-service-hardening-summary.json")
 
 	setupFakeAGSHardeningCommands(t, fakeBin, unitPath, configPath, binaryPath)
-	writeExecutable(t, fakeBin, "stat", fmt.Sprintf("#!/bin/sh\n[ \"$*\" = '-c %%U:%%G /proc/%s' ] && echo %s\n", serviceDropinPID, account))
+	processes := fakeServiceProcesses(t, fakeBin, "ags", account, binaryPath, configPath)
+	// The chown stand-in changes nothing, so stat gives the owners that the tool
+	// asked for. remote_alpha_harden_step_failures_test.go covers other answers.
+	writeExecutable(t, fakeBin, "stat", fmt.Sprintf(`#!/bin/sh
+case "$3" in
+%s
+esac
+case "$4" in
+  "") ;;
+  %q) echo "root:ags 710 $4" ;;
+  *) echo "root:ags 640 $4" ;;
+esac
+`, formatFakeStatCases(processes), tlsDir))
 
 	output, err := runSourcedAGSHardeningHelper(t, envWithPath(fakeBin,
 		"REMOTE_ALPHA_SUMMARY_PATH="+summaryPath,

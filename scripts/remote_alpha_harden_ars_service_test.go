@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,18 +74,12 @@ exit 2
     echo ars.service
     exit 0
     ;;
-  is-active)
-    exit 0
-    ;;
   is-enabled)
+    echo enabled
     exit 0
     ;;
   show)
     service="$2"
-    if [ "$4" = MainPID ]; then
-      echo `+serviceDropinPID+`
-      exit 0
-    fi
     if [ "$4" = BoundBy ]; then
       exit 0
     fi
@@ -96,45 +91,65 @@ exit 2
       printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
+      default.target)
+        cat <<'EOF'
+`+hardeningHostTargets("ars")+`
+EOF
+        ;;
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
 UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=%s ; argv[]=%s -config %s ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       ags.service)
         cat <<'EOF'
 User=ags
 Group=ags
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-ags ; argv[]=/tmp/fake-ags ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ags.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
+UMask=0022
 ExecStart={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-egs ; argv[]=/tmp/fake-egs ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/egs.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       es.service)
         cat <<'EOF'
 User=es
 Group=es
+UMask=0022
 ExecStart={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/es.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       *)
@@ -145,7 +160,7 @@ EOF
     ;;
 esac
 exit 1
-`, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
+`, arsBinaryPath, arsBinaryPath, arsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath, arsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
 `+serviceConfigCurlTimeLimits+`url=""
 wformat=""
@@ -358,9 +373,8 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "ars-service-hardening-summary.json")
 
 	ownerships := map[string]string{
-		"/proc/" + serviceDropinPID: account,
-		arsConfigPath:               fmt.Sprintf("root:ars 640 %s", arsConfigPath),
-		dedicatedTLSDir:             fmt.Sprintf("root:ars 710 %s", dedicatedTLSDir),
+		arsConfigPath:   fmt.Sprintf("root:ars 640 %s", arsConfigPath),
+		dedicatedTLSDir: fmt.Sprintf("root:ars 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "ars-server-cert.pem"): fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "ars-server-key.pem"):  fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "ars-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:ars 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
@@ -369,6 +383,7 @@ ExecStart=%s -config %s
 		indexFile:      fmt.Sprintf("ars:ars 600 %s", indexFile),
 	}
 
+	maps.Copy(ownerships, fakeServiceProcesses(t, fakeBin, "ars", account, arsBinaryPath, arsConfigPath))
 	setupFakeARSHardeningCommands(t, fakeBin, unitPath, arsConfigPath, arsBinaryPath, agsBinaryPath, agsConfigPath, ownerships)
 
 	output, err := runSourcedARSHardeningHelper(t, envWithPath(fakeBin, append(serviceConfigSilentService(t, silentURL),

@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,18 +71,12 @@ exit 2
   daemon-reload|restart|enable)
     exit 0
     ;;
-  is-active)
-    exit 0
-    ;;
   is-enabled)
+    echo enabled
     exit 0
     ;;
   show)
     service="$2"
-    if [ "$4" = MainPID ]; then
-      echo `+serviceDropinPID+`
-      exit 0
-    fi
     if [ "$service" = -p ]; then
       echo /nonexistent/units
       exit 0
@@ -90,45 +85,65 @@ exit 2
       printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
+      default.target)
+        cat <<'EOF'
+`+hardeningHostTargets("egs")+`
+EOF
+        ;;
       egs.service)
         cat <<'EOF'
 User=egs
 Group=egs
 UMask=0027
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=%s ; argv[]=%s -config %s ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=%s
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["egs"]+`
 EOF
         ;;
       ags.service)
         cat <<'EOF'
 User=ags
 Group=ags
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-ags ; argv[]=/tmp/fake-ags ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ags.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ags"]+`
 EOF
         ;;
       ars.service)
         cat <<'EOF'
 User=ars
 Group=ars
+UMask=0022
 ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-ars ; argv[]=/tmp/fake-ars ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/ars.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["ars"]+`
 EOF
         ;;
       es.service)
         cat <<'EOF'
 User=es
 Group=es
+UMask=0022
 ExecStart={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ExecStartEx={ path=/tmp/fake-es ; argv[]=/tmp/fake-es ; flags= ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
 FragmentPath=/etc/systemd/system/es.service
 ActiveState=active
 SubState=running
+LoadState=loaded
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       *)
@@ -139,7 +154,7 @@ EOF
     ;;
 esac
 exit 1
-`, egsBinaryPath, egsBinaryPath, egsConfigPath, egsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath))
+`, egsBinaryPath, egsBinaryPath, egsConfigPath, egsBinaryPath, egsBinaryPath, egsConfigPath, egsUnitPath, agsBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsBinaryPath, arsConfigPath))
 	writeExecutable(t, dir, "curl", `#!/bin/bash
 `+serviceConfigCurlTimeLimits+`url=""
 wformat=""
@@ -387,14 +402,14 @@ ExecStart=%s -config %s
 	summaryPath := filepath.Join(tmpDir, "egs-service-hardening-summary.json")
 
 	ownerships := map[string]string{
-		"/proc/" + serviceDropinPID: account,
-		egsConfigPath:               fmt.Sprintf("root:egs 640 %s", egsConfigPath),
-		dedicatedTLSDir:             fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
+		egsConfigPath:   fmt.Sprintf("root:egs 640 %s", egsConfigPath),
+		dedicatedTLSDir: fmt.Sprintf("root:egs 710 %s", dedicatedTLSDir),
 		filepath.Join(dedicatedTLSDir, "egs-server-cert.pem"): fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-cert.pem")),
 		filepath.Join(dedicatedTLSDir, "egs-server-key.pem"):  fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "egs-server-key.pem")),
 		filepath.Join(dedicatedTLSDir, "runtime-ca.pem"):      fmt.Sprintf("root:egs 640 %s", filepath.Join(dedicatedTLSDir, "runtime-ca.pem")),
 	}
 
+	maps.Copy(ownerships, fakeServiceProcesses(t, fakeBin, "egs", account, egsBinaryPath, egsConfigPath))
 	setupFakeEGSHardeningCommands(
 		t,
 		fakeBin,
