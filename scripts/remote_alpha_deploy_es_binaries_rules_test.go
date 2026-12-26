@@ -1926,6 +1926,39 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesStageApplyExitAndCheckBlocker
 			t.Fatalf("interactive cleanup failure record is %v", record)
 		}
 	})
+	t.Run("interactive cleanup failure after check-only", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		checkPath := filepath.Join(tmpDir, "check.json")
+		summaryPath := filepath.Join(tmpDir, "summary-template.json")
+		writeESBinaryDeploymentStageCheckOnlyReport(t, checkPath, goodESBinaryDeploymentStageCheckOnlyReport())
+		writeESBinaryDeploymentStageApplySummary(t, summaryPath)
+		h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkPath, summaryPath)
+		DeployESRulesUseFastRemoteInstallAndStat(t, h)
+		outputDir := filepath.Join(tmpDir, "output")
+		const runID = "rules-int-cleanup-fail-check"
+		shellBefore := `remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() {
+  local script=$1
+  shift
+  remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@"
+}
+`
+		shell := DeployESRulesStageShell(runID, outputDir, "--interactive-sudo", shellBefore)
+		output, err := runSourcedESBinaryDeploymentHelper(t, h.env("FAKE_SSH_FAIL_ON_SCRIPT=artifact_root=$2"), shell)
+		if err == nil {
+			t.Fatalf("check-only stage passed although interactive cleanup failed:\n%s", output)
+		}
+		if !strings.Contains(string(output), "cleanup could not run") {
+			t.Fatalf("check-only cleanup failure output does not name the cleanup:\n%s", output)
+		}
+		record := DeployESRulesReadJSONMap(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+		blocker, _ := record["sudo_or_preflight_blocker"].(string)
+		if record["checker_ran"] != true || record["apply_ran"] != false ||
+			record["wrapper_tooling_error"] != true || record["failure_classification"] != "wrapper_tooling_error" ||
+			!strings.Contains(blocker, "could not remove remote transient upload or artifact roots after interactive staged ES binary deployment execution") {
+			t.Fatalf("check-only cleanup failure record is %v", record)
+		}
+	})
 }
 
 func TestRemoteAlphaESBinaryDeploymentDeployESRulesStageCheckReportValidationRules(t *testing.T) {
