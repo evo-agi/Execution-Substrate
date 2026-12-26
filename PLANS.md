@@ -257,7 +257,7 @@ Implementation details and current slice constraints not to promote into stable 
 
 - host staging roots, bind-mount source paths, `.out/` proof workspaces, generated helper artifacts, and guest `/tmp` scratch
 - the internal Nomad job naming rule `exec-<run_id>`
-- the latest-allocation projection rule, stdout-only log retrieval, single task named `task`, async-only submit, and no-retry/no-reschedule slice, except that the status response may expose an opaque lifecycle projection revision without exposing the underlying selection rule or scheduler IDs
+- the single-allocation projection rule, stdout-only log retrieval, single task named `task`, async-only submit, and no-retry/no-reschedule slice, except that the status response may expose an opaque lifecycle projection revision without exposing the underlying selection rule or scheduler IDs
 - proof-only Codex shim behavior and supported-local proof bootstrap details
 - helper scripts and examples as client contracts; the HTTPS API and documented runtime handoff are the client-facing surfaces
 
