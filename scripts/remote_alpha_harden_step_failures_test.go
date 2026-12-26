@@ -1824,11 +1824,11 @@ func TestRemoteAlphaHardeningLooksForUnitFilesThatTheHostLoses(t *testing.T) {
 		t.Run(service+"/ES has a drop-in that leads into /run", func(t *testing.T) {
 			t.Parallel()
 			host := newHardeningToolHost(t, service)
-			dropin := filepath.Join(host.dir, "x.conf")
-			if err := os.Symlink("/run/systemd/no-such-folder/x.conf", dropin); err != nil {
+			leadsIntoRun := filepath.Join(host.dir, "x.conf")
+			if err := os.Symlink("/run/systemd/no-such-folder/x.conf", leadsIntoRun); err != nil {
 				t.Fatal(err)
 			}
-			output, err := host.run(t, "HARDENING_TEST_UNIT=es", "HARDENING_TEST_UNIT_CHANGE=s#^DropInPaths=.*#DropInPaths="+dropin+"#")
+			output, err := host.run(t, "HARDENING_TEST_UNIT=es", "HARDENING_TEST_UNIT_CHANGE=s#^DropInPaths=.*#DropInPaths="+leadsIntoRun+"#")
 			host.requireFailedChecks(t, output, err)
 			want := "a restart of the host removes /run/systemd/no-such-folder/x.conf, so es.service may then start with another account or not at all; " + hardeningKeepWhatTheHostLoses
 			if !strings.HasPrefix(output, want) {
