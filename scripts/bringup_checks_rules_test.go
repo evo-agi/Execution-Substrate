@@ -2282,12 +2282,12 @@ func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
 	t.Run("extracts trimmed image of enabled profile", func(t *testing.T) {
 		path := BringupChecksRulesProfileConfig(t, map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{"enabled": true, "image": "  image:tag  "},
+				"agent": map[string]any{"enabled": true, "image": "  image:tag  "},
 			},
 		})
 		run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
 		BringupChecksRulesRequireSuccess(t, run)
-		if run.stdout != "image:tag\n" || run.stderr != "" {
+		if run.stdout != "agent image:tag\n" || run.stderr != "" {
 			t.Fatalf("profile image output %q / %q", run.stdout, run.stderr)
 		}
 	})
@@ -2518,8 +2518,8 @@ func TestBringupChecksRulesRuntimeProfileGCDurability(t *testing.T) {
 	})
 	t.Run("image names are trimmed in the refusal", func(t *testing.T) {
 		path := BringupChecksRulesWriteAgentSelf(t, agent(`[{"Name":"docker","Config":{"gc":{"image":true}}}]`))
-		run := BringupChecksRulesCall(t, "runtime_profile_image_gc_policy_summary", []string{path, " img \n"}, nil, nil)
-		BringupChecksRulesRequireRefusal(t, run, "image(s): img")
+		run := BringupChecksRulesCall(t, "runtime_profile_image_gc_policy_summary", []string{path, "agent  img \n"}, nil, nil)
+		BringupChecksRulesRequireRefusal(t, run, "image(s): img\n")
 	})
 }
 
