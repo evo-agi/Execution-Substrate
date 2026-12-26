@@ -53,6 +53,7 @@ exit 0
 func setupFakeESConfigTLSPrepCommands(t *testing.T, dir, esUnitPath, esConfigPath, esBinaryPath, agsBinaryPath, agsConfigPath, arsBinaryPath, arsConfigPath, egsBinaryPath, egsConfigPath, esGroups, dsGroups string, ownerships map[string]string) {
 	t.Helper()
 
+	fakeServiceProcesses(t, dir, "es", "root:root", esBinaryPath, esConfigPath)
 	// The helper runs on Linux, whose sync takes its options.
 	writeExecutable(t, dir, "sync", "#!/bin/sh\nexit 0\n")
 	writeExecutable(t, dir, "id", fmt.Sprintf(`#!/bin/sh
@@ -155,6 +156,7 @@ ExecStart={ path=%s ; argv[]=%s -config %s ; ignore_errors=no ; start_time=[n/a]
 FragmentPath=%s
 ActiveState=active
 SubState=running
+MainPID=`+hardeningMainPIDs["es"]+`
 EOF
         ;;
       ags.service)

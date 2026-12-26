@@ -5920,11 +5920,18 @@ the files themselves:
   and ES in the same way. One of them that is stopped has no process, and its
   next start decides. `validation.<service>_service_posture` has the result as
   `status`, and `faults` names what is wrong.
+- An answer to a health check counts only when the service itself gave it. So
+  each of the four looks before its first question to a service, and again after
+  the last one, at the sockets that listen where the question goes. They must be
+  those of the service's main process, and the same ones both times. Another
+  program that holds the service's port is a failed check, and so is a service
+  that starts again in between. Right after its restart a service may not listen
+  yet: the helper waits about five seconds for it.
 - The three helpers do not check other settings of a unit, such as
   `ExecStartPre=`. When a unit of another name runs the same program, they see
-  only that it starts with the host, before the restart, as described above for
-  a second unit. They do not see a change to a unit file that comes after this
-  look.
+  only two things: before the restart, that it starts with the host, as
+  described above for a second unit, and during the health checks, that it holds
+  the port. They do not see a change to a unit file that comes after this look.
 - The ES preparation writes no unit file and does not have them loaded. It does
   not look at the account of the process either:
   `ownership_model.live_service_posture` holds the account from the unit files

@@ -1404,6 +1404,62 @@ print(json.dumps({
 PY
 }
 
+# The sockets that a process holds, by the numbers that the kernel gives them.
+remote_alpha_egs_hardening_sockets() {
+  ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/^[^>]*-> socket:\[\([0-9]*\)\]$/\1/p' || true
+}
+
+# Prints the main process of a service and its sockets that listen where a probe
+# of the service connects. Fails when a socket of another process listens there.
+# While one socket listens on an address, no other program gets the connections,
+# so the answers of the probes are those of the service when this is the same
+# before the first probe and at the last look. Right after a restart the service
+# may not listen yet, so this waits for it.
+remote_alpha_egs_hardening_listener() {
+  local service=$1 url=$2 resolve=$3
+  local try="" pid="" listening=""
+
+  for try in {1..20}; do
+    [[ "${try}" == "1" ]] || sleep 0.25
+    pid="$(systemctl show "${service}.service" -p MainPID 2>/dev/null)" || continue
+    pid="$(sed -n 's/^MainPID=//p' <<<"${pid}")"
+    # A host without IPv6 has no second table.
+    listening="$({ cat /proc/net/tcp && { ! ls /proc/net/tcp6 >/dev/null || cat /proc/net/tcp6; }; } 2>/dev/null)" || continue
+    # 0A is the state of a socket that listens.
+    listening="$(sed -n '/ 0A /p' <<<"${listening}")" || continue
+    if python3 -I - "${url}" "${resolve}" "${pid}" "$(remote_alpha_egs_hardening_sockets "${pid}")" "${listening}" 2>/dev/null <<'PY'
+import ipaddress
+import socket
+import sys
+from urllib.parse import urlsplit
+
+url, resolve, pid, held, listening = sys.argv[1:]
+# As in curl --resolve: NAME:PORT:ADDRESS.
+host = resolve.split(":", 2)[2] if resolve else urlsplit(url).hostname
+port = urlsplit(url).port
+asked = {ipaddress.ip_address(found[4][0]) for found in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+sockets = set()
+for line in listening.splitlines():
+    fields = line.split()
+    address, _, number = fields[1].partition(":")
+    # The kernel writes an address in words of four bytes in the host's order.
+    raw = bytes.fromhex(address)
+    words = [int.from_bytes(raw[at:at + 4], "big").to_bytes(4, sys.byteorder) for at in range(0, len(raw), 4)]
+    address = ipaddress.ip_address(b"".join(words))
+    address = getattr(address, "ipv4_mapped", None) or address
+    if int(number, 16) == port and (address.is_unspecified or address in asked):
+        sockets.add(fields[9])
+if not sockets or not sockets <= set(held.split()):
+    sys.exit(1)
+print(pid, *sorted(sockets))
+PY
+    then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # How a service starts the next time, which its unit files decide, and how it
 # runs now, which its last start decided. Each fault in either is one line on
 # standard error. Another service than EGS passes while it is stopped. The AGS,
@@ -1411,9 +1467,11 @@ PY
 # TestRemoteAlphaHardeningProgramCopiesMatch keeps the three identical.
 remote_alpha_egs_hardening_service_meta() {
   local service=$1
+  # What the look before the probes printed; empty for a service without probes.
+  local listener=$2
   local unit="${service}.service"
   local binary_path="" config_path="" umask=""
-  local shown="" enabled="" targets="" pid="" process_account="" process=""
+  local shown="" enabled="" targets="" pid="" process_account="" process="" sockets=""
 
   if [[ "${service}" == "${REMOTE_ALPHA_SERVICE_NAME}" ]]; then
     binary_path="${REMOTE_ALPHA_BINARY_PATH}"
@@ -1431,13 +1489,15 @@ remote_alpha_egs_hardening_service_meta() {
     process_account="$(stat -c '%U:%G' "/proc/${pid}" 2>/dev/null)" || true
     process="$(cat "/proc/${pid}/status" "/proc/${pid}/cmdline" 2>/dev/null | tr '\0' ' ')" || true
   fi
+  sockets="$(remote_alpha_egs_hardening_sockets "${pid}")"
 
   python3 -I - "${service}" "${umask}" "${binary_path}" "${config_path}" \
-    "${shown}" "${enabled}" "${targets}" "${process_account}" "${process}" <<'PY'
+    "${shown}" "${enabled}" "${targets}" "${process_account}" "${process}" \
+    "${listener}" "${sockets}" <<'PY'
 import json
 import sys
 
-service, umask, binary_path, config_path, shown, enabled, targets, process_account, process = sys.argv[1:]
+service, umask, binary_path, config_path, shown, enabled, targets, process_account, process, listener, held = sys.argv[1:]
 name = f"{service}.service"
 account = f"{service}:{service}"
 own = bool(binary_path)
@@ -1491,6 +1551,9 @@ else:
         words = process.replace("=", " ").split()
         if binary_path not in words or config_path not in words:
             faults.append(f"the main process of {name} does not run {binary_path} with {config_path}; {again}")
+answered, *sockets = listener.split() or [""]
+if listener and not (answered == unit.get("MainPID") and set(sockets) <= set(held.split())):
+    faults.append(f"the main process of {name} did not hold its port during the whole check, so the answers may come from another program; see what listens there with: ss -ltnp, then run this tool again")
 for fault in faults:
     print(fault, file=sys.stderr)
 
@@ -2183,7 +2246,8 @@ remote_alpha_egs_hardening_main() {
   local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
-  local service=""
+  local service="" listener=""
+  local ags_listener="" ars_listener="" egs_listener="" es_listener=""
   local overall_ok=true
 
   # Nobody else can write to what this makes, whatever the caller's umask.
@@ -2329,6 +2393,12 @@ remote_alpha_egs_hardening_main() {
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
 
+  egs_listener="$(remote_alpha_egs_hardening_listener egs \
+    "$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "health_probe_url" 2>/dev/null || true)" \
+    "$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "health_probe_resolve" 2>/dev/null || true)")" || egs_listener="none"
+  ags_listener="$(remote_alpha_egs_hardening_listener ags "$(remote_alpha_egs_hardening_json_field "${ags_runtime_meta_path}" "health_url" 2>/dev/null || true)" "")" || ags_listener="none"
+  es_listener="$(remote_alpha_egs_hardening_listener es "$(remote_alpha_egs_hardening_json_field "${es_runtime_meta_path}" "health_url" 2>/dev/null || true)" "")" || es_listener="none"
+
   remote_alpha_egs_hardening_health_probe_meta \
     "$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "health_probe_url" 2>/dev/null || true)" \
     "$(remote_alpha_egs_hardening_json_field "${runtime_meta_path}" "health_probe_resolve" 2>/dev/null || true)" \
@@ -2403,7 +2473,8 @@ remote_alpha_egs_hardening_main() {
     overall_ok=false
   fi
   for service in ags ars egs es; do
-    remote_alpha_egs_hardening_service_meta "${service}" >"${tmpdir}/${service}-service.json"
+    listener="${service}_listener"
+    remote_alpha_egs_hardening_service_meta "${service}" "${!listener}" >"${tmpdir}/${service}-service.json"
     if [[ "$(remote_alpha_egs_hardening_json_field "${tmpdir}/${service}-service.json" "status" 2>/dev/null || true)" != "pass" ]]; then
       overall_ok=false
     fi

@@ -1298,8 +1298,66 @@ remote_alpha_es_config_tls_prep_assert_dedicated_runtime_paths() {
     "execution-governance root CA" || return 1
 }
 
+# The sockets that a process holds, by the numbers that the kernel gives them.
+remote_alpha_es_config_tls_prep_sockets() {
+  ls -l "/proc/$1/fd" 2>/dev/null | sed -n 's/^[^>]*-> socket:\[\([0-9]*\)\]$/\1/p' || true
+}
+
+# Prints the main process of a service and its sockets that listen where a probe
+# of the service connects. Fails when a socket of another process listens there.
+# While one socket listens on an address, no other program gets the connections,
+# so the answers of the probes are those of the service when this is the same
+# before the first probe and at the last look. Right after a restart the service
+# may not listen yet, so this waits for it.
+remote_alpha_es_config_tls_prep_listener() {
+  local service=$1 url=$2 resolve=$3
+  local try="" pid="" listening=""
+
+  for try in {1..20}; do
+    [[ "${try}" == "1" ]] || sleep 0.25
+    pid="$(systemctl show "${service}.service" -p MainPID 2>/dev/null)" || continue
+    pid="$(sed -n 's/^MainPID=//p' <<<"${pid}")"
+    # A host without IPv6 has no second table.
+    listening="$({ cat /proc/net/tcp && { ! ls /proc/net/tcp6 >/dev/null || cat /proc/net/tcp6; }; } 2>/dev/null)" || continue
+    # 0A is the state of a socket that listens.
+    listening="$(sed -n '/ 0A /p' <<<"${listening}")" || continue
+    if python3 -I - "${url}" "${resolve}" "${pid}" "$(remote_alpha_es_config_tls_prep_sockets "${pid}")" "${listening}" 2>/dev/null <<'PY'
+import ipaddress
+import socket
+import sys
+from urllib.parse import urlsplit
+
+url, resolve, pid, held, listening = sys.argv[1:]
+# As in curl --resolve: NAME:PORT:ADDRESS.
+host = resolve.split(":", 2)[2] if resolve else urlsplit(url).hostname
+port = urlsplit(url).port
+asked = {ipaddress.ip_address(found[4][0]) for found in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+sockets = set()
+for line in listening.splitlines():
+    fields = line.split()
+    address, _, number = fields[1].partition(":")
+    # The kernel writes an address in words of four bytes in the host's order.
+    raw = bytes.fromhex(address)
+    words = [int.from_bytes(raw[at:at + 4], "big").to_bytes(4, sys.byteorder) for at in range(0, len(raw), 4)]
+    address = ipaddress.ip_address(b"".join(words))
+    address = getattr(address, "ipv4_mapped", None) or address
+    if int(number, 16) == port and (address.is_unspecified or address in asked):
+        sockets.add(fields[9])
+if not sockets or not sockets <= set(held.split()):
+    sys.exit(1)
+print(pid, *sorted(sockets))
+PY
+    then
+      return 0
+    fi
+  done
+  return 1
+}
+
 remote_alpha_es_config_tls_prep_service_meta() {
   local service_name=$1
+  # What the look before the probes printed, for the service that they ask.
+  local listener=${2:-}
   local unit_name="${service_name}"
   if [[ "${unit_name}" != *.service ]]; then
     unit_name="${unit_name}.service"
@@ -1307,18 +1365,23 @@ remote_alpha_es_config_tls_prep_service_meta() {
 
   # A read that fails gives no account, so that it never looks like a service
   # that runs as root by default.
-  local shown=""
-  shown="$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState 2>/dev/null)" || shown=""
+  local shown="" pid=""
+  shown="$(systemctl show "${unit_name}" -p User -p Group -p ExecStart -p FragmentPath -p ActiveState -p SubState -p MainPID 2>/dev/null)" || shown=""
+  pid="$(sed -n 's/^MainPID=//p' <<<"${shown}")"
 
   python3 -I - "${service_name}" \
     "${shown}" \
-    "$(remote_alpha_es_config_tls_prep_systemctl_state is-enabled "${unit_name}")" <<'PY'
+    "$(remote_alpha_es_config_tls_prep_systemctl_state is-enabled "${unit_name}")" \
+    "${listener}" \
+    "$(remote_alpha_es_config_tls_prep_sockets "${pid}")" <<'PY'
 import json
 import sys
 
 service_name = sys.argv[1]
 show_output = sys.argv[2]
 enabled = sys.argv[3].strip() == "true"
+answered, *sockets = sys.argv[4].split() or [""]
+held = sys.argv[5].split()
 
 values = {
     "service": service_name,
@@ -1332,6 +1395,9 @@ values = {
     "sub_state": "",
     "effective_user": "",
     "effective_group": "",
+    # Whether the main process of the service has held the port that the probes
+    # ask since before the first of them.
+    "holds_port": False,
 }
 
 for raw in show_output.splitlines():
@@ -1355,6 +1421,8 @@ for raw in show_output.splitlines():
         values["active"] = value == "active"
     elif key == "SubState":
         values["sub_state"] = value
+    elif key == "MainPID":
+        values["holds_port"] = answered == value and set(sockets) <= set(held)
 
 print(json.dumps(values, sort_keys=True))
 PY
@@ -1889,6 +1957,8 @@ if restart_result == "failed":
     blockers.append("es.service could not be restarted")
 if es_meta.get("active") is not True:
     blockers.append("es.service is not active")
+if es_meta.get("holds_port") is not True:
+    blockers.append("the main process of es.service did not hold its port during the whole check, so the answers may come from another program; see what listens there with: ss -ltnp, then run this tool again")
 if service_identity_root_default and not post_service_identity_root_default:
     blockers.append("es.service does not resolve to root(default) after its restart")
 if es_health.get("status") != "pass":
@@ -2072,6 +2142,7 @@ remote_alpha_es_config_tls_prep_main() {
   local service_account_status=""
   local check_only_ok=""
   local restart_result="not_run"
+  local es_listener=""
 
   remote_alpha_es_config_tls_prep_require_pinned_slice_inputs || return 1
   remote_alpha_es_config_tls_prep_defaults
@@ -2175,7 +2246,7 @@ remote_alpha_es_config_tls_prep_main() {
   remote_alpha_es_config_tls_prep_config_rewrite_scope_meta "${source_config_copy_path}" "${planned_config_path}" >"${rewrite_scope_meta_path}"
 
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "check_only" ]]; then
-    remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${es_meta_path}"
+    es_listener="$(remote_alpha_es_config_tls_prep_listener es "$(remote_alpha_es_config_tls_prep_json_field "${source_runtime_meta_path}" "health_url" 2>/dev/null || true)" "")" || es_listener="none"
     remote_alpha_es_config_tls_prep_service_meta "ags" >"${ags_meta_path}"
     remote_alpha_es_config_tls_prep_service_meta "ars" >"${ars_meta_path}"
     remote_alpha_es_config_tls_prep_service_meta "egs" >"${egs_meta_path}"
@@ -2192,6 +2263,9 @@ remote_alpha_es_config_tls_prep_main() {
       "${health_env_meta_path}" \
       "${es_contract_result_path}" \
       "${es_contract_error_path}" >"${es_contract_meta_path}" || true
+
+    # After the probes, to see which process answered them.
+    remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" "${es_listener}" >"${es_meta_path}"
 
     remote_alpha_es_config_tls_prep_ownership_meta "${runtime_meta_path}" inspect >"${ownership_meta_path}"
 
@@ -2262,7 +2336,7 @@ remote_alpha_es_config_tls_prep_main() {
   restart_result="done"
   systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || restart_result="failed"
 
-  remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${es_meta_path}"
+  es_listener="$(remote_alpha_es_config_tls_prep_listener es "$(remote_alpha_es_config_tls_prep_json_field "${runtime_meta_path}" "health_url" 2>/dev/null || true)" "")" || es_listener="none"
   remote_alpha_es_config_tls_prep_service_meta "ags" >"${ags_meta_path}"
   remote_alpha_es_config_tls_prep_service_meta "ars" >"${ars_meta_path}"
   remote_alpha_es_config_tls_prep_service_meta "egs" >"${egs_meta_path}"
@@ -2279,6 +2353,9 @@ remote_alpha_es_config_tls_prep_main() {
     "${health_env_meta_path}" \
     "${es_contract_result_path}" \
     "${es_contract_error_path}" >"${es_contract_meta_path}" || true
+
+  # After the probes, to see which process answered them.
+  remote_alpha_es_config_tls_prep_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" "${es_listener}" >"${es_meta_path}"
 
   remote_alpha_es_config_tls_prep_ownership_meta "${runtime_meta_path}" >"${ownership_meta_path}"
 

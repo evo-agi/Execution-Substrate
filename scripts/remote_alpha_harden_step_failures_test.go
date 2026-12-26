@@ -1,6 +1,8 @@
 package scripts_test
 
 import (
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,8 +11,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The AGS, ARS and EGS hardening and the ES config/TLS preparation ("es"
@@ -307,6 +311,14 @@ getent() {
   fi
   command getent "$@"
 }
+ls() {
+  command ls "${@/#\/proc/${HARDENING_TEST_PROC}}"
+}
+# A tool sleeps while it waits for a service to listen.
+sleep() {
+  hardening_test_waits=$((${hardening_test_waits:-0} + 1))
+  eval "${HARDENING_TEST_AT_WAIT:-}"
+}
 stat() {
   if [[ "$*" == "-c %U:%G /proc/"* ]]; then
     command cat "${HARDENING_TEST_PROC}/${3#/proc/}/account"
@@ -398,6 +410,7 @@ grep() {
   env grep "$@"
 }
 curl() {
+  eval "${HARDENING_TEST_AT_PROBE:-}"
   # The address comes last.
   if [[ -n "${HARDENING_TEST_UNIT_CHANGE_ON_DISK:-}" && "${!#}" == *"${HARDENING_TEST_UNIT_CHANGE_AT}" ]]; then
     printf '%s' "${HARDENING_TEST_UNIT_CHANGE_ON_DISK}" >"${HARDENING_TEST_STEPS}.unit"
@@ -462,12 +475,44 @@ else:
 // systemctl.
 var hardeningMainPIDs = map[string]string{"ags": "4201", "ars": "4202", "egs": "4203", "es": "4204"}
 
+// hardeningListeners has the listening socket of each service, as its line in
+// /proc/net/tcp: address and port, state, account and number of the socket. The
+// kernel prints the bytes of an address in the host's order, last one first.
+var hardeningListeners = map[string]string{
+	"ags": hardeningSocketLine("0A00000A:20FC", "0A", "84440"),
+	"ars": hardeningSocketLine("0100007F:20FA", "0A", "84420"),
+	"egs": hardeningSocketLine("0100007F:20FB", "0A", "84430"),
+	"es":  hardeningSocketLine("0A00000A:20FD", "0A", "84450"),
+}
+
+func hardeningSocketLine(address, state, number string) string {
+	return fmt.Sprintf("   0: %s 00000000:0000 %s 00000000:00000000 00:00000000 00000000   990        0 %s 1 0000000000000000 100 0 0 10 0\n", address, state, number)
+}
+
+// hardeningSocketNumber is the number of the service's listening socket.
+func hardeningSocketNumber(service string) string {
+	return strings.Fields(hardeningListeners[service])[9]
+}
+
 // hardeningProcFolder makes a folder that stands in for /proc. Each of the four
 // services runs as itself there, and the given one as the given account. The
-// file account is what stat says about the process.
+// file account is what stat says about the process. Each main process holds the
+// socket that listens at the address of its service.
 func hardeningProcFolder(t *testing.T, service, account, binary, config string) string {
 	t.Helper()
 	proc := t.TempDir()
+	const header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+	if err := os.Mkdir(filepath.Join(proc, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"tcp":  header + hardeningListeners["ags"] + hardeningListeners["ars"] + hardeningListeners["egs"] + hardeningListeners["es"],
+		"tcp6": header,
+	} {
+		if err := os.WriteFile(filepath.Join(proc, "net", name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for other, pid := range hardeningMainPIDs {
 		files := map[string]string{
 			"account": other + ":" + other + "\n",
@@ -486,18 +531,32 @@ func hardeningProcFolder(t *testing.T, service, account, binary, config string) 
 				t.Fatal(err)
 			}
 		}
+		if err := os.Mkdir(filepath.Join(proc, pid, "fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for descriptor, target := range map[string]string{
+			"0": "/dev/null",
+			"3": "socket:[" + hardeningSocketNumber(other) + "]",
+			"4": "socket:[70000]",
+		} {
+			if err := os.Symlink(target, filepath.Join(proc, pid, "fd", descriptor)); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	return proc
 }
 
-// fakeServiceProcesses makes a cat for the files in /proc, and returns the
-// answers of stat.
+// fakeServiceProcesses makes a cat and an ls for the files in /proc, and
+// returns the answers of stat.
 func fakeServiceProcesses(t *testing.T, bin, service, account, binary, config string) map[string]string {
 	t.Helper()
 	proc := hardeningProcFolder(t, service, account, binary, config)
-	writeExecutable(t, bin, "cat", fmt.Sprintf(`#!/bin/bash
-exec /bin/cat "${@/#\/proc/%s}"
-`, proc))
+	for _, name := range []string{"cat", "ls"} {
+		writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/bash
+exec /bin/%s "${@/#\/proc/%s}"
+`, name, proc))
+	}
 	owners := map[string]string{}
 	for _, pid := range hardeningMainPIDs {
 		owners["/proc/"+pid] = strings.TrimSuffix(mustRead(t, filepath.Join(proc, pid, "account")), "\n")
@@ -686,10 +745,8 @@ func newHardeningToolHost(t *testing.T, service string) *hardeningToolHost {
 		host.body += esPreparationCopyStandIn
 	}
 	host.body += host.prefix + "main\n"
-	if service != "es" {
-		// The process of before the restart.
-		host.proc = hardeningProcFolder(t, service, "root:root", binary, config)
-	}
+	// The process of before the restart.
+	host.proc = hardeningProcFolder(t, service, "root:root", binary, config)
 	host.env = envWithPath(bin,
 		"HARDENING_TEST_PROC="+host.proc,
 		"REMOTE_ALPHA_SUMMARY_PATH="+host.summary,
@@ -1201,7 +1258,7 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 				var blockers []any
 				if service == "es" {
 					if account.unreadable != "" {
-						blockers = append(blockers, "es.service is not active")
+						blockers = append(blockers, "es.service is not active", hardeningNotItsPort("es"))
 					}
 					blockers = append(blockers, "es.service does not resolve to root(default) after its restart")
 				} else {
@@ -1496,11 +1553,15 @@ func TestRemoteAlphaHardeningSeesUnitFilesThatChange(t *testing.T) {
 					// Whether it starts with the host is its own tool's matter.
 					output, err := host.run(t, "HARDENING_TEST_UNIT="+other, "HARDENING_TEST_UNIT_CHANGE="+state.change, "HARDENING_TEST_ENABLED=disabled")
 					if state.fails == "" {
-						if err != nil {
-							t.Fatalf("the tool ended with %v and printed:\n%s", err, output)
+						// A stopped service answers no probe. So when the tool asks it and
+						// gets an answer, that is from another program.
+						probed := slices.Contains(hardeningProbedServices[service], other)
+						status, fault := "pass", ""
+						if probed {
+							status, fault = "fail", hardeningNotItsPort(other)
 						}
-						host.requireResult(t, true)
-						requirePosture(t, host, "pass", "", map[string]any{"active": false, "enabled": false, "process_user": "", "process_group": "", "effective_user": other, "effective_group": other})
+						host.requireAnswersCount(t, output, err, other, !probed)
+						requirePosture(t, host, status, fault, map[string]any{"active": false, "enabled": false, "process_user": "", "process_group": "", "effective_user": other, "effective_group": other})
 						return
 					}
 					host.requireFailedChecks(t, output, err)
@@ -2023,6 +2084,225 @@ remote_alpha_es_config_tls_prep_config_rewrite_scope_meta() {
 	host.requireFailedChecks(t, output, err, "planned ES config rewrite scope is broader than the allowed config/TLS path rewrite slice")
 }
 
+// hardeningNotItsPort is what a tool says about a service whose answers do not
+// count.
+func hardeningNotItsPort(service string) string {
+	return "the main process of " + service + ".service did not hold its port during the whole check, so the answers may come from another program; see what listens there with: ss -ltnp, then run this tool again"
+}
+
+// hardeningProbedServices has the services that each tool asks.
+var hardeningProbedServices = map[string][]string{
+	"ags": {"ags"},
+	"ars": {"ars", "ags"},
+	"egs": {"egs", "ags", "es"},
+	"es":  {"es"},
+}
+
+// hardeningListenerChange has shell that changes who listens at the address of a
+// service, for the folder that stands in for /proc.
+type hardeningListenerChange struct {
+	pid, number, address, port string
+}
+
+func newHardeningListenerChange(service string) hardeningListenerChange {
+	at := strings.Fields(hardeningListeners[service])[1]
+	address, port, _ := strings.Cut(at, ":")
+	return hardeningListenerChange{hardeningMainPIDs[service], hardeningSocketNumber(service), address, port}
+}
+
+func (change hardeningListenerChange) descriptor() string {
+	return `"${HARDENING_TEST_PROC}/` + change.pid + `/fd/3"`
+}
+
+func (change hardeningListenerChange) add(address, port, state, number string) string {
+	line := strings.TrimSuffix(hardeningSocketLine(address+":"+port, state, number), "\n")
+	table := "tcp"
+	if len(address) == 32 {
+		table = "tcp6"
+	}
+	return `printf '%s\n' '` + line + `' >>"${HARDENING_TEST_PROC}/net/` + table + `"; `
+}
+
+// moveTo gives the socket of the service another line.
+func (change hardeningListenerChange) moveTo(address, port, state string) string {
+	return change.remove() + change.add(address, port, state, change.number)
+}
+
+func (change hardeningListenerChange) remove() string {
+	return `sed '/ ` + change.number + ` /d' "${HARDENING_TEST_PROC}/net/tcp" >"${HARDENING_TEST_PROC}/left"; mv "${HARDENING_TEST_PROC}/left" "${HARDENING_TEST_PROC}/net/tcp"; `
+}
+
+// hardeningFailedRead makes the calls of a command that name something print
+// what they would, and then fail.
+func hardeningFailedRead(command, name string) string {
+	return `eval "original_$(declare -f ` + command + ` || echo '` + command + `() { env ` + command + ` "$@"; }')"
+` + command + `() {
+  original_` + command + ` "$@"
+  [[ "$*" != *"` + name + `" ]]
+}`
+}
+
+// TestRemoteAlphaHardeningListenerIsTheMainProcess checks one look at who
+// listens where a probe of a service connects.
+func TestRemoteAlphaHardeningListenerIsTheMainProcess(t *testing.T) {
+	t.Parallel()
+	const everyIPv4, everyIPv6, another, other = "00000000", "00000000000000000000000000000000", "0200007F", "99999"
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		change := newHardeningListenerChange(service)
+		address, port := change.address, change.port
+		bytes, err := hex.DecodeString(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		number, err := strconv.ParseUint(port, 16, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := fmt.Sprintf("%d.%d.%d.%d", bytes[3], bytes[2], bytes[1], bytes[0])
+		for _, test := range []struct {
+			name, change string
+			// sockets are those that the look prints; none when it fails.
+			sockets string
+		}{
+			{"right", "", change.number},
+			{"on every address", change.moveTo(everyIPv4, port, "0A"), change.number},
+			{"on every IPv6 address", change.moveTo(everyIPv6, port, "0A"), change.number},
+			{"on an IPv6 socket at the IPv4 address", change.moveTo("0000000000000000FFFF0000"+address, port, "0A"), change.number},
+			{"on a host without IPv6", `rm -f "${HARDENING_TEST_PROC}/net/tcp6"`, change.number},
+			{"on two sockets", change.add(everyIPv4, port, "0A", "70000"), "70000 " + change.number},
+			{"another process listens on another address", change.add(another, port, "0A", other), change.number},
+			{"another process listens on another port", change.add(address, "20F0", "0A", other), change.number},
+			{"another process has a connection there", change.add(address, port, "01", other), change.number},
+
+			{"another process holds the socket", "rm -f " + change.descriptor(), ""},
+			{"nothing listens", change.remove(), ""},
+			{"another process listens there too", change.add(address, port, "0A", other), ""},
+			{"another process listens on every address too", change.add(everyIPv4, port, "0A", other), ""},
+			{"another process listens on every IPv6 address too", change.add(everyIPv6, port, "0A", other), ""},
+			{"on another address", change.moveTo(another, port, "0A"), ""},
+			{"on another port", change.moveTo(address, "20F0", "0A"), ""},
+			{"the socket does not listen", change.moveTo(address, port, "01"), ""},
+			{"a file has the name of the socket", "rm -f " + change.descriptor() + "; ln -s '/tmp/a -> socket:[" + change.number + "]' " + change.descriptor(), ""},
+			// These reads end with an error after they have printed all.
+			{"the sockets cannot be read", hardeningFailedRead("cat", "/proc/net/tcp"), ""},
+			{"the sockets that listen cannot be read", hardeningFailedRead("sed", "/ 0A /p"), ""},
+			{"the IPv6 sockets cannot be read", hardeningFailedRead("cat", "/proc/net/tcp6"), ""},
+			{"the main process cannot be read", "HARDENING_TEST_UNIT_UNREADABLE=yes", ""},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				functions, _ := strings.CutSuffix(host.body, host.prefix+"main\n")
+				for _, probe := range []string{
+					fmt.Sprintf("https://%s:%d/health ''", plain, number),
+					fmt.Sprintf("https://name.invalid:%d/health name.invalid:%d:%s", number, number, plain),
+				} {
+					// The first wait ends this: here nothing changes any more.
+					host.body = functions + "REMOTE_ALPHA_SERVICE_NAME=" + service + "\n" + test.change + "\nsleep() {\n  exit 3\n}\n" + host.prefix + "listener " + service + " " + probe + "\n"
+					output, err := host.run(t)
+					if test.sockets != "" {
+						if want := change.pid + " " + test.sockets + "\n"; err != nil || output != want {
+							t.Errorf("the look at %s ended with %v and printed %q, want %q", probe, err, output, want)
+						}
+						// The next look finds what this one left.
+						continue
+					}
+					var exit *exec.ExitError
+					if !errors.As(err, &exit) || exit.ExitCode() != 3 || output != "" {
+						t.Errorf("the look at %s ended with %v and printed %q, want it to find nothing", probe, err, output)
+					}
+				}
+			})
+		}
+	})
+}
+
+// TestRemoteAlphaHardeningCountsOnlyTheServicesAnswers lets every probe succeed
+// and changes who listens. The main process of each service that a tool asks
+// has to hold its port from before the first probe to the last look.
+func TestRemoteAlphaHardeningCountsOnlyTheServicesAnswers(t *testing.T) {
+	t.Parallel()
+	forEachHardeningTool(t, func(t *testing.T, service string) {
+		run := func(name, probed string, ok bool, env ...string) {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, env...)
+				host.requireAnswersCount(t, output, err, probed, ok)
+			})
+		}
+		for _, probed := range hardeningProbedServices[service] {
+			change := newHardeningListenerChange(probed)
+			run("another process holds the port of "+probed, probed, false, "HARDENING_TEST_AT_RESTART=rm "+change.descriptor())
+			run(probed+" gives its port away at the first probe", probed, false, "HARDENING_TEST_AT_PROBE=rm -f "+change.descriptor())
+			run(probed+" gets its port only at the first probe", probed, false,
+				"HARDENING_TEST_AT_RESTART=mv "+change.descriptor()+` "${HARDENING_TEST_PROC}/3"`,
+				`HARDENING_TEST_AT_PROBE=[[ ! -L "${HARDENING_TEST_PROC}/3" ]] || mv "${HARDENING_TEST_PROC}/3" `+change.descriptor())
+		}
+		change := newHardeningListenerChange(service)
+		// The new process has the descriptors of the old one, so only its number
+		// tells the two apart.
+		run("the service starts again after the first probe", service, false, `HARDENING_TEST_AT_PROBE=cp -R "${HARDENING_TEST_PROC}/`+change.pid+`/." "${HARDENING_TEST_PROC}/4299"; HARDENING_TEST_UNIT_CHANGE='s/^MainPID=.*/MainPID=4299/'`)
+		run("the service listens a little after its restart", service, true,
+			"HARDENING_TEST_AT_RESTART=mv "+change.descriptor()+` "${HARDENING_TEST_PROC}/3"`,
+			`HARDENING_TEST_AT_WAIT=[[ "${hardening_test_waits}" != 19 ]] || mv "${HARDENING_TEST_PROC}/3" `+change.descriptor())
+	})
+
+	// The ARS and EGS hardening ask by the name in the certificate, and tell curl
+	// the address.
+	for _, service := range []string{"ars", "egs"} {
+		t.Run(service+"/the certificate has only a name", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			name := "server." + service + ".invalid"
+			now := time.Now()
+			ca, caKey, _ := remoteAlphaGenerateCA(t, now, now.Add(time.Hour))
+			certificate, _ := remoteAlphaGenerateLeaf(t, ca, caKey, name, x509.ExtKeyUsageClientAuth, now, now.Add(time.Hour))
+			writeFile(t, filepath.Join(host.dir, "tls", service+"-server-cert.pem"), certificate, 0o600)
+			output, err := host.run(t, "HARDENING_TEST_ANSWER_AT="+name+map[string]string{"ars": ":8442/health", "egs": ":8443/health"}[service],
+				`HARDENING_TEST_ANSWER={"status":"healthy","ready":true,"service":"`+map[string]string{"ars": "artifact-registry", "egs": "execution-governance"}[service]+`","additional_properties":{"dependencies":{"storage":"healthy"}}}\n200`)
+			host.requireAnswersCount(t, output, err, service, true)
+			if got := string(mustRead(t, host.summary)); !strings.Contains(got, "https://"+name) {
+				t.Errorf("the tool did not ask %s", name)
+			}
+		})
+	}
+}
+
+// requireAnswersCount checks whether the tool takes the answers of the service.
+func (host *hardeningToolHost) requireAnswersCount(t *testing.T, output string, err error, probed string, ok bool) {
+	t.Helper()
+	if ok {
+		if err != nil || output != host.summary+"\n" {
+			t.Errorf("the tool ended with %v and printed:\n%s", err, output)
+		}
+		host.requireResult(t, true)
+		return
+	}
+	if host.service == "es" {
+		host.requireFailedChecks(t, output, err, hardeningNotItsPort("es"))
+		return
+	}
+	host.requireFailedChecks(t, output, err)
+	assertContainsAll(t, "output", output, hardeningNotItsPort(probed)+"\n")
+}
+
+// The ES preparation asks ES in check-only mode too.
+func TestRemoteAlphaESConfigTLSPrepCheckOnlyCountsOnlyTheAnswersOfES(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	host.body = strings.TrimSuffix(host.body, "\n") + " --check-only\n"
+	if err := os.Remove(filepath.Join(host.proc, hardeningMainPIDs["es"], "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	output, err := host.run(t)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Errorf("check-only ended with %v, want exit status 1", err)
+	}
+	assertContainsAll(t, "output", output, hardeningNotItsPort("es"))
+}
+
 // TestRemoteAlphaHardeningProgramCopiesMatch keeps the programs that the tools
 // share identical. Each tool is staged alone, so each carries its own copy.
 func TestRemoteAlphaHardeningProgramCopiesMatch(t *testing.T) {
@@ -2067,6 +2347,30 @@ func TestRemoteAlphaHardeningProgramCopiesMatch(t *testing.T) {
 				want = source
 			case source != want:
 				t.Errorf("the %s program of %s differs from the other tools'; make them the same", program.name, tool)
+			}
+		}
+	}
+
+	// These functions are the same as a whole, but for the prefix.
+	for _, function := range []string{"sockets", "listener"} {
+		var want string
+		for _, service := range []string{"ags", "ars", "egs", "es"} {
+			tool := "harden_" + service + "_service"
+			if service == "es" {
+				tool = "prepare_es_config_tls"
+			}
+			prefix := hardeningToolPrefix(service)
+			script := mustRead(t, filepath.Join(executionSubstrateRepoRoot, "scripts", "internal", "remote_alpha_"+tool+".sh"))
+			_, body, _ := strings.Cut(script, "\n"+prefix+function+"() {\n")
+			body, _, found := strings.Cut(body, "\n}\n")
+			body = strings.ReplaceAll(body, prefix, "")
+			switch {
+			case !found:
+				t.Errorf("%s has no function %s", tool, function)
+			case want == "":
+				want = body
+			case body != want:
+				t.Errorf("the function %s of %s differs from the other tools'; make them the same", function, tool)
 			}
 		}
 	}
