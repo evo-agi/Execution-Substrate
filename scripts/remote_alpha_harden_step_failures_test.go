@@ -2114,6 +2114,19 @@ func (change hardeningListenerChange) descriptor() string {
 	return `"${HARDENING_TEST_PROC}/` + change.pid + `/fd/3"`
 }
 
+// startAgain gives the service another main process. It has the descriptors of
+// the old one, so only its number tells the two apart.
+func (change hardeningListenerChange) startAgain() string {
+	return `{ cp -R "${HARDENING_TEST_PROC}/` + change.pid + `/." "${HARDENING_TEST_PROC}/4299"; HARDENING_TEST_UNIT_CHANGE='s/^MainPID=.*/MainPID=4299/'; }`
+}
+
+// hardeningAtLastProbe is the condition under which HARDENING_TEST_AT_PROBE
+// sees the last question of the tool.
+func hardeningAtLastProbe(service string) string {
+	probes := hardeningToolProbes[service]
+	return `[[ "${!#}" != *"` + probes[len(probes)-1].address + `" ]] || `
+}
+
 func (change hardeningListenerChange) add(address, port, state, number string) string {
 	line := strings.TrimSuffix(hardeningSocketLine(address+":"+port, state, number), "\n")
 	table := "tcp"
@@ -2240,9 +2253,8 @@ func TestRemoteAlphaHardeningCountsOnlyTheServicesAnswers(t *testing.T) {
 				`HARDENING_TEST_AT_PROBE=[[ ! -L "${HARDENING_TEST_PROC}/3" ]] || mv "${HARDENING_TEST_PROC}/3" `+change.descriptor())
 		}
 		change := newHardeningListenerChange(service)
-		// The new process has the descriptors of the old one, so only its number
-		// tells the two apart.
-		run("the service starts again after the first probe", service, false, `HARDENING_TEST_AT_PROBE=cp -R "${HARDENING_TEST_PROC}/`+change.pid+`/." "${HARDENING_TEST_PROC}/4299"; HARDENING_TEST_UNIT_CHANGE='s/^MainPID=.*/MainPID=4299/'`)
+		run("the service starts again after the first probe", service, false, "HARDENING_TEST_AT_PROBE="+change.startAgain())
+		run("the service starts again at the last probe", service, false, "HARDENING_TEST_AT_PROBE="+hardeningAtLastProbe(service)+change.startAgain())
 		run("the service listens a little after its restart", service, true,
 			"HARDENING_TEST_AT_RESTART=mv "+change.descriptor()+` "${HARDENING_TEST_PROC}/3"`,
 			`HARDENING_TEST_AT_WAIT=[[ "${hardening_test_waits}" != 19 ]] || mv "${HARDENING_TEST_PROC}/3" `+change.descriptor())
@@ -2290,17 +2302,29 @@ func (host *hardeningToolHost) requireAnswersCount(t *testing.T, output string, 
 // The ES preparation asks ES in check-only mode too.
 func TestRemoteAlphaESConfigTLSPrepCheckOnlyCountsOnlyTheAnswersOfES(t *testing.T) {
 	t.Parallel()
-	host := newHardeningToolHost(t, "es")
-	host.body = strings.TrimSuffix(host.body, "\n") + " --check-only\n"
-	if err := os.Remove(filepath.Join(host.proc, hardeningMainPIDs["es"], "fd", "3")); err != nil {
-		t.Fatal(err)
+	change := newHardeningListenerChange("es")
+	for _, tc := range []struct{ name, atProbe string }{
+		{"another process holds the port", ""},
+		{"ES starts again after the first probe", change.startAgain()},
+		{"ES starts again at the last probe", hardeningAtLastProbe("es") + change.startAgain()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, "es")
+			host.body = strings.TrimSuffix(host.body, "\n") + " --check-only\n"
+			if tc.atProbe == "" {
+				if err := os.Remove(filepath.Join(host.proc, change.pid, "fd", "3")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output, err := host.run(t, "HARDENING_TEST_AT_PROBE="+tc.atProbe)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Errorf("check-only ended with %v, want exit status 1", err)
+			}
+			assertContainsAll(t, "output", output, hardeningNotItsPort("es"))
+		})
 	}
-	output, err := host.run(t)
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-		t.Errorf("check-only ended with %v, want exit status 1", err)
-	}
-	assertContainsAll(t, "output", output, hardeningNotItsPort("es"))
 }
 
 // TestRemoteAlphaHardeningProgramCopiesMatch keeps the programs that the tools
