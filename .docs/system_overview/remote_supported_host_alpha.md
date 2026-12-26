@@ -8417,13 +8417,15 @@ What it owns, and nothing else:
   installed ruleset at boot and then fails unless both tables exist (`nft -f`
   succeeds on an empty file and loads nothing)
 - sshd drop-in `/etc/ssh/sshd_config.d/00-execution-substrate-host-access.conf`
-- a transient `es-host-firewall-rollback` timer and the records of an apply
+- a transient `es-host-firewall-rollback` service and the records of an apply
   that awaits `--confirm`, under `/var/lib/es-host-firewall`. They are on
   disk so that an apply cut short by a reboot (which also ends the timer)
   stays visible: its marker makes `--status` report it and `--plan` and
   `--apply` refuse until `--rollback` runs. At boot the loaded tables are
   the installed ruleset (or none), while the unconfirmed sshd drop-in may
-  still be in place
+  still be in place. A rollback that has not finished leaves the marker too
+- `/run/es-host-firewall.lock`, which only root can open: one `--apply`,
+  `--confirm` or `--rollback` runs at a time, and a second one refuses
 
 It reloads sshd. It does not touch other sshd files, Vault, Nomad, Docker or
 ES, and reads no secrets.
@@ -8535,10 +8537,25 @@ Modes:
   newly blocked listener is accepted, the sshd checks, no earlier apply
   awaiting confirm or left unconfirmed), then it arms the rollback
   timer (`ROLLBACK_SECONDS`, default 180), loads the ruleset, installs and
-  checks the drop-in and reloads sshd. Existing sessions stay
+  checks the drop-in and reloads sshd. Existing sessions stay. The rollback
+  timer is the service `es-host-firewall-rollback`, which waits until a fixed
+  time and then rolls back. It is no timer of systemd, because systemd counts
+  the time of one set with `--on-active` from zero again when it reloads. A
+  restart of the service, as after an update of a library, does not begin the time
+  again, and systemd starts it again when it was killed or has failed. `systemctl
+  isolate` leaves it alone, also with emergency mode. `systemctl stop` of it and a
+  reboot end it without a rollback. When the time of the rollback comes before
+  `--apply` has ended, `--apply` restores the state from before.
+  While systemd re-executes itself, it answers nobody: so all modes ask up to
+  ten times, and without an answer `--apply` restores the state from before, and
+  `--confirm` installs nothing. When the rollback cannot restore the rules or the
+  drop-in, or sshd does not reload, it does the rest, and systemd runs it again
+  after 5 seconds, until all of it has worked. Until then `--status` says so, and
+  `--confirm` refuses. `--rollback` ends it too
 - `--confirm`: only from an SSH connection opened after `--apply` and with
   the same settings; installs the ruleset and unit, keeps the drop-in and
-  cancels the timer. Every file it installs (and the drop-in `--apply`
+  cancels the timer. When the rollback has already begun, it lets the rollback
+  finish and installs nothing. Every file it installs (and the drop-in `--apply`
   installs) is written to a temporary file, flushed to disk, renamed into
   place, and its directory flushed, so a crash or power cut leaves the old
   file or the new one, never an empty one. The new connection must come from an address inside
@@ -8565,7 +8582,8 @@ Modes:
 - `--rollback`: removes both tables, the unit, the installed files, the
   records of an earlier `--apply` under `/var/lib/es-host-firewall` and the
   drop-in (only when it carries the script's marker) and reloads sshd; the
-  settings file stays
+  settings file stays. When sshd does not reload, `--rollback` fails and can be
+  run again
 - `--render`: prints the ruleset for the current settings
 
 Recovery: SSH reaches the box only from `SSH_SOURCES`. If the operator's
