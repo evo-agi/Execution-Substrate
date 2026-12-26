@@ -288,8 +288,11 @@ func TestStagingCustodyRulesReadDirectoryEntriesSortsAndReportsErrors(t *testing
 	}
 	dirFD, err := unix.Open(workspace, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	rulesMust(t, err)
-	entries, err := readDirectoryEntries(dirFD)
+	entries, err := readDirectoryEntries(dirFD, 3)
 	rulesMust(t, err)
+	if _, err := readDirectoryEntries(dirFD, 2); !errors.Is(err, errResultTooLarge) {
+		t.Fatalf("three entries with a limit of two: error = %v, want %v", err, errResultTooLarge)
+	}
 	rulesMust(t, unix.Close(dirFD))
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -300,7 +303,7 @@ func TestStagingCustodyRulesReadDirectoryEntriesSortsAndReportsErrors(t *testing
 	}
 	fileFD, err := unix.Open(filepath.Join(workspace, "a"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	rulesMust(t, err)
-	_, err = readDirectoryEntries(fileFD)
+	_, err = readDirectoryEntries(fileFD, 1)
 	rulesMust(t, unix.Close(fileFD))
 	rulesRefuse(t, err, "directory read from a regular file descriptor")
 }

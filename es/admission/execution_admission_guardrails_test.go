@@ -43,6 +43,7 @@ func TestResolvedExecutionPlanSourcePrivacyGuardrails(t *testing.T) {
 		"resolvedRuntimeMountInputs":      false,
 		"resolvedRestartPolicy":           false,
 		"resolvedReschedulePolicy":        false,
+		"resolvedAgentContainer":          false,
 		"resolvedJobEnvelope":             false,
 		"resolvedCodexCredentialLocation": false,
 		"resolvedAuthorityPlan":           false,
@@ -496,7 +497,7 @@ func TestFiniteSemanticShapeGuardrailsRejectMutants(t *testing.T) {
 			name:     "payload sourced from artifact identity",
 			validate: validatePlanBoundedSourceInventories,
 			mutate: func(sources map[string]string) {
-				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "payloadDigest:           prepared.artifact.payloadDigest", "payloadDigest:           prepared.admittedRequest.Invocation.ArtifactDigest", 1)
+				sources["resolved_execution_plan.go"] = strings.Replace(sources["resolved_execution_plan.go"], "prepared.artifact.payloadDigest,", "prepared.admittedRequest.Invocation.ArtifactDigest,", 1)
 			},
 		},
 		{
@@ -1340,7 +1341,7 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 			return fmt.Errorf("provider projection rereads forbidden post-freeze source %q", forbidden)
 		}
 	}
-	if strings.Count(resolved, "payloadDigest:           prepared.artifact.payloadDigest") != 1 {
+	if strings.Count(strings.Join(strings.Fields(resolved), " "), "payloadDigest: prepared.artifact.payloadDigest,") != 1 {
 		return fmt.Errorf("payload digest must have one cross-checked plan producer")
 	}
 	jobBuilderSection, err := planSourceSection(submit, "func buildNomadJobSpec", "func newNomadClient")
@@ -1386,6 +1387,17 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 	for _, literal := range wantLiterals {
 		if !reflect.DeepEqual(literalSites[literal], []string{"executionpackage.go:newResolvedRuntimeCommand"}) {
 			return fmt.Errorf("runtime command grammar inventory changed for %q: %v", literal, literalSites[literal])
+		}
+	}
+	for literal, count := range map[string]int{"--no-identity": 1, "--private-dir": 2, "--closed-dir": 3} {
+		sites := literalSites[literal]
+		if len(sites) != count {
+			return fmt.Errorf("agent supervisor option inventory changed for %q: %v", literal, sites)
+		}
+		for _, site := range sites {
+			if site != "executionpackage.go:agentSupervisorOptions" {
+				return fmt.Errorf("agent supervisor option inventory changed for %q: %v", literal, sites)
+			}
 		}
 	}
 	producerSites, err := planCompositeLiteralSites(map[string]string{"executionpackage.go": executionPackage, "resolved_execution_plan.go": resolved}, "resolvedRuntimeCommand")
@@ -1701,7 +1713,7 @@ func planGrammarLiteralSites(fileName string, source string) (map[string][]strin
 		return nil, err
 	}
 	parents := astParentMap(file)
-	wanted := map[string]bool{"supervisor": true, "--payload-archive": true, "--work-dir": true, "--result-dir": true, "--entrypoint": true, "--timeout-seconds": true, "--": true}
+	wanted := map[string]bool{"supervisor": true, "--payload-archive": true, "--work-dir": true, "--result-dir": true, "--entrypoint": true, "--timeout-seconds": true, "--": true, "--no-identity": true, "--private-dir": true, "--closed-dir": true}
 	sites := make(map[string][]string, len(wanted))
 	ast.Inspect(file, func(node ast.Node) bool {
 		literal, ok := node.(*ast.BasicLit)
@@ -1799,6 +1811,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 				"es/admission/results.go:Service.readRetainedResultPair":        1,
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
 				"es/admission/results.go:Service.readRunFolderOnce":             1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
 				"es/admission/submit.go:Service.Submit":                         1,
 			},
 		},
@@ -1813,6 +1826,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
 				"es/admission/results.go:Service.readRunFolderOnce":             1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
 			},
 		},
 		{
@@ -1881,6 +1895,7 @@ func TestAdmissionProductionHasOneResolverAndOneMaterializationPath(t *testing.T
 			want: map[string]int{
 				"es/admission/results.go:Service.retainTerminalResultWithHooks": 1,
 				"es/admission/results.go:Service.readRunFolderOnce":             1,
+				"es/admission/run_log.go:Service.readStdoutRecordContent":       1,
 			},
 		},
 		{
@@ -8809,6 +8824,7 @@ es/admission/staging_custody.go:writeAllDescriptor
 es/admission/staging_custody_darwin.go:platformOpenAtNoFollow
 es/admission/staging_custody_darwin.go:platformStatSnapshotStable
 es/admission/submit.go:Service.Submit#post-freeze
+es/admission/submit.go:applyAgentContainer
 es/admission/submit.go:buildNomadJobSpec
 es/admission/submit.go:nomadClient.submitJob
 es/admission/submit.go:nomadTaskMeta
@@ -8816,9 +8832,9 @@ es/admission/submit.go:requestEndedSubmissionError
 es/admission/submit.go:stagingClaimSubmissionError
 `),
 		external: planInventoryOccurrences(`
-builtin.append 18
+builtin.append 20
 builtin.copy 3
-builtin.delete 1
+builtin.delete 3
 builtin.len 39
 builtin.make 9
 bytes:bytes.NewReader 1
@@ -8967,9 +8983,9 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 		sort.Strings(linuxDynamic)
 		inventory.dynamic = linuxDynamic
 		inventory.external = planInventoryOccurrences(`
-builtin.append 20
+builtin.append 22
 builtin.copy 3
-builtin.delete 1
+builtin.delete 3
 builtin.len 48
 builtin.make 13
 bytes:bytes.NewReader 1

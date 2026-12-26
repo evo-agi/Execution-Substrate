@@ -253,9 +253,9 @@ func TestAStartThatCouldNotBeSyncedWasTheRunsOnlyOne(t *testing.T) {
 // is allowed there, so a call that is new there fails it.
 //
 // After the claim, nothing may end the supervisor without a record of the run's
-// end. So all that is left stands inside the call that writes the record, and
-// once there is a workload, no signal ends the supervisor.
-func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndLast(t *testing.T) {
+// end. So the record comes before the wait for the run's log, in which something
+// can kill the supervisor, and once there is a workload, no signal ends it.
+func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndBeforeItsLog(t *testing.T) {
 	files := token.NewFileSet()
 	file, err := parser.ParseFile(files, "supervisor.go", nil, 0)
 	if err != nil {
@@ -275,15 +275,16 @@ func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndLast(t *testing.T) {
 			functions[function.Name.Name] = function
 		}
 	}
-	supervisor, supervise := functions["runSupervisor"], functions["superviseRun"]
+	supervisor, supervise := functions["runSupervisor"], functions["superviseWorkload"]
 	if supervisor == nil || supervise == nil {
-		t.Fatal("supervisor.go has no runSupervisor or no superviseRun")
+		t.Fatal("supervisor.go has no runSupervisor or no superviseWorkload")
 	}
 
 	allowed := map[string]bool{
 		"parseSupervisorArgs": true, "runtimePathsFromEnvironment": true,
+		"refuseIdentityEnvironment": true, "os.Environ": true, "platformDirectory": true,
 		"os.Geteuid": true, "os.Getegid": true, "os.Executable": true,
-		"fmt.Errorf": true, "filepath.Join": true, "filepath.Dir": true,
+		"fmt.Errorf": true,
 	}
 	afterClaim := -1
 	for i, statement := range supervisor.Body.List {
@@ -316,16 +317,24 @@ func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndLast(t *testing.T) {
 	}
 	if after, want := source(supervisor.Body.List[afterClaim:]), `signalCh := make(chan os.Signal, 1)
 defer signal.Stop(signalCh)
-return recordEnd(platformDir, superviseRun(cfg, paths, executablePath, signalCh))`; after != want {
+stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
+
+ended := recordEnd(platformDir, outcome)
+if stdout != nil {
+	if err := finishRunLog(stdout, platformDir, stopped, signalCh); err != nil {
+		reportLogError(err)
+	}
+}
+return ended`; after != want {
 		t.Fatalf("after the claim runSupervisor does\n%s\nwant\n%s", after, want)
 	}
 
 	body := source(supervise.Body)
 	notify := strings.Index(body, "signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)")
 	if start := strings.Index(body, "workloadCmd.Start()"); notify < 0 || start < notify {
-		t.Error("superviseRun must take the signals over before it starts the workload")
+		t.Error("superviseWorkload must take the signals over before it starts the workload")
 	}
 	if strings.Count(body, "signal.") != 1 {
-		t.Error("superviseRun must keep the signals until the end of the run is recorded")
+		t.Error("superviseWorkload must keep the signals until the end of the run is recorded")
 	}
 }
