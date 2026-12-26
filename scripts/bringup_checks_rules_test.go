@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -25,7 +24,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -45,137 +43,23 @@ type BringupChecksRulesRun struct {
 
 var BringupChecksRulesStandIns = struct {
 	sync.Mutex
-	dir       string
-	files     map[string]string
-	remaining int
+	dir   string
+	files map[string]string
+	users int
 }{files: map[string]string{}}
 
-var BringupChecksRulesSharedStandInsTests = []string{
-	"TestBringupChecksRulesCurlTLSGetToFile",
-	"TestBringupChecksRulesCheckServiceReadyOnce",
-	"TestBringupChecksRulesWaitForServiceReady",
-	"TestBringupChecksRulesWaitForNomadReady",
-	"TestBringupChecksRulesWaitForNomadLeader",
-	"TestBringupChecksRulesCheckNomadReadyOnce",
-	"TestBringupChecksRulesCheckDockerReady",
-	"TestBringupChecksRulesRuntimeProfileImages",
-	"TestBringupChecksRulesRuntimeProfileGCDurability",
-	"TestBringupChecksRulesCheckWorkloadZoneVaultBlob",
-}
-
-// BringupChecksRulesPatternParts splits a -run pattern as the testing package
-// does: at the top-level slashes and alternations, outside classes and groups.
-func BringupChecksRulesPatternParts(pattern string) [][]string {
-	var alternatives [][]string
-	var current []string
-	charClass := 0
-	parens := 0
-	for i := 0; i < len(pattern); {
-		switch pattern[i] {
-		case '[':
-			charClass++
-		case ']':
-			if charClass > 0 {
-				charClass--
-			}
-		case '(':
-			if charClass == 0 {
-				parens++
-			}
-		case ')':
-			if charClass == 0 && parens > 0 {
-				parens--
-			}
-		case '\\':
-			if i+1 < len(pattern) {
-				i++
-			}
-		case '/':
-			if charClass == 0 && parens == 0 {
-				current = append(current, pattern[:i])
-				pattern = pattern[i+1:]
-				i = 0
-				continue
-			}
-		case '|':
-			if charClass == 0 && parens == 0 {
-				current = append(current, pattern[:i])
-				alternatives = append(alternatives, current)
-				current = nil
-				pattern = pattern[i+1:]
-				i = 0
-				continue
-			}
-		}
-		i++
-	}
-	current = append(current, pattern)
-	return append(alternatives, current)
-}
-
-func BringupChecksRulesPatternMatches(pattern string, name string) (bool, bool) {
-	if pattern == "" {
-		return true, false
-	}
-	for _, parts := range BringupChecksRulesPatternParts(pattern) {
-		if len(parts) == 0 {
-			return true, false
-		}
-		matched, err := regexp.MatchString(parts[0], name)
-		if err == nil && matched {
-			return true, len(parts) > 1
-		}
-	}
-	return false, false
-}
-
-func BringupChecksRulesSelectedSharedStandInsTests() int {
-	run := ""
-	if flagValue := flag.Lookup("test.run"); flagValue != nil {
-		run = flagValue.Value.String()
-	}
-	skip := ""
-	if flagValue := flag.Lookup("test.skip"); flagValue != nil {
-		skip = flagValue.Value.String()
-	}
-	count := 0
-	for _, name := range BringupChecksRulesSharedStandInsTests {
-		matched, _ := BringupChecksRulesPatternMatches(run, name)
-		if !matched {
-			continue
-		}
-		skipped, partial := BringupChecksRulesPatternMatches(skip, name)
-		if skip != "" && skipped && !partial {
-			continue
-		}
-		count++
-	}
-	return count
-}
-
-// BringupChecksRulesUseSharedStandIns counts the shared tests this run
-// selected and removes the shared stand-in folder after the last of them.
+// BringupChecksRulesUseSharedStandIns registers one user of the shared
+// stand-in folder and removes the folder after its last user.
 func BringupChecksRulesUseSharedStandIns(t *testing.T) {
 	t.Helper()
 	BringupChecksRulesStandIns.Lock()
-	if BringupChecksRulesStandIns.remaining == 0 {
-		BringupChecksRulesStandIns.remaining = BringupChecksRulesSelectedSharedStandInsTests()
-	}
+	BringupChecksRulesStandIns.users++
 	BringupChecksRulesStandIns.Unlock()
 	t.Cleanup(func() {
 		BringupChecksRulesStandIns.Lock()
 		defer BringupChecksRulesStandIns.Unlock()
-		if BringupChecksRulesStandIns.remaining > 0 {
-			BringupChecksRulesStandIns.remaining--
-		}
-		failFast := false
-		if flagValue := flag.Lookup("test.failfast"); flagValue != nil && flagValue.Value.String() == "true" {
-			failFast = true
-		}
-		if failFast && t.Failed() {
-			BringupChecksRulesStandIns.remaining = 0
-		}
-		if BringupChecksRulesStandIns.remaining != 0 {
+		BringupChecksRulesStandIns.users--
+		if BringupChecksRulesStandIns.users > 0 {
 			return
 		}
 		dir := BringupChecksRulesStandIns.dir
@@ -194,7 +78,8 @@ func TestBringupChecksRulesSharedStandInsFolderIsRemoved(t *testing.T) {
 	temp := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, os.Args[0], "-test.run", "^TestBringupChecksRulesCheckDockerReady$", "-test.count=1")
+	const runPattern = "^(TestBringupChecksRulesCheckDockerReady|TestBringupChecksRulesRuntimeProfileImages)$"
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run", runPattern, "-test.count=1")
 	command.Dir = executionSubstrateRepoRoot
 	environ := make([]string, 0, len(os.Environ())+1)
 	for _, entry := range os.Environ() {
@@ -248,6 +133,9 @@ func BringupChecksRulesSharedDispatcher(t *testing.T) string {
 	t.Helper()
 	BringupChecksRulesStandIns.Lock()
 	defer BringupChecksRulesStandIns.Unlock()
+	if BringupChecksRulesStandIns.users == 0 {
+		t.Fatal("call BringupChecksRulesUseSharedStandIns(t) at the start of the test")
+	}
 	if BringupChecksRulesStandIns.dir == "" {
 		dir, err := os.MkdirTemp("", "bcr-standins-")
 		if err != nil {
@@ -270,6 +158,9 @@ func BringupChecksRulesSharedData(t *testing.T, content string) string {
 	t.Helper()
 	BringupChecksRulesStandIns.Lock()
 	defer BringupChecksRulesStandIns.Unlock()
+	if BringupChecksRulesStandIns.users == 0 {
+		t.Fatal("call BringupChecksRulesUseSharedStandIns(t) at the start of the test")
+	}
 	key := "data:" + content
 	if path, ok := BringupChecksRulesStandIns.files[key]; ok {
 		return path
