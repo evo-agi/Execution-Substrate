@@ -26,7 +26,8 @@ func systemOverviewContractSection(t *testing.T, heading string, next string) st
 // TestARSDurableWritesDocsContract pins what the ARS storage contract, the
 // host and runtime boundary standing rule, the configuration page and the
 // Bring-Up runbook say about ARS syncing what it writes before it answers,
-// writing a stored blob and the index again instead of syncing them, stopping
+// writing a stored blob and the index again instead of syncing them,
+// replacing a damaged blob and logging that replacement, stopping
 // every write after a failed sync and recording that stop in its runtime
 // record and markers, marking each sync while it runs, and itself while it
 // runs, so that a killed ARS stops the next one, withholding until a reboot the registration a failed or
@@ -39,7 +40,16 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 	assertContainsAll(t, "contracts.md section 6 ARS durable writes", arsSection,
 		"ARS answers an upload with success (`201` or `200`) only once the blob's bytes, and every directory entry from its shard directory up to `storage.root_dir`, are synced to stable storage",
 		"whether this upload or an earlier one stored the blob",
-		"When the blob is already stored, ARS writes it again from the uploaded bytes as a new file renamed into place, rather than syncing the stored file: after a failed sync Linux may drop what it could not write and report the error only once, so a later sync of the same file can succeed although its bytes never reached the disk",
+		"When the blob is already stored, or the file at its path is damaged because its bytes do not match the digest, "+
+			"ARS writes it again from the uploaded bytes as a new file renamed into place, rather than syncing the stored "+
+			"file: after a failed sync Linux may drop what it could not write and report the error only once, so a later "+
+			"sync of the same file can succeed although its bytes never reached the disk",
+		"Replacing a damaged blob answers `200` like any stored blob and does so only when the file there is a regular file "+
+			"of ARS's own: a link, a named pipe or another user's file there is refused by the same path check, and an "+
+			"upload whose bytes do not match the requested digest is refused before ARS looks at the stored file.",
+		"ARS logs one `damaged_blob_replaced` JSON event with the digest it was asked for and the digest of the bytes that "+
+			"were there, only after the new file is in place and the upload's syncs ended, and never when its writes are stopped",
+		"A read of a damaged blob still answers `500` `stored blob digest mismatch`.",
 		"It answers a registration with success only once the new index is synced, renamed over the old one, and the index directory is synced, and at startup it writes the index it read again the same way before it serves",
 		"A crash or power loss after a success answer therefore takes away neither the blob nor the registration",
 		"A failed sync is a `500`. After it ARS answers every upload and registration with `500`, even one it already holds, and its health reports storage and index unhealthy (readiness `stopped`), until it is started again after a reboot of the host: a restart alone leaves the kernel's copy of what the failed sync did not write in place, and a sync of a directory that no later write renames into, such as one above a blob's shard directory, could then succeed without writing it.",
@@ -55,7 +65,7 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"A sync that ARS cannot mark does not start, and one whose mark it cannot clear is not reported as done: each counts as a failed sync.",
 		"An ARS that finds a mark of the current boot starts with its writes stopped, as after a failed sync, because the marked sync may have failed: it logs `ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then restart ARS`, and its health reports readiness `interrupted` instead of `stopped`.",
 		"When a record of a failed sync is there too, ARS reports the failed sync.",
-		"On SIGTERM, SIGINT or SIGHUP ARS takes no new request and lets those it has go on for `http.shutdown_timeout_seconds`; it then starts no other sync, not even one that already waits, and ends once the sync under way has ended. An orderly stop therefore leaves no mark of a sync and no run mark, and a write whose sync no longer started gets no answer. An ARS started with SIGHUP ignored, as `nohup` does, keeps ignoring it. `nohup` does not protect an ARS that `scripts/02_start_ars.sh` starts: the Docker client passes the SIGHUP on, and ARS ends in order. An ARS that logs to a pipe nobody reads any more loses those log lines and goes on. Whatever stops ARS must wait longer than that timeout and one sync before it kills ARS; `docker stop` waits 10 s. An ARS killed while no sync is under way leaves no mark of a sync either.",
+		"On SIGTERM, SIGINT or SIGHUP ARS takes no new request and lets those it has go on for `http.shutdown_timeout_seconds`; it then starts no other sync, not even one that already waits, and ends once the sync under way has ended. An orderly stop therefore leaves no mark of a sync and no run mark, and a write whose sync no longer started gets no answer. An ARS started with SIGHUP ignored, as `nohup` does, keeps ignoring it. `nohup` does not protect an ARS that `scripts/02_start_ars.sh` starts: the Docker client passes the SIGHUP on, and ARS ends in order. An ARS that logs to a pipe nobody reads any more loses those log lines and goes on. Whatever stops ARS must wait longer than that timeout and one sync before it kills ARS; the bring-up scripts call `docker stop -t 60` for ARS and wait up to 60 s for ARS's launcher to end, because ARS makes four syncs when it starts and an orderly stop waits for the one under way, so on a slow disk one sync can take longer than the 10 s `docker stop` waits by default. An ARS killed while no sync is under way leaves no mark of a sync either.",
 		"A kill during the overwrite can cut the record short; ARS then takes a record that begins with a boot ID as a mark of that boot, and leaves `(<path>)` out of the line.",
 		"The mark is in the runtime record only, so it is lost with it, for example when systemd removes the runtime directory of an ARS that was killed. ARS therefore also leaves a run mark while it runs, the file `.ars-running` in `storage.root_dir`, which names the boot ID and the path of its runtime record (`runtime_record`). It writes and syncs that file at startup before it writes anything else into its storage, and does not start when it cannot; it removes the file when it ends in order, unless its writes are stopped. An ARS that finds a run mark of the current boot, but not the runtime record that the mark names, because the record is missing, empty or at another path, cannot tell whether the earlier ARS was in a sync. It starts with its writes stopped, reports readiness `interrupted` and logs `ARS stopped writing: an earlier ARS process in this boot did not end in order, and ARS does not have its runtime record <path>, so ARS cannot tell whether a sync of its storage failed; reboot the host, then restart ARS`. Nobody knows then which registration was being written, so this ARS serves every registration in the index. Where the runtime record is there, it alone decides, so a kill while no sync is under way stops nothing. An empty run mark counts as none, because only a power loss leaves one.",
 		"An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except the registration whose index write was under way when the sync failed or ARS was killed. A registration whose syncs had all ended before the kill is on the disk, and ARS serves it even if it was never answered. An ARS started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record, puts its own run mark in the place of the old one and writes again, with no step from the operator.",
@@ -83,7 +93,7 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 			"or a marker holds a failed or interrupted sync or the run mark of an ARS that did not end in order is there, "+
 			"because an ARS whose writes are stopped writes no index and its index stays as it is. "+
 			"The kernel decides each step for that identity.",
-		"- `http.shutdown_timeout_seconds` must stay well below the time that whatever stops ARS waits before it kills it: when ARS is stopped, it lets its requests go on for that long and then still waits for the sync under way, and an ARS killed in a sync leaves the next one with its writes stopped until the host reboots (`contracts.md` section 6). `docker stop`, which the bring-up scripts use, waits 10 s; the example config sets 5",
+		"- `http.shutdown_timeout_seconds` must stay well below the time that whatever stops ARS waits before it kills it: when ARS is stopped, it lets its requests go on for that long and then still waits for the sync under way, and an ARS killed in a sync leaves the next one with its writes stopped until the host reboots (`contracts.md` section 6). The bring-up scripts call `docker stop -t 60` for ARS and wait up to 60 s for ARS's launcher to end, because ARS makes four syncs when it starts and on a slow disk one sync can take longer than the 10 s that `docker stop` waits by default; the example config sets 5",
 	)
 
 	const listingClause = "finds its file again by listing each storage directory and the index directory (ARS opens each of them for reading to sync it after a write)"
@@ -119,7 +129,7 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"- systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf` An ARS built from the current tree also needs `storage.runtime_dir`, which this step neither sets nor gives a directory for; the box's ARS upgrade adds it to `ars.json`, and the directory in its own drop-in, as `.docs/system_overview/configuration.md` describes at the end of its list of this step's inputs. That upgrade is `scripts/remote_alpha_upgrade_service.sh` with `--service ars` (section \"Remote Service Upgrade\"). `Current invariant`:",
 	)
 	assertContainsAll(t, standingHostRuntimePath+" ARS runtime directory", compactText(mustRead(t, standingHostRuntimePath)),
-		"so Docker refuses the check while an ARS container still exists (`02_start_ars.sh` first stops the container it replaces with `docker stop`, which gives a running ARS 10 s to end by itself, because an ARS killed in a sync leaves the next one with its writes stopped (`.docs/system_overview/contracts.md` section 6), and then removes it; `scripts/01_bringup.sh` does the same for a container whose launcher is gone).",
+		"so Docker refuses the check while an ARS container still exists (`02_start_ars.sh` first stops the container it replaces with `docker stop -t 60`, which gives a running ARS 60 s to end by itself, because ARS makes four syncs when it starts and on a slow disk they can take longer than `docker stop`'s default 10 s, and an ARS killed in a sync leaves the next one with its writes stopped (`.docs/system_overview/contracts.md` section 6), and then removes it; `scripts/01_bringup.sh` does the same for a container whose launcher is gone).",
 		"`storage.runtime_dir`, where ARS records a failed sync first (`.docs/system_overview/contracts.md` section 6), must be absolute and in normal form too; a missing one is created as the caller with mode `0700`, and the check refuses one that is not a directory or that is a symbolic link, and, as ARS does, a runtime directory or a runtime record `ars-sync-state` in it that group or others can write, and one that an account other than ARS's identity owns (root may own the directory).",
 		"therefore decides every step for that identity through the mounts ARS will see; apart from the owner and mode rules that the host step applies itself, for the runtime directory and record and with `SERVICE-PARENT-FOLDER-01`, owners, groups, modes, POSIX ACLs and the sticky rule are not emulated, and UID 0 gets what root gets in a container.",
 		"In that container it first changes into every directory on the way to the runtime directory, refuses ARS's runtime record `ars-sync-state` there when it is a symbolic link or not a regular file (ARS opens it without following a link and uses only a regular file), and otherwise opens it for reading and writing, creating it empty with mode `0600` when it is missing, as ARS does at startup (ARS does not take an empty record for one it filled). It takes the lock that ARS holds on that record while it runs, refuses when another ARS or another check holds it, and keeps it until it ends, so it never touches the storage of a running ARS, also of one whose container has another name because it was started with another `BRINGUP_DIR`. It then changes into every directory on the way to the storage root and the index directory,",
@@ -139,6 +149,14 @@ func TestARSDurableWritesDocsContract(t *testing.T) {
 		"In the line of a process that starts with its writes stopped, it is `recorded by an earlier ARS process since the host started: <errors>`, or `recorded by an earlier ARS process: <errors>` where ARS cannot see a reboot, and each of `<errors>` is the error a record holds or ARS's own reason that a record stops writes (`cannot read <file>: <error>`, `<file> is not a marker ARS wrote`, `<file> is not a run mark ARS wrote`, `<file> is not a record ARS wrote`).",
 		"For a sync that an earlier ARS was killed in, the line is `ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then restart ARS`, or, where ARS cannot see a reboot, `ARS stopped writing: an earlier ARS process ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then remove <files> and restart ARS`, where `<path>` is the file or directory that was being synced.",
 		"For a runtime record that is gone, the line is `ARS stopped writing: an earlier ARS process in this boot did not end in order, and ARS does not have its runtime record <path>, so ARS cannot tell whether a sync of its storage failed; reboot the host, then restart ARS`, or, where ARS cannot see a reboot, the same without `in this boot` and with `then remove <files> and restart ARS` at its end; `<path>` is the runtime record that the earlier ARS used. An ARS that ends in order but cannot remove its run mark logs `ARS could not remove its run mark (<error>); an ARS that starts without this one's runtime record keeps its writes stopped until the host reboots`. The lines carry nothing else.",
+	)
+	assertContainsAll(t, "observability.md ARS damaged blob replacement event", compactText(mustRead(t, ".docs/system_overview/observability.md")),
+		"ARS logs one more event at its blob boundary: the JSON event `damaged_blob_replaced`, when an upload whose "+
+			"bytes have the requested digest replaces a stored file whose bytes do not (`ars/store/filesystem.go`, `Write`).",
+		"It carries `event`, `service` (`artifact-registry`), `digest` (the digest that was asked for) and "+
+			"`actual_digest` (the digest of the bytes that were there), and nothing else: no blob bytes and no address of a caller.",
+		"ARS writes the line only after the new file is in place and the upload's syncs ended, and writes none when the "+
+			"upload fails, when the stored blob was sound or missing, or when ARS's writes are stopped",
 	)
 	assertContainsNone(t, "observability.md stale ARS line wording", compactText(mustRead(t, ".docs/system_overview/observability.md")),
 		"The error is the operating system's, which names the synced path;", "or, where ARS cannot read the host's boot ID, `ARS stopped",
@@ -328,6 +346,8 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 	assertContainsAll(t, "ars/store/filesystem.go stored blob written again", mustRead(t, "ars/store/filesystem.go"),
 		`if err := WriteFileAtomically(blobPath, data, ".ars-upload-", s.rootDir); err != nil {
 			return false, fmt.Errorf("store blob again: %w", err)`,
+		`damaged := existingDigest != digest`,
+		`logDamagedBlobReplaced(digest, existingDigest)`,
 	)
 	assertContainsAll(t, "ars/index/fileindex.go index written again at startup", mustRead(t, "ars/index/fileindex.go"),
 		`if syncFailure() == nil {
@@ -378,12 +398,39 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 		"if err := service.Shutdown(shutdownCtx); err != nil {",
 	)
 	assertContainsInOrder(t, "scripts/02_start_ars.sh stops ARS before it removes it", mustRead(t, "scripts/02_start_ars.sh"),
-		`docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true`,
+		`docker stop -t 60 "${CONTAINER_NAME}" >/dev/null 2>&1 || true`,
 		`docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true`,
 	)
 	assertContainsInOrder(t, "scripts/01_bringup.sh stops a container whose launcher is gone before it removes it", mustRead(t, "scripts/01_bringup.sh"),
 		`if ! pid_is_running "${pid}"; then`,
+		`docker stop -t 60 "${container_name}" >/dev/null 2>&1 || true`,
 		`docker stop "${container_name}" >/dev/null 2>&1 || true`,
 		`docker rm -f "${container_name}" >/dev/null 2>&1 || true`,
+	)
+}
+
+// TestARSBlobStoreFailureLineIsDocumented pins what the ARS storage contract
+// and the observability page say about the line ARS logs when a blob request
+// ends with 500 because its blob store failed (logBlobStoreFailure in
+// ars/api/server.go): which requests get it, what it carries and what it
+// leaves out, and which answers get none.
+func TestARSBlobStoreFailureLineIsDocumented(t *testing.T) {
+	const requests = "when a blob request (`HEAD /v1/blobs/{digest}`, `PUT /v1/blobs/{digest}`, `GET /v1/blobs/{digest}:bytes` or " +
+		"`GET /v1/blobs/{digest}:json`) is answered `500` because its blob store failed"
+	const noLine = "An answer that the store explains itself (a blob not found, a digest that is not valid or does not match " +
+		"the uploaded bytes, or a body larger than the limit) gets no new line"
+	assertContainsAll(t, "contracts.md section 6 ARS blob store failure line",
+		compactText(systemOverviewContractSection(t, "## 6. ARS Storage And Discoverability Contract", "## 7. ES Admission And Execution Contract")),
+		"W"+requests[1:]+", ARS logs one `blob_store_failure` JSON event with the operation (`read`, `exists` or `upload`), "+
+			"the digest and the store's error, also for a damaged blob (`store.BlobCorruptError`).",
+		"The answer to the caller stays the same, and the line carries no blob bytes and nothing from the request's headers.",
+		noLine+" (`.docs/system_overview/observability.md`, section 3).",
+	)
+	assertContainsAll(t, "observability.md ARS blob store failure event", compactText(mustRead(t, ".docs/system_overview/observability.md")),
+		"ARS logs one more event at its blob boundary: the JSON event `blob_store_failure`, "+requests+
+			", also when the blob is damaged (`store.BlobCorruptError`).",
+		"The event carries `event`, `service`, `operation` (`read`, `exists` or `upload`), `digest` and the store's `error`, "+
+			"and nothing else: no blob bytes and nothing from the request's headers. The caller's answer is unchanged.",
+		noLine+".",
 	)
 }

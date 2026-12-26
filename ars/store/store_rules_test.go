@@ -216,7 +216,7 @@ func TestStoreRulesBlobReadReportsMissingAndCorruptBlobs(t *testing.T) {
 	}
 }
 
-func TestStoreRulesBlobWriteRefusesMismatchAndCorruptStoredBlob(t *testing.T) {
+func TestStoreRulesBlobWriteRefusesMismatchAndReplacesDamagedStoredBlob(t *testing.T) {
 	clearSyncFailure(t)
 	root := t.TempDir()
 	blobStore, err := NewFilesystemStore(root)
@@ -260,31 +260,46 @@ func TestStoreRulesBlobWriteRefusesMismatchAndCorruptStoredBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	corrupt := []byte("corrupt bytes\n")
-	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+	damaged := []byte("damaged bytes\n")
+	if err := os.WriteFile(path, damaged, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	created, err = blobStore.Write(digest, stored)
-	requireStoreRulesError(t, "Write over a corrupted stored blob", err)
+	wrong := []byte("bytes with another digest\n")
+	created, err = blobStore.Write(digest, wrong)
+	requireStoreRulesError(t, "Write of bytes that do not match the digest over a damaged stored blob", err)
 	if created {
-		t.Fatal("Write reported a created blob over a corrupted stored blob")
+		t.Fatal("Write reported a created blob for mismatched bytes over a damaged stored blob")
 	}
-	var corruptErr BlobCorruptError
-	if !errors.As(err, &corruptErr) {
-		t.Fatalf("corrupt stored blob error type = %T, want BlobCorruptError", err)
+	var damagedMismatch BlobDigestMismatchError
+	if !errors.As(err, &damagedMismatch) {
+		t.Fatalf("mismatch over a damaged stored blob error type = %T, want BlobDigestMismatchError", err)
 	}
-	if corruptErr.Digest != digest {
-		t.Fatalf("BlobCorruptError.Digest = %q, want %q", corruptErr.Digest, digest)
+	if damagedMismatch.Digest != digest {
+		t.Fatalf("BlobDigestMismatchError.Digest = %q, want %q", damagedMismatch.Digest, digest)
 	}
-	if corruptErr.Actual != DigestBytes(corrupt) {
-		t.Fatalf("BlobCorruptError.Actual = %q, want %q", corruptErr.Actual, DigestBytes(corrupt))
+	if damagedMismatch.Actual != DigestBytes(wrong) {
+		t.Fatalf("BlobDigestMismatchError.Actual = %q, want %q", damagedMismatch.Actual, DigestBytes(wrong))
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != string(corrupt) {
-		t.Fatalf("corrupt stored blob changed to %q", got)
+	if !bytes.Equal(got, damaged) {
+		t.Fatalf("damaged stored blob after a mismatched Write = %q, want %q", got, damaged)
+	}
+	created, err = blobStore.Write(digest, stored)
+	if err != nil {
+		t.Fatalf("Write over a damaged stored blob: %v", err)
+	}
+	if created {
+		t.Fatal("Write reported a created blob over a damaged stored blob")
+	}
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, stored) {
+		t.Fatalf("stored blob after Write over a damaged stored blob = %q, want %q", got, stored)
 	}
 }
 

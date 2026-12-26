@@ -3245,10 +3245,15 @@ func TestBringupChecksRulesWorkloadZoneVaultBlobSummary(t *testing.T) {
 		}
 	})
 	t.Run("vault address must be https with a host", func(t *testing.T) {
-		for _, address := range []string{`"http://vault.example:8200"`, `"https://"`, `""`, `"   "`} {
+		for address, refusal := range map[string]string{
+			`"http://vault.example:8200"`: "must be a valid absolute https URL",
+			`"https://"`:                  "must be a valid absolute https URL",
+			`""`:                          "is required",
+			`"   "`:                       "is required",
+		} {
 			body := `{"vault_config":{"address":` + address + `,"auth_mount":"jwt","auth_role":"r","jwt_audience":"v"}}`
 			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob has invalid vault_config.address")
+			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault address "+refusal+"\n")
 		}
 	})
 	t.Run("validation fields are required", func(t *testing.T) {

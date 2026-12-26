@@ -370,6 +370,167 @@ func TestAFailedInitLeavesNoDatabaseFile(t *testing.T) {
 	initAt(t, dir, 0)
 }
 
+type writeFault struct {
+	calls   int
+	queries []string
+}
+
+// failWriteAt replaces execWrite so that the nth write returns failure, and
+// records every write attempted.
+func failWriteAt(t *testing.T, nth int, failure error) *writeFault {
+	t.Helper()
+	previous := execWrite
+	fault := &writeFault{}
+	execWrite = func(ctx context.Context, tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+		fault.calls++
+		fault.queries = append(fault.queries, query)
+		if fault.calls == nth {
+			return nil, failure
+		}
+		return previous(ctx, tx, query, args...)
+	}
+	t.Cleanup(func() { execWrite = previous })
+	return fault
+}
+
+// Init returns the error of a write that fails inside its schema
+// transaction after the database is open, and removes the database files
+// as a failed init does, so the next init can run.
+func TestInitReportsAWriteThatFailsAndRemovesTheDatabase(t *testing.T) {
+	ctx := context.Background()
+	failure := errors.New("the write failed")
+	type writeCase struct{ name, query string }
+	writes := []writeCase{}
+	for _, object := range schema {
+		writes = append(writes, writeCase{"schema object " + object.name, object.sql})
+	}
+	writes = append(writes,
+		writeCase{"the installation row", `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, ?, 1)`},
+		writeCase{"the floor row", `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES (?, ?, NULL, 1, 1)`},
+		writeCase{"the application ID", fmt.Sprintf("PRAGMA application_id = %d", applicationID)},
+		writeCase{"the schema version", fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)},
+	)
+	for i, test := range writes {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			fault := failWriteAt(t, i+1, failure)
+			installation, floor, err := Init(ctx, dir, 7)
+			t.Logf("init with write %d (%s) failing: %v", i+1, test.name, err)
+			if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), failure.Error()) {
+				t.Fatalf("init with write %d failing: %v, want ErrUnavailable naming %q", i+1, err, failure)
+			}
+			if installation != (Installation{}) || floor != (Floor{}) {
+				t.Fatalf("init refused but returned installation %+v and floor %+v", installation, floor)
+			}
+			if fault.calls != i+1 || len(fault.queries) != i+1 {
+				t.Fatalf("init attempted %d writes, want %d", fault.calls, i+1)
+			}
+			if fault.queries[i] != test.query {
+				t.Fatalf("init's failed write was %q, want %q", fault.queries[i], test.query)
+			}
+			requireAbsent(t, dir, "", "-wal", "-shm", "-journal")
+			if _, _, err := Init(ctx, dir, 7); err != nil {
+				t.Fatalf("init after the failed write: %v", err)
+			}
+		})
+	}
+}
+
+// Restore returns the error of either write that fails inside its
+// transaction after the database is open, and leaves the database at its
+// older installation and floor.
+func TestRestoreReportsAWriteThatFailsAndChangesNothing(t *testing.T) {
+	ctx := context.Background()
+	failure := errors.New("the write failed")
+	for i, test := range []struct{ name, query string }{
+		{"the epoch write", restoreEpochSQL},
+		{"the floor write", restoreFloorSQL},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := newFolder(t)
+			installation, floor := initAt(t, dir, 5)
+			beforeFloor, beforeInstallation := fileAlone(t, dir)
+			if beforeFloor != floor || beforeInstallation != installation {
+				t.Fatalf("before the restore the file holds %+v %+v, want %+v %+v",
+					beforeFloor, beforeInstallation, floor, installation)
+			}
+			fault := failWriteAt(t, i+1, failure)
+			gotBefore, gotAfter, gotInstallation, err := Restore(ctx, dir, 9)
+			t.Logf("restore with %s failing: %v", test.name, err)
+			if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), failure.Error()) {
+				t.Fatalf("restore with %s failing: %v, want ErrUnavailable naming %q", test.name, err, failure)
+			}
+			if gotBefore != (Floor{}) || gotAfter != (Floor{}) || gotInstallation != (Installation{}) {
+				t.Fatalf("restore refused but returned before %+v after %+v installation %+v", gotBefore, gotAfter, gotInstallation)
+			}
+			if fault.calls != i+1 || len(fault.queries) != i+1 {
+				t.Fatalf("restore attempted %d writes, want %d", fault.calls, i+1)
+			}
+			if fault.queries[i] != test.query {
+				t.Fatalf("restore's failed write was %q, want %q", fault.queries[i], test.query)
+			}
+			afterFloor, afterInstallation := fileAlone(t, dir)
+			if afterFloor != beforeFloor || afterInstallation != beforeInstallation {
+				t.Fatalf("a failed restore left %+v %+v, want %+v %+v",
+					afterFloor, afterInstallation, beforeFloor, beforeInstallation)
+			}
+			store := openAt(t, dir)
+			if got := floorOf(t, store); got != beforeFloor {
+				t.Fatalf("a failed restore left the floor %+v, want %+v", got, beforeFloor)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, after, restored, err := Restore(ctx, dir, 9)
+			if err != nil {
+				t.Fatalf("restore after the failed write: %v", err)
+			}
+			if after.Value != 9 || restored.Epoch != beforeInstallation.Epoch+1 {
+				t.Fatalf("a later restore left %+v epoch %d, want value 9 and epoch %d",
+					after, restored.Epoch, beforeInstallation.Epoch+1)
+			}
+		})
+	}
+}
+
+// Init returns the error of the folder sync that fails after it wrote the
+// database, with no installation or floor returned.
+func TestInitReportsAFolderSyncThatFails(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	previous := syncFolder
+	failure := errors.New("the folder sync failed")
+	calls := 0
+	calledDir := ""
+	syncFolder = func(path string) error {
+		calls++
+		calledDir = path
+		return fmt.Errorf("%w: %v: %s", ErrUnavailable, failure, path)
+	}
+	t.Cleanup(func() { syncFolder = previous })
+	installation, floor, err := Init(ctx, dir, 7)
+	t.Logf("init with the folder sync failing: %v", err)
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), failure.Error()) {
+		t.Fatalf("init with the folder sync failing: %v, want ErrUnavailable naming %q", err, failure)
+	}
+	if installation != (Installation{}) || floor != (Floor{}) {
+		t.Fatalf("init refused but returned installation %+v and floor %+v", installation, floor)
+	}
+	if calls != 1 || calledDir != dir {
+		t.Fatalf("syncFolder was called %d times, last for %q, want once for %q", calls, calledDir, dir)
+	}
+	wantAdvice := "the new database files are still in " + dir + "; remove them before you run es state init again: "
+	if !strings.Contains(err.Error(), wantAdvice) {
+		t.Fatalf("init with the folder sync failing: %v, want the advice %q", err, wantAdvice)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, FileName)); statErr != nil {
+		t.Fatalf("init with the folder sync failing did not leave the database file %s: %v", FileName, statErr)
+	}
+	if _, _, againErr := Init(ctx, dir, 7); !errors.Is(againErr, ErrExists) {
+		t.Fatalf("init after a failed folder sync = %v, want %v until the files are removed", againErr, ErrExists)
+	}
+}
+
 func TestSyncFolderReportsAFolderItCannotOpen(t *testing.T) {
 	if err := syncFolder(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("syncFolder of a missing folder: %v, want ErrUnavailable", err)
@@ -908,6 +1069,21 @@ func rawExec(t *testing.T, dir, statement string) error {
 	return err
 }
 
+// rawExecWithTriggerDropped runs statement with one trigger of the schema
+// dropped, and puts the trigger back afterwards.
+func rawExecWithTriggerDropped(t *testing.T, dir, trigger, statement string) error {
+	t.Helper()
+	original := schemaSQL(t, trigger)
+	if err := rawExec(t, dir, "DROP TRIGGER "+trigger); err != nil {
+		t.Fatal(err)
+	}
+	err := rawExec(t, dir, statement)
+	if restoreErr := rawExec(t, dir, original); restoreErr != nil {
+		t.Fatalf("restoring trigger %s: %v", trigger, restoreErr)
+	}
+	return err
+}
+
 func schemaSQL(t *testing.T, name string) string {
 	t.Helper()
 	for _, object := range schema {
@@ -959,6 +1135,27 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 			}
 		})
 	}
+	for name, test := range map[string]struct{ statement, want string }{
+		"a changed installation singleton": {
+			`UPDATE es_installation SET singleton = 2`,
+			"the installation ID never changes and the epoch never goes down",
+		},
+		"a renamed floor": {
+			`UPDATE es_floor SET name = 'other', revision = revision + 1`,
+			"a floor only rises; at the same value it keeps its digest or loses it",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := rawExec(t, dir, test.statement)
+			t.Logf("%s: %v", name, err)
+			if err == nil {
+				t.Fatalf("the database accepted %s", test.statement)
+			}
+			if !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("%s: %v, want a refusal naming %q", name, err, test.want)
+			}
+		})
+	}
 	reopened := openAt(t, dir)
 	if got := floorOf(t, reopened); got.Value != 5 || got.Revision != 3 || got.Epoch != 2 || got.DigestKnown {
 		t.Fatalf("refused writes left the floor %+v", got)
@@ -991,6 +1188,127 @@ func TestTheDatabaseRefusesWritesThatBreakItsRules(t *testing.T) {
 	if got := floorOf(t, reopened); got.Value != 6 || got.Revision != 6 || got.DigestKnown {
 		t.Fatalf("the writes at the same value left the floor %+v", got)
 	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// An empty installation table lets a first insert reach the table's
+	// CHECK constraints, without the insert trigger refusing it first.
+	t.Run("the installation table's checks", func(t *testing.T) {
+		for _, test := range []struct{ name, statement, want string }{
+			{
+				"a singleton other than one",
+				`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (2, randomblob(32), 1)`,
+				"CHECK constraint failed: singleton = 1",
+			},
+			{
+				"an installation ID of 31 bytes",
+				`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, randomblob(31), 1)`,
+				"CHECK constraint failed: length(installation_id) = 32 AND installation_id <> zeroblob(32)",
+			},
+			{
+				"an installation ID of zeros",
+				`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, zeroblob(32), 1)`,
+				"CHECK constraint failed: length(installation_id) = 32 AND installation_id <> zeroblob(32)",
+			},
+			{
+				"an installation epoch of zero",
+				`INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, randomblob(32), 0)`,
+				"CHECK constraint failed: epoch >= 1",
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				dir := newFolder(t)
+				initAt(t, dir, 0)
+				kept := schemaSQL(t, "es_installation_kept")
+				if err := rawExec(t, dir, `DROP TRIGGER es_installation_kept; DELETE FROM es_installation; `+kept); err != nil {
+					t.Fatal(err)
+				}
+				err := rawExec(t, dir, test.statement)
+				t.Logf("%s: %v", test.name, err)
+				if err == nil {
+					t.Fatalf("the database accepted %s", test.statement)
+				}
+				if !strings.Contains(err.Error(), test.want) {
+					t.Fatalf("%s: %v, want a refusal naming %q", test.name, err, test.want)
+				}
+			})
+		}
+	})
+
+	// With no floor row, a first insert reaches the first-floor trigger and
+	// the floor table's value check. The revision and epoch checks of the
+	// table can only be reached when the forward trigger does not refuse the
+	// same update first, so their rows drop that trigger and put it back.
+	t.Run("the floor table's insert checks and first-floor trigger", func(t *testing.T) {
+		for _, test := range []struct{ name, statement, want string }{
+			{
+				"a floor value below zero",
+				`INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', -1, NULL, 1, 1)`,
+				"CHECK constraint failed: value >= 0",
+			},
+			{
+				"a first floor at revision two",
+				`INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, NULL, 2, 1)`,
+				"a floor is made once, at revision 1 with no digest in the current epoch",
+			},
+			{
+				"a first floor with a digest",
+				`INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, zeroblob(32), 1, 1)`,
+				"a floor is made once, at revision 1 with no digest in the current epoch",
+			},
+			{
+				"a first floor in another epoch",
+				`INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES ('egs_trust_sequence', 0, NULL, 1, 2)`,
+				"a floor is made once, at revision 1 with no digest in the current epoch",
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				dir := newFolder(t)
+				initAt(t, dir, 0)
+				kept := schemaSQL(t, "es_floor_kept")
+				if err := rawExec(t, dir, `DROP TRIGGER es_floor_kept; DELETE FROM es_floor; `+kept); err != nil {
+					t.Fatal(err)
+				}
+				err := rawExec(t, dir, test.statement)
+				t.Logf("%s: %v", test.name, err)
+				if err == nil {
+					t.Fatalf("the database accepted %s", test.statement)
+				}
+				if !strings.Contains(err.Error(), test.want) {
+					t.Fatalf("%s: %v, want a refusal naming %q", test.name, err, test.want)
+				}
+			})
+		}
+	})
+
+	t.Run("the floor table's revision and epoch checks", func(t *testing.T) {
+		for _, test := range []struct{ name, statement, want string }{
+			{
+				"a floor revision of zero",
+				`UPDATE es_floor SET revision = 0`,
+				"CHECK constraint failed: revision >= 1",
+			},
+			{
+				"a floor epoch of zero",
+				`UPDATE es_floor SET epoch = 0`,
+				"CHECK constraint failed: epoch >= 1",
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				dir := newFolder(t)
+				initAt(t, dir, 0)
+				err := rawExecWithTriggerDropped(t, dir, "es_floor_forward", test.statement)
+				t.Logf("%s: %v", test.name, err)
+				if err == nil {
+					t.Fatalf("the database accepted %s", test.statement)
+				}
+				if !strings.Contains(err.Error(), test.want) {
+					t.Fatalf("%s: %v, want a refusal naming %q", test.name, err, test.want)
+				}
+			})
+		}
+	})
 }
 
 func TestOpenRefusesADatabaseOfAnotherKindFormatOrSchema(t *testing.T) {
@@ -1176,6 +1494,11 @@ func TestAFloorOfAnotherNameIsNotReadOrChanged(t *testing.T) {
 	}
 	if got, err := store.RaiseFloor(ctx, other, 1, 5, digestOf(5)); !errors.Is(err, ErrCorrupt) || got != (Floor{}) {
 		t.Fatalf("RaiseFloor of another name: %+v, %v, want zero floor and ErrCorrupt", got, err)
+	}
+	got, err := store.ConfirmFloor(ctx, other, 1)
+	t.Logf("ConfirmFloor of another name: %+v, %v", got, err)
+	if !errors.Is(err, ErrStale) || got != (Floor{}) {
+		t.Fatalf("ConfirmFloor of another name: %+v, %v, want zero floor and ErrStale", got, err)
 	}
 	if got := floorOf(t, store); got != (Floor{Revision: 1, Epoch: 1}) {
 		t.Fatalf("writes to another floor name left the trust floor %+v", got)

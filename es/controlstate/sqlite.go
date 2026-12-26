@@ -74,6 +74,12 @@ type schemaObject struct {
 	kind, name, sql string
 }
 
+// execWrite runs one write in a transaction. A test replaces it to make a
+// write fail.
+var execWrite = func(ctx context.Context, tx *sql.Tx, query string, args ...any) (sql.Result, error) {
+	return tx.ExecContext(ctx, query, args...)
+}
+
 const (
 	loadInstallationSQL = `SELECT installation_id, epoch FROM es_installation WHERE singleton = 1`
 	loadFloorSQL        = `SELECT value, digest, revision, epoch FROM es_floor WHERE name = ?`
@@ -160,7 +166,7 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 		return Installation{}, Floor{}, err
 	}
 	if err := syncFolder(dir); err != nil {
-		return Installation{}, Floor{}, err
+		return Installation{}, Floor{}, fmt.Errorf("the new database files are still in %s; remove them before you run es state init again: %w", dir, err)
 	}
 	return installation, floor, nil
 }
@@ -173,21 +179,21 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	defer store.Close()
 	err = store.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for _, object := range schema {
-			if _, err := tx.ExecContext(ctx, object.sql); err != nil {
+			if _, err := execWrite(ctx, tx, object.sql); err != nil {
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, ?, 1)`, id[:]); err != nil {
+		if _, err := execWrite(ctx, tx, `INSERT INTO es_installation (singleton, installation_id, epoch) VALUES (1, ?, 1)`, id[:]); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES (?, ?, NULL, 1, 1)`,
+		if _, err := execWrite(ctx, tx, `INSERT INTO es_floor (name, value, digest, revision, epoch) VALUES (?, ?, NULL, 1, 1)`,
 			string(FloorTrustSequence), trustFloor); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
+		if _, err := execWrite(ctx, tx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
+		_, err := execWrite(ctx, tx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion))
 		return err
 	})
 	if err != nil {
@@ -261,7 +267,7 @@ func checkTrustFloor(trustFloor int64) error {
 }
 
 func execOne(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
-	result, err := tx.ExecContext(ctx, query, args...)
+	result, err := execWrite(ctx, tx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -754,7 +760,9 @@ func checkOwnerAndMode(name string, info fs.FileInfo) error {
 	return nil
 }
 
-func syncFolder(dir string) error {
+// syncFolder syncs a folder after Init creates a database in it. A test
+// replaces it to make the sync fail.
+var syncFolder = func(dir string) error {
 	folder, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)

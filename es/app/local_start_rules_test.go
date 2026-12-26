@@ -3664,7 +3664,7 @@ func newLocalStartRulesServiceLaunch(t *testing.T, service string) *LocalStartRu
 	if service == "ars" {
 		inline := []string{"python", "-I", "-X", "utf8", "-", config, "4242:4343", f.image, launch.name, checker}
 		inline = append(inline, launch.specs...)
-		stopEvent := LocalStartRulesParts("docker", "stop", launch.name)
+		stopEvent := LocalStartRulesParts("docker", "stop", "-t", "60", launch.name)
 		launch.events = [][]string{idEvents[0], idEvents[1], imageEvent, stopEvent, rmEvent, inline, runEvent}
 		return launch
 	}

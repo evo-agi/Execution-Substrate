@@ -1090,14 +1090,25 @@ PY
 # The Python of check_workload_zone_vault_blob (see the note at the top of
 # this file).
 workload_zone_vault_blob_summary() {
-  python3 -I - <<'PY' "$@"
+  local address_helper
+  address_helper="$(dirname "${BASH_SOURCE[0]}")/workload_zone_vault_address.py"
+  python3 -I - "${address_helper}" "$@" <<'PY'
+import importlib.util
 import json
 import pathlib
 import ssl
 import sys
-from urllib.parse import urlparse
 
-raw = pathlib.Path(sys.argv[1]).read_bytes()
+address_helper = pathlib.Path(sys.argv[1])
+address_spec = importlib.util.spec_from_file_location("workload_zone_vault_address", address_helper)
+address_module = importlib.util.module_from_spec(address_spec)
+# Reading the rule must not leave a __pycache__ folder in the checkout.
+sys.dont_write_bytecode = True
+address_spec.loader.exec_module(address_module)
+validate_address = address_module.validate_workload_zone_vault_address
+trim_go_space = address_module.trim_go_space
+
+raw = pathlib.Path(sys.argv[2]).read_bytes()
 try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
@@ -1116,22 +1127,25 @@ if not isinstance(vault, dict):
     print("workload-zone vault blob is missing vault_config", file=sys.stderr)
     raise SystemExit(1)
 
-address = (vault.get("address") or "").strip()
-parsed = urlparse(address)
-if not address or parsed.scheme != "https" or not parsed.netloc:
-    print("workload-zone vault blob has invalid vault_config.address", file=sys.stderr)
+raw_address = vault.get("address")
+if raw_address is not None and not isinstance(raw_address, str):
+    print("workload-zone vault address must be a valid absolute https URL", file=sys.stderr)
+    raise SystemExit(1)
+address_error = validate_address("" if raw_address is None else raw_address)
+if address_error:
+    print(address_error, file=sys.stderr)
     raise SystemExit(1)
 
 for field in ("auth_mount", "auth_role", "jwt_audience"):
-    value = (vault.get(field) or "").strip()
-    if not value:
+    field_value = vault.get(field)
+    if not isinstance(field_value, str) or trim_go_space(field_value) == "":
         print(f"workload-zone vault blob is missing vault_config.{field}", file=sys.stderr)
         raise SystemExit(1)
 
 ca_bundle = vault.get("ca_bundle_pem")
 ca_state = "absent"
 if ca_bundle is not None:
-    if not isinstance(ca_bundle, str) or not ca_bundle.strip():
+    if not isinstance(ca_bundle, str) or trim_go_space(ca_bundle) == "":
         print("workload-zone vault blob has invalid vault_config.ca_bundle_pem", file=sys.stderr)
         raise SystemExit(1)
     try:
@@ -1141,7 +1155,7 @@ if ca_bundle is not None:
         raise SystemExit(1)
     ca_state = "present"
 
-print(f"workload-zone vault blob: digest={sys.argv[2]} vault_ca_bundle={ca_state} ready=true")
+print(f"workload-zone vault blob: digest={sys.argv[3]} vault_ca_bundle={ca_state} ready=true")
 PY
 }
 

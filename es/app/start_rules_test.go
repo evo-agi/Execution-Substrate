@@ -1228,21 +1228,25 @@ func TestStartRulesESCommand(t *testing.T) {
 	})
 }
 
-// startRulesESRequireStopped fails when addr still answers ten seconds
-// after the es app has closed its listener. A parallel test can fork while the
-// listener is still open; until the new program runs, it keeps a copy of the
-// listening socket, so the port can answer for a moment after Shutdown.
+// startRulesESRequireStopped fails when addr doesn't refuse a connection
+// within ten seconds after the es app has closed its listener. Only a refusal
+// counts: a dial also ends with an error when the port is open, nobody accepts
+// and its queue is full. A parallel test can fork while the listener is still
+// open; until the new program runs, it keeps a copy of the listening socket, so
+// the port can answer for a moment after Shutdown.
 func startRulesESRequireStopped(t *testing.T, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		conn, err := net.DialTimeout("tcp", addr, time.Second)
-		if err != nil {
+		if errors.Is(err, syscall.ECONNREFUSED) {
 			return
 		}
-		_ = conn.Close()
+		if err == nil {
+			_ = conn.Close()
+		}
 		if !time.Now().Before(deadline) {
-			t.Fatal("es listener still accepts after Shutdown")
+			t.Fatalf("es listener is still open after Shutdown (last dial: %v)", err)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
