@@ -771,8 +771,8 @@ are not public or ordinary-log diagnostics. The three governed result-retention
 calls emit only `es result retention failed run_id=%s` with the validated public
 run ID.
 
-Submit registration, projected-allocation list, and allocation-detail JSON use
-the existing 256 KiB transport boundary and one compatible JSON document;
+Submit registration and projected-allocation list JSON use the existing 256 KiB
+transport boundary and one compatible JSON document;
 unknown provider fields remain accepted. `fetchJob` remains explicitly
 unbounded but one-document because Nomad job summaries echo `Task.Env` and the
 rest of the job, and no rule bounds that echo: caller-environment aggregates

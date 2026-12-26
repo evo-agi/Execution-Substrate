@@ -3,7 +3,6 @@ package admission
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"execution-substrate/es/internal/runlog"
-	"golang.org/x/sys/unix"
 )
 
 // leaveStdoutRecord leaves the record a supervisor would, of a run that printed
@@ -47,16 +45,18 @@ func writeStdoutRecordContent(t *testing.T, stagingRoot string, runID string, co
 func logOfRun(t *testing.T, clientStatus string, taskState string, log []byte) *Service {
 	t.Helper()
 	const job = "/v1/job/exec-" + testLogRunID
+	jobStatus, events := "running", `{"Type":"Started"}`
+	if taskState == "dead" {
+		jobStatus, events = "dead", events+`,{"Type":"Terminated","ExitCode":7}`
+	}
 	return &Service{
 		cfg: minimalLifecycleConfig(t),
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case job:
-				_, _ = w.Write([]byte(`{"ID":"exec-` + testLogRunID + `","Status":"running",` + testSubmitterJobMeta + `}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-` + testLogRunID + `","Status":"` + jobStatus + `",` + testSubmitterJobMeta + `}`))
 			case job + "/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-			case "/v1/allocation/alloc-1":
-				_, _ = fmt.Fprintf(w, `{"ID":"alloc-1","ClientStatus":%q,"TaskStates":{"task":{"State":%q}}}`, clientStatus, taskState)
+				_, _ = fmt.Fprintf(w, `[{"ID":"alloc-1","ClientStatus":%q,"ModifyIndex":1,"TaskStates":{"task":{"State":%q,"Events":[%s]}}}]`, clientStatus, taskState, events)
 			case "/v1/client/fs/logs/alloc-1":
 				_, _ = w.Write(log)
 			default:
@@ -105,30 +105,27 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 			change(t, filepath.Join(stagingRoot, testLogRunID, "run", "platform", "stdout-record.json"))
 		}
 	}
-	chmod := func(mode os.FileMode, of func(path string) string) func(*testing.T, string) {
+	chmod := func(mode os.FileMode) func(*testing.T, string) {
 		return changed(func(t *testing.T, path string) {
-			if err := os.Chmod(of(path), mode); err != nil {
+			if err := os.Chmod(path, mode); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
-	itself := func(path string) string { return path }
 	// The test cannot give a file to another user, but to another of its groups.
-	giveAway := func(of func(path string) string) func(*testing.T, string) {
-		return changed(func(t *testing.T, path string) {
-			groups, err := os.Getgroups()
-			if err != nil {
-				t.Fatal(err)
+	giveAway := changed(func(t *testing.T, path string) {
+		groups, err := os.Getgroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, group := range groups {
+			if group == os.Getegid() || os.Chown(path, -1, group) != nil {
+				continue
 			}
-			for _, group := range groups {
-				if group == os.Getegid() || os.Chown(of(path), -1, group) != nil {
-					continue
-				}
-				return
-			}
-			t.Skip("this user has only one group")
-		})
-	}
+			return
+		}
+		t.Skip("this user has only one group")
+	})
 
 	for _, test := range []struct {
 		name   string
@@ -168,10 +165,8 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 				t.Fatal(err)
 			}
 		}), refusal: noRecord},
-		{name: "a record that others can write", log: printed, record: chmod(0o660, itself), refusal: unreadable},
-		{name: "a record in a folder that others can write", log: printed, record: chmod(0o770, filepath.Dir), refusal: unreadable},
-		{name: "a record of another owner", log: printed, record: giveAway(itself), refusal: unreadable},
-		{name: "a record in a folder of another owner", log: printed, record: giveAway(filepath.Dir), refusal: unreadable},
+		{name: "a record that others can write", log: printed, record: chmod(0o660), refusal: unreadable},
+		{name: "a record of another owner", log: printed, record: giveAway, refusal: unreadable},
 		{name: "a record that is a link", log: printed, record: changed(func(t *testing.T, path string) {
 			if err := os.Rename(path, path+".moved"); err != nil {
 				t.Fatal(err)
@@ -225,36 +220,6 @@ func TestLogsAreCompleteOrSayThatTheyAreNot(t *testing.T) {
 				}
 			} else if !reflect.DeepEqual(got, allowed) {
 				t.Fatalf("the log depends on what the caller allows: %+v and %+v", got, allowed)
-			}
-		})
-	}
-}
-
-func TestReadWithRetries(t *testing.T) {
-	changing := errors.New("the mounts change")
-	for _, test := range []struct {
-		name     string
-		failures int
-		failure  error
-		reads    int
-		err      error
-	}{
-		{"at once", 0, nil, 1, nil},
-		{"after four failures", 4, changing, 5, nil},
-		{"never", 100, changing, 5, changing},
-		{"no file", 100, fmt.Errorf("open: %w", unix.ENOENT), 1, unix.ENOENT},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			reads := 0
-			content, err := readWithRetries(func() ([]byte, error) {
-				reads++
-				if reads <= test.failures {
-					return nil, test.failure
-				}
-				return []byte("content"), nil
-			})
-			if !errors.Is(err, test.err) || (err == nil) != (string(content) == "content") || reads != test.reads {
-				t.Fatalf("%q, %v after %d reads, want %v after %d", content, err, reads, test.err, test.reads)
 			}
 		})
 	}

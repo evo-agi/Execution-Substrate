@@ -555,7 +555,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"The proof collector is evidence projection, not ES, Nomad, Vault, SPIRE, result-auth, or cleanup authority.",
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
-			"Submit registration, projected-allocation list, and allocation-detail JSON use the existing 256 KiB transport boundary and one compatible JSON document",
+			"Submit registration and projected-allocation list JSON use the existing 256 KiB transport boundary and one compatible JSON document",
 			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB, the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are not structured provider JSON. B2 selects no universal provider-response limit.",
 		}},
 		{standingAdmissionRulesPath, "B2 preparedAdmission redaction and assurance", []string{

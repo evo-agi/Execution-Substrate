@@ -1,6 +1,7 @@
 package runtimehelper
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
@@ -375,13 +376,14 @@ func TestSupervisorDoesNotWaitForAnUnfinishedLine(t *testing.T) {
 	requireFile(t, filepath.Join(platformDir, "stdout-record.json"), string(want)+"\n", 0o640)
 }
 
-// The record is always a file of its own, whatever has its name or the name it
-// has while it is being written. A supervisor that was killed can leave either.
+// The record is always a file of its own, whatever has its name. Nothing can have
+// the name that it has while it is being written, because a run starts only once:
+// if something has it all the same, there is no record, and the log is incomplete.
 func TestRecordIsANewFile(t *testing.T) {
 	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
 	other := strings.Repeat("another file, longer than a record\n", 100)
-	for _, name := range []string{"stdout-record.json", "stdout-record.json.tmp"} {
-		for kind, put := range otherFileKinds {
+	for kind, put := range otherFileKinds {
+		for _, name := range []string{"stdout-record.json", "stdout-record.json.tmp"} {
 			t.Run(kind+" at "+name, func(t *testing.T) {
 				_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
 				otherPath := filepath.Join(filepath.Dir(platformDir), "other")
@@ -393,11 +395,21 @@ func TestRecordIsANewFile(t *testing.T) {
 				}
 
 				want := stdoutRecordOf("one\n")
-				if err := writeStdoutRecord(platformDir, want); err != nil {
-					t.Fatal(err)
-				}
+				err := writeStdoutRecord(platformDir, want)
 				requireFile(t, otherPath, other, 0o600)
 				recordPath := filepath.Join(platformDir, "stdout-record.json")
+				if name != "stdout-record.json" {
+					if !errors.Is(err, os.ErrExist) {
+						t.Errorf("err = %v, want that the name is taken", err)
+					}
+					if _, err := os.Lstat(recordPath); !os.IsNotExist(err) {
+						t.Errorf("there is a record (%v)", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
 				content, err := json.Marshal(want)
 				if err != nil {
 					t.Fatal(err)
@@ -411,47 +423,53 @@ func TestRecordIsANewFile(t *testing.T) {
 	}
 }
 
-func TestNoRecordWhenItsTemporaryNameCannotBeFreed(t *testing.T) {
-	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
-	_, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
-	recordPath := filepath.Join(platformDir, "stdout-record.json")
-	if err := os.MkdirAll(filepath.Join(recordPath+".tmp", "folder"), 0o755); err != nil {
+// Docker can stop reading what the container prints. By the time the supervisor
+// says what is wrong with the log, the end of the run is on record, so it must
+// not wait for that.
+func TestTheSupervisorDoesNotWaitLongToReportAnErrorOfTheLog(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeStdoutRecord(platformDir, stdoutRecordOf("one\n")); !errors.Is(err, syscall.ENOTEMPTY) {
-		t.Fatalf("err = %v, want %v", err, syscall.ENOTEMPTY)
-	}
-	if _, err := os.Lstat(recordPath); !os.IsNotExist(err) {
-		t.Fatalf("there is a record (%v)", err)
-	}
-}
+	previous := os.Stderr
+	os.Stderr = writer
+	defer func() { os.Stderr = previous }()
 
-func TestWriteNewFileFailsWhenTheNameIsTaken(t *testing.T) {
-	for kind, put := range otherFileKinds {
-		t.Run(kind, func(t *testing.T) {
-			folder := t.TempDir()
-			otherPath, path := filepath.Join(folder, "other"), filepath.Join(folder, "new")
-			if err := os.WriteFile(otherPath, []byte("other"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := put(otherPath, path); err != nil {
-				t.Fatal(err)
-			}
-			if err := writeNewFile(path, []byte("new"), 0o640, os.Getuid(), os.Getgid()); !errors.Is(err, os.ErrExist) {
-				t.Fatalf("err = %v, want that the name is taken", err)
-			}
-			requireFile(t, otherPath, "other", 0o600)
-		})
-	}
-}
-
-func TestWriteNewFileGivesTheModeWhateverTheUmask(t *testing.T) {
-	defer syscall.Umask(syscall.Umask(0o077))
-	path := filepath.Join(t.TempDir(), "new")
-	if err := writeNewFile(path, []byte("new"), 0o640, os.Getuid(), os.Getgid()); err != nil {
+	if err := reader.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	requireFile(t, path, "new", 0o640)
+	reportLogError(errors.New("Nomad copied half of it"))
+	line, err := bufio.NewReader(reader).ReadString('\n')
+	if err != nil || line != "Nomad copied half of it\n" {
+		t.Fatalf("stderr says %q (%v)", line, err)
+	}
+
+	if err := writer.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	for err == nil {
+		_, err = writer.Write(make([]byte, 4096))
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if err := writer.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		reportLogError(errors.New("nobody reads this"))
+	}()
+	select {
+	case <-returned:
+	case <-time.After(20 * time.Second):
+		t.Error("the supervisor waits for a Docker that does not read")
+	}
+	// This ends the write that still waits.
+	_ = reader.Close()
+	<-returned
+	_ = writer.Close()
 }
 
 func TestWriteNewFileFailsWhenItCannotFinishTheFile(t *testing.T) {

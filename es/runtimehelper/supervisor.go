@@ -30,6 +30,7 @@ const (
 	helperReadinessTimeout         = 10 * time.Second
 	processKillTimeout             = 5 * time.Second
 	workloadTimeoutExit            = 124
+	runStartedLateExit             = 123
 	markerFileMode                 = 0o640
 	activeRunTraversalDirMode      = 0o711
 	activePlatformTraversalDirMode = 0o711
@@ -71,33 +72,51 @@ func runSupervisor(args []string) error {
 			return err
 		}
 	}
-	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
+	executablePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve runtime support path: %w", err)
+	}
+	platformDir := platformDirectory(cfg)
+	if err := claimOnlyStart(platformDir, executablePath); err != nil {
 		return err
+	}
+	// Once the workload runs, a signal must not end the supervisor before it has
+	// recorded the end.
+	signalCh := make(chan os.Signal, 1)
+	defer signal.Stop(signalCh)
+	stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
+	// The end goes on record before the log. Something can kill the supervisor
+	// while it waits for the log, and that must not change how the run ended.
+	ended := recordEnd(platformDir, outcome)
+	if stdout != nil {
+		if err := finishRunLog(stdout, platformDir, stopped, signalCh); err != nil {
+			reportLogError(err)
+		}
+	}
+	return ended
+}
+
+// superviseRun prepares the run's folders, starts the workload and returns once
+// it has ended and the supervisor has done everything for it but the records of
+// its end and of its log. stdout is nil when the workload cannot have printed
+// anything. stopped says that Nomad told the supervisor to stop, and kills the
+// container soon.
+func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh chan os.Signal) (stdout *stdoutRelay, stopped bool, outcome error) {
+	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
+		return nil, false, err
 	}
 	reserveThreads()
 	stdout, err := startStdoutRelay(os.Stdout)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-	signalCh := make(chan os.Signal, 1)
-	defer signal.Stop(signalCh)
-
-	stopped, outcome := superviseRun(cfg, paths, stdout.writer, signalCh)
-	if err := finishRunLog(stdout, platformDirectory(cfg), stopped, signalCh); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-	}
-	return outcome
+	stopped, outcome = superviseWorkload(cfg, paths, executablePath, stdout.writer, signalCh)
+	return stdout, stopped, outcome
 }
 
-// superviseRun starts the workload and returns once it has ended and the
-// supervisor has done everything for it but its log. stopped says that Nomad
-// told the supervisor to stop, and kills the container soon.
-func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, signalCh chan os.Signal) (stopped bool, outcome error) {
-	executablePath, err := os.Executable()
-	if err != nil {
-		return false, fmt.Errorf("resolve runtime support path: %w", err)
-	}
-
+// superviseWorkload starts the workload and returns once it has ended and its
+// files are handed back.
+func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath string, stdout *os.File, signalCh chan os.Signal) (stopped bool, outcome error) {
 	// Without an identity there is no helper: its channel stays nil, which no
 	// receive below ever gets a value from, and stopHelper has nothing to do.
 	var helperErrCh chan error
@@ -130,6 +149,7 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 	workloadCmd.Stdout = stdout
 	workloadCmd.Stderr = os.Stderr
 	workloadCmd.Env = os.Environ()
+	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
 	if err := workloadCmd.Start(); err != nil {
 		stopHelper()
 		return false, fmt.Errorf("start workload process: %w", err)
@@ -138,8 +158,6 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, sig
 	go func() {
 		workloadErrCh <- workloadCmd.Wait()
 	}()
-
-	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
 
 	var timeoutCh <-chan time.Time
 	if cfg.timeoutSeconds > 0 {
@@ -525,6 +543,12 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 	if err := restoreStableRunRoot(filepath.Dir(cfg.workDir), targetUID, targetGID); err != nil {
 		return fmt.Errorf("normalize runtime run dir: %w", err)
 	}
+	if err := syncTree(cfg.resultDir); err != nil {
+		return fmt.Errorf("write workload result dir to disk: %w", err)
+	}
+	if err := syncPath(filepath.Dir(cfg.workDir)); err != nil {
+		return fmt.Errorf("write runtime run dir to disk: %w", err)
+	}
 	if err := writeOwnershipNormalizationMarker(platformDir, strings.TrimSpace(runID), targetUID, targetGID); err != nil {
 		return fmt.Errorf("write ownership-normalization marker: %w", err)
 	}
@@ -656,6 +680,11 @@ func writeOwnershipNormalizationMarker(platformDir string, runID string, targetU
 	}
 	if err := os.Chmod(markerPath, markerFileMode); err != nil {
 		return fmt.Errorf("set marker mode: %w", err)
+	}
+	// ES refuses the result of a run whose marker is there and empty, which a
+	// power loss right after the record of the run's end could leave otherwise.
+	if err := syncPath(markerPath); err != nil {
+		return fmt.Errorf("write marker to disk: %w", err)
 	}
 	if err := ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID); err != nil {
 		return err

@@ -17,6 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	"execution-substrate/es/internal/runend"
+	"execution-substrate/es/internal/runstart"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -72,16 +75,11 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		return ExecutionResultBundle{}, retainedErr
 	}
 
-	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	run, err := s.observeRun(ctx, locator, job)
 	if err != nil {
 		return ExecutionResultBundle{}, err
 	}
-
-	terminal := strings.TrimSpace(job.Status) == "dead"
-	if allocation != nil {
-		terminal = terminal || allocationTerminal(allocation)
-	}
-	if !terminal {
+	if !run.over {
 		return ExecutionResultBundle{}, resultUnavailableError("execution is not terminal")
 	}
 
@@ -109,10 +107,100 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	return bundle, nil
 }
 
-func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *nomadAllocationDetail) {
-	if !allocationTerminal(allocation) {
-		return
+// runFolder is what the run's platform folder tells about the run. The workload
+// cannot write there.
+type runFolder struct {
+	// mayHaveStarted says that the supervisor recorded the run's one start. It
+	// is also true when the folder is gone, because ES makes one for every run
+	// and never deletes it.
+	mayHaveStarted bool
+	// end is what the supervisor recorded once the run had ended, nil when it
+	// left no record of that.
+	end *runend.End
+}
+
+// readRunFolder reads the run's folder. ES refuses to use its folders while the
+// host's mounts change, and Docker changes them when a container starts or
+// ends, so also when the caller asks for a run that has just ended.
+func (s *Service) readRunFolder(locator executionLocator) (runFolder, error) {
+	return readWithRetries(func() (runFolder, error) { return s.readRunFolderOnce(locator) })
+}
+
+func (s *Service) readRunFolderOnce(locator executionLocator) (runFolder, error) {
+	gone := runFolder{mayHaveStarted: true}
+	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
+	if err != nil {
+		return runFolder{}, err
 	}
+	defer roots.close()
+	if !roots.staging.observed() {
+		return gone, nil
+	}
+	stagingRoot, err := roots.duplicateStagingQualifiedDirectory()
+	if err != nil {
+		return runFolder{}, err
+	}
+	stageTree, err := openStagingTreeFromQualifiedRoot(stagingRoot, locator.RunID)
+	if errors.Is(err, unix.ENOENT) {
+		return gone, nil
+	}
+	if err != nil {
+		return runFolder{}, err
+	}
+	defer stageTree.close()
+	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
+	if errors.Is(err, unix.ENOENT) {
+		return gone, nil
+	}
+	if err != nil {
+		return runFolder{}, err
+	}
+	defer unix.Close(platformFD)
+
+	// The staging root belongs to the platform state owner.
+	end, err := readRunEnd(platformFD, stageTree.parentIdentity, locator.RunID)
+	if err == nil {
+		return runFolder{mayHaveStarted: true, end: &end}, nil
+	}
+	if !errors.Is(err, unix.ENOENT) {
+		return runFolder{}, err
+	}
+	var start unix.Stat_t
+	err = unix.Fstatat(platformFD, runstart.FileName, &start, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return runFolder{}, nil
+	}
+	return runFolder{mayHaveStarted: true}, err
+}
+
+// readRunEnd reads the supervisor's record of the run's end, which only owner
+// can have written. A record that is not there is unix.ENOENT.
+func readRunEnd(platformFD int, owner custodyIdentity, runID string) (runend.End, error) {
+	record, err := readPlatformStateFileAt(platformFD, "run end", "record", runend.FileName, runend.MaximumBytes, &owner.UID, &owner.GID)
+	if err != nil {
+		return runend.End{}, err
+	}
+	return runend.Parse(record, runID)
+}
+
+const (
+	maximumReadAttempts = 5
+	readRetryPause      = 20 * time.Millisecond
+)
+
+// readWithRetries reads something of the staging root again when that fails,
+// unless it is not there.
+func readWithRetries[T any](read func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		content, err := read()
+		if err == nil || errors.Is(err, unix.ENOENT) || attempt == maximumReadAttempts {
+			return content, err
+		}
+		time.Sleep(readRetryPause)
+	}
+}
+
+func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter) {
 	if _, err := s.retainTerminalResult(locator, submitter); err != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
 	}
@@ -1247,17 +1335,6 @@ func resultBundleEntryName(root string, path string) (string, error) {
 		return "", fmt.Errorf("result entry escapes result directory: %s", path)
 	}
 	return relativePath, nil
-}
-
-func allocationTerminal(allocation *nomadAllocationDetail) bool {
-	if allocation == nil {
-		return false
-	}
-	if isTerminalAllocationStatus(strings.TrimSpace(allocation.ClientStatus)) {
-		return true
-	}
-	taskState, ok := allocation.TaskStates[nomadTaskName]
-	return ok && strings.TrimSpace(taskState.State) == "dead"
 }
 
 func resultTooLargeError() *Error {

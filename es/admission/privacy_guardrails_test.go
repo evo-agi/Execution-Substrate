@@ -165,7 +165,7 @@ var publicJSONOwners = map[string]reflect.Type{
 	"ErrorResponse":                       reflect.TypeOf(ErrorResponse{}),
 }
 
-// These 20 records freeze only the eight Nomad response/decode structs and
+// These 20 records freeze only the seven Nomad response/decode structs and
 // fields current production consumes. Compatible unknown provider fields are
 // intentionally accepted by behavior below.
 var providerJSONFieldRecords = []jsonFieldRecord{
@@ -178,12 +178,11 @@ var providerJSONFieldRecords = []jsonFieldRecord{
 	{"nomadJobTaskGroup", "Tasks", "[]admission.nomadJobTask", "Tasks", "Tasks", false, "nomadJobTask"},
 	{"nomadJobTask", "Name", "string", "Name", "Name", false, ""},
 	{"nomadJobTask", "Env", "map[string]string", "Env", "Env", false, ""},
-	{"nomadAllocationListEntry", "ID", "string", "ID", "ID", false, ""},
-	{"nomadAllocationListEntry", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
-	{"nomadAllocationDetail", "ID", "string", "ID", "ID", false, ""},
-	{"nomadAllocationDetail", "ClientStatus", "string", "ClientStatus", "ClientStatus", false, ""},
-	{"nomadAllocationDetail", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
-	{"nomadAllocationDetail", "TaskStates", "map[string]admission.nomadTaskState", "TaskStates", "TaskStates", false, "nomadTaskState"},
+	{"nomadAllocation", "ID", "string", "ID", "ID", false, ""},
+	{"nomadAllocation", "ClientStatus", "string", "ClientStatus", "ClientStatus", false, ""},
+	{"nomadAllocation", "CreateIndex", "uint64", "CreateIndex", "CreateIndex", false, ""},
+	{"nomadAllocation", "ModifyIndex", "uint64", "ModifyIndex", "ModifyIndex", false, ""},
+	{"nomadAllocation", "TaskStates", "map[string]admission.nomadTaskState", "TaskStates", "TaskStates", false, "nomadTaskState"},
 	{"nomadTaskState", "State", "string", "State", "State", false, ""},
 	{"nomadTaskState", "Failed", "bool", "Failed", "Failed", false, ""},
 	{"nomadTaskState", "Events", "[]admission.nomadTaskEvent", "Events", "Events", false, "nomadTaskEvent"},
@@ -196,8 +195,7 @@ var providerJSONOwners = map[string]reflect.Type{
 	"nomadJobSummary":          reflect.TypeOf(nomadJobSummary{}),
 	"nomadJobTaskGroup":        reflect.TypeOf(nomadJobTaskGroup{}),
 	"nomadJobTask":             reflect.TypeOf(nomadJobTask{}),
-	"nomadAllocationListEntry": reflect.TypeOf(nomadAllocationListEntry{}),
-	"nomadAllocationDetail":    reflect.TypeOf(nomadAllocationDetail{}),
+	"nomadAllocation":          reflect.TypeOf(nomadAllocation{}),
 	"nomadTaskState":           reflect.TypeOf(nomadTaskState{}),
 	"nomadTaskEvent":           reflect.TypeOf(nomadTaskEvent{}),
 }
@@ -210,11 +208,11 @@ func TestCompactPublicJSONFieldInventory(t *testing.T) {
 }
 
 func TestCompactProviderJSONFieldInventory(t *testing.T) {
-	if len(providerJSONFieldRecords) != 20 {
-		t.Fatalf("Nomad provider field record count = %d, want 20", len(providerJSONFieldRecords))
+	if len(providerJSONFieldRecords) != 19 {
+		t.Fatalf("Nomad provider field record count = %d, want 19", len(providerJSONFieldRecords))
 	}
-	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 99 {
-		t.Fatalf("direct semantic field record count = %d, want 99", got)
+	if got := len(publicJSONFieldRecords) + len(providerJSONFieldRecords); got != 98 {
+		t.Fatalf("direct semantic field record count = %d, want 98", got)
 	}
 	assertJSONFieldInventory(t, providerJSONFieldRecords, providerJSONOwners)
 }
