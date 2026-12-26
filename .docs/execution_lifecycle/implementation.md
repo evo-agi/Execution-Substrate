@@ -1228,8 +1228,9 @@ Operator helper ownership in the current slice:
   answer to `SUBMIT_RESPONSE` when set, and refuses a `SUBMIT_RESPONSE` folder with the same
   `submit: could not save the response to ...` message as its normal path. When no HTTP status was
   read, `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` accept a saved answer only when it
-  holds a valid `run_id` and no field of ES's error answer (`success`, `error`, `code`); with a
-  recorded `202` status those answers are still accepted. After a failed request, `scripts/20_publish.sh`,
+  holds a valid `run_id`, has no `error`, `code` or `message` field, and either has no `success`
+  field or has its `success` field as JSON `true`; with a recorded `202` status those answers are
+  still accepted. After a failed request, `scripts/20_publish.sh`,
   `scripts/30_prepare.sh` and `scripts/40_submit.sh` save a partial answer, leave an empty answer
   out, report a response file or folder they cannot write in one line as `<phase>: could not save
   the response to ...`, and when an older saved answer was there before the call and stays, say

@@ -552,8 +552,9 @@ stdout or stderr, reads the run ID from the saved answer when a signal stops it 
 it, saves that answer to `SUBMIT_RESPONSE` when set, and its exit handler refuses a folder in
 `SUBMIT_RESPONSE` with `submit: could not save the response to ...` like its normal path. Without
 an HTTP status, both `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` accept that answer
-only when it has a readable `run_id` and no field of ES's error answer (`success`, `error`,
-`code`); a `202` status still accepts it as before. After a failed request, `scripts/20_publish.sh`,
+only when it has a readable `run_id`, no `error`, `code` or `message` field, and either no
+`success` field or its `success` field is true; a `202` status still accepts it as before. After
+a failed request, `scripts/20_publish.sh`,
 `scripts/30_prepare.sh` and `scripts/40_submit.sh` save a partial answer, leave an empty answer
 out, report an unwritable response path once as `<phase>: could not save the response to ...`,
 and when an older saved answer was there before the call and left alone say

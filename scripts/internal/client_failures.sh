@@ -707,9 +707,11 @@ except Exception:
 if not isinstance(payload, dict):
     raise SystemExit(1)
 if sys.argv[2] == "strict":
-    for key in ("success", "error", "message", "code"):
+    for key in ("error", "message", "code"):
         if key in payload:
             raise SystemExit(1)
+    if "success" in payload and payload["success"] is not True:
+        raise SystemExit(1)
 run_id = payload.get("run_id")
 if not isinstance(run_id, str) or run_id == "":
     raise SystemExit(1)

@@ -61,7 +61,7 @@ submit_status=""
 CURRENT_PHASE="setup"
 STOPPED_RUN_STILL_RUNNING="false"
 STOPPED_BEFORE_SUBMIT="false"
-LOCAL_FAILURE_REPORTED="false"
+STEP_FAILED="false"
 
 usage() {
   cat <<'EOF'
@@ -218,7 +218,7 @@ finalize() {
   fi
 
   if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" && -z "${RUN_ID}" ]]; then
-    if [[ "${LOCAL_FAILURE_REPORTED}" != "true" ]]; then
+    if [[ "${STEP_FAILED}" != "true" ]]; then
       FAILED_PHASE="${CURRENT_PHASE}"
       FAILURE_CATEGORY="$(client_subshell_prepare; client_category_readiness)"
       MESSAGE="the execution loop was stopped during ${FAILED_PHASE}; nothing was submitted"
@@ -292,6 +292,7 @@ finalize() {
 }
 
 trap finalize EXIT
+trap 'STEP_FAILED="true"' ERR
 # A closed output pipe, as when `tee` dies with the signal, must not end the
 # trap with SIGPIPE before it has written summary.json and exited cleanly.
 trap '' PIPE
@@ -665,15 +666,7 @@ if [[ -z "${WORKDIR_BASE:-}" ]]; then
   WORKDIR_BASE="${TMPDIR:-/tmp}"
   workdir_name="execution-loop-${workdir_name}"
 fi
-if WORKDIR="$(client_subshell_prepare; client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"; then
-  :
-else
-  workdir_status=$?
-  if [[ "${workdir_status}" == "1" ]]; then
-    LOCAL_FAILURE_REPORTED="true"
-  fi
-  exit "${workdir_status}"
-fi
+WORKDIR="$(client_subshell_prepare; client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"
 
 SUMMARY_PATH="${WORKDIR}/summary.json"
 INPUT_COPY_PATH="${WORKDIR}/input.json"

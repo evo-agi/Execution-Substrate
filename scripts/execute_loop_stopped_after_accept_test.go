@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -273,6 +274,135 @@ func TestExecuteLoopStoppedBeforeSubmitReportsItsPhase(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestExecuteLoopInputFailuresKeepTheInternalFailure(t *testing.T) {
+	wantNext, err := runClientFailuresFunction(t, "client_next_step_for_category", inputCategory, "internal")
+	if err != nil {
+		t.Fatalf("expected internal next step: %v %s", err, wantNext)
+	}
+	for _, tc := range []struct {
+		name       string
+		change     func(t *testing.T, spec map[string]any)
+		wantOutput func(t *testing.T, specPath string) string
+	}{
+		{
+			name: "spec without intent",
+			change: func(t *testing.T, spec map[string]any) {
+				delete(spec, "intent")
+			},
+			wantOutput: func(t *testing.T, specPath string) string {
+				return "input spec must contain intent\n"
+			},
+		},
+		{
+			name: "payload_path names no file",
+			change: func(t *testing.T, spec map[string]any) {
+				spec["payload_path"] = "./missing.tar.gz"
+			},
+			wantOutput: func(t *testing.T, specPath string) string {
+				realDir, err := filepath.EvalSymlinks(filepath.Dir(specPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return "payload_path must point to a file: " + filepath.Join(realDir, "missing.tar.gz") + "\n"
+			},
+		},
+		{
+			name: "spec without publish.derivation",
+			change: func(t *testing.T, spec map[string]any) {
+				publish, ok := spec["publish"].(map[string]any)
+				if !ok {
+					t.Fatal("full spec has no publish object")
+				}
+				delete(publish, "derivation")
+			},
+			wantOutput: func(t *testing.T, specPath string) string {
+				return "Traceback (most recent call last):\n  File \"<stdin>\", line 45, in <module>\nKeyError: 'derivation'\n"
+			},
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			specPath := executeLoopSpec(t, t.TempDir(), true)
+			body, err := os.ReadFile(specPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var spec map[string]any
+			if err := json.Unmarshal(body, &spec); err != nil {
+				t.Fatal(err)
+			}
+			tc.change(t, spec)
+			body, err = json.Marshal(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(specPath, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{specPath},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs")})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			if want := tc.wantOutput(t, specPath); run.output != want {
+				t.Fatalf("output\n  %q\nwant\n  %q", run.output, want)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.OK ||
+				summary.FailedPhase != "internal" ||
+				summary.FailureCategory != inputCategory ||
+				summary.Message != "execution loop failed" ||
+				summary.ErrorCode != "" ||
+				summary.HTTPStatus != nil ||
+				summary.NextStep != wantNext ||
+				summary.RunID != "" {
+				t.Fatalf("summary %+v, want the internal invalid-input failure with next %q", summary, wantNext)
+			}
+		})
+	}
+	t.Run("refused output folder", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		base := filepath.Join(ws.dir, "refused-base")
+		if err := os.Mkdir(base, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(base, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		realBase, err := filepath.EvalSymlinks(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		specPath := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, specPath},
+			map[string]string{"WORKDIR_BASE": base, "AGS_URL": ""})
+		if run.exitCode != 1 {
+			t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+		}
+		if len(run.calls) != 0 {
+			t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+		}
+		wantOutput := "internal: failed\nfailure category: " + inputCategory + "\n" +
+			"message: the output folder " + realBase + " is refused: " + realBase +
+			" can be changed by every account\n" +
+			"next: Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry.\n"
+		if run.output != wantOutput {
+			t.Fatalf("output\n  %q\nwant\n  %q", run.output, wantOutput)
+		}
+		if len(run.workdirs) != 0 {
+			t.Fatalf("made workdirs %v after a refused output folder", run.workdirs)
+		}
+		if _, err := os.Stat(filepath.Join(base, "summary.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("refused output folder has a summary: %v", err)
+		}
+	})
 }
 
 func installFailingSummaryPython(t *testing.T, ws clientStubWorkspace) {

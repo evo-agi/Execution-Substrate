@@ -503,7 +503,8 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 
 func TestSubmitScriptsSendNoStatusRejectRunIDInESErrorAnswer(t *testing.T) {
 	const runID = "run-0123456789abcdef"
-	acceptedBody := `{"run_id":"` + runID + `"}`
+	shortAcceptedBody := `{"run_id":"` + runID + `"}`
+	acceptedBody := `{"success":true,"submitted":true,"run_id":"` + runID + `","status":"submitted"}`
 	refusalBody := `{"success":false,"error":"execution submission failed","code":"submission_failed","message":"not confirmed","run_id":"` + runID + `"}`
 	for _, tc := range []struct {
 		name     string
@@ -512,9 +513,10 @@ func TestSubmitScriptsSendNoStatusRejectRunIDInESErrorAnswer(t *testing.T) {
 		body     string
 		accepted bool
 	}{
-		{"40_submit accepted body", "scripts/40_submit.sh", "202", acceptedBody, true},
+		{"40_submit accepted short body", "scripts/40_submit.sh", "202", shortAcceptedBody, true},
+		{"40_submit accepted ES answer", "scripts/40_submit.sh", "202", acceptedBody, true},
 		{"40_submit refusal body with run_id", "scripts/40_submit.sh", "503", refusalBody, false},
-		{"60_execute_loop accepted body", "scripts/60_execute_loop.sh", "202", acceptedBody, true},
+		{"60_execute_loop accepted ES answer", "scripts/60_execute_loop.sh", "202", acceptedBody, true},
 		{"60_execute_loop refusal body with run_id", "scripts/60_execute_loop.sh", "503", refusalBody, false},
 	} {
 		tc := tc

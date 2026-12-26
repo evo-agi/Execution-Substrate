@@ -1600,11 +1600,22 @@ func TestSubmitResponseHelpersJudgeFieldsWithoutTracebacks(t *testing.T) {
 
 func TestSubmitResponseRunIDStrictRefusesESErrorAnswerFields(t *testing.T) {
 	const runID = "run-0123456789abcdef"
+	acceptedBody := `{"success":true,"submitted":true,"run_id":"` + runID + `","status":"submitted"}`
+	path := writeClientFailureTextFile(t, "response.json", acceptedBody)
+	for _, args := range [][]string{{path, "strict"}, {path}} {
+		got, err := runClientFailuresFunction(t, "client_submit_response_run_id", args...)
+		if err != nil || got != runID {
+			t.Fatalf("full ES accepted answer with %v: got %q (error %v), want %q", args, got, err, runID)
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		body string
 	}{
-		{"success field", `{"success":false,"run_id":"` + runID + `"}`},
+		{"success false", `{"success":false,"run_id":"` + runID + `"}`},
+		{"success number one", `{"success":1,"run_id":"` + runID + `"}`},
+		{"success string true", `{"success":"true","run_id":"` + runID + `"}`},
+		{"success null", `{"success":null,"run_id":"` + runID + `"}`},
 		{"error field", `{"error":"refused","run_id":"` + runID + `"}`},
 		{"message field", `{"message":"refused","run_id":"` + runID + `"}`},
 		{"code field", `{"code":"submission_failed","run_id":"` + runID + `"}`},
@@ -1625,10 +1636,12 @@ func TestSubmitResponseRunIDStrictRefusesESErrorAnswerFields(t *testing.T) {
 			}
 		})
 	}
-	path := writeClientFailureTextFile(t, "response.json", `{"run_id":"`+runID+`"}`)
-	got, err := runClientFailuresFunction(t, "client_submit_response_run_id", path, "strict")
-	if err != nil || got != runID {
-		t.Fatalf("strict form refused a plain run_id answer: got %q (error %v), want %q", got, err, runID)
+	shortPath := writeClientFailureTextFile(t, "response.json", `{"run_id":"`+runID+`"}`)
+	for _, args := range [][]string{{shortPath, "strict"}, {shortPath}} {
+		got, err := runClientFailuresFunction(t, "client_submit_response_run_id", args...)
+		if err != nil || got != runID {
+			t.Fatalf("short run_id answer with %v: got %q (error %v), want %q", args, got, err, runID)
+		}
 	}
 }
 
