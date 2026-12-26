@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -423,6 +424,7 @@ func TestHostUpdatesTakesTheSetupsLayout(t *testing.T) {
 			for _, name := range []string{"nomad.hcl.old", "notes", "old/nomad.hcl", ".hidden", "x.hcl.execution-substrate-new"} {
 				h.write("/etc/nomad.d/"+name, "", 0o640)
 			}
+			h.nomadStarted(time.Now().Unix() + 1)
 		},
 		"all that Nomad makes": func(h *updatesHost) {
 			for _, name := range []string{"alloc_mounts/x", "lost+found/x", "data/alloc_mounts/x", "data/checkpoint-signature", "data/execution-substrate-restart-pending", "data/lost+found/x"} {
@@ -610,6 +612,7 @@ func TestHostUpdatesRefusesAnotherOwnerAsRoot(t *testing.T) {
 		if err := os.Chown(h.path(path), 0, 65533); err != nil {
 			t.Fatal(err)
 		}
+		h.nomadStarted(time.Now().Unix() + 1)
 		if output, code, _ := h.run("check"); code != 0 {
 			t.Fatal(output)
 		}

@@ -36,10 +36,12 @@ Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 import argparse
 import contextlib
 import datetime
+import errno
 import fcntl
 import filecmp
 import hashlib
 import json
+import math
 import os
 import pwd
 import re
@@ -87,6 +89,9 @@ LOCK = "/run/execution-substrate-remote-alpha-user-identity.lock"
 # dpkg's journal. It is empty unless dpkg works, or was cut off.
 DPKG_JOURNAL = "/var/lib/dpkg/updates"
 WAIT_SECONDS = 120
+# Another upgrade in the same second has the backup folder's name. Wait for
+# the next second and try again this many times before refusing.
+BACKUP_TRIES = 3
 # Nomad looks at Docker every 30 seconds. After this time it has looked again.
 LOOKED_AGAIN_SECONDS = 120
 
@@ -258,6 +263,8 @@ def start(name, how="start"):
     now. systemd counts those starts and soon refuses one more, but this one
     comes after a repair."""
     systemctl("reset-failed", name, check=False)
+    if name == "nomad":
+        wait_for_nomad_start_second()
     systemctl(how, name)
 
 
@@ -320,9 +327,70 @@ def put(path, data, mode):
 def clear(target):
     """Remove whatever is at a path of this process, a folder too."""
     if os.path.isdir(target) and not os.path.islink(target):
-        shutil.rmtree(target)
+        remove_tree(target)
     elif os.path.lexists(target):
         os.unlink(target)
+
+
+def remove_tree(target):
+    """Remove a folder and what is below it without one Python call for each
+    level."""
+    top = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        names = os.listdir(top)
+    except BaseException:
+        os.close(top)
+        raise
+    stack = [[top, None, None, names]]
+    try:
+        while stack:
+            frame = stack[-1]
+            fd = frame[0]
+            if not frame[3]:
+                stack.pop()
+                os.close(fd)
+                if frame[1] is None:
+                    os.rmdir(target)
+                else:
+                    os.rmdir(frame[2], dir_fd=frame[1])
+                continue
+            name = frame[3].pop()
+            if stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    names = os.listdir(child)
+                except BaseException:
+                    os.close(child)
+                    raise
+                stack.append([child, fd, name, names])
+            else:
+                os.unlink(name, dir_fd=fd)
+    except BaseException:
+        for frame in stack:
+            with contextlib.suppress(OSError):
+                os.close(frame[0])
+        raise
+
+
+def copy_tree(source, target):
+    """Copy a folder and what is below it without one Python call for each
+    level."""
+    pending = [(source, target, False)]
+    while pending:
+        source, target, stats = pending.pop()
+        if stats:
+            shutil.copystat(source, target)
+            continue
+        with os.scandir(source) as entries:
+            children = list(entries)
+        os.makedirs(target)
+        pending.append((source, target, True))
+        for entry in children:
+            target_name = f"{target}/{entry.name}"
+            if entry.is_dir():
+                pending.append((entry.path, target_name, False))
+            else:
+                shutil.copy2(entry.path, target_name)
 
 
 def remove(path):
@@ -344,7 +412,8 @@ def acls(path):
 def shown(path):
     """A path for the output. Whoever could write in a folder chose the names
     there, and one with a newline, say, could forge a line."""
-    return path if path.isascii() and path.isprintable() else ascii(path)
+    text = path if path.isascii() and path.isprintable() else ascii(path)
+    return text if len(text) <= 200 else text[:200]
 
 
 def roots_alone(path, st):
@@ -355,10 +424,12 @@ def roots_alone(path, st):
 
 def below(path):
     """A path and everything below it."""
-    yield path
-    if os.path.isdir(host(path)) and not os.path.islink(host(path)):
-        for name in names_in(path):
-            yield from below(f"{path}/{name}")
+    pending = [path]
+    while pending:
+        path = pending.pop()
+        yield path
+        if os.path.isdir(host(path)) and not os.path.islink(host(path)):
+            pending.extend(f"{path}/{name}" for name in reversed(names_in(path)))
 
 
 def names_in(folder):
@@ -431,6 +502,10 @@ def entry_problem(path, *kinds, mounts=()):
             return f"{name} is read-only; mount it so that root can write there"
     except (FileNotFoundError, NotADirectoryError):
         pass
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            raise OSError(exc.errno, exc.strerror, shown(path)) from None
+        raise
     return None
 
 
@@ -852,6 +927,114 @@ def docker_is_new_to_nomad():
     return not stopped("nomad") and latest > started("nomad") and time.monotonic() - latest < LOOKED_AGAIN_SECONDS
 
 
+class UnknownStartTime(Exception):
+    """Nomad runs, and systemd does not say when it started."""
+
+
+def nomad_start_seconds():
+    """Unix seconds when the Nomad that runs started, or None if it does not
+    run. Raise UnknownStartTime if it runs and systemd gives no usable time.
+    systemd reports a wall-clock time. If the clock was set back between
+    Nomad's start and a change of its files, that change can carry a time
+    before the start and is missed until Nomad starts again; a clock set
+    forward in between can make a file look newer. A file in the same second
+    as the start counts as newer, because a change just before or just after
+    the start in that second cannot be told apart."""
+    if not active("nomad"):
+        return None
+    stamp = systemctl("show", "nomad.service", "-p", "ExecMainStartTimestamp", "--timestamp=unix", "--value").removeprefix("@")
+    try:
+        value = float(stamp)
+    except ValueError:
+        raise UnknownStartTime() from None
+    if not math.isfinite(value):
+        raise UnknownStartTime()
+    # The tool already asks systemd for the unix form, in seconds; a value
+    # large enough to be microseconds is still the same instant.
+    if value > 1e12:
+        value /= 1_000_000
+    if value <= 0:
+        raise UnknownStartTime()
+    return int(value)
+
+
+def nomad_config_paths():
+    """The files and folder that Nomad reads its configuration from: its
+    configuration files, its folder, its unit and its drop-ins."""
+    paths = [f"{NOMAD_CONFIG_DIR}/{name}" for name in names_in(NOMAD_CONFIG_DIR) if name.endswith((".hcl", ".json"))]
+    paths.append(NOMAD_CONFIG_DIR)
+    if fragment := unit("nomad", "FragmentPath"):
+        paths.append(fragment)
+    paths += listed(unit("nomad", "DropInPaths"))
+    return list(dict.fromkeys(paths))
+
+
+def nomad_unread_files():
+    """The files that Nomad reads, and its folder, whose content or entry
+    changed at or after the start of the Nomad that runs; empty if Nomad does
+    not run. Raise UnknownStartTime if it runs and systemd gives no time."""
+    if (start := nomad_start_seconds()) is None:
+        return []
+    changed = []
+    for path in nomad_config_paths():
+        try:
+            st = os.stat(host(path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if int(st.st_mtime) >= start or int(st.st_ctime) >= start:
+            changed.append(path)
+    return changed
+
+
+NOMAD_RESTART_ADVICE = "restart Nomad once no run is in progress, and see that it comes up: sudo systemctl restart nomad"
+
+
+def nomad_unread_message(paths):
+    return f"Nomad has not read its configuration since it changed: {', '.join(map(shown, paths))}; {NOMAD_RESTART_ADVICE}"
+
+
+def nomad_unknown_start_message():
+    return f"cannot tell whether Nomad has read its configuration, because systemd does not say when Nomad started; {NOMAD_RESTART_ADVICE}"
+
+
+def nomad_unread_problem():
+    """What check says about Nomad's configuration, or None: the files that
+    changed after it started, or that systemd does not say when it started."""
+    try:
+        changed = nomad_unread_files()
+    except UnknownStartTime:
+        return nomad_unknown_start_message()
+    return nomad_unread_message(changed) if changed else None
+
+
+def wait_for_nomad_start_second():
+    """Wait until the second after the last change to what Nomad reads has
+    begun, so that a Nomad started now does not count its own files as changed
+    after it started. At most about one second; no wait when they are older."""
+    latest = 0
+    for path in nomad_config_paths():
+        try:
+            st = os.stat(host(path))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        latest = max(latest, int(st.st_mtime), int(st.st_ctime))
+    delay = latest + 1 - time.time()
+    if delay > 0:
+        time.sleep(min(delay + 0.005, 1.0))
+
+
+def window_restarts_nomad(updates=()):
+    """Whether run-window would restart Nomad in this window: Nomad itself,
+    containerd or Docker runs files that an update replaced, or the window
+    installs updates of containerd or Docker, which start them again and make
+    Nomad look at them again. A restart of Nomad would load configuration
+    that changed since Nomad started, and if that configuration stops Nomad
+    from starting, the rollback uses the same configuration; a window that
+    leaves Nomad alone only prints the line."""
+    return bool(updates) or bool(replaced_files("nomad")) or docker_is_new_to_nomad() \
+        or any(replaced_files(name) for name in ("containerd", "docker"))
+
+
 def prove_nomad(version):
     """The Nomad that runs has this version, is the program that its unit
     starts, and keeps its state where a backup takes it from."""
@@ -940,6 +1123,32 @@ def cut_off_upgrades():
     return [backup for backup in backups() if "manifest.json" in names_in(backup) and "result" not in names_in(backup)]
 
 
+def leftover_allocations(manifest):
+    """The allocation folders that jobs made after the upgrade, which the
+    older Nomad does not know."""
+    recorded = manifest.get("alloc")
+    if not isinstance(recorded, list):
+        return []
+    folder = NOMAD_DATA_DIR + "/alloc"
+    leftovers = []
+    for name in names_in(folder):
+        path = f"{folder}/{name}"
+        if name not in recorded and os.path.isdir(host(path)) and not os.path.islink(host(path)):
+            leftovers.append(path)
+    return leftovers
+
+
+def say_leftover_allocations(manifest):
+    if not isinstance(manifest.get("alloc"), list):
+        say(f"the rollback cannot tell which folders in {NOMAD_DATA_DIR}/alloc are new, because the backup has no list of them")
+        return
+    leftovers = leftover_allocations(manifest)
+    for path in leftovers[:10]:
+        say(f"the rollback left {shown(path)}; only root can open it, and its secrets folder stays mounted until the next reboot")
+    if len(leftovers) > 10:
+        say(f"and {len(leftovers) - 10} more allocation folders that the rollback left in {NOMAD_DATA_DIR}/alloc")
+
+
 def forget_unfinished_backups():
     """Remove what a killed upgrade-nomad left of a backup that it had not
     finished. Without its manifest nothing uses it, and Nomad had not been
@@ -1021,7 +1230,7 @@ def restore_nomad(backup, manifest, es):
     os.makedirs(host(NOMAD_DATA_DIR), mode=0o700, exist_ok=True)
     for name in NOMAD_STATE:
         clear(host(f"{NOMAD_DATA_DIR}/{name}"))
-        shutil.copytree(host(f"{backup}/state/{name}"), host(f"{NOMAD_DATA_DIR}/{name}"))
+        copy_tree(host(f"{backup}/state/{name}"), host(f"{NOMAD_DATA_DIR}/{name}"))
     for path in NOMAD_FILES:
         saved = f"{backup}/files/{os.path.basename(path)}"
         # One that is still there needs no second copy on a full disk.
@@ -1057,6 +1266,27 @@ def finish(backup, result, problems=()):
         remove(UNFINISHED)
 
 
+def new_backup_folder(was, to):
+    """Make a new backup folder for an upgrade, named by the second and the two
+    versions. Another upgrade in the same second can have made the folder
+    first; then wait for a new second and try again a few times. A folder in
+    the way stays as it is."""
+    os.makedirs(host(BACKUPS), mode=0o700, exist_ok=True)
+    for attempt in range(1, BACKUP_TRIES + 1):
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = f"{BACKUPS}/{stamp}-{was}-to-{to}"
+        try:
+            os.makedirs(host(backup), mode=0o700)
+        except FileExistsError:
+            if attempt == BACKUP_TRIES:
+                raise Refusal(f"{shown(backup)} is in the way; move it away and run the upgrade again") from None
+            time.sleep(1)
+            continue
+        for folder in (f"{backup}/new", f"{backup}/files", f"{backup}/state"):
+            os.makedirs(host(folder), mode=0o700)
+        return backup
+
+
 def cmd_upgrade_nomad(_args):
     take_user_identity_lock()
     refuse_another_layout()
@@ -1067,6 +1297,8 @@ def cmd_upgrade_nomad(_args):
     if unit("nomad", "LoadState") == "not-found":
         raise Refusal("this host has no nomad.service")
     if problem := other_nomad_runs():
+        raise Refusal(problem)
+    if problem := nomad_unread_problem():
         raise Refusal(problem)
     now = nomad_version(NOMAD_PROGRAM)
     was, to = dotted(now), dotted(pin["version"])
@@ -1088,10 +1320,7 @@ def cmd_upgrade_nomad(_args):
     except Failed as exc:
         raise Refusal(f"Nomad {was} does not pass the proof that Nomad {to} must pass after the upgrade: {exc}") from None
 
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = f"{BACKUPS}/{stamp}-{was}-to-{to}"
-    for folder in (BACKUPS, backup, f"{backup}/new", f"{backup}/files", f"{backup}/state"):
-        os.makedirs(host(folder), mode=0o700, exist_ok=folder == BACKUPS)
+    backup = new_backup_folder(was, to)
     es = None
     complete = False
     # Until ES stops, each of these ends the upgrade as Ctrl-C does, which
@@ -1106,25 +1335,38 @@ def cmd_upgrade_nomad(_args):
             raise Refusal(f"the pinned archive holds Nomad {dotted(fetched)}")
         say(run(f"{backup}/new/nomad", "config", "validate", NOMAD_CONFIG_DIR).stdout.strip())
         say(f"moving Nomad {was} to {to}; backup in {backup}")
+        # The download took a while. ES itself must still say it is ready,
+        # whatever the note of an earlier run says.
+        asks_es = not stopped("es") or es_ran
+        if not asks_es and (earlier := unfinished_work()):
+            asks_es = bool(earlier["es"])
+        if asks_es and (problem := es_problem()):
+            raise Refusal(problem)
+        if problem := nomad_unread_problem():
+            raise Refusal(problem)
         es = stop_es("upgrade-nomad")
-        # The download took a while. What the first look found must still be so.
-        if es == "running" or es_ran and not es:
+        if asks_es and es != "ready":
             raise Refusal(f"ES was {'not ready' if es else 'down'} just before the upgrade, so it could not say whether the new Nomad works")
         prove_nomad(now)
         stop("nomad")
         # Nothing changes any more, so what is copied is what was looked at.
         refuse_another_layout()
+        # A rollback names allocation folders that jobs add after this backup.
+        alloc = names_in(NOMAD_DATA_DIR + "/alloc")
         for path in NOMAD_FILES:
             shutil.copy2(host(path), host(f"{backup}/files/"))
         for name in NOMAD_STATE:
-            shutil.copytree(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
-        finish_backup(backup, {"from": now, "to": pin["version"], "es": bool(es)})
+            copy_tree(host(f"{NOMAD_DATA_DIR}/{name}"), host(f"{backup}/state/{name}"))
+        finish_backup(backup, {"from": now, "to": pin["version"], "es": bool(es), "alloc": alloc})
         complete = True
         put(NOMAD_PROGRAM, contents_of(f"{backup}/new/nomad"), 0o755)
         put(NOMAD_UNIT, pin["unit"], 0o644)
         start_nomad(pin["version"])
         say(prove_placement())
         prove_access_control()
+        if not active("nomad"):
+            raise Failed("Nomad did not keep running")
+        refuse_another_layout()
         start_es(es)
         if not active("nomad"):
             raise Failed("Nomad did not keep running")
@@ -1133,15 +1375,20 @@ def cmd_upgrade_nomad(_args):
             say(f"the upgrade failed: {exc}", sys.stderr)
             problems = put_nomad_back(backup, es)
             finish(backup, f"put back: {exc}", problems)
+            say_leftover_allocations(read_backup(backup))
             raise Failed("; ".join([f"Nomad {to} did not pass, and Nomad {was} is back", *problems])) from None
-        shutil.rmtree(host(backup))
+        remove_tree(host(backup))
         reason = str(exc) or type(exc).__name__
         if es is not None:
             say(f"the upgrade stops before it changes Nomad: {reason}", sys.stderr)
             bring_back(reason, es, *(name for name in STOPPED if name != "es"))
         raise Refusal(reason) from None
-    shutil.rmtree(host(f"{backup}/new"))
-    finish(backup, "upgraded")
+    try:
+        finish(backup, "passed")
+        remove_tree(host(f"{backup}/new"))
+        finish(backup, "upgraded")
+    except OSError as exc:
+        raise Failed(f"Nomad {to} passed, but the end of the upgrade failed: {exc}") from None
     say(f"Nomad {to} runs. To go back, which forgets every job and token since: rollback-nomad --backup-dir {backup}")
 
 
@@ -1159,8 +1406,10 @@ def cmd_rollback_nomad(args):
     problems = put_nomad_back(backup, es)
     finish(backup, "put back by rollback-nomad", problems)
     if problems:
+        say_leftover_allocations(manifest)
         raise Failed("; ".join([f"Nomad {dotted(manifest['from'])} is back", *problems]))
     say("the rollback is complete")
+    say_leftover_allocations(manifest)
 
 
 # The update window.
@@ -1257,6 +1506,10 @@ def cmd_run_window(_args):
             for name in earlier["running"]:
                 start(name)
         updates = held_updates()
+        if problem := nomad_unread_problem():
+            if window_restarts_nomad(updates):
+                raise Refusal(problem)
+            say(problem)
         if updates or docker_is_new_to_nomad() or any(replaced_files(name) for name in (*RESTARTED, "es")):
             es = stop_es("run-window")
             if updates:
@@ -1311,7 +1564,7 @@ def cmd_check(_args):
         if not good:
             attention.append(text)
 
-    for part in (check_layout, check_unfinished, check_services, check_nomad, check_window, check_replaced, check_packages, check_reboot):
+    for part in (check_layout, check_unfinished, check_services, check_nomad, check_nomad_config, check_window, check_replaced, check_packages, check_reboot):
         try:
             for good, text in part():
                 line(good, text)
@@ -1370,6 +1623,13 @@ def check_nomad():
         yield True, f"Nomad {version}, the pinned version and unit"
     else:
         yield False, f"Nomad {version}; upgrade-nomad moves it to the pinned {dotted(pin['version'])} and its unit"
+
+
+def check_nomad_config():
+    """Whether the Nomad that runs started before its configuration and unit
+    last changed, and whether systemd says when it started."""
+    if problem := nomad_unread_problem():
+        yield False, problem
 
 
 def check_window():
