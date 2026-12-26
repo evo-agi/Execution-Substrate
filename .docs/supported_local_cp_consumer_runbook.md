@@ -419,6 +419,11 @@ HTTP headers:
 - `Execution-Substrate-Outcome-Access-Class`
 - `Execution-Substrate-Provider-Terminal-Observed` for logs
 
+Successful logs responses also say whether the log is complete, in
+`Execution-Substrate-Logs-Complete`. ES refuses the log of a run that has ended
+with `409 logs_incomplete` when parts of it are missing
+(`.docs/execution_lifecycle/contracts.md`, section 8).
+
 CP may use these labels to tell whether ES served a Nomad-backed status
 projection, accepted Nomad stop request receipt, Nomad task stdout body, or
 opaque ES-retained result bundle. CP must not treat them as scheduler IDs,

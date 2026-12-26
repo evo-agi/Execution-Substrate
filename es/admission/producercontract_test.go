@@ -291,16 +291,23 @@ func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing
 	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretPath = "proof-secrets/data/codex-runtime-profile"
 	cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.CredentialVaultSecretField = "api_key"
 
+	agentImage := "registry.example/agent@sha256:" + strings.Repeat("a", 64)
+	cfg.Execution.RuntimeProfiles.Agent = esconfig.AgentRuntimeProfileConfig{
+		Enabled: true, Image: agentImage, MaxTimeoutSeconds: 86399, MaxCPU: 7919, MaxMemoryMB: 7907, MaxProcesses: 7901,
+	}
+
 	declaration := producerContractDeclaration(cfg)
 	profiles := declaration.GovernedExecution.RuntimeProfiles
-	if len(profiles) != 2 {
+	if len(profiles) != 3 {
 		t.Fatalf("producer contract must declare only the bounded current runtime profiles, got %+v", profiles)
 	}
 	assertRuntimeProfileStatus(t, profiles, runtimeProfileDefaultStaticScript, "enabled")
 	assertRuntimeProfileStatus(t, profiles, runtimeProfileControlPlaneNormalShell, "enabled")
+	assertRuntimeProfileStatus(t, profiles, runtimeProfileAgent, "enabled")
 
 	payload := mustMarshalAdmissionTestJSON(t, declaration)
 	assertTextOmitsAll(t, payload,
+		agentImage, "86399", "7919", "7907", "7901",
 		"execution-substrate/control-plane-normal-shell:supported-local",
 		"/usr/local/bin/codex",
 		"proof-secrets/data/codex-runtime-profile",
@@ -394,8 +401,10 @@ func TestProducerContractDeclarationMarksSubmitlessServiceDisabled(t *testing.T)
 	}
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "disabled")
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "disabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "submit_not_configured")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "submit_not_configured")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "submit_not_configured")
 }
 
 func TestProducerContractDeclarationMarksDisabledRuntimeProfileReason(t *testing.T) {
@@ -407,6 +416,8 @@ func TestProducerContractDeclarationMarksDisabledRuntimeProfileReason(t *testing
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileDefaultStaticScript, "enabled")
 	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "disabled")
 	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileControlPlaneNormalShell, "profile_not_enabled")
+	assertRuntimeProfileStatus(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "disabled")
+	assertRuntimeProfileDisabledReason(t, declaration.GovernedExecution.RuntimeProfiles, runtimeProfileAgent, "profile_not_enabled")
 }
 
 func producerContractSubmitConfig(enableControlPlaneProfile bool) esconfig.Config {
