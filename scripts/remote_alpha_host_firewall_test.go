@@ -1969,7 +1969,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 	}
 	// Not a timer of systemd: a reload of systemd starts its time again. The service is
 	// started again after a failure too, and systemctl isolate does not end it.
-	if want := "systemd-run --quiet --collect --property=Restart=on-failure --property=RestartSec=5 --property=StartLimitIntervalSec=0 --property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM --property=IgnoreOnIsolate=yes --unit=es-host-firewall-rollback --description=Roll back an unconfirmed es-host-firewall apply " +
+	if want := "systemd-run --quiet --collect --property=Restart=on-failure --property=RestartSec=5 --property=StartLimitIntervalSec=0 --property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM --property=IgnoreOnIsolate=yes --property=DefaultDependencies=no --unit=es-host-firewall-rollback --description=Roll back an unconfirmed es-host-firewall apply " +
 		"/bin/sh -c " + hostFirewallRollbackCommand + " sh 1180 " + filepath.Join(root, "run", "rollback.sh") + " " + envValue("REMOTE_ALPHA_HOST_FIREWALL_CLOCK") + " " + filepath.Join(fakeBin, "sleep") + "\n"; !strings.Contains(calls, want) {
 		t.Fatalf("got the commands\n%s\nwant the rollback timer to be %q", calls, want)
 	}
@@ -4230,7 +4230,7 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"A rollback that has not finished leaves the marker too",
 		"`/run/es-host-firewall.lock`, which only root can open: one `--apply`, `--confirm` or `--rollback` runs at a time, and a second one refuses",
 		"The rollback timer is the service `es-host-firewall-rollback`, which waits until a fixed time and then rolls back. It is no timer of systemd, because systemd counts the time of one set with `--on-active` from zero again when it reloads.",
-		"A restart of the service, as after an update of a library, does not begin the time again, and systemd starts it again when it was killed or has failed. `systemctl isolate` leaves it alone. `systemctl stop` of it, emergency mode and a reboot end it without a rollback.",
+		"A restart of the service, as after an update of a library, does not begin the time again, and systemd starts it again when it was killed or has failed. `systemctl isolate` leaves it alone, also with emergency mode. `systemctl stop` of it and a reboot end it without a rollback.",
 		"When the time of the rollback comes before `--apply` has ended, `--apply` restores the state from before.",
 		"While systemd re-executes itself, it answers nobody: so all modes ask up to ten times, and without an answer `--apply` restores the state from before, and `--confirm` installs nothing.",
 		"When the rollback cannot restore the rules or the drop-in, or sshd does not reload, it does the rest, and systemd runs it again after 5 seconds, until all of it has worked. Until then `--status` says so, and `--confirm` refuses. `--rollback` ends it too",

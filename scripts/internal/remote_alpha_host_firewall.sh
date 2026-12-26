@@ -884,12 +884,13 @@ remote_alpha_host_firewall_apply() {
   # restarted: needrestart does that after an update of a library, and systemd when
   # it was killed or has failed, which a rollback that could not finish does too. For
   # systemd some signals mean an orderly end, so they are named, and there is no
-  # limit to how often. systemctl isolate leaves the service alone. A stop ends the
-  # wait. When the rollback has begun, a stop waits for its end.
+  # limit to how often. systemctl isolate leaves the service alone, also with
+  # emergency.target, which would end it through its default dependencies. A stop
+  # ends the wait. When the rollback has begun, a stop waits for its end.
   systemctl reset-failed "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
   if ! systemd-run --quiet --collect --property=Restart=on-failure --property=RestartSec=5 --property=StartLimitIntervalSec=0 \
-    --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --property=IgnoreOnIsolate=yes --unit="${remote_alpha_host_firewall_rollback_unit}" \
-    --description="Roll back an unconfirmed es-host-firewall apply" \
+    --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --property=IgnoreOnIsolate=yes --property=DefaultDependencies=no \
+    --unit="${remote_alpha_host_firewall_rollback_unit}" --description="Roll back an unconfirmed es-host-firewall apply" \
     /bin/sh -c 'while IFS=. read -r now rest <"$3" && [ "$now" -lt "$1" ]; do "$4" 1; done; trap "" TERM; exec /bin/sh "$2"' \
     sh "${deadline}" "${run_dir}/rollback.sh" "${REMOTE_ALPHA_HOST_FIREWALL_CLOCK}" "$(command -v sleep)"; then
     remote_alpha_host_firewall_undo_apply "could not arm the rollback timer" "nothing was changed"

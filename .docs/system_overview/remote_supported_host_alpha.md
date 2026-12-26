@@ -8440,9 +8440,9 @@ Modes:
   the time of one set with `--on-active` from zero again when it reloads. A
   restart of the service, as after an update of a library, does not begin the time
   again, and systemd starts it again when it was killed or has failed. `systemctl
-  isolate` leaves it alone. `systemctl stop` of it, emergency mode and a reboot
-  end it without a rollback. When the time of the rollback
-  comes before `--apply` has ended, `--apply` restores the state from before.
+  isolate` leaves it alone, also with emergency mode. `systemctl stop` of it and a
+  reboot end it without a rollback. When the time of the rollback comes before
+  `--apply` has ended, `--apply` restores the state from before.
   While systemd re-executes itself, it answers nobody: so all modes ask up to
   ten times, and without an answer `--apply` restores the state from before, and
   `--confirm` installs nothing. When the rollback cannot restore the rules or the
