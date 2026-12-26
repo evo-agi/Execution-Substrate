@@ -192,25 +192,29 @@ PATH=${PATH#*:}
 exec python3 -I -c '
 import os, sys
 code, real, by_name = sys.stdin.read(), os.stat, os.lstat
-auto, replaced = os.environ["AUTO"], os.environ.get("REPLACED")
+auto, replaced, after = os.environ["AUTO"], os.environ.get("REPLACED"), os.environ.get("AFTER")
 def go_in(path, *rest, **more):
     if os.fspath(path) == auto + "/." and not replaced:
         path = os.environ["INSIDE"]
     return real(path, *rest, **more)
-def then_replaced(path, *rest, **more):
-    st = by_name(path, *rest, **more)
-    if os.fspath(path) == auto and replaced and resolved:
-        resolved.clear()
+steps = []
+def reached(step):
+    steps.append(step)
+    if step == after and steps.count(step) == 1:
         os.rename(auto, replaced)
         os.chmod(replaced, 0o700)
         os.symlink(replaced, auto)
+def look(path, *rest, **more):
+    st = by_name(path, *rest, **more)
+    if steps and os.fspath(path) == auto:
+        reached("a look")
     return st
-resolve, resolved = os.path.realpath, []
-def then_look(path, *rest, **more):
+resolve = os.path.realpath
+def path_of(path, *rest, **more):
     real_path = resolve(path, *rest, **more)
-    resolved.append(real_path)
+    reached("its path")
     return real_path
-os.stat, os.lstat, os.path.realpath = go_in, then_replaced, then_look
+os.stat, os.lstat, os.path.realpath = go_in, look, path_of
 exec(compile(code, "check", "exec"))
 ' "$3"
 `
@@ -243,14 +247,19 @@ exec(compile(code, "check", "exec"))
 			})
 		}
 	}
-	t.Run("a folder that is replaced once it was looked at", func(t *testing.T) {
-		if err := syscall.Chmod(auto, 0o777); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("REPLACED", filepath.Join(dir, "good"))
-		output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", auto, "run")
-		if want := "message: the output folder " + auto + " is refused: " + auto + " can be changed by every account\n"; err == nil || !strings.Contains(output, want) {
-			t.Errorf("the check ended with %v, want %q:\n%s", err, want, output)
-		}
-	})
+	for after, problem := range map[string]string{"its path": "is not a folder", "a look": "can be changed by every account"} {
+		t.Run("replaced after "+after, func(t *testing.T) {
+			folder := filepath.Join(dir, strings.ReplaceAll(after, " ", "-"))
+			if err := errors.Join(os.Mkdir(folder, 0o700), syscall.Chmod(folder, 0o777)); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AUTO", folder)
+			t.Setenv("REPLACED", folder+"-good")
+			t.Setenv("AFTER", after)
+			output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", folder, "run")
+			if want := "message: the output folder " + folder + " is refused: " + folder + " " + problem + "\n"; err == nil || !strings.Contains(output, want) {
+				t.Errorf("the check ended with %v, want %q:\n%s", err, want, output)
+			}
+		})
+	}
 }
