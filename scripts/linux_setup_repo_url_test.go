@@ -14,6 +14,7 @@ import (
 // so every fresh host made a passphrase-less key and waited for it to be
 // added to GitHub (backlog QA-SECOND-OWNER, INF-20).
 func TestLinuxSetupClonesThePublicRepositoryOverHTTPSAndHandsOverAKeyOnlyForSSH(t *testing.T) {
+	t.Parallel()
 	text := mustRead(t, repoPath("scripts/70_linux_setup.sh"))
 	if got := regexp.MustCompile(`(?m)^REPO_URL=.*$`).FindAllString(text, -1); len(got) != 1 ||
 		got[0] != `REPO_URL="${REPO_URL:-https://github.com/evo-agi/Execution-Substrate.git}"` {

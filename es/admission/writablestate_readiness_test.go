@@ -240,6 +240,7 @@ func TestReadRetainedResultBundleFailsClosedWithoutReconcilingExistingFinal(t *t
 func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-1111111111111111")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
@@ -288,6 +289,7 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 func TestStatusTerminalSuccessWithoutNormalizationMarkerRemainsAlphaCompatible(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-2222222222222222")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	fixture.writeNormalizedRunState(t, nil)
 
 	status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
@@ -341,6 +343,7 @@ func TestResultFailsClosedWhenPreservedNormalizationEvidenceIsInvalid(t *testing
 func TestStatusTerminalSuccessWithInvalidNormalizationMarkerSkipsCleanupAndLeavesResultUnavailable(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-3333333333333333")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	marker.CompletedAt = "not-a-timestamp"
 	fixture.writeNormalizedRunState(t, &marker)
@@ -822,27 +825,11 @@ func terminalNomadClient(t *testing.T, jobID string, clientStatus string, exitCo
 		case "/v1/job/" + jobID:
 			_, _ = w.Write([]byte(`{"ID":"` + jobID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/" + jobID + "/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + clientStatus + `","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":` + exitCodeString(exitCode) + `}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"` + clientStatus + `","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":` + exitCodeString(exitCode) + `}]}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
 	}))
-}
-
-func terminalSuccessAllocation() *nomadAllocationDetail {
-	return &nomadAllocationDetail{
-		ClientStatus: "complete",
-		TaskStates: map[string]nomadTaskState{
-			nomadTaskName: {
-				State: "dead",
-				Events: []nomadTaskEvent{
-					{Type: "Terminated", ExitCode: 0},
-				},
-			},
-		},
-	}
 }
 
 func mkdirWithMode(t *testing.T, path string, mode os.FileMode) {
