@@ -211,7 +211,12 @@ start_managed_service() {
 
   pid="$(managed_pid "${service}")"
   if pid_is_running "${pid}"; then
-    echo "${service} is already running under ${pid_file}" >&2
+    if [[ "${PID_IS_RUNNING_DENIED:-}" == "1" ]]; then
+      echo "cannot start ${service}: pid ${pid} belongs to another user; if it is the service, run scripts/01_bringup.sh down as that user," \
+        "and if it isn't, remove ${pid_file}" >&2
+    else
+      echo "${service} is already running under ${pid_file}" >&2
+    fi
     return 1
   fi
   rm -f "${pid_file}"
@@ -273,10 +278,14 @@ stop_managed_service() {
   local waited=0
   local wait_seconds=10
   local container_name=""
+  local docker_stop_status=0
 
   if ! pid_file="$(pid_file_for "${service}" 2>/dev/null)"; then
     echo "cannot find the pid file for ${service}; check BRINGUP_DIR and run scripts/01_bringup.sh down again" >&2
     return 1
+  fi
+  if [[ -e "${pid_file}" ]]; then
+    BRINGUP_DOWN_SAW_PID_FILE=1
   fi
   if ! pid="$(managed_pid "${service}" 2>/dev/null)"; then
     echo "cannot read the pid file ${pid_file} for ${service}; check its permissions and run scripts/01_bringup.sh down again" >&2
@@ -303,9 +312,12 @@ stop_managed_service() {
         # one under way, so on a slow disk they can take longer than the 10 s
         # docker stop waits by default; docker stop returns as soon as the
         # container has ended.
-        docker stop -t 60 "${container_name}" >/dev/null 2>&1 || true
+        docker stop -t 60 "${container_name}" >/dev/null 2>&1 || docker_stop_status=$?
       else
-        docker stop "${container_name}" >/dev/null 2>&1 || true
+        docker stop "${container_name}" >/dev/null 2>&1 || docker_stop_status=$?
+      fi
+      if (( docker_stop_status == 0 )); then
+        BRINGUP_DOWN_STOPPED_CONTAINER=1
       fi
       docker rm -f "${container_name}" >/dev/null 2>&1 || true
     fi
@@ -316,7 +328,8 @@ stop_managed_service() {
     return 0
   fi
   if [[ "${PID_IS_RUNNING_DENIED:-}" == "1" ]]; then
-    echo "cannot stop ${service}: pid ${pid} exists and this user may not signal it; run scripts/01_bringup.sh down as the user who started it" >&2
+    echo "cannot stop ${service}: pid ${pid} belongs to another user; if it is the service, run scripts/01_bringup.sh down as that user," \
+      "and if it isn't, remove ${pid_file}" >&2
     return 1
   fi
 
@@ -444,13 +457,20 @@ cmd_down() {
   local service
   local status=0
 
+  BRINGUP_DOWN_SAW_PID_FILE=0
+  BRINGUP_DOWN_STOPPED_CONTAINER=0
   for service in nomad es ags egs ars; do
     if ! stop_managed_service "${service}"; then
       status=1
     fi
   done
   if (( status == 0 )); then
-    echo "bring-up processes stopped"
+    if (( BRINGUP_DOWN_SAW_PID_FILE == 0 && BRINGUP_DOWN_STOPPED_CONTAINER == 0 )); then
+      echo "nothing to stop under ${BRINGUP_DIR}: no pid file and no container;" \
+        "if the services were started with another BRINGUP_DIR, run down with that one"
+    else
+      echo "bring-up processes stopped"
+    fi
   else
     echo "not all bring-up processes stopped" >&2
   fi

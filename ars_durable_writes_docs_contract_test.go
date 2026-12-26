@@ -426,8 +426,8 @@ current_tmp=$(mktemp -p "$dir" .artifact-index-check.XXXXXX`,
 	)
 	assertContainsInOrder(t, "scripts/01_bringup.sh stops a container whose launcher is gone before it removes it", mustRead(t, "scripts/01_bringup.sh"),
 		`if ! pid_is_running "${pid}"; then`,
-		`docker stop -t 60 "${container_name}" >/dev/null 2>&1 || true`,
-		`docker stop "${container_name}" >/dev/null 2>&1 || true`,
+		`docker stop -t 60 "${container_name}" >/dev/null 2>&1 || docker_stop_status=$?`,
+		`docker stop "${container_name}" >/dev/null 2>&1 || docker_stop_status=$?`,
 		`docker rm -f "${container_name}" >/dev/null 2>&1 || true`,
 	)
 }
