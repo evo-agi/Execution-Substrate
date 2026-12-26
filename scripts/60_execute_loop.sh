@@ -58,6 +58,10 @@ ARTIFACT_DIGEST_OPTION=""
 # ends curl before it reaches this script, must not read as invalid input.
 SUBMIT_IN_FLIGHT="false"
 submit_status=""
+CURRENT_PHASE="setup"
+STOPPED_RUN_STILL_RUNNING="false"
+STOPPED_BEFORE_SUBMIT="false"
+LOCAL_FAILURE_REPORTED="false"
 
 usage() {
   cat <<'EOF'
@@ -172,7 +176,9 @@ PY
 finalize() {
   local exit_code=$?
   local saved_run_id=""
+  local run_id_word=""
   local report_code=""
+  local report_heading=""
   if [[ "${BASH_SUBSHELL:-0}" != "0" ]]; then
     trap - EXIT
     exit "${exit_code}"
@@ -185,7 +191,11 @@ finalize() {
 
   if [[ "${SUBMIT_IN_FLIGHT}" == "true" && -z "${RUN_ID}" ]]; then
     if [[ -z "${submit_status}" || "${submit_status}" == "202" ]]; then
-      if saved_run_id="$(client_subshell_prepare; client_submit_response_run_id "${SUBMIT_RESPONSE_PATH}" 2>/dev/null)"; then
+      run_id_word=""
+      if [[ -z "${submit_status}" ]]; then
+        run_id_word="strict"
+      fi
+      if saved_run_id="$(client_subshell_prepare; client_submit_response_run_id "${SUBMIT_RESPONSE_PATH}" "${run_id_word}" 2>/dev/null)"; then
         RUN_ID="${saved_run_id}"
         HTTP_STATUS="${submit_status}"
         ERROR_CODE=""
@@ -207,6 +217,18 @@ finalize() {
     OK="false"
   fi
 
+  if [[ "${OK}" != "true" && -z "${FAILED_PHASE}" && -z "${RUN_ID}" ]]; then
+    if [[ "${LOCAL_FAILURE_REPORTED}" != "true" ]]; then
+      FAILED_PHASE="${CURRENT_PHASE}"
+      FAILURE_CATEGORY="$(client_subshell_prepare; client_category_readiness)"
+      MESSAGE="the execution loop was stopped during ${FAILED_PHASE}; nothing was submitted"
+      NEXT_STEP="$(client_subshell_prepare; client_stopped_before_submit_next_step)"
+      ERROR_CODE=""
+      HTTP_STATUS=""
+      STOPPED_BEFORE_SUBMIT="true"
+    fi
+  fi
+
   if [[ "${LOGS_AVAILABLE}" != "true" && -f "${LOGS_PATH}" ]]; then
     LOGS_AVAILABLE="true"
   fi
@@ -218,6 +240,7 @@ finalize() {
       MESSAGE="the run has ended, but the execution loop stopped before it reported how"
     else
       MESSAGE="the execution loop stopped before it saw how the run ended"
+      STOPPED_RUN_STILL_RUNNING="true"
     fi
     NEXT_STEP="$(client_subshell_prepare; client_run_outcome_next_step "${RUN_ID}" "${TERMINAL}")"
     # After an unbound variable, bash 3.2 gives the EXIT trap the status 0.
@@ -250,9 +273,14 @@ finalize() {
   fi
 
   if [[ "${OK}" != "true" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
-    if [[ "${FAILED_PHASE}" == "submit" || -n "${RUN_ID}" ]]; then
+    if [[ "${FAILED_PHASE}" == "submit" || -n "${RUN_ID}" || "${STOPPED_BEFORE_SUBMIT}" == "true" ]]; then
       report_code="${HTTP_STATUS:+${ERROR_CODE}}"
-      if ! client_print_failure_report "${FAILED_PHASE}" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}" "${HTTP_STATUS}" "${report_code}"; then
+      report_heading=""
+      if [[ "${STOPPED_RUN_STILL_RUNNING}" == "true" ]]; then
+        report_heading="execution loop: stopped"
+      fi
+      if ! client_print_failure_report "${FAILED_PHASE}" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}" \
+        "${HTTP_STATUS}" "${report_code}" "${report_heading}"; then
         :
       fi
     fi
@@ -547,6 +575,7 @@ while (( $# > 0 )); do
   case "$1" in
     -h|--help)
       usage
+      OK="true"
       exit 0
       ;;
     --artifact-digest|--artifact-digest=*)
@@ -636,7 +665,15 @@ if [[ -z "${WORKDIR_BASE:-}" ]]; then
   WORKDIR_BASE="${TMPDIR:-/tmp}"
   workdir_name="execution-loop-${workdir_name}"
 fi
-WORKDIR="$(client_subshell_prepare; client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"
+if WORKDIR="$(client_subshell_prepare; client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"; then
+  :
+else
+  workdir_status=$?
+  if [[ "${workdir_status}" == "1" ]]; then
+    LOCAL_FAILURE_REPORTED="true"
+  fi
+  exit "${workdir_status}"
+fi
 
 SUMMARY_PATH="${WORKDIR}/summary.json"
 INPUT_COPY_PATH="${WORKDIR}/input.json"
@@ -858,6 +895,7 @@ prepare_path.write_text(json.dumps(prepare_request, indent=2, sort_keys=True) + 
 submit_path.write_text(json.dumps(submit_request, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
+CURRENT_PHASE="publish"
 progress_line "publish" "workdir=${WORKDIR}"
 
 if [[ "${RUN_BY_DIGEST}" == "true" ]]; then
@@ -922,6 +960,7 @@ for path in (prepare_path, submit_path):
 PY
 fi
 
+CURRENT_PHASE="prepare"
 prepare_status=""
 prepare_stderr="${WORKDIR}/prepare.stderr"
 if curl_json POST "${ES_URL}/v1/executions:prepare" "${PREPARE_JSON_PATH}" "${PREPARE_RESPONSE_PATH}" "${ES_RESOLVE:-}" "${prepare_stderr}" prepare_status; then

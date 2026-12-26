@@ -77,6 +77,12 @@ func TestExecuteLoopSignaledAfterTheRunEnded(t *testing.T) {
 			if want := "The run has ended. Do not submit it again. See how it ended with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh."; summary.NextStep != want {
 				t.Errorf("next step %q, want %q", summary.NextStep, want)
 			}
+			if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+				t.Errorf("%d execution failure reports for an ended run, want 1:\n%s", got, run.output)
+			}
+			if strings.Contains(run.output, "execution loop: stopped\n") {
+				t.Errorf("an ended run report has the stopped heading:\n%s", run.output)
+			}
 		})
 	}
 }
@@ -166,7 +172,7 @@ func TestExecuteLoopReportsWhenASignalStopsPolling(t *testing.T) {
 					summary.RunID != "run-0123456789abcdef" {
 					t.Fatalf("summary %+v, want a loop stopped after acceptance with next %q:\n%s", summary, wantNext, output)
 				}
-				if got := strings.Count(output, "execution: failed\n"); got != 1 {
+				if got := strings.Count(output, "execution loop: stopped\n"); got != 1 {
 					t.Errorf("%d execution failure reports, want 1:\n%s", got, output)
 				}
 				if got := strings.Count(output, "failure category: "+endedRunExecutionFailureCategory+"\n"); got != 1 {
@@ -185,6 +191,85 @@ func TestExecuteLoopReportsWhenASignalStopsPolling(t *testing.T) {
 						t.Errorf("output contains %q:\n%s", wrong, output)
 					}
 				}
+			})
+		}
+	}
+}
+
+func TestExecuteLoopStoppedBeforeSubmitReportsItsPhase(t *testing.T) {
+	for _, phase := range []struct {
+		name   string
+		marker string
+	}{
+		{"publish", "STUB_PUBLISH_WAIT_MARKER"},
+		{"prepare", "STUB_PREPARE_WAIT_MARKER"},
+	} {
+		phase := phase
+		for _, signal := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"SIGINT", syscall.SIGINT},
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGHUP", syscall.SIGHUP},
+		} {
+			phase, signal := phase, signal
+			t.Run(phase.name+"_"+signal.name, func(t *testing.T) {
+				t.Parallel()
+				ws := newClientStubWorkspace(t)
+				spec := executeLoopSpec(t, t.TempDir(), true)
+				run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+					[]string{spec},
+					map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs")},
+					phase.marker, signal.sig, false, false)
+				wantCalls := "POST /v1/artifacts:publish"
+				if phase.name == "prepare" {
+					wantCalls += "\nPOST /v1/executions:prepare"
+				}
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+					t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, wantCalls, run.output)
+				}
+				summary := readExecuteLoopSummary(t, run)
+				wantMessage := stoppedBeforeSubmitMessage(phase.name)
+				wantNext := stoppedBeforeSubmitNextStep()
+				if summary.OK ||
+					summary.FailedPhase != phase.name ||
+					summary.FailureCategory != readinessCategory ||
+					summary.Message != wantMessage ||
+					summary.NextStep != wantNext ||
+					summary.RunID != "" ||
+					summary.ErrorCode != "" ||
+					summary.HTTPStatus != nil {
+					t.Fatalf("summary %+v, want a stop during %s with next %q:\n%s",
+						summary, phase.name, wantNext, run.output)
+				}
+				heading := phase.name + ": failed\n"
+				if got := strings.Count(run.output, heading); got != 1 {
+					t.Errorf("%d stopped-during-%s reports, want 1:\n%s", got, phase.name, run.output)
+				}
+				for _, want := range []string{
+					"failure category: " + readinessCategory + "\n",
+					"message: " + wantMessage + "\n",
+					"next: " + wantNext + "\n",
+				} {
+					if got := strings.Count(run.output, want); got != 1 {
+						t.Errorf("output holds %q %d times, want 1:\n%s", want, got, run.output)
+					}
+				}
+				for _, wrong := range []string{
+					"execution loop failed",
+					"failure category: " + inputCategory,
+					"Check request JSON",
+					"Publish under a new intent digest",
+					"change the payload",
+					"the operator",
+					"execution: failed",
+				} {
+					if strings.Contains(run.output, wrong) {
+						t.Errorf("stopped-during-%s output contains %q:\n%s", phase.name, wrong, run.output)
+					}
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
 			})
 		}
 	}
@@ -251,7 +336,7 @@ func TestExecuteLoopSaysInOneLineWhenItCannotWriteSummary(t *testing.T) {
 		if got := strings.Count(run.output, summaryLine); got != 1 {
 			t.Errorf("summary failure line appears %d times, want 1:\n%s", got, run.output)
 		}
-		reportIndex := strings.Index(run.output, "execution: failed\n")
+		reportIndex := strings.Index(run.output, "execution loop: stopped\n")
 		summaryIndex := strings.Index(run.output, summaryLine)
 		if reportIndex < 0 || summaryIndex < 0 || summaryIndex < reportIndex {
 			t.Errorf("report is not printed before the summary failure line:\n%s", run.output)

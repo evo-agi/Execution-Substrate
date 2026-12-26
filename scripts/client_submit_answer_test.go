@@ -1598,6 +1598,40 @@ func TestSubmitResponseHelpersJudgeFieldsWithoutTracebacks(t *testing.T) {
 	}
 }
 
+func TestSubmitResponseRunIDStrictRefusesESErrorAnswerFields(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"success field", `{"success":false,"run_id":"` + runID + `"}`},
+		{"error field", `{"error":"refused","run_id":"` + runID + `"}`},
+		{"message field", `{"message":"refused","run_id":"` + runID + `"}`},
+		{"code field", `{"code":"submission_failed","run_id":"` + runID + `"}`},
+		{"all error fields", `{"success":false,"error":"refused","code":"submission_failed","message":"refused","run_id":"` + runID + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeClientFailureTextFile(t, "response.json", tc.body)
+			got, err := runClientFailuresFunction(t, "client_submit_response_run_id", path, "strict")
+			if err == nil {
+				t.Fatalf("strict form accepted a refusal body, got %q", got)
+			}
+			if strings.Contains(got, "Traceback") {
+				t.Fatalf("strict form printed a Python traceback:\n%s", got)
+			}
+			got, err = runClientFailuresFunction(t, "client_submit_response_run_id", path)
+			if err != nil || got != runID {
+				t.Fatalf("ordinary caller got %q (error %v), want %q", got, err, runID)
+			}
+		})
+	}
+	path := writeClientFailureTextFile(t, "response.json", `{"run_id":"`+runID+`"}`)
+	got, err := runClientFailuresFunction(t, "client_submit_response_run_id", path, "strict")
+	if err != nil || got != runID {
+		t.Fatalf("strict form refused a plain run_id answer: got %q (error %v), want %q", got, err, runID)
+	}
+}
+
 func TestExecuteLoopCutsALongSummaryMessage(t *testing.T) {
 	longMessage := strings.Repeat("x", 200000)
 	server := startAnswerServer(t, func(conn net.Conn, request answerRequest, stop <-chan struct{}) {

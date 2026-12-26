@@ -40,6 +40,22 @@ const (
 		"and its workload may still be running: ask the operator to check that before you submit it as a new run."
 )
 
+var acceptedRunAdviceForbiddenWords = []string{
+	"publish under",
+	"publish the artifact",
+	"publish again",
+	"publish a ",
+	"submit again",
+	"retry submit",
+	"resubmit",
+	"before retrying",
+	"change the payload",
+	"change the script",
+	"change the request",
+	"change the artifact",
+	"change the command",
+}
+
 func endedRunOutcomeNextStep(runID string) string {
 	return "The run has ended. Do not submit it again. See how it ended with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
 }
@@ -92,24 +108,16 @@ func TestAcceptedRunCategoryAdviceDoesNotAskForAnotherRequest(t *testing.T) {
 					t.Fatalf("next step: %v %s", err, advice)
 				}
 				lower := strings.ToLower(advice)
-				for _, wrong := range []string{
-					"publish under",
-					"publish the artifact",
-					"publish again",
-					"publish a ",
-					"submit again",
-					"retry submit",
-					"resubmit",
-					"before retrying",
-					"change the payload",
-					"change the script",
-					"change the request",
-					"change the artifact",
-					"change the command",
-				} {
+				for _, wrong := range acceptedRunAdviceForbiddenWords {
 					if strings.Contains(lower, wrong) {
 						t.Errorf("advice for accepted run tells reader %q: %s", wrong, advice)
 					}
+				}
+				if category == policyRefusalCategory && !strings.Contains(advice, "Only the operator can manage workload grants, so ask the operator.") {
+					t.Errorf("advice for an accepted policy refusal names no clear owner: %s", advice)
+				}
+				if category == policyRefusalCategory && (strings.Contains(advice, "ask them") || strings.Contains(advice, "manage them")) {
+					t.Errorf("advice for an accepted policy refusal still says them: %s", advice)
 				}
 				if !strings.Contains(advice, "scripts/70_diagnostics.sh ") {
 					t.Errorf("advice lacks diagnostics command: %s", advice)

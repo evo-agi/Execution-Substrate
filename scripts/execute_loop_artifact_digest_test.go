@@ -88,6 +88,10 @@ def wait_for_release(marker_env, release_env):
         sys.stderr.write("stand-in curl timed out waiting for its release file\n")
         raise SystemExit(1)
 
+if path == "/v1/artifacts:publish":
+    wait_for_release("STUB_PUBLISH_WAIT_MARKER", "STUB_PUBLISH_WAIT_RELEASE")
+if path == "/v1/executions:prepare":
+    wait_for_release("STUB_PREPARE_WAIT_MARKER", "STUB_PREPARE_WAIT_RELEASE")
 if path == "/v1/executions:submit":
     wait_for_release("STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
 if path.endswith("/status"):
@@ -143,6 +147,10 @@ if path.endswith("/logs") and os.environ.get("STUB_LOGS_CURL_EXIT"):
     raise SystemExit(int(os.environ["STUB_LOGS_CURL_EXIT"]))
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
+    failure_body = os.environ.get("STUB_SUBMIT_FAILURE_BODY", "")
+    if failure_body and output is not None:
+        with open(output, "wb") as handle:
+            handle.write(failure_body.encode("utf-8"))
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
     if detail:
         sys.stderr.write(detail)
@@ -159,8 +167,26 @@ if path == "/health":
     else:
         answer = json.dumps({"status": "ok", "ready": True}).encode("utf-8")
 elif path == "/v1/artifacts:publish":
+    if os.environ.get("STUB_PUBLISH_CURL_EXIT"):
+        failure_body = os.environ.get("STUB_PUBLISH_FAILURE_BODY", "")
+        if output is not None:
+            with open(output, "wb") as handle:
+                handle.write(failure_body.encode("utf-8"))
+        detail = os.environ.get("STUB_PUBLISH_STDERR", "")
+        if detail:
+            sys.stderr.write(detail)
+        raise SystemExit(int(os.environ["STUB_PUBLISH_CURL_EXIT"]))
     status, answer = 200, {"artifact_digest": os.environ["STUB_PUBLISHED_DIGEST"]}
 elif path == "/v1/executions:prepare":
+    if os.environ.get("STUB_PREPARE_CURL_EXIT"):
+        failure_body = os.environ.get("STUB_PREPARE_FAILURE_BODY", "")
+        if output is not None:
+            with open(output, "wb") as handle:
+                handle.write(failure_body.encode("utf-8"))
+        detail = os.environ.get("STUB_PREPARE_STDERR", "")
+        if detail:
+            sys.stderr.write(detail)
+        raise SystemExit(int(os.environ["STUB_PREPARE_CURL_EXIT"]))
     status, answer = 200, {"success": True}
 elif path == "/v1/executions:submit":
     if os.environ.get("STUB_SUBMIT_STATUS"):
@@ -190,7 +216,11 @@ elif path.endswith("/logs"):
 elif path.endswith("/result"):
     status, answer = 200, "STUB-RESULT\n"
 elif path.endswith(":cancel") and method == "POST":
-    status, answer = 200, {"status": "cancel_requested"}
+    if os.environ.get("STUB_CANCEL_STATUS"):
+        status = int(os.environ["STUB_CANCEL_STATUS"])
+        answer = os.environ.get("STUB_CANCEL_BODY", "")
+    else:
+        status, answer = 200, {"status": "cancel_requested"}
 if isinstance(answer, str):
     text = answer.encode("utf-8")
 elif isinstance(answer, bytes):
@@ -202,6 +232,12 @@ if output is None:
 else:
     with open(output, "wb") as handle:
         handle.write(text)
+if path == "/v1/executions:submit" and write_out is not None and os.environ.get("STUB_SUBMIT_BODY_WAIT_MARKER"):
+    with open(os.environ["STUB_SUBMIT_BODY_WAIT_MARKER"], "w", encoding="utf-8") as marker:
+        marker.write("body written\n")
+    deadline = time.monotonic() + 110
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
 if write_out is not None and os.environ.get("STUB_HEALTH_OMIT_STATUS") != "1":
     sys.stdout.buffer.write(write_out.replace("%{http_code}", str(status)).encode("utf-8"))
 if path == "/health" and os.environ.get("STUB_HEALTH_CURL_EXIT"):
@@ -671,6 +707,11 @@ func TestExecuteLoopHelpPrintsTheUsageAndRunsNothing(t *testing.T) {
 		const byDigest = "With --artifact-digest, it publishes nothing: it runs the artifact already published under that digest, and from the input spec it uses only name (for the work folder), derivation_spec, publish.derivation.output_id, prepare and submit."
 		if flat := strings.Join(strings.Fields(run.output), " "); !strings.Contains(flat, byDigest) {
 			t.Errorf("%v: usage lacks %q:\n%s", args, byDigest, run.output)
+		}
+		for _, wrong := range []string{"failure category: ", "setup: failed\n", "no run exists"} {
+			if strings.Contains(run.output, wrong) {
+				t.Errorf("%v: help output contains %q:\n%s", args, wrong, run.output)
+			}
 		}
 	}
 }

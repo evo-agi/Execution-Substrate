@@ -232,8 +232,10 @@ func curlAnswers(status string, body string) map[string]string {
 }
 
 const (
-	unconfirmedSubmitBody = `{"code":"submission_failed","message":"not confirmed"}`
-	refusedSubmitBody     = `{"code":"artifact_revoked","message":"revoked"}`
+	unconfirmedSubmitBody         = `{"code":"submission_failed","message":"not confirmed"}`
+	refusedSubmitBody             = `{"code":"artifact_revoked","message":"revoked"}`
+	acceptedStatusErrorFieldsBody = `{"success":false,"error":"refused","code":"submission_failed",` +
+		`"message":"not confirmed","run_id":"run-0123456789abcdef"}`
 )
 
 func unconfirmedSubmitReport() submitReport {
@@ -270,6 +272,13 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 			curl:          curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
 			command:       "python3",
 			nth:           1,
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
+		},
+		{
+			name:          "accepted_status_202_with_error_fields",
+			curl:          curlAnswers("202", acceptedStatusErrorFieldsBody),
+			before:        "RUN_ID=",
 			signal:        syscall.SIGTERM,
 			acceptedRunID: "run-0123456789abcdef",
 		},
@@ -325,9 +334,9 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 				if submitReportStart.MatchString(run.output) || strings.Contains(run.output, "may have started this run") {
 					t.Errorf("accepted signal printed a failure report:\n%s", run.output)
 				}
-				wantReport := "execution: failed\nfailure category: " + endedRunExecutionFailureCategory + "\nhttp status: 202\n" +
+				wantReport := "execution loop: stopped\nfailure category: " + endedRunExecutionFailureCategory + "\nhttp status: 202\n" +
 					"message: " + stoppedAfterAcceptedMessage + "\nnext: " + stoppedAfterAcceptedNextStep(tc.acceptedRunID) + "\n"
-				if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+				if got := strings.Count(run.output, "execution loop: stopped\n"); got != 1 {
 					t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
 				}
 				if !strings.Contains(run.output, wantReport) {
@@ -407,6 +416,13 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 			saved:         `{"run_id":"run-0123456789abcdef"}`,
 		},
 		{
+			name:          "accepted_status_202_with_error_fields",
+			curl:          curlAnswers("202", acceptedStatusErrorFieldsBody),
+			before:        "run_id=",
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
+		},
+		{
 			name:    "accepted_half_answer",
 			curl:    curlAnswers("202", `{"run_id":"run-0123456789`),
 			command: "python3",
@@ -483,6 +499,108 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
+}
+
+func TestSubmitScriptsSendNoStatusRejectRunIDInESErrorAnswer(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	acceptedBody := `{"run_id":"` + runID + `"}`
+	refusalBody := `{"success":false,"error":"execution submission failed","code":"submission_failed","message":"not confirmed","run_id":"` + runID + `"}`
+	for _, tc := range []struct {
+		name     string
+		script   string
+		status   string
+		body     string
+		accepted bool
+	}{
+		{"40_submit accepted body", "scripts/40_submit.sh", "202", acceptedBody, true},
+		{"40_submit refusal body with run_id", "scripts/40_submit.sh", "503", refusalBody, false},
+		{"60_execute_loop accepted body", "scripts/60_execute_loop.sh", "202", acceptedBody, true},
+		{"60_execute_loop refusal body with run_id", "scripts/60_execute_loop.sh", "503", refusalBody, false},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			var args []string
+			extra := map[string]string{
+				"STUB_SUBMIT_STATUS": tc.status,
+				"STUB_SUBMIT_BODY":   tc.body,
+			}
+			if tc.script == "scripts/40_submit.sh" {
+				extra["SUBMIT_JSON"] = writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)
+			} else {
+				args = []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+				extra["WORKDIR_BASE"] = filepath.Join(ws.dir, "workdirs")
+				extra["AGS_URL"] = ""
+			}
+			run := ws.runUntilRequestAndInterrupt(t, "bash", tc.script, args, extra,
+				"STUB_SUBMIT_BODY_WAIT_MARKER", syscall.SIGTERM, false, false)
+			if tc.script == "scripts/40_submit.sh" {
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+					t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+				}
+			} else {
+				want := "POST /v1/executions:prepare\nPOST /v1/executions:submit"
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != want {
+					t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+				}
+			}
+			if tc.accepted {
+				if tc.script == "scripts/40_submit.sh" {
+					wantAcceptedRunFollowUp(t, run.output, runID)
+				} else {
+					summary := readExecuteLoopSummary(t, run)
+					wantNext := stoppedAfterAcceptedNextStep(runID)
+					if summary.OK ||
+						summary.FailedPhase != "execution" ||
+						summary.FailureCategory != endedRunExecutionFailureCategory ||
+						summary.Message != stoppedAfterAcceptedMessage ||
+						summary.NextStep != wantNext ||
+						summary.RunID != runID ||
+						summary.ErrorCode != "" ||
+						summary.HTTPStatus != nil {
+						t.Fatalf("summary %+v, want a loop stopped after acceptance with next %q:\n%s", summary, wantNext, run.output)
+					}
+					if got := strings.Count(run.output, "execution loop: stopped\n"); got != 1 {
+						t.Errorf("%d stopped reports, want 1:\n%s", got, run.output)
+					}
+					for _, wrong := range []string{"submit: failed", interruptedSubmitMessage, "may have started this run"} {
+						if strings.Contains(run.output, wrong) {
+							t.Errorf("accepted output contains %q:\n%s", wrong, run.output)
+						}
+					}
+				}
+			} else {
+				wantInterruptedSubmitOutput(t, run)
+				if tc.script == "scripts/40_submit.sh" {
+					if strings.Contains(run.output, "ES accepted the submit, so the run goes on") {
+						t.Errorf("refusal body was called accepted:\n%s", run.output)
+					}
+				} else {
+					summary := readExecuteLoopSummary(t, run)
+					wantNext := interruptedSubmitNextStep()
+					if summary.OK ||
+						summary.FailedPhase != "submit" ||
+						summary.FailureCategory != readinessCategory ||
+						summary.Message != interruptedSubmitMessage ||
+						summary.NextStep != wantNext ||
+						summary.RunID != "" ||
+						summary.ErrorCode != "curl_error" ||
+						summary.HTTPStatus != nil {
+						t.Fatalf("summary %+v, want an interrupted submit with next %q:\n%s", summary, wantNext, run.output)
+					}
+				}
+				if got := strings.Count(run.output, "submit: failed\n"); got != 1 {
+					t.Errorf("%d interrupted submit reports, want 1:\n%s", got, run.output)
+				}
+				if strings.Contains(run.output, "ES accepted the submit, so the run goes on") {
+					t.Errorf("refusal body was called accepted:\n%s", run.output)
+				}
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
 }
 
 type signaledScriptRun struct {
@@ -1088,28 +1206,34 @@ func TestSubmitSignalDuringAcceptedOutputWithWaitingCat(t *testing.T) {
 
 func TestExecuteLoopWritesSummaryWhenSignalHitsCommandSubstitution(t *testing.T) {
 	places := []struct {
-		name        string
-		match       string
-		env         map[string]string
-		wantRunID   string
-		wantMessage string
-		wantNext    string
+		name         string
+		match        string
+		env          map[string]string
+		wantRunID    string
+		wantPhase    string
+		wantCategory string
+		wantMessage  string
+		wantNext     string
 	}{
 		{
-			name:        "setup derivation digest",
-			match:       "derivation-spec.json",
-			env:         map[string]string{},
-			wantRunID:   "",
-			wantMessage: "execution loop failed",
-			wantNext:    "",
+			name:         "setup derivation digest",
+			match:        "derivation-spec.json",
+			env:          map[string]string{},
+			wantRunID:    "",
+			wantPhase:    "setup",
+			wantCategory: readinessCategory,
+			wantMessage:  stoppedBeforeSubmitMessage("setup"),
+			wantNext:     stoppedBeforeSubmitNextStep(),
 		},
 		{
-			name:        "status snapshot",
-			match:       "status.json",
-			env:         map[string]string{},
-			wantRunID:   endedRunID,
-			wantMessage: stoppedAfterAcceptedMessage,
-			wantNext:    acceptedRunOutcomeNextStep(endedRunID),
+			name:         "status snapshot",
+			match:        "status.json",
+			env:          map[string]string{},
+			wantRunID:    endedRunID,
+			wantPhase:    "execution",
+			wantCategory: endedRunExecutionFailureCategory,
+			wantMessage:  stoppedAfterAcceptedMessage,
+			wantNext:     acceptedRunOutcomeNextStep(endedRunID),
 		},
 		{
 			name:  "logs error code after the run ended",
@@ -1119,9 +1243,11 @@ func TestExecuteLoopWritesSummaryWhenSignalHitsCommandSubstitution(t *testing.T)
 				"STUB_LOGS_STATUS": "409",
 				"STUB_LOGS_BODY":   `{"code":"other_log_code","message":"conflict"}`,
 			},
-			wantRunID:   endedRunID,
-			wantMessage: "the run has ended, but the execution loop stopped before it reported how",
-			wantNext:    endedRunOutcomeNextStep(endedRunID),
+			wantRunID:    endedRunID,
+			wantPhase:    "execution",
+			wantCategory: endedRunExecutionFailureCategory,
+			wantMessage:  "the run has ended, but the execution loop stopped before it reported how",
+			wantNext:     endedRunOutcomeNextStep(endedRunID),
 		},
 	}
 	for _, place := range places {
@@ -1175,9 +1301,13 @@ func TestExecuteLoopWritesSummaryWhenSignalHitsCommandSubstitution(t *testing.T)
 						output:   run.output,
 						workdirs: run.workdirs,
 					})
-					if summary.OK || summary.Message != place.wantMessage || summary.RunID != place.wantRunID {
-						t.Fatalf("summary %+v, want ok false, message %q, run_id %q:\n%s",
-							summary, place.wantMessage, place.wantRunID, run.output)
+					if summary.OK ||
+						summary.FailedPhase != place.wantPhase ||
+						summary.FailureCategory != place.wantCategory ||
+						summary.Message != place.wantMessage ||
+						summary.RunID != place.wantRunID {
+						t.Fatalf("summary %+v, want ok false, phase %q, category %q, message %q, run_id %q:\n%s",
+							summary, place.wantPhase, place.wantCategory, place.wantMessage, place.wantRunID, run.output)
 					}
 					if place.wantNext != "" && summary.NextStep != place.wantNext {
 						t.Fatalf("summary next_step %q, want %q:\n%s", summary.NextStep, place.wantNext, run.output)

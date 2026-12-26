@@ -829,6 +829,106 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	}
 }
 
+func TestLifecycleAdviceUsesTheWordsOfAnAcceptedRun(t *testing.T) {
+	requests := []struct {
+		name      string
+		env       map[string]string
+		statusEnv string
+		bodyEnv   string
+	}{
+		{"status", map[string]string{}, "STUB_STATUS_STATUS", "STUB_STATUS_BODY"},
+		{"logs", map[string]string{}, "STUB_LOGS_STATUS", "STUB_LOGS_BODY"},
+		{"cancel", map[string]string{"DO_CANCEL": "1"}, "STUB_CANCEL_STATUS", "STUB_CANCEL_BODY"},
+	}
+	answers := []struct {
+		name   string
+		status string
+		body   string
+	}{
+		{"400", "400", `{"success":false,"error":"invalid request","code":"invalid_request"}`},
+		{"401", "401", `{"success":false,"error":"caller not authorized","code":"caller_unauthenticated"}`},
+		{"403", "403", `{"success":false,"error":"network access is not granted","code":"network_access_not_granted"}`},
+		{"404", "404", `{"success":false,"error":"execution was not found","code":"execution_not_found"}`},
+		{"409", "409", `{"success":false,"error":"conflict with another code","code":"other_code"}`},
+		{"409 non-JSON", "409", "not json"},
+		{"503", "503", `{"success":false,"error":"execution runtime is unavailable","code":"execution_runtime_unavailable"}`},
+	}
+	for _, request := range requests {
+		request := request
+		for _, answer := range answers {
+			answer := answer
+			t.Run(request.name+"_"+answer.name, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{"RUN_ID": "run-0123456789abcdef"}
+				for name, value := range request.env {
+					env[name] = value
+				}
+				env[request.statusEnv] = answer.status
+				env[request.bodyEnv] = answer.body
+				run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, env)
+				if run.exitCode != 22 {
+					t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+				}
+				statusPath := "GET /v1/executions/run-0123456789abcdef/status"
+				logsPath := "GET /v1/executions/run-0123456789abcdef/logs"
+				cancelPath := "POST /v1/executions/run-0123456789abcdef:cancel"
+				wantCalls := statusPath
+				if request.name == "logs" || request.name == "cancel" {
+					wantCalls += "\n" + logsPath
+				}
+				if request.name == "cancel" {
+					wantCalls += "\n" + cancelPath
+				}
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+					t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, wantCalls, run.output)
+				}
+				if !strings.Contains(run.output, "http status: "+answer.status+"\n") {
+					t.Errorf("output does not name HTTP status %s:\n%s", answer.status, run.output)
+				}
+				if got := strings.Count(run.output, "failure category: "); got != 1 {
+					t.Errorf("output holds %d failure reports, want 1:\n%s", got, run.output)
+				}
+				next := clientFailureNextStep(t, run.output)
+				lower := strings.ToLower(run.output)
+				for _, wrong := range acceptedRunAdviceForbiddenWords {
+					if strings.Contains(lower, wrong) {
+						t.Errorf("50_lifecycle advice tells reader %q:\n%s", wrong, run.output)
+					}
+				}
+				if !strings.Contains(next, "scripts/70_diagnostics.sh --category ") {
+					t.Errorf("lifecycle advice lacks its diagnostics command: %s", next)
+				}
+				if answer.status == "403" {
+					if !strings.Contains(next, "Only the operator can manage workload grants, so ask the operator.") {
+						t.Errorf("policy advice does not name the operator and workload grants: %s", next)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestLifecycleValidationAdviceDoesNotAskToPublish(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "not-a-run-id"})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+	}
+	if len(run.calls) != 0 {
+		t.Fatalf("made requests %v without a valid run ID:\n%s", stubCallPaths(run.calls), run.output)
+	}
+	next := clientFailureNextStep(t, run.output)
+	lower := strings.ToLower(run.output)
+	for _, wrong := range acceptedRunAdviceForbiddenWords {
+		if strings.Contains(lower, wrong) {
+			t.Errorf("50_lifecycle validation advice tells reader %q:\n%s", wrong, run.output)
+		}
+	}
+	if !strings.Contains(next, "Check request JSON") {
+		t.Errorf("validation advice does not name the input to check: %s", next)
+	}
+}
+
 // Two exit codes come from the runtime supervisor and not from the workload:
 // 123 for a run that came too late to start and 125 for a second start that it
 // refused (es/runtimehelper). The run's log does not explain them, so the
@@ -1338,6 +1438,14 @@ func (ws clientStubWorkspace) runUntilRequestAndInterrupt(t *testing.T, bash str
 const interruptedSubmitMessage = "interrupted before an answer to submit arrived"
 
 const stoppedAfterAcceptedMessage = "the execution loop stopped before it saw how the run ended"
+
+func stoppedBeforeSubmitMessage(phase string) string {
+	return "the execution loop was stopped during " + phase + "; nothing was submitted"
+}
+
+func stoppedBeforeSubmitNextStep() string {
+	return "Because nothing was submitted, no run exists; the execution loop can be started again." + clientFailureAdviceEnd("readiness")
+}
 
 func stoppedAfterAcceptedNextStep(runID string) string {
 	return "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
@@ -3076,11 +3184,28 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 		}
 		summary := readExecuteLoopSummary(t, run)
 		if summary.OK ||
-			summary.FailedPhase == "execution" ||
-			summary.FailedPhase != "internal" ||
-			summary.Message == stoppedAfterAcceptedMessage ||
+			summary.FailedPhase != "prepare" ||
+			summary.FailureCategory != readinessCategory ||
+			summary.Message != stoppedBeforeSubmitMessage("prepare") ||
+			summary.NextStep != stoppedBeforeSubmitNextStep() ||
+			summary.RunID != "" ||
+			summary.ErrorCode != "" ||
+			summary.HTTPStatus != nil ||
 			strings.Contains(summary.NextStep, "ES accepted the submit") {
-			t.Fatalf("summary %+v before the run ID is known claims an accepted run", summary)
+			t.Fatalf("summary %+v before the run ID is known does not match a stop during prepare", summary)
+		}
+		wantReport := "prepare: failed\nfailure category: " + readinessCategory + "\n" +
+			"message: " + stoppedBeforeSubmitMessage("prepare") + "\nnext: " + stoppedBeforeSubmitNextStep() + "\n"
+		if got := strings.Count(run.output, "prepare: failed\n"); got != 1 {
+			t.Errorf("%d stopped-during-prepare reports, want 1:\n%s", got, run.output)
+		}
+		if !strings.Contains(run.output, wantReport) {
+			t.Errorf("output lacks the stopped-during-prepare report\n%s\ngot:\n%s", wantReport, run.output)
+		}
+		for _, wrong := range []string{"execution loop failed", "Check request JSON", "Publish under a new intent digest", "the operator"} {
+			if strings.Contains(run.output, wrong) {
+				t.Errorf("stopped-during-prepare output contains %q:\n%s", wrong, run.output)
+			}
 		}
 	})
 	t.Run("40_submit_submit", func(t *testing.T) {
@@ -3120,9 +3245,9 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 		if summary.HTTPStatus != nil || summary.ErrorCode != "" {
 			t.Errorf("summary %+v, want no HTTP status or error code from the interrupted submit", summary)
 		}
-		wantReport := "execution: failed\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
+		wantReport := "execution loop: stopped\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
 			"message: " + stoppedAfterAcceptedMessage + "\nnext: " + wantNext + "\n"
-		if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+		if got := strings.Count(run.output, "execution loop: stopped\n"); got != 1 {
 			t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
 		}
 		if !strings.Contains(run.output, wantReport) {
@@ -3202,6 +3327,13 @@ func TestSubmitFailureBeforeAnAnswerKeepsAnOlderSavedAnswer(t *testing.T) {
 		if got := mustRead(t, responsePath); got != olderAnswer {
 			t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
 		}
+		unchanged := responsePath + " was not changed; it holds the answer to an earlier call"
+		if got := strings.Count(run.output, unchanged+"\n"); got != 1 {
+			t.Errorf("output has the unchanged-answer line %d times, want 1:\n%s", got, run.output)
+		}
+		if strings.Index(run.output, unchanged) < strings.Index(run.output, "next: ") {
+			t.Errorf("unchanged-answer line is not after the failure report:\n%s", run.output)
+		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
 	t.Run("failed request without an older answer", func(t *testing.T) {
@@ -3219,6 +3351,9 @@ func TestSubmitFailureBeforeAnAnswerKeepsAnOlderSavedAnswer(t *testing.T) {
 		}
 		if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("empty answer created %s (error %v)", responsePath, err)
+		}
+		if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+			t.Errorf("output names an unchanged older answer when there was none:\n%s", run.output)
 		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
@@ -3242,6 +3377,9 @@ func TestSubmitFailureBeforeAnAnswerKeepsAnOlderSavedAnswer(t *testing.T) {
 		if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("empty answer created %s (error %v)", responsePath, err)
 		}
+		if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+			t.Errorf("output names an unchanged older answer when there was none:\n%s", run.output)
+		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
 	t.Run("exit handler", func(t *testing.T) {
@@ -3262,8 +3400,219 @@ func TestSubmitFailureBeforeAnAnswerKeepsAnOlderSavedAnswer(t *testing.T) {
 		if got := mustRead(t, responsePath); got != olderAnswer {
 			t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
 		}
+		unchanged := responsePath + " was not changed; it holds the answer to an earlier call"
+		if got := strings.Count(run.output, unchanged+"\n"); got != 1 {
+			t.Errorf("output has the unchanged-answer line %d times, want 1:\n%s", got, run.output)
+		}
+		if strings.Index(run.output, unchanged) < strings.Index(run.output, "next: ") {
+			t.Errorf("unchanged-answer line is not after the failure report:\n%s", run.output)
+		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
+}
+
+func TestFailedRequestSavedAnswerRulesForPublishPrepareSubmit(t *testing.T) {
+	const olderAnswer = `{"artifact_digest":"older"}`
+	const partialAnswer = `{"part":"answer"}`
+	targets := []struct {
+		name        string
+		script      string
+		phase       string
+		responseEnv string
+		baseExtra   func(t *testing.T, ws clientStubWorkspace) map[string]string
+		curlExitEnv string
+		bodyEnv     string
+		stderrEnv   string
+	}{
+		{
+			name:        "20_publish",
+			script:      "scripts/20_publish.sh",
+			phase:       "publish",
+			responseEnv: "PUBLISH_RESPONSE",
+			baseExtra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+			curlExitEnv: "STUB_PUBLISH_CURL_EXIT",
+			bodyEnv:     "STUB_PUBLISH_FAILURE_BODY",
+			stderrEnv:   "STUB_PUBLISH_STDERR",
+		},
+		{
+			name:        "30_prepare",
+			script:      "scripts/30_prepare.sh",
+			phase:       "prepare",
+			responseEnv: "PREPARE_RESPONSE",
+			baseExtra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+			curlExitEnv: "STUB_PREPARE_CURL_EXIT",
+			bodyEnv:     "STUB_PREPARE_FAILURE_BODY",
+			stderrEnv:   "STUB_PREPARE_STDERR",
+		},
+		{
+			name:        "40_submit",
+			script:      "scripts/40_submit.sh",
+			phase:       "submit",
+			responseEnv: "SUBMIT_RESPONSE",
+			baseExtra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			},
+			curlExitEnv: "STUB_SUBMIT_CURL_EXIT",
+			bodyEnv:     "STUB_SUBMIT_FAILURE_BODY",
+			stderrEnv:   "STUB_SUBMIT_STDERR",
+		},
+	}
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			t.Run("empty answer keeps older answer and names it", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response.json")
+				if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				if got := mustRead(t, responsePath); got != olderAnswer {
+					t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
+				}
+				unchanged := responsePath + " was not changed; it holds the answer to an earlier call"
+				if got := strings.Count(run.output, unchanged+"\n"); got != 1 {
+					t.Errorf("output has the unchanged-answer line %d times, want 1:\n%s", got, run.output)
+				}
+				if strings.Index(run.output, unchanged) < strings.Index(run.output, "next: ") {
+					t.Errorf("unchanged-answer line is not after the failure report:\n%s", run.output)
+				}
+				if strings.Contains(run.output, target.phase+": could not save the response to ") {
+					t.Errorf("output has a save failure for a kept answer:\n%s", run.output)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("empty answer without older answer creates no file", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response.json")
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("empty answer created %s (error %v)", responsePath, err)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer when there was no file:\n%s", run.output)
+				}
+				if strings.Contains(run.output, target.phase+": could not save the response to ") {
+					t.Errorf("output has a save failure for an absent file with a parent folder:\n%s", run.output)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("missing response folder reports one save failure", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "missing-folder", "response.json")
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				complaint := target.phase + ": could not save the response to " + responsePath
+				if got := strings.Count(run.output, complaint+"\n"); got != 1 {
+					t.Errorf("output has the save complaint %d times, want 1:\n%s", got, run.output)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer when there was no file:\n%s", run.output)
+				}
+				if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("save failure created %s (error %v)", responsePath, err)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("folder in place of response file reports one save failure", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response-folder")
+				if err := os.Mkdir(responsePath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				complaint := target.phase + ": could not save the response to " + responsePath
+				if got := strings.Count(run.output, complaint+"\n"); got != 1 {
+					t.Errorf("output has the save complaint %d times, want 1:\n%s", got, run.output)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer for a folder:\n%s", run.output)
+				}
+				entries, err := os.ReadDir(responsePath)
+				if err != nil || len(entries) != 0 {
+					t.Errorf("save failure changed the folder: %v (%v)", entries, err)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("part of an answer is saved over the older answer", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response.json")
+				if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "18"
+				extra[target.bodyEnv] = partialAnswer
+				extra[target.stderrEnv] = "curl: (18) transfer closed with outstanding read data remaining\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 18 {
+					t.Fatalf("exit code %d, want 18:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				if got := mustRead(t, responsePath); got != partialAnswer {
+					t.Errorf("saved answer is %q, want the partial answer %q", got, partialAnswer)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer after a partial answer was saved:\n%s", run.output)
+				}
+				if strings.Contains(run.output, target.phase+": could not save the response to ") {
+					t.Errorf("output has a save failure for a saved partial answer:\n%s", run.output)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+		})
+	}
 }
 
 func TestMissingTemporaryFolderFailsBeforeSubmit(t *testing.T) {
@@ -3423,9 +3772,9 @@ func TestExecuteLoopRecordsExecutionFailureWhenStatusIsNotJSONObject(t *testing.
 				summary.NextStep != wantNext {
 				t.Fatalf("summary %+v, want execution failure with next step %q", summary, wantNext)
 			}
-			wantReport := "execution: failed\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
+			wantReport := "execution loop: stopped\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
 				"http status: 200\nmessage: " + stoppedAfterAcceptedMessage + "\nnext: " + wantNext + "\n"
-			if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+			if got := strings.Count(run.output, "execution loop: stopped\n"); got != 1 {
 				t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
 			}
 			if !strings.Contains(run.output, wantReport) {
