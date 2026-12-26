@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // statfs of / reads as the root file system: mounted on /, local, the root
@@ -57,17 +59,7 @@ print(json.dumps({"root": [flags, on], "volume": [vflags, von],
 				t.Fatal(err)
 			}
 			hdiutil("attach", "-quiet", "-nobrowse", "-noautoopen", "-noverify", "-owners", owners, "-mountpoint", mnt, image)
-			t.Cleanup(func() {
-				detach := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", mnt)
-				detach.Dir = work
-				if out, err := detach.CombinedOutput(); err != nil {
-					force := exec.Command("/usr/bin/hdiutil", "detach", "-quiet", "-force", mnt)
-					force.Dir = work
-					if out2, err2 := force.CombinedOutput(); err2 != nil {
-						t.Errorf("hdiutil detach: %v %s; -force: %v %s", err, out, err2, out2)
-					}
-				}
-			})
+			t.Cleanup(func() { detachVolume(t, work, mnt) })
 			realMnt, err := filepath.EvalSymlinks(mnt)
 			if err != nil {
 				t.Fatal(err)
@@ -105,4 +97,46 @@ print(json.dumps({"root": [flags, on], "volume": [vflags, von],
 			}
 		})
 	}
+}
+
+// detachVolume detaches the volume mounted at mnt. For a moment macOS can
+// still use a volume that nothing of the test uses any more: hdiutil then
+// answers "resource busy" (exit status 16), and the volume can be gone a
+// moment later all the same, so that a second detach finds nothing to do and
+// fails too. What counts is therefore whether the volume is still mounted.
+func detachVolume(t *testing.T, work, mnt string) {
+	t.Helper()
+	var answers []string
+	for try := 1; try <= 30; try++ {
+		args := []string{"detach", "-quiet", mnt}
+		if try > 5 {
+			args = []string{"detach", "-quiet", "-force", mnt}
+		}
+		cmd := exec.Command("/usr/bin/hdiutil", args...)
+		cmd.Dir = work
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return
+		}
+		answers = append(answers, fmt.Sprintf("hdiutil %v: %v %s", args, err, out))
+		if !isMountPoint(t, mnt) {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	t.Errorf("%s is still mounted after %d tries:\n%s", mnt, len(answers), strings.Join(answers, "\n"))
+}
+
+// isMountPoint says whether another file system is mounted at path than the
+// one that holds its parent folder.
+func isMountPoint(t *testing.T, path string) bool {
+	t.Helper()
+	var at, above syscall.Stat_t
+	if err := syscall.Stat(path, &at); err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	if err := syscall.Stat(filepath.Dir(path), &above); err != nil {
+		t.Fatalf("stat %s: %v", filepath.Dir(path), err)
+	}
+	return at.Dev != above.Dev
 }
