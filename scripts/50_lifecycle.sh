@@ -46,10 +46,10 @@ cleanup() {
 trap cleanup EXIT
 # A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
 trap '' PIPE
-client_create_temporary_file "lifecycle" status_path
-client_create_temporary_file "lifecycle" logs_path
-client_create_temporary_file "lifecycle" status_stderr
-client_create_temporary_file "lifecycle" logs_stderr
+client_create_temporary_file "lifecycle" status_path "true"
+client_create_temporary_file "lifecycle" logs_path "true"
+client_create_temporary_file "lifecycle" status_stderr "true"
+client_create_temporary_file "lifecycle" logs_stderr "true"
 
 status_url="${ES_URL}/v1/executions/${RUN_ID}/status"
 logs_url="${ES_URL}/v1/executions/${RUN_ID}/logs"
@@ -61,7 +61,7 @@ fetch_status() {
     :
   else
     curl_exit=$?
-    client_report_transport_failure "lifecycle" "${curl_exit}" "${status_stderr}" "${status_url}"
+    client_report_transport_failure "lifecycle" "${curl_exit}" "${status_stderr}" "${status_url}" "true" "true"
     exit "${curl_exit}"
   fi
 
@@ -159,7 +159,7 @@ while true; do
     :
   else
     curl_exit=$?
-    client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
+    client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}" "true" "true"
     exit "${curl_exit}"
   fi
 
@@ -204,14 +204,14 @@ if [[ "${terminal_state}" == "true" ]]; then
 fi
 
 if [[ "${DO_CANCEL}" == "1" ]]; then
-  client_create_temporary_file "cancel" cancel_path
-  client_create_temporary_file "cancel" cancel_stderr
+  client_create_temporary_file "cancel" cancel_path "true"
+  client_create_temporary_file "cancel" cancel_stderr "true"
   cancel_http=""
   if client_run_request POST "${cancel_url}" "" "${cancel_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${cancel_stderr}" cancel_http; then
     :
   else
     curl_exit=$?
-    client_report_transport_failure "cancel" "${curl_exit}" "${cancel_stderr}" "${cancel_url}"
+    client_report_transport_failure "cancel" "${curl_exit}" "${cancel_stderr}" "${cancel_url}" "true" "true"
     exit "${curl_exit}"
   fi
   if [[ "${cancel_http}" != "200" ]]; then

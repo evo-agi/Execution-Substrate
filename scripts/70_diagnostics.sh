@@ -10,6 +10,10 @@ source "${SCRIPT_DIR}/internal/client_failures.sh"
 trap 'trap "" INT TERM HUP PIPE; client_cleanup_request_status_files' EXIT
 
 OUTPUT_DIR_BASE="${DIAGNOSTICS_OUTPUT_DIR:-}"
+OUTPUT_DIR_SETTING=""
+if [[ -n "${DIAGNOSTICS_OUTPUT_DIR:-}" ]]; then
+  OUTPUT_DIR_SETTING="DIAGNOSTICS_OUTPUT_DIR"
+fi
 BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
 BRINGUP_LOGS_DIR="${BRINGUP_DIR}/logs"
 
@@ -569,6 +573,10 @@ while (($# > 0)); do
     --output-dir)
       [[ $# -ge 2 ]] || fail_usage "--output-dir requires a value"
       OUTPUT_DIR_BASE=$2
+      OUTPUT_DIR_SETTING=""
+      if [[ -n "${OUTPUT_DIR_BASE}" ]]; then
+        OUTPUT_DIR_SETTING="--output-dir"
+      fi
       shift 2
       ;;
     -h|--help)
@@ -608,7 +616,11 @@ if [[ -z "${OUTPUT_DIR_BASE}" ]]; then
   OUTPUT_DIR_BASE="${TMPDIR:-/tmp}"
   bundle_name="client-diagnostics-${bundle_name}"
 fi
-BUNDLE_DIR="$(client_make_output_folder_or_die "diagnostics" "${OUTPUT_DIR_BASE}" "${bundle_name}-${timestamp}")"
+run_known="false"
+if [[ -n "${RUN_ID}" ]]; then
+  run_known="true"
+fi
+BUNDLE_DIR="$(client_make_output_folder_or_die "diagnostics" "${OUTPUT_DIR_BASE}" "${bundle_name}-${timestamp}" "${OUTPUT_DIR_SETTING}" "${run_known}")"
 SUMMARY_PATH="${BUNDLE_DIR}/summary.txt"
 COMPONENTS_PATH="${BUNDLE_DIR}/components.tsv"
 BUNDLE_JSON_PATH="${BUNDLE_DIR}/bundle.json"

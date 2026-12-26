@@ -9,6 +9,30 @@ PROFILE="$(bringup_profile)"
 WAIT_FOR_READY="${WAIT_FOR_READY:-0}"
 READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"
 VERIFY_RUNTIME_CONFIG="${VERIFY_RUNTIME_CONFIG:-1}"
+validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}" || exit 1
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/10_health_check.sh
+
+Environment:
+  BRINGUP_PROFILE=full|prepare-only   default: full
+  WAIT_FOR_READY=0|1                  default: 0
+  READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency, a whole number from 1 to 3600
+  VERIFY_RUNTIME_CONFIG=0|1           default: 1
+  ARS_URL EGS_URL AGS_URL ES_URL
+  CA_CERT
+  CALLER_CERT and CALLER_KEY, or ARS_READ_CERT and ARS_READ_KEY
+EOF
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
 
 validate_env() {
   local name

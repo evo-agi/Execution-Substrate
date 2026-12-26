@@ -1209,15 +1209,22 @@ Operator helper ownership in the current slice:
   - execution failure after successful submit
   - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
-  - local temporary file failure (a temporary file could not be created before a request was sent; the helper exits `125`)
+  - local temporary file failure (a temporary file could not be created; before a run exists the helper sends no request and exits `125`, and `scripts/60_execute_loop.sh` uses `125` only before a run exists)
 - `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`,
   which means that only the script's own output could not be written; it is no category of a service.
 - `scripts/20_publish.sh`, `scripts/30_prepare.sh`, `scripts/40_submit.sh`, `scripts/50_lifecycle.sh`
   and `scripts/60_execute_loop.sh` report a temporary file that cannot be created as
-  `local temporary file failure`: they exit `125`, which is neither a curl exit code nor another
-  exit code these scripts use, and send no request. `summary.json` of `scripts/60_execute_loop.sh`
+  `local temporary file failure`. Before a run exists they send no request and exit `125`, which is
+  neither a curl exit code nor another exit code these scripts use; `scripts/60_execute_loop.sh`
+  uses `125` only before a run exists. Once ES accepted a submit, a temporary file failure in
+  `scripts/60_execute_loop.sh` exits `1`, names the run, and its advice does not say that no request
+  was sent; `scripts/50_lifecycle.sh` and `scripts/70_diagnostics.sh --run-id` with a run ID also
+  do not say that no request was sent. `summary.json` of `scripts/60_execute_loop.sh`
   records `temporary_file_error` as `error_code` for that failure when its work folder exists;
   when the work folder itself cannot be made, the helper prints the same report without a summary.
+  When the caller named the output folder (`WORKDIR_BASE`, `DIAGNOSTICS_OUTPUT_DIR` or
+  `--output-dir`), the advice names that setting and says to name another output folder; when the
+  folder came from `$TMPDIR`, the advice keeps naming `TMPDIR` and free space in the temporary folder.
   The loop writes `summary.json` to a file beside it and renames it, cuts a long message and says
   that it was cut, prints the failure report before writing the summary in its exit handler, and
   says in one line when the summary cannot be written.

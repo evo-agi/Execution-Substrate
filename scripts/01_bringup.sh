@@ -14,6 +14,7 @@ BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
 PIDS_DIR="${BRINGUP_DIR}/pids"
 LOGS_DIR="${BRINGUP_DIR}/logs"
 READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"
+validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}" || exit 1
 STARTED_SERVICES=()
 
 usage() {
@@ -26,8 +27,9 @@ Usage:
 Environment:
   BRINGUP_PROFILE=full|prepare-only   default: full
   BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root
-  READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency; ARS's starts
-                                      once its launcher's storage check has passed
+  READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency, a whole number
+                                      from 1 to 3600; ARS's starts once its launcher's storage
+                                      check has passed
 
 Required for up:
   ARS_CONFIG EGS_CONFIG AGS_CONFIG ES_CONFIG

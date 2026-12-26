@@ -138,6 +138,9 @@ func (ws clientStubWorkspace) wantRequestTimeLimits(t *testing.T, run clientScri
 		t.Fatalf("made no requests:\n%s", run.output)
 	}
 	for _, call := range run.calls {
+		if call.FirstArg != "-q" {
+			t.Errorf("%s %s passed first curl argument %q, want -q", call.Method, call.Path, call.FirstArg)
+		}
 		if call.ConnectTimeout != "10" || call.MaxTime != "300" {
 			t.Errorf("%s %s passed --connect-timeout %q and --max-time %q, want 10 and 300", call.Method, call.Path, call.ConnectTimeout, call.MaxTime)
 		}
@@ -808,5 +811,61 @@ func TestClientScriptsHereDocsInCommandSubstitutionsHavePairedQuotes(t *testing.
 				t.Fatalf("problems = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// clientScriptsForMacOSBash are the client scripts. Every curl they start
+// must have -q as its first argument, so the caller's curlrc cannot change
+// how a request is sent or retried.
+func TestClientScriptsStartEveryCurlWithQ(t *testing.T) {
+	t.Parallel()
+	curlWord := regexp.MustCompile(`\bcurl\b`)
+	commandPrefix := regexp.MustCompile(`^\s*(?:(?:if|elif|then|else|do|exec|sudo|!)\s+)*$`)
+	execBefore := regexp.MustCompile(`(?:^|[\s;&|('"])exec$`)
+	sites := map[string]int{}
+	for _, rel := range clientScriptsForMacOSBash(t) {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		logical := ""
+		startLine := 0
+		for number, line := range strings.Split(string(body), "\n") {
+			if logical == "" {
+				startLine = number + 1
+			}
+			if strings.HasSuffix(line, "\\") {
+				logical += strings.TrimSuffix(line, "\\") + " "
+				continue
+			}
+			logical += line
+			trimmed := strings.TrimSpace(logical)
+			if !strings.HasPrefix(trimmed, "#") {
+				for _, match := range curlWord.FindAllStringIndex(trimmed, -1) {
+					before := trimmed[:match[0]]
+					if !commandPrefix.MatchString(before) && !execBefore.MatchString(strings.TrimSpace(before)) {
+						continue
+					}
+					sites[rel]++
+					rest := strings.TrimSpace(trimmed[match[1]:])
+					if rest == "" || !strings.HasPrefix(rest, "-q") ||
+						(len(rest) > 2 && rest[2] != ' ' && rest[2] != '\t' && rest[2] != '\'' && rest[2] != '"') {
+						t.Errorf("%s:%d starts curl without -q first: %s", rel, startLine, trimmed)
+					}
+				}
+			}
+			logical = ""
+		}
+	}
+	for _, rel := range []string{
+		"scripts/internal/client_failures.sh",
+		"scripts/internal/bringup.sh",
+		"scripts/internal/nomad_acl.sh",
+		"scripts/72_supported_local_setup.sh",
+		"scripts/73_supported_local_proof.sh",
+	} {
+		if sites[rel] == 0 {
+			t.Errorf("%s has no curl command found by the scan", rel)
+		}
 	}
 }

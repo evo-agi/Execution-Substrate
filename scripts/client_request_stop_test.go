@@ -425,3 +425,195 @@ func TestSubmitReportsAfterCurlEndsWhenSignalArrivesBeforeReport(t *testing.T) {
 		})
 	}
 }
+
+const stoppingShellStandIn = `#!/bin/sh
+if [ "${1:-}" != "-c" ]; then
+  exec /bin/sh "$@"
+fi
+: > "${STUB_SH_STARTED}"
+deadline=$(( $(date +%s) + 110 ))
+while [ ! -e "${STUB_SH_RELEASE}" ] && [ "$(date +%s)" -lt "${deadline}" ]; do sleep 0.02; done
+if [ ! -e "${STUB_SH_RELEASE}" ]; then
+  printf 'stand-in sh timed out waiting for its release file\n' >&2
+  exit 1
+fi
+if ! printf '%s\n' "$$" 2>/dev/null > "$4"; then
+  printf 'write-failed\n' > "${STUB_SH_RESULT}"
+  exit 125
+fi
+printf 'wrote-pid\n' > "${STUB_SH_RESULT}"
+exec /bin/sh "$@"
+`
+
+// A signal that arrives after sh started and before it wrote its PID must
+// remove the PID file's folder before returning, so sh cannot go on to
+// start curl, and must leave no temporary folder behind.
+func TestClientStopRemovesFolderBeforeShellWritesPID(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	if err := os.WriteFile(filepath.Join(ws.bin, "sh"), []byte(stoppingShellStandIn), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	installWaitingStatus(t, ws)
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := filepath.Join(ws.dir, "sh-started")
+	result := filepath.Join(ws.dir, "sh-result")
+	shRelease := filepath.Join(ws.dir, "sh-release")
+	rmMarker := filepath.Join(ws.dir, "rm-waiting")
+	rmRelease := filepath.Join(ws.dir, "rm-release")
+	armed := filepath.Join(ws.dir, "rm-armed")
+	outputPath := filepath.Join(ws.dir, "helper-output.txt")
+	outputFile, err := os.Create(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputFile.Close()
+	extra := map[string]string{
+		"SUBMIT_JSON":            writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+		"STUB_SH_STARTED":        started,
+		"STUB_SH_RESULT":         result,
+		"STUB_SH_RELEASE":        shRelease,
+		"STUB_RM_WAIT_MARKER":    rmMarker,
+		"STUB_RM_RELEASE":        rmRelease,
+		"STUB_RM_ARMED":          armed,
+		"STUB_RM_ARMED_CONTAINS": "tmp.",
+	}
+	cmd := exec.Command("bash", repoPath("scripts/40_submit.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(extra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}()
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+	const limit = 60 * time.Second
+	waitFor := func(path string, what string) string {
+		t.Helper()
+		deadline := time.Now().Add(limit)
+		for {
+			if data, err := os.ReadFile(path); err == nil {
+				return string(data)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("submit ended before %s: %v\n%s", what, err, readTestFile(t, outputPath))
+			default:
+			}
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				<-done
+				t.Fatalf("submit did not reach %s within %s", what, limit)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitFor(started, "the pid-writing shell")
+	if err := os.WriteFile(armed, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(rmMarker, "the exit cleanup after stopping the request")
+	folders, err := filepath.Glob(filepath.Join(ws.dir, "execution-substrate-client.*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(folders) != 0 {
+		t.Errorf("the temporary folder is still there after the stop: %v", folders)
+	}
+	if err := os.WriteFile(shRelease, []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitFor(result, "the pid-writing shell to finish"); got != "write-failed\n" {
+		t.Fatalf("the pid-writing shell said %q, want write-failed", got)
+	}
+	if err := os.WriteFile(rmRelease, []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("submit did not end within %s after cleanup was released", limit)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("submit ended without a signal: %v", waitErr)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGTERM {
+		t.Fatalf("submit ended with %v, want termination by SIGTERM\n%s", status, readTestFile(t, outputPath))
+	}
+	if calls := readStubCurlCalls(t, ws.log); len(calls) != 0 {
+		t.Fatalf("curl requests went out after the interrupted shell started: %v", stubCallPaths(calls))
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+// A number written just before the folder is moved away is still found and
+// the program it names is stopped.
+func TestClientStopActiveRequestStopsPIDWrittenBeforeFolderRemoval(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	realMv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mvStandIn := "#!/bin/sh\n" +
+		"if [ -n \"${STUB_MV_WRITE_PID:-}\" ] && [ -n \"${STUB_MV_PID_FILE:-}\" ]; then\n" +
+		"  printf '%s\\n' \"${STUB_MV_WRITE_PID}\" > \"${STUB_MV_PID_FILE}\"\n" +
+		"fi\n" +
+		"exec \"" + realMv + "\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "mv"), []byte(mvStandIn), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(ws.dir, "private")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(folder, "request.pid")
+	if err := os.WriteFile(pidFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := "source scripts/internal/client_failures.sh\n" +
+		"sleep 60 &\n" +
+		"child_pid=$!\n" +
+		"export STUB_MV_WRITE_PID=\"${child_pid}\"\n" +
+		"export STUB_MV_PID_FILE=\"${PID_FILE}\"\n" +
+		"CLIENT_TEMPORARY_FOLDER=\"${FOLDER}\"\n" +
+		"CLIENT_REQUEST_PID_FILE=\"${PID_FILE}\"\n" +
+		"client_stop_active_request\n" +
+		"printf 'stop_rc=%s\\n' \"$?\"\n" +
+		"if kill -0 \"${child_pid}\" 2>/dev/null; then printf 'child=alive\\n'; else printf 'child=stopped\\n'; fi\n" +
+		"if [[ -e \"${FOLDER}\" ]]; then printf 'folder=present\\n'; else printf 'folder=gone\\n'; fi\n" +
+		"wait \"${child_pid}\" 2>/dev/null || true\n"
+	run := runClientFailuresScript(t, ws, script, map[string]string{
+		"FOLDER":            folder,
+		"PID_FILE":          pidFile,
+		"STUB_MV_WRITE_PID": "",
+	})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	for _, want := range []string{"stop_rc=0\n", "child=stopped\n", "folder=gone\n"} {
+		if !strings.Contains(run.output, want) {
+			t.Errorf("stop output lacks %q:\n%s", want, run.output)
+		}
+	}
+}

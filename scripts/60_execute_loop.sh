@@ -493,6 +493,9 @@ write_phase_transport_error() {
     detail="$(client_subshell_prepare; client_temporary_file_failure_message)"
     error_code="temporary_file_error"
     failure_exit="${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
+    if [[ -n "${RUN_ID}" ]]; then
+      failure_exit=1
+    fi
   elif [[ -z "${detail}" ]]; then
     detail="curl failed for ${url}"
   fi
@@ -679,11 +682,14 @@ PY
 
 timestamp="$(client_subshell_prepare; date -u +%Y%m%dT%H%M%SZ)"
 workdir_name="${SPEC_NAME}-${timestamp}"
+workdir_base_setting=""
 if [[ -z "${WORKDIR_BASE:-}" ]]; then
   WORKDIR_BASE="${TMPDIR:-/tmp}"
   workdir_name="execution-loop-${workdir_name}"
+else
+  workdir_base_setting="WORKDIR_BASE"
 fi
-WORKDIR="$(client_subshell_prepare; client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}")"
+WORKDIR="$(client_subshell_prepare; client_make_output_folder_or_die "internal" "${WORKDIR_BASE}" "${workdir_name}" "${workdir_base_setting}")"
 
 SUMMARY_PATH="${WORKDIR}/summary.json"
 INPUT_COPY_PATH="${WORKDIR}/input.json"

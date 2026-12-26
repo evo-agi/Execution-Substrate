@@ -396,7 +396,7 @@ func TestExecuteLoopInputFailuresKeepTheInternalFailure(t *testing.T) {
 		wantOutput := "internal: failed\nfailure category: " + inputCategory + "\n" +
 			"message: the output folder " + realBase + " is refused: " + realBase +
 			" can be changed by every account\n" +
-			"next: Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry.\n"
+			"next: Run chmod go-w on the folder named last if it is yours, or name another output folder with WORKDIR_BASE, then retry.\n"
 		if run.output != wantOutput {
 			t.Fatalf("output\n  %q\nwant\n  %q", run.output, wantOutput)
 		}
@@ -526,5 +526,63 @@ func TestExecuteLoopWritesAndRenamesSummaryBesideItsPath(t *testing.T) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		t.Errorf("summary.json is still a symbolic link")
+	}
+}
+
+// A temporary folder that is gone after ES accepted the submit is not a
+// temporary-file failure before a run exists: the loop exits 1, reports the
+// run, and its advice does not say that no request was sent.
+func TestExecuteLoopTemporaryFolderLossAfterAcceptExitsOneWithRunID(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	tmpdir := filepath.Join(ws.dir, "polling-tmp")
+	if err := os.Mkdir(tmpdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{
+			"WORKDIR_BASE":                 filepath.Join(ws.dir, "workdirs"),
+			"TMPDIR":                       tmpdir,
+			"AGS_URL":                      "",
+			"POLL_INTERVAL_SECONDS":        "1",
+			"STUB_STATUS_SUBMITTED_MARKER": filepath.Join(ws.dir, "status-submitted"),
+			"STUB_STATUS_REMOVE_TMPDIR":    tmpdir,
+		})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+	}
+	if got := strings.Count(run.output, "failure category: "); got != 1 {
+		t.Errorf("output holds %d failure reports, want 1:\n%s", got, run.output)
+	}
+	if !strings.Contains(run.output, "execution: failed\n") {
+		t.Errorf("output lacks the execution failure report heading:\n%s", run.output)
+	}
+	for _, want := range []string{"failure category: " + temporaryFileCategory, "message: cannot create a temporary file", "run-0123456789abcdef"} {
+		if !strings.Contains(run.output, want) {
+			t.Errorf("report lacks %q:\n%s", want, run.output)
+		}
+	}
+	if strings.Contains(run.output, "No request was sent.") {
+		t.Errorf("failed polling an accepted run still says no request was sent:\n%s", run.output)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	wantNext := acceptedRunOutcomeNextStep("run-0123456789abcdef") + " " +
+		"Free space in the temporary folder named in the message, or set TMPDIR to a writable folder with free space." +
+		clientFailureAdviceEnd("input")
+	if summary.OK ||
+		summary.FailedPhase != "execution" ||
+		summary.FailureCategory != temporaryFileCategory ||
+		summary.ErrorCode != temporaryFileError ||
+		summary.RunID != "run-0123456789abcdef" ||
+		summary.NextStep != wantNext {
+		t.Fatalf("summary %+v, want temporary-file failure after accept with run ID and next %q:\n%s", summary, wantNext, run.output)
+	}
+	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"run_id": "run-0123456789abcdef"`) {
+		t.Errorf("summary.json lacks the run ID:\n%s", body)
 	}
 }

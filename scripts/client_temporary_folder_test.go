@@ -13,66 +13,6 @@ import (
 	"time"
 )
 
-const waitingStatusMktempStandIn = `#!/usr/bin/env python3
-import os
-import sys
-import time
-
-if any("client-run-request-status" in arg for arg in sys.argv[1:]):
-    with open(os.environ["STUB_MKTEMP_WAIT_MARKER"], "w", encoding="utf-8") as handle:
-        handle.write("waiting\n")
-    release = os.environ["STUB_MKTEMP_RELEASE"]
-    deadline = time.monotonic() + 50
-    while not os.path.exists(release) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    if not os.path.exists(release):
-        sys.exit(1)
-real = os.environ["STUB_REAL_MKTEMP"]
-os.execv(real, [real] + sys.argv[1:])
-`
-
-const signalIgnoringStatusMktempStandIn = `#!/usr/bin/env python3
-import os
-import signal
-import subprocess
-import sys
-import time
-
-args = sys.argv[1:]
-if any("client-run-request-status" in arg for arg in args):
-    marker = os.environ["STUB_MKTEMP_WAIT_MARKER"]
-    skip = int(os.environ.get("STUB_MKTEMP_SKIP", "0"))
-    count_path = marker + ".count"
-    seen = 0
-    if os.path.exists(count_path):
-        with open(count_path, encoding="utf-8") as handle:
-            seen = int(handle.read().strip() or "0")
-    if seen < skip:
-        with open(count_path, "w", encoding="utf-8") as handle:
-            handle.write(str(seen + 1))
-    else:
-        real = os.environ["STUB_REAL_MKTEMP"]
-        result = subprocess.run([real] + args, capture_output=True, text=True)
-        if result.returncode != 0:
-            sys.exit(result.returncode)
-        sys.stdout.write(result.stdout)
-        sys.stdout.flush()
-        got_signal = [False]
-        def on_signal(signum, frame):
-            got_signal[0] = True
-        signal.signal(signal.SIGINT, on_signal)
-        with open(marker, "w", encoding="utf-8") as handle:
-            handle.write("waiting\n")
-        deadline = time.monotonic() + 50
-        while not got_signal[0] and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if not got_signal[0]:
-            sys.exit(1)
-        sys.exit(0)
-real = os.environ["STUB_REAL_MKTEMP"]
-os.execv(real, [real] + sys.argv[1:])
-`
-
 const requestPIDFolderMktempStandIn = `#!/usr/bin/env python3
 import os
 import subprocess
@@ -92,15 +32,15 @@ if "-d" in args:
 os.execv(real, [real] + args)
 `
 
-type waitingStatusMktempCase struct {
+type waitingStatusCase struct {
 	name   string
 	script string
 	args   func(t *testing.T, ws clientStubWorkspace) []string
 	extra  func(t *testing.T, ws clientStubWorkspace) map[string]string
 }
 
-func waitingStatusMktempCases() []waitingStatusMktempCase {
-	return []waitingStatusMktempCase{
+func waitingStatusCases() []waitingStatusCase {
+	return []waitingStatusCase{
 		{
 			name:   "submit",
 			script: "scripts/40_submit.sh",
@@ -128,25 +68,19 @@ func waitingStatusMktempCases() []waitingStatusMktempCase {
 	}
 }
 
-// A signal during the status mktemp of client_run_request must leave neither
-// an empty status file nor a temporary folder.
-func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtMktemp(t *testing.T) {
-	for _, tc := range waitingStatusMktempCases() {
+// A signal during the removal of the fixed status file of client_run_request
+// must leave neither the status file nor a temporary folder.
+func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtStatusFile(t *testing.T) {
+	for _, tc := range waitingStatusCases() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
-			realMktemp, err := exec.LookPath("mktemp")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(waitingStatusMktempStandIn), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			installWaitingStatus(t, ws)
 			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			marker := filepath.Join(ws.dir, "mktemp-waiting")
-			release := filepath.Join(ws.dir, "mktemp-release")
+			marker := filepath.Join(ws.dir, "status-waiting")
+			release := filepath.Join(ws.dir, "status-release")
 			outputPath := filepath.Join(ws.dir, "helper-output.txt")
 			outputFile, err := os.Create(outputPath)
 			if err != nil {
@@ -154,9 +88,8 @@ func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtMktemp(t *testing.
 			}
 			defer outputFile.Close()
 			extra := map[string]string{
-				"STUB_MKTEMP_WAIT_MARKER": marker,
-				"STUB_MKTEMP_RELEASE":     release,
-				"STUB_REAL_MKTEMP":        realMktemp,
+				"STUB_STATUS_WAIT_MARKER": marker,
+				"STUB_STATUS_RELEASE":     release,
 			}
 			for name, value := range tc.extra(t, ws) {
 				extra[name] = value
@@ -192,11 +125,11 @@ func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtMktemp(t *testing.
 				}
 				select {
 				case err := <-done:
-					t.Fatalf("%s ended before status mktemp waited: %v\n%s", tc.script, err, readTestFile(t, outputPath))
+					t.Fatalf("%s ended before its status file was removed: %v\n%s", tc.script, err, readTestFile(t, outputPath))
 				default:
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("%s did not reach status mktemp within %s", tc.script, limit)
+					t.Fatalf("%s did not reach its status file removal within %s", tc.script, limit)
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -212,6 +145,8 @@ func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtMktemp(t *testing.
 			case waitErr = <-done:
 				timer.Stop()
 			case <-timer.C:
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				<-done
 				t.Fatalf("%s did not end within %s after SIGTERM", tc.script, limit)
 			}
 			exitErr, ok := waitErr.(*exec.ExitError)
@@ -227,10 +162,10 @@ func TestClientRunRequestLeavesNoStatusFileWhenSignalArrivesAtMktemp(t *testing.
 	}
 }
 
-// A SIGINT that arrives while the status mktemp runs must end the script by
-// SIGINT even when mktemp ignores the signal and ends with 0, and must not
-// send the submit request or leave a file behind.
-func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
+// A SIGINT that arrives while the status removal runs and ends without
+// removing the status file must still end the script by SIGINT and must not
+// send another request.
+func TestClientRunRequestEndsBySIGINTWhenStatusWaitEndsSuccessfully(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		script    string
@@ -262,17 +197,11 @@ func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
-			realMktemp, err := exec.LookPath("mktemp")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(signalIgnoringStatusMktempStandIn), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			installWaitingStatus(t, ws)
 			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			marker := filepath.Join(ws.dir, "mktemp-waiting")
+			marker := filepath.Join(ws.dir, "status-waiting")
 			outputPath := filepath.Join(ws.dir, "helper-output.txt")
 			outputFile, err := os.Create(outputPath)
 			if err != nil {
@@ -280,11 +209,11 @@ func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
 			}
 			defer outputFile.Close()
 			extra := map[string]string{
-				"STUB_MKTEMP_WAIT_MARKER": marker,
-				"STUB_REAL_MKTEMP":        realMktemp,
+				"STUB_STATUS_WAIT_MARKER":      marker,
+				"STUB_STATUS_EXIT_ZERO_ON_INT": "1",
 			}
 			if tc.skip != "" {
-				extra["STUB_MKTEMP_SKIP"] = tc.skip
+				extra["STUB_STATUS_WAIT_SKIP"] = tc.skip
 			}
 			for name, value := range tc.extra(t, ws) {
 				extra[name] = value
@@ -320,11 +249,11 @@ func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
 				}
 				select {
 				case err := <-done:
-					t.Fatalf("%s ended before status mktemp waited: %v\n%s", tc.script, err, readTestFile(t, outputPath))
+					t.Fatalf("%s ended before its status file was removed: %v\n%s", tc.script, err, readTestFile(t, outputPath))
 				default:
 				}
 				if time.Now().After(deadline) {
-					t.Fatalf("%s did not reach status mktemp within %s", tc.script, limit)
+					t.Fatalf("%s did not reach its status file removal within %s", tc.script, limit)
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -337,6 +266,8 @@ func TestClientRunRequestEndsBySIGINTWhenStatusMktempIgnoresIt(t *testing.T) {
 			case waitErr = <-done:
 				timer.Stop()
 			case <-timer.C:
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				<-done
 				t.Fatalf("%s did not end within %s after SIGINT", tc.script, limit)
 			}
 			exitErr, ok := waitErr.(*exec.ExitError)
@@ -556,4 +487,35 @@ func TestClientScriptsReportUnwritableRequestPIDAsTemporaryFailure(t *testing.T)
 		}
 		wantNoLeftoverTempFiles(t, ws.dir)
 	})
+}
+
+// A line break in TMPDIR must not turn a path into a shorter one that names
+// a file beside it: the fixed status name stays inside the private folder.
+func TestClientRunRequestKeepsFileBesideNewlineTmpdir(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	tmpdir := filepath.Join(ws.dir, "a\nb")
+	if err := os.Mkdir(tmpdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	beside := filepath.Join(ws.dir, "a")
+	if err := os.WriteFile(beside, []byte("keep me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+		"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+		"TMPDIR":      tmpdir,
+	})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if got := readTestFile(t, beside); got != "keep me\n" {
+		t.Errorf("the file beside the temporary folder was changed to %q", got)
+	}
+	entries, err := os.ReadDir(tmpdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("temporary folder left entries %v", entries)
+	}
 }

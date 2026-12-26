@@ -57,6 +57,16 @@ validate_bringup_profile() {
   esac
 }
 
+validate_bringup_time_limit() {
+  local name=$1
+  local value=$2
+  if (LC_ALL=C; [[ "${value}" =~ ^(0|[1-9][0-9]{0,9})$ ]]) && (( 10#${value} >= 1 && 10#${value} <= 3600 )); then
+    return 0
+  fi
+  echo "${name} must be a whole number from 1 to 3600: ${value}" >&2
+  return 1
+}
+
 nomad_managed_locally() {
   local pid_file
   local pid
@@ -236,7 +246,6 @@ curl_tls_get_to_file() {
 
   local -a args
   args=(
-    -q
     --fail-with-body
     --silent
     --show-error
@@ -256,7 +265,7 @@ curl_tls_get_to_file() {
 
   args+=("$url")
   local curl_status=0
-  if curl "${args[@]}" >"$output_path"; then
+  if curl -q "${args[@]}" >"$output_path"; then
     curl_status=0
   else
     curl_status=$?
