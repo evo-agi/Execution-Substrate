@@ -236,7 +236,7 @@ projection. Zero or multiple entries, a malformed entry, or an invalid ID fail
 closed without that projection, later result validation, or proof success.
 Previously written summary, status, and log assertions remain honest partial
 evidence in the exclusive failure generation. This proof-only rule does not
-alter ES's internal latest-`ModifyIndex` selection and does not define a
+alter ES's internal allocation selection and does not define a
 general Nomad retry or reschedule policy. Multiple meaningful allocations
 require an explicit proof-contract redesign. The base staging check and private
 one-writer host-manifest behavior retain their Review-11 posture. Live proof,
@@ -419,6 +419,11 @@ HTTP headers:
 - `Execution-Substrate-Outcome-Access-Class`
 - `Execution-Substrate-Provider-Terminal-Observed` for logs
 
+Successful logs responses also say whether the log is complete, in
+`Execution-Substrate-Logs-Complete`. ES refuses the log of a run that has ended
+with `409 logs_incomplete` when parts of it are missing
+(`.docs/execution_lifecycle/contracts.md`, section 8).
+
 CP may use these labels to tell whether ES served a Nomad-backed status
 projection, accepted Nomad stop request receipt, Nomad task stdout body, or
 opaque ES-retained result bundle. CP must not treat them as scheduler IDs,
@@ -581,7 +586,7 @@ For `BRINGUP_PROFILE=full`, the current readiness helpers require:
 - Docker is reachable through `docker info`
 - Nomad has a leader
 - Nomad reports `config.DevMode=false`
-- at least one ready Nomad client has positive natural `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- exactly one ready Nomad client has positive natural `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 - Nomad enables only the Docker driver, and its Docker plugin refuses privileged containers and allows only ES's runtime-helper capabilities
 - any enabled runtime-profile image is present in the Docker daemon used by Nomad
 - for enabled local runtime-profile images, Nomad Docker image garbage collection is disabled through the Docker plugin's `gc { image = false }`
@@ -755,6 +760,8 @@ result reference.
 - the workload wrote output somewhere other than `/execution/run/result`
 - the CP-owned runner did not produce the expected artifact set
 
+`result_unavailable` means ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id.
+
 ES does not fabricate a result bundle from stdout, status, staging metadata, or CP expectations. Logs remain the `GET /v1/executions/{run_id}/logs` surface. Retained results are opaque tar.gz output material, not CP checkpoints, review decisions, or finalization records.
 ES-retained result bundles remain opaque output artifacts owned by ES; CP may
 materialize, review, and finalize their contents semantically, but CP does not
@@ -799,7 +806,7 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 | CP contract probe expects routes or fields beyond the listed API surface | The probe is asking for behavior outside the accepted ES client contract. | CP proof harness / contract probe |
 | `submit-ready: false`, missing Docker, missing Nomad leader/client, `DevMode=true`, `cpu.totalcompute=0`, missing profile image, missing Docker plugin `gc.image = false`, or Docker limits not as supported | ES is refusing to claim runtime readiness honestly. The fix is substrate/profile/image lifecycle, not a runtime contract widening. | Local environment / Infra Manager for bootstrap and lifecycle; ES docs define the readiness truth |
 | `:submit` returns `execution_runtime_unavailable`, `submission_failed`, or a Nomad/Docker runtime placement problem after readiness | `execution_runtime_unavailable` or `500 submission_failed`: ES stopped before it sent the job to Nomad. `503 submission_failed`: ES could not confirm whether Nomad took the job, so the run may have started; the operator must look in Nomad before anyone submits again, as "What do the failures mean?" in `.runbooks/system/Governed Execution ES System Bring-Up.md` says. A placement problem: the substrate has the job, but could not place or run that workload shape. | ES runtime/profile config or local Nomad/Docker environment, based on the concrete failure |
-| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, or the current Nomad-backed lookup finds no run. ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |
+| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, the current Nomad-backed lookup finds no run, or Nomad no longer shows a run that is not known to have ended (`.docs/execution_lifecycle/contracts.md` section 12). ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |
 | Workload starts, then identity endpoint or Vault login fails | The run passed ES submit. Check endpoint use, helper-private SPIRE availability, workload-Vault metadata, CA trust, and the proof-scoped Vault target. | ES runtime contract if injected values/files are wrong; workload/CP runner if it misuses them; local environment for SPIRE/Vault availability |
 | Workload reaches terminal success but `GET /result` returns `result_not_found` | ES has no retained bundle. If `/execution/run/result` was not written, this is not an ES result-retention bug. | CP runner/workload first, ES only if result files existed and were not retained |
 | CP proof harness fails review, finalization, checkpoint promotion, expected Codex semantics, or proof-matrix assertions after ES returned the expected status/log/result contract | ES fulfilled the bounded runtime surface; the failing semantics are above ES ownership. | Control Plane proof harness / orchestration |
@@ -813,6 +820,6 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 5. For `control-plane-normal-shell/v1`, confirm the request sets `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"` and the published artifact has `network_access=true`. A `403 network_access_not_granted` means ES configuration has no workload grant for that publisher, ES caller, signer key, artifact type and profile (`.docs/execution_lifecycle/contracts.md`, section 5B).
 6. Confirm the configured profile image exists in the Docker daemon used by Nomad and Nomad's Docker plugin reports `gc.image = false`.
 7. If the workload starts, inspect logs for endpoint/Vault/trust-material failures before treating the issue as submit readiness.
-8. If retained result fetch fails, distinguish `result_unavailable` from `result_not_found`, then check whether the workload wrote result files under `/execution/run/result`.
+8. If retained result fetch returns `result_unavailable`, ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. If it returns `result_not_found`, the run is terminal and ES has no retained result bundle: check whether the workload wrote result files under `/execution/run/result`.
 
 Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection. This runbook is the ES-side CP consumer overlay for that same accepted supported-local surface.

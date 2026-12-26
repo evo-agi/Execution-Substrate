@@ -40,6 +40,10 @@ journal/sidecar directory, custody and staging parent, key registry, installed
 provider identity and paths/mount mappings in §3. Retain qualified parent
 descriptors. Compare visible and held directory/file identities, owner/mode,
 device/mount and required capabilities at open and at each operation boundary.
+The database file is the exception to a descriptor of ES's own: a SQLite
+connection holds it open, and ES compares the visible file with what it found
+at open ([Persistence](reliable_submit_persistence_and_concurrency.md)
+section 4).
 A pathname, copied identity value, stale handle or empty replacement cannot
 establish continuity. Qualify SQLite's local lock and durability semantics,
 including journal/sidecar fidelity, and kernel descriptor-relative semantics by
@@ -239,7 +243,11 @@ constraint in place, and two codec-5 rules change:
   writer can still roll a live row back to an earlier shape before it expires,
   and expiry then seals that shape; so an expired row answers `accepted` or
   `rejected` only from a receipt or a refusal record that expiry verified
-  under the row's keys (below), never from a missing marker.
+  under the row's keys (below), never from a missing marker. A verified
+  refusal record proves that Nomad answered 401 or 403, not by itself that
+  Nomad stored nothing: `rejected` is true only while the premise of
+  `CP-NOMAD-ACL` (§8) holds, that in the qualified Nomad version no path with
+  such an answer reaches the registration's Raft write (§6).
 
 A row that holds a receipt or a refusal record answers `accepted` or
 `rejected` for the life of the installation once it expires, and its custody
@@ -495,7 +503,7 @@ confirmation of that view's trust with EGS inside the deadline below.
   reads the release once, at start-up; tests supply a fixed one.
 - **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
   length-framed fields: the sequenced trust bytes (the v2 trust model's
-  signed bytes without its nonce, `.docs/system_overview/contracts.md`
+  canonical bytes without its nonce, `.docs/system_overview/contracts.md`
   section 8), the verifier algorithm, key ID and public key, the number of
   built-in policies, for each policy its identifier and, for the configured
   literal-deny policy, every configured entry in order, and last the release.
@@ -666,7 +674,9 @@ trust again.
 A fetch or verification failure changes nothing. Confirmation is attempted at
 most once per invocation and only at three points: before the first authority
 sample of a fresh delivery, and before each of the two pre-checks that precede
-run assignment and intent. Recovery, accepted replay, stamped retries,
+run assignment and intent. The second pre-check also comes before the stage
+and the marker of a claim that already has its intent, so the resend of such a
+claim confirms too, with or without a stamp. Recovery, accepted replay,
 receipt reads and marked reconciliation never confirm and send no trust
 request. A fresh delivery sends one more trust request, outside the
 confirmation: its ordinary resolution reads the trust model as every
@@ -1169,29 +1179,31 @@ result carries one operation and write slot and reports the last writer
 attempted in that call, as §4 states; an earlier applied writer of the same
 call is visible in the row, not in that slot. A refused first-effect cut
 returns a value-free result. An entry that attempts no cut (recovery, a
-stamped-but-unmarked retry, a marked retry) returns the stored run to the
+marked retry) returns the stored run to the
 authenticated original caller under any authority and sends no trust request;
 withholding at a refused cut is a result-shape rule, not a confidentiality
 boundary against the claim's own caller.
-A pre-stage denial creates no new stage; denial
-after legitimate staging may leave inert charged residue; a marker after
-withdrawal may remain but grants no sender. The complete
+A pre-stage denial creates no new stage and changes nothing inside an
+existing one; denial after legitimate staging leaves the stage in place; a
+marker after withdrawal may remain but grants no sender. The complete
 `OperationalNoChange` **and** `OperationalReasonNone` pre-stage gate, exact
-revision CAS, permanent marker, direct-only one-use sender and no stage
-reattachment remain in force. A withdrawal or advance observed before a cut
+revision CAS, permanent marker, direct-only one-use sender and the stage lock
+(§5) remain in force. A withdrawal or advance observed before a cut
 stops its next action; a previous committed write or already-entered I/O
 cannot be retracted. A retry after a changed configured literal policy, artifact revocation or
 signer revocation is refused at its first remaining cut, after a committed
 run assignment or intent, without advancing or disclosing the claim. A later
 generation that allows the claim lets a retry complete with exactly one POST,
-so before staging a denial does not poison the claim. After staging the claim
-keeps its charged residue and cannot stage again; it needs a new submit key.
-That holds whatever stopped the call between staging and the stamp: a denial,
-a fence, a confirmation deadline that passed while the tree was staged, or a
-cancelled call. No confirmation is attempted between the pre-check and the
-stamp, and a confirmation counts from the instant before its request was
-sent, so a slow EGS answer followed by slow staging can use up the 30
-seconds.
+so before the marker a denial does not poison the claim. After staging too,
+the next submit with the same key finishes the same run in the same stage
+(§5). That holds whatever stopped the call between staging and the marker: a
+denial, a fence, a confirmation deadline that passed while the tree was
+staged, a cancelled call or the end of the ES process. The caller resends the
+same body and key and does not move the work to a new key.
+[Submit Idempotency](submit_idempotency_correlation_and_recovery.md) section 18
+names the one exception. No confirmation is attempted between the pre-check and
+the stamp, and a confirmation counts from the instant before its request was
+sent, so a slow EGS answer followed by slow staging can use up the 30 seconds.
 
 Receipt-only verification is outside current admission. Accepted receipt
 verification needs exact caller, authenticated historical realm/original and
@@ -1236,9 +1248,9 @@ later writer and after disposition of any earlier writer. It freshly reads,
 decodes and hydrates the current authenticated row. Compare exact same
 caller/key, claim rowid, PlanBinding, RunRef, scope, immutable descriptor and
 physical original with the held authenticated certificate. Check active
-retention, effect intent, and marker SQL NULL. Pre-stage turn also requires
-stamp NULL. Marker turn requires the exact still-live stage owner's stamp
-and revalidated snapshot. Qualification inside the turn is bounded read-only
+retention, effect intent, and marker SQL NULL. The pre-stage turn accepts a
+row with or without the stamp of a stopped attempt. Marker turn requires the
+stamp that the live stage owner measured and a revalidated snapshot. Qualification inside the turn is bounded read-only
 descriptor and byte verification on retained original/stage and exact key
 and policy reads. All creation, stage writes, sync, and provider I/O run
 outside SQLite. Unsettled older writer either excludes this turn or settles
@@ -1246,17 +1258,19 @@ before the read. An unqualified store, busy/failed turn, changed certificate,
 unlocked absence, or a cached snapshot cannot pass.
 
 A complete successful pre-stage cut (`OperationalNoChange` with
-`OperationalReasonNone`) allows only one immediately following exclusive
-creation attempt with the checked revision and original. No other disposition
-or reason grants that attempt. A failed cleanup, release or observed cancellation
+`OperationalReasonNone`) allows this invocation to write in one stage with the
+checked revision and original: the existing stage whose lock it took before
+the cut or, where none existed, the stage of one immediately following
+exclusive creation attempt. No other disposition or reason grants that. A failed cleanup, release or observed cancellation
 after semantic qualification stops effect continuation and withholds run and
 receipt, while preserving the earlier invocation's actual operation and write
 disposition. A read-only cut neither invents a write nor erases one. A contender whose cut becomes
-stale can at most leave inert stage residue after exclusive creation. Stamp
+stale can at most leave a stage after exclusive creation. Stamp
 and marker CAS recheck exact revision and current admission. If a contender
-already owns the stage, another exclusive create fails and produces no
-authority. A marker can be applied only while the same original owner holds
-verified stage descriptors through CAS and transport entry.
+already holds the stage, another lock or exclusive create fails and produces
+no authority. A marker can be applied only while the attempt that measured the
+stage holds its lock and its verified descriptors through CAS and transport
+entry.
 
 Private API signatures below specify roles and closed variants. Every argument
 type is an opaque redacted value with validating private constructors. MutationRef is fresh nonzero random B32 for every new write. Closed
@@ -1319,8 +1333,8 @@ and owner eligibility. Receipt recovery reads may use the exact RETIRED pair.
 | Occupied winner lookup | Conflict is returned with Occupied and no projection. Equivalent eligible winner may project with Occupied. Failed winner qualification withholds with Occupied. |
 | Post-establishment authentication | Own confirmed permits only eligible read-only projection. Unknown withholds. Failed release of direct COMMIT preserves known establishment, with no projection or further operation. |
 | Assign or intent | The invoked command reports its own disposition. Refused and unknown withhold. A confirmed/no-op/stale result may project only authenticated current facts and stops effects. |
-| Pre-stage turn | Only a complete NoChange plus ReasonNone result allows one following exclusive attempt. Failed cleanup, release, observed cancellation, denied or stale cuts stop effects and withhold run and receipt while retaining the earlier operation/write result. |
-| Stage creation, materialization or stamp | Qualified retained collision may return Pending. Integrity failure withholds. Stamp reports its own disposition and only direct applied advances. |
+| Pre-stage turn | Only a complete NoChange plus ReasonNone result allows writes in the locked existing stage or one following exclusive attempt. Failed cleanup, release, observed cancellation, denied or stale cuts stop effects and withhold run and receipt while retaining the earlier operation/write result. |
+| Stage lock, creation, materialization or stamp | A stage that another live attempt holds returns Pending with Occupied. Integrity failure withholds. Stamp reports its own disposition and only direct applied advances. A row that already has the measured stamp advances without a second one. |
 | Marker | Only direct applied first marker with successful release calls the synchronous consumer. Refusal or unknown withholds. An authenticated applied marker without a send remains ambiguous. |
 | Observation | Qualified evidence is required for receipt CAS. An inconclusive exchange leaves eligible marker ambiguity with the bounded reason. |
 | Refusal record | Only a registration answered 401 or 403 in this invocation (§6) records operation 9. Applied, confirmed or exact replay project the same run as provably not accepted, with no receipt. Refusal or unknown leaves eligible marker ambiguity. |
@@ -1423,23 +1437,63 @@ goroutine or later callback receives a usable owner. Close/failed validation
 and disposal forbid additional operations. The cut relies on actual callback
 ownership and the live Go process. Process-image fork/clone of a live
 capability is outside the proof. The existing per-custody lifetime controls
-remain in use. No A3 topology, global registry, lease, root-pair registry,
-new flock or poison subsystem.
+remain in use. No A3 topology, global registry, lease, root-pair registry
+or poison subsystem. The stage lock of §5 is the only `flock` of ES's
+admission code.
 
 ## 5. Exclusive staging and exact bindings
 
-Only after known durable run assignment and intent with the new checked cut,
-try one exclusive descriptor-relative mkdir of the exact run component under
-qualified parent at mode 0750. Existing partial or complete directory (even
-with no stamp), any retained stamp without its live owner, path alias, missing
-directory with retained stamp, collision and unresolved cleanup all withhold
-authority. Preserve every residue and capacity charge. No delete/recreate,
-adopt, reopen for dispatch, new run, refund or repair/reuse. A still-live
-successful owner can finish its nonfailed sequence. Evidence inspection may
-observe old files without taking stage ownership. No cross-invocation stamp
-authority. Before stamp, marker and consume compare actual ordered entries,
-contents and held and visible identities under that owner. On failure burn,
-close and withhold.
+A run has one stage: the directory of its exact run component under the
+qualified parent. After known durable run assignment and intent an attempt
+gets it in one of two ways:
+
+- No stage exists. The attempt makes the new checked cut, tries one exclusive
+  descriptor-relative mkdir at mode 0750 and locks the new stage. It creates
+  every entry of the new stage exclusively too, so it stops without a write if
+  another attempt locked that stage first and staged anything in it.
+- A stage exists: an earlier attempt left it, or holds it now. The attempt
+  opens it without following links and locks it, and only then makes the
+  checked cut.
+
+The lock is a non-blocking exclusive `flock` on the stage root. The attempt
+holds it until it ends, and the kernel releases it with the process, so a
+stage that can be locked has no live owner. An attempt that finds the stage
+locked changes nothing in it and answers Pending with Occupied. Any other lock
+error refuses, for example on a file system without locks.
+
+Only the holder of the stage lock can apply a marker. A row that has no marker
+at a cut made under the lock therefore keeps none while this attempt writes in
+the stage, and no run was sent with that stage. A cut that finds a marker or a
+receipt stops the attempt before it changes anything inside the stage.
+
+All of this relies on a stored marker staying stored: a row that has lost its
+marker looks like one that never had it, and its run would be sent again. The
+claim database keeps every finished COMMIT through a crash, a power loss and a
+disk error ([Persistence](reliable_submit_persistence_and_concurrency.md)
+section 4). A copy of the database put back from before the marker does not
+have it. Backup and restore of this database are not specified yet, so nothing
+may put an older copy back.
+
+The attempt then completes the stage in place. It makes the directories that
+are missing. Every regular file at an allowed path, with one link, on the
+stage's device and owned by the stage's user, is emptied and written. That
+includes a file that holds its retained bytes already: a sync that failed can
+leave them in memory only, and a second sync does not report it. Owner and mode
+are set and everything is synced as in a new stage. So the next
+submit with the same key finishes a stage that a stopped attempt left at any
+point, with or without a stamp, and makes a stage again that is gone.
+Anything else, such as an unexpected name, a file in the result directory, a
+link, a special file or another owner, refuses with `OperationalIntegrity`
+until it is removed; the same key then completes. ES deletes and renames
+nothing in the stage, and the run keeps its one stage and one capacity charge.
+
+The stage ref S binds what was staged and not which inodes hold it, so in one
+realm every attempt at one original measures the same S. An attempt writes the
+stamp only into a row that has none. With a retained stamp it continues only if
+it measured exactly that S. Before stamp, marker and consume compare actual
+ordered entries, contents and held and visible identities under that owner.
+On failure burn, close and withhold. Evidence inspection may observe old files
+without taking stage ownership.
 
 The allowed tree has root and exact entries `payload`,
 `payload/artifact.tar.gz`, `run`, `run/platform`,
@@ -1464,20 +1518,18 @@ A pre-entry check cannot prevent post-check hostile filesystem actions.
 
 An operational stage parent is requalified from the held and no-follow visible
 identities at each effect boundary, including the reopen, stamp, marker and
-final entry. Compare the commissioned owner and anchored permitted mode.
-The held parent, its visible entry and a second held sample must agree on
-identity and metadata within each qualification. The independently opened
-parent for exclusive creation is checked against the domain's original anchor.
-Revalidation refuses drift before reading it as stamp evidence. Parent link
-count is stable within each bounded check but may change across operations as
-authorized sibling stages appear. Revalidation uses the original stamp's
-historical parent count in the exact preimage after checking fresh safety and
-per-check stability. Receipt-only recovery needs no live staging anchor.
+final entry. The held parent and its visible entry must each be the object of
+the domain's original anchor, with the commissioned owner and the anchored
+permitted mode. The independently opened parent for creation or lock is
+checked against the same anchor. The parent is shared: its link count, size
+and times change whenever another run is staged. They say nothing about this
+run, so no check compares them and S does not bind them. Receipt-only recovery
+needs no live staging anchor.
 
-A missing-stage prerequisite is a descriptor-relative no-follow lookup of
-the exact child returning ENOENT under the held qualified parent. Confirm it
-outside SQLite after the checked cut, then rely on exclusive mkdir for the race.
-Treat every other error as refusal. Validate file descriptors before and after
+That no stage exists is known only from a descriptor-relative no-follow lookup
+of the exact child returning ENOENT under the held qualified parent. Look it up
+outside SQLite before the checked cut, then rely on exclusive mkdir for the
+race. Treat every other error as refusal. Validate file descriptors before and after
 hashing, plus child resolution from the held root. Stage writes end at completed
 materialization.
 
@@ -1494,7 +1546,7 @@ Use SHA-256 unless HMAC is named.
 | L locator | `ESOHLOC1`, installation B32, u64 epoch, provider installation B32, SPKI B32, F(DNS name), u16 port, F(region), F(datacenter), F(namespace), F(job ID), build B32, template digest B32 |
 | I durable intent ref | `ESOHINT1`, O, F(run), L |
 | P prepared projection | `ESOHJOB1`, L, F(canonical Job0 JSON) |
-| S durable stage ref | `ESOHSTG1`, O, F(run), I, P, parent identity, root identity, u16 child-entry count, then for each sorted child F(relative path), identity, u64 size, and content digest B32 |
+| S durable stage ref | `ESOHSTG2`, O, F(run), I, P, root metadata, u16 child-entry count, then for each sorted child F(relative path), metadata, u64 size, and content digest B32 |
 | D durable marker ref | `ESOHMRK1`, O, F(run), I, S, P, L, raw 32-byte mutation ref, u64 predecessor revision |
 | C job correlation carrier | HMAC-SHA-256 binding key over `ESOHCOR1`, O, F(run), S, D, P, L. Encode 64 lowercase hex in exactly `Job.Meta["es_operational_correlation_v1"]`. |
 | W durable positive observation ref | HMAC-SHA-256 binding key over `ESOHEVD1`, O, F(run), S, D, P, L, u64 initial index, raw 16-byte evaluation UUID |
@@ -1505,9 +1557,10 @@ Use SHA-256 unless HMAC is named.
 X reads the expired row's columns; an absent reference is F of no bytes, and
 T(t) is u8 0 for an absent time, else u8 1 and u64 ns. Operation 10's
 descriptor binds, after the retention state and the reason, X as part tag 11.
-L is the SHA-256 of its preimage. Stage identity encoding is type u8 (1
-directory, 2 regular), u64 device, u64 inode, u32 uid, u32 gid, u32 POSIX mode
-bits 07777, u64 link count. Compare against both held and visible descriptor
+L is the SHA-256 of its preimage. Stage metadata encoding is type u8 (1
+directory, 2 regular), u32 uid, u32 gid, u32 POSIX mode
+bits 07777. Compare it, and the device, inode and link count that S does not
+bind, against both held and visible descriptor
 identities. Child order is ascending unsigned pathname bytes. Directory
 size/digest in the preimage are zero, file size and unprefixed SHA-256 over
 bytes are exact. Qualified parent identity and mount constraints are
@@ -1762,11 +1815,12 @@ requires the current §4 gate. Prior observed dispositions convey zero authority
 
 | Scenario | Evidence | Sender count | Permission | Projection |
 | --- | --- | --- | --- | --- |
-| FreshPrestage | Fresh qualified writer turn, absent stamp and physical stage, exclusive-create only | 0 | CreateOneStage | Same run, pending until first marker |
+| FreshPrestage | Fresh qualified writer turn, no marker and no physical stage, exclusive-create only | 0 | CreateOneStage | Same run, pending until first marker |
 | UnlockedAbsence | Snapshot, cache, preflight or unlocked marker absence | 0 | Stop | No effect eligibility |
-| StageOwnerLost | Stage residue or retained stamp without original live owner | 0 | Stop | Same run pending or ambiguous, residue charged |
-| PrestageUnknownSettled | Prior invocation stopped, fresh checked turn and no stamp or physical stage | 0 | CreateOneStage | Earlier response preserved, independent same-run eligibility |
-| MarkerRollbackAfterStage | Real marker rollback or failed marker with completed stage residue | 0 | StopBothInvocations | Fresh absent marker cannot confer stage ownership |
+| StageHeld | Stage locked by another live attempt | 0 | Stop | Same run pending, stage unchanged |
+| StageOwnerLost | Stage left without a live owner, then locked, then a fresh qualified writer turn without a marker | 0 | CompleteOneStage | Same run, pending until first marker, same stage and charge |
+| PrestageUnknownSettled | Prior invocation stopped, fresh checked turn and no marker | 0 | CreateOrCompleteOneStage | Earlier response preserved, independent same-run eligibility |
+| MarkerRollbackAfterStage | Real marker rollback after a completed stage, stage then locked by a later invocation, fresh qualified writer turn without a marker | 0 | CompleteOneStage | The rolled-back invocation stops, a later one may apply the first marker |
 | MarkerCommitReplyLost | Real marker COMMIT, response lost, even with exact readback | 0 | NeverPost | Same-run ambiguity until positive proof |
 | MarkerDirectOwnerConsumed | Directly acknowledged first marker and one valid consumed live owner | 1 | AtMostOneReceiverDelivery | Receiver-count positive witness has exactly one ingress total |
 | MarkerDirectOwnerLost | Known marker with canceled, failed or crashed owner before entry | 0 | NeverPost | Possibly indefinite ambiguity |
@@ -1779,29 +1833,32 @@ requires the current §4 gate. Prior observed dispositions convey zero authority
 
 K1 indistinguishable histories: A loses a pre-stage write response after
 a settled applied intent. B directly observes that same write with the same
-retained state and physical absence. With equal qualified current inputs,
-both later explicit invocations may acquire the single new stage and then
+retained state and physical stage. With equal qualified current inputs,
+both later explicit invocations may acquire the single stage and then
 seek the first marker. A's historical observed response stays unknown.
 C loses a real first-marker COMMIT response. D directly observes the same
 COMMIT then crashes before entering transport. Equal marker/stamp/row bytes
 and equal current inputs afford zero senders to either later invocation,
 regardless of distinguishable old in-process events. E rolls back a marker
-after valid staging. Equal retained absence before/after a checked writer
-turn is compatible with that rollback, but the prior physical stage and stamp
-prevent distinct owner acquisition. No later invocation can recover zero POST
-as proof of negative acceptance. A positive test follows the applied direct
+after valid staging. A rolled-back marker minted no sender, and a checked
+writer turn under the stage lock finds no marker, so a later invocation may
+complete the stage and seek the first marker, as after A and B. A marker whose
+COMMIT happened is C or D: the turn finds it. No later invocation can recover
+zero POST as proof of negative acceptance. A positive test follows the applied direct
 marker, consumes once and counts exactly one ingress. The contract bounds
 logical deliveries by one, and allows zero from a known marker.
 
 For the safety argument, every eligible POST originates in the unique
 applied NULL-to-marker transition on the qualified domain. The permanent
 marker and serialization/current-revision CAS exclude a second transition.
+Completing the stage of a stopped attempt adds no sender: it happens under the
+stage lock and before any marker.
 Direct acknowledgement of that applied write is the only mint event. Recovery,
 replay, no-op, losing CAS and restart allocate zero. A matching live, held
 stage and frozen request can consume the sender once. Direct transport
 introduces no second logical POST. Together these premises give conditional
-at-most-once ES registration dispatch, with indefinite ambiguity, inert
-residue and zero delivery possible. The model offers no exactly-once
+at-most-once ES registration dispatch, with indefinite ambiguity, a retained
+stage and zero delivery possible. The model offers no exactly-once
 execution, guaranteed send, registration acceptance, execution completion,
 or universal prevention of workload side effects.
 
@@ -1823,7 +1880,7 @@ qualified name. Completed or unconfirmed cleanup does not refund a charge.
 For operational allocation the held-directory scan qualifies every existing leaf by canonical name, regular-file mode, ownership, device, link count and bounded size before creating a new name. Unknown accounting, unexpected names or exceeded bounds refuse new work.
 No expiry, refund, reuse, automatic GC or routine human approval.
 
-Allow at most one stage attempt/residue per assigned operational run, hence
+Allow at most one stage per assigned operational run, hence
 four proof-stage roots and ≤4 MiB payload bytes total plus bounded metadata.
 Limit custody payload to 32 × 2 MiB plus bounded metadata. Proof preconditions
 include isolated finite test filesystem and reserved storage. SQLite and
@@ -1930,7 +1987,7 @@ reachable-caller inventories.
 | A/reliable_submit_operational_handoff.go, A/reliable_submit_operational_format.go, A/reliable_submit_operational_provider.go (new) | §§3–7 exact original/projection and one private composition with a finite private loopback-provider seam |
 | A/staging_custody.go, A/executionpackage.go | §§4–5 already-held custody and layout projection for stage proof, preserving the ordinary path |
 | I/operational_handoff_test.go (new), I/sqlite_replay_migration_test.go, I/sqlite_replay_shape_test.go | `TestOperationalHandoffMigrationCompatibility`, `TestOperationalHandoffWriterDisposition`, `TestOperationalHandoffFirstMarkerCAS`, `TestOperationalHandoffKeyCutsAndCapacity` |
-| A/reliable_submit_operational_handoff_test.go, A/reliable_submit_operational_provider_test.go (new) | `TestOperationalHandoffPrestageRecovery`, `TestOperationalHandoffMarkerDispositionAndStageResidue`, `TestOperationalHandoffSenderLifetime`, `TestOperationalHandoffProviderExchange`, `TestOperationalHandoffReceiptRecovery` |
+| A/reliable_submit_operational_handoff_test.go, A/reliable_submit_operational_provider_test.go, A/reliable_submit_operational_stage_takeover_test.go (new) | `TestOperationalStageLeftUnfinishedIsCompletedUnderTheSameKey`, `TestOperationalStageIsLockedFromTheCutToTheEnd`, `TestOperationalHandoffPrestageRecovery`, `TestOperationalHandoffMarkerDispositionAndStageResidue`, `TestOperationalHandoffSenderLifetime`, `TestOperationalHandoffProviderExchange`, `TestOperationalHandoffReceiptRecovery` |
 | I/guardrails_test.go, A/reliable_submit_guardrails_test.go, A/workstream_c_guardrails_test.go | `TestOperationalHandoffNoPublicStartupOrdinaryOrFixtureCaller` plus exact current-to-target inventory delta if new transient state is implemented |
 | PLANS.md, .docs/execution_lifecycle/reliable_submit_operational_handoff.md, .docs/execution_lifecycle/reliable_submit_persistence_and_concurrency.md, .docs/execution_lifecycle/submit_idempotency_correlation_and_recovery.md, .docs/execution_lifecycle/es_execution_admission_model.md, docs_contract_test.go | Owner precedence and source status, replace schema-head assertion only when source changes |
 | I/sqlite_physical_test.go, I/sqlite_store_test.go | Conditional schema tests move the unsupported codec above codec 5. Keep malformed supported-encoding cases separate and preserve the genuine schema-2 fixture. |
@@ -2081,8 +2138,10 @@ refusal witness compares complete logical state and all retained sealed files.
 At a separate quiescent cut close current pools, capture the exact main
 database, WAL, SHM and journal identities/modes/bytes and explicit absences,
 then invoke the immutable opener. Capture again before any logical read or
-lifecycle observer. Native durability and hostile filesystem qualification
-remain independent.
+lifecycle observer. That opener turns SQLite's write-ahead log on before it
+reads the schema version, so the comparison leaves out the four header fields
+that this changes, and an empty journal counts as an absent one. Native
+durability and hostile filesystem qualification remain independent.
 Precommit rollback and real COMMIT-response loss continue to require exact
 checked disposition.
 
@@ -2096,8 +2155,12 @@ verify single CAS and sender, and deny old, stale or canceled owners. Verify
 uncertainty stop for claim, assignment, intent, stage and receipt. Exercise
 positive pre-stage restart independently from both marker-failure histories.
 Exercise retired/revoked/missing/mixed-purpose keys at paired cuts and changed
-epoch/installation. Refuse path mutation, replaced file identity, partial and
-complete residue and missing physical staged directory. Test zero, copied,
+epoch/installation. Refuse path mutation, replaced file identity and every
+object in a stage that no attempt leaves there. Leave the stage of a stopped
+attempt in every state a stop can leave, partial, complete, stamped and
+missing, and require the same key to complete it with one POST. Kill the
+process at each of those points, let submits with one key compete for one
+stage, and stage other runs beside it during every check. Test zero, copied,
 foreign, escaped and expired sender and closure/cancel racing actual entry.
 
 Actual counting loopback exchanges must witness single logical POST and zero

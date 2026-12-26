@@ -90,6 +90,8 @@ Top-level interaction notes:
 - `internal/observability` is cross-cutting support, not a system boundary.
 - `internal/callerauth` is cross-cutting caller authentication shared by every service; authorization stays in each service.
 - `internal/callerallowlist` is the cross-cutting path-prefix allowlist rule shared by ARS, AGS, and ES: which configured prefixes are valid and how a caller's path matches one. Each of those services owns its own allowlist.
+- `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, and ES hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.
+- `internal/mountinfo` is the cross-cutting reader of Linux's table of mounts that `internal/pathtrust` and `es/admission` share.
 
 ## 5. Primary system flows
 
@@ -185,6 +187,8 @@ ES stages execution inputs, injects the current workload identity endpoint envir
 The current bounded slice now proves platform-owned runtime identity delivery behind that discovery contract through a same-container supervisor/helper: the helper is the only SPIRE-facing runtime component, the raw SPIRE channel remains helper-private, the workload runs as fixed non-root `10000:10000`, and helper death is task-fatal. ES still stops short of becoming the owner of runtime token minting, runtime identity endpoint implementation inside the workload, or a broader runtime credential lifecycle. ES owns the handoff boundary, not the full runtime credential system.
 
 The `authority_handoff` read fact reports the non-secret handoff path ES submitted: selected runtime profile, workload identity endpoint URI/env, workload-vault auth metadata, selected workload-zone Vault config digest, and bounded profile credential-location metadata when applicable. It does not claim that the workload successfully fetched or currently holds credential material.
+
+A run on the agent runtime profile, `agent/v1`, takes no part in this flow: ES gives it no identity endpoint, no SPIRE channel and no workload-vault handoff, the supervisor starts no helper, and `authority_handoff` reports the absence of an identity (`.docs/execution_lifecycle/contracts.md`, sections 6 and 7).
 
 The checked-in workload-authored runtime-identity reference remains scaffolding only. It exercises older contract compatibility without defining current ownership. The current bounded runtime-identity slice now also proves useful credential flow through the existing discovery contract: one workload can use the platform-owned endpoint plus the bounded workload-vault metadata to authenticate to a proof-scoped real Vault dev/test target and read one secret without making ES a Vault token broker. Supported-host qualification for the Linux Nomad/Docker substrate is now also proved on the current local reference host, and the canonical repo-owned proof path now records the resulting evidence under `.out/es-proof-<id>/`.
 

@@ -14,6 +14,8 @@ import (
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/knownkeys"
+	"execution-substrate/internal/pathtrust"
+	"execution-substrate/internal/timeoutlimit"
 )
 
 type Config struct {
@@ -89,15 +91,16 @@ func Load(path string) (Config, error) {
 	defer file.Close()
 
 	// This file holds the AGS private signing key, so only the account
-	// that runs the service and root may read it
+	// that runs the service, its group and root may read it, and only its
+	// owner may write it: who writes it chooses the key
 	// (.docs/system_overview/configuration.md, "Signing keys"). The check is
 	// on the opened file, so it judges the file that is read.
 	info, err := file.Stat()
 	if err != nil {
 		return Config{}, fmt.Errorf("inspect config: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o007 != 0 {
-		return Config{}, fmt.Errorf("config holds the private signing key and must be a regular file that other users cannot read or write: mode %04o", info.Mode().Perm())
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o027 != 0 {
+		return Config{}, fmt.Errorf("config holds the private signing key and must be a regular file that other users cannot read or write, and that its group cannot write: mode %04o: set 0600, or 0640 with the service's group", info.Mode().Perm())
 	}
 
 	var cfg Config
@@ -124,14 +127,14 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if c.HTTP.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.read_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.write_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.ShutdownTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.shutdown_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.TLS.CertFile) == "" {
@@ -183,10 +186,7 @@ func (c DependencyConfig) Validate(field string) error {
 	if strings.TrimSpace(c.RootCAFile) == "" {
 		return fmt.Errorf("%s.root_ca_file is required", field)
 	}
-	if c.TimeoutSeconds <= 0 {
-		return fmt.Errorf("%s.timeout_seconds must be greater than 0", field)
-	}
-	return nil
+	return timeoutlimit.Check(field+".timeout_seconds", c.TimeoutSeconds)
 }
 
 func (s SignerConfig) Validate() error {
@@ -222,6 +222,20 @@ func (s SignerConfig) Validate() error {
 		return err
 	}
 	return knownkeys.Check("signer.public_key_hex", publicKeyBytes)
+}
+
+// TrustedPaths are the paths of c that AGS holds to the parent-folder rule
+// when it starts (internal/pathtrust): its TLS files and those of its ARS
+// client. The config file itself is not here; cmd/ags checks it.
+func (c Config) TrustedPaths() []pathtrust.Path {
+	return []pathtrust.Path{
+		{Name: "tls.cert_file", Value: c.TLS.CertFile},
+		{Name: "tls.key_file", Value: c.TLS.KeyFile},
+		{Name: "tls.client_ca_file", Value: c.TLS.ClientCAFile},
+		{Name: "dependencies.artifact_registry.client_cert_file", Value: c.Dependencies.ArtifactRegistry.ClientCertFile},
+		{Name: "dependencies.artifact_registry.client_key_file", Value: c.Dependencies.ArtifactRegistry.ClientKeyFile},
+		{Name: "dependencies.artifact_registry.root_ca_file", Value: c.Dependencies.ArtifactRegistry.RootCAFile},
+	}
 }
 
 func (c Config) ReadTimeout() time.Duration {

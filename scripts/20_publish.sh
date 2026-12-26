@@ -29,7 +29,9 @@ client_require_json_file_or_die "${PHASE}" "PUBLISH_JSON" "${PUBLISH_JSON}"
 
 tmp_response="$(mktemp)"
 tmp_stderr="$(mktemp)"
-trap 'rm -f "${tmp_response}" "${tmp_stderr}"' EXIT
+trap 'trap "" INT TERM HUP PIPE; rm -f "${tmp_response}" "${tmp_stderr}"; client_cleanup_request_status_files' EXIT
+# A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
+trap '' PIPE
 
 client_print_request_line POST "${PUBLISH_URL}" "${PUBLISH_JSON}" "${AGS_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 

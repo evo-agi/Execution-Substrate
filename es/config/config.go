@@ -12,16 +12,20 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"execution-substrate/es/internal/runlimit"
 	"execution-substrate/internal/callerallowlist"
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/runtimeconfig"
 	"execution-substrate/internal/knownkeys"
+	"execution-substrate/internal/pathtrust"
+	"execution-substrate/internal/timeoutlimit"
 )
 
 type Config struct {
@@ -40,6 +44,11 @@ type Config struct {
 	// trust floor (.docs/system_overview/configuration.md, "state"). The
 	// loader accepts a config without it; ES does not start without it.
 	State StateConfig `json:"state,omitempty"`
+	// SystemCABundleFile is no field of es.json: Load takes it from
+	// SSL_CERT_FILE in ES's own environment. When it is set, ES reads the
+	// system's CAs for the TLS bundle of its runs from that file, and not
+	// from the usual files below /etc (es/admission, readSystemCABundle).
+	SystemCABundleFile string `json:"-"`
 }
 
 type StateConfig struct {
@@ -118,9 +127,9 @@ const (
 )
 
 const (
-	MaxConfiguredStaticScriptLiteralDenyEntries      = 32
-	MaxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
-	MaxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
+	maxConfiguredStaticScriptLiteralDenyEntries      = 32
+	maxConfiguredStaticScriptLiteralDenyLiteralBytes = 256
+	maxConfiguredStaticScriptLiteralDenyEntryIDBytes = 64
 )
 
 type ConfiguredStaticScriptLiteralDenyPolicyConfig struct {
@@ -189,6 +198,7 @@ type RetainedResultAuthConfig struct {
 
 type RuntimeProfilesConfig struct {
 	ControlPlaneNormalShell ControlPlaneNormalShellProfileConfig `json:"control_plane_normal_shell,omitempty"`
+	Agent                   AgentRuntimeProfileConfig            `json:"agent,omitempty"`
 }
 
 type ControlPlaneNormalShellProfileConfig struct {
@@ -199,7 +209,44 @@ type ControlPlaneNormalShellProfileConfig struct {
 	CredentialVaultSecretField string `json:"credential_vault_secret_field,omitempty"`
 }
 
+// AgentRuntimeProfileConfig is execution.runtime_profiles.agent: the image
+// and the owner's limits of the agent runtime profile
+// (.docs/execution_lifecycle/contracts.md, section 6, agent runtime
+// profile). A run that asks for no time, CPU or memory gets the maximum, and
+// ES refuses a run that asks for more. Every run gets MaxProcesses.
+type AgentRuntimeProfileConfig struct {
+	Enabled bool `json:"enabled"`
+	// Image names the image by its content: <name>@sha256:<64 lowercase hex
+	// digits>, without a tag.
+	Image string `json:"image,omitempty"`
+	// MaxTimeoutSeconds is the longest time a run may take.
+	MaxTimeoutSeconds int `json:"max_timeout_seconds,omitempty"`
+	// MaxCPU is the most CPU a run may have, in Nomad's MHz.
+	MaxCPU int `json:"max_cpu,omitempty"`
+	// MaxMemoryMB is the most memory a run may have, in MiB.
+	MaxMemoryMB int `json:"max_memory_mb,omitempty"`
+	// MaxProcesses is the most processes and threads a run may have at a
+	// time.
+	MaxProcesses int `json:"max_processes,omitempty"`
+}
+
 const (
+	// MaximumRunLimit is the largest number ES takes for a run's time in
+	// seconds, its CPU in MHz or its memory in MiB, in a request on any
+	// runtime profile and as an owner's maximum. The private keyed submit
+	// path holds its requests to the same number.
+	MaximumRunLimit = runlimit.Maximum
+
+	// MinimumAgentCPU is the least CPU an agent run may have, in Nomad's
+	// MHz. Docker refuses a container whose hard CPU limit is less than 1
+	// percent of one CPU, which 100 MHz is above on every CPU up to 10 GHz.
+	MinimumAgentCPU = 100
+
+	minimumAgentMaxMemoryMB       = 64
+	minimumAgentMaxProcesses      = 32
+	maximumAgentMaxProcesses      = 32768
+	maximumAgentMaxTimeoutSeconds = 24 * 60 * 60
+
 	defaultRuntimeIdentityTmpfsSizeBytes int64 = 1 << 20
 	maxRuntimeIdentityTmpfsSizeBytes     int64 = 8 << 20
 )
@@ -260,6 +307,8 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
 
+	cfg.SystemCABundleFile = strings.TrimSpace(os.Getenv("SSL_CERT_FILE"))
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -274,14 +323,14 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if c.HTTP.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.read_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.write_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.ShutdownTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.shutdown_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.TLS.CertFile) == "" {
@@ -307,7 +356,7 @@ func (c Config) Validate() error {
 	if err := c.Dependencies.ArtifactRegistry.Validate("dependencies.artifact_registry"); err != nil {
 		return err
 	}
-	if err := c.Dependencies.ExecutionGovernance.Validate("dependencies.execution_governance"); err != nil {
+	if err := c.Dependencies.ExecutionGovernance.validateFields("dependencies.execution_governance"); err != nil {
 		return err
 	}
 	if c.AdmissionPolicy != nil {
@@ -355,21 +404,97 @@ func (c Config) Validate() error {
 		if err := c.Execution.Validate("execution"); err != nil {
 			return err
 		}
-		if err := validateNomadTokenFilePlacement(c.Nomad.TokenFile, c.Execution); err != nil {
-			return err
-		}
+	} else if field := c.submitOnlyFieldSet(); field != "" {
+		return fmt.Errorf("%s is set, but submit is not configured: configure submit, or remove the field", field)
 	}
-	if err := c.State.Validate("state", c); err != nil {
+	// The EGS and Nomad timeout sum rule above runs first, so a submit
+	// configuration above both limits gets that rule's refusal.
+	if err := c.Dependencies.ExecutionGovernance.validateTimeoutLimit("dependencies.execution_governance"); err != nil {
 		return err
 	}
+	if err := c.State.Validate("state"); err != nil {
+		return err
+	}
+	if c.SubmitConfigured() {
+		if c.Nomad.TokenFile == c.Execution.RetainedResultAuth.KeyFile {
+			return fmt.Errorf("nomad.token_file must differ from execution.retained_result_auth.key_file")
+		}
+		return c.validatePlacement()
+	}
+	return nil
+}
 
+// TrustedPaths are the paths of c that ES holds to the parent-folder rule
+// when it starts (internal/pathtrust): each file and folder of es.json that
+// is a secret, a trust anchor, state or code ES runs, and the CA file that
+// its environment names. Three paths are not here: state.dir, which
+// es/controlstate holds to the same rule and more each time it opens the
+// database, the SPIRE socket, which ES does not open but mounts into every
+// run with an identity, and the config file itself, which cmd/es checks.
+func (c Config) TrustedPaths() []pathtrust.Path {
+	paths := []pathtrust.Path{
+		{Name: "tls.cert_file", Value: c.TLS.CertFile},
+		{Name: "tls.key_file", Value: c.TLS.KeyFile},
+		{Name: "tls.client_ca_file", Value: c.TLS.ClientCAFile},
+		{Name: "dependencies.artifact_registry.client_cert_file", Value: c.Dependencies.ArtifactRegistry.ClientCertFile},
+		{Name: "dependencies.artifact_registry.client_key_file", Value: c.Dependencies.ArtifactRegistry.ClientKeyFile},
+		{Name: "dependencies.artifact_registry.root_ca_file", Value: c.Dependencies.ArtifactRegistry.RootCAFile},
+		{Name: "dependencies.execution_governance.client_cert_file", Value: c.Dependencies.ExecutionGovernance.ClientCertFile},
+		{Name: "dependencies.execution_governance.client_key_file", Value: c.Dependencies.ExecutionGovernance.ClientKeyFile},
+		{Name: "dependencies.execution_governance.root_ca_file", Value: c.Dependencies.ExecutionGovernance.RootCAFile},
+	}
+	if !c.SubmitConfigured() {
+		return paths
+	}
+	if c.SystemCABundleFile != "" {
+		paths = append(paths, pathtrust.Path{Name: "environment variable SSL_CERT_FILE", Value: c.SystemCABundleFile})
+	}
+	return append(paths,
+		pathtrust.Path{Name: "nomad.root_ca_file", Value: c.Nomad.RootCAFile},
+		pathtrust.Path{Name: "nomad.token_file", Value: c.Nomad.TokenFile},
+		pathtrust.Path{Name: "execution.retained_result_auth.key_file", Value: c.Execution.RetainedResultAuth.KeyFile},
+		pathtrust.Path{Name: "execution.runtime_support_binary", Value: c.Execution.RuntimeSupportBinary},
+		pathtrust.Path{Name: "execution.staging_root_dir", Value: cleanRoot(c.Execution.StagingRootDir), Folder: true, MadeAtStart: true},
+		pathtrust.Path{Name: "execution.results_root_dir", Value: cleanRoot(c.Execution.ResultsRootDir), Folder: true, MadeAtStart: true},
+	)
+}
+
+// cleanRoot is an execution root as ES opens it (es/admission,
+// planExecutionRoot).
+func cleanRoot(root string) string {
+	return filepath.Clean(strings.TrimSpace(root))
+}
+
+// validatePlacement keeps state.dir and every trusted path but the execution
+// roots themselves out of the folders that runs can reach, and those folders
+// out of them: the execution roots, which hold what runs read and write, and
+// the folder of the SPIRE Workload API socket, which every run with an
+// identity mounts. It compares the names of the paths, so an operator names the
+// socket by a path with no link in it; the check of the trusted paths refuses
+// links in those.
+func (c Config) validatePlacement() error {
+	reachable := []struct{ name, path string }{
+		{"execution.staging_root_dir", cleanRoot(c.Execution.StagingRootDir)},
+		{"execution.results_root_dir", cleanRoot(c.Execution.ResultsRootDir)},
+		{"the folder of execution.spire_workload_api_socket_path", filepath.Dir(cleanRoot(c.Execution.SPIREWorkloadAPISocketPath))},
+	}
+	for _, path := range append(c.TrustedPaths(), pathtrust.Path{Name: "state.dir", Value: c.State.Dir}) {
+		if path.MadeAtStart {
+			continue
+		}
+		for _, folder := range reachable {
+			if pathsOverlap(path.Value, folder.path) {
+				return fmt.Errorf("%s must be outside %s, and %s outside it: runs can reach that folder", path.Name, folder.name, folder.name)
+			}
+		}
+	}
 	return nil
 }
 
 // Validate accepts an empty dir, which the loader allows and ES refuses at
-// start (admission.NewService), and otherwise an absolute, clean path that
-// is neither inside nor around an execution root.
-func (c StateConfig) Validate(field string, cfg Config) error {
+// start (admission.NewService), and otherwise an absolute, clean path.
+// Config.validatePlacement checks where it lies.
+func (c StateConfig) Validate(field string) error {
 	if c.Dir == "" {
 		return nil
 	}
@@ -390,27 +515,7 @@ func (c StateConfig) Validate(field string, cfg Config) error {
 	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
 		return fmt.Errorf("%s.dir must be an absolute path without a trailing slash, \".\" or \"..\"", field)
 	}
-	if cfg.SubmitConfigured() {
-		for _, root := range []struct{ name, path string }{
-			{"execution.staging_root_dir", cfg.Execution.StagingRootDir},
-			{"execution.results_root_dir", cfg.Execution.ResultsRootDir},
-		} {
-			if pathWithin(c.Dir, root.path) || pathWithin(root.path, c.Dir) {
-				return fmt.Errorf("%s.dir must be outside %s, and %s outside it", field, root.name, root.name)
-			}
-		}
-	}
 	return nil
-}
-
-// pathWithin reports whether path is base or a path below it, by name.
-func pathWithin(path, base string) bool {
-	base = filepath.Clean(strings.TrimSpace(base))
-	if base == "." || base == "" {
-		return false
-	}
-	rel, err := filepath.Rel(base, filepath.Clean(path))
-	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
 func (c AuthorizationConfig) Validate(field string) error {
@@ -425,6 +530,16 @@ func (c RuntimeConfigConfig) Validate() error {
 }
 
 func (c DependencyConfig) Validate(field string) error {
+	if err := c.validateFields(field); err != nil {
+		return err
+	}
+	return c.validateTimeoutLimit(field)
+}
+
+// validateFields checks the dependency settings other than the one-hour limit
+// on timeout_seconds. Config.Validate calls it before the EGS and Nomad
+// timeout sum rule, so that rule answers first when both limits are broken.
+func (c DependencyConfig) validateFields(field string) error {
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("%s.base_url is required", field)
 	}
@@ -448,6 +563,10 @@ func (c DependencyConfig) Validate(field string) error {
 		return fmt.Errorf("%s.timeout_seconds must be greater than 0", field)
 	}
 	return nil
+}
+
+func (c DependencyConfig) validateTimeoutLimit(field string) error {
+	return timeoutlimit.Check(field+".timeout_seconds", c.TimeoutSeconds)
 }
 
 func (c AdmissionPolicyConfig) Validate() error {
@@ -475,8 +594,8 @@ func (c ConfiguredStaticScriptLiteralDenyPolicyConfig) Validate(field string) er
 		return fmt.Errorf("%s.mode must be disabled or enforce", field)
 	}
 
-	if len(c.Entries) > MaxConfiguredStaticScriptLiteralDenyEntries {
-		return fmt.Errorf("%s.entries must not contain more than %d entries", field, MaxConfiguredStaticScriptLiteralDenyEntries)
+	if len(c.Entries) > maxConfiguredStaticScriptLiteralDenyEntries {
+		return fmt.Errorf("%s.entries must not contain more than %d entries", field, maxConfiguredStaticScriptLiteralDenyEntries)
 	}
 	if ConfiguredStaticScriptLiteralDenyPolicyMode(mode) == ConfiguredStaticScriptLiteralDenyModeEnforce && len(c.Entries) == 0 {
 		return fmt.Errorf("%s.entries is required when mode is enforce", field)
@@ -509,8 +628,8 @@ func (e ConfiguredStaticScriptLiteralDenyEntryConfig) Validate(field string) err
 	if e.Literal == "" || strings.TrimSpace(e.Literal) == "" {
 		return fmt.Errorf("%s.literal must be non-empty printable text", field)
 	}
-	if len(e.Literal) > MaxConfiguredStaticScriptLiteralDenyLiteralBytes {
-		return fmt.Errorf("%s.literal must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyLiteralBytes)
+	if len(e.Literal) > maxConfiguredStaticScriptLiteralDenyLiteralBytes {
+		return fmt.Errorf("%s.literal must not exceed %d bytes", field, maxConfiguredStaticScriptLiteralDenyLiteralBytes)
 	}
 	if !utf8.ValidString(e.Literal) {
 		return fmt.Errorf("%s.literal must be valid UTF-8 text", field)
@@ -534,8 +653,8 @@ func validateConfiguredStaticScriptLiteralDenyEntryID(field string, id string) e
 	if id != strings.TrimSpace(id) {
 		return fmt.Errorf("%s must not contain leading or trailing whitespace", field)
 	}
-	if len(id) > MaxConfiguredStaticScriptLiteralDenyEntryIDBytes {
-		return fmt.Errorf("%s must not exceed %d bytes", field, MaxConfiguredStaticScriptLiteralDenyEntryIDBytes)
+	if len(id) > maxConfiguredStaticScriptLiteralDenyEntryIDBytes {
+		return fmt.Errorf("%s must not exceed %d bytes", field, maxConfiguredStaticScriptLiteralDenyEntryIDBytes)
 	}
 	if !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[0]) || !isConfiguredStaticScriptLiteralDenyEntryIDAlnum(id[len(id)-1]) {
 		return fmt.Errorf("%s must start and end with an ASCII letter or digit", field)
@@ -648,25 +767,6 @@ func isLowerHexSHA256(value string) bool {
 	return true
 }
 
-// validateNomadTokenFilePlacement keeps the Nomad token file outside ES's
-// staging and results storage, where workload-visible or retained material
-// lives, and outside the SPIRE Workload API socket's directory, which every
-// workload gets as a bind mount.
-func validateNomadTokenFilePlacement(tokenFile string, execution ExecutionConfig) error {
-	if pathsOverlap(tokenFile, filepath.Clean(strings.TrimSpace(execution.StagingRootDir))) ||
-		pathsOverlap(tokenFile, filepath.Clean(strings.TrimSpace(execution.ResultsRootDir))) {
-		return fmt.Errorf("nomad.token_file must be outside staging and results storage")
-	}
-	if socketPath := strings.TrimSpace(execution.SPIREWorkloadAPISocketPath); socketPath != "" &&
-		pathsOverlap(tokenFile, filepath.Dir(filepath.Clean(socketPath))) {
-		return fmt.Errorf("nomad.token_file must be outside the directory of execution.spire_workload_api_socket_path, which workloads mount")
-	}
-	if tokenFile == execution.RetainedResultAuth.KeyFile {
-		return fmt.Errorf("nomad.token_file must differ from execution.retained_result_auth.key_file")
-	}
-	return nil
-}
-
 func (c ExecutionConfig) Validate(field string) error {
 	if strings.TrimSpace(c.StagingRootDir) == "" {
 		return fmt.Errorf("%s.staging_root_dir is required", field)
@@ -683,7 +783,7 @@ func (c ExecutionConfig) Validate(field string) error {
 	if !filepath.IsAbs(strings.TrimSpace(c.ResultsRootDir)) {
 		return fmt.Errorf("%s.results_root_dir must be an absolute path", field)
 	}
-	if pathsOverlap(filepath.Clean(strings.TrimSpace(c.StagingRootDir)), filepath.Clean(strings.TrimSpace(c.ResultsRootDir))) {
+	if pathsOverlap(cleanRoot(c.StagingRootDir), cleanRoot(c.ResultsRootDir)) {
 		return fmt.Errorf("%s.results_root_dir must be separate from %s.staging_root_dir", field, field)
 	}
 	if strings.TrimSpace(c.RuntimeSupportBinary) == "" {
@@ -707,13 +807,15 @@ func (c ExecutionConfig) Validate(field string) error {
 	if err := c.RuntimeProfiles.Validate(field + ".runtime_profiles"); err != nil {
 		return err
 	}
-	if err := c.RetainedResultAuth.Validate(field+".retained_result_auth", c.StagingRootDir, c.ResultsRootDir); err != nil {
+	if err := c.RetainedResultAuth.Validate(field + ".retained_result_auth"); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (c RetainedResultAuthConfig) Validate(field string, stagingRoot string, resultsRoot string) error {
+// Validate checks the identifiers and the form of the key's path.
+// Config.validatePlacement checks where the key lies.
+func (c RetainedResultAuthConfig) Validate(field string) error {
 	if !validRetainedResultAuthIdentifier(c.StoreID) {
 		return fmt.Errorf("%s.store_id must be a canonical 1-32 byte identifier", field)
 	}
@@ -726,10 +828,6 @@ func (c RetainedResultAuthConfig) Validate(field string, stagingRoot string, res
 	}
 	if filepath.Dir(c.KeyFile) == string(os.PathSeparator) {
 		return fmt.Errorf("%s.key_file must have a non-root parent directory", field)
-	}
-	if pathsOverlap(c.KeyFile, filepath.Clean(strings.TrimSpace(stagingRoot))) ||
-		pathsOverlap(c.KeyFile, filepath.Clean(strings.TrimSpace(resultsRoot))) {
-		return fmt.Errorf("%s.key_file must be outside staging and results storage", field)
 	}
 	return nil
 }
@@ -751,8 +849,65 @@ func (c RuntimeProfilesConfig) Validate(field string) error {
 	if err := c.ControlPlaneNormalShell.Validate(field + ".control_plane_normal_shell"); err != nil {
 		return err
 	}
+	return c.Agent.Validate(field + ".agent")
+}
+
+// Validate checks the agent runtime profile when it is enabled.
+func (c AgentRuntimeProfileConfig) Validate(field string) error {
+	if !c.Enabled {
+		return nil
+	}
+	if !isDigestPinnedImage(c.Image) {
+		return fmt.Errorf("%s.image must be an image pinned by digest, written <name>@sha256:<64 lowercase hex digits> without a tag", field)
+	}
+	if c.MaxTimeoutSeconds < 1 || c.MaxTimeoutSeconds > maximumAgentMaxTimeoutSeconds {
+		return fmt.Errorf("%s.max_timeout_seconds must be from 1 to %d", field, maximumAgentMaxTimeoutSeconds)
+	}
+	if c.MaxCPU < MinimumAgentCPU || c.MaxCPU > MaximumRunLimit {
+		return fmt.Errorf("%s.max_cpu must be from %d to %d", field, MinimumAgentCPU, MaximumRunLimit)
+	}
+	if c.MaxMemoryMB < minimumAgentMaxMemoryMB || c.MaxMemoryMB > MaximumRunLimit {
+		return fmt.Errorf("%s.max_memory_mb must be from %d to %d", field, minimumAgentMaxMemoryMB, MaximumRunLimit)
+	}
+	if c.MaxProcesses < minimumAgentMaxProcesses || c.MaxProcesses > maximumAgentMaxProcesses {
+		return fmt.Errorf("%s.max_processes must be from %d to %d", field, minimumAgentMaxProcesses, maximumAgentMaxProcesses)
+	}
 	return nil
 }
+
+// isDigestPinnedImage reports whether image is <name>@sha256:<64 lowercase
+// hex digits> with a name that carries no tag. The name is an optional
+// registry host, with an optional port, and path components, each of the
+// characters Docker allows there. A colon anywhere but before the host's port
+// would start a tag, which names whatever was last pushed under it, and
+// which Nomad drops when a digest follows, so an image with both would not
+// run what its text says.
+func isDigestPinnedImage(image string) bool {
+	name, digest, found := strings.Cut(image, "@sha256:")
+	if !found || !isLowerHexSHA256(digest) || len(name) > maximumImageNameBytes {
+		return false
+	}
+	components := strings.Split(name, "/")
+	if len(components) > 1 && imageRegistryHost.MatchString(components[0]) {
+		components = components[1:]
+	}
+	for _, component := range components {
+		if !imagePathComponent.MatchString(component) {
+			return false
+		}
+	}
+	return true
+}
+
+// maximumImageNameBytes is Docker's limit for an image name.
+const maximumImageNameBytes = 255
+
+// The parts of Docker's image reference grammar: a registry host with an
+// optional port, and one path component.
+var (
+	imageRegistryHost  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]{1,5})?$`)
+	imagePathComponent = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$`)
+)
 
 func (c ControlPlaneNormalShellProfileConfig) Validate(field string) error {
 	if !c.Enabled {
@@ -885,17 +1040,38 @@ func (c Config) ShutdownTimeout() time.Duration {
 }
 
 func (c Config) SubmitConfigured() bool {
-	return strings.TrimSpace(c.Nomad.BaseURL) != "" ||
+	return c.Nomad.BaseURL != "" ||
 		c.Nomad.ServerName != "" ||
 		c.Nomad.RootCAFile != "" ||
 		c.Nomad.ServerSPKISHA256 != "" ||
-		strings.TrimSpace(c.Nomad.Datacenter) != "" ||
+		c.Nomad.Datacenter != "" ||
 		c.Nomad.TimeoutSeconds != 0 ||
 		c.Nomad.TokenFile != "" ||
-		strings.TrimSpace(c.Execution.StagingRootDir) != "" ||
-		strings.TrimSpace(c.Execution.ResultsRootDir) != "" ||
-		strings.TrimSpace(c.Execution.BaseImage) != "" ||
-		strings.TrimSpace(c.Execution.RuntimeSupportBinary) != "" ||
-		strings.TrimSpace(c.Execution.SPIREWorkloadAPISocketPath) != "" ||
-		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled
+		c.Execution.StagingRootDir != "" ||
+		c.Execution.ResultsRootDir != "" ||
+		c.Execution.BaseImage != "" ||
+		c.Execution.RuntimeSupportBinary != "" ||
+		c.Execution.SPIREWorkloadAPISocketPath != "" ||
+		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled ||
+		c.Execution.RuntimeProfiles.Agent.Enabled
+}
+
+// submitOnlyFieldSet names the first field that only submit uses when submit
+// is not configured, or "" when none is set. None of these fields makes submit
+// configured by itself.
+func (c Config) submitOnlyFieldSet() string {
+	for _, field := range []struct {
+		name string
+		set  bool
+	}{
+		{"execution.retained_result_auth.store_id", c.Execution.RetainedResultAuth.StoreID != ""},
+		{"execution.retained_result_auth.key_id", c.Execution.RetainedResultAuth.KeyID != ""},
+		{"execution.retained_result_auth.key_file", c.Execution.RetainedResultAuth.KeyFile != ""},
+		{"execution.runtime_identity_tmpfs_size", c.Execution.RuntimeIdentityTmpfsSize != 0},
+	} {
+		if field.set {
+			return field.name
+		}
+	}
+	return ""
 }

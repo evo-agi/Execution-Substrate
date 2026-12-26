@@ -12,7 +12,9 @@ import (
 	"testing"
 
 	arscontract "execution-substrate/ars/contract"
+	"execution-substrate/es/internal/runlog"
 	"execution-substrate/internal/contracts/runtimeconfig"
+	"execution-substrate/internal/pathtrust"
 	"golang.org/x/sys/unix"
 )
 
@@ -38,6 +40,8 @@ func TestBoundedResponseAcquisitionCoversFixedChunkedDishonestAndTruncatedBodies
 		wantError     error
 	}{
 		{name: "fixed exact", contentLength: 4, body: "1234", want: "1234"},
+		{name: "fixed empty", contentLength: 0, body: "", want: ""},
+		{name: "zero length with body", contentLength: 0, body: "1", wantError: errBoundedResponseLengthMismatch},
 		{name: "chunked exact", contentLength: -1, body: "1234", want: "1234"},
 		{name: "chunked plus one", contentLength: -1, body: "12345", wantError: errBoundedResponseTooLarge},
 		{name: "dishonest surplus", contentLength: 3, body: "1234", wantError: errBoundedResponseLengthMismatch},
@@ -74,6 +78,84 @@ func TestBoundedResponseAcquisitionRejectsOversizedContentLengthBeforeRead(t *te
 	}
 }
 
+type byteCountedBody struct {
+	reader io.Reader
+	bytes  int
+}
+
+func (body *byteCountedBody) Read(buffer []byte) (int, error) {
+	n, err := body.reader.Read(buffer)
+	body.bytes += n
+	return n, err
+}
+
+func (*byteCountedBody) Close() error { return nil }
+
+func TestBoundedResponseAcquisitionReadsAtMostOneBytePastLimit(t *testing.T) {
+	body := &byteCountedBody{reader: strings.NewReader(strings.Repeat("x", 100))}
+	if _, err := readBoundedResponseBody(&http.Response{Body: body, ContentLength: -1}, 4); !errors.Is(err, errBoundedResponseTooLarge) {
+		t.Fatalf("expected oversized chunked refusal, got %v", err)
+	}
+	if body.bytes != 5 {
+		t.Fatalf("oversized chunked body read %d bytes, want 5", body.bytes)
+	}
+}
+
+type readErrorBody struct{ err error }
+
+func (body readErrorBody) Read([]byte) (int, error) { return 0, body.err }
+func (readErrorBody) Close() error                  { return nil }
+
+func TestBoundedResponseAcquisitionRejectsUnavailableBodyInvalidLimitAndReadFailure(t *testing.T) {
+	if _, err := readBoundedResponseBody(nil, 4); err == nil {
+		t.Fatal("expected nil response refusal")
+	}
+	if _, err := readBoundedResponseBody(&http.Response{ContentLength: 0}, 4); err == nil {
+		t.Fatal("expected unavailable body refusal")
+	}
+	readErr := errors.New("read failed")
+	if _, err := readBoundedResponseBody(&http.Response{
+		Body:          readErrorBody{err: readErr},
+		ContentLength: -1,
+	}, 4); !errors.Is(err, readErr) {
+		t.Fatalf("read failure = %v, want %v", err, readErr)
+	}
+	if _, err := readBoundedResponseBody(&http.Response{
+		Body:          io.NopCloser(strings.NewReader("")),
+		ContentLength: 0,
+	}, -1); err == nil || boundedResponseTooLarge(err) || errors.Is(err, errBoundedResponseLengthMismatch) {
+		t.Fatalf("expected invalid limit refusal, got %v", err)
+	}
+	if payload, err := readBoundedResponseBody(&http.Response{
+		Body:          io.NopCloser(strings.NewReader("")),
+		ContentLength: 0,
+	}, 0); err != nil || len(payload) != 0 {
+		t.Fatalf("empty body at zero limit = %q, %v", payload, err)
+	}
+}
+
+func TestResourceLimitArithmeticHelpers(t *testing.T) {
+	for _, test := range []struct {
+		current, amount, limit int64
+		want                   int64
+		ok                     bool
+	}{
+		{0, 0, 0, 0, true},
+		{0, 4, 4, 4, true},
+		{3, 0, 3, 3, true},
+		{4, 1, 4, 4, false},
+		{5, 0, 4, 5, false},
+		{-1, 0, 4, -1, false},
+		{0, -1, 4, 0, false},
+	} {
+		got, ok := addWithinLimit(test.current, test.amount, test.limit)
+		if got != test.want || ok != test.ok {
+			t.Errorf("addWithinLimit(%d, %d, %d) = %d, %t, want %d, %t",
+				test.current, test.amount, test.limit, got, ok, test.want, test.ok)
+		}
+	}
+}
+
 func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 	tests := []struct {
 		name string
@@ -82,6 +164,9 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 	}{
 		{name: "dependency JSON", got: maxDependencyJSONResponseBytes, want: 256 << 10},
 		{name: "policy payload", got: maxAdmissionPolicyPayloadBytes, want: 256 << 10},
+		{name: "policy static-script text", got: maxAdmissionPolicyStaticScriptTextBytes, want: 64 << 10},
+		{name: "policy static-script entries", got: maxAdmissionPolicyStaticScriptEntries, want: 64},
+		{name: "policy decoded archive", got: maxAdmissionPolicyDecodedArchiveBytes, want: 16 << 20},
 		{name: "primary payload", got: maxPrimaryPayloadBytes, want: 32 << 20},
 		{name: "mount compressed per component", got: maxRuntimeMountBytes, want: 8 << 20},
 		{name: "mount compressed aggregate", got: maxRuntimeMountTotalBytes, want: 32 << 20},
@@ -94,6 +179,10 @@ func TestResourceLimitLedgerConstantsAndAggregateCeiling(t *testing.T) {
 		{name: "retained material ceiling", got: maxResolvedExecutionMaterialBytes, want: 168558593},
 		{name: "temporary material ceiling", got: maxResolvedExecutionTemporaryMaterialBytes, want: 262144},
 		{name: "accounted peak", got: maxResolvedExecutionAccountedPeakBytes, want: 168820737},
+		{name: "logs", got: runlog.MaximumBytes, want: 67_108_864},
+		{name: "result archive before compression", got: maximumResultArchiveBytes, want: 67_108_864},
+		{name: "result files and folders", got: maximumResultEntries, want: 10_000},
+		{name: "result folder levels", got: maximumResultFolderLevels, want: 128},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -240,15 +329,14 @@ func TestLocalMaterialBoundariesUseSelectedLimits(t *testing.T) {
 	if err := os.WriteFile(systemCA, exactCA, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SSL_CERT_FILE", systemCA)
-	capturedCA, err := readSystemCABundle()
+	capturedCA, err := readSystemCABundle(systemCA)
 	if err != nil || int64(len(capturedCA)) != maxSystemCABundleBytes {
 		t.Fatalf("exact system-CA limit failed: bytes=%d err=%v", len(capturedCA), err)
 	}
 	if err := os.WriteFile(systemCA, bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes)+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readSystemCABundle(); err == nil {
+	if _, err := readSystemCABundle(systemCA); err == nil {
 		t.Fatal("expected configured system-CA plus-one refusal")
 	}
 
@@ -318,6 +406,86 @@ func TestStableLocalCaptureEnforcesExactLimitNoFollowSingleLinkAndLeafIdentity(t
 	})
 	if err == nil || !strings.Contains(err.Error(), "source") {
 		t.Fatalf("expected opened-source replacement refusal, got %v", err)
+	}
+}
+
+// Each read of a file that ES trusts holds its path to the parent-folder
+// rule, and takes the file when the rule accepts it.
+func TestEveryReadOfATrustedFileHoldsItsPathToTheRule(t *testing.T) {
+	for _, read := range []struct {
+		name string
+		file func(path string) ([]byte, error)
+	}{
+		{"environment variable SSL_CERT_FILE", readSystemCABundle},
+		{"execution.runtime_support_binary", func(path string) ([]byte, error) {
+			content, _, err := captureRuntimeSupport(path)
+			return content, err
+		}},
+	} {
+		folder := filepath.Join(physicalTestTempDir(t), "folder")
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(folder, "file")
+		if err := os.WriteFile(path, []byte("content\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		chmod := func(path string, mode os.FileMode) {
+			t.Helper()
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		accepted := func(when string) {
+			t.Helper()
+			if content, err := read.file(path); err != nil || string(content) != "content\n" {
+				t.Errorf("%s, %s: got %q, %v", read.name, when, content, err)
+			}
+		}
+		refused := func(want string) {
+			t.Helper()
+			content, err := read.file(path)
+			if content != nil || !errors.As(err, new(pathtrust.Refusal)) || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("%s: got %q, %v, want a refusal that ends in %q", read.name, content, err, want)
+			}
+		}
+		accepted("as made")
+		chmod(folder, 0o770)
+		refused(folder + ", above " + read.name + ", has mode 0770: its group and others must not write it")
+		chmod(folder, 0o700)
+		chmod(path, 0o602)
+		refused(read.name + " " + path + " has mode 0602: remove its group and other write permission (chmod go-w)")
+		chmod(path, 0o600)
+		accepted("repaired")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if content, err := read.file(path); content != nil || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s, missing: got %q, %v", read.name, content, err)
+		}
+	}
+}
+
+// The path is judged while the file is open: whatever happens to it before
+// that is seen, and what happens later the capture itself sees.
+func TestATrustedFileIsJudgedWhileItIsOpen(t *testing.T) {
+	folder := filepath.Join(physicalTestTempDir(t), "folder")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := pathtrust.Path{Name: "execution.runtime_support_binary", Value: filepath.Join(folder, "file")}
+	if err := os.WriteFile(path.Value, []byte("content\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened := false
+	content, err := captureTrustedFileWithHook(path, 100, func() {
+		opened = true
+		if err := os.Chmod(folder, 0o770); err != nil {
+			t.Error(err)
+		}
+	})
+	if !opened || content != nil || !errors.As(err, new(pathtrust.Refusal)) {
+		t.Fatalf("opened = %v, content = %q, error = %v, want a refusal", opened, content, err)
 	}
 }
 

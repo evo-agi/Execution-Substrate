@@ -199,7 +199,7 @@ skips-itself execution-substrate/es/controlstate TestControlStateChildProcess
 
 # es/app: the ES launcher's host check of state.dir must accept a folder
 # above state.dir of the UID ES runs as when that UID is not the caller's
-# (scripts/internal/es_state_dir_host_check.py). Giving a folder to another
+# (scripts/internal/service_paths_host_check.py). Giving a folder to another
 # user needs root, and the runner runs the tests without root, so the test
 # skips itself there. TestESLauncherChecksStateDirOnTheHost runs the check's
 # refusals, the UID's among them, in the gate without root.
@@ -270,23 +270,54 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesAReal
 # bind mount needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
 
-# Scripts package: the user identity helper, the ES upgrade, the AGS upgrade
-# and the signing key rotation must each refuse a user identity lock file
-# that another account owns, since that account could hold the lock and
-# keep them all out (scripts/remote_alpha_user_identity_lock_owner_test.go).
+# Scripts package: the user identity helper, the ES upgrade, the service upgrade,
+# the signing key rotation, the host updates, the ES config/TLS preparation and
+# the ARS and EGS hardening must each refuse a user identity lock file that another account
+# owns, since that account could hold the lock and keep them all out
+# (scripts/remote_alpha_user_identity_lock_owner_test.go).
 # Giving the file to another account needs root, so the test skips itself in
 # the step "Test".
 skips-itself execution-substrate/scripts TestUserIdentityLockFileOfAnotherOwnerIsRefusedAsRoot
 
-# Scripts package: the AGS upgrade runs the payload's agsconfigcheck as AGS's
-# account with no other groups, never as root
-# (scripts/remote_alpha_upgrade_ags_test.go). Starting a program as another
+# Scripts package: the host updates refuse a host where one of Nomad's or the
+# update window's files or folders is not root's alone
+# (scripts/remote_alpha_host_updates_layout_test.go). Giving them to another
+# account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnotherOwnerAsRoot
+
+# Scripts package: the host updates refuse, before they stop anything, a file
+# or folder that not even root can replace
+# (scripts/remote_alpha_host_updates_layout_test.go). Making one immutable
+# needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestHostUpdatesRefusesAnImmutableFileAsRoot
+
+# Scripts package: the service upgrade runs the payload's config checker as the
+# service's account with no other groups, never as root
+# (scripts/remote_alpha_upgrade_service_test.go). Starting a program as another
 # account, and the upgrade with a supplementary group it must drop, needs
 # root, so the test skips itself in the step "Test".
-skips-itself execution-substrate/scripts TestAGSUpgradeRunsTheCheckerAsAGSWithNoOtherGroupsAsRoot
+skips-itself execution-substrate/scripts TestServiceUpgradeRunsTheCheckerAsTheServiceWithNoOtherGroupsAsRoot
 
-# Scripts package: the AGS upgrade's build refuses a Go folder that another
-# account owns (scripts/remote_alpha_upgrade_ags_build_test.go). Giving a
+# Scripts package: the service upgrade's build refuses a Go folder that another
+# account owns (scripts/remote_alpha_upgrade_service_build_test.go). Giving a
 # folder to another account needs root, so the test skips itself in the
 # step "Test".
 skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAnotherAccountAsRoot
+
+# Scripts package: the service upgrade does not believe a failure marker or a
+# run mark of ARS that another account owns
+# (scripts/remote_alpha_upgrade_service_marker_test.go). Giving a file to
+# another account needs root, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
+
+# Scripts package: the setup of Vault refuses files that belong to another
+# account, a Vault whose account cannot read its configuration, and accounts
+# that share a user or a group, and it gives Vault's account the data folder
+# (scripts/vault_setup_test.go). Giving
+# a file away and looking at one as another account need root, so these tests
+# skip themselves in the step "Test". The rest of the setup's tests run in the
+# gate, where one account stands for Vault and for every service.
+skips-itself execution-substrate/scripts TestVaultSetupChecksOwnersAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupGivesVaultItsDataFolderAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRoot
+skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot

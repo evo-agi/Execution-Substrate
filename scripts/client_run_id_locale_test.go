@@ -20,6 +20,7 @@ import (
 // or through LANG. The same class as check 03 of PR #119 for --artifact-digest
 // (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale).
 func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
+	t.Parallel()
 	const locale = "en_US.UTF-8"
 	// The rows mean something only if bash really runs in a multibyte locale
 	// here. On Linux, whose C library is glibc, its ranges there must also
@@ -44,7 +45,9 @@ func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
 	for _, variable := range []string{"LC_ALL", "LANG"} {
 		for _, ch := range clientRunIDNonASCIICharacters {
 			for _, runID := range []string{"run-" + ch + "123456789abcdef", "run-0123456789abcde" + ch} {
+				variable, runID := variable, runID
 				t.Run(variable+"_"+runID, func(t *testing.T) {
+					t.Parallel()
 					for _, helper := range []struct {
 						script string
 						args   []string
@@ -84,10 +87,11 @@ func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
 // full-width digit and a superscript digit.
 var clientRunIDNonASCIICharacters = []string{"á", "ä", "٣", "０", "²"}
 
-// The client's run ID check is ES's own pattern (es/admission
+// The client's shared run ID check is ES's own pattern (es/admission
 // executionlocator.go runIDPattern), in the C locale, so the client refuses
-// exactly what ES refuses.
+// exactly what ES refuses in both the answer and RUN_ID of the user.
 func TestClientRunIDCheckUsesESAdmissionsPattern(t *testing.T) {
+	t.Parallel()
 	read := func(rel string) string {
 		body, err := os.ReadFile(repoPath(rel))
 		if err != nil {
@@ -95,7 +99,7 @@ func TestClientRunIDCheckUsesESAdmissionsPattern(t *testing.T) {
 		}
 		return string(body)
 	}
-	client := regexp.MustCompile(`(?m)^  if ! \(LC_ALL=C; \[\[ "\$\{run_id\}" =~ (\S+) \]\]\); then$`).FindAllStringSubmatch(read("scripts/internal/client_failures.sh"), -1)
+	client := regexp.MustCompile(`(?m)^  \(LC_ALL=C; \[\[ "\$\{run_id\}" =~ (\S+) \]\]\)$`).FindAllStringSubmatch(read("scripts/internal/client_failures.sh"), -1)
 	es := regexp.MustCompile("(?m)^var runIDPattern = regexp\\.MustCompile\\(`([^`]+)`\\)$").FindAllStringSubmatch(read("es/admission/executionlocator.go"), -1)
 	if len(client) != 1 || len(es) != 1 {
 		t.Fatalf("found %d run ID checks in scripts/internal/client_failures.sh and %d runIDPattern in es/admission/executionlocator.go, want 1 and 1", len(client), len(es))

@@ -32,10 +32,11 @@ a key the rotation retires:
 apply and rollback also hold the user identity helper's lock
 (/run/execution-substrate-remote-alpha-user-identity.lock) for their whole
 run, from before their first read of a config: that helper, the ES upgrade,
-the AGS upgrade and the recovery reissue write ags.json or es.json too and
-take the same lock, so none of them writes a config between this run's read
-and write of it, and no rollback of theirs or of this run puts back a config
-the other wrote. While another run holds it, apply and rollback refuse and
+the service upgrade, the ES config/TLS preparation, the ARS and EGS
+hardening and the recovery reissue write a service config too and take the
+same lock, so none of them writes a config between this run's read and write
+of it, and no rollback of theirs or of this run puts back a config the other
+wrote. While another run holds it, apply and rollback refuse and
 change nothing.
 
 The keys come from the host's own /usr/bin/openssl, so nothing built from a
@@ -488,24 +489,30 @@ def render_json(doc):
 def folder_chain_problems(path):
     """Why someone other than root could replace a folder from the host
     root down to path, or anything in it: each must be a folder, not a
-    link, that root owns and that neither its group nor others can write."""
+    link, that root owns and that neither its group nor others can write.
+    A folder is judged by its name first, so that no other account can put
+    something else there, and then from inside, by its entry ".", as its
+    user finds it."""
     problems = []
     parts = [p for p in path.strip("/").split("/") if p]
     for i in range(len(parts) + 1):
         shown = "/" + "/".join(parts[:i])
         try:
-            st = os.lstat(host(shown))
+            st = inside = os.lstat(host(shown))
+            if stat.S_ISDIR(st.st_mode):
+                inside = os.stat(os.path.join(host(shown), "."))
         except OSError as exc:
             problems.append(f"{shown}: {exc.strerror}")
             break
         if not stat.S_ISDIR(st.st_mode):
             problems.append(f"{shown} is not a folder")
             break
-        if st.st_uid != root_uid():
-            problems.append(f"the folder {shown} does not belong to root")
-        if stat.S_IMODE(st.st_mode) & 0o022:
-            problems.append(f"the folder {shown} is writable by its group or others ({mode_text(st)})")
-    return problems
+        for look in (st, inside):
+            if look.st_uid != root_uid():
+                problems.append(f"the folder {shown} does not belong to root")
+            if stat.S_IMODE(look.st_mode) & 0o022:
+                problems.append(f"the folder {shown} is writable by its group or others ({mode_text(look)})")
+    return list(dict.fromkeys(problems))
 
 
 def leftover_temp_files(dir_fd, folder):
@@ -1428,7 +1435,8 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"the lock file {USER_IDENTITY_LOCK} can be opened by other accounts "
                       f"(mode {stat.S_IMODE(st.st_mode):04o}), and any of them could hold it and keep this rotation, "
-                      "the user identity helper, the ES upgrade, the AGS upgrade and the recovery reissue out; "
+                      "the user identity helper, the ES upgrade, the service upgrade, the ES config/TLS preparation, the "
+                      "ARS and EGS hardening and the recovery reissue out; "
                       f"nothing was changed. Once none of them runs (fuser -v {USER_IDENTITY_LOCK} lists each process "
                       "that has it open), remove it and run this again: the next run makes it 0600")
     try:
@@ -1437,7 +1445,11 @@ def take_user_identity_lock():
         os.close(fd)
         raise Refusal(f"another apply or rollback of this rotation, a run of the user identity helper "
                       f"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), "
-                      f"of the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh) or of the recovery reissue, or a shell "
+                      f"of the service upgrade (scripts/remote_alpha_upgrade_service.sh), of the host updates "
+                      f"(scripts/remote_alpha_host_updates.sh), of the ES config/TLS preparation "
+                      f"(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+                      f"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) "
+                      f"or of the recovery reissue, or a shell "
                       f"opened at step 6 of the user identity runbook (Network access), holds {USER_IDENTITY_LOCK}; "
                       f"nothing was changed. Run this again once it has finished (fuser -v {USER_IDENTITY_LOCK} lists "
                       "each process that has it open)") from None

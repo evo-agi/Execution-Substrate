@@ -28,6 +28,8 @@ client_require_readable_file_or_die "lifecycle" "CA_CERT" "${CA_CERT}"
 client_require_readable_file_or_die "lifecycle" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "lifecycle" "CALLER_KEY" "${CALLER_KEY}"
 client_validate_run_id_or_die "lifecycle" "${RUN_ID}"
+client_validate_integer_setting "lifecycle" "TIMEOUT_SECONDS" "${TIMEOUT_SECONDS}" 0 604800
+client_validate_integer_setting "lifecycle" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600
 
 status_path="$(mktemp)"
 logs_path="$(mktemp)"
@@ -35,7 +37,9 @@ status_stderr="$(mktemp)"
 logs_stderr="$(mktemp)"
 cancel_path=""
 cancel_stderr=""
-trap 'rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"' EXIT
+trap 'trap "" INT TERM HUP PIPE; rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"; client_cleanup_request_status_files' EXIT
+# A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
+trap '' PIPE
 
 status_url="${ES_URL}/v1/executions/${RUN_ID}/status"
 logs_url="${ES_URL}/v1/executions/${RUN_ID}/logs"
@@ -100,11 +104,13 @@ deadline=$((SECONDS + TIMEOUT_SECONDS))
 current_status=""
 terminal_state="false"
 exit_code_json="null"
+logs_deadline_at=""
 
 if [[ "${WAIT_FOR_TERMINAL}" == "1" ]]; then
   while true; do
     fetch_status
     if status_terminal; then
+      logs_deadline_at=$((SECONDS + POLL_INTERVAL_SECONDS + 10))
       break
     fi
     parsed_status="$(python3 -I - <<'PY' "${status_path}"
@@ -117,7 +123,7 @@ print(payload.get("status", ""))
 PY
 )"
     if ((SECONDS >= deadline)); then
-      client_report_local_failure "lifecycle" "$(client_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s"
+      client_report_local_failure "lifecycle" "$(client_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "execution_timeout")"
       print_status_json
       exit 1
     fi
@@ -134,23 +140,46 @@ exit_code_json="$(printf '%s\n' "${parsed_status}" | sed -n '3p')"
 
 print_status_json
 
-logs_http=""
-if client_run_request GET "${logs_url}" "" "${logs_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${logs_stderr}" logs_http; then
-  :
-else
-  curl_exit=$?
-  client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
-  exit "${curl_exit}"
-fi
+logs_failed="false"
+while true; do
+  logs_http=""
+  if client_run_request GET "${logs_url}" "" "${logs_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${logs_stderr}" logs_http; then
+    :
+  else
+    curl_exit=$?
+    client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
+    exit "${curl_exit}"
+  fi
 
-if [[ "${logs_http}" == "200" ]]; then
-  print_logs
-elif [[ "${logs_http}" == "409" && "${terminal_state}" != "true" ]]; then
-  echo "logs: not ready yet (current execution status is ${current_status}); retry later or set WAIT_FOR_TERMINAL=1" >&2
-else
+  if [[ "${logs_http}" == "200" ]]; then
+    print_logs
+    break
+  fi
+  if [[ "${logs_http}" == "409" ]]; then
+    logs_code="$(client_response_error_code "${logs_path}")"
+    if [[ "${logs_code}" == "logs_unavailable" ]]; then
+      if [[ "${terminal_state}" != "true" ]]; then
+        echo "logs: not ready yet (current execution status is ${current_status}); retry later or set WAIT_FOR_TERMINAL=1" >&2
+        break
+      fi
+      if [[ "${WAIT_FOR_TERMINAL}" == "1" && -n "${logs_deadline_at}" ]] && (( SECONDS <= logs_deadline_at )); then
+        sleep "${POLL_INTERVAL_SECONDS}"
+        continue
+      fi
+      echo "logs: the run has ended and its logs are gone" >&2
+      break
+    fi
+  fi
   client_report_http_failure "logs" "${logs_http}" "${logs_path}"
-  exit 22
-fi
+  # A run that failed gets its exit code explained below. And what a run prints
+  # must not keep it from being canceled: ES refuses a log that is too large
+  # while the run still goes on.
+  if [[ "${terminal_state}" == "true" && "${exit_code_json}" == "0" ]]; then
+    exit 22
+  fi
+  logs_failed="true"
+  break
+done
 
 if [[ "${terminal_state}" == "true" ]]; then
   if [[ "${exit_code_json}" == "null" ]]; then
@@ -158,7 +187,7 @@ if [[ "${terminal_state}" == "true" ]]; then
     exit 1
   fi
   if [[ "${exit_code_json}" != "0" ]]; then
-    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}"
+    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "exit_code_${exit_code_json}")"
     exit 1
   fi
   echo "lifecycle: execution completed successfully"
@@ -181,4 +210,8 @@ if [[ "${DO_CANCEL}" == "1" ]]; then
   fi
   client_print_request_line POST "${cancel_url}" "" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}"
   client_print_payload "${cancel_path}"
+fi
+
+if [[ "${logs_failed}" == "true" ]]; then
+  exit 22
 fi

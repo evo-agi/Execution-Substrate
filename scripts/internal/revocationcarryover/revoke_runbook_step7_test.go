@@ -116,6 +116,14 @@ func TestRevokeRunbookStep7StagesTheCommandInAFreshPrivateFolder(t *testing.T) {
 	)
 	testutil.ContainsNone(t, "step 7", testutil.Compact(section), "Do this once")
 
+	// Check 03 of PR #150 (O1): what keeps an artifact revoked once its
+	// revocation lapsed. Red-team D of PR #122 (RT122-2): what "in effect"
+	// rests on (TestInEffectIsSaidOfTheEGSThatESJSONNames).
+	testutil.ContainsAll(t, "step 7", testutil.Compact(section),
+		"the line then reads `lapse allowed:`. To keep the artifact revoked after such a lapse, revoke its new digest with step 2 as soon as its publisher publishes it again (the publish response gives the digest; ES admits the artifact until then), or stop the publisher first with step 8. Revoking the AGS signer stops it too, and every other artifact with it.",
+		"in effect. The command reads `/etc/execution-substrate/es.json` and asks the EGS that this file names. It does not check that the running ES read this file, or that this EGS is the one `egs.service` runs; only root can make them differ. So rely on `in effect` only when `systemctl cat es.service` shows ES started with `-config /etc/execution-substrate/es.json` and nobody has changed that file since ES started.",
+	)
+
 	// Check 05 of PR #99, O05-2: "What do I need?" names the same commit.
 	needs := testutil.Compact(testutil.Section(t, testutil.Read(t, revokeRunbookPath), "## What do I need?\n", "\n## "))
 	testutil.ContainsAll(t, "What do I need?", needs,
@@ -218,9 +226,7 @@ func executableIn(name string, dirs []string) string {
 
 func writeExecutable(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, path, []byte(content), 0o755)
 }
 
 // fakeCommand writes a stand-in for the carry-over command that prints the

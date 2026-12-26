@@ -95,7 +95,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"| WI-3a | The caller authentication contract refuses `workload` caller paths |",
 		"| WI-3 | Named identities:",
 		"| WI-4 | Egress lanes:",
-		"| WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name",
+		"| WI-5 | Durable replay and operational formats carry the lane name",
 	} {
 		assertContainsAll(t, "F1 delivery table", delivery, row)
 	}
@@ -134,7 +134,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"a lane other than `unrestricted`, or `unrestricted` with `reaches_workload_vault=false`, before WI-4;",
 		"and a rule that grants an identity without a lane that reaches the workload-zone Vault.",
 		"Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
-		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default` and `control-plane-normal-shell/v1`;",
+		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default`, `control-plane-normal-shell/v1` and `agent/v1`;",
 		"a lane without `reaches_workload_vault`; and two lanes with the same name.",
 	)
 
@@ -290,8 +290,8 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"A prefix whose first segment is `user`, in any letter case, gets no grant: a person's caller gets a network only where the owner writes a rule that names it.",
 		"ES reads `es.json` with exact keys: it refuses a key repeated in one object and a key that matches a field only in another letter case, anywhere in the file. `scripts/10_health_check.sh` refuses a repeated key anywhere too, and a key in another letter case along the path it reads (`admission_policy`, `workload_grants`, `rules`, `egress_lane`). So for every file ES starts with, it reports the lanes ES reads; for a file ES refuses only for a key elsewhere, it still prints its line.",
 		"No setting turns grants off: a configuration without grants admits only runs that request no network.",
-		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `control-plane-normal-shell/v1`.",
-		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on both runtime profiles, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
+		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default`, `control-plane-normal-shell/v1` or `agent/v1`.",
+		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on `static-script/default` and `control-plane-normal-shell/v1`, and none to runs on `agent/v1`, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`: `scripts/10_health_check.sh` prints that line in its \"workload grants\" section.",
 		"Workstream F slice F1 is that replacement (`.docs/system_overview/runtime_identity_handoff.md`, section 11)",
 	)
@@ -339,9 +339,15 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "The identity part is decided and not yet implemented; it lands with WI-3 (`.docs/system_overview/runtime_identity_handoff.md`, section 11.10).",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity.",
+	{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity, except a run on the agent runtime profile, `agent/v1`, which receives none (section 6, agent runtime profile).",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity.",
+	{".docs/execution_lifecycle/contracts.md", "Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity, except a run on `agent/v1`, which receives none.",
+		[]string{"identity grants (WI-3)"}},
+	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
+		[]string{"identity grants (WI-3)"}},
+	{".docs/system_overview/configuration.md", "- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
+		[]string{"identity grants (WI-3)"}},
+	{"PLANS.md", "Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		[]string{"identity grants (WI-3)"}},
@@ -361,6 +367,10 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/remote_supported_host_alpha.md", "It lands with WI-3, with a box run and scripted rollback.",
 		[]string{"identity grants (WI-3)"}},
+	{namedWorkloadIdentitiesDoc, "Nothing on this page is implemented.",
+		[]string{"identity grants (WI-3)"}},
+	{standingWorkstreamsPath, "Until the others land, ES refuses a configuration that names an identity.",
+		[]string{"identity grants (WI-3)"}},
 }
 
 type f1StatusSentence struct {
@@ -379,7 +389,8 @@ var (
 // WI-2, WI-3a or WI-3, "until then" or "until it lands") in a Markdown
 // paragraph, list item or table row that mentions F1. A sentence is read
 // within its block. Other phrasings, and status text about WI-4 and WI-5,
-// are outside its scope.
+// are outside its scope; f1StatusSentences lists the status sentences of the
+// design of named workload identities by hand.
 func scanF1StatusSentences(t *testing.T) []f1StatusSentence {
 	t.Helper()
 	files := []string{"PLANS.md"}
@@ -474,6 +485,9 @@ func TestF1StatusSentencesAreAllClassified(t *testing.T) {
 // sentence is still in its document and a marker of a part it speaks for is
 // already in ES Go code: the pull request that lands a part moves that
 // part's status sentences to the current rule in the same change.
+// It also fails when a listed sentence is no longer in its document although
+// none of its parts has landed: otherwise a reworded sentence that the scan
+// does not find would drop out of the check unseen.
 func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	landed := map[string]string{}
 	for _, root := range []string{"es", "internal", "cmd"} {
@@ -500,6 +514,13 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 	}
 	for _, known := range f1StatusSentences {
 		if !strings.Contains(compactText(mustRead(t, known.file)), known.sentence) {
+			partLanded := false
+			for _, part := range known.parts {
+				partLanded = partLanded || landed[part] != ""
+			}
+			if !partLanded {
+				t.Errorf("%s no longer says %q, and none of its parts has landed: list the sentence as it reads now", known.file, known.sentence)
+			}
 			continue
 		}
 		for _, part := range known.parts {

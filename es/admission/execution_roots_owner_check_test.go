@@ -30,7 +30,7 @@ func TestStagingRefusesModesTheStartupProbeDoesNotProve(t *testing.T) {
 	if err := custody.writeFile("payload/file", []byte("x"), 0o700); err == nil || !strings.Contains(err.Error(), "staging file mode 0700 is not proved by the startup probe") {
 		t.Fatalf("staging accepted a file mode the startup probe does not prove: %v", err)
 	}
-	if err := custody.writeFileWithParentMode("mounts/file", []byte("x"), governedMountFileMode, 0o700); err == nil || !strings.Contains(err.Error(), "staging directory mode 0700 is not proved by the startup probe") {
+	if err := writeMountFileForTest(custody, "", "mounts/file", []byte("x"), governedMountFileMode, 0o700); err == nil || !strings.Contains(err.Error(), "staging directory mode 0700 is not proved by the startup probe") {
 		t.Fatalf("staging accepted a parent directory mode the startup probe does not prove: %v", err)
 	}
 	if entries, err := os.ReadDir(layout.stageRootDir); err != nil || len(entries) != 0 {

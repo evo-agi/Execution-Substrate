@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -817,6 +818,78 @@ func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *t
 	}
 }
 
+// The agent profile's image is checked like the Control Plane profile's, and
+// each message names the image it is about by its own setting.
+func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const shellImage = "execution-substrate/control-plane-normal-shell:supported-local"
+
+	check := func(t *testing.T, function string, agent map[string]any, presentImage string) (string, error) {
+		t.Helper()
+		rootDir := t.TempDir()
+		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
+			"execution": map[string]any{"runtime_profiles": map[string]any{
+				"control_plane_normal_shell": map[string]any{"enabled": true, "image": shellImage},
+				"agent":                      agent,
+			}},
+		})
+		fakeBinDir := filepath.Join(rootDir, "bin")
+		if err := os.Mkdir(fakeBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"docker": "#!/bin/sh\n[ \"$1 $2\" = \"image inspect\" ] || exit 64\n[ \"$3\" = \"" + presentImage + "\" ] || [ \"$3\" = \"" + shellImage + "\" ]\n",
+			"curl":   "#!/bin/sh\nprintf '%s\\n' '{\"config\":{\"Plugins\":[{\"Name\":\"docker\",\"Config\":{\"gc\":{\"image\":true}}}]}}'\n",
+		} {
+			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; "$CHECK" "$ES_CONFIG"`)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"CHECK="+function,
+			"ES_CONFIG="+esConfigPath,
+			"NOMAD_ADDR=https://127.0.0.1:4646",
+			"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+			"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+		)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
+	}
+
+	enabled := map[string]any{"enabled": true, "image": agentImage}
+	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage)
+	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") || !strings.Contains(output, "runtime profile image: "+shellImage+" present") {
+		t.Fatalf("both images present: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", enabled, "none")
+	if err == nil || !strings.Contains(output, "missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
+		t.Fatalf("agent image missing: %v %s", err, output)
+	}
+	if strings.Contains(output, "execution.runtime_profiles.control_plane_normal_shell.image") {
+		t.Fatalf("the message names the other profile's setting: %s", output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage)
+	if err == nil || !strings.Contains(output, "missing execution.runtime_profiles.agent.image") {
+		t.Fatalf("agent profile without an image: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": false, "image": agentImage}, "none")
+	if err != nil || strings.Contains(output, agentImage) {
+		t.Fatalf("agent profile switched off: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage)
+	if err == nil || !strings.Contains(output, agentImage) || !strings.Contains(output, shellImage) || strings.Contains(output, "agent "+agentImage) {
+		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
+	}
+}
+
 func TestWorkloadZoneVaultBlobReadinessReportsCABundleState(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	rootDir := t.TempDir()
@@ -830,7 +903,7 @@ func TestWorkloadZoneVaultBlobReadinessReportsCABundleState(t *testing.T) {
 			"jwt_audience":  "vault",
 			"ca_bundle_pem": string(caPEM),
 		},
-	})))
+	})), "200")
 	if err != nil {
 		t.Fatalf("expected workload-zone Vault blob readiness to pass: %v output=%s", err, output)
 	}
@@ -843,7 +916,7 @@ func TestWorkloadZoneVaultBlobReadinessRejectsInvalidCABundle(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	rootDir := t.TempDir()
 
-	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"vault","ca_bundle_pem":"not pem"}}`)
+	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, `{"vault_config":{"address":"https://vault.internal:8200","auth_mount":"jwt","auth_role":"service_execution","jwt_audience":"vault","ca_bundle_pem":"not pem"}}`, "200")
 	if err == nil {
 		t.Fatalf("expected invalid workload-zone Vault CA bundle to fail, got output=%s", output)
 	}
@@ -852,7 +925,57 @@ func TestWorkloadZoneVaultBlobReadinessRejectsInvalidCABundle(t *testing.T) {
 	}
 }
 
-func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string, rootDir string, blob string) (string, error) {
+func TestWorkloadZoneVaultBlobReadinessRejectsNonUTF8Answer(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"au" + string([]byte{0xff}) + "d\"}}"
+
+	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, blob, "200")
+	if err == nil {
+		t.Fatalf("expected a non-UTF-8 blob answer to fail, got output=%s", output)
+	}
+	if !strings.Contains(output, "not valid UTF-8") {
+		t.Fatalf("expected a not valid UTF-8 refusal, got output=%s", output)
+	}
+	if strings.Contains(output, "Traceback") || strings.Contains(output, "ready=true") {
+		t.Fatalf("non-UTF-8 answer produced a traceback or ready result, got output=%s", output)
+	}
+}
+
+func TestWorkloadZoneVaultBlobReadinessAcceptsAccentedUTF8(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"a\u00fad\"}}"
+
+	output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, rootDir, blob, "200")
+	if err != nil {
+		t.Fatalf("expected a valid UTF-8 blob answer to pass: %v output=%s", err, output)
+	}
+	if !strings.Contains(output, "ready=true") {
+		t.Fatalf("expected ready=true for a valid UTF-8 blob answer, got output=%s", output)
+	}
+}
+
+func TestWorkloadZoneVaultBlobReadinessRequiresStatus200(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"a\u00fad\"}}"
+	for _, status := range []string{"201", "302", "503"} {
+		t.Run(status, func(t *testing.T) {
+			output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, t.TempDir(), blob, status)
+			if err == nil {
+				t.Fatalf("expected status %s to be refused, got output=%s", status, output)
+			}
+			if !strings.Contains(output, "HTTP "+status) {
+				t.Fatalf("expected the refusal to name HTTP %s, got output=%s", status, output)
+			}
+			if strings.Contains(output, "ready=true") {
+				t.Fatalf("status %s reported ready=true: %s", status, output)
+			}
+		})
+	}
+}
+
+func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string, rootDir string, blob string, status string) (string, error) {
 	t.Helper()
 
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-runtime-config.json", map[string]any{
@@ -866,7 +989,33 @@ func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string
 	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
 		t.Fatalf("mkdir fake bin dir: %v", err)
 	}
-	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte("#!/bin/sh\nprintf '%s' \"$FAKE_ARS_BLOB\"\n"))
+	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte(`#!/bin/bash
+wformat=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$arg" = "--write-out" ]; then
+    prev="--write-out"
+  fi
+done
+printf '%s' "$FAKE_ARS_BLOB"
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/${FAKE_ARS_STATUS:-200}}"
+fi
+case "${FAKE_ARS_STATUS:-200}" in
+  [0-9]*)
+    if [ "${FAKE_ARS_STATUS:-200}" -ge 400 ]; then
+      echo "curl: (22) The requested URL returned error: ${FAKE_ARS_STATUS}" >&2
+      exit 22
+    fi
+    ;;
+esac
+`))
 	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
 		t.Fatalf("chmod fake curl: %v", err)
 	}
@@ -886,15 +1035,32 @@ func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string
 		"ARS_READ_CERT="+filepath.Join(rootDir, "client.pem"),
 		"ARS_READ_KEY="+filepath.Join(rootDir, "client.key"),
 		"FAKE_ARS_BLOB="+blob,
+		"FAKE_ARS_STATUS="+status,
 	)
 	output, err := cmd.CombinedOutput()
 	return string(output), err
+}
+
+type fakeNomadHealthCheckOptions struct {
+	devMode        bool
+	nodeNetworks   []map[string]any
+	nodesBody      string
+	detailRequests *atomic.Int64
 }
 
 // runFullHealthCheckAgainstFakeNomad runs scripts/10_health_check.sh in the
 // full profile against real control-plane services and a fake pre-managed,
 // ACL-enforcing Nomad whose one ready node has the given networks.
 func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks []map[string]any) (string, error) {
+	t.Helper()
+	return runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+		devMode:      devMode,
+		nodeNetworks: nodeNetworks,
+		nodesBody:    `[{"ID":"node-1","Name":"fake-node","Status":"ready"}]`,
+	})
+}
+
+func runFullHealthCheckAgainstFakeNomadOptions(t *testing.T, options fakeNomadHealthCheckOptions) (string, error) {
 	t.Helper()
 	stack := startSubmitStackWithoutNomad(t)
 
@@ -929,6 +1095,9 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 
 	nomadServer, nomadTLS := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/node/") && options.detailRequests != nil {
+			options.detailRequests.Add(1)
+		}
 		switch r.URL.Path {
 		case "/v1/status/leader":
 			_ = json.NewEncoder(w).Encode("127.0.0.1:4647")
@@ -941,7 +1110,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 		case "/v1/agent/self":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"config": map[string]any{
-					"DevMode":    devMode,
+					"DevMode":    options.devMode,
 					"Datacenter": "dc1",
 					"Server":     map[string]any{"Enabled": true},
 					"Client":     map[string]any{"Enabled": true, "Options": map[string]any{"driver.allowlist": "docker"}},
@@ -951,9 +1120,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 				"stats": supportedNomadAgentStats(),
 			})
 		case "/v1/nodes":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"ID": "node-1", "Name": "fake-node", "Status": "ready"},
-			})
+			_, _ = io.WriteString(w, options.nodesBody)
 		case "/v1/node/node-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Attributes": map[string]any{
@@ -965,7 +1132,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 						"HealthDescription": "Healthy",
 					},
 				},
-				"NodeResources": map[string]any{"Networks": nodeNetworks},
+				"NodeResources": map[string]any{"Networks": options.nodeNetworks},
 			})
 		default:
 			http.NotFound(w, r)
@@ -1091,6 +1258,102 @@ func TestHealthCheckScriptRejectsNomadNodeWithoutHostNetwork(t *testing.T) {
 	}
 	if strings.Contains(text, "supported-environment: supported") || strings.Contains(text, "agent is running in -dev mode") {
 		t.Fatalf("unexpected readiness output for a node without a host network: %s", text)
+	}
+}
+
+// ES supports one Nomad client node: its jobs mount folders of the host ES
+// prepared and name no node, so a second ready node could receive a run where
+// those folders do not exist. Readiness refuses more than one ready node
+// before it inspects node detail.
+func TestHealthCheckScriptRefusesMoreThanOneReadyNomadNode(t *testing.T) {
+	var detailRequests atomic.Int64
+	text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+		nodeNetworks: fakeNomadLoopbackHostNetworks,
+		nodesBody: `[{"ID":"node-1","Name":"fake-node","Status":"ready"},` +
+			`{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+		detailRequests: &detailRequests,
+	})
+	if err == nil {
+		t.Fatalf("expected full health check to reject two ready Nomad nodes, got output=%s", text)
+	}
+	if want := "nomad: 2 ready client nodes (fake-node, second-node); ES supports exactly one: stop the others"; !strings.Contains(text, want) {
+		t.Fatalf("expected %q in the health check output, got %s", want, text)
+	}
+	if got := detailRequests.Load(); got != 0 {
+		t.Fatalf("readiness made %d node detail requests before refusing two ready nodes, want 0", got)
+	}
+	if strings.Contains(text, "supported-environment: supported") {
+		t.Fatalf("unexpected readiness success for two ready nodes: %s", text)
+	}
+}
+
+// One ready node beside a node that is not ready is accepted, and readiness
+// inspects only the ready node's detail.
+func TestHealthCheckScriptAcceptsOneReadyNomadNodeBesideOneDown(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		otherNode string
+	}{
+		{"down node", `{"ID":"node-2","Name":"second-node","Status":"down"}`},
+		{"node with a non-string status", `{"ID":"node-2","Name":"second-node","Status":1}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var detailRequests atomic.Int64
+			text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+				nodeNetworks:   fakeNomadLoopbackHostNetworks,
+				nodesBody:      `[{"ID":"node-1","Name":"fake-node","Status":"ready"},` + test.otherNode + `]`,
+				detailRequests: &detailRequests,
+			})
+			if err != nil {
+				t.Fatalf("full health check with one ready node beside a %s failed: %v output=%s", test.name, err, text)
+			}
+			if want := "nomad: leader=127.0.0.1:4647 mode=non-dev ready_nodes=1 schedulable_nodes=1 fake-node:cpu.totalcompute=4000"; !strings.Contains(text, want) {
+				t.Fatalf("expected %q in the health check output, got %s", want, text)
+			}
+			if got := detailRequests.Load(); got != 1 {
+				t.Fatalf("readiness made %d node detail requests, want 1 for the ready node", got)
+			}
+			if !strings.Contains(text, "supported-environment: supported") {
+				t.Fatalf("expected supported environment output for one ready node, got %s", text)
+			}
+		})
+	}
+}
+
+// A node list that is empty, cannot be parsed or has the wrong type is
+// refused, and only nodes whose status is ready count (and name other ready
+// nodes by their ID when their name is missing or not a string).
+func TestHealthCheckScriptRefusesMalformedNomadNodeList(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		nodesBody string
+		want      string
+	}{
+		{"empty answer", "", "nomad: the node list could not be read"},
+		{"unparseable answer", "{not json", "nomad: the node list could not be read"},
+		{"node list is not a JSON list", "{}", "nomad: the node list is not a JSON list of objects"},
+		{"node list is null", "null", "nomad: the node list is not a JSON list of objects"},
+		{"node entry is not an object", `["ready"]`, "nomad: the node list is not a JSON list of objects"},
+		{"empty node list", `[]`, "nomad: no ready client nodes"},
+		{"ready nodes with missing or non-string names fall back to IDs",
+			`[{"ID":"node-1","Name":7,"Status":"ready"},{"ID":"node-2","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (node-1, node-2); ES supports exactly one: stop the others"},
+		{"ready node with no usable name or ID is unknown",
+			`[{"Status":"ready"},{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (unknown, second-node); ES supports exactly one: stop the others"},
+		{"ready node with a non-string ID is refused as missing an ID",
+			`[{"ID":7,"Name":"fake-node","Status":"ready"}]`,
+			"nomad: fake-node=missing-id"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+				nodeNetworks: fakeNomadLoopbackHostNetworks,
+				nodesBody:    test.nodesBody,
+			})
+			if err == nil || !strings.Contains(text, test.want) {
+				t.Fatalf("health check with %s: %v output=%s", test.name, err, text)
+			}
+		})
 	}
 }
 
@@ -2751,10 +3014,10 @@ func linuxSetupFakeSudo(args []string, stdin io.Reader, stdout io.Writer, stderr
 	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "update"}) {
 		return linuxSetupFakeRecord("sudo apt-get update", stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "docker.io"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "needrestart", "unattended-upgrades", "docker.io"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "nomad", "vault"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "vault"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
 	if linuxSetupFakeArgsEqual(args, []string{"rm", "-rf", "/usr/local/go"}) {
@@ -4008,22 +4271,6 @@ func requireBringupCapabilities(t *testing.T) {
 	if err != nil || !strings.Contains(string(output), "bringup-host-loopback-ok") {
 		t.Skipf("slice 0 bringup requires Docker host networking that preserves host loopback; err=%v output=%s", err, string(output))
 	}
-}
-
-func executionLoopRunIDFromOutput(t *testing.T, output string) string {
-	t.Helper()
-
-	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(line, "execution: success run_id=") {
-			pieces := strings.Split(line, "run_id=")
-			if len(pieces) < 2 {
-				continue
-			}
-			return strings.Fields(pieces[1])[0]
-		}
-	}
-	t.Fatalf("expected execute-loop run_id in output, got %s", output)
-	return ""
 }
 
 func readExecutionLoopResultFromWorkdirBase(t *testing.T, workdirBase string) executionLoopResult {

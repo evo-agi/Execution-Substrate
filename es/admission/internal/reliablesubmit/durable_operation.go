@@ -263,12 +263,6 @@ func operationPartUint16(tag uint16, value uint16) durableOperationInputPart {
 	return operationPartBytes(tag, encoded[:])
 }
 
-func operationPartInt64(tag uint16, value int64) durableOperationInputPart {
-	var encoded [8]byte
-	binary.BigEndian.PutUint64(encoded[:], uint64(value))
-	return operationPartBytes(tag, encoded[:])
-}
-
 func operationPartString(tag uint16, value string) durableOperationInputPart {
 	return operationPartBytes(tag, []byte(value))
 }

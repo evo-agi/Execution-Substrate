@@ -46,7 +46,8 @@ Workstream A decision explicitly classifies it that way.
 - `AGS` produces aggregate artifact evidence using `internal/contracts/evidence` for the publish path.
 - `ES` treats the `internal/contracts/evidence` artifact record as the canonical admission input.
 - `ARS` stores and serves the evidence record as the first-class artifact representation, and ARS does not interpret signing semantics.
-- `EGS` does not use either package; it has its own runtime-trust signing surface.
+- `EGS` does not use that package; it has its own runtime-trust signing surface.
+- AGS and EGS sign, and ES and everyone else who checks their signatures rebuilds, the statement of `internal/contracts/signedstatement`.
 
 ### Public surface
 
@@ -80,19 +81,40 @@ Workstream A decision explicitly classifies it that way.
 
 `Current invariant`
 
-- AGS signs canonical aggregate evidence bytes and ES reconstructs those bytes before verifying the evidence `seal`.
+- AGS signs a statement about the canonical aggregate evidence bytes ("Signed statements" below), and ES reconstructs those bytes and the statement before verifying the evidence `seal`.
 - When ES uses `internal/contracts/evidence`, it verifies:
   - `claims.schema_version == "v2"`; a `v1` record is refused with HTTP 403 and code `artifact_evidence_invalid`, saying that the publisher must publish the artifact again
   - `claims.package.identity.publisher_principal` equals `claims.package.publication.invoker.principal`, and `artifact_digest` equals the digest re-derived from the identity facts
   - expected `algorithm`
   - expected `key_id`
   - recomputed `content_digest`
-  - signature over canonical aggregate bytes
+  - signature over the statement about the canonical aggregate bytes
 - The aggregate evidence canonicalization is typed and normalizes current set-like collections such as:
   - publication `policy_decisions`
   - runtime allowlists and capability lists
 - `artifact_digest` and `payload_digest` remain separate facts. ES cross-checks payload discoverability against evidence claims; it does not assume package identity and payload identity are the same thing.
 - EGS runtime-trust signing is a separate contract and must not be conflated with either artifact kernel.
+
+### Signed statements
+
+`Current invariant`
+
+- AGS and EGS don't sign a document itself. They sign a short statement that says what kind of document it is about and holds the SHA-256 of the document's canonical bytes. The message is less than 256 bytes long however long the document is, so the key can lie in a store that signs only short messages (`.docs/system_overview/secret_store.md`, section 3).
+- The statement is compact JSON with its keys in this order (`internal/contracts/signedstatement`, `Bytes`):
+
+  `{"schema":{"name":"execution-substrate.signed-statement","version":"v1"},"document":{"kind":"<kind>","digest":"sha256:<64 lowercase hex digits>"}}`
+
+- The kinds are:
+
+  | Kind | Document | Signed by |
+  | --- | --- | --- |
+  | `artifact-evidence` | the canonical aggregate evidence bytes (this section) | AGS |
+  | `trust-model` | the canonical bytes of a v2 trust model, with its nonce (section 8) | EGS |
+  | `runtime-trust` | the canonical bytes of the v1 trust model's `runtime_trust` (section 8) | EGS |
+
+- The statement is not sent and not stored. Whoever checks a signature builds the document's canonical bytes from what they received, then the statement, and checks the signature over it. A signature over one kind never passes for another.
+- The signature is Ed25519 over the statement's bytes, in standard base64.
+- Before, AGS signed the canonical evidence bytes themselves. ES refuses such a record like any other whose signature does not verify. ARS keeps the first record of an `artifact_digest`, so the same artifact can be published again only into a new index: rotate the AGS signing key (section 3B) when AGS, EGS and ES are updated to this rule, and publish the artifacts again. The three are updated together, because an ES of either side of the change verifies nothing that a signer of the other side signed. `scripts/internal/revocationcarryover` still reads the older records, so that no revocation of one gets lost.
 
 ### Ownership boundary
 
@@ -273,8 +295,10 @@ route, stays with each service and is described in that service's section.
 ### Ownership boundary
 
 - `internal/callerauth` owns caller authentication only, including the
-  namespace issuer rule. It does not own any allowlist, route, policy
-  decision, or service grammar, nor which bindings a service configures.
+  namespace issuer rule, and, because it alone reads ES's accepted
+  connections, tells ES when a caller sends more before its request is
+  answered. It does not own any allowlist, route, policy decision, or service
+  grammar, nor which bindings a service configures.
 - `internal/callerallowlist` owns only the shape of a valid path prefix and
   the prefix match that ARS, AGS, and ES share. It owns no allowlist content
   and no route: which prefixes each of those services configures, and which
@@ -398,9 +422,22 @@ whose private half is public, or that needs none, proves nothing.
 `Reopened redesign seam`
 
 - Private signer keys are held inline in the AGS and EGS configuration
-  files, protected by the file's owner and mode. A separate key file or
-  key-custody service with its own checks, and key rotation as a service
-  operation rather than a configuration change, are not designed.
+  files, protected by the file's owner and mode. The secret store contract
+  (section 3C) replaces that: the keys move into a store that signs. AGS and
+  EGS do not use it yet. Key rotation as a service operation rather than a
+  configuration change is not designed.
+
+## 3C. Secret Store Contract
+
+`Bounded slice rule`
+
+The services reach the secrets that they do not keep themselves through one
+interface, `internal/secretstore`: read a secret by its name, and have a
+message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. No service uses the interface
+yet. The contract is on its own page,
+[secret store](secret_store.md): what belongs in the store, the interface, the
+`secret_store` configuration group, how a service behaves when the store fails,
+and what Vault has to provide.
 
 ## 4. Workload-Zone Vault Runtime-Config Contract
 
@@ -524,6 +561,7 @@ Current response shape:
   - `spiffe://execution.internal/service/control-plane`
 - AGS computes `payload_digest` from payload bytes.
 - AGS derives `artifact_digest` separately from deterministic package identity inputs: `payload_digest`, `artifact_type`, `intent_digest`, and the publisher, which AGS takes from the verified caller identity of the publish request and never from the request body (claims schema `v2`, section 3). Artifact identity is no longer equal to payload identity by shortcut, and it is no longer derived from admission/runtime claim material.
+- AGS refuses a publish request whose `artifact.intent_digest`, `publication.build_log_digest` or `admission.derivation.derivation_spec_digest` is not a labeled SHA-256 digest (`sha256:` and 64 lower-case hex digits, with no white space before or after), with `400 invalid_request` and a message naming the field, before it uploads any blob or contacts ARS.
 - AGS now also assembles and signs one aggregate `internal/contracts/evidence` record whose `claims` section is deliberately split between:
   - `claims.package` for publication/discoverability-facing meaning
   - `claims.admission.authorization` for derivation request-binding meaning only
@@ -629,11 +667,12 @@ Current registration record is discovery-centered:
 - `PUT /v1/blobs/{digest}` recomputes the digest from received bytes.
 - ARS accepts a request body of at most 33,554,432 bytes (32 MiB, `ars/contract.MaxBlobBytes`), a blob upload or a registration request, and refuses a longer one with `413` before it stores or registers anything (`error` `blob too large` for an upload, `registration request too large` for a registration), having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Go's HTTP server may then read and discard more of a refused body that declares no length, up to the bound section 5 gives for AGS. 32 MiB is the largest primary payload ES runs (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract"), so ARS stores no blob that ES could not run as a payload. AGS, ARS and ES each hold a whole blob in memory, so a larger limit needs them to stream blobs first. ARS serves a blob it stored before this limit whatever its size.
 - Upload is idempotent for identical content.
-- ARS answers an upload with success (`201` or `200`) only once the blob's bytes, and every directory entry from its shard directory up to `storage.root_dir`, are synced to stable storage (`fsync`, which Go runs as `F_FULLFSYNC` on macOS), whether this upload or an earlier one stored the blob. When the blob is already stored, ARS writes it again from the uploaded bytes as a new file renamed into place, rather than syncing the stored file: after a failed sync Linux may drop what it could not write and report the error only once, so a later sync of the same file can succeed although its bytes never reached the disk. It answers a registration with success only once the new index is synced, renamed over the old one, and the index directory is synced, and at startup it writes the index it read again the same way before it serves. A crash or power loss after a success answer therefore takes away neither the blob nor the registration. A failed sync is a `500`. After it ARS answers every upload and registration with `500`, even one it already holds, and its health reports storage and index unhealthy (readiness `stopped`), until it is started again after a reboot of the host: a restart alone leaves the kernel's copy of what the failed sync did not write in place, and a sync of a directory that no later write renames into, such as one above a blob's shard directory, could then succeed without writing it. ARS logs `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS` once, and records the failure with the host's boot ID (`/proc/sys/kernel/random/boot_id`) first in its runtime record, the file `ars-sync-state` in `storage.runtime_dir`, and then in a file `.ars-sync-failed` in `storage.root_dir` and in the index directory. `storage.runtime_dir` is a directory for this ARS alone, meant to be on a file system that only a reboot clears, such as one under `/run` on Linux, so that the record does not depend on the storage whose sync failed. ARS fills the runtime record with 4096 spaces when it starts and keeps it open, and after a failed sync overwrites it in place with the failure, so that recording it needs no new directory entry and no permission on the directory, and on a memory file system such as tmpfs no new block; ARS does not start when it cannot open, read or write that record. The runtime record must be a regular file, and ARS opens it without following a symbolic link: ARS does not start when it is a link, wherever it points, or anything but a regular file, because a record written through a link to `/dev/null`, or into a device, would hold nothing for a later start while ARS took the failure as recorded. Only ARS's identity may be able to write the runtime directory and the runtime record: ARS does not start when group or others can write either of them, because another account could then clear a failure ARS recorded there, and an ARS restarted in the same boot would write again. ARS checks only their mode bits. On Linux an access ACL that grants write shows in them, through the ACL's mask; whether a macOS ACL on a directory that Docker Desktop shares does is not tested. ARS checks neither who owns the directory or the record nor the directories above the runtime directory, although an account that owns either could change its mode while ARS starts. The bring-up storage check, which runs on the host and sees the real owner, refuses a runtime directory that is a symbolic link or that an account other than ARS's identity or root owns, and a runtime record that an account other than ARS's identity owns. ARS's own owner check waits for a run on Docker Desktop that shows which owner ARS sees for these files in its container. An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except a registration it answered with `500`; one started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record and writes again, with no step from the operator. A failed sync can leave on the disk a registration ARS answered with `500`: once ARS renamed a new index into place, the sync of the index directory, or another write's sync before that one succeeded, can still fail. Each record therefore also names the artifact digest of a registration whose index write was under way when the sync failed (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it answered with a failure when a sync failed; publish it again once the host rebooted`. After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed sync did not write is unknown. The publisher, whom AGS answered `503`, publishes again; ARS answers that as registered when the registration that reached the disk has the same digests, and as a conflict (`409`) when it has others. Where ARS cannot read a boot ID in the kernel's form (a host without that file, such as macOS for an ARS that runs there directly), or a record names none, ARS cannot see a reboot: its log line then ends `reboot the host, then remove <files> and restart ARS`, and its writes stay stopped until the operator has removed the files it names. For each record ARS could not write, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`, and it keeps its writes stopped while it runs. When it could write none of them, nothing carries the stop over a restart: an ARS restarted in the same boot then writes again, and serves the index it finds, and only a reboot before that restart prevents it. That takes the runtime record being lost, its directory removed while ARS runs, at the same time as both storage directories refusing their marker. ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both. A directory ARS cannot open to sync it after a write, for example because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.
+- ARS answers an upload with success (`201` or `200`) only once the blob's bytes, and every directory entry from its shard directory up to `storage.root_dir`, are synced to stable storage (`fsync`, which Go runs as `F_FULLFSYNC` on macOS), whether this upload or an earlier one stored the blob. When the blob is already stored, ARS writes it again from the uploaded bytes as a new file renamed into place, rather than syncing the stored file: after a failed sync Linux may drop what it could not write and report the error only once, so a later sync of the same file can succeed although its bytes never reached the disk. It answers a registration with success only once the new index is synced, renamed over the old one, and the index directory is synced, and at startup it writes the index it read again the same way before it serves. A crash or power loss after a success answer therefore takes away neither the blob nor the registration. A failed sync is a `500`. After it ARS answers every upload and registration with `500`, even one it already holds, and its health reports storage and index unhealthy (readiness `stopped`), until it is started again after a reboot of the host: a restart alone leaves the kernel's copy of what the failed sync did not write in place, and a sync of a directory that no later write renames into, such as one above a blob's shard directory, could then succeed without writing it. ARS logs `ARS stopped writing after a sync of its storage failed (<error>); reboot the host, then restart ARS` once, and records the failure with the host's boot ID (`/proc/sys/kernel/random/boot_id`) first in its runtime record, the file `ars-sync-state` in `storage.runtime_dir`, and then in a file `.ars-sync-failed` in `storage.root_dir` and in the index directory. `storage.runtime_dir` is a directory for this ARS alone, meant to be on a file system that only a reboot clears, such as one under `/run` on Linux, so that the record does not depend on the storage whose sync failed. ARS fills the runtime record with 4096 spaces when it starts and keeps it open, and overwrites it in place with a failed sync, and with the mark of each sync (below), so that writing it needs no new directory entry and no permission on the directory, and on a memory file system such as tmpfs no new block; ARS does not start when it cannot open, lock, read or write that record. An ARS whose writes are stopped does not fill the record, so 0 bytes beside such an ARS is normal. ARS holds an exclusive lock (`flock`) on the runtime record from before it reads it until it ends, because a second ARS would overwrite its marks: an ARS does not start on a runtime record that another ARS process holds. The bring-up storage check takes the same lock before it touches the storage and keeps it until it ends, so it refuses beside a running ARS, and no ARS starts beside it. The runtime record must be a regular file, and ARS opens it without following a symbolic link: ARS does not start when it is a link, wherever it points, or anything but a regular file, because a record written through a link to `/dev/null`, or into a device, would hold nothing for a later start while ARS took the failure as recorded. Only ARS's identity may be able to write the runtime directory and the runtime record: ARS does not start when group or others can write either of them, because another account could then clear a failure ARS recorded there, and an ARS restarted in the same boot would write again. On Linux an access ACL that grants write shows in their mode bits, through the ACL's mask; whether a macOS ACL on a directory that Docker Desktop shares does is not tested. Both must also belong to root or to ARS's user, because an account that owns either could change its mode while ARS starts, and the directories above the runtime directory are held to the rule in `configuration.md`, "Paths a service trusts". The bring-up storage check, which runs on the host and sees the real owner, refuses a runtime directory that is a symbolic link or that an account other than ARS's identity or root owns, and a runtime record that an account other than ARS's identity owns. That record may hold a failed or interrupted sync, so it must not be removed: the check gives the `chown` that hands it over to ARS's identity. Which owner ARS sees for these files in its container on Docker Desktop is not tested. ARS can record a failure only once the sync has returned, and it can be killed before that, or while the sync hangs, although the kernel may have reported the failure to that process alone. ARS therefore marks each sync as under way in the runtime record before it starts it, with the boot ID and the file or directory it syncs (`sync_under_way`), and clears the mark once the sync succeeded, before it answers; a failure overwrites the mark of its sync. A sync that ARS cannot mark does not start, and one whose mark it cannot clear is not reported as done: each counts as a failed sync. An ARS that finds a mark of the current boot starts with its writes stopped, as after a failed sync, because the marked sync may have failed: it logs `ARS stopped writing: an earlier ARS process in this boot ended while a sync of its storage was under way (<path>), so ARS cannot tell whether that sync failed; reboot the host, then restart ARS`, and its health reports readiness `interrupted` instead of `stopped`. When a record of a failed sync is there too, ARS reports the failed sync. On SIGTERM, SIGINT or SIGHUP ARS takes no new request and lets those it has go on for `http.shutdown_timeout_seconds`; it then starts no other sync, not even one that already waits, and ends once the sync under way has ended. An orderly stop therefore leaves no mark of a sync and no run mark, and a write whose sync no longer started gets no answer. An ARS started with SIGHUP ignored, as `nohup` does, keeps ignoring it. `nohup` does not protect an ARS that `scripts/02_start_ars.sh` starts: the Docker client passes the SIGHUP on, and ARS ends in order. An ARS that logs to a pipe nobody reads any more loses those log lines and goes on. Whatever stops ARS must wait longer than that timeout and one sync before it kills ARS; `docker stop` waits 10 s. An ARS killed while no sync is under way leaves no mark of a sync either. A kill during the overwrite can cut the record short; ARS then takes a record that begins with a boot ID as a mark of that boot, and leaves `(<path>)` out of the line. The mark is in the runtime record only, so it is lost with it, for example when systemd removes the runtime directory of an ARS that was killed. ARS therefore also leaves a run mark while it runs, the file `.ars-running` in `storage.root_dir`, which names the boot ID and the path of its runtime record (`runtime_record`). It writes and syncs that file at startup before it writes anything else into its storage, and does not start when it cannot; it removes the file when it ends in order, unless its writes are stopped. An ARS that finds a run mark of the current boot, but not the runtime record that the mark names, because the record is missing, empty or at another path, cannot tell whether the earlier ARS was in a sync. It starts with its writes stopped, reports readiness `interrupted` and logs `ARS stopped writing: an earlier ARS process in this boot did not end in order, and ARS does not have its runtime record <path>, so ARS cannot tell whether a sync of its storage failed; reboot the host, then restart ARS`. Nobody knows then which registration was being written, so this ARS serves every registration in the index. Where the runtime record is there, it alone decides, so a kill while no sync is under way stops nothing. An empty run mark counts as none, because only a power loss leaves one. An ARS started while any of these records names the current boot keeps its writes stopped and serves reads, except the registration whose index write was under way when the sync failed or ARS was killed. A registration whose syncs had all ended before the kill is on the disk, and ARS serves it even if it was never answered. An ARS started after a reboot finds an earlier boot's ID in them, or a runtime record the reboot cleared, removes the marker files, empties the runtime record, puts its own run mark in the place of the old one and writes again, with no step from the operator. ARS believes what a marker file or a run mark says only when the file is a regular file, not a symbolic link, that belongs to root or to ARS's user and that group and others cannot write; any other keeps writes stopped until the operator has removed it. A failed or interrupted sync can leave on the disk a registration that ARS answered with `500` or never answered: once ARS renamed a new index into place, the sync of the index directory, or another write's sync before that one succeeded, can still fail, or ARS can be killed in it. Each record and each mark therefore also names the artifact digest of a registration whose index write was under way then (`failed_registration`), and an ARS started with its writes stopped serves the index without that registration and logs `ARS does not serve the registration of <digest>, which it did not answer with success before its writes stopped; publish it again once the host rebooted`. After a reboot ARS serves what the disk holds, that registration included when its index reached the disk: what a failed or interrupted sync did not write is unknown. The publisher, whom AGS answered `503`, publishes again; ARS answers that as registered when the registration that reached the disk has the same digests, and as a conflict (`409`) when it has others. Where ARS cannot read a boot ID in the kernel's form (a host without that file, such as macOS for an ARS that runs there directly), or a record names none, ARS cannot see a reboot: its log line then ends `reboot the host, then remove <files> and restart ARS`, and its writes stay stopped until the operator has removed the files it names, the run mark among them. For each record ARS could not write, it logs `ARS could not record its stopped writes in <file> (<error>); reboot the host before ARS restarts`, and it keeps its writes stopped while it runs. When it could write none of them, its run mark still stops an ARS restarted in the same boot, as long as that one finds no filled runtime record at the path of the lost one. Without the run mark, or with a record at that path that someone else filled with 4096 spaces, the restarted ARS writes again, and serves the index it finds, and only a reboot before that restart prevents it. That also takes the runtime record being lost, its directory removed while the sync that fails is running, at the same time as both storage directories refusing their marker: once the record is lost, ARS cannot mark a sync, so none starts. The lock on the runtime record does not keep out an ARS that starts on the same storage with another runtime directory, or with a new one after the first was removed or replaced under a running ARS. Such an ARS finds the run mark of the one that runs and starts with its writes stopped; only two that start at the same moment can miss each other's, and the first to end then removes the other's. The run mark does not cover two cases. An ARS on another storage, started with the same `storage.runtime_dir` after the record was lost, fills the new record, which then passes for the lost one on the first storage. And an ARS with another `storage.root_dir` but the same `storage.index_file` finds no run mark. So give one `storage.root_dir`, one `storage.index_file` and one `storage.runtime_dir` to one ARS, reboot the host before you change one of them alone, and never remove or replace `storage.runtime_dir` while ARS runs. When an ARS ran since the host started, also reboot the host before an ARS starts with another `storage.runtime_dir` or without its runtime record: unless the earlier ARS ended in order and its writes were not stopped, the new one starts with its writes stopped. ARS and the storage check say so where they advise another directory. ARS opens a directory for reading to sync it, so it needs read permission on the index directory and on every directory under `storage.root_dir`; the bring-up storage check lists both. A directory ARS cannot open to sync it after a write, for example because it lost that permission or ARS ran out of file descriptors, counts as a failed sync, since what the write renamed into place may then not survive a crash.
 - `HEAD /v1/blobs/{digest}` is an integrity check, not a mere presence check.
 - `GET /v1/blobs/{digest}:bytes` and `GET /v1/blobs/{digest}:json` both re-read and re-verify blob integrity on the read path.
 - `GET /v1/blobs/{digest}:json` additionally requires the blob bytes to be valid JSON.
-- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync, after a reboot of the host when its index reached the disk (the sync rule above).
+- When a blob request (`HEAD /v1/blobs/{digest}`, `PUT /v1/blobs/{digest}`, `GET /v1/blobs/{digest}:bytes` or `GET /v1/blobs/{digest}:json`) is answered `500` because its blob store failed, ARS logs one `blob_store_failure` JSON event with the operation (`read`, `exists` or `upload`), the digest and the store's error, also for a damaged blob (`store.BlobCorruptError`). The answer to the caller stays the same, and the line carries no blob bytes and nothing from the request's headers. An answer that the store explains itself (a blob not found, a digest that is not valid or does not match the uploaded bytes, or a body larger than the limit) gets no new line (`.docs/system_overview/observability.md`, section 3).
+- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when that registration's own sync failed or was interrupted, only once ARS starts after a reboot of the host (the sync rule above).
 - ARS serves the registered discovery record as the first-class artifact discoverability surface at `/v1/artifacts/{artifact_digest}/discovery`.
 - ARS requires `discovery_digest` for artifact registration.
 - `descriptor_digest` is optional secondary support data for descriptor and manifest reads.
@@ -854,7 +893,7 @@ Implementation details and current slice constraints must not be promoted into s
 
 - host staging roots, bind-mount source paths, local proof workspaces, guest scratch, and generated helper artifacts
 - internal Nomad job IDs such as `exec-<run_id>`
-- latest-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
+- single-allocation projection, stdout-only log retrieval, one task named `task`, async-only submit, and no-retry/no-reschedule behavior
 - proof-only Codex shim behavior and supported-local proof bootstrap details
 - shell helpers and examples as client contracts
 
@@ -922,13 +961,16 @@ workload as written. Each `argv` element and each mount `target_path` must
 also be in Unicode Normalization Form C, hold only code points assigned in
 the Unicode version of ES's normalization tables and not begin with a byte
 order mark, because Nomad's client would pass it on in another form
-(`.docs/execution_lifecycle/contracts.md`).
+(`.docs/execution_lifecycle/contracts.md`). Each `argv` element, and each `env`
+key with its equals sign and value, is at most 131,071 bytes, the most Linux
+starts a program with.
 
 Current runtime-profile annotation:
 
 - `execution_substrate.runtime_profile`
   - omitted or empty: the current default `static-script` runtime behavior
   - `control-plane-normal-shell/v1`: opt in to the bounded Control Plane normal-shell runtime profile
+  - `agent/v1`: opt in to the agent runtime profile
 
 Current lifecycle lookup policy:
 
@@ -1081,9 +1123,8 @@ Current successful response shapes:
 - The three governed result-retention failures use only
   `es result retention failed run_id=%s` and the validated public run ID. This
   is a finite call-site contract, not process-wide log noninterference.
-- Nomad Submit registration, projected-allocation list, and allocation-detail
-  JSON are limited to 256 KiB and exactly one compatible JSON document. Unknown
-  provider fields remain accepted. Known oversized bodies are refused before
+- Nomad Submit registration and projected-allocation list JSON are limited to
+  256 KiB and exactly one compatible JSON document. Unknown provider fields remain accepted. Known oversized bodies are refused before
   reading, unknown/chunked bodies use a limit-plus-one read, exact equality is
   accepted, and non-success bodies are not consumed as diagnostics.
 - Nomad job lookup remains explicitly unbounded but one-document because the
@@ -1091,8 +1132,11 @@ Current successful response shapes:
   that echo: caller-environment aggregates are bounded by the 256 KiB
   `:prepare` and `:submit` request body, but the echo also carries ES's own
   job fields and environment entries. Successful authenticated public Logs
-  likewise remain unbounded byte-identical opaque workload output. B2 does not
-  select a universal control-response or workload-output size policy.
+  are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES
+  refuses a longer log with `409 logs_too_large` and an incomplete one with
+  `409 logs_incomplete`, unless the request has `allow_incomplete=true`
+  (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no
+  universal control-response size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary
   formatting and formatted standard-library logging and remains `{}` under
   ordinary JSON. This bounded structural defense does not cover reflection,
@@ -1120,15 +1164,21 @@ Current successful response shapes:
   - absolute
   - already cleaned
   - under `/execution/mounts`
+  - at a target path of at most 1,024 bytes, in names of at most 255 bytes
   - non-overlapping
   - at a target path the artifact declares in its signed `mount_targets`; an artifact that declares none admits no caller mount
 - Caller environment keys are limited to portable names that the artifact declares in its signed `environment_variables` and that ES does not reserve; an empty list admits none (`.docs/execution_lifecycle/contracts.md`, section 5).
 - Each runtime mount artifact is revalidated through ARS and runtime-trust enforcement before staging.
+- All mounts of a request together hold at most 4,096 files and folders, and a path in a mount archive has at most 64 names of at most 255 bytes (`.docs/execution_lifecycle/contracts.md`, "Tranche A resource and filesystem custody contract").
 - Once ES exclusively creates `execution.staging_root_dir/<run_id>/`, every
   post-claim outcome retains that visible root: failed or partial Submit,
   ambiguous or accepted registration, terminal success or failure,
   cancellation, loss, unknown evidence, and every result-publication outcome.
-- ES does not adopt, reopen, quarantine, scan, or recursively delete a run
+- An ordinary Submit does not adopt or reopen a run root. Only the private
+  keyed handoff, which has no production caller, completes the root that a
+  stopped attempt at the same run left
+  ([Operational Handoff](../execution_lifecycle/reliable_submit_operational_handoff.md)
+  section 5). ES does not quarantine, scan, or recursively delete a run
   root. Automatic whole-root reclamation is not implemented; governed staging
   reclamation is an ES-owned reopened seam.
 - If Submit never successfully claims a run root, there is no claimed run tree
@@ -1151,7 +1201,8 @@ Current successful response shapes:
   - ES may include `authority_handoff` in status from submitted runtime handoff metadata/environment, but that fact remains read-only runtime handoff evidence and is not lifecycle state
   - logs are stdout-only for task `task`
   - result bundles are retained opaque output artifacts keyed by `run_id`, not lifecycle-state records
-  - ES uses one explicit projected-allocation policy that currently chooses the latest allocation in the current no-retry, no-reschedule slice
+  - ES uses one explicit projected-allocation policy, and a run is `terminal` only once its job is `dead` and every one of its allocations has ended: an allocation that Nomad reports `lost`, or whose task it lost sight of, has not, and an exit code `0` counts only when the runtime supervisor recorded it (`.docs/execution_lifecycle/contracts.md` section 12)
+  - a run's workload starts at most once, also when Nomad starts the run's container again, and not later than an hour after ES admitted the run (`.docs/execution_lifecycle/contracts.md` section 12A)
 
 ### Ownership boundary
 
@@ -1262,11 +1313,11 @@ Its signed `trust_model` shape:
 - EGS authorizes the v2 route exactly as it authorizes
   `GET /v1/trust-model`, signs with the same key, and builds the answer
   from the same configuration at each request.
-- The signed bytes are compact JSON with the keys `format`, `nonce`,
+- Its canonical bytes are compact JSON with the keys `format`, `nonce`,
   `runtime_trust` and `sequence` in that order, where `runtime_trust` is
-  byte for byte the v1 payload's canonical bytes. The signature is Ed25519
-  over those bytes, in standard base64.
-- The sequenced trust bytes of a v2 trust model are its signed bytes without
+  byte for byte the v1 payload's canonical bytes. EGS signs the statement of
+  the kind `trust-model` about them (section 3, "Signed statements").
+- The sequenced trust bytes of a v2 trust model are its canonical bytes without
   the `nonce` key. Two answers of the same lists at the same sequence have
   equal sequenced trust bytes, whatever nonce they answer.
 - ES refuses a v2 trust model whose format differs, whose nonce is not the
@@ -1320,15 +1371,18 @@ Its signed `trust_model` shape:
   to each Prepare and twice to each Submit. The write timeout runs from the
   moment ES has read the request headers, so a caller that sends its whole
   request at once receives the 503 of a hung first read, or `GET /health` its
-  answer, before the write timeout closes the connection. A caller whose
-  request body arrives later than the write timeout minus that wait after its
-  headers (1 s with 5 s for both), and within the read timeout, gets no answer
-  while EGS hangs. A Submit's second read comes after its calls to ARS and
-  Nomad and its staging, so when those and the wait together pass the write
-  timeout, the caller gets no answer while EGS hangs; ES has then sent Nomad
-  no job. The keyed handoff's own trust reads, the confirmation of a
-  delivery and the read that creates its admission view, wait for the EGS
-  timeout only; that path has no caller yet.
+  answer, before the write timeout closes the connection. A caller of Prepare
+  whose request body arrives later than the write timeout minus that wait
+  after its headers (1 s with 5 s for both), and within the read timeout, gets
+  no answer while EGS hangs. A Submit as a whole ends at four fifths of the
+  write timeout after its headers
+  (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of
+  its reads sooner, so its caller gets the 503 also after a late body and in a
+  hung second read; ES has then sent Nomad no job. A Submit whose body arrives
+  only after that end asks EGS nothing and answers `500` `submission_failed`.
+  The keyed handoff's own trust reads, the confirmation of a delivery and the
+  read that creates its admission view, wait for the EGS timeout only; that
+  path has no caller yet.
 - Limits of this rule: the floor holds only while the installation database
   holds it. A database restored from a copy holds the floor of that copy,
   and a new one starts from the floor it is given, so after a loss or a
@@ -1374,7 +1428,7 @@ Its signed `trust_model` shape:
 `Current invariant`
 
 - EGS authenticates `GET /v1/trust-model` callers under the caller authentication contract in section 3A, then accepts exactly the caller paths `service/execution` and `operator/local`.
-- EGS signs the canonical runtime-trust payload, not artifact facts.
+- EGS signs the canonical runtime-trust payload, through the statement of the kind `runtime-trust` about it (section 3, "Signed statements"), not artifact facts.
 - The signed `runtime_trust` payload is intentionally limited to signer and
   artifact trust policy. It does not carry authorization decisions, runtime
   auth-plan material, or ES runtime handoff facts.
@@ -1559,6 +1613,10 @@ Current runtime rules:
 `Current invariant`
 
 - Runtime identity handoff is currently ES-selected and platform-delivered.
+- A run on the agent runtime profile, `agent/v1`, gets no runtime identity
+  handoff: no endpoint, no helper, no SPIRE channel and no workload-zone Vault
+  settings (`.docs/execution_lifecycle/contracts.md`, section 6). The other
+  invariants here are about every other run.
 - ES owns handoff selection, env injection, reserved path layout, mounts, and
   Nomad job construction for the current slice.
 - ES reserves the runtime-identity workspace and validates that caller mount targets do not overlap it.

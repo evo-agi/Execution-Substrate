@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 const (
@@ -53,7 +55,7 @@ func (f *fixture) addV2Record(private ed25519.PrivateKey, keyID, payloadDigest, 
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	artifactEvidence := evidence.ArtifactEvidence{Claims: claims, Seal: evidence.NewSeal(canonical, keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical)))}
+	artifactEvidence := evidence.ArtifactEvidence{Claims: claims, Seal: evidencetest.Seal(f.t, canonical, keyID, private)}
 	evidenceDigest := f.writeBlob(mustMarshal(f.t, artifactEvidence))
 	discoveryDigest := f.writeBlob(mustMarshal(f.t, map[string]any{
 		"schema_version": "v1",
@@ -140,6 +142,60 @@ func TestCarriesBackArtifactTypesGoEscapes(t *testing.T) {
 			}
 			requireLines(t, out, "already claims schema v2: "+identity.ArtifactDigest)
 		})
+	}
+}
+
+// TestCarriesBackARecordSealedBeforeStatements: AGS signed the record itself
+// before it signed a statement about it. A revocation of such a record counts
+// as before, and another key's signature over the record still does not.
+func TestCarriesBackARecordSealedBeforeStatements(t *testing.T) {
+	f := newFixture(t)
+	f.writeIndex(map[string]indexEntry{})
+	private := f.newV2Key("ags-v2")
+	identity := f.addV2Record(private, "ags-v2", rollbackPayloadDigest, "static-script", rollbackIntentDigest, operatorPrincipal, "operator/local")
+	f.revoke(identity.ArtifactDigest)
+	const want = "sha256:c5f9f997d3ac22f33f5514450bdd8a3dec3422eec2bbd43d512380e944f230cf"
+	sealWith := func(key ed25519.PrivateKey) {
+		f.rewrite(identity.ArtifactDigest, func(record map[string]any) {
+			var claims evidence.Claims
+			if err := json.Unmarshal(mustMarshal(t, record["claims"]), &claims); err != nil {
+				t.Fatal(err)
+			}
+			canonical, err := claims.CanonicalBytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			record["seal"].(map[string]any)["signature"] = base64.StdEncoding.EncodeToString(ed25519.Sign(key, canonical))
+		}, nil)
+	}
+
+	sealWith(private)
+	code, out, errOut := f.run("-rollback")
+	if code != 1 || errOut != "" {
+		t.Fatalf("exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	requireLines(t, out,
+		"to add: "+want+" (carries back "+identity.ArtifactDigest+", publisher "+operatorPrincipal+", registry current)")
+
+	_, other, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealWith(other)
+	code, out, _ = f.run("-rollback")
+	if code != 1 || !strings.Contains(out, "signature verification failed") || strings.Contains(out, want) {
+		t.Fatalf("another key's signature over the record: exit %d, want 1 and a refusal:\n%s", code, out)
+	}
+}
+
+// TestDerivesTheV1DigestFromTrimmedInputs: the schema v1 identity rule trims
+// the payload digest, artifact type and intent digest, as evidence v1 did, so
+// white space around them gives the same digest.
+func TestDerivesTheV1DigestFromTrimmedInputs(t *testing.T) {
+	plain := deriveV1ArtifactDigest(rollbackPayloadDigest, "data&x", rollbackIntentDigest)
+	padded := deriveV1ArtifactDigest(" "+rollbackPayloadDigest+"\n", "\tdata&x ", rollbackIntentDigest+" ")
+	if padded != plain {
+		t.Fatalf("the v1 digest with white space is %s, without it %s", padded, plain)
 	}
 }
 

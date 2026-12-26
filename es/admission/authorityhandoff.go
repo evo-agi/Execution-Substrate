@@ -9,6 +9,8 @@ import (
 const (
 	executionAuthorityPathWorkloadVault          = "workload_identity_endpoint/workload_vault"
 	executionAuthorityIdentityModeEndpoint       = "workload_identity_endpoint"
+	executionAuthorityPathNone                   = "none"
+	executionAuthorityIdentityModeNone           = "none"
 	executionAuthorityJWTSVIDTargetWorkloadVault = "workload_vault"
 
 	executionAuthorityEvidenceSourceSubmittedRuntimeSpec = "submitted_runtime_spec"
@@ -26,7 +28,10 @@ const (
 
 type executionAuthorityHandoffProjection struct {
 	privateExecutionValue
-	runtimeProfileName            string
+	runtimeProfileName string
+	// withoutIdentity is resolvedAuthorityPlan.withoutIdentity: every field
+	// below it is then empty.
+	withoutIdentity               bool
 	codexCredential               resolvedCodexCredentialLocation
 	runtimeIdentity               runtimeIdentityHandoff
 	workloadVault                 resolvedWorkloadVaultPlan
@@ -37,6 +42,7 @@ type executionAuthorityHandoffProjection struct {
 type executionAuthorityMetadataProjection struct {
 	privateExecutionValue
 	runtimeProfileName            string
+	withoutIdentity               bool
 	workloadZoneVaultConfigDigest string
 }
 
@@ -73,6 +79,7 @@ func newExecutionAuthorityHandoffProjection(
 func newExecutionAuthorityHandoffProjectionFromResolvedPlan(plan resolvedAuthorityPlan, runtimeIdentity runtimeIdentityHandoff) executionAuthorityHandoffProjection {
 	return executionAuthorityHandoffProjection{
 		runtimeProfileName: plan.runtimeProfileName,
+		withoutIdentity:    plan.withoutIdentity,
 		codexCredential:    plan.codexCredential,
 		runtimeIdentity: runtimeIdentityHandoff{
 			endpointEnvKey: strings.TrimSpace(runtimeIdentity.endpointEnvKey),
@@ -85,6 +92,18 @@ func newExecutionAuthorityHandoffProjectionFromResolvedPlan(plan resolvedAuthori
 }
 
 func buildResolvedExecutionAuthorityHandoff(projection executionAuthorityHandoffProjection) ExecutionAuthorityHandoff {
+	if projection.withoutIdentity {
+		return ExecutionAuthorityHandoff{
+			AuthorityPath:   executionAuthorityPathNone,
+			RuntimeProfile:  ExecutionAuthorityRuntimeProfile{Name: projection.runtimeProfileName},
+			IdentityHandoff: ExecutionAuthorityIdentityHandoff{Mode: executionAuthorityIdentityModeNone},
+			Evidence: ExecutionAuthorityEvidence{
+				Source:          executionAuthorityEvidenceSourceSubmittedRuntimeSpec,
+				RuntimeProfile:  executionAuthorityEvidenceRuntimeProfile,
+				IdentityHandoff: executionAuthorityEvidenceIdentityHandoff,
+			},
+		}
+	}
 	workloadVault := ExecutionAuthorityWorkloadVault{
 		AuthMode:    projection.workloadVault.mode,
 		Address:     projection.workloadVault.address,
@@ -177,14 +196,23 @@ func executionAuthorityCodexCredential(location resolvedCodexCredentialLocation)
 }
 
 func executionAuthorityMetadata(projection executionAuthorityMetadataProjection) map[string]any {
-	return map[string]any{
+	metadata := map[string]any{
 		executionAuthorityMetadataSchemaKey:                  executionAuthorityMetadataSchemaVersion,
 		executionAuthorityMetadataRuntimeProfileKey:          projection.runtimeProfileName,
 		executionAuthorityMetadataWorkloadZoneVaultConfigKey: projection.workloadZoneVaultConfigDigest,
 	}
+	// Nomad hands a job's meta to its container as environment variables, so
+	// the job of a run without an identity does not even name the Vault config.
+	if projection.withoutIdentity {
+		delete(metadata, executionAuthorityMetadataWorkloadZoneVaultConfigKey)
+	}
+	return metadata
 }
 
 func executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileName string, workloadZoneVaultConfigDigest string, env map[string]string) (*ExecutionAuthorityHandoff, bool) {
+	if strings.TrimSpace(runtimeProfileName) == runtimeProfileAgent {
+		return submittedHandoffWithoutIdentity(runtimeProfileAgent, workloadZoneVaultConfigDigest, env)
+	}
 	if strings.TrimSpace(runtimeProfileName) == "" ||
 		strings.TrimSpace(workloadZoneVaultConfigDigest) == "" ||
 		strings.TrimSpace(env[runtimeIdentityEndpointEnvKey]) == "" ||
@@ -230,5 +258,42 @@ func executionAuthorityHandoffFromSubmittedRuntimeSpec(runtimeProfileName string
 	if handoff.WorkloadVault.TLSBundlePath != "" {
 		handoff.WorkloadVault.TLSBundlePath = strings.TrimSpace(env["SSL_CERT_FILE"])
 	}
+	return &handoff, true
+}
+
+// submittedIdentityEnvKeys are the environment variables that hand a run its
+// workload identity, the workload-zone Vault or a credential location. A run
+// with an identity has the first six at least; a run without one has none.
+var submittedIdentityEnvKeys = []string{
+	runtimeIdentityEndpointEnvKey,
+	"VAULT_ADDR",
+	"EXEC_WORKLOAD_VAULT_AUTH_MODE",
+	"EXEC_WORKLOAD_VAULT_AUTH_MOUNT",
+	"EXEC_WORKLOAD_VAULT_AUTH_ROLE",
+	"EXEC_WORKLOAD_VAULT_JWT_AUDIENCE",
+	"VAULT_CACERT",
+	"SSL_CERT_FILE",
+	codexCLIPathEnvKey,
+	codexCredentialSourceEnvKey,
+	codexCredentialVaultSecretPathEnvKey,
+	codexCredentialVaultSecretFieldEnvKey,
+}
+
+// submittedHandoffWithoutIdentity recovers the handoff of a run without an
+// identity. A job that also carries part of an identity contradicts itself,
+// so ES reports no handoff for it.
+func submittedHandoffWithoutIdentity(runtimeProfileName string, workloadZoneVaultConfigDigest string, env map[string]string) (*ExecutionAuthorityHandoff, bool) {
+	if strings.TrimSpace(workloadZoneVaultConfigDigest) != "" {
+		return nil, false
+	}
+	for _, key := range submittedIdentityEnvKeys {
+		if _, present := env[key]; present {
+			return nil, false
+		}
+	}
+	handoff := buildResolvedExecutionAuthorityHandoff(executionAuthorityHandoffProjection{
+		runtimeProfileName: runtimeProfileName,
+		withoutIdentity:    true,
+	})
 	return &handoff, true
 }

@@ -67,11 +67,11 @@ func serveNomadAccessControlRequest(t *testing.T, w http.ResponseWriter, request
 
 func assertNomadJobRequestAuthenticated(t *testing.T, request *http.Request) {
 	t.Helper()
-	if values := request.Header.Values(nomadTokenHeader); len(values) != 1 || values[0] != testNomadToken {
+	if values := request.Header.Values("X-Nomad-Token"); len(values) != 1 || values[0] != testNomadToken {
 		t.Errorf("Nomad %s %s carried %d token header(s) or the wrong token", request.Method, request.URL.Path, len(values))
 	}
-	if values := request.URL.Query()["namespace"]; len(values) != 1 || values[0] != nomadSubmitNamespace {
-		t.Errorf("Nomad %s %s namespace query = %q, want exactly [%s]", request.Method, request.URL.Path, values, nomadSubmitNamespace)
+	if values := request.URL.Query()["namespace"]; len(values) != 1 || values[0] != "es-submit-v1" {
+		t.Errorf("Nomad %s %s namespace query = %q, want exactly [es-submit-v1]", request.Method, request.URL.Path, values)
 	}
 }
 
@@ -134,6 +134,7 @@ func TestLoadNomadTokenRefusesUnsafeOrMalformedFiles(t *testing.T) {
 		{name: "trailing space", content: testNomadToken + " ", mode: 0o600, want: "exactly one Nomad ACL token secret ID"},
 		{name: "hyphen moved", content: testNomadToken[:7] + "-" + testNomadToken[7:8] + testNomadToken[9:], mode: 0o600, want: "exactly one Nomad ACL token secret ID"},
 		{name: "non-hex digit", content: "g" + testNomadToken[1:], mode: 0o600, want: "exactly one Nomad ACL token secret ID"},
+		{name: "punctuation in hex", content: ":" + testNomadToken[1:], mode: 0o600, want: "exactly one Nomad ACL token secret ID"},
 		{name: "jwt-like text", content: strings.Repeat("a", 36), mode: 0o600, want: "exactly one Nomad ACL token secret ID"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -292,6 +293,14 @@ func TestNewNomadClientLoadsTheTokenOrRefusesToBuild(t *testing.T) {
 	if err != nil || client.token != testNomadToken {
 		t.Fatalf("client did not load the token: err=%v", err)
 	}
+	if client.client.Timeout.Seconds() != 5 {
+		t.Fatalf("client timeout = %v, want 5s from nomad.timeout_seconds", client.client.Timeout)
+	}
+	cfg.BaseURL = "://invalid"
+	if client, err := newNomadClient(cfg); err == nil || client != nil {
+		t.Fatal("client built with an unparseable Nomad base URL")
+	}
+	cfg.BaseURL = "https://127.0.0.1:4646"
 	cfg.TokenFile = filepath.Join(filepath.Dir(path), "absent")
 	if client, err := newNomadClient(cfg); err == nil || client != nil {
 		t.Fatal("client built without a readable token file")
@@ -315,6 +324,9 @@ func TestNomadClientNeverFollowsARedirectOrUsesAProxy(t *testing.T) {
 		_, _ = w.Write([]byte(`{"EvalID":"redirected"}`))
 	}), certificate, 0)
 	redirecting := startTestNomadTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("traceparent") != "" {
+			t.Errorf("Nomad request propagated traceparent to an external dependency")
+		}
 		http.Redirect(w, request, other.URL+request.URL.RequestURI(), http.StatusTemporaryRedirect)
 	}), certificate, 0)
 
@@ -372,9 +384,7 @@ func (n *recordingNomad) ServeHTTP(w http.ResponseWriter, request *http.Request)
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/job/exec-run-0123456789abcdef":
 		_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":3,` + testSubmitterJobMeta + `}`))
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/job/exec-run-0123456789abcdef/allocations":
-		_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":4}]`))
-	case request.Method == http.MethodGet && request.URL.Path == "/v1/allocation/alloc-1":
-		_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":4,"TaskStates":{}}`))
+		_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":4,"TaskStates":{}}]`))
 	case request.Method == http.MethodGet && request.URL.Path == "/v1/client/fs/logs/alloc-1":
 		_, _ = w.Write([]byte("log"))
 	case request.Method == http.MethodDelete && request.URL.Path == "/v1/job/exec-run-0123456789abcdef":
@@ -418,12 +428,14 @@ func TestEveryNomadJobRequestCarriesTheTokenAndTheSubmitNamespace(t *testing.T) 
 		if strings.Contains(request.URL.RawQuery, testNomadToken) || strings.Contains(request.URL.Path, testNomadToken) {
 			t.Errorf("%s %s put the token into the URL", request.Method, request.URL.Path)
 		}
+		if request.Header.Get("traceparent") != "" {
+			t.Errorf("%s %s propagated traceparent to external Nomad", request.Method, request.URL.Path)
+		}
 	}
 	for _, want := range []string{
 		"POST /v1/jobs",
 		"GET /v1/job/exec-run-0123456789abcdef",
 		"GET /v1/job/exec-run-0123456789abcdef/allocations",
-		"GET /v1/allocation/alloc-1",
 		"GET /v1/client/fs/logs/alloc-1",
 		"DELETE /v1/job/exec-run-0123456789abcdef",
 	} {
@@ -436,8 +448,8 @@ func TestEveryNomadJobRequestCarriesTheTokenAndTheSubmitNamespace(t *testing.T) 
 func TestNomadJobSpecNamesTheSubmitNamespace(t *testing.T) {
 	spec := buildNomadJobSpec(resolvedNomadJobProjection{jobID: "exec-run-0123456789abcdef"})
 	job, ok := spec["Job"].(map[string]any)
-	if !ok || job["Namespace"] != nomadSubmitNamespace {
-		t.Fatalf("job spec namespace = %#v, want %q", job["Namespace"], nomadSubmitNamespace)
+	if !ok || job["Namespace"] != "es-submit-v1" {
+		t.Fatalf("job spec namespace = %#v, want %q", job["Namespace"], "es-submit-v1")
 	}
 }
 
@@ -511,6 +523,9 @@ func TestVerifyAccessControlPassesOnlyOnALockedNomad(t *testing.T) {
 		{name: "empty accessor", mutate: func(s *accessControlScenario) {
 			s.selfBody = clientTokenSelfBody(testNomadToken, "client", "")
 		}},
+		{name: "token self status not OK with a valid body", mutate: func(s *accessControlScenario) {
+			s.selfStatus = http.StatusForbidden
+		}},
 		{name: "malformed token self body", mutate: func(s *accessControlScenario) { s.selfBody = `{"SecretID":` }},
 		{name: "trailing document after token self", mutate: func(s *accessControlScenario) {
 			s.selfBody = clientTokenSelfBody(testNomadToken, "client", "a1b2c3d4-0000-4000-8000-000000000001") + "{}"
@@ -539,8 +554,8 @@ func TestVerifyAccessControlPassesOnlyOnALockedNomad(t *testing.T) {
 			if err == nil {
 				t.Fatal("unlocked or unverifiable Nomad accepted")
 			}
-			if err.Status != http.StatusServiceUnavailable || err.Code != codeExecutionRuntimeUnavailable || err.Message != nomadAccessControlCheckFailedMessage {
-				t.Fatalf("refusal = %+v, want 503 %s %q", err, codeExecutionRuntimeUnavailable, nomadAccessControlCheckFailedMessage)
+			if err.Status != http.StatusServiceUnavailable || err.Code != codeExecutionRuntimeUnavailable || err.Message != "execution runtime access control check failed" {
+				t.Fatalf("refusal = %+v, want 503 %s %q", err, codeExecutionRuntimeUnavailable, "execution runtime access control check failed")
 			}
 			if strings.Contains(err.Message, testNomadToken) {
 				t.Fatal("refusal message names the token")
@@ -588,6 +603,26 @@ func TestVerifyAccessControlReportsAnUnreachableNomadAsUnavailable(t *testing.T)
 	if accessErr == nil || accessErr.Status != http.StatusServiceUnavailable || accessErr.Code != codeExecutionRuntimeUnavailable ||
 		accessErr.Message != "execution runtime is unavailable" {
 		t.Fatalf("unreachable Nomad = %+v", accessErr)
+	}
+}
+
+func TestVerifyAccessControlReportsAnAnonymousCheckTransportFailureAsUnavailable(t *testing.T) {
+	baseURL := &url.URL{Scheme: "https", Host: "nomad.test"}
+	body := clientTokenSelfBody(testNomadToken, "client", "a1b2c3d4-0000-4000-8000-000000000001")
+	var paths []string
+	client := &nomadClient{baseURL: baseURL, token: testNomadToken, client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/v1/acl/token/self" {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
+		}
+		return nil, io.ErrClosedPipe
+	})}}
+	accessErr := client.verifyAccessControl(context.Background())
+	if accessErr == nil || accessErr.Status != http.StatusServiceUnavailable || accessErr.Code != codeExecutionRuntimeUnavailable || accessErr.Message != "execution runtime is unavailable" {
+		t.Fatalf("anonymous-check transport failure = %+v", accessErr)
+	}
+	if len(paths) != 2 || paths[0] != "GET /v1/acl/token/self" || paths[1] != "GET /v1/acl/policy/anonymous" {
+		t.Fatalf("access-control check requests = %v", paths)
 	}
 }
 

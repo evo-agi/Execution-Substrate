@@ -19,6 +19,7 @@ import (
 // and as the artifact folder itself, as for a ds:ds folder someone made 0770
 // (audit 10 of PR #50).
 func TestRemoteAlphaOutputDirRefusesGroupWritableFolders(t *testing.T) {
+	t.Parallel()
 	base := remoteAlphaOutputDirTempDir(t)
 	for _, mode := range []os.FileMode{0o770, 0o775} {
 		dir := filepath.Join(base, "group-"+strconv.FormatUint(uint64(mode), 8))
@@ -41,6 +42,7 @@ func TestRemoteAlphaOutputDirRefusesGroupWritableFolders(t *testing.T) {
 // is never accepted as the artifact folder itself, so a summary path such as
 // /tmp/summary.json is refused (audit 10 of PR #50).
 func TestRemoteAlphaOutputDirRefusesASharedStickyFolderAsTheArtifactFolder(t *testing.T) {
+	t.Parallel()
 	checked := 0
 	for _, dir := range []string{"/tmp", "/var/tmp"} {
 		info, err := os.Lstat(dir)
@@ -62,6 +64,7 @@ func TestRemoteAlphaOutputDirRefusesASharedStickyFolderAsTheArtifactFolder(t *te
 // checks some other folder than the summary, preflight, backup or staging
 // folder the script writes, or when a script gains a call nobody pinned.
 func TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite(t *testing.T) {
+	t.Parallel()
 	const (
 		summary = `remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")"`
 		backup  = `remote_alpha_prepare_output_dir "${REMOTE_ALPHA_BACKUP_ROOT}"`
@@ -83,6 +86,9 @@ func TestRemoteAlphaOutputDirCallsCheckTheFoldersTheyWrite(t *testing.T) {
 		"scripts/internal/remote_alpha_harden_egs_service.sh":               {{summary, 2}},
 		"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh": {{summary, 2}},
 		"scripts/internal/remote_alpha_vault_workload_auth_check.sh":        {{summary, 2}},
+		"scripts/internal/remote_alpha_runtime_security_boundary_check.sh": {
+			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_SUMMARY_PATH}")"`, 2},
+		},
 		"scripts/internal/remote_alpha_migrate_vault_service_user.sh": {
 			{summary, 2},
 			{`remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_PRECHECK_PATH}")"`, 1},
@@ -204,6 +210,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target ds@m75q-test --run-id pl
 // is a link to a file the helper user cannot write, and shows that sudo never
 // hands anything over (audit 10 of PR #50).
 func TestRemoteAlphaOperatorPrepareSummaryPathRefusesASummaryLink(t *testing.T) {
+	t.Parallel()
 	h := setupFakeRemoteAlphaWorkloadAuthBootstrapHarness(t)
 
 	folder := filepath.Join(h.remoteRoot, "var", "tmp", "execution-substrate-remote-alpha")

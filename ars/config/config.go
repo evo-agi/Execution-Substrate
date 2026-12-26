@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"execution-substrate/internal/callerallowlist"
+	"execution-substrate/internal/pathtrust"
+	"execution-substrate/internal/timeoutlimit"
 )
 
 type Config struct {
@@ -87,14 +90,14 @@ func (c Config) Validate() error {
 	if c.HTTP.Port < 0 || c.HTTP.Port > 65535 {
 		return fmt.Errorf("http.port must be between 0 and 65535")
 	}
-	if c.HTTP.ReadTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.read_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.read_timeout_seconds", c.HTTP.ReadTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.WriteTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.write_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.write_timeout_seconds", c.HTTP.WriteTimeoutSeconds); err != nil {
+		return err
 	}
-	if c.HTTP.ShutdownTimeoutSeconds <= 0 {
-		return fmt.Errorf("http.shutdown_timeout_seconds must be greater than 0")
+	if err := timeoutlimit.Check("http.shutdown_timeout_seconds", c.HTTP.ShutdownTimeoutSeconds); err != nil {
+		return err
 	}
 
 	if strings.TrimSpace(c.TLS.CertFile) == "" {
@@ -126,6 +129,26 @@ func (c Config) Validate() error {
 	}
 
 	return nil
+}
+
+// RuntimeDirPath is the name of the runtime directory in TrustedPaths.
+const RuntimeDirPath = "storage.runtime_dir"
+
+// TrustedPaths are the paths of c that ARS holds to the parent-folder rule
+// when it starts (internal/pathtrust): its TLS files and its storage. The
+// folder of the index holds state too: ARS writes each new index and its
+// record of a failed sync there, and reads that record when it starts.
+// The config file itself is not here; cmd/ars checks it.
+func (c Config) TrustedPaths() []pathtrust.Path {
+	return []pathtrust.Path{
+		{Name: "tls.cert_file", Value: c.TLS.CertFile},
+		{Name: "tls.key_file", Value: c.TLS.KeyFile},
+		{Name: "tls.client_ca_file", Value: c.TLS.ClientCAFile},
+		{Name: "storage.root_dir", Value: c.Storage.RootDir, Folder: true},
+		{Name: "storage.index_file", Value: c.Storage.IndexFile},
+		{Name: "the folder of storage.index_file", Value: filepath.Dir(c.Storage.IndexFile), Folder: true},
+		{Name: RuntimeDirPath, Value: c.Storage.RuntimeDir, Folder: true},
+	}
 }
 
 func (c Config) ReadTimeout() time.Duration {

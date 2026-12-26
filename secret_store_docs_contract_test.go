@@ -1,0 +1,454 @@
+package executionsubstrate_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/secretstore/storeconfig"
+)
+
+const secretStoreDoc = ".docs/system_overview/secret_store.md"
+
+const secretStorePackage = "internal/secretstore"
+
+// secretStoreImportProblems checks who imports the packages of the secret
+// store: Vault's package only the one that opens stores, and the test support
+// only tests. files maps each Go file to the packages of this module that it
+// imports. It also returns the files outside those packages that use the
+// store in a program.
+func secretStoreImportProblems(files map[string][]string) (problems, users []string) {
+	for file, imports := range files {
+		test := strings.HasSuffix(file, "_test.go")
+		inside := strings.HasPrefix(file, secretStorePackage+"/")
+		for _, imported := range imports {
+			switch imported {
+			case secretStorePackage + "/vault":
+				if !strings.HasPrefix(file, secretStorePackage+"/storeconfig/") && !(test && strings.HasPrefix(file, secretStorePackage+"/vault/")) {
+					problems = append(problems, fmt.Sprintf("%s imports %s: only %s/storeconfig names a product", file, imported, secretStorePackage))
+				}
+			case secretStorePackage + "/secretstoretest":
+				if !test {
+					problems = append(problems, fmt.Sprintf("%s imports %s: a program must not hold a store for tests", file, imported))
+				}
+			}
+			if !test && !inside && (imported == secretStorePackage || strings.HasPrefix(imported, secretStorePackage+"/")) {
+				users = append(users, file)
+			}
+		}
+	}
+	slices.Sort(problems)
+	slices.Sort(users)
+	return problems, slices.Compact(users)
+}
+
+func moduleImports(t *testing.T) map[string][]string {
+	t.Helper()
+	module := repositoryModulePath(t)
+	files := repositoryGoImports(t)
+	for file, imports := range files {
+		var own []string
+		for _, imported := range imports {
+			if relative, found := strings.CutPrefix(imported, module+"/"); found {
+				own = append(own, relative)
+			}
+		}
+		files[file] = own
+	}
+	return files
+}
+
+func TestSecretStorePackagesAreImportedWhereTheContractAllows(t *testing.T) {
+	problems, _ := secretStoreImportProblems(moduleImports(t))
+	for _, problem := range problems {
+		t.Error(problem)
+	}
+}
+
+func TestSecretStoreImportProblemsFindsEachProblem(t *testing.T) {
+	const vault, support, config = secretStorePackage + "/vault", secretStorePackage + "/secretstoretest", secretStorePackage + "/storeconfig"
+	problems, users := secretStoreImportProblems(map[string][]string{
+		"internal/secretstore/storeconfig/storeconfig.go": {vault, secretStorePackage},
+		"internal/secretstore/vault/vault_test.go":        {vault, support},
+		"internal/secretstore/other/other.go":             {vault},
+		"internal/secretstore/secretstoretest/a_test.go":  {vault},
+		"ags/app/app.go":      {config, secretStorePackage},
+		"ags/app/app_test.go": {support, config},
+		"egs/app/app.go":      {support},
+		"es/app/app.go":       {vault},
+		"ars/app/app_test.go": {vault},
+		"other/app/app.go":    {"internal/secretstores"},
+	})
+	if want := []string{
+		"ars/app/app_test.go imports internal/secretstore/vault: only internal/secretstore/storeconfig names a product",
+		"egs/app/app.go imports internal/secretstore/secretstoretest: a program must not hold a store for tests",
+		"es/app/app.go imports internal/secretstore/vault: only internal/secretstore/storeconfig names a product",
+		"internal/secretstore/other/other.go imports internal/secretstore/vault: only internal/secretstore/storeconfig names a product",
+		"internal/secretstore/secretstoretest/a_test.go imports internal/secretstore/vault: only internal/secretstore/storeconfig names a product",
+	}; !slices.Equal(problems, want) {
+		t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(problems, "\n"), strings.Join(want, "\n"))
+	}
+	if want := []string{"ags/app/app.go", "egs/app/app.go", "es/app/app.go"}; !slices.Equal(users, want) {
+		t.Errorf("users = %q, want %q", users, want)
+	}
+}
+
+// The documents say that no service uses the store. The first one that does
+// has to change them.
+func TestSecretStoreDocsSayWhetherAServiceUsesIt(t *testing.T) {
+	_, users := secretStoreImportProblems(moduleImports(t))
+	if len(users) != 0 {
+		t.Errorf("%q use the secret store: say so in %s, section 1, .docs/system_overview/contracts.md, sections 3B and 3C, and PLANS.md, and then change this test", users, secretStoreDoc)
+	}
+	for path, sentence := range map[string]string{
+		secretStoreDoc:                       "No service uses them yet: AGS and EGS still read their signing keys from their configuration files ([Signing keys](configuration.md#signing-keys)), and ES its Nomad token and result key from files.",
+		".docs/system_overview/contracts.md": "No service uses the interface yet.",
+		"PLANS.md":                           "(contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; no service uses it yet.",
+	} {
+		assertContainsAll(t, path, compactText(mustRead(t, path)), sentence)
+	}
+}
+
+// secretStoreRules are the sentences and table rows of the contract that the
+// code, the setup of a store or a service has to follow, in their order.
+var secretStoreRules = []string{
+	"This contract is about the secrets of the services. It is not about workloads: a run never reaches this store",
+	"- The private keys that a service signs with. They are made inside the store, and no service can read one out of it. Whoever has full rights in the store can (section 6).",
+	"- The values a service presents to another system or uses itself, such as a token or a symmetric key. The service reads them.",
+	"- the private keys of TLS certificates, the one for the login to the store included.",
+	"- whatever opens the store itself after a restart, such as Vault's unseal key. It is never stored on the host.",
+	"| `Read(name)` | the secret with that name in the calling service's own folder, as text |",
+	"| `Sign(key, message)` | the Ed25519 signature of the message, made inside the store by the key with that name |",
+	"- Names and roles are 1 to 63 characters: lower-case letters, digits and single hyphens between them, starting with a letter. Any other name is refused before the store is asked, so a name cannot lead out of the service's folder.",
+	"- No call returns a private signing key, and no call writes to the store. Making keys and storing secrets is the operator's work, not a service's.",
+	"- A failed call says which kind of failure it was, when it is one of these three. Every failure is one line that says what is wrong and what to do.",
+	"| unavailable | the store cannot be reached, is sealed, did not answer in time or has a fault of its own. The same call can work later |",
+	"| refused | the store knows the service and does not allow it this, or does not accept its login |",
+	"| not found | the service's folder holds no secret with this name |",
+	"- An error never repeats what the store sent, or what sent something in its place. It names the operation with its secret, key or role, and gives the HTTP status where the words do not already say what the store answered.",
+	"- When the caller gives up before the answer is there, the error says that. It is of none of the three kinds, because it says nothing about the store. A time limit of the caller that runs out counts as \"did not answer in time\".",
+	"**A service signs a short statement, not a document.** The statement says what kind of document it is about and holds the document's SHA-256.",
+	"AGS and EGS sign the statements of the [contracts](contracts.md), section 3, \"Signed statements\", still with the keys in their configuration files.",
+	"A service does not call `Sign` itself. It uses the interface's signer, which is made for one key name and one public key. The signer returns a signature only when it verifies under that public key.",
+	"it signs a fixed text that is neither JSON, as all documents of the services are, nor a statement about a document. So that signature can never pass for one of theirs.",
+	"| `type` | the kind of store. Only `vault` |",
+	"| `base_url` | the store's `https` address, without a path |",
+	"| `server_name` | the name the store's certificate must carry |",
+	"| `root_ca_file` | the CA certificates that may vouch for the store, and no others |",
+	"| `client_cert_file`, `client_key_file` | the certificate and private key that the service logs in with |",
+	"| `role` | the service's role in the store. It also names the service's folder |",
+	"| `timeout_seconds` | how long one call may take, login included: 1 to 60 |",
+	"All three files must be regular files. The private key file must be closed to other users: they can neither read nor write it.",
+	"- At start, a service reads every secret it needs and has the signer check its key. If one of these fails, the service writes the error and exits. It does not listen before they have all succeeded.",
+	"- There is no other source. A service never falls back to a file, an environment variable or a built-in key. That is why this contract has no setting that turns the store off.",
+	"- A service keeps what it read in memory and does not read it again. A changed secret needs a restart of the service.",
+	"- Each signature asks the store. While the store is unavailable, what needs a signature fails, and what does not goes on.",
+	"- The service logs each request to the store like every other outgoing request ([observability](observability.md)), with the name of the secret or key and without any value.",
+	"| auth method `cert/` | one role for each service, named after `role`. It trusts the CA of that service's login certificate |",
+	"| the tokens of each role | batch tokens that live 60 seconds at most, without Vault's policy `default`, and taken only from the host of the service |",
+	"| secrets engine `transit/` | the signing keys, type `ed25519`, with export and plaintext backup off |",
+	"| secrets engine `secrets/` | KV version 2. The secret `nomad-token` of the role `es` is at `es/nomad-token`, in the field `value` |",
+	"| one policy for each role | `update` on `transit/sign/<key>` for each key the service signs with, and `read` on `secrets/data/<role>/*` if it reads secrets. Nothing else |",
+	"| listener | TLS 1.3 |",
+	"The client logs in with its certificate for every call and uses the token it gets for that one call. It keeps no token.",
+	"- **The client takes only batch tokens that live 60 seconds at most, without the policy `default`.** Vault stores every other kind until it ends, by default for 32 days, so each call would leave a token behind that still works. And Vault adds `default` to every token unless the role says not to. With any other token the call fails. The client cannot see whether a token is taken only from the host of the service, so the setup of Vault has to check that.",
+	"- **An ended login certificate is a refused login.** The client looks at the dates itself,",
+	"- **Whoever has the unseal key can get at the signing keys.** Vault makes a root token for them, and with one a key's export can be turned on. No service can do this: its policy lets it sign and nothing else.",
+	"- **The login certificate is made for this purpose only.** It is not the certificate a service shows other services.",
+	"The CA of a login certificate signs that one certificate and nothing else, so no other certificate can pass for it.",
+	"- **A new signing key gets a new name.** Its public key and its name change together in the service's configuration.",
+	"a key that is rotated in place inside Vault under the same name fails the signature check, and the service stops signing.",
+	"- **Only the store named in the configuration is asked.** The client uses no proxy from the environment and follows no redirect.",
+	"Vault is sealed after every restart, of the host or of Vault alone, until an operator unseals it. Until then no service that uses the store starts, and one that is running can neither read nor sign. Once Vault is unsealed the next call works, without a restart of the service.",
+	"It runs as root on that host, and only from a copy that no other user can change, because whoever can change it can take the unseal key.",
+	"| `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |",
+	"| `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |",
+	"| `unseal` | opens Vault after a restart | the unseal key |",
+	"| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |",
+	"| the private key and the configuration: root and Vault's group |",
+	"| a private key: root and that service's group. The rest: everyone |",
+	"- **`check` tries, and `configure` compares.** `check` has no root token. It sees what a service can do of the things that it tries, and not every right that the service has. Only `configure` compares all roles, policies and engines with what the script makes.",
+	"- **One unseal key.** `init` shows it once, at the operator's terminal, and goes on only when it has been typed back. If the operator stops before that, or the terminal is lost, the host gets back the Vault it had. The key is not printed to the output, logged, written to a file or put on a command line, and it is asked for at a terminal only.",
+	"Without it, everything in that Vault is lost: the services then need new signing keys from a new `init`.",
+	"- **No root token is kept.** `configure` has Vault make one from the unseal key. At its end it revokes that token, and at its start every other token that Vault has stored. When new ones have come since then, it says so and fails.",
+	"- **What the script does not know is a fault.** When Vault holds a login method, an engine, a role, a policy, a signing key or an audit log that the script does not make, `configure` names it, leaves it alone and fails. It also fails when it cannot read one of Vault's lists to the end.",
+	"- **Vault's own policies give nothing.** Vault makes `default` and `default-ceiling` itself, and no service has them. `configure` takes all rights from them, because a token that somebody left behind can have one, and Vault does not list every token.",
+	"- **A user and a group for each.** Vault and every service need a user of their own, and nobody else may be in the group of one, because a private key is for that group. A service may run as root. `init` and `configure` refuse other users, and `check` names them.",
+	"- **Vault runs as the script says.** The unit starts Vault with one configuration file and no other argument. When Vault was started before its program, its unit file, a drop-in, its configuration or its certificate was changed, `check` says so and `configure` restarts it. So they do when the running Vault has another program, command or user, another limit for core dumps or for swap space, or a variable for Vault, for Go or for the program loader. Another kind of setting that Vault was started with, from a file that is gone since, the script does not see. A restart takes it away. On a host without the memory controller of cgroups version 2, the script does not see the limit for swap space either.",
+	"- **Nothing else changes the unit.** Another drop-in for `vault.service` could open Vault to the network or start another program. `check` names it, and the other actions refuse before they ask for anything. A drop-in that says only which user Vault has is allowed. What the unit file itself says, which comes with HashiCorp's package, is taken as it is, without its variables.",
+	"- **Only root decides what Vault starts with.** The unit file, a drop-in that is allowed, and Vault's program must belong to root. Nobody else may be able to change one of them, put another in its place, or turn a link that leads to it. The same goes for the folder of Vault's configuration, and for every folder in which systemd looks for the unit, for its drop-ins or for what to start with it, also when that folder is empty or not there yet. A link that starts something with Vault must belong to root too. Otherwise `check` names it, and the other actions refuse. What belongs to the whole host, such as systemd's own settings or `/usr/bin/python3`, is not looked at.",
+	"- **What lies there is what systemd has read.** A unit file, a drop-in or another name for the unit can be new, or changed since systemd read its files. Then the next start takes it, and systemd does not always say so. `check` names it. The other actions have systemd read its files again before they look.",
+	"- **Vault's data is for its user only.** `check` names other rights on the data folder, `unseal` refuses, and `configure` takes them back. Only root may be able to put another folder in its place, because that would be another Vault. When somebody else can, or when the folder is gone or a link, all three refuse.",
+	"- **Vault's data is only what Vault made.** Somebody who could write into the data folder may have left a link or a file there, which gives Vault other data at its next start. `check` names what does not belong to Vault's user, every link, what others can write to, and a file that has another name too, and `configure` and `unseal` refuse. The script sees only what is there now. It does not see that somebody still has a file open from a time when others could write to it, or what they wrote. After such a time Vault needs a new copy of its data, as the runbook says, or `init` makes a new Vault.",
+	"- **Only root changes the script's files.** `check` names one that somebody else can change, or that has an access control list, and `configure` gives it back its rights. A private key that somebody else could read is replaced.",
+	"- **Only the unit's own Vault gets the unseal key.**",
+	"the script looks whether the program that listens there is the unit's, started as the script says.",
+	"- **Only this host.** Vault listens at `127.0.0.1`, and a role takes a login only from there.",
+	"- **Every request is logged.** Vault writes its audit log to the journal of `vault.service`, with tokens, secrets and signatures as keyed hashes. When a setting of Vault makes the log show some of them as plain text, `configure` takes it back and says so. The unseal key is in no such log.",
+	"- **The journal does not keep the audit log for ever.** It drops its oldest lines when it is full, and every user of the host can fill it.",
+	"The service has to be restarted after that, because it reads its certificate only when it starts. The script says so when it writes the certificate, and a later run does not say it again.",
+	"- **Signing keys are numbered**, `ags-signing-1` being the first of AGS. Vault makes them, with export and plaintext backup off. `configure` makes the first one when a service has none, and with `--new-signing-key` the next one.",
+	"- **A new signing key changes nothing by itself.** The service goes on with the key that its configuration names, and its readers trust only that one. The earlier keys stay in Vault, and the service may sign with each of them, so a configuration that is put back works again.",
+	"- **A new signing key is one that the script made.** It makes none while Vault holds something that it does not know, such as a key under the next name. First it notes the name in the settings, and then it makes the key. When something that it does not know has come meanwhile, it fails, and the key stays only noted. Otherwise it names the key in the settings, and last it lets the service sign with it. The next `configure` finishes a key that is named. It deletes one that is only noted, as long as the service's policy is exactly the one for the other keys that the settings name. Whoever has a token with all rights, or the unseal key, at that moment can still put a key of their own in its place and take away what would show it: see \"After a stolen unseal key\".",
+	"- **Old settings take no key away.** When Vault lets a service sign with a key that its settings do not name, the settings are an old copy or those of another Vault, or somebody changed Vault. `configure` says so and stops, also when Vault no longer has that key, and the service goes on signing. When somebody has also changed the service's policy so that it does not name the key, `configure` fails because it does not know the key, and the service may sign only with the keys of the old settings then. The key stays, with one exception: old settings that note this key as unfinished, and a policy that is exactly the one for them, look like a run that was cut off.",
+	"- **Settings.** `<service>.json` in the second folder holds the group `secret_store` for the service's configuration, and the names and public keys of its signing keys. It holds nothing secret, and no service reads it.",
+	"- **The settings are the record of the signing keys.** `configure` stops when Vault no longer has a key that they name, or has another one under its name, and it does not take over a key that they do not name. When the file is missing or damaged, it takes the keys that Vault has, and says that somebody has to compare their public keys.",
+	"- **After a stolen unseal key only a new Vault helps.** Whoever had the key may have a copy of the signing keys. They may also have a batch token that they made for themselves: Vault stores no such token, so `configure` cannot list or revoke it. `init` makes a new Vault with new signing keys. A secret that ES reads has to be replaced where it was made.",
+	"- **An earlier Vault** on the host is stopped, and neither its data nor its configuration is deleted.",
+	"- **Runs lose their Vault.** An ES whose `es.json` has the setting `workload_vault_auth` gives its runs a login for the earlier Vault. The new one has no login method, role or secret for runs, and no run can reach `127.0.0.1` of the host. So a run of such an ES that reads a secret from Vault fails. This is also true for an older ES that the rollback of an upgrade brings back later: it starts and answers as ready, and only those runs fail.",
+	"- **Two Vaults, two sets of scripts.** The older scripts for the Vault of Remote Alpha",
+	"are for that Vault and must not be used on this one.",
+	"A store can take Vault's place when it can do two things: give out a text by name to a caller it has authenticated, and sign a message of 4 KiB with an Ed25519 key that it does not give out.",
+	"1. a package beside `internal/secretstore/vault` that implements the interface;",
+	"2. a value for `type`, and its case in `internal/secretstore/storeconfig`;",
+	"3. a pass of the tests in `internal/secretstore/secretstoretest`, which say what this page says in code.",
+	"The last two exist only for tests, and no program can be configured to use them.",
+	"Nothing that only Vault has may reach the interface. In particular, no service asks for Vault's short-lived Nomad tokens.",
+	"- `internal/secretstore` owns the interface, the rules for names and sizes, and the checked signer. It owns no secret and decides nothing about who may have one.",
+	"- `internal/secretstore/vault` owns everything that is particular to Vault. No other Go package outside of `internal/secretstore` names Vault's API for the services' own secrets.",
+	"- Each service owns which secrets it asks for, under which names, and what a failure means to its callers.",
+	"- The operator's setup owns the keys, roles and policies in the store. For Vault that is `scripts/vault_setup.sh`, and no other script may change them.",
+	"- Whether certificates for users are signed through a third call of the interface, or built by our own code around `Sign`.",
+	"- Whether runs ever get secrets from a store of ours. If they do, it is not this one.",
+}
+
+func TestSecretStoreDocsMatchTheCode(t *testing.T) {
+	doc := mustRead(t, secretStoreDoc)
+	text := compactText(doc)
+	assertContainsAll(t, secretStoreDoc, text, secretStoreRules...)
+	for heading, class := range map[string]string{
+		"## 2. What belongs in the store":   "`Bounded slice rule`",
+		"## 3. The interface":               "`Bounded slice rule`",
+		"## 5. What a service does with it": "`Bounded slice rule`",
+		"## 6. Vault":                       "`Bounded slice rule`",
+		"## 7. The setup of Vault":          "`Bounded slice rule`",
+		"## 10. Open questions":             "`Reopened redesign seam`",
+	} {
+		assertContainsAll(t, secretStoreDoc, doc, heading+"\n\n"+class+"\n")
+	}
+	assertContainsAll(t, ".docs/system_overview/contracts.md", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
+		"## 3C. Secret Store Contract `Bounded slice rule` The services reach the secrets that they do not keep themselves through one interface, `internal/secretstore`: read a secret by its name, and have a message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that.",
+		"The contract is on its own page, [secret store](secret_store.md)",
+		"The secret store contract (section 3C) replaces that: the keys move into a store that signs. AGS and EGS do not use it yet.",
+	)
+	assertContainsAll(t, secretStoreDoc, text,
+		"A secret is text of 1 byte to 64 KiB. A message to sign is 1 byte to 4 KiB.",
+	)
+	if secretstore.MaxSecretBytes != 64<<10 || secretstore.MaxMessageBytes != 4<<10 {
+		t.Errorf("%s says that a secret is at most 64 KiB and a message 4 KiB; the code says %d and %d bytes", secretStoreDoc, secretstore.MaxSecretBytes, secretstore.MaxMessageBytes)
+	}
+
+	// The example is a configuration that the code takes, and the table
+	// before it names the keys that the code has, and no others.
+	example := regexp.MustCompile("(?s)```json\n(.*?)```").FindStringSubmatch(doc)
+	if example == nil {
+		t.Fatalf("%s holds no JSON example", secretStoreDoc)
+	}
+	var config struct {
+		SecretStore storeconfig.Config `json:"secret_store"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(example[1]))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&config); err != nil {
+		t.Fatalf("the example of %s: %v", secretStoreDoc, err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		t.Errorf("the example of %s goes on after its JSON document", secretStoreDoc)
+	}
+	if err := config.SecretStore.Validate(); err != nil {
+		t.Errorf("the example of %s: %v", secretStoreDoc, err)
+	}
+	encoded, err := json.Marshal(config.SecretStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(encoded, &keys); err != nil {
+		t.Fatal(err)
+	}
+	var inCode []string
+	for key := range keys {
+		inCode = append(inCode, key)
+	}
+	section, _, found := strings.Cut(doc[strings.Index(doc, "## 4. Configuration"):], "```json")
+	if !found {
+		t.Fatalf("%s has no section 4 before its example", secretStoreDoc)
+	}
+	var inTable []string
+	for _, line := range strings.Split(section, "\n") {
+		cell, _, found := strings.Cut(strings.TrimPrefix(line, "| "), " |")
+		if !found || !strings.HasPrefix(line, "| `") {
+			continue
+		}
+		for _, name := range regexp.MustCompile("`([^`]+)`").FindAllStringSubmatch(cell, -1) {
+			inTable = append(inTable, name[1])
+		}
+	}
+	slices.Sort(inCode)
+	slices.Sort(inTable)
+	if !slices.Equal(inCode, inTable) {
+		t.Errorf("the table of %s names the keys %q, and the code has %q", secretStoreDoc, inTable, inCode)
+	}
+}
+
+const (
+	vaultSetupScript  = "scripts/internal/vault_setup.py"
+	vaultSetupRunbook = ".runbooks/system/Governed Execution ES Secret Store Setup.md"
+)
+
+// The contract and the runbook name the actions, places and limits that the
+// script has.
+func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
+	script, doc := mustRead(t, vaultSetupScript), mustRead(t, secretStoreDoc)
+	section, _, found := strings.Cut(doc[strings.Index(doc, "## 7. The setup of Vault"):], "\n## 8.")
+	if !found {
+		t.Fatalf("%s has no section after section 7", secretStoreDoc)
+	}
+	first := func(pattern, text string) string {
+		t.Helper()
+		match := regexp.MustCompile(pattern).FindStringSubmatch(text)
+		if match == nil {
+			t.Fatalf("nothing in the text matches %s", pattern)
+		}
+		return match[1]
+	}
+	cells := func(header string) []string {
+		t.Helper()
+		_, table, found := strings.Cut(section, header)
+		if !found {
+			t.Fatalf("section 7 of %s has no table that starts with %q", secretStoreDoc, header)
+		}
+		table, _, _ = strings.Cut(table, "\n\n")
+		var names []string
+		for _, match := range regexp.MustCompile("(?m)^\\| `([^`]+)`").FindAllStringSubmatch(table, -1) {
+			names = append(names, match[1])
+		}
+		return names
+	}
+	field := func(name string) string {
+		t.Helper()
+		return strings.Trim(first(`(?m)^    `+name+`: (?:str|int) = (.+)$`, script), `"`)
+	}
+
+	var actions []string
+	for _, name := range strings.Split(first(`choices=\(([^)]*)\)`, script), ", ") {
+		actions = append(actions, strings.Trim(name, `"`))
+	}
+	if got := cells("| Action |"); !slices.Equal(got, actions) {
+		t.Errorf("section 7 names the actions %q, and the script has %q", got, actions)
+	}
+	places := []string{field("server_dir") + "/", field("services_dir") + "/", field("data_parent") + "/data-<time>/", field("dropin")}
+	if got := cells("| Place on the host |"); !slices.Equal(got, places) {
+		t.Errorf("section 7 names the places %q, and the script has %q", got, places)
+	}
+	if field("certificate_days") != "3650" {
+		t.Errorf("certificates last %s days, not 10 years as the documents say", field("certificate_days"))
+	}
+	assertContainsAll(t, secretStoreDoc, compactText(section),
+		"- **Certificates last 10 years**, and the CA of each lasts a day longer, so the certificate is what ends first. `check` fails when one has less than "+field("renew_days")+" days left, and `configure` then makes a new one.")
+
+	runbook := mustRead(t, vaultSetupRunbook)
+	assertContainsAll(t, vaultSetupRunbook, runbook,
+		"**Run steps 4, 5, 7, 8 and 12 yourself, in your own terminal window.** Do not have an agent run them",
+		"sudo '$TOOL_DIR/vault_setup.sh' configure --new-signing-key ags --new-signing-key egs$ACCOUNTS\"",
+		"`check` fails from "+field("renew_days")+" days before the end of one.",
+		"sudo rm "+field("dropin")+" &&",
+		"`"+field("data_parent")+"/data-<time>`",
+		"`"+field("server_dir")+"/vault.hcl.before-data-<time>`",
+		"`sudo fuser -v "+field("lock")+"`",
+		"https://127.0.0.1:"+field("port"),
+		"Type `"+first(`(?m)^CONFIRMATION = "([^"]+)"$`, script)+"`.",
+	)
+	// Every step that handles the unseal key is one for the operator alone.
+	_, steps, _ := strings.Cut(runbook, "\n## How to use it?\n")
+	steps, _, _ = strings.Cut(steps, "\n## ")
+	var alone []string
+	for _, step := range strings.Split(steps, "\n### ")[1:] {
+		if regexp.MustCompile(`vault_setup\.sh' (?:init|configure|unseal)`).MatchString(step) {
+			number, _, _ := strings.Cut(step, ".")
+			alone = append(alone, number)
+		}
+	}
+	if want := []string{"4", "5", "7", "8", "12"}; !slices.Equal(alone, want) {
+		t.Errorf("the steps of %s that handle the unseal key are %q, and it names %q as the operator's own", vaultSetupRunbook, alone, want)
+	}
+	// What the runbook says the script prints is what the script prints.
+	for _, line := range []string{
+		"it is sealed: run unseal", ": run configure", "can do its work in Vault, and nothing else that was tried", ": run unseal", "Vault holds something that this script did not make: ",
+		"the audit log is written, without tokens", "What the journal holds from before can have tokens and secrets as plain text",
+		"going back did not work, look at ", " is missing or damaged, so nothing shows that Vault still has the same keys. ", " in Vault is not the one that ", "Vault does not have the key ",
+		" in Vault is not one that this script made: ", "another program on this host disturbed Vault while it made a root token. ", " have the same user ",
+		" has other members, who can read what is meant for ", " says: this systemd has other values for ",
+		"no new signing key was made", " does not name ", ", with which ", "so it is an old copy or that of another Vault, or somebody changed Vault. ", ". It came while the key ", " too, so Vault may do something else than this script set up. ", " can get settings from ", ", which others can change: ",
+		" must be a folder that belongs to root and that only root can change", " must be the folder with Vault's data, and no link. Put it back. ", "what ended the run: ",
+		" is new or was changed since systemd read its files, and the next start takes it. ", " starts something together with ", ", and does not belong to root. ",
+		" was not made by Vault, so somebody else could write there. ", " can be changed by others, so somebody may still have it open. ",
+		" has another name too, and others may change it there. ", " cannot be read or is too long: ", " new token", "was started with the variable ",
+		" as this script starts it, ", "systemd does not say which files it has read for ",
+		"Vault does not accept this unseal key", "Vault does not answer at ", "run this from a copy that only root can change. ",
+		"this needs a terminal: ", "another run of this script is under way: ", "can use Vault, as the user ", "if it runs", "Result: everything is as it should be",
+		"Vault is open. The action check says whether the services can use it", " days",
+	} {
+		if !strings.Contains(script, line) || !strings.Contains(runbook, line) {
+			t.Errorf("%q: in the script: %v, in the runbook: %v", line, strings.Contains(script, line), strings.Contains(runbook, line))
+		}
+	}
+
+	assertContainsAll(t, vaultSetupRunbook, runbook,
+		"| `vault.service comes from <file>, which others can change: …` | the line names the file or folder.",
+		"| `vault.service starts <program>, which others can change: …` | the line names the file or folder.",
+		"| `vault.service can get settings from <folder>, which others can change: …` | the end of the line names the folder that is open.",
+		"do step 6: it also names a file that systemd has not read yet. Remove every `vault.service` or `.conf` file there that nobody needs. Then do step 8 |",
+		"| `<file> is new or was changed since systemd read its files, and the next start takes it. …` | read the file, because `systemctl cat vault` may not show it yet.",
+		"| `<link> starts something together with vault.service, and does not belong to root. …` |",
+		"| `<file> was not made by Vault, so somebody else could write there. …` | do not restart Vault yet.",
+		"| `<path> can be changed by others, so somebody may still have it open. …`<br>`<file> has another name too, and others may change it there. …` | it is not enough to close the file.",
+		"When the line says `1 new token` or more, somebody else has all rights in Vault and made them while the script revoked the old ones: do step 11 |",
+		"It cannot say what is in there, so do step 11 |",
+		"| `<folder> must be a folder that belongs to root and that only root can change` |",
+		"| `<folder> must be the folder with Vault's data, and no link. Put it back. …` |")
+	for _, line := range []string{`("comes from", path)`, `("starts", unit.binary)`, `f"{L.unit} {how} {path}, which others can change: {exc}"`} {
+		if !strings.Contains(script, line) {
+			t.Errorf("the script no longer has %s, which the runbook goes by", line)
+		}
+	}
+
+	// The runbook's note about the probe of the host firewall has to go when
+	// the probe no longer looks for Vault.
+	firewall := mustRead(t, "scripts/internal/remote_alpha_host_firewall.py")
+	assertContainsAll(t, "scripts/internal/remote_alpha_host_firewall.py", firewall,
+		`{"label": "vault", "kind": "tcp", "host": vault, "port": settings["vault_port"], "expect": "connected"},`, `print(f"host to Vault source: unknown (no connection to `)
+	assertContainsAll(t, vaultSetupRunbook, runbook, "so it prints `FAIL vault` and `FAIL host to Vault source: unknown` once the new Vault runs.")
+
+	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md", compactText(mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")),
+		"The reset helper and the workload-auth bootstrap must not be used on it.",
+		"a run of that ES that reads a secret from Vault fails, while the ES answers as ready. The runbook [Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md), \"Rolling ES back\", says how to find out before a rollback and what the ways out are.")
+	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
+		"It does what step 8 does, and then makes one more key for each service that you name. `/etc/execution-substrate/secret-store/ags.json` and `egs.json` name the new keys last, with their public keys. Nothing else is different yet: AGS and EGS sign with the keys that their configurations name. Repeat it only if you want yet another key. A new key locks nobody out: whoever can log in as AGS or EGS, or has the unseal key, can sign with the new key too. Do step 10 or 11 for that. After a run that failed, was stopped or was cut off, look at `ags.json` and `egs.json` first, because the new key may be there already. Step 8 puts right what such a run left behind.",
+		"If it is a signing key, the settings file of its service can also be an old copy: see the line `<file> does not name <key>, …`.",
+		"| the next lines name what Vault holds that this script did not make. Find out who made it. When it is gone, do step 12 again |",
+		"| find out who made it, as in the lines above. Then do step 8, which deletes the key, and step 12 again |",
+		"| the service goes on signing. Put the newest file of this Vault back, for example from a backup, and do step 8. If you do not have it, remove the file with `sudo rm <file>` and do step 8: it writes the file again with every key that Vault has for the service. A key that Vault no longer has is lost, and a service that signs with it needs the next one: step 12. Compare their public keys with those that the readers of its signatures trust, as the script says. If nobody put an old file there, somebody changed Vault: look in the audit log (Notes) |")
+	// The commands between these two are run by the script's own tests.
+	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
+		"### If others could write to Vault's files Whoever could write to one of these files may have it open still, and nothing shows that. So Vault gets new files with the same content, and the old ones stay beside them. The line that `check` printed names the data folder, `data-<time>`. Put this time in here, five times. Keep the `chmod 700`: without it others can open the new files too, while they are made.",
+		"Then do step 8, which starts Vault and asks for the unseal key. If Vault does not accept the key, or if the script says that a signing key is another one or is missing, somebody has put other data there: do step 11. If everything is as it should be, the data is that of your Vault. It can still be an older state of it, so store the secrets that ES reads again. Then delete the old files, with `sudo rm -r /var/lib/execution-substrate-vault/open-<time>`.",
+		"If the first line stays, systemd gives the variable to every service: look for it in `systemctl show-environment` and in `/etc/systemd/system.conf`, and take it out there |")
+
+	// A rollback of ES cannot say that its runs have lost their Vault, so the
+	// two places where an operator decides about it do.
+	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),
+		"- **Runs that read secrets from that Vault fail from then on.** Find out in step 3 whether the host has such runs. An older ES can bring them back later: read \"Rolling ES back\" below before you roll an ES upgrade back.",
+		"So after step 4 every run that reads a secret from Vault fails, and all others work as before. If you need runs that read secrets, stop here.",
+		"## Rolling ES back The rollback of an ES upgrade (`scripts/remote_alpha_upgrade_es.sh rollback`) can bring back an older ES that gives its runs a login for Vault. That ES starts and answers as ready, and neither the rollback nor a health check says that its runs can no longer read a secret from Vault.",
+		"- As long as no service uses the new Vault, bring the Vault from before back too: step 9, then open it with its own unseal key.",
+		"ssh \"$BOX_SSH\" \"sudo rm "+field("services_dir")+"/<service>.pem\"",
+	)
+	assertContainsAll(t, ".docs/system_overview/boundaries.md", mustRead(t, ".docs/system_overview/boundaries.md"),
+		"The Vault that keeps the services' own secrets is not part of this proof: its setup is `scripts/vault_setup.sh` ([secret store](secret_store.md), section 7)")
+}
