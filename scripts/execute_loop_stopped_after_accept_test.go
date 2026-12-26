@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -277,6 +278,7 @@ func TestExecuteLoopStoppedBeforeSubmitReportsItsPhase(t *testing.T) {
 }
 
 func TestExecuteLoopInputFailuresKeepTheInternalFailure(t *testing.T) {
+	tracebackLine := regexp.MustCompile(`line [0-9]+, in <module>`)
 	wantNext, err := runClientFailuresFunction(t, "client_next_step_for_category", inputCategory, "internal")
 	if err != nil {
 		t.Fatalf("expected internal next step: %v %s", err, wantNext)
@@ -318,7 +320,7 @@ func TestExecuteLoopInputFailuresKeepTheInternalFailure(t *testing.T) {
 				delete(publish, "derivation")
 			},
 			wantOutput: func(t *testing.T, specPath string) string {
-				return "Traceback (most recent call last):\n  File \"<stdin>\", line 45, in <module>\nKeyError: 'derivation'\n"
+				return "Traceback (most recent call last):\n  File \"<stdin>\", line N, in <module>\nKeyError: 'derivation'\n"
 			},
 		},
 	} {
@@ -350,8 +352,10 @@ func TestExecuteLoopInputFailuresKeepTheInternalFailure(t *testing.T) {
 			if len(run.calls) != 0 {
 				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
 			}
-			if want := tc.wantOutput(t, specPath); run.output != want {
-				t.Fatalf("output\n  %q\nwant\n  %q", run.output, want)
+			// The line number of a traceback moves with every change of the program.
+			output := tracebackLine.ReplaceAllString(run.output, "line N, in <module>")
+			if want := tc.wantOutput(t, specPath); output != want {
+				t.Fatalf("output\n  %q\nwant\n  %q", output, want)
 			}
 			summary := readExecuteLoopSummary(t, run)
 			if summary.OK ||
