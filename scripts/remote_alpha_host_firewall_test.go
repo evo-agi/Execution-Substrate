@@ -3046,12 +3046,12 @@ echo "$REMOTE_ALPHA_HOST_FIREWALL_CLOCK $REMOTE_ALPHA_HOST_FIREWALL_LOCK"`,
 func TestRemoteAlphaHostFirewallApplyConfirmAndRollbackRunOneAtATime(t *testing.T) {
 	t.Parallel()
 	env, state, _, _ := appliedHostFirewallFakes(t)
-	var path string
+	set := map[string]string{}
 	for _, entry := range env {
-		if k, v, _ := strings.Cut(entry, "="); k == "REMOTE_ALPHA_HOST_FIREWALL_LOCK" {
-			path = v
-		}
+		k, v, _ := strings.Cut(entry, "=")
+		set[k] = v
 	}
+	path := set["REMOTE_ALPHA_HOST_FIREWALL_LOCK"]
 	// Another account that can open the file could hold the lock.
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0o600 {
@@ -3088,8 +3088,36 @@ func TestRemoteAlphaHostFirewallApplyConfirmAndRollbackRunOneAtATime(t *testing.
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	if stdout, stderr, code := runHostFirewall(t, env, "--confirm"); code != 0 {
-		t.Fatalf("confirm after the other run has ended: exit %d\n%s\n%s", code, stdout, stderr)
+	// A run holds the lock until it has ended, and no other run can share it.
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asks, seen := t.TempDir(), filepath.Join(state, "lock-seen")
+	writeExecutable(t, asks, "systemctl", fmt.Sprintf(`#!/bin/sh
+%q -I -c 'import fcntl, sys
+try:
+    fcntl.flock(open(sys.argv[1]), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    print("free")
+except BlockingIOError:
+    print("held")' %q >>%q
+exec %q "$@"
+`, python, path, seen, filepath.Join(filepath.SplitList(set["PATH"])[0], "systemctl")))
+	env = append(append([]string{}, env...), "PATH="+asks+string(filepath.ListSeparator)+set["PATH"])
+	for _, mode := range []string{"--confirm", "--rollback", "--apply"} {
+		// The stand-in for install makes no folder.
+		if err := os.MkdirAll(set["REMOTE_ALPHA_HOST_FIREWALL_RUN_DIR"], 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if stdout, stderr, code := runHostFirewall(t, env, mode); code != 0 {
+			t.Fatalf("%s after the other run has ended: exit %d\n%s\n%s", mode, code, stdout, stderr)
+		}
+		if got := readIfExists(seen); strings.ReplaceAll(got, "held\n", "") != "" {
+			t.Fatalf("%s must hold the lock for itself alone while it works, got:\n%s", mode, got)
+		}
+		if err := os.Remove(seen); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
