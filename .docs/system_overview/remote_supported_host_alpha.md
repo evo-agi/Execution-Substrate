@@ -7532,14 +7532,14 @@ Required behavior for this helper:
   one that lost its connection where `sudo` needs a password. So before the
   start, in the same `sudo`, the helper gives systemd a small service that waits
   180 seconds and then stops Vault, and takes it back after the init. It is no
-  timer, because systemd counts the time of a timer from zero again when it
-  reloads. A restart of the service, as after an update of a library, does not
-  begin the 180 seconds again, and systemd starts it again when it was killed.
-  It asks again when the stop fails, as it does while systemd re-executes
-  itself. Each Vault unit has its own service, for example
-  `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
-  start Vault. The helper asks systemd once for the name of the unit, before it
-  changes anything, and refuses without an answer
+  timer, because systemd counts the time of one set with `--on-active` from zero
+  again when it reloads. A restart of the service, as after an update of a
+  library, does not begin the 180 seconds again, and systemd starts it again when
+  it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
+  fails, as it does while systemd re-executes itself. Each Vault unit has its own
+  service, for example `remote-alpha-vault-reset-guard-vault.service`. Without
+  it the helper does not start Vault. The helper asks systemd once for the name
+  of the unit, before it changes anything, and refuses without an answer
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
   initialized. Then take back that service also when an earlier run has left it
 - let one `--execute-reset` or `--unseal-only` at a time run on the host, and
