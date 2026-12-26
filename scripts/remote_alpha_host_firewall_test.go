@@ -1965,7 +1965,7 @@ func TestRemoteAlphaHostFirewallApplyConfirmRollbackOrderWithFakes(t *testing.T)
 		t.Fatalf("the rollback timer must be armed before the ruleset loads:\n%s", calls)
 	}
 	// Not a timer of systemd: a reload of systemd starts its time again.
-	if want := "systemd-run --quiet --collect --property=Restart=on-abnormal --unit=es-host-firewall-rollback --description=Roll back an unconfirmed es-host-firewall apply " +
+	if want := "systemd-run --quiet --collect --property=Restart=on-abnormal --property=StartLimitIntervalSec=0 --property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM --unit=es-host-firewall-rollback --description=Roll back an unconfirmed es-host-firewall apply " +
 		"/bin/sh -c " + hostFirewallRollbackCommand + " sh 1180 " + filepath.Join(root, "run", "rollback.sh") + " " + envValue("REMOTE_ALPHA_HOST_FIREWALL_CLOCK") + " " + filepath.Join(fakeBin, "sleep") + "\n"; !strings.Contains(calls, want) {
 		t.Fatalf("got the commands\n%s\nwant the rollback timer to be %q", calls, want)
 	}
@@ -2994,7 +2994,8 @@ func TestRemoteAlphaHostFirewallApplyAnnouncesTheTimeOfTheRollback(t *testing.T)
 	stdout, stderr, code := runHostFirewall(t, env, "--apply")
 	ended := time.Now()
 	announced := regexp.MustCompile(`(?m)^ROLLBACK at (.*?) unless confirmed\.`).FindStringSubmatch(stdout)
-	if code != 0 || announced == nil {
+	// What the commands say that may fail, such as reset-failed, is not shown.
+	if code != 0 || announced == nil || stderr != "" {
 		t.Fatalf("apply: exit %d\n%s\n%s", code, stdout, stderr)
 	}
 	// Not every date command can add seconds.

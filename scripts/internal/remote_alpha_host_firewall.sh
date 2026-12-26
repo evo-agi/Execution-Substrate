@@ -865,10 +865,12 @@ remote_alpha_host_firewall_apply() {
   # counts the time of such a timer from zero again when it reloads. The service is
   # told when to roll back, not how long to wait, because it may be restarted:
   # needrestart does that after an update of a library, and systemd when it was
-  # killed. A stop ends the wait. When the rollback has begun, a stop waits for its
-  # end.
+  # killed. For systemd some signals mean an orderly end, so they are named, and
+  # there is no limit to how often. A stop ends the wait. When the rollback has
+  # begun, a stop waits for its end.
   systemctl reset-failed "${remote_alpha_host_firewall_rollback_unit}.service" >/dev/null 2>&1 || true
-  if ! systemd-run --quiet --collect --property=Restart=on-abnormal --unit="${remote_alpha_host_firewall_rollback_unit}" \
+  if ! systemd-run --quiet --collect --property=Restart=on-abnormal --property=StartLimitIntervalSec=0 \
+    --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --unit="${remote_alpha_host_firewall_rollback_unit}" \
     --description="Roll back an unconfirmed es-host-firewall apply" \
     /bin/sh -c 'while IFS=. read -r now rest <"$3" && [ "$now" -lt "$1" ]; do "$4" 1; done; trap "" TERM; exec /bin/sh "$2"' \
     sh "${deadline}" "${run_dir}/rollback.sh" "${REMOTE_ALPHA_HOST_FIREWALL_CLOCK}" "$(command -v sleep)"; then
