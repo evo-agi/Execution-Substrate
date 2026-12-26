@@ -1,6 +1,8 @@
 package scripts_test
 
 import (
+	"context"
+	"crypto/sha1"
 	"debug/buildinfo"
 	"encoding/json"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The builds of the service upgrade and the ES upgrade run go with GOWORK=off
@@ -458,6 +461,183 @@ else:
 	}
 }
 
+const blobProblemProbeTimeout = 60 * time.Second
+
+const blobProblemProbe = `import errno, importlib.util, json, os, stat, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+real_open = os.open
+opened = []
+def tracked_open(*args, **kwargs):
+    fd = real_open(*args, **kwargs)
+    opened.append(fd)
+    return fd
+os.open = tracked_open
+real_fdopen = os.fdopen
+def tracked_fdopen(fd, *args, **kwargs):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise IsADirectoryError(errno.EISDIR, "Is a directory")
+    return real_fdopen(fd, *args, **kwargs)
+os.fdopen = tracked_fdopen
+try:
+    result = tool.blob_problem(sys.argv[2], sys.argv[3].encode("ascii"), sys.argv[4])
+except BaseException as exc:
+    result = "raised " + type(exc).__name__ + ": " + str(exc)
+if result is None:
+    result = ""
+left_open = []
+for fd in opened:
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        if exc.errno == errno.EBADF:
+            continue
+    left_open.append(fd)
+print(json.dumps({"result": result, "left_open": left_open}))
+`
+
+func runBlobProblem(t *testing.T, program, path string, mode []byte, oid string) (string, []int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), blobProblemProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", blobProblemProbe, repoPath(program), path, string(mode), oid)
+	cmd.Dir = t.TempDir()
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("%s blob_problem on %s did not finish within %s\n%s", program, path, blobProblemProbeTimeout, output)
+	}
+	if err != nil {
+		t.Fatalf("%s blob_problem on %s: %v\n%s", program, path, err, output)
+	}
+	var got struct {
+		Result   string `json:"result"`
+		LeftOpen []int  `json:"left_open"`
+	}
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatalf("%s printed %q: %v", program, output, err)
+	}
+	return got.Result, got.LeftOpen
+}
+
+func gitBlobOID(content []byte) string {
+	header := fmt.Sprintf("blob %d\x00", len(content))
+	return fmt.Sprintf("%x", sha1.Sum(append([]byte(header), content...)))
+}
+
+func writeBlobFixture(t *testing.T, path string, content []byte, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type blobFixture struct {
+	path, controlPath string
+	mode, controlMode []byte
+	oid               string
+}
+
+// blob_problem compares a file's kind, git mode, executable bit, no-follow
+// open and nonblocking open with the commit's blob and object id. Each row
+// gives it the one wrong property its check refuses, with the bytes and
+// object id right, and a control with the right kind and mode that it accepts.
+func TestScriptsBuildsBlobProblemChecksKindModeAndBits(t *testing.T) {
+	t.Parallel()
+	rows := []struct {
+		name  string
+		setup func(t *testing.T, dir string) blobFixture
+	}{
+		{"link mode on a regular file", func(t *testing.T, dir string) blobFixture {
+			data := []byte("target\n")
+			path := filepath.Join(dir, "regular")
+			writeBlobFixture(t, path, data, 0o644)
+			return blobFixture{path: path, controlPath: path, mode: []byte("120000"), controlMode: []byte("100644"), oid: gitBlobOID(data)}
+		}},
+		{"folder with mode 100755", func(t *testing.T, dir string) blobFixture {
+			folder := filepath.Join(dir, "folder")
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			control := filepath.Join(dir, "control")
+			writeBlobFixture(t, control, nil, 0o755)
+			return blobFixture{path: folder, controlPath: control, mode: []byte("100755"), controlMode: []byte("100755"), oid: gitBlobOID(nil)}
+		}},
+		{"empty pipe as mode 100644", func(t *testing.T, dir string) blobFixture {
+			fifo := filepath.Join(dir, "fifo")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			control := filepath.Join(dir, "control")
+			writeBlobFixture(t, control, nil, 0o644)
+			return blobFixture{path: fifo, controlPath: control, mode: []byte("100644"), controlMode: []byte("100644"), oid: gitBlobOID(nil)}
+		}},
+		{"empty pipe as mode 100755", func(t *testing.T, dir string) blobFixture {
+			fifo := filepath.Join(dir, "fifo")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(fifo, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			control := filepath.Join(dir, "control")
+			writeBlobFixture(t, control, nil, 0o755)
+			return blobFixture{path: fifo, controlPath: control, mode: []byte("100755"), controlMode: []byte("100755"), oid: gitBlobOID(nil)}
+		}},
+		{"link to a file with its bytes", func(t *testing.T, dir string) blobFixture {
+			data := []byte("target\n")
+			target := filepath.Join(dir, "target")
+			writeBlobFixture(t, target, data, 0o644)
+			link := filepath.Join(dir, "link")
+			if err := os.Symlink("target", link); err != nil {
+				t.Fatal(err)
+			}
+			return blobFixture{path: link, controlPath: target, mode: []byte("100644"), controlMode: []byte("100644"), oid: gitBlobOID(data)}
+		}},
+		{"plain file for executable mode", func(t *testing.T, dir string) blobFixture {
+			data := []byte("payload\n")
+			path := filepath.Join(dir, "plain")
+			writeBlobFixture(t, path, data, 0o644)
+			return blobFixture{path: path, controlPath: path, mode: []byte("100755"), controlMode: []byte("100644"), oid: gitBlobOID(data)}
+		}},
+		{"executable file for plain mode", func(t *testing.T, dir string) blobFixture {
+			data := []byte("payload\n")
+			path := filepath.Join(dir, "executable")
+			writeBlobFixture(t, path, data, 0o755)
+			return blobFixture{path: path, controlPath: path, mode: []byte("100644"), controlMode: []byte("100755"), oid: gitBlobOID(data)}
+		}},
+	}
+	for _, program := range sharedBuildBlockCarriers {
+		program := program
+		for _, tc := range rows {
+			tc := tc
+			t.Run(filepath.Base(program)+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				fixture := tc.setup(t, t.TempDir())
+				result, leftOpen := runBlobProblem(t, program, fixture.path, fixture.mode, fixture.oid)
+				if result != "differs from the commit" || len(leftOpen) != 0 {
+					t.Fatalf("%s %s: answered %q leaving descriptors %v open, want %q and none open",
+						program, tc.name, result, leftOpen, "differs from the commit")
+				}
+				control, controlOpen := runBlobProblem(t, program, fixture.controlPath, fixture.controlMode, fixture.oid)
+				if control != "" || len(controlOpen) != 0 {
+					t.Fatalf("%s %s control: answered %q leaving descriptors %v open, want no problem and none open",
+						program, tc.name, control, controlOpen)
+				}
+			})
+		}
+	}
+}
+
 // blob_problem promises to open nothing but a regular file and to answer
 // "differs from the commit" for anything else, also where the platform
 // refuses to wrap a folder in a file object. No descriptor may stay open.
@@ -499,34 +679,6 @@ func TestScriptsBuildsBlobProblemRefusesNonRegularFilesAndLeavesNoDescriptor(t *
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	const probe = `import errno, importlib.util, json, os, stat, sys
-spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
-tool = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tool)
-real_open = os.open
-opened = []
-def tracked_open(*args, **kwargs):
-    fd = real_open(*args, **kwargs)
-    opened.append(fd)
-    return fd
-os.open = tracked_open
-real_fdopen = os.fdopen
-def tracked_fdopen(fd, *args, **kwargs):
-    if stat.S_ISDIR(os.fstat(fd).st_mode):
-        raise IsADirectoryError(errno.EISDIR, "Is a directory")
-    return real_fdopen(fd, *args, **kwargs)
-os.fdopen = tracked_fdopen
-result = tool.blob_problem(sys.argv[2], b"100644", "0" * 40)
-left_open = []
-for fd in opened:
-    try:
-        os.fstat(fd)
-    except OSError as exc:
-        if exc.errno == errno.EBADF:
-            continue
-    left_open.append(fd)
-print(json.dumps({"result": result, "left_open": left_open}))
-`
 	for _, program := range sharedBuildBlockCarriers {
 		program := program
 		for _, entry := range []struct {
@@ -541,22 +693,10 @@ print(json.dumps({"result": result, "left_open": left_open}))
 			entry := entry
 			t.Run(filepath.Base(program)+"/"+entry.name, func(t *testing.T) {
 				t.Parallel()
-				cmd := exec.Command("python3", "-I", "-B", "-c", probe, repoPath(program), entry.path)
-				cmd.Dir = t.TempDir()
-				output, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s %s: %v\n%s", program, entry.name, err, output)
-				}
-				var got struct {
-					Result   string `json:"result"`
-					LeftOpen []int  `json:"left_open"`
-				}
-				if err := json.Unmarshal(output, &got); err != nil {
-					t.Fatalf("%s printed %q: %v", program, output, err)
-				}
-				if got.Result != "differs from the commit" || len(got.LeftOpen) != 0 {
+				result, leftOpen := runBlobProblem(t, program, entry.path, []byte("100644"), strings.Repeat("0", 40))
+				if result != "differs from the commit" || len(leftOpen) != 0 {
 					t.Fatalf("%s %s answered %q leaving descriptors %v open, want %q and none open",
-						program, entry.name, got.Result, got.LeftOpen, "differs from the commit")
+						program, entry.name, result, leftOpen, "differs from the commit")
 				}
 			})
 		}

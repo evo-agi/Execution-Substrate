@@ -113,6 +113,69 @@ func TestCheckFoldersHoldsEveryBlobFolderToTheRule(t *testing.T) {
 	}
 }
 
+// ARS holds a bad blob folder beside a sound one to the rule, at the first
+// level and one level lower, after it has accepted the sound one.
+func TestCheckFoldersLooksAtEveryBlobFolderBesideASoundOne(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		lower bool
+		kind  string
+	}{
+		{"a link at the first level", false, "link"},
+		{"a writable folder at the first level", false, "write"},
+		{"a link one level lower", true, "link"},
+		{"a writable folder one level lower", true, "write"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store, err := NewFilesystemStore(t.TempDir())
+			must(t, err)
+			parent := filepath.Join(store.RootDir(), "sha256")
+			if test.lower {
+				parent = filepath.Join(parent, "aa")
+			}
+			sound, bad := filepath.Join(parent, "aa"), filepath.Join(parent, "bb")
+			if test.lower {
+				sound, bad = filepath.Join(parent, "cc"), filepath.Join(parent, "dd")
+			}
+			must(t, os.MkdirAll(sound, 0o755))
+			var want string
+			switch test.kind {
+			case "link":
+				must(t, os.Symlink(sound, bad))
+				want = "the blob folder " + bad + " is a link: name what it points to, by a path with no link"
+			case "write":
+				must(t, os.Mkdir(bad, 0o755))
+				must(t, os.Chmod(bad, 0o757))
+				want = "the blob folder " + bad + " has mode 0757: remove its group and other write permission (chmod go-w)"
+			}
+			requireRefusal(t, test.name, store.CheckFolders(), want)
+		})
+	}
+}
+
+// ARS reports a blob folder that it may not list.
+func TestCheckFoldersRefusesABlobFolderItCannotList(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can list a folder whose mode is 0300")
+	}
+	store, err := NewFilesystemStore(t.TempDir())
+	must(t, err)
+	folder := filepath.Join(store.RootDir(), "sha256", "aa")
+	must(t, os.MkdirAll(folder, 0o755))
+	must(t, os.Chmod(folder, 0o300))
+	t.Cleanup(func() {
+		must(t, os.Chmod(folder, 0o755))
+	})
+	err = store.CheckFolders()
+	want := "list the blob folder: open " + folder + ": permission denied"
+	if err == nil || err.Error() != want {
+		t.Fatalf("CheckFolders = %v, want %s", err, want)
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("CheckFolders error %v does not wrap permission denied", err)
+	}
+}
+
 // requireNoBlob says that ARS neither finds, serves nor accepts the blob at
 // path again, each with a refusal that ends in want.
 func requireNoBlob(t *testing.T, name string, store *FilesystemStore, digest string, content []byte, want string) {

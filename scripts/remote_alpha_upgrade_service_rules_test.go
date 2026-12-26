@@ -235,6 +235,38 @@ upgrade.restore(report, {}, [], [], [])
 print(json.dumps({"failed_sync": report.get("failed_sync")}))
 `
 
+const serviceUpgradeRulesWaitPollsScript = `
+import importlib.util, json, os, sys, types
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+os.environ["SERVICE_UPGRADE_TEST_WAIT_SECONDS"] = sys.argv[3]
+clock = [0.0]
+polls = []
+sleeps = []
+
+def sleep(seconds):
+    sleeps.append(seconds)
+    clock[0] += seconds
+
+def monotonic():
+    return clock[0]
+
+upgrade.time = types.SimpleNamespace(monotonic=monotonic, sleep=sleep)
+
+def up(doc):
+    polls.append(clock[0])
+    return False, {"unit": "active", "health": {}}
+
+upgrade.up = up
+ok, seen, missing = upgrade.wait_until_up({}, ())
+print(json.dumps({"ok": ok, "polls": polls, "sleeps": sleeps, "elapsed": clock[0], "missing": missing}))
+`
+
 func serviceUpgradeRulesEditConfig(t *testing.T, h *agsHost, change func(map[string]any)) {
 	t.Helper()
 	doc := agsConfigDoc(t, h.read(h.config()))
@@ -384,8 +416,9 @@ func TestServiceUpgradeRulesConfigAddressRefusesBadShapeAndPortLimits(t *testing
 			serviceUpgradeRulesEditConfig(t, h, tc.change)
 			before := h.tree()
 			report, _, code := h.check()
-			if code != 1 || !strings.Contains(strings.Join(problemsOf(report), "\n"), "http.bind_address") {
-				t.Fatalf("check: exit %d problems %q", code, problemsOf(report))
+			const want = "ars.json has no http.bind_address (an address without a port) and http.port"
+			if code != 1 || !strings.Contains(strings.Join(problemsOf(report), "\n"), want) {
+				t.Fatalf("check: exit %d problems %q, want the refusal %q", code, problemsOf(report), want)
 			}
 			requireSameTree(t, "a refused check", before, h.tree())
 		})
@@ -1173,14 +1206,34 @@ func TestServiceUpgradeRulesFailedRollbackReportsExceptionAndRecordFailure(t *te
 
 func TestServiceUpgradeRulesWaitPollsOnceASecondNotContinuously(t *testing.T) {
 	t.Parallel()
+	const waitSeconds = 2
 	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
 	h.mark("unhealthy-es-after-restart-1", "")
-	h.env = append(h.env, "SERVICE_UPGRADE_TEST_WAIT_SECONDS=2")
+	h.env = append(h.env, fmt.Sprintf("SERVICE_UPGRADE_TEST_WAIT_SECONDS=%d", waitSeconds))
 	if _, _, code := h.apply(); code != 1 {
 		t.Fatalf("apply: exit %d, want failure", code)
 	}
 	if calls := len(h.calls("curl")); calls > 80 {
 		t.Fatalf("apply made %d curl calls while waiting 2 seconds", calls)
+	}
+	out := serviceUpgradeRulesRunPython(t, serviceUpgradeRulesWaitPollsScript, t.TempDir(), fmt.Sprint(waitSeconds))
+	var got struct {
+		Ok      bool      `json:"ok"`
+		Polls   []float64 `json:"polls"`
+		Sleeps  []float64 `json:"sleeps"`
+		Elapsed float64   `json:"elapsed"`
+		Missing string    `json:"missing"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("wait polls output %q: %v", out, err)
+	}
+	if got.Ok || len(got.Polls) < 2 || got.Elapsed != float64(waitSeconds) {
+		t.Fatalf("wait polled %d times in %v s with sleeps %v, ok=%v, missing=%q", len(got.Polls), got.Elapsed, got.Sleeps, got.Ok, got.Missing)
+	}
+	maxPolls := int(got.Elapsed/0.5) + 1
+	if len(got.Polls) > maxPolls {
+		t.Fatalf("wait polled %d times in %v s with sleeps %v, want at most %d: at least half a second between polls",
+			len(got.Polls), got.Elapsed, got.Sleeps, maxPolls)
 	}
 }
 

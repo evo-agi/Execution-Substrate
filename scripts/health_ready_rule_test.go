@@ -326,7 +326,7 @@ while [ $# -gt 0 ]; do
     --cacert|--cert|--key) shift 2 ;;
     --output) out=$2; shift 2 ;;
     --write-out) format=$2; shift 2 ;;
-    -*) echo "fake curl: unexpected option $1" >&2; exit 97 ;;
+    -*) echo "fake curl: refuses argument $1" >&2; exit 100 ;;
     *) url=$1; shift ;;
   esac
 done
@@ -597,31 +597,57 @@ func TestEveryHealthProbeInScriptsAppliesTheReadyRule(t *testing.T) {
 }
 
 // writeHealthProbeCurlStandIn writes a curl stand-in for the health probes
-// that require HTTP 200. It answers with FAKE_CURL_HEALTH_BODY, when set, or
-// a ready answer, and with FAKE_CURL_HEALTH_STATUS, when set, or 200. It
-// prints what --write-out asks for with %{http_code} replaced, as curl does,
-// and fails a status of 400 or more as --fail-with-body does. With
-// FAKE_CURL_HEALTH_CUT_OFF=1 it writes the answer and status, then breaks off
-// with curl's exit 18 as a truncated transfer does.
+// that require HTTP 200. It accepts only the options those probes pass and
+// refuses any other, naming it and exiting 100, which curl does not use, so
+// that -k, --insecure or --location cannot be added unnoticed. It answers
+// with FAKE_CURL_HEALTH_BODY, when set, or a ready answer, and with
+// FAKE_CURL_HEALTH_STATUS, when set, or 200. It prints what --write-out asks
+// for with %{http_code} replaced, as curl does, and fails a status of 400 or
+// more as --fail-with-body does. With FAKE_CURL_HEALTH_CUT_OFF=1 it writes
+// the answer and status, then breaks off with curl's exit 18 as a truncated
+// transfer does.
 func writeHealthProbeCurlStandIn(t *testing.T, dir string) {
 	t.Helper()
 	writeExecutable(t, dir, "curl", `#!/bin/bash
+set -u
 body='{"status":"healthy","ready":true}'
 if [ "${FAKE_CURL_HEALTH_BODY+x}" = "x" ]; then
   body="${FAKE_CURL_HEALTH_BODY}"
 fi
 status="${FAKE_CURL_HEALTH_STATUS:-200}"
 wformat=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--write-out" ]; then
-    wformat="$arg"
-    prev=""
-    continue
-  fi
-  if [ "$arg" = "--write-out" ]; then
-    prev="--write-out"
-  fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fail-with-body|--silent|--show-error)
+      shift
+      ;;
+    --connect-timeout|--max-time|--cacert|--cert|--key|--resolve)
+      if [ $# -lt 2 ]; then
+        echo "fake curl: missing value for $1" >&2
+        exit 100
+      fi
+      shift 2
+      ;;
+    --write-out)
+      if [ $# -lt 2 ]; then
+        echo "fake curl: missing value for $1" >&2
+        exit 100
+      fi
+      wformat="$2"
+      shift 2
+      ;;
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $1" >&2
+      exit 100
+      ;;
+    -*)
+      echo "fake curl: unknown argument $1" >&2
+      exit 100
+      ;;
+    *)
+      shift
+      ;;
+  esac
 done
 printf '%s' "$body"
 if [ -n "$wformat" ] && [ "${FAKE_CURL_HEALTH_OMIT_STATUS:-}" != "1" ]; then

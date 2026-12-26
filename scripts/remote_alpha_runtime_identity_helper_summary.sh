@@ -582,7 +582,6 @@ def write_json(payload):
             tmp.unlink()
         except FileNotFoundError:
             pass
-    os.chmod(OUTPUT, 0o644)
     print(f"wrote {OUTPUT}")
 
 

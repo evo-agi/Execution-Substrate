@@ -428,6 +428,7 @@ type runtimeSecurityBoundaryFixtureResult struct {
 	output          []byte
 	err             error
 	mutationLogPath string
+	fixtureDir      string
 }
 
 func runRuntimeSecurityBoundaryCVEFixture(
@@ -438,12 +439,39 @@ func runRuntimeSecurityBoundaryCVEFixture(
 	args ...string,
 ) runtimeSecurityBoundaryFixtureResult {
 	t.Helper()
+	return runRuntimeSecurityBoundaryCVEFixtureWithModprobePolicy(
+		t,
+		cve31431Classification,
+		moduleLoaded,
+		autoloadBlocked,
+		"",
+		args...,
+	)
+}
+
+func runRuntimeSecurityBoundaryCVEFixtureWithModprobePolicy(
+	t *testing.T,
+	cve31431Classification string,
+	moduleLoaded bool,
+	autoloadBlocked bool,
+	modprobePolicy string,
+	args ...string,
+) runtimeSecurityBoundaryFixtureResult {
+	t.Helper()
 
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "bin")
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
 		t.Fatalf("mkdir fake bin: %v", err)
 	}
+	if modprobePolicy != "" {
+		writeRuntimeSecurityBoundaryTestFile(t, tmpDir, "etc/modprobe.d/algif.conf", modprobePolicy)
+	}
+	pythonPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("look up python3: %v", err)
+	}
+	writeExecutable(t, fakeBin, "python3", runtimeSecurityBoundaryPythonStandIn(pythonPath, false))
 
 	runtimeSupportPath := filepath.Join(tmpDir, "bin", "es-runtime-support")
 	if err := os.WriteFile(runtimeSupportPath, []byte("runtime-support\n"), 0o755); err != nil {
@@ -488,7 +516,11 @@ exit 1
 	baseArgs = append(baseArgs, args...)
 	output, err := runRemoteRuntimeSecurityBoundaryCheckScript(
 		t,
-		envWithPath(fakeBin, "REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_MODULES_PATH="+procModulesPath),
+		envWithPath(
+			fakeBin,
+			"FAKE_DATA_DIR="+tmpDir,
+			"REMOTE_ALPHA_RUNTIME_SECURITY_BOUNDARY_PROC_MODULES_PATH="+procModulesPath,
+		),
 		baseArgs...,
 	)
 	return runtimeSecurityBoundaryFixtureResult{
@@ -496,6 +528,7 @@ exit 1
 		output:          output,
 		err:             err,
 		mutationLogPath: mutationLogPath,
+		fixtureDir:      tmpDir,
 	}
 }
 
@@ -938,6 +971,131 @@ func TestRemoteAlphaRuntimeSecurityBoundaryCVE31431UnknownVendorStateBlocks(t *t
 	}
 }
 
+func TestRemoteAlphaRuntimeSecurityBoundaryCVE31431FixtureControlsModprobePolicy(t *testing.T) {
+	t.Parallel()
+
+	t.Run("policy file in fixture folder blocks autoload", func(t *testing.T) {
+		t.Parallel()
+
+		result := runRuntimeSecurityBoundaryCVEFixtureWithModprobePolicy(
+			t,
+			"vulnerable",
+			false,
+			false,
+			"install algif_aead /bin/false\n",
+		)
+		cveReadiness := mustJSONMapField(t, result.payload, "cve_readiness")
+		cve31431 := mustJSONMapField(t, cveReadiness, "cve_2026_31431")
+		algif := mustJSONMapField(t, cveReadiness, "algif_aead")
+		policyPath := filepath.Join(result.fixtureDir, "etc", "modprobe.d", "algif.conf")
+		sources := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		blockingSource := fmt.Sprint(algif["algif_aead_blocking_policy_source"])
+		if algif["algif_aead_autoload_blocked"] != true ||
+			algif["algif_aead_mitigation_verified"] != true ||
+			cve31431["classification"] != "mitigated_not_fixed" ||
+			!strings.HasPrefix(blockingSource, policyPath+":1:") ||
+			len(sources) != 5 ||
+			sources[0] != policyPath {
+			t.Fatalf(
+				"fixture policy file: algif=%v cve=%v sources=%v blocking=%q, want blocked from %s",
+				algif,
+				cve31431,
+				sources,
+				blockingSource,
+				policyPath,
+			)
+		}
+	})
+
+	t.Run("without fixture policy file nothing blocks autoload", func(t *testing.T) {
+		t.Parallel()
+
+		result := runRuntimeSecurityBoundaryCVEFixture(t, "vulnerable", false, false)
+		cveReadiness := mustJSONMapField(t, result.payload, "cve_readiness")
+		cve31431 := mustJSONMapField(t, cveReadiness, "cve_2026_31431")
+		algif := mustJSONMapField(t, cveReadiness, "algif_aead")
+		sources := jsonStringSlice(t, algif["algif_aead_policy_checked_sources"])
+		wantSources := []string{
+			filepath.Join(result.fixtureDir, "etc", "modprobe.d") + ":not_present",
+			filepath.Join(result.fixtureDir, "lib", "modprobe.d") + ":not_present",
+			filepath.Join(result.fixtureDir, "usr", "lib", "modprobe.d") + ":not_present",
+			"modprobe --showconfig:returncode=0",
+			"modprobe -n -v algif_aead:returncode=0",
+		}
+		if algif["algif_aead_autoload_blocked"] != false ||
+			algif["algif_aead_mitigation_verified"] != false ||
+			cve31431["classification"] != "vulnerable" ||
+			strings.Join(sources, "\n") != strings.Join(wantSources, "\n") {
+			t.Fatalf(
+				"without fixture policy file: algif=%v cve=%v sources=%v, want vulnerable with fixture folders only",
+				algif,
+				cve31431,
+				sources,
+			)
+		}
+	})
+}
+
+func TestRemoteAlphaRuntimeSecurityBoundaryFakePythonStandInRejectsMissingModprobeFolders(t *testing.T) {
+	t.Parallel()
+
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("look up python3: %v", err)
+	}
+	for _, tc := range []struct {
+		name             string
+		replaceNomadPort bool
+	}{
+		{name: "fixture stand-in"},
+		{name: "fake host stand-in", replaceNomadPort: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			writeExecutable(t, dir, "python3", runtimeSecurityBoundaryPythonStandIn(realPython, tc.replaceNomadPort))
+			cmd := exec.Command(
+				filepath.Join(dir, "python3"),
+				"-I",
+				"-",
+				"execution-substrate.remote-alpha.runtime-security-boundary-check.v1",
+				filepath.Join(dir, "config.json"),
+				filepath.Join(dir, "workload.json"),
+				filepath.Join(dir, "summary.json"),
+				"0",
+			)
+			cmd.Env = envWithExactPath(
+				t,
+				dir+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin",
+				"FAKE_DATA_DIR="+dir,
+			)
+			cmd.Dir = dir
+			cmd.Stdin = strings.NewReader("print('the stand-in ran the program')\n")
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			runErr := cmd.Run()
+			if runErr == nil {
+				t.Fatalf(
+					"stand-in accepted a checker program without the modprobe folders: stdout=%q stderr=%q",
+					stdout.String(),
+					stderr.String(),
+				)
+			}
+			if stdout.String() != "" || stderr.String() != runtimeSecurityBoundaryStandInMissingModprobeDirs+"\n" {
+				t.Fatalf(
+					"stand-in run error=%v stdout=%q stderr=%q, want only refusal %q",
+					runErr,
+					stdout.String(),
+					stderr.String(),
+					runtimeSecurityBoundaryStandInMissingModprobeDirs,
+				)
+			}
+		})
+	}
+}
+
 func TestRemoteAlphaRuntimeSecurityBoundaryCheckCombinedSingleNodeNomadIsHonest(t *testing.T) {
 	t.Parallel()
 
@@ -1208,17 +1366,41 @@ func TestRemoteAlphaRuntimeSecurityBoundaryValidateSummaryRejectsOverclaimText(t
 	}
 }
 
+const runtimeSecurityBoundaryStandInMissingModprobeDirs = "runtime-security-boundary stand-in: modprobe directory list not found in the checker program"
+
+func runtimeSecurityBoundaryPythonStandIn(realPythonPath string, replaceNomadPort bool) string {
+	portReplacement := ""
+	if replaceNomadPort {
+		portReplacement = " \\\n    -e \"s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|\""
+	}
+	return fmt.Sprintf(`#!/bin/sh
+n=${0##*/}
+d=$FAKE_DATA_DIR
+[ -z "${STANDIN_CALLED_LOG:-}" ] || printf '%%s\n' "$n" >> "${STANDIN_CALLED_LOG}"
+modprobe_dirs="\"$d/etc/modprobe.d\", \"$d/lib/modprobe.d\", \"$d/usr/lib/modprobe.d\""
+replaced=$(sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|${modprobe_dirs}|"%s)
+if [ "${1:-}" = "-I" ] && [ "${2:-}" = "-" ] &&
+  [ "${3:-}" = "execution-substrate.remote-alpha.runtime-security-boundary-check.v1" ]; then
+  case "$replaced" in
+    *"$modprobe_dirs"*) ;;
+    *)
+      printf '%%s\n' %q >&2
+      exit 1
+      ;;
+  esac
+fi
+printf '%%s\n' "$replaced" | exec %q "$@"
+`, portReplacement, runtimeSecurityBoundaryStandInMissingModprobeDirs, realPythonPath)
+}
+
 const runtimeSecurityBoundaryFakeCommand = `#!/bin/sh
-n=${0##*/}; d=$FAKE_DATA_DIR
+n=${0##*/}
+d=$FAKE_DATA_DIR
 [ -z "${STANDIN_CALLED_LOG:-}" ] || printf '%s\n' "$n" >> "${STANDIN_CALLED_LOG}"
 case "$n" in
 systemctl) [ "$1" = show ] && [ -f "$d/systemctl/$2" ] && { cat "$d/systemctl/$2"; exit 0; }; exit 1;;
 spire-server) [ "$1" = entry ] && [ "$2" = show ] && [ -f "$d/spire-selectors" ] && { cat "$d/spire-selectors"; exit 0; }; exit 1;;
 pro) [ "$1" = fix ] && [ "$3" = --dry-run ] && [ -f "$d/pro/$2" ] && { cat "$d/pro/$2"; exit 0; }; exit 1;;
-python3)
-  modprobe_dirs="\"$d/etc/modprobe.d\", \"$d/lib/modprobe.d\", \"$d/usr/lib/modprobe.d\""
-  sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|${modprobe_dirs}|" \
-    -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" | exec __REAL_PYTHON__ "$@";;
 dnf|yum) [ "$1" = updateinfo ] && [ "$2" = info ] && [ -f "$d/$n/$4" ] && { cat "$d/$n/$4"; exit "$(cat "$d/$n-rc" 2>/dev/null || echo 0)"; }; exit 1;;
 lsmod) if [ -f "$d/lsmod" ]; then cat "$d/lsmod"; else echo Header; fi; exit 0;;
 modinfo) [ -f "$d/modinfo" ] && { cat "$d/modinfo"; exit 0; }; exit 1;;
@@ -1258,13 +1440,13 @@ func newRuntimeSecurityBoundaryFakeHost(t *testing.T) runtimeSecurityBoundaryFak
 	if err != nil {
 		t.Fatalf("look up mktemp: %v", err)
 	}
-	fakeCommand := strings.Replace(runtimeSecurityBoundaryFakeCommand, "__REAL_PYTHON__", fmt.Sprintf("%q", pythonPath), 1)
-	writeExecutable(t, root, "fake-command", fakeCommand)
+	writeExecutable(t, root, "fake-command", runtimeSecurityBoundaryFakeCommand)
+	writeExecutable(t, root, "python3", runtimeSecurityBoundaryPythonStandIn(pythonPath, true))
 	host := runtimeSecurityBoundaryFakeHost{
 		binDir:      filepath.Join(root, "bin"),
 		spireSocket: newRuntimeSecuritySpireFixture(t).socketPath,
 		target:      target,
-		pythonPath:  target,
+		pythonPath:  filepath.Join(root, "python3"),
 		sedPath:     sedPath,
 		mktempPath:  mktempPath,
 	}

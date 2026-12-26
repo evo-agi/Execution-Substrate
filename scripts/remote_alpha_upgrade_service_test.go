@@ -52,7 +52,8 @@ const (
 	agsRestarts = agsRestart + " | " + agsRestart
 )
 
-// The fake curl refuses to run unless -q comes first, logs the URL, and
+// The fake curl refuses to run unless -q comes first, refuses -k, --insecure
+// and redirecting options by naming them and exiting 100, logs the URL, and
 // answers only when --cacert, --cert and --key carry exactly the three
 // paths of the test host's healthcheck.env; otherwise it writes a curl
 // error to stderr and exits 56, as a service that refuses a caller without
@@ -67,6 +68,14 @@ const (
 const agsUpgradeFakeCurl = `#!/usr/bin/env bash
 set -u
 s=%q
+for arg in "$@"; do
+  case "$arg" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $arg" >&2
+      exit 100
+      ;;
+  esac
+done
 if [[ "${1:-}" != "-q" ]]; then echo "fake curl: -q is not the first argument" >&2; exit 99; fi
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"

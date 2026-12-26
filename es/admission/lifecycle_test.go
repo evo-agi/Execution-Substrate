@@ -293,6 +293,7 @@ func TestStatusAndLogsPropagateAllocationListFailures(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 		}},
 		{"invalid response", "execution runtime returned an invalid allocation response", func(w http.ResponseWriter) { _, _ = w.Write([]byte(`[{"ID":`)) }},
+		{"closed connection", "execution runtime is unavailable", func(http.ResponseWriter) { panic(http.ErrAbortHandler) }},
 	} {
 		for _, route := range lifecycleRouteErrors()[:2] {
 			t.Run(test.name+"/"+route.name, func(t *testing.T) {

@@ -643,6 +643,16 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 
 	const encryptedAgent = `{"config":{"DevMode":false,"Server":{"JobGCThreshold":"24h","EvalGCThreshold":""}},"stats":{"serf":{"encrypted":"true"}}}`
 	const acceptedSummary = "mode=non-dev gossip=encrypted ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000"
+	const configHint = "check /etc/nomad.d (nomad.hcl and any later *.hcl or *.json file there, " +
+		"or a later value in the same file) and restart nomad.service"
+	jobNot24 := func(quoted string) string {
+		return `nomad: the running agent's job retention (config.Server.JobGCThreshold) is ` + quoted +
+			`, not the documented 24h (24 hours); ` + configHint
+	}
+	evalBelowFloor := func(quoted string) string {
+		return `nomad: the running agent's evaluation retention (config.Server.EvalGCThreshold) is ` + quoted +
+			`, below the documented floor of 1h (1 hour, Nomad's default when unset); ` + configHint
+	}
 	for _, test := range []struct {
 		name     string
 		agent    string
@@ -729,6 +739,96 @@ func TestLinuxSetupQualifyRequiresAHostNetwork(t *testing.T) {
 				`[{"ID":"node-1","Name":"fixture","Status":"ready"}]`, nil)
 			if (err != nil) != test.refused || !strings.Contains(output, test.want) {
 				t.Fatalf("qualify on a node with %s: %v output=%s", test.name, err, output)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name    string
+		agent   string
+		want    string
+		refused bool
+	}{
+		{"job retention in nanoseconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86400000000000ns","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention in microseconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86400000000us","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention in micro sign microseconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86400000000\u00b5s","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention in greek mu microseconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86400000000\u03bcs","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention in milliseconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86400000ms","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention in seconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86400s","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention one nanosecond short",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399999999999ns","EvalGCThreshold":""}`),
+			jobNot24(`"86399999999999ns"`), true},
+		{"job retention one microsecond short",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399999999us","EvalGCThreshold":""}`),
+			jobNot24(`"86399999999us"`), true},
+		{"job retention one micro sign microsecond short",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399999999\u00b5s","EvalGCThreshold":""}`),
+			jobNot24(`"86399999999\u00b5s"`), true},
+		{"job retention one greek mu microsecond short",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399999999\u03bcs","EvalGCThreshold":""}`),
+			jobNot24(`"86399999999\u03bcs"`), true},
+		{"job retention one millisecond short",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399999ms","EvalGCThreshold":""}`),
+			jobNot24(`"86399999ms"`), true},
+		{"job retention one second short",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399s","EvalGCThreshold":""}`),
+			jobNot24(`"86399s"`), true},
+		{"evaluation retention with a fractional hour",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"1.5h"}`), acceptedSummary, false},
+		{"evaluation retention starting with a point",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":".5h"}`),
+			evalBelowFloor(`".5h"`), true},
+		{"job retention split across two parts",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"23h60m","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"job retention split across seconds and milliseconds",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"86399s1000ms","EvalGCThreshold":""}`), acceptedSummary, false},
+		{"config is a non-empty array",
+			`{"config":[1],"stats":{"serf":{"encrypted":"true"}}}`,
+			`nomad: the /v1/agent/self answer reports config as array [1], not an object; ` + configHint, true},
+		{"config is text",
+			`{"config":"nomad","stats":{"serf":{"encrypted":"true"}}}`,
+			`nomad: the /v1/agent/self answer reports config as string "nomad", not an object; ` + configHint, true},
+		{"job retention is null",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":null,"EvalGCThreshold":""}`),
+			`nomad: the /v1/agent/self answer reports config.Server.JobGCThreshold as null null, not a string duration; ` +
+				configHint, true},
+		{"job retention is boolean",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":true,"EvalGCThreshold":""}`),
+			`nomad: the /v1/agent/self answer reports config.Server.JobGCThreshold as boolean true, ` +
+				`not a string duration; ` + configHint, true},
+		{"job retention is a fractional number",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":1.5,"EvalGCThreshold":""}`),
+			`nomad: the /v1/agent/self answer reports config.Server.JobGCThreshold as number 1.5, ` +
+				`not a string duration; ` + configHint, true},
+		{"job retention hint includes its ending",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"48h","EvalGCThreshold":""}`),
+			jobNot24(`"48h"`), true},
+		{"evaluation retention hint includes its ending",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":"30m"}`),
+			evalBelowFloor(`"30m"`), true},
+		{"development mode refused",
+			`{"config":{"DevMode":true,"Server":{"JobGCThreshold":"24h","EvalGCThreshold":""}},` +
+				`"stats":{"serf":{"encrypted":"true"}}}`,
+			`nomad: agent reports DevMode=true; this VM is not a supported profile`, true},
+		{"development mode false allowed",
+			linuxSetupQualifyAgent(`{"JobGCThreshold":"24h","EvalGCThreshold":""}`), acceptedSummary, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output, err := runLinuxSetupQualifyProgram(t, program, test.agent, fakeNomadLoopbackHostNetworks,
+				`[{"ID":"node-1","Name":"fixture","Status":"ready"}]`, nil)
+			if test.refused {
+				if err == nil || strings.TrimSuffix(output, "\n") != test.want {
+					t.Fatalf("qualify with %s: err=%v output=%q, want refusal %q", test.name, err, output, test.want)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(output, test.want) {
+				t.Fatalf("qualify with %s: err=%v output=%q, want %q", test.name, err, output, test.want)
 			}
 		})
 	}

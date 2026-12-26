@@ -4247,7 +4247,7 @@ child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=60.0;module.CH
 module.validate_process_capability=lambda: None
 module.PROCESS_CAPABILITY_READY=True
 real_popen=module.subprocess.Popen;real_killpg=os.killpg;real_listdir=os.listdir
-unrelated=real_popen([sys.executable,"-I","-B","-c","import time;time.sleep(3)"],start_new_session=True)
+unrelated=real_popen([sys.executable,"-I","-B","-c","import time;time.sleep(60)"],start_new_session=True)
 spawned=[];signaled=[];pins={};post_reap=[False];gate=threading.Event();transient=[False];identity_reads=[0];poll_faults=[0]
 stage=[0];looks=[0];waiting=[False];early=[False];kept=[None];released=[False];seen=threading.Event();release_lock=threading.Lock()
 release_path=str(pidfile)+".release";os.mkfifo(release_path,0o600)
@@ -4404,7 +4404,8 @@ finally:
             if os.getpgid(pid)==spawned[0].pid:os.kill(pid,signal.SIGKILL)
         except ProcessLookupError:pass
     release()
-    unrelated.terminate();unrelated.wait(timeout=2)
+    unrelated.terminate()
+    unrelated.wait(timeout=2)
 `
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()

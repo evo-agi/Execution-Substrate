@@ -376,7 +376,7 @@ while [ $# -gt 0 ]; do
       ;;
     *)
       echo "unexpected curl argument: $1" >&2
-      exit 2
+      exit 100
       ;;
   esac
 done

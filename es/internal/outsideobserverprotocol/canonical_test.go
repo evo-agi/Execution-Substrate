@@ -14,6 +14,7 @@ func TestCanonicalV2ExactAcceptedBytes(t *testing.T) {
 		`9223372036854775808`, `"-0"`, `"1.0"`, `"1e2"`, `"\\u0061"`,
 		`"a\"b"`, `{"":1}`, `{"":1,"a":2}`,
 		`{"a":1,"b":2}`, `"<>&  "`, `"é"`, `"\b\t\n\f\r\u0000\u001f"`,
+		`"\u0007"`, `"\u000b"`, `"\u000e"`,
 	}
 	for _, raw := range valid {
 		t.Run(raw, func(t *testing.T) {
@@ -175,6 +176,33 @@ func TestCanonicalV2DepthAndByteBoundNeighbors(t *testing.T) {
 		if (err == nil) != tc.want {
 			t.Fatalf("depth %d accepted=%t want=%t: %v", tc.depth, err == nil, tc.want, err)
 		}
+	}
+	// Nested objects follow the same depth boundary as nested lists.
+	for _, tc := range []struct {
+		name  string
+		depth int
+		want  bool
+	}{
+		{"object-depth-128", 128, true},
+		{"object-depth-129", 129, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Repeat(`{"a":`, tc.depth) + "0" + strings.Repeat("}", tc.depth)
+			_, err := parseCanonicalV2([]byte(raw))
+			if tc.want {
+				if err != nil {
+					t.Fatalf("object depth %d refused: %v", tc.depth, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("object depth %d accepted", tc.depth)
+			}
+			if err.Error() != "CANONICAL_JSON::MALFORMED" {
+				t.Fatalf("object depth %d error = %q", tc.depth, err)
+			}
+			t.Logf("object depth %d refused: %v", tc.depth, err)
+		})
 	}
 	// Both inputs are otherwise canonical JSON strings; the only difference
 	// is the exact selected byte limit, including the two quote bytes.

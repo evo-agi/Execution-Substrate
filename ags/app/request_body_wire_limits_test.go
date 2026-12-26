@@ -30,12 +30,13 @@ type wireAnswer struct {
 	readErr  error
 }
 
+const wireRequestTimeLimit = time.Duration(largeRequestTimeLimitSeconds) * time.Second
+
 // sendOnTheWire writes head and then the body pieces to a new TLS connection, and
-// reads every answer until the server closes or stays silent for a second
-// after a final answer.
+// reads every answer until the server closes or the request time limit passes.
 func sendOnTheWire(t *testing.T, addr string, tlsConfig *tls.Config, head string, pieces ...[]byte) wireAnswer {
 	t.Helper()
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", addr, tlsConfig)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: wireRequestTimeLimit}, "tcp", addr, tlsConfig)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -47,7 +48,7 @@ func sendOnTheWire(t *testing.T, addr string, tlsConfig *tls.Config, head string
 		defer close(read)
 		buffer := make([]byte, 64<<10)
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(wireRequestTimeLimit))
 			n, err := conn.Read(buffer)
 			raw.Write(buffer[:n])
 			if err != nil {
@@ -58,7 +59,7 @@ func sendOnTheWire(t *testing.T, addr string, tlsConfig *tls.Config, head string
 			}
 		}
 	}()
-	_ = conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
+	_ = conn.SetWriteDeadline(time.Now().Add(wireRequestTimeLimit))
 	if _, err := io.WriteString(conn, head); err != nil {
 		answer.writeErr = err
 	}
@@ -74,7 +75,7 @@ func sendOnTheWire(t *testing.T, addr string, tlsConfig *tls.Config, head string
 	}
 	select {
 	case <-read:
-	case <-time.After(8 * time.Second):
+	case <-time.After(wireRequestTimeLimit):
 	}
 	text := raw.String()
 	for strings.HasPrefix(text, "HTTP/1.") && len(text) >= 12 {
@@ -119,7 +120,7 @@ func chunkedBody(body []byte, chunk int, extension string) []byte {
 // and no blob over the limit is stored. None of the three servers offers
 // HTTP/2.
 func TestNoWayOnTheWireTakesABodyPastItsLimit(t *testing.T) {
-	stack := startPublishedStack(t)
+	stack := startPublishedStackWithTimeLimit(t, largeRequestTimeLimitSeconds)
 	defer stack.shutdownAll(t)
 
 	agsTLS := stack.fixture.clientTLSConfigForServer(t, stack.fixture.agsServerName, operatorCallerPath, false)
@@ -238,7 +239,7 @@ func TestNoWayOnTheWireTakesABodyPastItsLimit(t *testing.T) {
 	}{"AGS": {stack.ags.Addr(), agsTLS}, "ARS": {stack.ars.Addr(), arsWriterTLS}, "ES": {stack.es.Addr(), esTLS}} {
 		offer := target.tls.Clone()
 		offer.NextProtos = []string{"h2", "http/1.1"}
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", target.addr, offer)
+		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: wireRequestTimeLimit}, "tcp", target.addr, offer)
 		if err != nil {
 			t.Fatalf("%s: a client that offers h2: handshake error %v", name, err)
 		}

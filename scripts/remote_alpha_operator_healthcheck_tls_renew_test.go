@@ -880,6 +880,9 @@ printf '%%s\n' "$*" >> %q
 out=; url=
 while [ $# -gt 0 ]; do
   case "$1" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $1" >&2
+      exit 100;;
     --silent|--show-error|--fail-with-body) shift;;
     --cacert|--cert|--key|--write-out) shift 2;;
     --output) out=$2; shift 2;;

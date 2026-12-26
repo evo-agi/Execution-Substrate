@@ -21,11 +21,18 @@ func TestReserveValueHandsOutDistinctPortsOutsideTheEphemeralRange(t *testing.T)
 	t.Logf("ephemeral port range %d-%d from %s", ephemeral.first, ephemeral.last, ephemeral.source)
 
 	seen := map[int]bool{}
+	var reserved []int
+	t.Cleanup(func() {
+		for _, port := range reserved {
+			Release(t, ownTests, port)
+		}
+	})
 	for i := 0; i < 200; i++ {
 		port, err := ReserveValue(ownTests)
 		if err != nil {
 			t.Fatalf("reserve port %d: %v", i, err)
 		}
+		reserved = append(reserved, port)
 		if port < ownTests.low || port >= ownTests.high {
 			t.Fatalf("port %d is outside the part %v", port, ownTests)
 		}
@@ -37,7 +44,9 @@ func TestReserveValueHandsOutDistinctPortsOutsideTheEphemeralRange(t *testing.T)
 		}
 		seen[port] = true
 	}
-	if port := Reserve(t, ownTests); seen[port] || port < ownTests.low || port >= ownTests.high {
+	port := Reserve(t, ownTests)
+	reserved = append(reserved, port)
+	if seen[port] || port < ownTests.low || port >= ownTests.high {
 		t.Fatalf("Reserve returned port %d, which is outside %v or was handed out before", port, ownTests)
 	}
 }
@@ -65,7 +74,7 @@ func TestReserveTestPortInSkipsPortsInUse(t *testing.T) {
 
 			// Unmark the occupied port for the call below, so that only the
 			// listener above can make the allocator skip it; mark it again
-			// afterwards so that no later test gets it.
+			// afterwards and release it, so that the test gives the port back.
 			testPorts.Lock()
 			delete(testPorts.handedOut, low)
 			testPorts.Unlock()
@@ -73,6 +82,7 @@ func TestReserveTestPortInSkipsPortsInUse(t *testing.T) {
 				testPorts.Lock()
 				testPorts.handedOut[low] = true
 				testPorts.Unlock()
+				Release(t, ownTests, low)
 			}()
 
 			port, err := reserveTestPortIn(low, low+1, 0)
@@ -88,6 +98,7 @@ func TestReserveTestPortInNeverHandsOutAPortTwice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve port: %v", err)
 	}
+	defer Release(t, ownTests, first)
 	if port, err := reserveTestPortIn(first, first+1, 0); err == nil {
 		t.Fatalf("reserveTestPortIn handed out port %d a second time", port)
 	}
@@ -103,6 +114,7 @@ func TestReleaseReturnsAPortToItsPart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve released port %d: %v", port, err)
 	}
+	defer Release(t, ownTests, got)
 	if got != port {
 		t.Fatalf("reserveTestPortIn returned port %d, want the released port %d", got, port)
 	}
@@ -130,6 +142,7 @@ func TestReleaseLeavesOtherHandedOutPortsAlone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve second port: %v", err)
 	}
+	defer Release(t, ownTests, second)
 	if first == second {
 		t.Fatalf("ReserveValue handed out port %d twice", first)
 	}
@@ -141,14 +154,9 @@ func TestReleaseLeavesOtherHandedOutPortsAlone(t *testing.T) {
 
 func TestReleaseAcceptsTheLowestPortOfAPart(t *testing.T) {
 	port := ownTests.low
-	testPorts.Lock()
-	testPorts.handedOut[port] = true
-	testPorts.Unlock()
-	defer func() {
-		testPorts.Lock()
-		delete(testPorts.handedOut, port)
-		testPorts.Unlock()
-	}()
+	if _, err := reserveTestPortIn(port, port+1, 0); err != nil {
+		t.Fatalf("reserve the lowest port %d of %v: %v", port, ownTests, err)
+	}
 	Release(t, ownTests, port)
 	testPorts.Lock()
 	handedOut := testPorts.handedOut[port]
@@ -165,6 +173,11 @@ func TestReleaseRefusesAPartOfAnotherPackage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve port from %v: %v", Scripts, err)
 	}
+	defer func() {
+		if err := releaseFor("/work/execution-substrate/scripts", Scripts, port); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	recorder := &releaseRecorder{TB: t}
 	Release(recorder, Scripts, port)
 	if recorder.fatal == "" || !strings.Contains(recorder.fatal, "belongs to the tests of "+Scripts.owner) {
@@ -193,6 +206,7 @@ func TestReleaseRefusesARangeOfAnotherPackageOrAPortOutsideIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve port: %v", err)
 	}
+	defer Release(t, ownTests, port)
 	for _, tc := range []struct {
 		dir  string
 		r    Range
@@ -333,6 +347,7 @@ func TestReserveTestPortRefusesWhenTheEphemeralRangeOverlapsThePartOrCannotBeRea
 		if port < ownTests.low || port >= ownTests.high {
 			t.Fatalf("port %d is outside the part %v", port, ownTests)
 		}
+		Release(t, ownTests, port)
 	}
 }
 

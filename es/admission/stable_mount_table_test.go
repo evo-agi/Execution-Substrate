@@ -2,6 +2,7 @@ package admission
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +94,27 @@ func TestStableMountTableReturnsReadErrorWithoutReadingAgain(t *testing.T) {
 				t.Fatalf("stable mount table value=%q calls=%d, want empty value and %d calls", got, *calls, test.errorAt)
 			}
 		})
+	}
+}
+
+func TestStableMountTableReturnsWholeChangedMessageWithoutAdjacentEqualReadings(t *testing.T) {
+	read, calls := newStableMountTableReader([]string{"first", "second", "third", "fourth", "fifth"}, 0, nil)
+	changed := errors.New("mountinfo changed during acquisition")
+	got, err := readStableMountTable(read, sameStableMountTableReading, changed)
+	t.Logf("stable mount table refusal: %v", err)
+	const want = "mountinfo changed during acquisition"
+	if err == nil || err.Error() != want {
+		t.Fatalf("stable mount table error = %v, want the whole message %q", err, want)
+	}
+	if got != "" || *calls != 5 {
+		t.Fatalf("stable mount table value=%q calls=%d, want empty value and 5 calls", got, *calls)
+	}
+}
+
+func TestStableMountTableLinuxMountInfoRefusalMessage(t *testing.T) {
+	source := mustReadAdmissionSource(t, "execution_roots_linux.go")
+	const want = "mountinfo changed during acquisition"
+	if !strings.Contains(source, want) {
+		t.Fatalf("execution_roots_linux.go does not refuse changed mountinfo with %q", want)
 	}
 }

@@ -961,17 +961,63 @@ func TestWorkloadZoneVaultBlobReadinessAcceptsAccentedUTF8(t *testing.T) {
 func TestWorkloadZoneVaultBlobReadinessRequiresStatus200(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	blob := "{\"vault_config\":{\"address\":\"https://v.internal:8200\",\"auth_mount\":\"jwt\",\"auth_role\":\"r\",\"jwt_audience\":\"a\u00fad\"}}"
-	for _, status := range []string{"201", "302", "503"} {
+	for _, status := range []string{"201", "302", "503", "missing"} {
 		t.Run(status, func(t *testing.T) {
 			output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, t.TempDir(), blob, status)
 			if err == nil {
 				t.Fatalf("expected status %s to be refused, got output=%s", status, output)
 			}
-			if !strings.Contains(output, "HTTP "+status) {
-				t.Fatalf("expected the refusal to name HTTP %s, got output=%s", status, output)
+			want := "HTTP " + status
+			if status == "missing" {
+				want = "HTTP status missing"
+			}
+			if !strings.Contains(output, want) {
+				t.Fatalf("expected the refusal to name %q, got output=%s", want, output)
 			}
 			if strings.Contains(output, "ready=true") {
 				t.Fatalf("status %s reported ready=true: %s", status, output)
+			}
+			if strings.Contains(output, "Traceback") {
+				t.Fatalf("status %s produced a Python traceback:\n%s", status, output)
+			}
+			if got := strings.Count(output, "workload-zone vault blob read failed for digest "); got != 1 {
+				t.Fatalf("status %s: blob read failure appeared %d times, want once:\n%s", status, got, output)
+			}
+		})
+	}
+}
+
+func TestWorkloadZoneVaultBlobReadinessRefusesJSONListAndNonJSON(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	for _, tc := range []struct {
+		name     string
+		blob     string
+		wantLine string
+	}{
+		{
+			name:     "JSON list",
+			blob:     `[{"vault_config":{"address":"https://vault.internal:8200"}}]`,
+			wantLine: "workload-zone vault blob is missing vault_config",
+		},
+		{
+			name:     "text that is no JSON",
+			blob:     "not json",
+			wantLine: "workload-zone vault blob answer is not valid JSON",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output, err := runWorkloadZoneVaultBlobReadinessWithFakeCurl(t, repoRoot, t.TempDir(), tc.blob, "200")
+			if err == nil {
+				t.Fatalf("expected %s to be refused, got output=%s", tc.name, output)
+			}
+			if strings.Contains(output, "Traceback") {
+				t.Fatalf("%s produced a Python traceback:\n%s", tc.name, output)
+			}
+			if strings.Contains(output, "ready=true") {
+				t.Fatalf("%s reported ready=true: %s", tc.name, output)
+			}
+			if got := strings.Count(output, tc.wantLine); got != 1 {
+				t.Fatalf("%s refusal %q appeared %d times, want once:\n%s", tc.name, tc.wantLine, got, output)
 			}
 		})
 	}
@@ -992,31 +1038,68 @@ func runWorkloadZoneVaultBlobReadinessWithFakeCurl(t *testing.T, repoRoot string
 		t.Fatalf("mkdir fake bin dir: %v", err)
 	}
 	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte(`#!/bin/bash
+set -u
+url=""
 wformat=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--write-out" ]; then
-    wformat="$arg"
-    prev=""
-    continue
-  fi
-  if [ "$arg" = "--write-out" ]; then
-    prev="--write-out"
-  fi
+fail_with_body=0
+omit_status="${FAKE_ARS_OMIT_STATUS:-0}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $1" >&2
+      exit 100
+      ;;
+    --fail-with-body)
+      fail_with_body=1
+      shift
+      ;;
+    --silent|--show-error)
+      shift
+      ;;
+    --cacert|--cert|--key|--resolve|--connect-timeout|--max-time)
+      if [ $# -lt 2 ]; then
+        echo "fake curl: missing value for $1" >&2
+        exit 100
+      fi
+      shift 2
+      ;;
+    --write-out)
+      if [ $# -lt 2 ]; then
+        echo "fake curl: missing value for $1" >&2
+        exit 100
+      fi
+      wformat="$2"
+      shift 2
+      ;;
+    -*)
+      echo "fake curl: unknown argument $1" >&2
+      exit 100
+      ;;
+    *)
+      url="$1"
+      shift
+      ;;
+  esac
 done
+if [ "$fail_with_body" != 1 ]; then
+  echo "fake curl: --fail-with-body missing" >&2
+  exit 100
+fi
 printf '%s' "$FAKE_ARS_BLOB"
-if [ -n "$wformat" ]; then
+if [ "$omit_status" != 1 ] && [ -n "$wformat" ]; then
   http_code='%{http_code}'
   printf '%s' "${wformat//"$http_code"/${FAKE_ARS_STATUS:-200}}"
 fi
-case "${FAKE_ARS_STATUS:-200}" in
-  [0-9]*)
-    if [ "${FAKE_ARS_STATUS:-200}" -ge 400 ]; then
-      echo "curl: (22) The requested URL returned error: ${FAKE_ARS_STATUS}" >&2
-      exit 22
-    fi
-    ;;
-esac
+if [ "$omit_status" != 1 ]; then
+  case "${FAKE_ARS_STATUS:-200}" in
+    [0-9]*)
+      if [ "${FAKE_ARS_STATUS:-200}" -ge 400 ]; then
+        echo "curl: (22) The requested URL returned error: ${FAKE_ARS_STATUS}" >&2
+        exit 22
+      fi
+      ;;
+  esac
+fi
 `))
 	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
 		t.Fatalf("chmod fake curl: %v", err)
@@ -1039,6 +1122,9 @@ esac
 		"FAKE_ARS_BLOB="+blob,
 		"FAKE_ARS_STATUS="+status,
 	)
+	if status == "missing" {
+		cmd.Env = append(cmd.Env, "FAKE_ARS_OMIT_STATUS=1")
+	}
 	output, err := cmd.CombinedOutput()
 	return string(output), err
 }

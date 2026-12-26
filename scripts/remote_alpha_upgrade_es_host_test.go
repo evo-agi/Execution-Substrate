@@ -229,6 +229,14 @@ esac
 const fakeCurl = `#!/usr/bin/env bash
 set -u
 s="$FAKE_STATE"
+for arg in "$@"; do
+  case "$arg" in
+    -k|--insecure|-L|--location|--location-trusted)
+      echo "fake curl: refuses argument $arg" >&2
+      exit 100
+      ;;
+  esac
+done
 url="${@: -1}"
 echo "curl $url" >> "$s/calls.log"
 nomad="127.0.0.1:${FAKE_NOMAD_PORT:-4646}"
@@ -3213,11 +3221,14 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 		}
 		holdAs := func(t *testing.T, h *upgradeHost, how int) {
 			t.Helper()
-			fd, err := syscall.Open(h.path(strings.TrimPrefix(helperLock[1], "/")), syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			fd, err := syscall.Open(h.path(strings.TrimPrefix(helperLock[1], "/")), syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = syscall.Close(fd) })
+			t.Cleanup(func() {
+				_ = syscall.Flock(fd, syscall.LOCK_UN)
+				_ = syscall.Close(fd)
+			})
 			if err := syscall.Flock(fd, how|syscall.LOCK_NB); err != nil {
 				t.Fatal(err)
 			}

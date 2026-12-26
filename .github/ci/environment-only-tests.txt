@@ -89,12 +89,6 @@ execution-substrate/scripts TestRemoteAlphaP0tGrammarDiagnosticBootstrapLifecycl
 execution-substrate/scripts TestRemoteAlphaP0tGrammarDiagnosticPriorReaderCloseSuppression
 execution-substrate/scripts TestRemoteAlphaP0tGrammarDiagnosticV2VersionedBootstrap
 
-# The checker reads the host's real modprobe configuration, which the fixture
-# cannot replace. A host that already blocks algif_aead reports
-# mitigated_not_fixed.
-execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCVE31431UnprovedMitigationStaysVulnerable
-execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCVE31431VulnerableWithoutMitigationBlocks
-
 # The test assumes that /usr/bin and /bin hold no working systemctl.
 execution-substrate/scripts TestRemoteAlphaRuntimeSecurityBoundaryCheckMissingToolsStayHonest
 

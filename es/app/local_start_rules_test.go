@@ -855,9 +855,10 @@ print("host check ownership scenarios ok")
 // the Linux mount checks of service_paths_host_check.py without reading the
 // host's own mount table: record parsing and escapes, which records are kept,
 // the mount id lookup flags, the retry and error of mounts_above, source_of's
-// device, prefix, preference and hidden candidates, check_fuse's type and
-// user_id boundaries, check_mounts' followed set and source or hidden calls,
-// and that the platform guard calls check_mounts only on Linux.
+// device, prefix, preference, hidden candidates and unreadable source,
+// check_fuse's type and user_id boundaries, check_mounts' followed set and
+// source or hidden calls, and that the platform guard calls check_mounts only
+// on Linux.
 func TestLocalStartRulesHostCheckMountRules(t *testing.T) {
 	t.Parallel()
 	repo := executionPlatformRepoRoot(t)
@@ -1354,6 +1355,55 @@ finally:
     sys.platform = saved_platform
 if (code, out.getvalue(), err.getvalue()) != (0, "", ""):
     raise AssertionError(f"U+2028 mount point gave exit={code} out={out.getvalue()!r} err={err.getvalue()!r}")
+`
+		runLocalStartRulesPythonOK(t, scenario, filepath.Join(repo, "scripts", "internal", "service_paths_host_check.py"), workspace)
+	})
+	t.Run("source under a folder the user cannot enter", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can enter a folder whose mode is 0000")
+		}
+		scenario := `
+import importlib.util
+import os
+import sys
+
+spec = importlib.util.spec_from_file_location("hostcheck", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+WORKSPACE = sys.argv[2]
+
+class Mount:
+    def __init__(self, ident, device, root, point):
+        self.id = ident
+        self.device = device
+        self.root = root
+        self.point = point
+        self.type = "ext4"
+        self.options = ""
+
+mounted = os.path.join(WORKSPACE, "source-refusal-mounted")
+source_root = os.path.join(WORKSPACE, "source-refusal-root")
+source_inside = os.path.join(source_root, "kept")
+os.mkdir(mounted, 0o755)
+os.mkdir(source_root, 0o755)
+os.mkdir(source_inside, 0o755)
+os.chmod(source_root, 0o000)
+try:
+    mount = Mount(1, "0:1", "/kept", mounted)
+    other = Mount(2, "0:1", "/", source_root)
+    try:
+        module.source_of(mount, [mount, other])
+    except PermissionError as error:
+        want = f"[Errno 13] Permission denied: '{source_inside}'"
+        if str(error) != want:
+            raise AssertionError(f"source_of EACCES gave {str(error)!r}, want {want!r}") from error
+        if error.filename != source_inside:
+            raise AssertionError(f"source_of EACCES named {error.filename!r}, want {source_inside!r}") from error
+    else:
+        raise AssertionError("source_of accepted a source that it cannot look at")
+finally:
+    os.chmod(source_root, 0o755)
+print("source_of EACCES scenario ok")
 `
 		runLocalStartRulesPythonOK(t, scenario, filepath.Join(repo, "scripts", "internal", "service_paths_host_check.py"), workspace)
 	})

@@ -118,6 +118,48 @@ else:
 	writeExecutable(t, bin, "python3", fmt.Sprintf("#!/bin/sh\nexec %q -I %q \"$@\"\n", python, wrapper))
 }
 
+func requireStartScriptConfigRefusal(t *testing.T, tc startScriptCase, prepare func(t *testing.T, workspace, config string)) {
+	t.Helper()
+	workspace := t.TempDir()
+	config := filepath.Join(workspace, "config")
+	prepare(t, workspace, config)
+	bin := filepath.Join(workspace, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(workspace, "calls")
+	for _, name := range []string{"docker", "nomad", "python3", "id", "uname", "mkdir", "sudo"} {
+		writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/sh
+printf '%%s %%s\n' %q "$*" >> "$START_TEST_CALLS"
+exit 97
+`, name))
+	}
+	cmd := exec.Command("/bin/bash", repoPath(tc.script))
+	cmd.Dir = workspace
+	cmd.Env = []string{
+		"PATH=" + bin + ":/usr/bin:/bin",
+		"HOME=" + workspace,
+		"LC_ALL=C",
+		"START_TEST_CALLS=" + calls,
+		"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
+		tc.configVar + "=" + config,
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 {
+		t.Fatalf("status %v, want exit 1\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	want := tc.label + "_CONFIG must point to a readable file: " + config + "\n"
+	if stderr.String() != want || stdout.String() != "" {
+		t.Fatalf("stdout %q, stderr %q; want only %q on stderr", stdout.String(), stderr.String(), want)
+	}
+	if got := readIfExists(calls); got != "<missing>" {
+		t.Fatalf("the refused launcher started %q", got)
+	}
+}
+
 // A readable folder is not a readable config file: each launcher prints the
 // line it prints for an unreadable file and starts nothing.
 func TestStartScriptsRefuseAReadableFolderConfig(t *testing.T) {
@@ -126,46 +168,38 @@ func TestStartScriptsRefuseAReadableFolderConfig(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			workspace := t.TempDir()
-			config := filepath.Join(workspace, "config")
-			if err := os.Mkdir(config, 0o755); err != nil {
-				t.Fatal(err)
+			requireStartScriptConfigRefusal(t, tc, func(t *testing.T, workspace, config string) {
+				if err := os.Mkdir(config, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+// A config file that is not there, or that the user may not read, gives the
+// same line as a readable folder, and nothing starts.
+func TestStartScriptsRefuseAMissingOrUnreadableConfig(t *testing.T) {
+	t.Parallel()
+	for _, tc := range startScriptCases {
+		tc := tc
+		t.Run(tc.name+"/missing", func(t *testing.T) {
+			t.Parallel()
+			requireStartScriptConfigRefusal(t, tc, func(t *testing.T, workspace, config string) {})
+		})
+		t.Run(tc.name+"/unreadable", func(t *testing.T) {
+			t.Parallel()
+			if os.Geteuid() == 0 {
+				t.Skip("root can read a file with no read permission")
 			}
-			bin := filepath.Join(workspace, "bin")
-			if err := os.Mkdir(bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			calls := filepath.Join(workspace, "calls")
-			for _, name := range []string{"docker", "nomad", "python3", "id", "uname", "mkdir", "sudo"} {
-				writeExecutable(t, bin, name, fmt.Sprintf(`#!/bin/sh
-printf '%%s %%s\n' %q "$*" >> "$START_TEST_CALLS"
-exit 97
-`, name))
-			}
-			cmd := exec.Command("/bin/bash", repoPath(tc.script))
-			cmd.Dir = workspace
-			cmd.Env = []string{
-				"PATH=" + bin + ":/usr/bin:/bin",
-				"HOME=" + workspace,
-				"LC_ALL=C",
-				"START_TEST_CALLS=" + calls,
-				"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
-				tc.configVar + "=" + config,
-			}
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &stdout, &stderr
-			err := cmd.Run()
-			exitErr, ok := err.(*exec.ExitError)
-			if !ok || exitErr.ExitCode() != 1 {
-				t.Fatalf("status %v, want exit 1\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
-			}
-			want := tc.label + "_CONFIG must point to a readable file: " + config + "\n"
-			if stderr.String() != want || stdout.String() != "" {
-				t.Fatalf("stdout %q, stderr %q; want only %q on stderr", stdout.String(), stderr.String(), want)
-			}
-			if got := readIfExists(calls); got != "<missing>" {
-				t.Fatalf("the refused launcher started %q", got)
-			}
+			requireStartScriptConfigRefusal(t, tc, func(t *testing.T, workspace, config string) {
+				if err := os.WriteFile(config, []byte("{}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(config, 0); err != nil {
+					t.Fatal(err)
+				}
+			})
 		})
 	}
 }
