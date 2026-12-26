@@ -2061,9 +2061,11 @@ exit 0
 // container, one in WAIT_REMOVING_SERVICE or every one with
 // WAIT_REMOVING_ALL=1 has it for WAIT_REMOVING_LOOKS looks, and
 // WAIT_DOCKER_FAIL=1 makes inspect fail as when Docker does not answer, while
-// WAIT_DOCKER_ALL_FAIL=1 makes every call fail. The sleep stand-in logs its
-// argument into WAIT_SLEEP_LOG and returns at once, so a test shortens the
-// wait without setting a timeout in the scripts.
+// WAIT_DOCKER_ALL_FAIL=1 makes every call fail. WAIT_STOP_FAIL=1 makes every
+// docker stop fail, and WAIT_STOP_OK_SERVICE names the one service whose
+// docker stop succeeds when it is set. The sleep stand-in logs its argument
+// into WAIT_SLEEP_LOG and returns at once, so a test shortens the wait without
+// setting a timeout in the scripts.
 func writeTestWaitStandIns(t *testing.T, bin string) {
 	t.Helper()
 	for name, body := range map[string]string{
@@ -2079,7 +2081,22 @@ if [ "$WAIT_DOCKER_ALL_FAIL" = "1" ]; then
 fi
 case "$1 $2" in
   "image inspect") exit 0 ;;
-  "stop "*|"rm -f") exit 0 ;;
+  "rm -f") exit 0 ;;
+  "stop "*)
+    if [ "$WAIT_STOP_FAIL" = "1" ]; then
+      exit 1
+    fi
+    if [ -n "$WAIT_STOP_OK_SERVICE" ]; then
+      last=
+      for arg in "$@"; do
+        last=$arg
+      done
+      case "$last" in
+        *"-$WAIT_STOP_OK_SERVICE") exit 0 ;;
+        *) exit 1 ;;
+      esac
+    fi
+    exit 0 ;;
   "run --rm") exit 0 ;;
   "container inspect")
     name=$3
@@ -2967,8 +2984,8 @@ fi
 	if stdout != "cmd-result-failed\n" {
 		t.Fatalf("stdout = %q, want the failed result line", stdout)
 	}
-	wantStderr := "cannot stop es: pid 4242 exists and this user may not signal it; " +
-		"run scripts/01_bringup.sh down as the user who started it\n" +
+	wantStderr := "cannot stop es: pid 4242 belongs to another user; if it is the service, " +
+		"run scripts/01_bringup.sh down as that user, and if it isn't, remove " + pidFile + "\n" +
 		"not all bring-up processes stopped\n"
 	if stderr != wantStderr {
 		t.Fatalf("stderr = %q, want %q", stderr, wantStderr)
@@ -2994,6 +3011,89 @@ fi
 			!strings.Contains(events, "\ndocker rm -f "+container+"\n") {
 			t.Fatalf("%s was not stopped after es failed: events=%q", service.name, events)
 		}
+	}
+}
+
+// TestBringupUpReportsProcessOfAnotherUserOrOwn pins that starting a service
+// whose pid file names a process of another user says so and gives the way
+// out without removing the pid file, while a pid of the caller's own process
+// keeps the existing already-running line.
+func TestBringupUpReportsProcessOfAnotherUserOrOwn(t *testing.T) {
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		killMode   string
+		wantStderr func(pidFile string) string
+	}{
+		{
+			name:     "process of another user",
+			killMode: "denied",
+			wantStderr: func(pidFile string) string {
+				return "cannot start ags: pid 4242 belongs to another user; if it is the service, " +
+					"run scripts/01_bringup.sh down as that user, and if it isn't, remove " + pidFile + "\n"
+			},
+		},
+		{
+			name:     "process of the caller",
+			killMode: "own",
+			wantStderr: func(pidFile string) string {
+				return "ags is already running under " + pidFile + "\n"
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			pidsDir := filepath.Join(w.bringupDir, "pids")
+			if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(pidsDir, "ags.pid")
+			if err := os.WriteFile(pidFile, []byte("4242\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			killLog := filepath.Join(w.workspace, "kill-calls")
+			body := `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+kill() {
+  printf '%s\n' "$*" >> "$TEST_KILL_LOG"
+  if [[ "${1:-}" == "-0" && "${TEST_KILL_MODE:-}" == "denied" ]]; then
+    printf 'bash: kill: (%s) - Operation not permitted\n' "${2:-}" >&2
+    return 1
+  fi
+  return 0
+}
+if start_managed_service ags "$TEST_COMMAND"; then
+  echo cmd-result-ok
+else
+  echo cmd-result-failed
+fi
+`
+			command := exec.Command("/bin/bash", "-c", body, "bash")
+			command.Dir = w.workspace
+			command.Env = w.env(t,
+				"TEST_REPO="+executionPlatformRepoRoot(t),
+				"TEST_KILL_LOG="+killLog,
+				"TEST_KILL_MODE="+test.killMode,
+				"TEST_COMMAND="+truePath,
+			)
+			stdout, stderr, code := runTestWaitCommand(t, command)
+			if code != 0 || stdout != "cmd-result-failed\n" || stderr != test.wantStderr(pidFile) {
+				t.Fatalf("start_managed_service: exit=%d stdout=%q stderr=%q, want the failure line %q",
+					code, stdout, stderr, test.wantStderr(pidFile))
+			}
+			data, err := os.ReadFile(pidFile)
+			if err != nil || string(data) != "4242\n" {
+				t.Fatalf("pid file = %q (err=%v), want it left as it was", data, err)
+			}
+			if got := readTestWaitLines(t, killLog); len(got) != 1 || got[0] != "-0 4242" {
+				t.Fatalf("kill calls = %q, want only kill -0 4242", got)
+			}
+			if _, err := os.Stat(filepath.Join(w.bringupDir, "logs", "ags.log")); !os.IsNotExist(err) {
+				t.Fatalf("up started ags after refusing its pid file: %v", err)
+			}
+		})
 	}
 }
 
@@ -3132,8 +3232,8 @@ func TestBringupDownStopsProcessAsRoot(t *testing.T) {
 }
 
 // TestBringupDownWithoutDockerCommand pins that without a docker command at
-// all, down changes nothing: it still stops processes and prints its stopped
-// line.
+// all, down finds neither a pid file nor a container stopped and says that
+// there was nothing to stop under its BRINGUP_DIR.
 func TestBringupDownWithoutDockerCommand(t *testing.T) {
 	workspace, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -3160,9 +3260,74 @@ func TestBringupDownWithoutDockerCommand(t *testing.T) {
 		"BRINGUP_DIR="+bringupDir,
 	)
 	stdout, stderr, code := runTestWaitCommand(t, command)
-	if code != 0 || stdout != "bring-up processes stopped\n" || stderr != "" {
-		t.Fatalf("down without docker: exit=%d stdout=%q stderr=%q, want exit 0 and its stopped line",
-			code, stdout, stderr)
+	want := "nothing to stop under " + bringupDir + ": no pid file and no container; " +
+		"if the services were started with another BRINGUP_DIR, run down with that one\n"
+	if code != 0 || stdout != want || stderr != "" {
+		t.Fatalf("down without docker: exit=%d stdout=%q stderr=%q, want exit 0 and %q",
+			code, stdout, stderr, want)
+	}
+}
+
+// TestBringupDownSaysNothingToStop pins what down says when no service had a
+// pid file and no docker stop succeeded: the nothing-to-stop line for another
+// BRINGUP_DIR, and the stopped line when a container or a pid file was there.
+func TestBringupDownSaysNothingToStop(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		env        []string
+		writePid   bool
+		wantStdout func(w testBringupDownWait) string
+	}{
+		{
+			name: "nothing there",
+			env:  []string{"WAIT_STOP_FAIL=1"},
+			wantStdout: func(w testBringupDownWait) string {
+				return "nothing to stop under " + w.bringupDir + ": no pid file and no container; " +
+					"if the services were started with another BRINGUP_DIR, run down with that one\n"
+			},
+		},
+		{
+			name: "only a container there",
+			env:  []string{"WAIT_STOP_OK_SERVICE=es"},
+			wantStdout: func(w testBringupDownWait) string {
+				return "bring-up processes stopped\n"
+			},
+		},
+		{
+			name:     "only a pid file there",
+			env:      []string{"WAIT_STOP_FAIL=1"},
+			writePid: true,
+			wantStdout: func(w testBringupDownWait) string {
+				return "bring-up processes stopped\n"
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			var pidFile string
+			if test.writePid {
+				pidsDir := filepath.Join(w.bringupDir, "pids")
+				if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				pidFile = filepath.Join(pidsDir, "es.pid")
+				if err := os.WriteFile(pidFile, []byte("2147483647\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stdout, stderr, code := w.run(t, test.env...)
+			if want := test.wantStdout(w); code != 0 || stdout != want || stderr != "" {
+				t.Fatalf("down: exit=%d stdout=%q stderr=%q, want exit 0 and %q",
+					code, stdout, stderr, want)
+			}
+			if test.writePid {
+				if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+					t.Fatalf("down left the pid file: %v", err)
+				}
+			}
+			requireTestWaitSleeps(t, w.sleepLog, 0)
+			requireTestDownStoppedEveryService(t, w)
+		})
 	}
 }
 
