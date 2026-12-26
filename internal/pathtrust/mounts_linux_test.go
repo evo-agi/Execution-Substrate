@@ -911,9 +911,9 @@ func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
 		{"three file systems of root", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false, "",
 			"{folder}/a/b/c/none, which storage.root_dir is mounted from, is not there, and no other mount hides it: start ARS again when nobody moves it",
 			"{folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is not there, and no other mount hides it: start the service again when nobody moves it"},
-		{"the last is another user's", [3]string{"ext4 x rw", "ext4 x rw", "fuse.x x rw,user_id=1001"}, false, "",
-			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system",
-			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system"},
+		{"the last is another user's", [3]string{"ext4 x rw", "ext4 x rw", "fuse.x x rw,user_id=65534"}, false, "",
+			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, is a FUSE file system that user 65534 runs: that user decides what it shows, so name storage.root_dir on another file system",
+			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is a FUSE file system that user 65534 runs: that user decides what it shows, so name storage.root_dir on another file system"},
 		{"the table lacks one", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, true, "",
 			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none",
 			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none"},
@@ -952,7 +952,7 @@ func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
 // for another user to remove or to rename.
 func TestCheckNeedsAMountToStay(t *testing.T) {
 	const twoMounts = "{state}, on the way to {called}, holds two mounts, one over the other, and the lower one shows {folder}/theirs of its file system: unmount one of them"
-	const stranger = "{state}, on the way to {called}, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system"
+	const stranger = "{state}, on the way to {called}, is a FUSE file system that user 65534 runs: that user decides what it shows, so name storage.root_dir on another file system"
 	whole := func(over *saidMount) *saidMount { return &saidMount{facts: "ext4 disk rw", over: over} }
 	for _, test := range []struct {
 		name string
@@ -972,7 +972,7 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 		{"over a whole file system", 0o755, whole(nil), false, ""},
 		{"over a folder", 0o755, &saidMount{shows: "theirs", facts: "ext4 disk rw"}, false, twoMounts},
 		{"over a whole file system over a folder", 0o755, whole(&saidMount{shows: "theirs", facts: "ext4 disk rw"}), false, twoMounts},
-		{"over a file system that another user runs", 0o755, &saidMount{facts: "fuse.x x rw,user_id=1001"}, false, stranger},
+		{"over a file system that another user runs", 0o755, &saidMount{facts: "fuse.x x rw,user_id=65534"}, false, stranger},
 		{"over a folder, and hides a source", 0o755, &saidMount{shows: "theirs", facts: "ext4 disk rw"}, true, twoMounts},
 		{"over a whole file system, and hides a source", 0o755, whole(nil), true, ""},
 	} {
@@ -1136,9 +1136,14 @@ func TestCheckNeedsTheKernelToNameTheMounts(t *testing.T) {
 		t.Errorf("no statx: got %s, want %s", got, want)
 	}
 	// The open found something, so this is not a folder that ARS will make.
-	statx = func(int, string, int, int, *unix.Statx_t) error { return syscall.ENOENT }
+	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
+		if opened, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", at)); err != nil || opened == state {
+			return syscall.ENOENT
+		}
+		return unix.Statx(at, path, flags, mask, stat)
+	}
 	made := Path{Name: "storage.root_dir", Value: state, Folder: true, MadeAtStart: true}
-	if got, want := verdict(Service("ARS").Check(made)), "check storage.root_dir: look at /: no such file or directory"; got != want {
+	if got, want := verdict(Service("ARS").Check(made)), "check storage.root_dir: look at "+state+": no such file or directory"; got != want {
 		t.Errorf("a file system that denies what is there: got %s, want %s", got, want)
 	}
 	statx = func(_ int, _ string, _ int, _ int, stat *unix.Statx_t) error {
