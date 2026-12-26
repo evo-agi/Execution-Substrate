@@ -117,6 +117,17 @@ func TestRemoteAlphaSPIREAgentTimerUnitFilesAreRootsAlone(t *testing.T) {
 		})
 	}
 
+	t.Run("a link for the timer's file to itself", func(t *testing.T) {
+		a := newSPIREAgentGuardRoot(t, python, openssl)
+		path := a.unitPath(".timer")
+		if err := os.Symlink(timer, path); err != nil {
+			t.Fatal(err)
+		}
+		if _, doc := a.run("install"); doc["kind"] != "Refusal" || doc["reason"] != "cannot look at "+path+": Too many levels of symbolic links" {
+			t.Fatalf("the install says %v", doc)
+		}
+	})
+
 	// systemd knows a new name of the unit, or a new drop-in, only after its
 	// reload.
 	for name, tc := range map[string]struct{ changed, says string }{

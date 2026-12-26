@@ -348,11 +348,12 @@ func TestLinuxSetupInstallsNomadsUnitOnlyWhereOnlyRootCanChangeIt(t *testing.T) 
 		alias   = " says 'Alias = x.service' below [Install], and this tool enables nomad.service only when nothing but WantedBy= with targets is there; take that line out, "
 		linked  = " is a link that does not keep the name nomad.service on the way to its file, so systemctl enable can enable another unit instead, "
 	)
-	for name, test := range map[string]struct{ setup, atReload, path, says string }{
+	for name, test := range map[string]struct{ setup, atReload, before, path, says string }{
 		"files of root's":                                  {setup: "mkdir -p more/nomad.service.d; echo >more/nomad.service.d/50.conf"},
 		"a unit file that a group can change":              {setup: "echo >units/nomad.service; chmod 664 units/nomad.service"},
 		"a link for the unit file":                         {setup: "mkdir there; echo >there/nomad.service; chmod 777 there; ln -s ../there/nomad.service units/nomad.service"},
 		"a link for the unit file to another unit":         {setup: "mkdir there; echo >there/x.service; chmod 777 there; ln -s ../there/x.service units/nomad.service", path: "units/nomad.service", says: linked},
+		"a link for the unit file to itself":               {setup: "ln -s nomad.service units/nomad.service", before: "cannot look at ", path: "units/nomad.service", says: ": Too many levels of symbolic links"},
 		"a unit file that starts with another unit":        {setup: "printf '[Install]\\nRequiredBy=x.service\\n' >units/nomad.service"},
 		"a folder for units that a group can change":       {setup: "chmod 775 units", path: "units", says: loose + "looks there for what nomad.service runs; "},
 		"another unit file that everyone can change":       {setup: "mkdir more; echo >more/nomad.service; chmod 666 more/nomad.service", path: "more/nomad.service", says: loose + "runs what it says as root; "},
@@ -386,7 +387,7 @@ func TestLinuxSetupInstallsNomadsUnitOnlyWhereOnlyRootCanChangeIt(t *testing.T) 
 				}
 				return
 			}
-			if err == nil || !strings.HasPrefix(output, "nomad: "+unitFileWord(filepath.Join(root, test.path))+test.says) || strings.Contains(output, "went on") {
+			if err == nil || !strings.HasPrefix(output, "nomad: "+test.before+unitFileWord(filepath.Join(root, test.path))+test.says) || strings.Contains(output, "went on") {
 				t.Fatalf("%v\n%s", err, output)
 			}
 		})
