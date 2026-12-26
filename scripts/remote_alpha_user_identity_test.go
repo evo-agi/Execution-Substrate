@@ -414,7 +414,6 @@ func withFreshKeysInText(t *testing.T, text string) string {
 		text = strings.ReplaceAll(text, `"`+before+`"`, `"`+after+`"`)
 	}
 	if signer, ok := old["signer"].(map[string]any); ok {
-		swap(signer, fresh["signer"].(map[string]any), "private_key_hex")
 		swap(signer, fresh["signer"].(map[string]any), "public_key_hex")
 	}
 	if verification, ok := old["verification"].(map[string]any); ok {

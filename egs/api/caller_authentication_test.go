@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"testing"
@@ -22,9 +23,12 @@ type countingSigner struct {
 	signErr      error
 	noncedResult sign.NoncedTrustModelResult
 	noncedErr    error
+	checkErr     error
 }
 
-func (s *countingSigner) Sign(trust contract.RuntimeTrustPolicy) (sign.Result, error) {
+func (s *countingSigner) Check(context.Context) error { return s.checkErr }
+
+func (s *countingSigner) Sign(_ context.Context, trust contract.RuntimeTrustPolicy) (sign.Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
@@ -32,7 +36,7 @@ func (s *countingSigner) Sign(trust contract.RuntimeTrustPolicy) (sign.Result, e
 	return s.signResult, s.signErr
 }
 
-func (s *countingSigner) SignNoncedTrustModel(model contract.NoncedTrustModel) (sign.NoncedTrustModelResult, error) {
+func (s *countingSigner) SignNoncedTrustModel(_ context.Context, model contract.NoncedTrustModel) (sign.NoncedTrustModelResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++

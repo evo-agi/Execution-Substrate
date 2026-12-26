@@ -130,13 +130,13 @@ var testSigningKeys sync.Map // testing.TB -> *testKeys
 
 type testKeys struct {
 	mu   sync.Mutex
-	byID map[string]ed25519.PrivateKey
+	byID map[string]ed25519.PublicKey
 }
 
 // WithFreshSigningKeys gives doc, a decoded AGS, EGS or ES configuration,
-// signing keys generated for this test, and returns doc. It replaces the
-// private and public key of "signer" and the public key of every entry of
-// "verification", and keeps every key ID. Within one test a key ID always
+// the public keys of signing keys generated for this test, and returns doc. It
+// replaces the public key of "signer" and of every entry of "verification",
+// and keeps every key ID. Within one test a key ID always
 // gets the same key: entries that share a key ID, as AGS's provenance key is
 // shared by three ES entries, get the same new key, and a test that builds
 // the same configuration twice gets the same bytes.
@@ -146,7 +146,7 @@ type testKeys struct {
 // that needs an example its service accepts calls this first.
 func WithFreshSigningKeys(t testing.TB, doc map[string]any) map[string]any {
 	t.Helper()
-	stored, loaded := testSigningKeys.LoadOrStore(t, &testKeys{byID: map[string]ed25519.PrivateKey{}})
+	stored, loaded := testSigningKeys.LoadOrStore(t, &testKeys{byID: map[string]ed25519.PublicKey{}})
 	if !loaded {
 		t.Cleanup(func() { testSigningKeys.Delete(t) })
 	}
@@ -154,28 +154,23 @@ func WithFreshSigningKeys(t testing.TB, doc map[string]any) map[string]any {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	keys := cache.byID
-	key := func(keyID any) ed25519.PrivateKey {
+	public := func(keyID any) string {
 		id, ok := keyID.(string)
 		if !ok || id == "" {
 			t.Fatalf("WithFreshSigningKeys: an entry has no key_id")
 		}
 		if keys[id] == nil {
-			_, private, err := ed25519.GenerateKey(rand.Reader)
+			key, _, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				t.Fatalf("WithFreshSigningKeys: generate a key: %v", err)
 			}
-			keys[id] = private
+			keys[id] = key
 		}
-		return keys[id]
-	}
-	public := func(private ed25519.PrivateKey) string {
-		return hex.EncodeToString(private.Public().(ed25519.PublicKey))
+		return hex.EncodeToString(keys[id])
 	}
 	replaced := 0
 	if signer, ok := doc["signer"].(map[string]any); ok {
-		private := key(signer["key_id"])
-		signer["private_key_hex"] = hex.EncodeToString(private.Seed())
-		signer["public_key_hex"] = public(private)
+		signer["public_key_hex"] = public(signer["key_id"])
 		replaced++
 	}
 	if verification, ok := doc["verification"].(map[string]any); ok {
@@ -189,7 +184,7 @@ func WithFreshSigningKeys(t testing.TB, doc map[string]any) map[string]any {
 			if !ok {
 				t.Fatalf("WithFreshSigningKeys: verification.%s is not an object", name)
 			}
-			entry["public_key_hex"] = public(key(entry["key_id"]))
+			entry["public_key_hex"] = public(entry["key_id"])
 			replaced++
 		}
 	}

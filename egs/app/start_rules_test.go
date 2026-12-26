@@ -210,7 +210,7 @@ func StartRulesEGSClientTLSWithOtherCA(t *testing.T, fixture *tlsFixture) *tls.C
 
 func StartRulesEGSConfigWithMismatchedSigner(t *testing.T, fixture *tlsFixture) egsconfig.Config {
 	t.Helper()
-	_, public, err := ed25519.GenerateKey(rand.Reader)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestStartRulesEGSTLSBoundary(t *testing.T) {
 		t.Fatalf("valid TLS 1.2 health request: %v", err)
 	}
 	wantHealth := "{\"status\":\"healthy\",\"ready\":true,\"service\":\"execution-governance\"," +
-		"\"additional_properties\":{\"readiness\":{\"signer\":\"initialized\",\"trust_model\":\"loaded\"}}}"
+		"\"additional_properties\":{\"readiness\":{\"signer\":\"ready\",\"trust_model\":\"loaded\"}}}"
 	if status != http.StatusOK || strings.TrimSpace(string(body)) != wantHealth {
 		t.Fatalf("health raw body %q (status %d), want %q", string(body), status, wantHealth)
 	}
@@ -281,10 +281,6 @@ func TestStartRulesEGSTLSBoundary(t *testing.T) {
 func TestStartRulesEGSTLSSetupRefusals(t *testing.T) {
 	t.Parallel()
 	fixture := newTLSFixture(t)
-	cfg := StartRulesEGSConfigWithMismatchedSigner(t, fixture)
-	if _, err := egsapp.New(cfg); err == nil {
-		t.Fatal("egs app.New accepted a signer public key that does not match its private key")
-	}
 	for _, row := range []struct {
 		name      string
 		configure func(t *testing.T, cfg *egsconfig.Config)
@@ -326,6 +322,17 @@ func TestStartRulesEGSTLSSetupRefusals(t *testing.T) {
 			wantErr: func(t *testing.T, err error) {
 				if err == nil {
 					t.Fatal("client CA file with no certificate was accepted")
+				}
+			},
+		},
+		{
+			name: "public key of another signing key",
+			configure: func(t *testing.T, cfg *egsconfig.Config) {
+				*cfg = StartRulesEGSConfigWithMismatchedSigner(t, fixture)
+			},
+			wantErr: func(t *testing.T, err error) {
+				if err == nil || !strings.HasPrefix(err.Error(), "check the signing key: ") || !strings.Contains(err.Error(), "does not verify under the configured public key") {
+					t.Fatalf("public key of another signing key: error %v, want the refusal of a signature that does not verify", err)
 				}
 			},
 		},
@@ -631,7 +638,7 @@ func TestStartRulesEGSHealthWhileNotStarted(t *testing.T) {
 	for _, want := range []string{
 		`"status":"unhealthy"`,
 		`"ready":false`,
-		`"signer":"initialized"`,
+		`"signer":"ready"`,
 		`"trust_model":"loaded"`,
 	} {
 		if !strings.Contains(raw, want) {
@@ -881,10 +888,20 @@ func TestStartRulesEGSCommand(t *testing.T) {
 	})
 
 	t.Run("app build error", func(t *testing.T) {
-		path := StartRulesWriteConfig(t, StartRulesEGSConfigWithMismatchedSigner(t, fixture))
+		cfg := buildConfig(fixture)
+		cfg.TLS.CertFile = filepath.Join(t.TempDir(), "missing-cert.pem")
+		path := StartRulesWriteConfig(t, cfg)
 		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", path)
 		if code != 1 || stdout != "" || !strings.Contains(stderr, "build app:") {
-			t.Fatalf("mismatched signer config: exit %d stdout %q stderr %q, want build app refusal", code, stdout, stderr)
+			t.Fatalf("missing server cert file: exit %d stdout %q stderr %q, want build app refusal", code, stdout, stderr)
+		}
+	})
+
+	t.Run("signing key error", func(t *testing.T) {
+		path := StartRulesWriteConfig(t, StartRulesEGSConfigWithMismatchedSigner(t, fixture))
+		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", path)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "start app: check the signing key: ") || !strings.Contains(stderr, "does not verify under the configured public key") {
+			t.Fatalf("public key of another signing key: exit %d stdout %q stderr %q, want the refusal of a signature that does not verify", code, stdout, stderr)
 		}
 	})
 

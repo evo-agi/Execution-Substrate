@@ -2,10 +2,7 @@ package publish
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +11,6 @@ import (
 	"sync"
 	"testing"
 
-	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 )
 
@@ -52,14 +48,7 @@ func publishRequest(t *testing.T, request PublishRequest) (*Error, []int64) {
 	}))
 	t.Cleanup(registry.Close)
 
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := sign.NewEd25519Signer("ags-blob-limit-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, signer := newTestSigner(t, "ags-blob-limit-signer")
 	baseURL, err := url.Parse(registry.URL)
 	if err != nil {
 		t.Fatal(err)

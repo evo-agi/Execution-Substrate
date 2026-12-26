@@ -100,11 +100,10 @@ func loadRevocationRunbookPrograms(t *testing.T) revocationRunbookPrograms {
 }
 
 type revocationRunbookRig struct {
-	python     string
-	programs   revocationRunbookPrograms
-	base       map[string]any
-	privateKey string
-	agsPath    string
+	python   string
+	programs revocationRunbookPrograms
+	base     map[string]any
+	agsPath  string
 }
 
 func newRevocationRunbookRig(t *testing.T) *revocationRunbookRig {
@@ -127,8 +126,7 @@ func newRevocationRunbookRig(t *testing.T) *revocationRunbookRig {
 		"artifact_policy": map[string]any{"revoked_artifacts": []any{}},
 	}
 
-	agsKey := strings.Repeat("5a", 32)
-	agsPayload, err := json.Marshal(map[string]any{"signer": map[string]any{"key_id": runbookAGSKeyID, "private_key_hex": agsKey}})
+	agsPayload, err := json.Marshal(map[string]any{"signer": map[string]any{"key_id": runbookAGSKeyID, "key_name": "ags-signing-1"}})
 	if err != nil {
 		t.Fatalf("marshal ags.json: %v", err)
 	}
@@ -137,11 +135,10 @@ func newRevocationRunbookRig(t *testing.T) *revocationRunbookRig {
 		t.Fatalf("write ags.json: %v", err)
 	}
 	return &revocationRunbookRig{
-		python:     python,
-		programs:   loadRevocationRunbookPrograms(t),
-		base:       base,
-		privateKey: fixture.privateKeyHex,
-		agsPath:    agsPath,
+		python:   python,
+		programs: loadRevocationRunbookPrograms(t),
+		base:     base,
+		agsPath:  agsPath,
 	}
 }
 
@@ -212,9 +209,6 @@ func (r *revocationRunbookRig) run(t *testing.T, program string, args ...string)
 		code = exitErr.ExitCode()
 	}
 	text := string(output)
-	if strings.Contains(text, r.privateKey) || strings.Contains(text, strings.Repeat("5a", 32)) {
-		t.Fatalf("a runbook program printed a private key:\n%s", text)
-	}
 	if strings.Contains(text, "Traceback") {
 		t.Fatalf("a runbook program crashed:\n%s", text)
 	}

@@ -21,9 +21,9 @@ var exampleLoaders = []struct {
 	load  func(string) error
 	field string
 }{
-	{"ags.json", func(p string) error { _, err := agsconfig.Load(p); return err }, "signer.private_key_hex"},
-	{"ags.operator_and_control_plane.json", func(p string) error { _, err := agsconfig.Load(p); return err }, "signer.private_key_hex"},
-	{"egs.json", func(p string) error { _, err := egsconfig.Load(p); return err }, "signer.private_key_hex"},
+	{"ags.json", func(p string) error { _, err := agsconfig.Load(p); return err }, "signer.public_key_hex"},
+	{"ags.operator_and_control_plane.json", func(p string) error { _, err := agsconfig.Load(p); return err }, "signer.public_key_hex"},
+	{"egs.json", func(p string) error { _, err := egsconfig.Load(p); return err }, "signer.public_key_hex"},
 	{"es.json", func(p string) error { _, err := esconfig.Load(p); return err }, "verification.trust_model.public_key_hex"},
 	{"es.operator_and_control_plane.json", func(p string) error { _, err := esconfig.Load(p); return err }, "verification.trust_model.public_key_hex"},
 	{"es.configured_literal_policy_demo.json", func(p string) error { _, err := esconfig.Load(p); return err }, "verification.trust_model.public_key_hex"},
@@ -90,12 +90,9 @@ func TestEveryExampleWithKeysIsChecked(t *testing.T) {
 
 // TestEachKeyFieldIsChecked puts a known key into one field at a time of an
 // example that otherwise has fresh keys, and requires the service to refuse
-// that field. A 64-byte private key whose seed is known is refused as well.
+// that field.
 func TestEachKeyFieldIsChecked(t *testing.T) {
-	const (
-		knownSeed   = "1111111111111111111111111111111111111111111111111111111111111111"
-		knownPublic = publishedEGSPublicKey
-	)
+	const knownPublic = publishedEGSPublicKey
 	load := map[string]func(string) error{}
 	for _, example := range exampleLoaders {
 		load[example.name] = example.load
@@ -106,10 +103,7 @@ func TestEachKeyFieldIsChecked(t *testing.T) {
 		value   string
 		field   string
 	}{
-		{"ags.json", []string{"signer", "private_key_hex"}, knownSeed, "signer.private_key_hex"},
-		{"ags.json", []string{"signer", "private_key_hex"}, knownSeed + publishedAGSPublicKey, "signer.private_key_hex"},
 		{"ags.json", []string{"signer", "public_key_hex"}, knownPublic, "signer.public_key_hex"},
-		{"egs.json", []string{"signer", "private_key_hex"}, knownSeed, "signer.private_key_hex"},
 		{"egs.json", []string{"signer", "public_key_hex"}, knownPublic, "signer.public_key_hex"},
 		{"es.json", []string{"verification", "trust_model", "public_key_hex"}, knownPublic, "verification.trust_model.public_key_hex"},
 		{"es.json", []string{"verification", "provenance", "public_key_hex"}, knownPublic, "verification.provenance.public_key_hex"},

@@ -61,49 +61,18 @@ func TestEveryRepeatedByteSeedIsKnown(t *testing.T) {
 		if err := knownkeys.Check("k", private.Public().(ed25519.PublicKey)); err == nil {
 			t.Fatalf("public key of seed 0x%02x repeated accepted", b)
 		}
-		if err := knownkeys.CheckPrivate("k", seed); err == nil {
-			t.Fatalf("seed 0x%02x repeated accepted", b)
-		}
-		if err := knownkeys.CheckPrivate("k", private); err == nil {
-			t.Fatalf("64-byte private key of seed 0x%02x repeated accepted", b)
-		}
 	}
 }
 
 func TestCheckAcceptsAGeneratedKey(t *testing.T) {
 	for i := 0; i < 64; i++ {
-		public, private, err := ed25519.GenerateKey(rand.Reader)
+		public, _, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := knownkeys.Check("k", public); err != nil {
 			t.Fatalf("generated key refused: %v", err)
 		}
-		if err := knownkeys.CheckPrivate("k", private.Seed()); err != nil {
-			t.Fatalf("generated seed refused: %v", err)
-		}
-		if err := knownkeys.CheckPrivate("k", private); err != nil {
-			t.Fatalf("generated private key refused: %v", err)
-		}
-	}
-}
-
-// A 64-byte private key carries its public key in its second half; a known
-// seed beside another public key, and another seed beside a known public
-// key, are both refused.
-func TestCheckPrivateChecksBothHalvesOfA64BytePrivateKey(t *testing.T) {
-	_, fresh, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	knownSeed := bytes.Repeat([]byte{0x11}, ed25519.SeedSize)
-	knownSeedFreshPublic := append(append([]byte{}, knownSeed...), fresh[ed25519.SeedSize:]...)
-	if err := knownkeys.CheckPrivate("k", knownSeedFreshPublic); err == nil {
-		t.Fatal("known seed with another public half accepted")
-	}
-	freshSeedKnownPublic := append(append([]byte{}, fresh.Seed()...), mustHex(t, publishedAGSPublicKey)...)
-	if err := knownkeys.CheckPrivate("k", freshSeedKnownPublic); err == nil {
-		t.Fatal("fresh seed with a known public half accepted")
 	}
 }
 
@@ -112,9 +81,6 @@ func TestCheckIgnoresOtherLengths(t *testing.T) {
 	for _, b := range [][]byte{nil, {}, bytes.Repeat([]byte{0x11}, 31), bytes.Repeat([]byte{0x11}, 33), bytes.Repeat([]byte{0x11}, 63)} {
 		if err := knownkeys.Check("k", b); err != nil {
 			t.Fatalf("Check(%d bytes) = %v", len(b), err)
-		}
-		if err := knownkeys.CheckPrivate("k", b); err != nil {
-			t.Fatalf("CheckPrivate(%d bytes) = %v", len(b), err)
 		}
 	}
 }

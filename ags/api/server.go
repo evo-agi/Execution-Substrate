@@ -9,6 +9,7 @@ import (
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
+	"execution-substrate/internal/sharedcheck"
 )
 
 const serviceName = "artifact-governance"
@@ -23,6 +24,8 @@ type Server struct {
 	callers             callerauth.Authenticator
 	allowedPathPrefixes []string
 	isStarted           func() bool
+	// health is what GET /health finds out about what a publish needs.
+	health *sharedcheck.Check[publish.HealthSnapshot]
 }
 
 // NewServer returns the server. namespaceIssuers are the caller namespace
@@ -34,6 +37,11 @@ func NewServer(service publishingService, bootstrapIssuerCN string, allowedPathP
 		callers:             callerauth.NewAuthenticator(bootstrapIssuerCN).WithNamespaceIssuers(namespaceIssuers...),
 		allowedPathPrefixes: append([]string(nil), allowedPathPrefixes...),
 		isStarted:           isStarted,
+		health: sharedcheck.New(func(ctx context.Context) publish.HealthSnapshot {
+			ctx, stop := httpx.LeaveTimeToAnswer(ctx)
+			defer stop()
+			return service.Health(ctx)
+		}),
 	}
 }
 
@@ -41,18 +49,16 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("POST /v1/artifacts:publish", s.handlePublish)
-	return observability.WrapHandler(serviceName, mux)
+	return observability.WrapHandler(serviceName, httpx.WithAnswerDeadline(mux))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	_ = r
-
 	started := false
 	if s.isStarted != nil {
 		started = s.isStarted()
 	}
 
-	snapshot := s.service.Health(r.Context())
+	snapshot := s.health.Do(r.Context())
 	ready := started && snapshot.SignerReady && snapshot.ArtifactRegistryHealthy
 	status := "unhealthy"
 	if ready {
@@ -69,7 +75,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			},
 			Readiness: HealthReadiness{
 				ServerStarted: label(started, "started", "not_started"),
-				Signer:        label(snapshot.SignerReady, "initialized", "missing"),
+				Signer:        label(snapshot.SignerReady, "ready", "unavailable"),
 			},
 		},
 	})

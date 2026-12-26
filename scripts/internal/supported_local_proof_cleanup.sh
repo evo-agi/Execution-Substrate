@@ -78,6 +78,7 @@ proof_dir_is_owned() {
     Dockerfile \
     workload-zone-vault-config-digest.txt \
     vault-dev.pid \
+    secret-store.pid \
     spire-agent.pid \
     spire-server.pid
   do
@@ -235,6 +236,7 @@ cleanup_owned_dir() {
   signal_pid_if_matches "${dir}/spire-agent.pid" "proof-owned SPIRE agent" "spire-agent"
   signal_pid_if_matches "${dir}/spire-server.pid" "proof-owned SPIRE server" "spire-server"
   signal_pid_if_matches "${dir}/vault-dev.pid" "proof-owned Vault dev server" "vault server -dev"
+  signal_pid_if_matches "${dir}/secret-store.pid" "proof-owned secret store" "vault server -config=${dir}/secret-store/"
   stop_vault_dev_listener_from_dir "${dir}"
 
   # Before the proof folder, so that a failed removal leaves the proof

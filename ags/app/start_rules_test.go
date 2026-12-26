@@ -141,11 +141,12 @@ func StartRulesAGSConfig(fixture *tlsFixture) agsconfig.Config {
 			},
 		},
 		Signer: agsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.agsKeyID,
-			PrivateKeyHex: fixture.agsPrivateKeyHex,
-			PublicKeyHex:  fixture.agsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.agsKeyID,
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: fixture.agsPublicKeyHex,
 		},
+		SecretStore: fixture.agsStore.Config(),
 	}
 }
 
@@ -294,9 +295,6 @@ func StartRulesAGSClientTLSWithTLSVersion(t *testing.T, fixture *tlsFixture, min
 func TestStartRulesAGSTLSSetupRefusals(t *testing.T) {
 	t.Parallel()
 	fixture := newTLSFixture(t)
-	if _, err := agsapp.New(StartRulesAGSConfigWithMismatchedSigner(fixture)); err == nil {
-		t.Fatal("ags app.New accepted a signer public key that does not match its private key")
-	}
 	for _, row := range []struct {
 		name      string
 		configure func(t *testing.T, cfg *agsconfig.Config)
@@ -338,6 +336,17 @@ func TestStartRulesAGSTLSSetupRefusals(t *testing.T) {
 			wantErr: func(t *testing.T, err error) {
 				if err == nil {
 					t.Fatal("client CA file with no certificate was accepted")
+				}
+			},
+		},
+		{
+			name: "public key of another signing key",
+			configure: func(t *testing.T, cfg *agsconfig.Config) {
+				*cfg = StartRulesAGSConfigWithMismatchedSigner(fixture)
+			},
+			wantErr: func(t *testing.T, err error) {
+				if err == nil || !strings.HasPrefix(err.Error(), "check the signing key: ") || !strings.Contains(err.Error(), "does not verify under the configured public key") {
+					t.Fatalf("public key of another signing key: error %v, want the refusal of a signature that does not verify", err)
 				}
 			},
 		},
@@ -696,7 +705,7 @@ func TestStartRulesAGSHealthWhileNotStarted(t *testing.T) {
 		`"status":"unhealthy"`,
 		`"ready":false`,
 		`"server_started":"not_started"`,
-		`"signer":"initialized"`,
+		`"signer":"ready"`,
 	} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("ags health answer while Started is false %q lacks %s", raw, want)
@@ -945,10 +954,20 @@ func TestStartRulesAGSCommand(t *testing.T) {
 	})
 
 	t.Run("app build error", func(t *testing.T) {
-		path := StartRulesWriteConfig(t, StartRulesAGSConfigWithMismatchedSigner(fixture))
+		cfg := StartRulesAGSConfig(fixture)
+		cfg.TLS.CertFile = filepath.Join(t.TempDir(), "missing-cert.pem")
+		path := StartRulesWriteConfig(t, cfg)
 		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", path)
 		if code != 1 || stdout != "" || !strings.Contains(stderr, "build app:") {
-			t.Fatalf("mismatched signer config: exit %d stdout %q stderr %q, want build app refusal", code, stdout, stderr)
+			t.Fatalf("missing server cert file: exit %d stdout %q stderr %q, want build app refusal", code, stdout, stderr)
+		}
+	})
+
+	t.Run("signing key error", func(t *testing.T) {
+		path := StartRulesWriteConfig(t, StartRulesAGSConfigWithMismatchedSigner(fixture))
+		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", path)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "start app: check the signing key: ") || !strings.Contains(stderr, "does not verify under the configured public key") {
+			t.Fatalf("public key of another signing key: exit %d stdout %q stderr %q, want the refusal of a signature that does not verify", code, stdout, stderr)
 		}
 	})
 

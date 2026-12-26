@@ -2,17 +2,17 @@ package api_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"execution-substrate/egs/api"
 	"execution-substrate/egs/contract"
-	"execution-substrate/egs/sign"
 )
 
 // EGS's health answer is 200 and says ready only when the server started, the
-// signer is present and the runtime trust validates, naming signer and trust
+// secret store signs with the key and the runtime trust validates, naming signer and trust
 // model readiness.
 func TestEGSHealthReportsReadiness(t *testing.T) {
 	started := func() bool { return true }
@@ -22,23 +22,23 @@ func TestEGSHealthReportsReadiness(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		isStarted  func() bool
-		hasSigner  bool
+		canSign    bool
 		trust      contract.RuntimeTrustPolicy
 		wantStatus string
 		wantReady  bool
 		wantSigner string
 		wantTrust  string
 	}{
-		{"ready", started, true, validTrust, "healthy", true, "initialized", "loaded"},
-		{"server_not_started", notStarted, true, validTrust, "unhealthy", false, "initialized", "loaded"},
-		{"signer_missing", started, false, validTrust, "unhealthy", false, "missing", "loaded"},
-		{"trust_model_invalid", started, true, invalidTrust, "unhealthy", false, "initialized", "missing"},
-		{"no_started_check", nil, true, validTrust, "unhealthy", false, "initialized", "loaded"},
+		{"ready", started, true, validTrust, "healthy", true, "ready", "loaded"},
+		{"server_not_started", notStarted, true, validTrust, "unhealthy", false, "ready", "loaded"},
+		{"signer_unavailable", started, false, validTrust, "unhealthy", false, "unavailable", "loaded"},
+		{"trust_model_invalid", started, true, invalidTrust, "unhealthy", false, "ready", "missing"},
+		{"no_started_check", nil, true, validTrust, "unhealthy", false, "ready", "loaded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var signer sign.Signer
-			if tc.hasSigner {
-				signer = &countingSigner{}
+			signer := &countingSigner{}
+			if !tc.canSign {
+				signer.checkErr = errors.New("the store is sealed")
 			}
 			handler := api.NewServer(tc.trust, contract.PublicationMetadata{}, signer, testBootstrapIssuer, tc.isStarted).Handler()
 			recorder := httptest.NewRecorder()

@@ -219,13 +219,6 @@ skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
 # passwordless sudo. The upgrade runs only on the box. go.yml runs the test.
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS
 
-# The signing key rotation makes its keys with the box's /usr/bin/openssl,
-# which is OpenSSL. The /usr/bin/openssl of macOS is LibreSSL, whose genpkey
-# has no Ed25519, so the test that runs the rotation with the machine's own
-# /usr/bin/openssl skips itself on any system other than Linux. The rotation
-# runs only on the box. go.yml runs the test.
-skips-itself execution-substrate/scripts TestSigningKeyRotationKeysFromOpenSSL
-
 # The signing key rotation's owner and group test gives files to other
 # owners and groups, which needs root. The macOS runner runs the tests
 # without root, so it skips itself. go.yml runs it as root.
@@ -245,6 +238,11 @@ skips-itself execution-substrate/scripts TestSigningKeyRotationWrapperRefusesCod
 skips-itself execution-substrate/scripts TestSigningKeyRotationSeesTheFilesEachServiceSeesAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationRollbackSeesARealMountNamespaceAsRoot
 skips-itself execution-substrate/scripts TestSigningKeyRotationHostRootBoundToSlashIsTheHostAsRoot
+
+# The signing key rotation's test of the settings that scripts/vault_setup.sh
+# writes runs that script, which is for Linux only (see the setup of Vault
+# above), so it skips itself. go.yml runs it.
+skips-itself execution-substrate/scripts TestSigningKeyRotationTakesWhatVaultSetupWrites
 
 # The test that the user identity lock's holders refuse a lock file of
 # another owner gives the file to another account, which needs root. The
@@ -296,19 +294,25 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 # itself. go.yml runs it as root.
 skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
 
-# The supported-local renderer's signing key tests source
-# scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
-# its Lima guest. Both tests skip themselves on any other system. go.yml runs
-# the first, and runs the second as root.
-skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
-skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
-
 # The tests of the files that the supported-local setup writes secrets into
-# source the same script, for the same reason. go.yml runs all four.
+# source scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs
+# it in its Lima guest. They skip themselves on any other system. go.yml runs
+# all four.
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesAreMadePrivate
 skips-itself execution-substrate/scripts TestSupportedLocalSecretFilesRefuseAnExistingName
 skips-itself execution-substrate/scripts TestSupportedLocalSetupStopsWithoutAJoinToken
 skips-itself execution-substrate/scripts TestSupportedLocalLeafKeysAreMadePrivate
+
+# The tests of the Vault that the same setup and the bring-up runbook start for
+# AGS and EGS, and of what the setup and the proof do with it, skip themselves
+# for the same reason. go.yml runs all seven.
+skips-itself execution-substrate/scripts TestBringUpRunbookGivesAGSAndEGSTheirKeys
+skips-itself execution-substrate/scripts TestSupportedLocalScriptsStopTheSecretStore
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreKeepsNothingThatOpensIt
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreRefusals
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreSignsForItsServices
+skips-itself execution-substrate/scripts TestSupportedLocalSecretStoreStopsItsVaultWhenItIsStopped
+skips-itself execution-substrate/scripts TestSupportedLocalSetupGivesAGSAndEGSTheirSecretStore
 
 # These tests run the ES service TLS renewal's internal helper, which works
 # with the openssl and install of the Linux box; each skips itself on any other
@@ -490,6 +494,3 @@ skips-itself execution-substrate/scripts TestNomadCheckTimeLimitLeaderWaitPauses
 
 # The bring-up's node summary reads /proc/cpuinfo here, and macOS has none.
 skips-itself execution-substrate/scripts TestNomadCheckTimeLimitMissingDetailPartsAreTreatedAsBefore/missing_Attributes/nomad_ready_summary
-
-# The row prints the public key to /dev/full, and macOS has no such device.
-skips-itself execution-substrate/scripts/internal/signingkeygen TestCommandRefusesBadUsageFailedWritesAndAFullOutput/output_to_/dev/full

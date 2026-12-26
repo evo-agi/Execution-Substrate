@@ -1,7 +1,6 @@
 package testutil_test
 
 import (
-	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"testing"
@@ -13,18 +12,17 @@ import (
 // The keys of the repository's example configurations: seeds 0x11 and 0x33
 // repeated.
 const (
-	exampleAGSPrivate = "1111111111111111111111111111111111111111111111111111111111111111"
-	exampleAGSPublic  = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
-	exampleEGSPublic  = "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce"
+	exampleAGSPublic = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+	exampleEGSPublic = "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce"
 )
 
 func signerDoc() map[string]any {
 	return map[string]any{
 		"signer": map[string]any{
-			"algorithm":       "ed25519",
-			"key_id":          "ags-key-1",
-			"private_key_hex": exampleAGSPrivate,
-			"public_key_hex":  exampleAGSPublic,
+			"algorithm":      "ed25519",
+			"key_id":         "ags-key-1",
+			"key_name":       "ags-signing-1",
+			"public_key_hex": exampleAGSPublic,
 		},
 	}
 }
@@ -78,12 +76,8 @@ func TestWithFreshSigningKeysGivesEachKeyIDOneNewKey(t *testing.T) {
 		if got := field(t, signer, "signer", "", "key_id"); got != "ags-key-1" {
 			t.Fatalf("signer key_id = %q, want it kept", got)
 		}
-		seed := decodeKey(t, "signer.private_key_hex", field(t, signer, "signer", "", "private_key_hex"))
 		public := decodeKey(t, "signer.public_key_hex", field(t, signer, "signer", "", "public_key_hex"))
-		if derived := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey); string(derived) != string(public) {
-			t.Fatal("signer.public_key_hex is not the public key of signer.private_key_hex")
-		}
-		if err := knownkeys.CheckPrivate("signer.private_key_hex", seed); err != nil {
+		if err := knownkeys.Check("signer.public_key_hex", public); err != nil {
 			t.Fatal(err)
 		}
 

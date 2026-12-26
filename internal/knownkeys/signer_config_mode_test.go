@@ -14,9 +14,9 @@ import (
 )
 
 // TestAGSAndEGSRefuseASignerConfigOtherUsersCanReadOrWrite: ags.json and
-// egs.json hold the private signing keys, so AGS and EGS refuse to load one
-// that other users can read or write, that its group can write, or that is
-// not a regular file
+// egs.json choose the signing keys, so AGS and EGS refuse to load one that
+// other users can read or write, that its group can write, or that is not a
+// regular file
 // (.docs/system_overview/configuration.md, "Signing keys"; red-team RT75-4
 // of ES PR #75).
 func TestAGSAndEGSRefuseASignerConfigOtherUsersCanReadOrWrite(t *testing.T) {
@@ -57,7 +57,7 @@ func TestAGSAndEGSRefuseASignerConfigOtherUsersCanReadOrWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := c.load(path); err == nil || !strings.Contains(err.Error(), "must be a regular file that other users cannot read or write, and that its group cannot write: mode "+fmt.Sprintf("%04o", mode)+": set 0600, or 0640 with the service's group") {
-				t.Errorf("%s holds a private signing key and loads with mode %04o: %v", c.name, mode, err)
+				t.Errorf("%s chooses the signing key and loads with mode %04o: %v", c.name, mode, err)
 			}
 		}
 		// A link is judged by the file it names, as the check is on the

@@ -162,7 +162,7 @@ done
 case "$url" in
   https://127.0.0.1:8443/health)
     cat <<'EOF'
-{"status":"healthy","ready":true,"service":"execution-governance","additional_properties":{"readiness":{"signer":"initialized","trust_model":"loaded"}}}
+{"status":"healthy","ready":true,"service":"execution-governance","additional_properties":{"readiness":{"signer":"ready","trust_model":"loaded"}}}
 EOF
     ;;
   https://10.0.0.10:8444/health)

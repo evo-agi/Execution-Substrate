@@ -39,7 +39,7 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"What the rule does not cover:",
 		"- ES that runs as root does not judge who owns a file, unless the file lies directly in a folder with the sticky bit that others can write: in supported-local it reads the files of the operator, whom it does not know, and the launcher judges them. Whoever owns a file can change it, so where ES runs as root without a launcher, give each file to root.",
 		"- The rule believes the owner and the mode that the file system reports. On macOS it looks at no mounts, and a volume that ignores ownership shows every user its files as their own: keep no path of a service on one.",
-		"- Some files have stricter rules of their own: the retained-result key and the Nomad token must belong to ES's user, and AGS and EGS refuse a config that other users can read (see \"Signing keys\").",
+		"- Some files have stricter rules of their own: the retained-result key and the Nomad token must belong to ES's user, AGS and EGS refuse a config that other users can read (see \"Signing keys\"), and other users can neither read nor write the key file of a `secret_store` group.",
 		"- The rule follows a bind mount only to a source that the table of mounts shows. Where only a part of a file system is mounted, nothing shows the folders above that part: let only root and the service's user write them.",
 		"- `execution.spire_workload_api_socket_path` is not on the list: ES does not open the socket, and the SPIRE agent may run as another user. Let only root and the agent's user write the folders above it.",
 		"- `es state init` and `es state restore` hold `state.dir` to the rule, and not the config file they read, because an operator may run them as root over a config of their own.",
@@ -49,7 +49,8 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 	assertContainsAll(t, "configuration.md, ARS", compactText(doc),
 		"then, before anything is written into them, holds ARS's paths to the rule in \"Paths a service trusts\" on the host, and last does what ARS does with its storage in a short-lived container",
 		"- `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in \"Paths a service trusts\". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either",
-		"AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file. Whoever writes the config chooses the key.",
+		"Whoever writes the config of AGS or EGS chooses the key and the store,",
+		"AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file.",
 	)
 	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## CGS"),
 		"`key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach (\"Folders that runs reach\"), to an externally provisioned regular file",
@@ -136,10 +137,10 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 		}
 		rows[strings.TrimSpace(cells[1])] = [2][]string{fields(cells[2]), fields(cells[3])}
 	}
-	if len(rows) != 5 {
-		t.Fatalf("the table has the rows %v, want 5", rows)
+	if len(rows) != 6 {
+		t.Fatalf("the table has the rows %v, want 6", rows)
 	}
-	registry := rows["AGS"][0]
+	store, registry := rows["AGS and EGS"][0], rows["AGS"][0]
 	var governance []string
 	for _, name := range registry {
 		governance = append(governance, strings.Replace(name, "artifact_registry", "execution_governance", 1))
@@ -165,8 +166,8 @@ func TestPathsAServiceTrustsTableMatchesTheServices(t *testing.T) {
 		files, folders []string
 	}{
 		{"ARS", arsconfig.Config{}.TrustedPaths(), join(all, rows["ARS"][0]), rows["ARS"][1]},
-		{"EGS", egsconfig.Config{}.TrustedPaths(), all, nil},
-		{"AGS", agsconfig.Config{}.TrustedPaths(), join(all, registry), rows["AGS"][1]},
+		{"EGS", egsconfig.Config{}.TrustedPaths(), join(all, store), rows["AGS and EGS"][1]},
+		{"AGS", agsconfig.Config{}.TrustedPaths(), join(all, store, registry), rows["AGS"][1]},
 		{"ES", esPrepare.TrustedPaths(), join(all, registry, governance), nil},
 		{"ES with submit configured", esSubmit.TrustedPaths(), join(all, registry, governance, es[0]), es[1]},
 	} {

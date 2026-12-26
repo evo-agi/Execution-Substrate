@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 // SchemaName and SchemaVersion name the format. Its bytes never change under
@@ -32,13 +33,15 @@ const (
 	RuntimeTrust Kind = "runtime-trust"
 )
 
+// Kinds returns every kind there is. Each one has a line in
+// .docs/system_overview/contracts.md, section 3, "Signed statements".
+func Kinds() []Kind { return []Kind{ArtifactEvidence, TrustModel, RuntimeTrust} }
+
 // Bytes returns the statement about a document, given the document's canonical
 // bytes: compact JSON with its keys in this order. They are the bytes that are
 // signed.
 func Bytes(kind Kind, document []byte) ([]byte, error) {
-	switch kind {
-	case ArtifactEvidence, TrustModel, RuntimeTrust:
-	default:
+	if !slices.Contains(Kinds(), kind) {
 		return nil, fmt.Errorf("no signed statement is about a document of the kind %q", string(kind))
 	}
 	if len(document) == 0 {

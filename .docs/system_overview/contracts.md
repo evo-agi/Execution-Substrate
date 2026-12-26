@@ -344,12 +344,9 @@ whose private half is public, or that needs none, proves nothing.
   at startup, and ES refuses one as any `verification` key at startup, all
   through the one shared package `internal/knownkeys`. No service keeps its
   own copy of the rule.
-- `scripts/internal/signingkeygen` generates each host's own AGS and EGS
-  keys, and `scripts/72_supported_local_setup.sh` uses it for every
-  supported-local install (`configuration.md`, "Signing keys").
-  `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
-  new keys of the same form (`remote_supported_host_alpha.md`, "Remote
-  Signing Key Rotation").
+- `scripts/vault_setup.sh` makes each host's own AGS and EGS keys inside the
+  host's secret store, and `scripts/72_supported_local_setup.sh` does the same
+  for every supported-local install (`configuration.md`, "Signing keys").
 
 ### Public surface
 
@@ -380,16 +377,12 @@ whose private half is public, or that needs none, proves nothing.
   placeholder of zeros is refused like a known key. A test derives the eight
   points from the curve and checks the list against every encoding of them
   under which a signature made without a key verifies.
-- AGS and EGS refuse a 64-byte `signer.private_key_hex` whose second half is
-  not the public key of its first half. Its signatures verify under no key,
-  and they would give the seed away once the same bytes were signed again
-  under the right public key.
 - AGS and EGS refuse a configuration file that other users can read or
-  write, or that is not a regular file, since it holds the private key: the
-  check is on the opened file.
-- AGS and EGS check the public key derived from `signer.private_key_hex`
-  (a 32-byte seed, or a 64-byte private key, whose seed and public half are
-  both checked) and `signer.public_key_hex`. ES checks the `public_key_hex`
+  write, or that is not a regular file, since whoever writes it chooses the
+  key: the check is on the opened file.
+- AGS and EGS check `signer.public_key_hex`, and use no signature that does
+  not verify under it (`secret_store.md`, section 3), so neither can sign with
+  a known key. ES checks the `public_key_hex`
   of `verification.trust_model`, `verification.provenance`,
   `verification.derivation_attestation` and
   `verification.workload_identity_binding`.
@@ -398,9 +391,10 @@ whose private half is public, or that needs none, proves nothing.
   `scripts/internal/esconfigcheck` is one. A host still on known keys is
   stopped by AGS, EGS and ES refusing to start on binaries that have the
   check, whichever path installed them.
-- Outside Go test files, every value given to a signer or verification key
-  field (`private_key_hex`, `public_key_hex`) in the repository is a known
-  key, so no configuration it ships or a script writes can give a real
+- Outside Go test files, every value given to a public key field
+  (`public_key_hex`) in the repository is a known
+  key, and there is no value for a private one (`private_key_hex`), so no
+  configuration it ships or a script writes can give a real
   install a key a service accepts. A test in `internal/knownkeys` scans the
   repository for values given to those fields, and another loads each
   example configuration: refused as it is, with exactly the known-key error,
@@ -423,11 +417,10 @@ whose private half is public, or that needs none, proves nothing.
 
 `Reopened redesign seam`
 
-- Private signer keys are held inline in the AGS and EGS configuration
-  files, protected by the file's owner and mode. The secret store contract
-  (section 3C) replaces that: the keys move into a store that signs. AGS and
-  EGS do not use it yet. Key rotation as a service operation rather than a
-  configuration change is not designed.
+- The signing keys of AGS and EGS are in the secret store (section 3C), which
+  signs with them. A configuration file names a key and has its public half.
+  Key rotation as a service operation rather than a configuration change is
+  not designed.
 
 ## 3C. Secret Store Contract
 
@@ -435,8 +428,8 @@ whose private half is public, or that needs none, proves nothing.
 
 The services reach the secrets that they do not keep themselves through one
 interface, `internal/secretstore`: read a secret by its name, and have a
-message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. No service uses the interface
-yet. The contract is on its own page,
+message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. AGS and
+EGS sign through the interface; ES does not use it yet. The contract is on its own page,
 [secret store](secret_store.md): what belongs in the store, the interface, the
 `secret_store` configuration group, how a service behaves when the store fails,
 and what Vault has to provide.
@@ -592,6 +585,7 @@ Current response shape:
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
 - When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Because the digest names the publisher, only the same publisher's earlier publication of the same payload, artifact type and intent can conflict; a variant needs its own intent digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
 - The `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable. It never carries ARS's answer body or the transport error, which can name ARS's address and its internals. For the operator, AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error (`.docs/system_overview/observability.md`, section 3). It never logs the answer itself.
+- AGS has the evidence signed before it uploads anything, so a publish without a signature leaves nothing in ARS. When the secret store (section 3C) is not available or does not answer in time, AGS answers `503` with code `secret_store_unavailable`, and the same request can work once the store is available. When the store refuses, or its signature does not verify under the public key in AGS's configuration, AGS answers `500` with code `publish_failed`, and another try works only after the operator has put that right. Neither message says anything else about the store. For the operator, AGS logs one JSON event `signing_failure` with the reason (`.docs/system_overview/observability.md`, section 3).
 - AGS reads at most 64 KiB of any ARS answer body, and one byte more to tell whether the answer is longer. It does not read the fields of a refusal that is longer, so it neither answers `409` for one nor logs its `error` and `digest`, and ARS's health answer counts as healthy only when it is no longer and holds one JSON document with nothing after it but white space.
 - AGS accepts a publish request of at most 45,005,484 bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64, 256 KiB for its `artifact`, `publication` and `admission`, and 4 KiB for their keys and the white space around them. It refuses a longer request with `413` and code `request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer.
 - AGS refuses a publish request whose `artifact`, `publication` and `admission` are together longer than 262,144 bytes (256 KiB, `ags/publish.MaxMetadataBytes`) as sent, white space inside them included, with `413 request_too_large`, before it decodes any of them, so it builds no list in them (policy decisions, environment variables, capabilities, mount targets) from more than 256 KiB. It decodes the three parts as strictly as the request: it refuses an unknown field, anything after the request's one JSON document, and a request that names one of its four parts twice. What one request makes AGS allocate is then a small multiple of the request limit, whatever the request holds; a test holds it to six times the limit for the largest payload and for a request filled with empty policy decisions or empty environment variable names. AGS does not bound how many requests it serves at once, and their costs add up.
@@ -1315,6 +1309,14 @@ Its signed `trust_model` shape:
 - EGS authorizes the v2 route exactly as it authorizes
   `GET /v1/trust-model`, signs with the same key, and builds the answer
   from the same configuration at each request.
+- On both routes EGS answers without a trust model when it gets no signature:
+  `503` when the secret store (section 3C) is not available or does not answer
+  in time, and `500` when the store refuses or its signature does not verify
+  under the public key in EGS's configuration. The JSON body has one field,
+  `error`, which says whether another try can work and nothing else about the
+  store. EGS logs the reason as one JSON event `signing_failure`
+  (`.docs/system_overview/observability.md`, section 3). ES takes neither for
+  a trust model.
 - Its canonical bytes are compact JSON with the keys `format`, `nonce`,
   `runtime_trust` and `sequence` in that order, where `runtime_trust` is
   byte for byte the v1 payload's canonical bytes. EGS signs the statement of
@@ -1339,7 +1341,9 @@ Its signed `trust_model` shape:
   given, and an answer ES refuses there refuses it with 503
   `trust_model_unavailable`; either way ES registers no job with Nomad.
   `GET /health` asks the same way and reports the trust model loaded only
-  when an admission would have accepted the answer.
+  when an admission would have accepted the answer. Requests for it share such
+  reads: one is made at a time, at most four begin in a second, and each
+  request gets the answer of one that began after the request came.
 - Trust floor: ES keeps its trust floor in its installation database
   (`.docs/system_overview/configuration.md`, ES, "state"): the highest
   sequence it has seen, with the digest of the lists it saw under it. Every
@@ -1873,7 +1877,7 @@ The following cross-service seams are active today and explicitly not fixed arch
 - The EGS runtime-trust form and response wrapper.
 - The ES/runtime identity handoff surface, including reserved path conventions.
 - The runtime-profile selection vocabulary and whether it remains annotation based.
-- Signing-key custody: AGS and EGS hold their private keys inline in their configuration files, and rotating a key is a configuration change (section 3B).
+- Signing-key rotation: AGS and EGS name one key of the secret store each in their configuration files, so moving to another key is a configuration change and a restart (section 3B).
 
 This section is not a proposal for replacements. It exists to prevent future readers from preserving the current choreography by accident.
 

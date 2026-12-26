@@ -247,7 +247,7 @@ func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 
 	checker := buildConfigCheck(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
-	h.mark("health-body", indentedJSON(t, `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"initialized"}},"ready":true,"service":"artifact-governance","status":"healthy"}`))
+	h.mark("health-body", indentedJSON(t, `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"ready"}},"ready":true,"service":"artifact-governance","status":"healthy"}`))
 	report, stderr, code := h.check()
 	if code != 0 {
 		t.Fatalf("ready answer with AGS's fields: check exited %d, problems %v\n%s", code, problemsOf(report), stderr)

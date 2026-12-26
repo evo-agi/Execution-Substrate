@@ -33,8 +33,10 @@ type Server struct {
 	role   string
 	config storeconfig.Config
 
-	mu     sync.Mutex
-	tokens map[string]bool
+	mu         sync.Mutex
+	tokens     map[string]bool
+	silent     bool
+	signatures int
 }
 
 // NewServer starts a Server for the service that logs in as role. It stops
@@ -61,6 +63,12 @@ func NewServer(t testing.TB, role string) *Server {
 		answerErrors(w, http.StatusForbidden, "permission denied")
 	})
 	s.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isSilent() {
+			// Until the client gives up, and then nobody reads an answer.
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
 		if !s.Memory.available() {
 			answerErrors(w, http.StatusServiceUnavailable, "Vault is sealed")
 			return
@@ -81,6 +89,27 @@ func NewServer(t testing.TB, role string) *Server {
 
 // Config returns the group secret_store of a service that uses the server.
 func (s *Server) Config() storeconfig.Config { return s.config }
+
+// SetSilent makes the server take every request and answer none, as a Vault
+// that is stopped in the middle of its work does.
+func (s *Server) SetSilent() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.silent = true
+}
+
+func (s *Server) isSilent() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.silent
+}
+
+// Signatures returns how many signatures the server was asked for.
+func (s *Server) Signatures() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.signatures
+}
 
 // WriteConfig writes the certificates into files of the test and returns the
 // group secret_store that names them.
@@ -143,6 +172,9 @@ func (s *Server) withToken(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) sign(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.signatures++
+	s.mu.Unlock()
 	var request struct {
 		Input string `json:"input"`
 	}
