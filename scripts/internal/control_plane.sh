@@ -97,6 +97,12 @@ print(re.sub(r"[^A-Za-z0-9_.-]+", "-", name))
 PY
 }
 
+# new_private_file <path>: an empty file for its owner only, in place of what
+# has that name. noclobber makes a new file and follows no link.
+new_private_file() {
+  rm -f -- "$1" && (umask 077 && set -o noclobber && : >"$1")
+}
+
 ensure_control_plane_image() {
   local log_file=$1
   local image

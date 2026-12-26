@@ -717,12 +717,6 @@ for name in ("system.posix_acl_default", "system.posix_acl_access"):
 PY
 }
 
-# new_private_file <path>: an empty file for its owner only, in place of what
-# has that name. noclobber makes a new file and follows no link.
-new_private_file() {
-  rm -f -- "$1" && (umask 077 && set -o noclobber && : >"$1")
-}
-
 # make_bringup_dir makes BRINGUP_DIR, where bring-up keeps its Nomad's config
 # and tokens, the services' process IDs and their logs, for its owner only. It
 # does so at every start, also for the folders that an earlier one left in it. A
