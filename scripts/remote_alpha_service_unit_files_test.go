@@ -321,7 +321,7 @@ func TestRemoteAlphaServiceUnitFilesAreRootsAlone(t *testing.T) {
 			const loose = " belongs to another account than root, or can be written by others, and systemd "
 			switch {
 			case tc.file != "":
-				want = filepath.Join(root, tc.file) + loose + "runs what it says as root; read it, then replace it with a new file of root's that says only what you want, and run this tool again"
+				want = serviceUnitFileRefusal(filepath.Join(root, tc.file))
 			case tc.link != "":
 				want = filepath.Join(root, tc.place) + loose + "looks there for what " + asked + " runs, because the link " + unitFileWord(filepath.Join(root, tc.link)) + " leads there; read what it leads to, then replace the link with a new file or folder of root's that has only what you want, and run this tool again"
 			case tc.place != "":
@@ -485,6 +485,12 @@ func TestRemoteAlphaServiceInstallSectionIsReadInEachFile(t *testing.T) {
 	})
 }
 
+// serviceUnitFileRefusal is what a tool says about a unit file that another
+// account than root can change.
+func serviceUnitFileRefusal(path string) string {
+	return path + " belongs to another account than root, or can be written by others, and systemd runs what it says as root; read it, then replace it with a new file of root's that says only what you want, and run this tool again"
+}
+
 // serviceLinkRefusal is what a tool that enables the unit says about its unit
 // file when that is a link over another name.
 func serviceLinkRefusal(unit, link string) string {
@@ -599,6 +605,7 @@ func TestRemoteAlphaUnitFileThatTheToolReplaces(t *testing.T) {
 		{name: "a file that everyone can write", files: []string{own + " 666"}},
 		{name: "a link to a file of its name that everyone can write", files: []string{"units/ 755", "far/a-b.service 666", own + " -> ../far/a-b.service"}},
 		{name: "a link to another unit", files: []string{"units/d.service 644", own + " -> d.service"}, path: own, says: func(path string) string { return serviceLinkRefusal("a-b.service", path) }},
+		{name: "a file next to it for another name of the unit, that everyone can write", files: []string{own + " 666", "units/c.service 666"}, path: "units/c.service", says: serviceUnitFileRefusal},
 		{name: "a file for another name of the unit", files: []string{own + " 644", "more/c.service 644"}, path: "more/c.service", says: func(path string) string { return serviceInstallRefusal("a-b.service", path, "Alias=e.service") }},
 		{name: "a drop-in", files: []string{own + " 644", "more/a-b.service.d/50.conf 644"}, path: "more/a-b.service.d/50.conf", says: func(path string) string { return serviceInstallRefusal("a-b.service", path, "Alias=e.service") }},
 		{name: "a folder for drop-ins that a group can write", files: []string{own + " 666", "units/a-b.service.d/ 775"}, path: "units/a-b.service.d", says: func(path string) string { return serviceDropinRefusal(path, true, true) }},
