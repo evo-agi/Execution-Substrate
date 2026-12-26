@@ -123,7 +123,10 @@ can write.
   that its group or others can write, sticky bit or not. Where it lies over
   another mount at the same place, that one must show a whole file system.
   So a launcher cannot start a service whose file or folder it mounts directly
-  in `/tmp`: that folder has the sticky bit in the container's image too.
+  in `/tmp`: that folder has the sticky bit in the container's image too. The
+  check goes into every folder on the way, and into the path when it is one,
+  so an automount there mounts its file system, and the check judges what the
+  service will find.
 - A table of mounts of more than 8 MiB is refused. The refusal shows its longest
   record, so that the operator finds that mount and unmounts it.
 - In a container a service sees only what is bound into it, below folders that

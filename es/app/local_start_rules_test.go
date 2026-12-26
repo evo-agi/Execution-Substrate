@@ -742,9 +742,11 @@ for label, rule in (
     rules = base_rules(config, target, {"st_mode": stat.S_IFLNK | 0o777})
     want = "ARS start refused: tls.key_file " + target + " is a symbolic link on this host: name tls.key_file by a path with no link in it" + PATHS_GUIDE + "\n"
     expect_refused("file is a symbolic link", main_case("ars", config, EUID, EUID, rules), want)
-    rules = base_rules(config, target, {"st_mode": stat.S_IFDIR | 0o700})
-    want = "ARS start refused: tls.key_file " + target + " is not a regular file on this host: name the file" + PATHS_GUIDE + "\n"
-    expect_refused("file is a folder", main_case("ars", config, EUID, EUID, rules), want)
+    _, _, folder, folder_config = ars_file_case("file-type-folder")
+    os.unlink(folder)
+    os.mkdir(folder, 0o700)
+    want = "ARS start refused: tls.key_file " + folder + " is not a regular file on this host: name the file" + PATHS_GUIDE + "\n"
+    expect_refused("file is a folder", main_case("ars", folder_config, EUID, EUID, base_rules(folder_config, folder)), want)
     rules = base_rules(config, target, "FileNotFoundError")
     want = "ARS start refused: tls.key_file " + target + " does not exist on this host: name the file" + PATHS_GUIDE + "\n"
     expect_refused("file is missing", main_case("ars", config, EUID, EUID, rules), want)
@@ -854,13 +856,14 @@ print("host check ownership scenarios ok")
 // TestLocalStartRulesHostCheckMountRules holds the mount table parsing and
 // the Linux mount checks of service_paths_host_check.py without reading the
 // host's own mount table: record parsing and escapes, which records are kept,
-// the one look at a place for its owner, mode and mount, the retry and error of
-// records_of, source_of's device, prefix, preference and missing places,
-// check_fuse's type and user_id boundaries, what check_mount says of two
-// mounts at one place, check_mounts' followed set and source or hidden calls,
-// a source that was moved, how check_hidden goes down to a hidden source, that
-// check_above refuses a mount in a folder that others can write, and that it
-// calls check_mounts only on Linux.
+// the one look at a place for its owner, mode and mount, which goes into a
+// folder, the retry and error of records_of, source_of's device, prefix,
+// preference and missing places, check_fuse's type and user_id boundaries, what
+// check_mount says of two mounts at one place, check_mounts' followed set and
+// source or hidden calls, a mount that came during the check, a source that was
+// moved, how check_hidden goes down to a hidden source, that check_above
+// refuses a mount in a folder that others can write, and that it calls
+// check_mounts only on Linux.
 func TestLocalStartRulesHostCheckMountRules(t *testing.T) {
 	t.Parallel()
 	repo := executionPlatformRepoRoot(t)
@@ -963,15 +966,21 @@ if opened_paths != [(module.MOUNT_TABLE, {"encoding": "utf-8", "errors": "surrog
     raise AssertionError(f"mount_table opened {opened_paths!r}")
 
 class FakeLookOS:
-    def __init__(self, seen):
+    # The open that goes into a folder gives 8, or raises not_inside.
+    def __init__(self, seen, not_inside):
         self.O_PATH = getattr(REAL_OS, "O_PATH", 0o10000000)
         self.seen = seen
+        self.not_inside = not_inside
         self.calls = []
     def __getattr__(self, name):
         return getattr(REAL_OS, name)
     def open(self, path, flags):
         self.calls.append(("open", path, flags))
-        return 7
+        if not flags & REAL_OS.O_DIRECTORY:
+            return 7
+        if self.not_inside:
+            raise self.not_inside
+        return 8
     def fstat(self, fd):
         self.calls.append(("fstat", fd))
         if isinstance(self.seen, Exception):
@@ -979,12 +988,14 @@ class FakeLookOS:
         return self.seen
     def lstat(self, path):
         self.calls.append(("lstat", path))
+        if self.not_inside and path.endswith("/."):
+            raise self.not_inside
         return self.seen
     def close(self, fd):
         self.calls.append(("close", fd))
 
-def look_with(platform, seen, facts):
-    fake = FakeLookOS(seen)
+def look_with(platform, seen, facts, not_inside=None):
+    fake = FakeLookOS(seen, not_inside)
     def fake_fdinfo(path, **kwargs):
         fake.calls.append(("read", path, kwargs))
         return io.StringIO(facts)
@@ -998,28 +1009,44 @@ def look_with(platform, seen, facts):
         module.os, module.open = REAL_OS, real_open
 
 calls = []
-opened = ("open", "/tmp/place", getattr(REAL_OS, "O_PATH", 0o10000000) | REAL_OS.O_NOFOLLOW | REAL_OS.O_CLOEXEC)
-read = ("read", "/proc/self/fdinfo/7", {"encoding": "ascii"})
-if look_with("linux", "what is there", "pos:\t0\nmnt_id:\t42\n") != ("what is there", 42):
+path_flags = getattr(REAL_OS, "O_PATH", 0o10000000) | REAL_OS.O_NOFOLLOW | REAL_OS.O_CLOEXEC
+opened, went_in = ("open", "/tmp/place", path_flags), ("open", "/tmp/place", path_flags | REAL_OS.O_DIRECTORY)
+def questions(fd):
+    return [("read", f"/proc/self/fdinfo/{fd}", {"encoding": "ascii"}), ("fstat", fd), ("close", fd)]
+a_folder, a_file = REAL_OS.stat(WORKSPACE), StatView(REAL_OS.stat(WORKSPACE), {"st_mode": stat.S_IFREG | 0o600})
+gone, no_folder = FileNotFoundError(2, "No such file or directory"), NotADirectoryError(20, "Not a directory")
+if look_with("linux", a_folder, "pos:\t0\nmnt_id:\t42\n") != (a_folder, 42):
     raise AssertionError("look does not return what is there and its mount")
-if calls != [opened, read, ("fstat", 7), ("close", 7)]:
-    raise AssertionError(f"look asked {calls!r}")
-expect_os_error("look without mnt_id", lambda: look_with("linux", "what is there", "pos:\t0\n"),
+if calls != [opened, went_in, ("close", 7)] + questions(8):
+    raise AssertionError(f"look at a folder asked {calls!r}")
+for not_inside in (no_folder, gone):
+    if look_with("linux", a_file, "mnt_id:\t42\n", not_inside) != (a_file, 42) or calls != [opened, went_in] + questions(7):
+        raise AssertionError(f"look at a file asked {calls!r}")
+expect_os_error("look without mnt_id", lambda: look_with("linux", a_folder, "pos:\t0\n"),
                 "this kernel does not say which mount holds /tmp/place")
-if calls[-1] != ("close", 7):
+if calls[-1] != ("close", 8):
     raise AssertionError(f"look did not close after an error: {calls!r}")
-for gone in (FileNotFoundError(2, "No such file or directory"), NotADirectoryError(20, "Not a directory")):
+def expect_there(name, action, why, last):
+    """Refuse an answer that nothing is there, or that the user may not go there."""
     try:
-        look_with("linux", gone, "mnt_id:\t42\n")
-    except (FileNotFoundError, NotADirectoryError):
-        raise AssertionError("look says that nothing is there after it opened it")
+        action()
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        raise AssertionError(f"{name}: look says that nothing is there") from None
     except OSError as error:
-        if str(error) != f"cannot look at /tmp/place: {gone.strerror}" or calls[-1] != ("close", 7):
-            raise AssertionError(f"look gave {error} after {calls!r}")
+        if str(error) != f"cannot look at /tmp/place: {why}" or calls[-1] != last:
+            raise AssertionError(f"{name}: look gave {error} after {calls!r}")
     else:
-        raise AssertionError("look accepted a place whose file system denies it")
-if look_with("darwin", "what is there", "") != ("what is there", 0) or calls != [("lstat", "/tmp/place")]:
-    raise AssertionError(f"look outside Linux asked {calls!r}")
+        raise AssertionError(f"{name}: look accepted it")
+for denied in (gone, no_folder):
+    expect_there("a file system that denies what is there", lambda: look_with("linux", denied, "mnt_id:\t42\n"), denied.strerror, ("close", 8))
+for denied in (gone, no_folder, PermissionError(13, "Permission denied"), OSError(112, "Host is down")):
+    expect_there("a folder that nobody can go into", lambda: look_with("linux", a_folder, "mnt_id:\t42\n", denied), denied.strerror, ("close", 7))
+    if not isinstance(denied, PermissionError):
+        expect_there("a folder that nobody can go into, outside Linux", lambda: look_with("darwin", a_folder, "", denied), denied.strerror, ("lstat", "/tmp/place/."))
+went_in = [("lstat", "/tmp/place"), ("lstat", "/tmp/place/."), ("lstat", "/tmp/place")]
+for place, not_inside, want in ((a_file, None, went_in[:1]), (a_folder, None, went_in), (a_folder, PermissionError(13, "Permission denied"), went_in)):
+    if look_with("darwin", place, "", not_inside) != (place, 0) or calls != want:
+        raise AssertionError(f"look outside Linux asked {calls!r}")
 
 class Mount:
     def __init__(self, ident, device, root, point, kind="ext4", options="", parent=0):
@@ -1174,9 +1201,9 @@ expect_refusal("check_mount over a file system of another user",
 
 Sight = module.Sight
 events = []
-m1 = Mount(1, "0:1", "/", "/m1", "ext4")
-m2 = Mount(2, "0:1", "/", "/m2", "ext4")
-m3 = Mount(3, "0:1", "/", "/m3", "ext4")
+m1 = Mount(1, "0:1", "/", "/", "ext4")
+m2 = Mount(2, "0:1", "/", "/x/y", "ext4")
+m3 = Mount(3, "0:1", "/", "/x/y/z", "ext4")
 replaced = ("records_of", "check_mount", "check_above", "check_hidden", "source_of", "look_along")
 saved = {name: getattr(module, name) for name in replaced}
 def fake_records_of(ids, value):
@@ -1208,8 +1235,8 @@ mounted_from = "which storage.root_dir /x is mounted from on this host"
 folder_here, folder_there = REAL_OS.stat("/"), REAL_OS.stat(WORKSPACE)
 # Mount 1 holds / and /x, and what it shows is what stands at the first.
 shown = {1: folder_here, 3: folder_there}
-seen = [Sight("/", folder_here, 1), Sight("/x", folder_there, 1), Sight("/x/y", folder_there, 3)]
-first = [("records_of", [3, 1, 1], "/x"), ("mount", "CALLED", 1, True, True), ("source", 1, True, True), ("look", "/src")]
+seen = [Sight("/", folder_here, 1), Sight("/x", folder_there, 1), Sight("/x/y", folder_there, 2), Sight("/x/y/z", folder_there, 3)]
+first = [("records_of", [3, 2, 1, 1], "/x"), ("mount", "CALLED", 1, True, True), ("source", 1, True, True), ("look", "/src")]
 try:
     found = [Sight("/", folder_there, 1), Sight("/src", folder_here, 1)]
     followed = {2}
@@ -1229,6 +1256,14 @@ try:
                        f"/src, {mounted_from}, was moved during the check: start the service again when nobody moves it" + guide)
         if events != first:
             raise AssertionError(f"check_mounts after its source was moved: {events!r}, want {first!r}")
+    # Mount 1 was not there yet when the check looked at the root folder, so it
+    # was first seen below its mount point. It counts also when it was followed.
+    for followed in (set(), {1, 2, 3}):
+        events.clear()
+        expect_refusal("check_mounts, a mount that came during the check", lambda: module.check_mounts(path, "CALLED", "/x", seen[1:], followed),
+                       "/, on the way to CALLED, was mounted during the check: start the service again" + guide)
+        if [event[0] for event in events] != ["records_of"]:
+            raise AssertionError(f"check_mounts, a mount that came during the check: {events!r}")
 finally:
     for name, value in saved.items():
         setattr(module, name, value)
@@ -1310,6 +1345,7 @@ for name, change, want, steps in (
     ("a file system of another user hides the mount that shows it", {"/disk": (Seen(PLAIN), 4)},
      "/disk, on the way to CALLED, is a FUSE file system that user 999 runs: that user decides what it shows, so name storage.root_dir on another file system" + guide, 2),
     ("a folder above it cannot be looked at", {"/disk/a": OSError(5, "Input/output error")}, "[Errno 5] Input/output error", 3),
+    ("a file is above it", {"/disk/a/kept": NotADirectoryError(20, "Not a directory")}, moved, 4),
     ("a folder above it is a link", {"/disk/a": (Seen(LINK), 2)},
      "/disk/a, above CALLED, is a symbolic link: name storage.root_dir by a path with no link in it" + guide, 3),
     ("a folder above it is another user's", {"/disk/a": (Seen(PLAIN, 999), 2)},

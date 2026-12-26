@@ -355,22 +355,57 @@ def look(place: str) -> tuple[os.stat_result, int]:
     Both are of the same moment, because they are asked of the one thing that
     the open finds. The kernel knows the ID, so whoever serves the file system
     is not asked for it. Outside Linux the ID is 0.
+
+    An automount mounts its file system on a folder when someone goes into
+    that folder. look goes in, as the service will, so it finds what the
+    service will find there. An open does that with O_DIRECTORY, and fails on
+    anything else than a folder.
     """
     if sys.platform != "linux":
-        return os.lstat(place), 0
-    opened = os.open(place, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        return look_outside_linux(place), 0
+    flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+    opened = os.open(place, flags)
+    not_inside = None
     try:
+        try:
+            inside = os.open(place, flags | os.O_DIRECTORY)
+        except OSError as err:
+            not_inside = err
+        else:
+            os.close(opened)
+            opened = inside
         with open(f"/proc/self/fdinfo/{opened}", encoding="ascii") as facts:
             ids = [int(line.split()[1]) for line in facts if line.startswith("mnt_id:")]
         if not ids:
             raise OSError(f"this kernel does not say which mount holds {place}")
         try:
-            return os.fstat(opened), ids[0]
+            info = os.fstat(opened)
         except (FileNotFoundError, NotADirectoryError) as err:
-            # Something is there, whatever its file system says.
-            raise OSError(f"cannot look at {place}: {err.strerror}") from None
+            raise cannot_look(place, err) from None
+        if not_inside and stat.S_ISDIR(info.st_mode):
+            raise cannot_look(place, not_inside)
+        return info, ids[0]
     finally:
         os.close(opened)
+
+
+def look_outside_linux(place: str) -> os.stat_result:
+    """What stands at place, after going into it when it is a folder."""
+    info = os.lstat(place)
+    if not stat.S_ISDIR(info.st_mode):
+        return info
+    try:
+        os.lstat(place + "/.")
+    except PermissionError:
+        pass  # That this user may not go in says nothing about what is there.
+    except OSError as err:
+        raise cannot_look(place, err) from None
+    return os.lstat(place)
+
+
+def cannot_look(place: str, err: OSError) -> OSError:
+    """err for a place where something is, so that it does not say that nothing is."""
+    return OSError(f"cannot look at {place}: {err.strerror}")
 
 
 def is_at(folder: str, place: str) -> bool:
@@ -394,17 +429,22 @@ def records_of(ids: list[int], value: str) -> tuple[list[Mount], list[Mount]]:
 
 
 def check_mounts(path: TrustedPath, called: str, value: str, seen: list[Sight], followed: set[int]) -> None:
-    roots = {at.mount: at.info for at in reversed(seen)}  # what each mount shows where it is mounted
+    first = {at.mount: at for at in reversed(seen)}  # of each mount, what the check saw first
     mounts, table = records_of([at.mount for at in reversed(seen)], value)
     for mount in mounts:
+        # A mount that came after the look at its mount point shows a root
+        # folder there that the check has not seen.
+        if first[mount.id].place != mount.point:
+            path.refuse(f"{mount.point}, on the way to {called}, was mounted during the check: start the service again")
+        shown = first[mount.id].info
         if mount.id in followed:
             continue
         followed.add(mount.id)
         check_mount(path, called, mount, table)
-        source, missing = source_of(mount, roots[mount.id], table)
+        source, missing = source_of(mount, shown, table)
         mounted_from = f"which {path.name} {path.value} is mounted from on this host"
         if source:
-            check_source(path, f"{source}, {mounted_from}", source, roots[mount.id], followed)
+            check_source(path, f"{source}, {mounted_from}", source, shown, followed)
             continue
         for place, shown_by in missing:
             check_hidden(path, f"{place}, {mounted_from}", place, shown_by, table)
