@@ -2206,6 +2206,26 @@ func TestRemoteAlphaESConfigTLSPrepLeavesNoPartOfASummary(t *testing.T) {
 	}
 }
 
+// The report is all that a check-only run leaves.
+func TestRemoteAlphaESConfigTLSPrepHasToShowItsReport(t *testing.T) {
+	t.Parallel()
+	host := newHardeningToolHost(t, "es")
+	main := host.prefix + "main\n"
+	host.body = strings.TrimSuffix(host.body, main) + `
+eval "original_$(declare -f cat)"
+cat() {
+  original_cat "$@" && [[ "${1:-}" != */check-only-report.json ]]
+}
+` + strings.TrimSuffix(main, "\n") + " --check-only\n"
+	output, err := host.run(t)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Errorf("the tool ended with %v, want exit status 1", err)
+	}
+	// The report itself passed.
+	assertContainsAll(t, "output", output, `"ok": true`)
+}
+
 // --summary-path can name a file that only the run itself makes.
 func TestRemoteAlphaESConfigTLSPrepKeepsAFileThatTheRunMade(t *testing.T) {
 	t.Parallel()
