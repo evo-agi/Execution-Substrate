@@ -8976,8 +8976,11 @@ not do.
   not finished;
 - the store does not sign with both keys that AGS and EGS would get, when the
   user that each service's unit names logs in and asks for it: for example
-  because the store is sealed. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so
+  because the store is sealed, or nobody can tell, because the question itself
+  fails. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so
   `apply` finds it before it stops a service;
+- that file changed while the store tried the keys, so the store may have signed
+  with other keys than the rotation would write;
 - AGS or EGS would get a key that an earlier rotation replaced, as the configs
   in the backups show. That is so after a way back to an earlier store, and
   `check` names the command that makes another key;
@@ -9102,8 +9105,9 @@ index the failure names the copy and the index it replaced, which is kept), with
 the failure and each step's outcome; `apply` exits 1 on any but
 the first. While the store is sealed, AGS and EGS that sign through it start
 with neither the new nor the old configs. So after `rolled_back_unhealthy` the
-store is asked once more whether it signs, and if it does not, the message says
-why. The report is printed before `summary.json` is written, so a
+store is asked once more, about its newest keys and not about those of the
+configs that are back. If it does not sign, or could not be asked, the message
+says so and why. The report is printed before `summary.json` is written, so a
 summary that cannot be written is said on its own line without hiding the
 result; `check` then names that backup as unfinished until the printed
 report is saved there.

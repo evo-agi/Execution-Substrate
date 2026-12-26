@@ -18,7 +18,10 @@ import (
 func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
 	t.Parallel()
 
-	const notStart = "AGS and EGS could not sign with their new keys, so they would not start: "
+	const (
+		notStart = "AGS and EGS could not sign with their new keys, so they would not start: "
+		notAsked = "could not ask the secret store whether AGS and EGS can sign with their newest keys: "
+	)
 	for name, host := range map[string]struct {
 		arrange  func(h *rotationHost)
 		options  []string
@@ -40,8 +43,9 @@ func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
 			for _, said := range []struct{ output, want string }{
 				{"[fail] Vault is open: it is sealed: run unseal\nResult: something needs attention\n", notStart + "Vault is open: it is sealed: run unseal]"},
 				{"[ok] Vault is open\n[fail] ags can sign: HTTP 403\n[fail] egs can sign: HTTP 404\n", notStart + "ags can sign: HTTP 403; egs can sign: HTTP 404]"},
-				{"vault setup: the user ags does not exist\n", notStart + "vault setup: the user ags does not exist]"},
-				{"Traceback\n", notStart + "scripts/vault_setup.sh ended with status 1]"},
+				{"vault setup: the user ags does not exist\n", notAsked + "vault setup: the user ags does not exist]"},
+				{"[ok] Vault is open\nvault setup: stopped\n", notAsked + "vault setup: stopped]"},
+				{"Traceback\n", notAsked + "scripts/vault_setup.sh ended with status 1]"},
 			} {
 				h.markWith("store-says", said.output)
 				for _, command := range []string{"check", "apply"} {
@@ -57,6 +61,49 @@ func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
 			stdout, stderr, code := h.run(append([]string{"apply"}, host.options...)...)
 			if report := h.report(stdout, stderr, code); code != 0 || report["result"] != "rotated" {
 				t.Fatalf("apply exit %d result %v problems %v\nstderr %s", code, report["result"], report["problems"], stderr)
+			}
+		})
+	}
+}
+
+// TestSigningKeyRotationWritesOnlyKeysThatTheStoreTried: vault_setup.sh reads
+// by itself which keys are the newest. When somebody else changes them in the
+// same moment, the store has signed with other keys than the rotation writes.
+func TestSigningKeyRotationWritesOnlyKeysThatTheStoreTried(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(h *rotationHost, role string){
+		"a newer key": func(h *rotationHost, role string) { h.makeNextKey(role) },
+		"a new store": func(h *rotationHost, role string) { h.newStore(role) },
+		"another way in": func(h *rotationHost, role string) {
+			h.editStore(role, func(d map[string]any) { d["secret_store"].(map[string]any)["timeout_seconds"] = 7 })
+		},
+		"a key half made": func(h *rotationHost, role string) {
+			h.editStore(role, func(d map[string]any) { d["unfinished_signing_key"] = role + "-signing-3" })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, role := range []string{"ags", "egs"} {
+				h := newRotationHost(t)
+				h.keysInConfigs()
+				settings := h.path(rotationStorePaths[role])
+				before := mustRead(t, settings)
+				change(h, role)
+				after := filepath.Join(h.state, "after")
+				if err := os.Rename(settings, after); err != nil {
+					t.Fatal(err)
+				}
+				script := fmt.Sprintf("#!/bin/sh\ncp '%s' '%s'\n", after, settings)
+				if err := os.WriteFile(filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for _, command := range []string{"check", "apply"} {
+					if err := os.WriteFile(settings, []byte(before), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					h.refuses("[what vault_setup.sh wrote about the secret store changed while the keys were tried, so it may have signed with other keys than these: run this again]", command)
+				}
 			}
 		})
 	}
@@ -179,19 +226,25 @@ func TestSigningKeyRotationNamesACopyThatDoesNotSayWhichKeyItHolds(t *testing.T)
 // the configs that a rollback puts back.
 func TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown(t *testing.T) {
 	// Not parallel: it gives the services 1 second so the wait that must give up ends.
-	const fault = "result rolled_back_unhealthy; the secret store does not sign for AGS and EGS: "
+	const (
+		notSigned = "result rolled_back_unhealthy; the secret store does not sign with the newest keys of AGS and EGS: "
+		notAsked  = "result rolled_back_unhealthy; could not ask the secret store whether AGS and EGS can sign with their newest keys: "
+	)
 	for name, test := range map[string]struct {
 		seal func(h *rotationHost)
 		want string
 	}{
 		"sealed": {func(h *rotationHost) {
 			h.markWith("store-says", "[fail] Vault is open: it is sealed: run unseal\n")
-		}, fault + "Vault is open: it is sealed: run unseal"},
+		}, notSigned + "Vault is open: it is sealed: run unseal"},
+		"without an answer": {func(h *rotationHost) {
+			h.markWith("store-says", "vault setup: the user ags does not exist on this host\n")
+		}, notAsked + "vault setup: the user ags does not exist on this host"},
 		"not to be asked": {func(h *rotationHost) {
 			if err := os.Remove(filepath.Join(h.bin, "vault_setup.sh")); err != nil {
 				t.Fatal(err)
 			}
-		}, fault + "cannot run "},
+		}, notAsked + "cannot run "},
 		"open": {func(*rotationHost) {}, "result rolled_back_unhealthy"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -212,7 +265,7 @@ func TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown(t *testing.T) {
 					h.mark("fail-restart-egs-always")
 				})
 				report := h.report(stdout, stderr, code)
-				if code != 1 || !strings.Contains(stderr, test.want) || strings.Contains(stderr, "does not sign") != (name != "open") {
+				if code != 1 || !strings.Contains(stderr, test.want) || strings.Contains(stderr, "secret store") != (name != "open") {
 					t.Errorf("%s exit %d, stderr %s\nwant %q", command, code, stderr, test.want)
 				}
 				if got := fmt.Sprint(report["store_fault"]); (got == "") != (name == "open") {

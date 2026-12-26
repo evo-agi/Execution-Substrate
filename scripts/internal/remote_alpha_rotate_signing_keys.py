@@ -54,8 +54,10 @@ names, so both answering after the restart shows that the new keys work. A
 store that is sealed or does not take their login would show only then, with
 the services stopped. So check and apply have `scripts/vault_setup.sh check
 --newest-signing-keys` try both keys first, as the users that the units name.
-When the services do not come back after a rollback, it is asked again, and the
-message says what it says.
+The keys that it tried are those that apply writes: both read the same files,
+and the rotation refuses when they changed meanwhile. When the services do not
+come back after a rollback, the store is asked about its newest keys again, and
+the message says what it says.
 
 After `scripts/vault_setup.sh init` has made a new store, AGS and EGS name keys
 that it does not have. They cannot sign any more, and after a restart they,
@@ -633,9 +635,12 @@ def unit_user(unit):
     return next((line[len("User="):] for line in lines if line.startswith("User=")), "") or "root"
 
 
+STORE_NOT_ASKED = "could not ask the secret store whether AGS and EGS can sign with their newest keys: "
+
+
 def store_fault():
     """Why AGS or EGS could not sign with the newest key of each, in the words
-    of vault_setup.sh, or ''."""
+    of vault_setup.sh, or ''. A Refusal says why nobody knows."""
     script = program("VAULT_SETUP", None if test_mode() else os.path.join(SCRIPTS_DIR, "vault_setup.sh"))
     if script is None:
         raise Refusal("a test has to name what stands in for scripts/vault_setup.sh")
@@ -644,8 +649,11 @@ def store_fault():
     if proc.returncode == 0:
         return ""
     said = (proc.stdout + proc.stderr).decode(errors="replace").splitlines()
-    wrong = [line.removeprefix("[fail] ") for line in said if line.startswith(("[fail] ", "vault setup: "))]
-    return ("; ".join(wrong) or f"scripts/vault_setup.sh ended with status {proc.returncode}")[:1000]
+    failed = [line.removeprefix("[fail] ") for line in said if line.startswith("[fail] ")]
+    if failed:
+        return "; ".join(failed)[:1000]
+    ended = [line for line in said if line.startswith("vault setup: ")]
+    raise Refusal(("; ".join(ended) or f"scripts/vault_setup.sh ended with status {proc.returncode}")[:1000])
 
 
 def units_active():
@@ -961,6 +969,20 @@ def new_signer(role, path, doc, new_store):
     public = keys[-1]["public_key_hex"]
     return {"algorithm": "ed25519", "key_id": key_id(role, bytes.fromhex(public)), "key_name": keys[-1]["name"],
             "public_key_hex": public}, settings["secret_store"], elsewhere
+
+
+def new_signers(docs, new_store):
+    """What new_signer says for AGS and EGS: the signers and the ways to the
+    store by role, the roles whose key in use is of another store, and the
+    problems."""
+    new, stores, elsewhere, problems = {}, {}, [], []
+    for role, path in STORE_SETTINGS:
+        try:
+            new[role], stores[role], other = new_signer(role, path, docs[role], new_store)
+            elsewhere += [role] if other else []
+        except Refusal as exc:
+            problems.append(str(exc))
+    return new, stores, elsewhere, problems
 
 
 def public_part(signer):
@@ -1469,21 +1491,24 @@ def inspect(mode, new_store):
         problems += consistency
         if not consistency:
             report["current"] = {role: key_shown(docs[role]["signer"]) for role in ("ags", "egs")}
-            for role, path in STORE_SETTINGS:
-                try:
-                    new[role], stores[role], other = new_signer(role, path, docs[role], new_store)
-                    elsewhere += [role] if other else []
-                except Refusal as exc:
-                    problems.append(str(exc))
+            found = new_signers(docs, new_store)
+            new, stores, elsewhere, more = found
+            problems += more
             report["new"] = new
-            if len(new) == len(STORE_SETTINGS):
+            if not more:
                 try:
                     problems += given_up_problems(new)
+                except Refusal as exc:
+                    problems.append(str(exc))
+                try:
                     fault = store_fault()
                     if fault:
                         problems.append(f"AGS and EGS could not sign with their new keys, so they would not start: {fault}")
                 except Refusal as exc:
-                    problems.append(str(exc))
+                    problems.append(STORE_NOT_ASKED + str(exc))
+                if new_signers(docs, new_store) != found:
+                    problems.append("what vault_setup.sh wrote about the secret store changed while the keys were "
+                                    "tried, so it may have signed with other keys than these: run this again")
             if new_store and not elsewhere:
                 problems.append("neither AGS nor EGS signs with a key of another secret store: leave out --new-store")
             if "ags" in new and new["ags"]["key_id"] in docs["egs"]["runtime_trust"]["signer_policy"].get("revoked_signers", []):
@@ -2028,14 +2053,15 @@ def restore(report, docs, configs, index, leftovers, keep):
         # AGS and EGS do not start while the store is sealed, whichever keys
         # their configs name.
         try:
-            report["store_fault"] = store_fault()
+            fault = store_fault()
+            report["store_fault"] = fault and f"the secret store does not sign with the newest keys of AGS and EGS: {fault}"
         except Exception as exc:  # noqa: BLE001 - recorded in the result
-            report["store_fault"] = str(exc)
+            report["store_fault"] = STORE_NOT_ASKED + str(exc)
 
 
 def result_text(report):
     fault = report.get("store_fault")
-    return f"result {report['result']}" + (f"; the secret store does not sign for AGS and EGS: {fault}" if fault else "")
+    return f"result {report['result']}" + (f"; {fault}" if fault else "")
 
 
 def restore_config(entry, copy):
