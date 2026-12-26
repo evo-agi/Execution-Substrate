@@ -835,6 +835,9 @@ func TestRemoteAlphaServiceHasNoSecondUnit(t *testing.T) {
 			{name: "a bound unit", started: "multi-user.target BindsTo=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
 			{name: "a unit that is kept up", started: "multi-user.target Upholds=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
 			{name: "a unit that a timer starts", started: "multi-user.target Wants=second.timer\nsecond.timer Triggers=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that starts when another one has ended well", started: "multi-user.target Wants=first.service\nfirst.service OnSuccess=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that starts when another one fails", started: "multi-user.target Wants=first.service\nfirst.service OnFailure=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
+			{name: "a unit that the service itself wants, before the service is enabled", started: unit + " Wants=second.service\nsecond.service ExecStart=" + same, second: "second.service"},
 			{name: "a unit that another service wants", started: "multi-user.target Requires=-.slice\nmulti-user.target Wants=other.service a.service\nother.service ExecStart=" + systemctlExecStart("/usr/bin/other") + "\nother.service Wants=multi-user.target second.service\nsecond.service ExecStart=" + same, second: "second.service"},
 			{name: "a unit with a backslash in its name", started: "multi-user.target Wants=" + systemctlWords(`a\x2db.service`) + "\n" + `a\x2db.service ExecStart=` + same, second: `'a\x2db.service'`},
 			{name: "a unit with a shell between", started: wanted + "second.service ExecStart=" + systemctlExecStart("/bin/sh", "-c", `exec "`+binary+`" --config='`+config+`'`), second: "second.service"},
@@ -866,7 +869,7 @@ func TestRemoteAlphaServiceHasNoSecondUnit(t *testing.T) {
 			})
 		}
 		for name, tc := range map[string]struct{ call, asked string }{
-			"systemd does not tell what a unit asks for": {"show -p Requires -p Requisite -p Wants -p BindsTo -p Upholds -p Triggers --value -- default.target", "default.target"},
+			"systemd does not tell what a unit asks for": {"show -p Requires -p Requisite -p Wants -p BindsTo -p Upholds -p Triggers -p OnSuccess -p OnFailure --value -- default.target", "default.target"},
 			"systemd does not tell what a unit runs":     {"show -p ExecStart --value -- second.service", "second.service"},
 		} {
 			t.Run(name+", "+helper.service, func(t *testing.T) {

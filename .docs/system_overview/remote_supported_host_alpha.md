@@ -5760,16 +5760,21 @@ helper again.
 A second unit for the same service would start with the host too, without what
 the helper sets, and could be the one that gets the port. So whenever a helper
 looks at the files above, it also asks systemd what starts with the host:
-`default.target`, each unit that it asks for, directly or through other units,
-and what a timer, a socket or a path among these starts. When another service
-there runs the same program with the same config file, the helper names it and
-stops. Disable and stop that service with `systemctl disable --now`, and run
-the helper again. When the helper still names it, another unit asks for it or
-starts it, and `systemctl show -p
-RequiredBy,RequisiteOf,WantedBy,BoundBy,UpheldBy,TriggeredBy` shows for the
-service which one; change that unit. The helpers do not see what a program
-starts by itself, what `udev` starts for a device, or what a unit asks for with
-`Upholds=` where systemd does not tell it (249).
+`default.target`, the service itself, and each unit that one of these asks for,
+directly or through other units, that a timer, a socket or a path among them
+starts, or that `OnSuccess=` or `OnFailure=` starts when one of them ends. When
+the `ExecStart=` of another service there has the same program and the same
+config file, the helper names it and stops. Disable and stop that service with
+`systemctl disable --now`, and run the helper again. When the helper still
+names it, another unit asks for it or starts it, and `systemctl show -p
+RequiredBy,RequisiteOf,WantedBy,BoundBy,UpheldBy,TriggeredBy,OnSuccessOf,OnFailureOf`
+shows for the service which one; change that unit. After you change or remove a
+unit yourself, run `systemctl daemon-reload`. The helpers compare the paths as
+`ExecStart=` writes them, so they do not see a unit that names the program or
+the config file through a link or a variable. They also do not see what a
+program starts by itself, what `udev` starts for a device, what a socket with
+`Accept=yes` starts for a connection, or what a unit asks for with `Upholds=`
+where systemd does not tell it (249).
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,

@@ -915,8 +915,9 @@ def show(name, *settings):
     return shown.stdout
 
 
-# The host starts this, and then all that a unit here asks for or triggers.
-names = ["default.target"]
+# The host starts the target, and with it the unit, which this tool enables.
+# Then come all that a unit here asks for, triggers, or starts when it ends.
+names = ["default.target", unit]
 for name in names:
     # Whole words, because a longer path is another program or another file.
     if name != unit and {*same}.issubset(re.split(r"[^\w./-]+", show(name, "ExecStart"))):
@@ -926,7 +927,7 @@ for name in names:
             f"sets; run systemctl disable --now {name}, and run this tool again; {unit} was not restarted"
         )
     # systemctl shows a list as words of a shell.
-    asks = shlex.split(show(name, "Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers"))
+    asks = shlex.split(show(name, "Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"))
     names += dict.fromkeys(other for other in asks if other not in names)
 REMOTE_ALPHA_SECOND_UNIT_PY
 }
