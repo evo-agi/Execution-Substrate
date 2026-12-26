@@ -964,7 +964,7 @@ client_run_request_run() {
   set +e
   rm -f "${client_request_pid_file}" 2>/dev/null || true
   CLIENT_REQUEST_PID_FILE="${client_request_pid_file}"
-  sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; shift; exec curl -q "$@"' \
+  sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; if [ ! -f "$1" ]; then exit 125; fi; shift; exec curl -q "$@"' \
     client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
   rm -f "${client_request_pid_file}" 2>/dev/null || true
@@ -1004,41 +1004,21 @@ client_stop_active_request() {
     return 0
   fi
   CLIENT_REQUEST_PID_FILE=""
-  if [[ -r "${pid_file}" ]]; then
-    IFS= read -r pid < "${pid_file}" || pid=""
+  # A directory here means no shell has opened its PID file and none can any
+  # more: the shell's own write fails, as does its check after the write. Up
+  # to then the folder and everything in it stay for the exit handler.
+  if mkdir -- "${pid_file}" 2>/dev/null; then
+    return 0
   fi
+  if [[ ! -e "${pid_file}" ]]; then
+    return 0
+  fi
+  # Open the file first, remove its name, and only then read the number: a
+  # shell that already opened it writes into the open file, and the reader
+  # sees the number once the shell has written it.
+  { rm -f "${pid_file}"; IFS= read -r pid; } < "${pid_file}" || pid=""
   if [[ -z "${pid}" ]]; then
-    local pid_folder="${pid_file%/*}"
-    local held_folder=""
-    if [[ "${pid_folder}" == "${pid_file}" ]]; then
-      pid_folder="."
-    fi
-    if [[ "${pid_folder}" != "." && "${pid_folder}" != "/" && -n "${pid_folder}" ]]; then
-      # Move the folder away first: the shell that is about to write its
-      # number cannot create the file there any more and ends with 125. A
-      # number written just before the move comes back from the moved file.
-      held_folder="${pid_folder}.stopping.$$"
-      rm -rf -- "${held_folder}" 2>/dev/null || true
-      if mv -- "${pid_folder}" "${held_folder}" 2>/dev/null; then
-        local held_pid_file="${held_folder}/${pid_file##*/}"
-        if [[ -r "${held_pid_file}" ]]; then
-          IFS= read -r pid < "${held_pid_file}" || pid=""
-        fi
-        rm -rf -- "${held_folder}" 2>/dev/null || true
-      else
-        rm -rf -- "${pid_folder}" 2>/dev/null || true
-      fi
-      if [[ "${CLIENT_TEMPORARY_FOLDER:-}" == "${pid_folder}" ]]; then
-        CLIENT_TEMPORARY_FOLDER=""
-      fi
-    else
-      rm -f "${pid_file}" 2>/dev/null || true
-    fi
-    if [[ -z "${pid}" ]]; then
-      return 0
-    fi
-  else
-    rm -f "${pid_file}" 2>/dev/null || true
+    return 0
   fi
   {
     if kill -0 "${pid}" 2>/dev/null; then

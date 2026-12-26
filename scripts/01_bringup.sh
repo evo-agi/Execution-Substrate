@@ -14,7 +14,6 @@ BRINGUP_DIR="${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}"
 PIDS_DIR="${BRINGUP_DIR}/pids"
 LOGS_DIR="${BRINGUP_DIR}/logs"
 READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"
-validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}" || exit 1
 STARTED_SERVICES=()
 
 usage() {
@@ -308,6 +307,7 @@ handle_failure() {
 }
 
 cmd_up() {
+  validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}"
   require_bringup_common_env "${PROFILE}"
   trap handle_failure EXIT
 
@@ -378,6 +378,7 @@ cmd_up() {
 }
 
 cmd_check() {
+  validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}"
   require_bringup_check_env "${PROFILE}"
   default_bringup_nomad_token_file
   VERIFY_RUNTIME_CONFIG=1 "${SCRIPT_DIR}/10_health_check.sh"

@@ -73,8 +73,9 @@ var (
 	bringUpProfileIf  = `if [[ "${PROFILE}" == "full" ]]; then`
 	bringUpExactLines = []string{bringUpProfileIf, "else", "fi", "trap handle_failure EXIT", "trap - EXIT", "echo"}
 	// bringUpSetupCommands may run anywhere, with arguments in the shapes
-	// bringUpWord reads; they start nothing.
-	bringUpSetupCommands = []string{"require_bringup_common_env", "mkdir", "rm", "echo", "local"}
+	// bringUpWord reads; they start nothing. validate_bringup_time_limit
+	// refuses a bad READY_TIMEOUT_SECONDS before any step starts.
+	bringUpSetupCommands = []string{"require_bringup_common_env", "validate_bringup_time_limit", "mkdir", "rm", "echo", "local"}
 	// bringUpStepEnv are the only variables a step line may set for its
 	// command.
 	bringUpStepEnv = []string{"ARS_STORAGE_CHECK_PASSED_FILE", "VERIFY_RUNTIME_CONFIG"}

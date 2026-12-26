@@ -151,6 +151,14 @@ if path.endswith("/logs") and os.environ.get("STUB_LOGS_CURL_EXIT"):
     if detail:
         sys.stderr.write(detail)
     raise SystemExit(int(os.environ["STUB_LOGS_CURL_EXIT"]))
+if path.endswith(":cancel") and method == "POST" and os.environ.get("STUB_CANCEL_CURL_EXIT"):
+    if output is not None:
+        with open(output, "wb"):
+            pass
+    detail = os.environ.get("STUB_CANCEL_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_CANCEL_CURL_EXIT"]))
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     failure_body = os.environ.get("STUB_SUBMIT_FAILURE_BODY", "")

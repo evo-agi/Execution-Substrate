@@ -1219,7 +1219,9 @@ Operator helper ownership in the current slice:
   uses `125` only before a run exists. Once ES accepted a submit, a temporary file failure in
   `scripts/60_execute_loop.sh` exits `1`, names the run, and its advice does not say that no request
   was sent; `scripts/50_lifecycle.sh` and `scripts/70_diagnostics.sh --run-id` with a run ID also
-  do not say that no request was sent. `summary.json` of `scripts/60_execute_loop.sh`
+  do not say that no request was sent, but they still exit `125` for that temporary-file failure
+  when the caller already has a run ID, so 125 from them does not mean that no run exists.
+  `summary.json` of `scripts/60_execute_loop.sh`
   records `temporary_file_error` as `error_code` for that failure when its work folder exists;
   when the work folder itself cannot be made, the helper prints the same report without a summary.
   When the caller named the output folder (`WORKDIR_BASE`, `DIAGNOSTICS_OUTPUT_DIR` or

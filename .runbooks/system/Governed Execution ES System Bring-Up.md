@@ -535,7 +535,8 @@ itself cannot be made, the helper prints the same report and exits `125` without
 `scripts/60_execute_loop.sh` uses `125` only before a run exists; once ES accepted a submit, a
 temporary file failure exits `1`, names the run, and its advice does not say that no request was
 sent. `scripts/50_lifecycle.sh` and `scripts/70_diagnostics.sh --run-id` with a run ID also do not
-say that no request was sent.
+say that no request was sent, but they still exit `125` for that temporary-file failure when the
+caller already has a run ID, so 125 from them does not mean that no run exists.
 
 `scripts/60_execute_loop.sh` refuses in phase `publish` (`invalid_publish_response`) an AGS
 publish answer that is empty, not JSON, or not a JSON object, saying the answer is not

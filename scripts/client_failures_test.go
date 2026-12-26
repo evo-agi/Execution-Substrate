@@ -4242,6 +4242,49 @@ func TestClientFailureTemporaryCancellationFileInLifecycle(t *testing.T) {
 	}
 }
 
+// Each temporary file a caller with a run ID makes in 50_lifecycle.sh keeps
+// its run-known advice, so none of them tells the caller that no request was
+// sent.
+func TestLifecycleTemporaryFileCreationNamesCallerRun(t *testing.T) {
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, failOn := range []int{3, 4, 5} {
+		t.Run("mktemp_call_"+strconv.Itoa(failOn), func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			countPath := filepath.Join(ws.dir, "mktemp-count")
+			script := "#!/bin/sh\n" +
+				"count=0\n" +
+				"if [ -f \"${MKTEMP_COUNT}\" ]; then count=\"$(cat \"${MKTEMP_COUNT}\")\"; fi\n" +
+				"count=$((count + 1))\n" +
+				"printf '%s\\n' \"${count}\" > \"${MKTEMP_COUNT}\"\n" +
+				"if [ \"${count}\" -ge " + strconv.Itoa(failOn) + " ]; then\n" +
+				"  printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"  exit 1\n" +
+				"fi\n" +
+				"exec " + realMktemp + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
+				"RUN_ID":       "run-0123456789abcdef",
+				"MKTEMP_COUNT": countPath,
+			})
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v before the temporary file failed:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			wantReport := strings.Replace(temporaryFileFailureReport("lifecycle", ws.dir), "next: No request was sent. ", "next: ", 1)
+			if run.output != wantReport {
+				t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, wantReport)
+			}
+		})
+	}
+}
+
 func TestExecuteLoopWritesSummaryBeforeInterruptedSubmitReport(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	installWaitingStatus(t, ws)
@@ -4704,27 +4747,83 @@ func TestClientScriptsGuardEveryCommandSubstitution(t *testing.T) {
 }
 
 // A lifecycle helper already has a run ID, so its temporary-file failure
-// advice does not say that no request was sent.
+// advice does not say that no request was sent, for status, logs or cancel.
 func TestLifecycleTemporaryTransportFailureDoesNotSayNoRequestSent(t *testing.T) {
-	ws := newClientStubWorkspace(t)
-	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
-		"RUN_ID":                "run-0123456789abcdef",
-		"STUB_STATUS_CURL_EXIT": "125",
-		"STUB_STATUS_STDERR":    "stand-in failure\n",
-	})
-	if run.exitCode != temporaryFileExitCode {
-		t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
-	}
-	for _, want := range []string{
-		"failure category: " + temporaryFileCategory + "\n",
-		"message: cannot create a temporary file in " + ws.dir + "\n",
-		"Free space in the temporary folder named in the message",
+	for _, tc := range []struct {
+		name  string
+		phase string
+		env   map[string]string
+		calls string
+	}{
+		{
+			name:  "status",
+			phase: "lifecycle",
+			env: map[string]string{
+				"STUB_STATUS_CURL_EXIT": "125",
+				"STUB_STATUS_STDERR":    "stand-in failure\n",
+			},
+			calls: "GET /v1/executions/run-0123456789abcdef/status",
+		},
+		{
+			name:  "logs",
+			phase: "logs",
+			env: map[string]string{
+				"STUB_LOGS_CURL_EXIT": "125",
+				"STUB_LOGS_STDERR":    "stand-in failure\n",
+			},
+			calls: "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs",
+		},
+		{
+			name:  "cancel",
+			phase: "cancel",
+			env: map[string]string{
+				"DO_CANCEL":             "1",
+				"STUB_CANCEL_CURL_EXIT": "125",
+				"STUB_CANCEL_STDERR":    "stand-in failure\n",
+			},
+			calls: "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs\nPOST /v1/executions/run-0123456789abcdef:cancel",
+		},
 	} {
-		if !strings.Contains(run.output, want) {
-			t.Errorf("output lacks %q:\n%s", want, run.output)
-		}
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			env := map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			for name, value := range tc.env {
+				env[name] = value
+			}
+			run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, env)
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != tc.calls {
+				t.Errorf("requests\n  %s\nwant\n  %s\n%s", got, tc.calls, run.output)
+			}
+			for _, want := range []string{
+				tc.phase + ": failed\n",
+				"failure category: " + temporaryFileCategory + "\n",
+				"message: cannot create a temporary file in " + ws.dir + "\n",
+				"Free space in the temporary folder named in the message, or set TMPDIR to a writable folder with free space before retrying " + tc.phase + ".",
+			} {
+				if !strings.Contains(run.output, want) {
+					t.Errorf("output lacks %q:\n%s", want, run.output)
+				}
+			}
+			if strings.Contains(run.output, "No request was sent.") {
+				t.Errorf("%s with a run ID says no request was sent:\n%s", tc.phase, run.output)
+			}
+		})
 	}
-	if strings.Contains(run.output, "No request was sent.") {
-		t.Errorf("lifecycle with a run ID says no request was sent:\n%s", run.output)
+}
+
+func TestTemporaryFileTransportNextStepHonoursNoRetry(t *testing.T) {
+	got, err := runClientFailuresFunction(t, "client_next_step_for_transport_failure",
+		"execution", "125", "cannot create a temporary file", temporaryFileCategory, "false")
+	if err != nil {
+		t.Fatalf("next step: %v\n%s", err, got)
+	}
+	want := "Free space in the temporary folder named in the message, " +
+		"or set TMPDIR to a writable folder with free space." + clientFailureAdviceEnd("input")
+	if got != want {
+		t.Errorf("next step\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }

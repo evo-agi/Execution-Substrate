@@ -9,7 +9,6 @@ PROFILE="$(bringup_profile)"
 WAIT_FOR_READY="${WAIT_FOR_READY:-0}"
 READY_TIMEOUT_SECONDS="${READY_TIMEOUT_SECONDS:-30}"
 VERIFY_RUNTIME_CONFIG="${VERIFY_RUNTIME_CONFIG:-1}"
-validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}" || exit 1
 
 usage() {
   cat <<'EOF'
@@ -33,6 +32,8 @@ case "${1:-}" in
     exit 0
     ;;
 esac
+
+validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}"
 
 validate_env() {
   local name
