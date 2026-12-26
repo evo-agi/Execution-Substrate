@@ -91,7 +91,7 @@ EOF
 
 write_summary() {
   if [[ -z "${SUMMARY_PATH}" ]]; then
-    return
+    return 0
   fi
 
   python3 -I - <<'PY' \

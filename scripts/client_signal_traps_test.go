@@ -21,6 +21,7 @@ import (
 // While curl runs, TERM and HUP have no trap in either: bash would wait for
 // curl to end before it runs one.
 func TestClientHelpersTrapSignalsOnlyInTheBashOfMacOS(t *testing.T) {
+	t.Parallel()
 	const script = `source "$1" || exit 1
 folder=$2
 export PATH="$folder:$PATH"
@@ -107,6 +108,7 @@ state "without a temporary folder"`
 // summary.json. The summary must be there all the same, and must not claim
 // more than the loop had read.
 func TestExecuteLoopWritesItsSummaryWhenASignalToTheGroupCutsAValueShort(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		// The command that reads the value, and its arguments.
@@ -153,6 +155,7 @@ func TestExecuteLoopWritesItsSummaryWhenASignalToTheGroupCutsAValueShort(t *test
 // The values that the exit handler fills in are for a run that was cut short.
 // A run that succeeded has the size of its result, or it is no success.
 func TestExecuteLoopNeedsTheSizeOfAResultForASuccess(t *testing.T) {
+	t.Parallel()
 	loop := func(t *testing.T, ws clientStubWorkspace) (clientScriptRun, string) {
 		t.Helper()
 		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
