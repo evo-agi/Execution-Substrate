@@ -27,6 +27,7 @@ validate_env() {
 
   if [[ "${PROFILE}" == "full" ]]; then
     require_command docker
+    require_env NOMAD_ADDR
     require_readable_env NOMAD_CACERT
     default_bringup_nomad_token_file
     require_env NOMAD_TOKEN_FILE

@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -73,5 +74,234 @@ func TestExecuteLoopSignaledAfterTheRunEnded(t *testing.T) {
 				t.Errorf("next step %q, want %q", summary.NextStep, want)
 			}
 		})
+	}
+}
+
+// A signal that stops the loop during polling must leave the same failure
+// report on stderr as in summary.json, exactly once, for every signal and at
+// each point of the poll.
+func TestExecuteLoopReportsWhenASignalStopsPolling(t *testing.T) {
+	for _, stage := range []struct {
+		name      string
+		env       map[string]string
+		markerEnv string
+		before    string
+		wantCalls string
+	}{
+		{
+			name:      "status_request",
+			markerEnv: "STUB_STATUS_WAIT_MARKER",
+			wantCalls: "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status",
+		},
+		{
+			name: "logs_request",
+			env: map[string]string{
+				"STUB_STATUS_STATUS": "200",
+				"STUB_STATUS_BODY":   `{"status":"running","terminal":false}`,
+			},
+			markerEnv: "STUB_LOGS_WAIT_MARKER",
+			wantCalls: "POST /v1/executions:prepare\nPOST /v1/executions:submit\n" +
+				"GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs",
+		},
+		{
+			name: "wait_between_polls",
+			env: map[string]string{
+				"POLL_INTERVAL_SECONDS": "30",
+				"STUB_STATUS_STATUS":    "200",
+				"STUB_STATUS_BODY":      `{"status":"submitted","terminal":false}`,
+			},
+			before:    "sleep ",
+			wantCalls: "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status",
+		},
+	} {
+		for _, signal := range []struct {
+			name string
+			sig  syscall.Signal
+		}{
+			{"SIGINT", syscall.SIGINT},
+			{"SIGTERM", syscall.SIGTERM},
+			{"SIGHUP", syscall.SIGHUP},
+		} {
+			stage, signal := stage, signal
+			t.Run(stage.name+"_"+signal.name, func(t *testing.T) {
+				t.Parallel()
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{
+					"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":      "",
+				}
+				for name, value := range stage.env {
+					env[name] = value
+				}
+				spec := executeLoopSpec(t, t.TempDir(), false)
+				args := []string{"--artifact-digest", stubRunDigest, spec}
+				var output string
+				var workdirs []string
+				var calls []stubCurlCall
+				if stage.before != "" {
+					run := ws.runSignalAtScriptCommand(t, "scripts/60_execute_loop.sh", args, env, stage.before, 0, signal.sig, false)
+					output = run.output
+					workdirs = run.workdirs
+					calls = run.calls
+				} else {
+					run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh", args, env, stage.markerEnv, signal.sig, false, false)
+					output = run.output
+					workdirs = run.workdirs
+					calls = run.calls
+				}
+				if got := strings.Join(stubCallPaths(calls), "\n"); got != stage.wantCalls {
+					t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, stage.wantCalls, output)
+				}
+				summary := readExecuteLoopSummary(t, clientScriptRun{output: output, workdirs: workdirs})
+				wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+				if summary.OK ||
+					summary.FailedPhase != "execution" ||
+					summary.FailureCategory != endedRunExecutionFailureCategory ||
+					summary.Message != stoppedAfterAcceptedMessage ||
+					summary.NextStep != wantNext ||
+					summary.RunID != "run-0123456789abcdef" {
+					t.Fatalf("summary %+v, want a loop stopped after acceptance with next %q:\n%s", summary, wantNext, output)
+				}
+				if got := strings.Count(output, "execution: failed\n"); got != 1 {
+					t.Errorf("%d execution failure reports, want 1:\n%s", got, output)
+				}
+				if got := strings.Count(output, "failure category: "+endedRunExecutionFailureCategory+"\n"); got != 1 {
+					t.Errorf("%d execution failure categories in output, want 1:\n%s", got, output)
+				}
+				for _, want := range []string{
+					"message: " + stoppedAfterAcceptedMessage + "\n",
+					"next: " + wantNext + "\n",
+				} {
+					if got := strings.Count(output, want); got != 1 {
+						t.Errorf("output holds %q %d times, want 1:\n%s", want, got, output)
+					}
+				}
+				for _, wrong := range []string{"submit: failed", interruptedSubmitMessage, "may have started this run", "Traceback"} {
+					if strings.Contains(output, wrong) {
+						t.Errorf("output contains %q:\n%s", wrong, output)
+					}
+				}
+			})
+		}
+	}
+}
+
+func installFailingSummaryPython(t *testing.T, ws clientStubWorkspace) {
+	t.Helper()
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  case \"${arg}\" in\n" +
+		"    */summary.json) exit 1 ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"exec " + shellQuote(realPython) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "python3"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExecuteLoopSaysInOneLineWhenItCannotWriteSummary(t *testing.T) {
+	const summaryLine = "execution loop: could not write summary "
+	t.Run("failure report", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		installFailingSummaryPython(t, ws)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{
+				"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":            "",
+				"STUB_STATUS_STATUS": "503",
+				"STUB_STATUS_BODY":   `{"code":"execution_runtime_unavailable","message":"unavailable"}`,
+			})
+		if run.exitCode != 1 {
+			t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+		}
+		if strings.Contains(run.output, "Traceback") {
+			t.Fatalf("output holds a Python traceback:\n%s", run.output)
+		}
+		if got := strings.Count(run.output, summaryLine); got != 1 {
+			t.Errorf("summary failure line appears %d times, want 1:\n%s", got, run.output)
+		}
+		reportIndex := strings.Index(run.output, "execution: failed\n")
+		summaryIndex := strings.Index(run.output, summaryLine)
+		if reportIndex < 0 || summaryIndex < 0 || summaryIndex < reportIndex {
+			t.Errorf("report is not printed before the summary failure line:\n%s", run.output)
+		}
+	})
+	t.Run("signal during poll", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		installFailingSummaryPython(t, ws)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			"STUB_STATUS_WAIT_MARKER", syscall.SIGTERM, false, false)
+		if strings.Contains(run.output, "Traceback") {
+			t.Fatalf("output holds a Python traceback:\n%s", run.output)
+		}
+		if got := strings.Count(run.output, summaryLine); got != 1 {
+			t.Errorf("summary failure line appears %d times, want 1:\n%s", got, run.output)
+		}
+		reportIndex := strings.Index(run.output, "execution: failed\n")
+		summaryIndex := strings.Index(run.output, summaryLine)
+		if reportIndex < 0 || summaryIndex < 0 || summaryIndex < reportIndex {
+			t.Errorf("report is not printed before the summary failure line:\n%s", run.output)
+		}
+		if !strings.Contains(run.output, "message: "+stoppedAfterAcceptedMessage+"\n") {
+			t.Errorf("output lacks the stopped-after-acceptance message:\n%s", run.output)
+		}
+	})
+}
+
+func installSummarySymlinkMktemp(t *testing.T, ws clientStubWorkspace, target string) {
+	t.Helper()
+	real, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"-d\" ]; then\n" +
+		"  out=\"$(" + shellQuote(real) + " \"$@\")\" || exit $?\n" +
+		"  ln -s " + shellQuote(target) + " \"${out}/summary.json\" || exit $?\n" +
+		"  printf '%s\\n' \"${out}\"\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exec " + shellQuote(real) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExecuteLoopWritesAndRenamesSummaryBesideItsPath(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	target := filepath.Join(ws.dir, "earlier-summary.txt")
+	if err := os.WriteFile(target, []byte("earlier summary\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	installSummarySymlinkMktemp(t, ws, target)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if summary := readExecuteLoopSummary(t, run); !summary.OK {
+		t.Fatalf("summary %+v, want ok:\n%s", summary, run.output)
+	}
+	if got := mustRead(t, target); got != "earlier summary\n" {
+		t.Errorf("summary write followed the planted link and wrote %q to %s", got, target)
+	}
+	info, err := os.Lstat(filepath.Join(run.workdirs[0], "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("summary.json is still a symbolic link")
 	}
 }

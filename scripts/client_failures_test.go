@@ -1362,6 +1362,25 @@ func wantInterruptedSubmitOutput(t *testing.T, run clientScriptRun) {
 	}
 }
 
+func wantAcceptedRunFollowUp(t *testing.T, output string, runID string) {
+	t.Helper()
+	wantLine := "submit: " + acceptedRunOutcomeNextStep(runID)
+	if got := strings.Count(output, wantLine+"\n"); got != 1 {
+		t.Errorf("output holds the accepted follow-up %d times, want 1:\n%s", got, output)
+	}
+	for _, wrong := range []string{
+		"submit: failed\n",
+		interruptedSubmitMessage,
+		unhandledSubmitAnswerMessage,
+		"may have started this run",
+		"Do not submit again yet",
+	} {
+		if strings.Contains(output, wrong) {
+			t.Errorf("output contains %q after acceptance:\n%s", wrong, output)
+		}
+	}
+}
+
 func wantNoClientRequestStatusFiles(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -2910,7 +2929,7 @@ func TestExecuteLoopReportsOutputFailureWhenSubmitIsAccepted(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	isolateMktemp(t, ws)
 	spec := executeLoopSpec(t, t.TempDir(), false)
-	run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+	run := ws.runAfterClosingOutputPipeDuringRequest(t, "/bin/bash", "scripts/60_execute_loop.sh",
 		[]string{"--artifact-digest", stubRunDigest, spec},
 		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
 		"STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
@@ -2930,15 +2949,9 @@ func TestExecuteLoopReportsOutputFailureWhenSubmitIsAccepted(t *testing.T) {
 	if summary.RunID != "run-0123456789abcdef" {
 		t.Fatalf("summary run_id %q, want run-0123456789abcdef", summary.RunID)
 	}
-	for _, want := range []string{"run goes on", "scripts/50_lifecycle.sh", "RUN_ID=" + summary.RunID} {
-		if !strings.Contains(summary.NextStep, want) {
-			t.Errorf("next step lacks %q: %s", want, summary.NextStep)
-		}
-	}
-	for _, wrong := range []string{"may have started", "Do not submit again yet"} {
-		if strings.Contains(summary.NextStep, wrong) {
-			t.Errorf("next step for an accepted submit contains %q: %s", wrong, summary.NextStep)
-		}
+	wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+	if summary.NextStep != wantNext {
+		t.Errorf("next step %q, want %q", summary.NextStep, wantNext)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
 }
@@ -3076,8 +3089,47 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
 			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
 		}
-		wantInterruptedSubmitOutput(t, run)
+		wantAcceptedRunFollowUp(t, run.output, "run-0123456789abcdef")
 		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("60_execute_loop_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			"STUB_SUBMIT_DELAY_MARKER", syscall.SIGINT, true, false)
+		wantRequests := "POST /v1/executions:prepare\nPOST /v1/executions:submit"
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantRequests {
+			t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, wantRequests, run.output)
+		}
+		const runID = "run-0123456789abcdef"
+		summary := readExecuteLoopSummary(t, run)
+		wantNext := stoppedAfterAcceptedNextStep(runID)
+		if summary.OK ||
+			summary.FailedPhase != "execution" ||
+			summary.FailureCategory != endedRunExecutionFailureCategory ||
+			summary.Message != stoppedAfterAcceptedMessage ||
+			summary.NextStep != wantNext ||
+			summary.RunID != runID {
+			t.Fatalf("summary %+v, want a loop stopped after acceptance with next %q:\n%s", summary, wantNext, run.output)
+		}
+		if summary.HTTPStatus != nil || summary.ErrorCode != "" {
+			t.Errorf("summary %+v, want no HTTP status or error code from the interrupted submit", summary)
+		}
+		wantReport := "execution: failed\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
+			"message: " + stoppedAfterAcceptedMessage + "\nnext: " + wantNext + "\n"
+		if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+			t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
+		}
+		if !strings.Contains(run.output, wantReport) {
+			t.Errorf("output lacks the stopped-after-acceptance report\n%s\ngot:\n%s", wantReport, run.output)
+		}
+		for _, wrong := range []string{"submit: failed", interruptedSubmitMessage, "may have started this run", "Do not submit again yet"} {
+			if strings.Contains(run.output, wrong) {
+				t.Errorf("output contains %q after acceptance:\n%s", wrong, run.output)
+			}
+		}
 	})
 }
 
@@ -3123,6 +3175,91 @@ func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
 		if !strings.Contains(run.output, "next: "+wantNext+"\n") || strings.Contains(run.output, "before retrying submit") {
 			t.Fatalf("output does not take the may-have-started path:\n%s", run.output)
 		}
+	})
+}
+
+func TestSubmitFailureBeforeAnAnswerKeepsAnOlderSavedAnswer(t *testing.T) {
+	const olderAnswer = `{"run_id":"run-fedcba9876543210"}`
+	t.Run("failed request", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "submit-response.json")
+		if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE":       responsePath,
+			"STUB_SUBMIT_CURL_EXIT": "52",
+			"STUB_SUBMIT_STDERR":    "curl: (52) Empty reply from server\n",
+		})
+		if run.exitCode != 52 {
+			t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+		}
+		if got := mustRead(t, responsePath); got != olderAnswer {
+			t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("failed request without an older answer", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "submit-response.json")
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE":       responsePath,
+			"STUB_SUBMIT_CURL_EXIT": "52",
+			"STUB_SUBMIT_STDERR":    "curl: (52) Empty reply from server\n",
+		})
+		if run.exitCode != 52 {
+			t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+		}
+		if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("empty answer created %s (error %v)", responsePath, err)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("failed request with missing response folder", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "missing-folder", "submit-response.json")
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE":       responsePath,
+			"STUB_SUBMIT_CURL_EXIT": "52",
+			"STUB_SUBMIT_STDERR":    "curl: (52) Empty reply from server\n",
+		})
+		if run.exitCode != 52 {
+			t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+		}
+		complaint := "submit: could not save the response to " + responsePath
+		if !strings.Contains(run.output, complaint) {
+			t.Errorf("output lacks the save complaint %q:\n%s", complaint, run.output)
+		}
+		if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("empty answer created %s (error %v)", responsePath, err)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("exit handler", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "submit-response.json")
+		if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE": responsePath,
+		}, "STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, false, false)
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+		}
+		wantInterruptedSubmitOutput(t, run)
+		if got := mustRead(t, responsePath); got != olderAnswer {
+			t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
 	})
 }
 
@@ -3636,34 +3773,56 @@ func TestExecuteLoopInterruptAfterRunIDIsNotASubmitInterrupt(t *testing.T) {
 }
 
 func TestExecuteLoopRecordsExecutionFailureWhenStatusIsNotJSONObject(t *testing.T) {
-	ws := newClientStubWorkspace(t)
-	spec := executeLoopSpec(t, t.TempDir(), false)
-	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
-		[]string{"--artifact-digest", stubRunDigest, spec},
-		map[string]string{
-			"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
-			"AGS_URL":            "",
-			"STUB_STATUS_STATUS": "200",
-			"STUB_STATUS_BODY":   "[]",
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"JSON array", "[]"},
+		{"malformed JSON", "not json"},
+		{"empty body", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":            "",
+					"STUB_STATUS_STATUS": "200",
+					"STUB_STATUS_BODY":   tc.body,
+				})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if strings.Contains(run.output, "Traceback") {
+				t.Fatalf("output holds a Python traceback:\n%s", run.output)
+			}
+			wantCalls := "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, wantCalls)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+			if summary.OK ||
+				summary.FailedPhase != "execution" ||
+				summary.FailureCategory != endedRunExecutionFailureCategory ||
+				summary.Message != stoppedAfterAcceptedMessage ||
+				summary.NextStep != wantNext {
+				t.Fatalf("summary %+v, want execution failure with next step %q", summary, wantNext)
+			}
+			wantReport := "execution: failed\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
+				"http status: 200\nmessage: " + stoppedAfterAcceptedMessage + "\nnext: " + wantNext + "\n"
+			if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+				t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
+			}
+			if !strings.Contains(run.output, wantReport) {
+				t.Errorf("output lacks the unreadable-status report\n%s\ngot:\n%s", wantReport, run.output)
+			}
+			if strings.Contains(summary.NextStep, "Check request JSON") || strings.Contains(run.output, "Check request JSON") {
+				t.Fatalf("summary or output offers a request retry:\n%s", run.output)
+			}
 		})
-	if run.exitCode != 1 {
-		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
-	}
-	wantCalls := "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"
-	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
-		t.Fatalf("requests\n  %s\nwant\n  %s", got, wantCalls)
-	}
-	summary := readExecuteLoopSummary(t, run)
-	wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
-	if summary.OK ||
-		summary.FailedPhase != "execution" ||
-		summary.FailureCategory != endedRunExecutionFailureCategory ||
-		summary.Message != stoppedAfterAcceptedMessage ||
-		summary.NextStep != wantNext {
-		t.Fatalf("summary %+v, want execution failure with next step %q", summary, wantNext)
-	}
-	if strings.Contains(summary.NextStep, "Check request JSON") || strings.Contains(run.output, "Check request JSON") {
-		t.Fatalf("summary or output offers a request retry:\n%s", run.output)
 	}
 }
 

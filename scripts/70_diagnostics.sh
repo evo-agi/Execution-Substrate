@@ -327,7 +327,11 @@ capture_run_status() {
   fi
 
   printf '%s\n' "${http_status}" >"${status_path}"
-  record_component "run:status" "collected" "critical" "${response_path}"
+  if [[ "${http_status}" == "200" ]]; then
+    record_component "run:status" "collected" "critical" "${response_path}"
+  else
+    record_component "run:status" "failed" "critical" "${response_path}"
+  fi
 }
 
 capture_run_logs() {
@@ -358,7 +362,11 @@ capture_run_logs() {
   fi
 
   printf '%s\n' "${http_status}" >"${status_path}"
-  record_component "run:logs" "collected" "critical" "${response_path}"
+  if [[ "${http_status}" == "200" ]]; then
+    record_component "run:logs" "collected" "critical" "${response_path}"
+  else
+    record_component "run:logs" "failed" "critical" "${response_path}"
+  fi
 }
 
 capture_run_staging() {

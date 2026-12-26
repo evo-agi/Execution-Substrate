@@ -206,7 +206,19 @@ func TestDiagnosticsRunRequestHTTPStatusesAreSaved(t *testing.T) {
 			if run.exitCode != 0 {
 				t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
 			}
-			wantOutput(t, run, "diagnostics bundle ready", "bundle_status=complete")
+			wantStatus := "collected"
+			if tc.status != "200" {
+				wantStatus = "failed"
+			}
+			wantLogs := "collected"
+			if tc.logs != "200" {
+				wantLogs = "failed"
+			}
+			wantBundleStatus := "complete"
+			if wantStatus != "collected" || wantLogs != "collected" {
+				wantBundleStatus = "partial"
+			}
+			wantOutput(t, run, "diagnostics bundle ready", "bundle_status="+wantBundleStatus)
 			bundleDir := diagnosticsBundleDirFromOutput(t, run.output)
 			if got := readDiagnosticsBundleFile(t, bundleDir, "run/status.http"); got != tc.status+"\n" {
 				t.Errorf("run/status.http is %q, want %q", got, tc.status+"\n")
@@ -220,10 +232,11 @@ func TestDiagnosticsRunRequestHTTPStatusesAreSaved(t *testing.T) {
 			if got := readDiagnosticsBundleFile(t, bundleDir, "run/logs.txt"); got != tc.logsBody {
 				t.Errorf("run/logs.txt is %q, want the raw answer %q", got, tc.logsBody)
 			}
-			for _, name := range []string{"run:status", "run:logs"} {
-				if got := diagnosticsComponentStatus(t, bundleDir, name); got != "collected" {
-					t.Errorf("%s status %q, want collected", name, got)
-				}
+			if got := diagnosticsComponentStatus(t, bundleDir, "run:status"); got != wantStatus {
+				t.Errorf("run:status status %q, want %q", got, wantStatus)
+			}
+			if got := diagnosticsComponentStatus(t, bundleDir, "run:logs"); got != wantLogs {
+				t.Errorf("run:logs status %q, want %q", got, wantLogs)
 			}
 			wantCalls := "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs"
 			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
@@ -402,24 +415,19 @@ func healthCheckFixture(t *testing.T, ws clientStubWorkspace) map[string]string 
 	}
 }
 
-func TestHealthCheckMissingNomadAddressSaysTheSameLineAndFails(t *testing.T) {
+func TestHealthCheckMissingNomadAddressIsRefusedBeforeAnyRequest(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	installDiagnosticsStandIns(t, ws)
 	run := ws.run(t, "bash", "scripts/10_health_check.sh", nil, healthCheckFixture(t, ws))
 	if run.exitCode == 0 {
 		t.Fatalf("health check succeeded without NOMAD_ADDR:\n%s", run.output)
 	}
-	wantOutput(t, run, "nomad: NOMAD_ADDR is not set")
-	if got := strings.Count(run.output, "nomad: NOMAD_ADDR is not set"); got != 1 {
+	wantOutput(t, run, "NOMAD_ADDR is required")
+	if got := strings.Count(run.output, "NOMAD_ADDR is required"); got != 1 {
 		t.Errorf("NOMAD_ADDR line appears %d times, want 1:\n%s", got, run.output)
 	}
-	for _, call := range run.calls {
-		if call.Method != "GET" || call.Path != "/health" {
-			t.Errorf("health check made %s %s before missing NOMAD_ADDR, want only GET /health", call.Method, call.Path)
-		}
-	}
-	if len(run.calls) != 4 {
-		t.Errorf("health check made %d requests, want 4 health requests", len(run.calls))
+	if len(run.calls) != 0 {
+		t.Errorf("health check made %s before missing NOMAD_ADDR, want no requests", strings.Join(stubCallPaths(run.calls), ", "))
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -164,29 +163,6 @@ func (want submitReport) lines() string {
 
 var submitReportStart = regexp.MustCompile(`(?m)^submit: failed$`)
 
-// runningBashMajorVersion asks the bash that the helper tests run for its
-// major version once.
-func runningBashMajorVersion(t *testing.T) int {
-	t.Helper()
-	const limit = 60 * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "-c", `printf '%s' "${BASH_VERSINFO[0]}"`)
-	cmd.Dir = executionSubstrateRepoRoot
-	output, err := cmd.Output()
-	if ctx.Err() != nil {
-		t.Fatalf("bash BASH_VERSINFO within %s: %v", limit, ctx.Err())
-	}
-	if err != nil {
-		t.Fatalf("bash BASH_VERSINFO: %v", err)
-	}
-	version, err := strconv.Atoi(strings.TrimSpace(string(output)))
-	if err != nil {
-		t.Fatalf("bash BASH_VERSINFO[0] %q: %v", output, err)
-	}
-	return version
-}
-
 // wantSubmitReport checks that the output holds want in full, and no other
 // failure report. With cutShort the signal ended a first report before its
 // last line, so want comes after it.
@@ -227,12 +203,10 @@ type submitSignalCase struct {
 	cutShort bool
 	// What the file at SUBMIT_RESPONSE must hold afterwards, when it is given.
 	saved string
-	// When it is not empty, the signal came after ES accepted the submit, so
-	// the output must carry this accepted-run follow-up instead of a report.
+	// When it is not empty, the signal came after ES accepted the submit:
+	// scripts/40_submit.sh prints this accepted-run follow-up, and
+	// scripts/60_execute_loop.sh records a loop stopped after acceptance.
 	acceptedRunID string
-	// On bash older than 4, the handler runs after the line that reads the
-	// run ID, so this case ends with this accepted-run follow-up.
-	oldBashAcceptedRunID string
 }
 
 func (tc submitSignalCase) run(t *testing.T, ws clientStubWorkspace, script string, args []string, extra map[string]string) clientScriptRun {
@@ -291,7 +265,37 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "refusal", curl: curlAnswers("403", refusedSubmitBody), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("403")},
 		{name: "refusal_recorded", curl: curlAnswers("403", refusedSubmitBody), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: refusedSubmitReport()},
 		{name: "refusal_reported", curl: curlAnswers("403", refusedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: refusedSubmitReport()},
-		{name: "accepted_run_id_not_read", curl: curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`), command: "python3", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
+		{
+			name:          "accepted_run_id_not_read",
+			curl:          curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			command:       "python3",
+			nth:           1,
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
+		},
+		{
+			name:          "run_id_recorded_before_submit_in_flight_false",
+			curl:          curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before:        `SUBMIT_IN_FLIGHT="false"`,
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
+		},
+		{
+			name:    "accepted_half_answer",
+			curl:    curlAnswers("202", `{"run_id":"run-0123456789`),
+			command: "python3",
+			nth:     1,
+			signal:  syscall.SIGTERM,
+			want:    unhandledAnswerReport("202"),
+		},
+		{
+			name:    "refusal_with_run_id_in_body",
+			curl:    curlAnswers("503", `{"run_id":"run-0123456789abcdef","code":"submission_failed","message":"not confirmed"}`),
+			command: "python3",
+			nth:     1,
+			signal:  syscall.SIGTERM,
+			want:    unhandledAnswerReport("503"),
+		},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), command: "tr", nth: 1, signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_recorded", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: missingRunIDReport()},
 		{
@@ -316,6 +320,33 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""})
 			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
 				t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, want, run.output)
+			}
+			if tc.acceptedRunID != "" {
+				if submitReportStart.MatchString(run.output) || strings.Contains(run.output, "may have started this run") {
+					t.Errorf("accepted signal printed a failure report:\n%s", run.output)
+				}
+				wantReport := "execution: failed\nfailure category: " + endedRunExecutionFailureCategory + "\nhttp status: 202\n" +
+					"message: " + stoppedAfterAcceptedMessage + "\nnext: " + stoppedAfterAcceptedNextStep(tc.acceptedRunID) + "\n"
+				if got := strings.Count(run.output, "execution: failed\n"); got != 1 {
+					t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
+				}
+				if !strings.Contains(run.output, wantReport) {
+					t.Errorf("output lacks the stopped-after-acceptance report\n%s\ngot:\n%s", wantReport, run.output)
+				}
+				summary := readExecuteLoopSummary(t, run)
+				wantNext := stoppedAfterAcceptedNextStep(tc.acceptedRunID)
+				if summary.OK ||
+					summary.FailedPhase != "execution" ||
+					summary.FailureCategory != endedRunExecutionFailureCategory ||
+					summary.Message != stoppedAfterAcceptedMessage ||
+					summary.NextStep != wantNext ||
+					summary.RunID != tc.acceptedRunID ||
+					summary.ErrorCode != "" ||
+					summary.HTTPStatus == nil ||
+					*summary.HTTPStatus != 202 {
+					t.Errorf("summary %+v, want a loop stopped after acceptance with next %q", summary, wantNext)
+				}
+				return
 			}
 			wantSubmitReport(t, run, tc.want, tc.cutShort)
 			summary := readExecuteLoopSummary(t, run)
@@ -351,7 +382,6 @@ func TestExecuteLoopSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 }
 
 func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
-	bashMajor := runningBashMajorVersion(t)
 	for _, tc := range []submitSignalCase{
 		{name: "curl_ended_by_SIGTERM_first", curl: curlEnds("143"), command: "python3", nth: 1, signal: syscall.SIGTERM, want: noAnswerReport()},
 		{name: "curl_ended_by_SIGINT_first", curl: curlEnds("130"), command: "python3", nth: 2, signal: syscall.SIGINT, want: noAnswerReport()},
@@ -360,21 +390,37 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 		{name: "refusal_reported", curl: curlAnswers("403", refusedSubmitBody), command: "python3", nth: 4, signal: syscall.SIGTERM, want: refusedSubmitReport()},
 		{name: "unconfirmed_answer_half_printed", curl: curlAnswers("503", unconfirmedSubmitBody), before: "printf 'next: ", signal: syscall.SIGTERM, want: unhandledAnswerReport("503"), cutShort: true},
 		{
-			name:   "accepted_not_saved_yet",
-			curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
-			before: `[[ -d "${SUBMIT_RESPONSE}" ]]`,
-			signal: syscall.SIGTERM,
-			want:   unhandledAnswerReport("202"),
-			saved:  `{"run_id":"run-0123456789abcdef"}`,
+			name:          "accepted_not_saved_yet",
+			curl:          curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			before:        `[[ -d "${SUBMIT_RESPONSE}" ]]`,
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
+			saved:         `{"run_id":"run-0123456789abcdef"}`,
 		},
 		{
-			name:                 "accepted_run_id_not_read",
-			curl:                 curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
-			command:              "python3",
-			nth:                  1,
-			signal:               syscall.SIGTERM,
-			want:                 unhandledAnswerReport("202"),
-			oldBashAcceptedRunID: "run-0123456789abcdef",
+			name:          "accepted_run_id_not_read",
+			curl:          curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+			command:       "python3",
+			nth:           1,
+			signal:        syscall.SIGTERM,
+			acceptedRunID: "run-0123456789abcdef",
+			saved:         `{"run_id":"run-0123456789abcdef"}`,
+		},
+		{
+			name:    "accepted_half_answer",
+			curl:    curlAnswers("202", `{"run_id":"run-0123456789`),
+			command: "python3",
+			nth:     1,
+			signal:  syscall.SIGTERM,
+			want:    unhandledAnswerReport("202"),
+		},
+		{
+			name:    "refusal_with_run_id_in_body",
+			curl:    curlAnswers("503", `{"run_id":"run-0123456789abcdef","code":"submission_failed","message":"not confirmed"}`),
+			command: "python3",
+			nth:     1,
+			signal:  syscall.SIGTERM,
+			want:    unhandledAnswerReport("503"),
 		},
 		{name: "accepted_without_run_id", curl: curlAnswers("202", `{}`), before: "client_print_failure_report ", signal: syscall.SIGTERM, want: unhandledAnswerReport("202")},
 		{name: "accepted_without_run_id_reported", curl: curlAnswers("202", `{}`), command: "python3", nth: 2, signal: syscall.SIGTERM, want: missingRunIDReport()},
@@ -397,16 +443,18 @@ func TestSubmitSignaledWhileItHandlesTheEndOfSubmit(t *testing.T) {
 				"SUBMIT_RESPONSE": responsePath,
 			})
 			acceptedRunID := tc.acceptedRunID
-			if tc.oldBashAcceptedRunID != "" && bashMajor < 4 {
-				acceptedRunID = tc.oldBashAcceptedRunID
-			}
 			if acceptedRunID != "" {
 				if submitReportStart.MatchString(run.output) {
 					t.Errorf("accepted signal printed a failure report:\n%s", run.output)
 				}
 				wantLine := "submit: " + acceptedRunOutcomeNextStep(acceptedRunID)
-				if !strings.Contains(run.output, wantLine+"\n") {
-					t.Errorf("output lacks accepted follow-up %q:\n%s", wantLine, run.output)
+				if got := strings.Count(run.output, wantLine+"\n"); got != 1 {
+					t.Errorf("output holds the accepted follow-up %d times, want 1:\n%s", got, run.output)
+				}
+				for _, wrong := range []string{"may have started this run", "Do not submit again yet", interruptedSubmitMessage, unhandledSubmitAnswerMessage} {
+					if strings.Contains(run.output, wrong) {
+						t.Errorf("accepted signal output contains %q:\n%s", wrong, run.output)
+					}
 				}
 			} else {
 				wantSubmitReport(t, run, tc.want, tc.cutShort)
@@ -881,6 +929,37 @@ func TestSubmitSignalWithResponseFolderReportsSaveFailure(t *testing.T) {
 			wantNoLeftoverTempFiles(t, ws.dir)
 		})
 	}
+}
+
+func TestSubmitSignalWithAcceptedAnswerReportsSaveFailure(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	responseDir := filepath.Join(ws.dir, "response-directory")
+	if err := os.Mkdir(responseDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tc := submitSignalCase{
+		curl:   curlAnswers("202", `{"run_id":"run-0123456789abcdef"}`),
+		before: `[[ -d "${SUBMIT_RESPONSE}" ]]`,
+		signal: syscall.SIGTERM,
+	}
+	run := tc.run(t, ws, "scripts/40_submit.sh", nil, map[string]string{
+		"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+		"SUBMIT_RESPONSE": responseDir,
+	})
+	wantFollowUp := "submit: " + acceptedRunOutcomeNextStep("run-0123456789abcdef")
+	if got := strings.Count(run.output, wantFollowUp+"\n"); got != 1 {
+		t.Errorf("output holds the accepted follow-up %d times, want 1:\n%s", got, run.output)
+	}
+	wantComplaint := "submit: could not save the response to " + responseDir +
+		"; the run goes on. Follow it with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh."
+	if got := strings.Count(run.output, wantComplaint+"\n"); got != 1 {
+		t.Errorf("output holds the save complaint %d times, want 1:\n%s", got, run.output)
+	}
+	if submitReportStart.MatchString(run.output) {
+		t.Errorf("accepted signal printed a failure report:\n%s", run.output)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
 }
 
 const waitingCatProgram = `#!%s

@@ -491,7 +491,9 @@ func NomadCheckTimeLimitRunQualify(t *testing.T, function string, address string
 systemctl() { return 0; }
 restart_nomad() { return 0; }
 docker_ready_for_operator() { return 0; }
+save_nomad_management_token() { return 0; }
 bootstrap_nomad_acl() { return 0; }
+finish_nomad_first_start() { return 0; }
 require_nomad_listener() { return 0; }
 cleanup_tempfiles() { rm -f "$@"; }
 nomad_curl() {
@@ -823,9 +825,12 @@ func NomadCheckTimeLimitBootstrapHarness(t *testing.T) string {
 		t.Fatal("70_linux_setup.sh lacks the nomad_acl_bootstrap block")
 	}
 	block := NomadCheckTimeLimitShortenCurl(t, text[start:end])
+	// The tests in es/app hold how the setup writes its token file; macOS has
+	// no flock and no sync -f.
 	return block + `
 sudo() { "$@"; }
-cleanup_tempfiles() { rm -f "$@"; }
+sync() { return 0; }
+nomad_management_token_write() { [ -e "$1" ] || (umask 077 && cat >"$1"); }
 require_nomad_listener() { return 0; }
 `
 }
@@ -844,7 +849,9 @@ func NomadCheckTimeLimitQualifyHarness(t *testing.T) string {
 systemctl() { return 0; }
 restart_nomad() { return 0; }
 docker_ready_for_operator() { return 0; }
+save_nomad_management_token() { return 0; }
 bootstrap_nomad_acl() { return 0; }
+finish_nomad_first_start() { return 0; }
 require_nomad_listener() { return 0; }
 cleanup_tempfiles() { rm -f "$@"; }
 `
@@ -1367,7 +1374,7 @@ func TestNomadCheckTimeLimitFunctionsStopOnHangingServer(t *testing.T) {
 		{
 			name: "bootstrap_nomad_acl",
 			want: func(address string) string {
-				return "nomad: no leader within 1s, so ACLs cannot be bootstrapped"
+				return "nomad: no leader within 1s, so this run stops here"
 			},
 			isWait: true,
 		},
@@ -1420,7 +1427,7 @@ func TestNomadCheckTimeLimitBootstrapLeaderDeadline(t *testing.T) {
 		"NOMAD_LEADER_WAIT_SECONDS="+strconv.Itoa(waitSeconds),
 		"NOMAD_SERVICE_UID="+strconv.Itoa(os.Geteuid()),
 	)
-	want := "nomad: no leader within 6s, so ACLs cannot be bootstrapped"
+	want := "nomad: no leader within 6s, so this run stops here"
 	NomadCheckTimeLimitRequireExitCode(t, "bootstrap deadline", err, 1)
 	if !strings.Contains(output, want) {
 		t.Fatalf("bootstrap without a leader did not refuse with %q: %v output=%s", want, err, output)
@@ -1577,7 +1584,7 @@ func TestNomadCheckTimeLimitBootstrapLostAnswerKeepsSecret(t *testing.T) {
 		}
 	})
 	firstServer, firstRecorder := NomadCheckTimeLimitTLSServer(t, material, tls.VersionTLS13, tls.VersionTLS13, firstHandler)
-	script := NomadCheckTimeLimitBootstrapHarness(t) + "\nbootstrap_nomad_acl || exit $?\n"
+	script := NomadCheckTimeLimitBootstrapHarness(t) + "\nsave_nomad_management_token && bootstrap_nomad_acl || exit $?\n"
 	env := func(address string) []string {
 		return []string{
 			"NOMAD_HTTP_ADDR=" + address,
@@ -2782,7 +2789,7 @@ func TestNomadCheckTimeLimitLeaderRequestMustSucceed(t *testing.T) {
 			)
 			NomadCheckTimeLimitRequireExitCode(t, "leader request "+mode, err, 1)
 			NomadCheckTimeLimitRequireNoTraceback(t, "leader request "+mode, output)
-			want := "nomad: no leader within 2s, so ACLs cannot be bootstrapped"
+			want := "nomad: no leader within 2s, so this run stops here"
 			if !strings.Contains(output, want) {
 				t.Fatalf("bootstrap did not refuse a failed leader request (%s): %v output=%s", mode, err, output)
 			}
@@ -2827,7 +2834,7 @@ func TestNomadCheckTimeLimitBootstrapTokenCheckNoAnswerStops(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			script := NomadCheckTimeLimitBootstrapHarness(t) + "\nbootstrap_nomad_acl || exit $?\n"
+			script := NomadCheckTimeLimitBootstrapHarness(t) + "\nsave_nomad_management_token && bootstrap_nomad_acl || exit $?\n"
 			output, err := NomadCheckTimeLimitRunBash(t, script, nil,
 				"NOMAD_HTTP_ADDR="+server.URL,
 				"NOMAD_CACERT="+caFile,
@@ -2902,7 +2909,7 @@ func TestNomadCheckTimeLimitLeaderWaitPausesBetweenTries(t *testing.T) {
 		)
 		NomadCheckTimeLimitRequireExitCode(t, "bootstrap pause", err, 1)
 		NomadCheckTimeLimitRequireNoTraceback(t, "bootstrap pause", output)
-		if want := "nomad: no leader within 2s, so ACLs cannot be bootstrapped"; !strings.Contains(output, want) {
+		if want := "nomad: no leader within 2s, so this run stops here"; !strings.Contains(output, want) {
 			t.Fatalf("bootstrap empty-leader wait lacked %q: %v output=%s", want, err, output)
 		}
 		requests := recorder.NomadCheckTimeLimitRequests()

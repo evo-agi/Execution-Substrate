@@ -47,6 +47,7 @@ cleanup() {
   local next_step
   local save_failed="false"
   local accepted_run_id=""
+  local response_parent=""
 
   trap '' INT TERM HUP
   # On macOS /bin/bash 3.2.57, trap '' PIPE here is a no-op when PIPE was
@@ -60,18 +61,47 @@ cleanup() {
   if [[ -z "${accepted_run_id}" && "${submit_status}" == "202" && -n "${run_id:-}" ]]; then
     accepted_run_id="${run_id}"
   fi
+  if [[ -z "${accepted_run_id}" && "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+    if [[ -z "${submit_status}" || "${submit_status}" == "202" ]]; then
+      if accepted_run_id="$(client_subshell_prepare; client_submit_response_run_id "${tmp_response}" 2>/dev/null)"; then
+        :
+      else
+        accepted_run_id=""
+      fi
+    fi
+  fi
   if [[ -n "${accepted_run_id}" ]]; then
+    if [[ -n "${SUBMIT_RESPONSE:-}" && "${ACCEPTED_REPORTED}" != "true" && "${ACCEPTED_COMPLETE}" != "true" ]]; then
+      if [[ -d "${SUBMIT_RESPONSE}" ]]; then
+        save_failed="true"
+      elif [[ -s "${tmp_response}" ]]; then
+        if ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+          save_failed="true"
+        fi
+      fi
+    fi
     rm -f "${tmp_response}" "${tmp_stderr}"
     client_cleanup_request_status_files
     if [[ "${ACCEPTED_REPORTED}" != "true" && "${ACCEPTED_COMPLETE}" != "true" ]]; then
       client_print_accepted_run_follow_up "${accepted_run_id}"
+      if [[ "${save_failed}" == "true" ]]; then
+        client_print_accepted_run_save_failure "${SUBMIT_RESPONSE}" "${accepted_run_id}"
+      fi
     fi
   elif [[ "${SUBMIT_IN_FLIGHT}" == "true" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
     if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
       if [[ -d "${SUBMIT_RESPONSE}" ]]; then
         save_failed="true"
-      elif ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
-        save_failed="true"
+      elif [[ -s "${tmp_response}" ]]; then
+        if ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+          save_failed="true"
+        fi
+      elif [[ ! -e "${SUBMIT_RESPONSE}" ]]; then
+        if ! response_parent="$(client_subshell_prepare; dirname -- "${SUBMIT_RESPONSE}")"; then
+          save_failed="true"
+        elif [[ ! -d "${response_parent}" ]]; then
+          save_failed="true"
+        fi
       fi
     fi
     rm -f "${tmp_response}" "${tmp_stderr}"
@@ -120,8 +150,16 @@ if [[ "${submit_request_ok}" != "true" ]]; then
   if [[ -n "${SUBMIT_RESPONSE:-}" ]]; then
     if [[ -d "${SUBMIT_RESPONSE}" ]]; then
       submit_response_save_failed="true"
-    elif ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
-      submit_response_save_failed="true"
+    elif [[ -s "${tmp_response}" ]]; then
+      if ! cp "${tmp_response}" "${SUBMIT_RESPONSE}" 2>/dev/null; then
+        submit_response_save_failed="true"
+      fi
+    elif [[ ! -e "${SUBMIT_RESPONSE}" ]]; then
+      if ! submit_response_parent="$(client_subshell_prepare; dirname -- "${SUBMIT_RESPONSE}")"; then
+        submit_response_save_failed="true"
+      elif [[ ! -d "${submit_response_parent}" ]]; then
+        submit_response_save_failed="true"
+      fi
     fi
   fi
   client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${SUBMIT_URL}"

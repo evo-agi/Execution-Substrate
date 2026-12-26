@@ -8,6 +8,8 @@ source "${SCRIPT_DIR}/internal/client_failures.sh"
 
 DEFAULT_TIMEOUT_SECONDS=120
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-2}"
+SUMMARY_MESSAGE_MAX_LENGTH=16384
+SUMMARY_MESSAGE_CUT_NOTICE=" [truncated: message cut at ${SUMMARY_MESSAGE_MAX_LENGTH} characters]"
 WORKDIR=""
 SUMMARY_PATH=""
 INPUT_COPY_PATH=""
@@ -117,8 +119,10 @@ write_summary() {
     "${RESULT_AVAILABLE}" \
     "${RESULT_BYTES}"
 import json
+import os
 import pathlib
 import sys
+import tempfile
 
 summary_path = pathlib.Path(sys.argv[1])
 http_status = sys.argv[7]
@@ -146,12 +150,29 @@ payload = {
     "result_available": sys.argv[22] == "true",
     "result_bytes": int(sys.argv[23]),
 }
-summary_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+descriptor, temporary_path = tempfile.mkstemp(
+    prefix=summary_path.name + ".",
+    suffix=".tmp",
+    dir=str(summary_path.parent),
+)
+try:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(temporary_path, summary_path)
+except BaseException:
+    try:
+        os.unlink(temporary_path)
+    except OSError:
+        pass
+    raise
 PY
 }
 
 finalize() {
   local exit_code=$?
+  local saved_run_id=""
+  local report_code=""
   if [[ "${BASH_SUBSHELL:-0}" != "0" ]]; then
     trap - EXIT
     exit "${exit_code}"
@@ -163,7 +184,18 @@ finalize() {
   client_stop_active_request
   client_cleanup_request_status_files
 
-  if [[ "${SUBMIT_IN_FLIGHT}" == "true" ]]; then
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" && -z "${RUN_ID}" ]]; then
+    if [[ -z "${submit_status}" || "${submit_status}" == "202" ]]; then
+      if saved_run_id="$(client_subshell_prepare; client_submit_response_run_id "${SUBMIT_RESPONSE_PATH}" 2>/dev/null)"; then
+        RUN_ID="${saved_run_id}"
+        HTTP_STATUS="${submit_status}"
+        ERROR_CODE=""
+        SUBMIT_IN_FLIGHT="false"
+      fi
+    fi
+  fi
+
+  if [[ "${SUBMIT_IN_FLIGHT}" == "true" && -z "${RUN_ID}" ]]; then
     FAILED_PHASE="submit"
     MESSAGE="$(client_subshell_prepare; client_interrupted_submit_message "${submit_status}")"
     ERROR_CODE=""
@@ -218,9 +250,16 @@ finalize() {
     RESULT_BYTES="${RESULT_BYTES:-0}"
   fi
 
-  write_summary
-  if [[ "${FAILED_PHASE}" == "submit" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
-    client_print_failure_report "submit" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}" "${HTTP_STATUS}" "${HTTP_STATUS:+${ERROR_CODE}}"
+  if [[ "${OK}" != "true" && "${CLIENT_FAILURE_REPORTED}" != "true" ]]; then
+    if [[ "${FAILED_PHASE}" == "submit" || -n "${RUN_ID}" ]]; then
+      report_code="${HTTP_STATUS:+${ERROR_CODE}}"
+      if ! client_print_failure_report "${FAILED_PHASE}" "${FAILURE_CATEGORY}" "${MESSAGE}" "${NEXT_STEP}" "${HTTP_STATUS}" "${report_code}"; then
+        :
+      fi
+    fi
+  fi
+  if ! write_summary 2>/dev/null; then
+    printf 'execution loop: could not write summary %s\n' "${SUMMARY_PATH}" | cat >&2 2>/dev/null || true
   fi
   exit "${exit_code}"
 }
@@ -248,6 +287,9 @@ record_failure() {
   local failure_category=${5:-}
   local next_step=${6:-}
 
+  if (( ${#message} > SUMMARY_MESSAGE_MAX_LENGTH )); then
+    message="${message:0:$(( SUMMARY_MESSAGE_MAX_LENGTH - ${#SUMMARY_MESSAGE_CUT_NOTICE} ))}${SUMMARY_MESSAGE_CUT_NOTICE}"
+  fi
   MESSAGE="${message}"
   ERROR_CODE="${error_code}"
   HTTP_STATUS="${http_status}"
@@ -270,7 +312,7 @@ progress_line() {
   local phase=$1
   local line=$2
 
-  if printf '%s\n' "${line}"; then
+  if write_stdout_line "${line}"; then
     return 0
   fi
   if [[ "${OK}" != "true" ]]; then
@@ -286,6 +328,13 @@ progress_line() {
   fi
   write_summary
   exit 1
+}
+
+# Bash 3.2 keeps a failed builtin write in its stream buffer, which later
+# command substitutions capture. Printing through cat keeps that buffer out
+# of the script and reports a closed stdout as a nonzero status.
+write_stdout_line() {
+  printf '%s\n' "$1" | cat 2>/dev/null
 }
 
 require_env() {
@@ -391,7 +440,7 @@ write_phase_http_error() {
     next_step="$(client_subshell_prepare; client_next_step_for_http_failure "${phase}" "${status}" "${code}" "${category}")"
   fi
   record_failure "${phase}" "${message}" "${code}" "${status}" "${category}" "${next_step}"
-  client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${status}" "${code}"
+  client_print_failure_report "${phase}" "${category}" "${MESSAGE}" "${next_step}" "${status}" "${code}"
   printf 'response:\n' >&2
   client_print_payload "${response_path}" >&2
   write_summary
@@ -426,7 +475,7 @@ write_phase_transport_error() {
   fi
 
   record_failure "${phase}" "${detail}" "${error_code}" "" "${category}" "${next_step}"
-  client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
+  client_print_failure_report "${phase}" "${category}" "${MESSAGE}" "${next_step}"
   if [[ -s "${stderr_path}" ]]; then
     printf 'curl stderr:\n' >&2
     cat "${stderr_path}" >&2
@@ -452,7 +501,7 @@ fail_local_phase() {
     fi
   fi
   record_failure "${phase}" "${message}" "${error_code}" "${http_status}" "${category}" "${next_step}"
-  client_print_failure_report "${phase}" "${category}" "${message}" "${next_step}" "${http_status}" "${error_code}"
+  client_print_failure_report "${phase}" "${category}" "${MESSAGE}" "${next_step}" "${http_status}" "${error_code}"
   write_summary
   exit 1
 }
@@ -463,7 +512,12 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+try:
+    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(payload, dict):
+    raise SystemExit(1)
 
 abstract_state = payload.get("status", "")
 terminal = bool(payload.get("terminal"))
