@@ -101,7 +101,7 @@ func (s Service) checkHidden(name string, source place, table []mountinfo.Record
 		}
 		at := sight{step, info, id}
 		if above.info != nil {
-			if err := checkPoint(called, above, at); err != nil {
+			if err := checkPoint(name, called, above, at); err != nil {
 				return err
 			}
 		}

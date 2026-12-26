@@ -122,6 +122,8 @@ can write.
   or folder that it was mounted on, so it must not lie directly in a folder
   that its group or others can write, sticky bit or not. Where it lies over
   another mount at the same place, that one must show a whole file system.
+  So a launcher cannot start a service whose file or folder it mounts directly
+  in `/tmp`: that folder has the sticky bit in the container's image too.
 - In a container a service sees only what is bound into it, below folders that
   Docker makes, and neither the host's mounts nor a link in the host's path,
   which Docker follows before the service starts. So `scripts/02_start_ars.sh`

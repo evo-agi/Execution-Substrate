@@ -148,6 +148,10 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			return file(m.one + "/below/secret")
 		}, "{shared}, above {shared}/kept, which tls.key_file is mounted from, has mode 0775: its group and others must not write it",
 			"{shared}, above {shared}/kept, which tls.key_file {path} is mounted from on this host, has mode 0775: remove its group and other write permission, or move tls.key_file"},
+		{"a file two folders below a mount from a folder that only root can write", func(m mountTest) Path {
+			m.bind(m.own+"/kept", m.one)
+			return file(m.one + "/below/secret")
+		}, "", ""},
 		{"a source below a folder of another user", func(m mountTest) Path {
 			if err := os.Chown(m.own, nobody, nobody); err != nil {
 				m.t.Fatal(err)
@@ -286,8 +290,8 @@ func TestCheckFollowsABindMountToItsSource(t *testing.T) {
 			m.mkdir(m.shared + "/kept/below")
 			chmod(m.t, m.shared+"/kept", 0o755)
 			return folder(m.shared + "/kept/below")
-		}, "{shared}, above storage.root_dir, is a folder that other users can write, and its sticky bit does not protect {shared}/kept, which is mounted in it: mount that elsewhere",
-			"{shared}, above storage.root_dir {path} on this host, is a folder that other users can write, and its sticky bit does not protect {shared}/kept, which is mounted in it: mount that elsewhere"},
+		}, "{shared}, above storage.root_dir, is a folder that other users can write, and its sticky bit does not protect {shared}/kept, which is mounted in it: name storage.root_dir elsewhere",
+			"{shared}, above storage.root_dir {path} on this host, is a folder that other users can write, and its sticky bit does not protect {shared}/kept, which is mounted in it: name storage.root_dir elsewhere"},
 		{"a mount over another one that shows a folder", func(m mountTest) Path {
 			m.bind(m.shared+"/kept", m.one)
 			m.bind(m.own+"/kept", m.one)
@@ -450,7 +454,9 @@ type saidMount struct {
 }
 
 // withSaidMounts adds mounts to what a service is told for the rest of the
-// test. hostSetup does the same to the host check (hostVerdict).
+// test. One that lies in a folder that an earlier one holds was mounted on
+// that one, and one that shows such a folder is of its file system. hostSetup
+// does the same to the host check (hostVerdict).
 func withSaidMounts(t *testing.T, mounts ...saidMount) (hostSetup string) {
 	t.Helper()
 	below, err := mountID(filepath.Dir(mounts[0].holds))
@@ -461,22 +467,42 @@ func withSaidMounts(t *testing.T, mounts ...saidMount) (hostSetup string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	disk, rows, heldBy := records[0], "", map[uint64]uint64{}
-	for i, mount := range mounts {
-		id := uint64(900000001 + 100*i)
-		for at, on := id, &mount; on != nil; at, on = at+1, on.over {
-			device, root, parent := "0:999999", "/", below
-			if on.shows != "" {
-				device = fmt.Sprintf("%d:%d", disk.Major, disk.Minor)
-				root = filepath.Join(disk.Root, strings.TrimPrefix(on.shows, disk.MountPoint))
-			}
-			if on.over != nil {
-				parent = at + 1
-			}
-			if on.facts != "" {
-				rows += fmt.Sprintf("%d %d %s %s %s rw - %s\n", at, parent, device, root, mount.point, on.facts)
+	type disk struct {
+		id                  uint64
+		device, root, point string
+	}
+	disks := []disk{{below, fmt.Sprintf("%d:%d", records[0].Major, records[0].Minor), records[0].Root, records[0].MountPoint}}
+	holder := func(path string) disk {
+		for _, one := range slices.Backward(disks) {
+			if isAt(one.point, path) {
+				return one
 			}
 		}
+		t.Fatalf("no mount holds %s", path)
+		return disk{}
+	}
+	rows, heldBy := "", map[uint64]uint64{}
+	for i, mount := range mounts {
+		id := uint64(900000001 + 100*i)
+		own := disk{id, fmt.Sprintf("0:%d", 900001+i), "/", mount.point}
+		parent := holder(mount.point).id
+		for at, on := id, &mount; on != nil; at, on = at+1, on.over {
+			shown, lower := own, parent
+			if on.shows != "" {
+				shown = holder(on.shows)
+				shown.root = filepath.Join(shown.root, strings.TrimPrefix(on.shows, shown.point))
+			}
+			if on.over != nil {
+				lower = at + 1
+			}
+			if on.facts != "" {
+				rows += fmt.Sprintf("%d %d %s %s %s rw - %s\n", at, lower, shown.device, shown.root, mount.point, on.facts)
+			}
+			if on == &mount {
+				own.device, own.root = shown.device, shown.root
+			}
+		}
+		disks = append(disks, own)
 		if err := filepath.WalkDir(mount.holds, func(path string, _ fs.DirEntry, err error) error {
 			var stat unix.Stat_t
 			if err == nil {
@@ -836,8 +862,8 @@ func TestCheckGoesDownToAHiddenSource(t *testing.T) {
 			"{folder}/open, above {source}, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
 		{"another mount hides the folder that its group can write", "open/other", "open", "", ""},
 		{"another mount hides it in a folder with the sticky bit", "sticky/other/kept", "sticky/other",
-			"{folder}/sticky, above {source}, is a folder that other users can write, and its sticky bit does not protect {folder}/sticky/other, which is mounted in it: mount that elsewhere",
-			"{folder}/sticky, above {source}, is a folder that other users can write, and its sticky bit does not protect {folder}/sticky/other, which is mounted in it: mount that elsewhere"},
+			"{folder}/sticky, above {source}, is a folder that other users can write, and its sticky bit does not protect {folder}/sticky/other, which is mounted in it: name storage.root_dir elsewhere",
+			"{folder}/sticky, above {source}, is a folder that other users can write, and its sticky bit does not protect {folder}/sticky/other, which is mounted in it: name storage.root_dir elsewhere"},
 		{"another mount hides a folder with the sticky bit", "sticky/other", "sticky", "", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -869,6 +895,51 @@ func TestCheckGoesDownToAHiddenSource(t *testing.T) {
 	}
 }
 
+// The mounts that lead to a source are held to the rule as well, however many
+// there are, and the table must have each of them.
+func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// facts are those of the mounts on a, a/b and a/b/c, which holds the
+		// source. lost says that the table lacks what the first lies on.
+		facts      [3]string
+		lost       bool
+		want, host string
+	}{
+		{"three file systems of root", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false,
+			"{folder}/a/b/c/none, which storage.root_dir is mounted from, is not there, and no other mount hides it: start ARS again when nobody moves it",
+			"{folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is not there, and no other mount hides it: start the service again when nobody moves it"},
+		{"the last is another user's", [3]string{"ext4 x rw", "ext4 x rw", "fuse.x x rw,user_id=1001"}, false,
+			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system",
+			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system"},
+		{"the table lacks one", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, true,
+			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none",
+			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			l := newLayout(t)
+			if err := os.MkdirAll(l.folder+"/a/b/c", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var mounts []saidMount
+			for i, folder := range []string{"/a", "/a/b", "/a/b/c"} {
+				mounts = append(mounts, saidMount{holds: l.folder + folder, point: l.folder + folder, facts: test.facts[i]})
+			}
+			if test.lost {
+				mounts[0].over = &saidMount{}
+			}
+			setup := withSaidMounts(t, append(mounts, saidMount{holds: l.state, point: l.state, shows: l.folder + "/a/b/c/none", facts: "ext4 x rw"})...)
+			fill := strings.NewReplacer("{folder}", l.folder, "{state}", l.state).Replace
+			if got, want := verdict(Service("ARS").Check(folder(l.state))), fill(test.want); got != want {
+				t.Errorf("the service: got  %s\nwant %s", got, want)
+			}
+			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), fill(test.host); got != want {
+				t.Errorf("the host check: got  %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
 // A mount goes away or moves with what it was mounted on, so that must not be
 // for another user to remove or to rename.
 func TestCheckNeedsAMountToStay(t *testing.T) {
@@ -886,7 +957,9 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 	}{
 		{"in a folder that only its owner can write", 0o755, nil, false, ""},
 		{"in a folder with the sticky bit", 0o777 | fs.ModeSticky, nil, false,
-			"{folder}, above {called}, is a folder that other users can write, and its sticky bit does not protect {state}, which is mounted in it: mount that elsewhere"},
+			"{folder}, above {called}, is a folder that other users can write, and its sticky bit does not protect {state}, which is mounted in it: name storage.root_dir elsewhere"},
+		{"in a folder with the sticky bit that its group can write", 0o775 | fs.ModeSticky, nil, false,
+			"{folder}, above {called}, is a folder that other users can write, and its sticky bit does not protect {state}, which is mounted in it: name storage.root_dir elsewhere"},
 		{"in a folder with the sticky bit that only its owner can write", 0o755 | fs.ModeSticky, nil, false, ""},
 		{"over a whole file system", 0o755, whole(nil), false, ""},
 		{"over a folder", 0o755, &saidMount{shows: "theirs", facts: "ext4 disk rw"}, false, twoMounts},
@@ -909,7 +982,7 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 				if err := os.Mkdir(path, 0o755); err != nil {
 					t.Fatal(err)
 				}
-				mounts = append(mounts, saidMount{holds: path, point: path, shows: l.state + "/kept", facts: "ext4 disk rw"})
+				mounts = []saidMount{{holds: path, point: path, shows: l.state + "/kept", facts: "ext4 disk rw"}, mounts[0]}
 				called = l.state + "/kept, which storage.root_dir"
 				host = " " + path + " is mounted from on this host"
 			}
@@ -940,6 +1013,44 @@ func TestCheckNeedsAMountToStay(t *testing.T) {
 				t.Errorf("the host check: got  %s\nwant %s", got, want)
 			}
 		})
+	}
+}
+
+// A source that was there and that a check then fails to look at is an error,
+// and not one that was moved.
+func TestCheckReportsASourceItCannotLookAt(t *testing.T) {
+	l := newLayout(t)
+	setup := withSourceOf(t, l.secret, l.folder+"/kept")
+	real, broken := statx, false
+	defer func() { lstat = func(path string) (fs.FileInfo, error) { return os.Lstat(path) } }()
+	lstat = func(path string) (fs.FileInfo, error) { broken = true; return os.Lstat(path) }
+	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
+		if broken {
+			return syscall.EIO
+		}
+		return real(at, path, flags, mask, stat)
+	}
+	if got, want := verdict(Service("ARS").Check(file(l.secret))), "check tls.key_file: look at /: input/output error"; got != want {
+		t.Errorf("the service: got  %s\nwant %s", got, want)
+	}
+	setup += `
+import os
+look_first, open_first = os.lstat, os.open
+def then_broken(path):
+    def broken(*given):
+        raise OSError(5, "Input/output error", given[0])
+    os.open = broken
+    return look_first(path)
+os.lstat = then_broken
+path = check["TrustedPath"]("tls.key_file", ` + fmt.Sprintf("%q", l.secret) + `, False, check["owners_for"]("ars", os.geteuid()), os.geteuid())
+try:
+    check["check"](path)
+except check["Refusal"] as refusal:
+    print(refusal)
+raise SystemExit
+`
+	if got, want := hostVerdict(t, setup, l.secret, os.Geteuid()), "cannot check tls.key_file on this host: [Errno 5] Input/output error: '/'"; got != want {
+		t.Errorf("the host check: got  %s\nwant %s", got, want)
 	}
 }
 

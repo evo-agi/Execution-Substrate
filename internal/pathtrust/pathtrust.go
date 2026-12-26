@@ -233,7 +233,7 @@ func (s Service) checkAbove(name, called, path string, seen []sight, followed ma
 			return err
 		}
 		if i+1 < len(seen) {
-			if err := checkPoint(called, at, seen[i+1]); err != nil {
+			if err := checkPoint(name, called, at, seen[i+1]); err != nil {
 				return err
 			}
 		}
@@ -244,11 +244,11 @@ func (s Service) checkAbove(name, called, path string, seen []sight, followed ma
 // checkPoint refuses a mount directly in a folder that others can write. A
 // mount goes where the file or folder goes that it was mounted on. The sticky
 // bit leaves that one to its owner, whom nobody can see below the mount.
-func checkPoint(called string, folder, at sight) error {
+func checkPoint(name, called string, folder, at sight) error {
 	if at.mount == folder.mount || !groupOrOthersCanWrite(folder.info.Mode()) {
 		return nil
 	}
-	return refuse("%s, above %s, is a folder that other users can write, and its sticky bit does not protect %s, which is mounted in it: mount that elsewhere", folder.path, called, at.path)
+	return refuse("%s, above %s, is a folder that other users can write, and its sticky bit does not protect %s, which is mounted in it: name %s elsewhere", folder.path, called, at.path, name)
 }
 
 // checkFolder holds one folder above called to the rule. info is what was

@@ -1248,8 +1248,8 @@ try:
         ("linux", 0o1755, 8, ""),
         ("linux", 0o1777, 7, ""),
         ("darwin", 0o755, 7, ""),
-        ("linux", 0o1777, 8, "/x, above CALLED, is a folder that other users can write, and its sticky bit does not protect /x/y, which is mounted in it: mount that elsewhere"),
-        ("linux", 0o1775, 8, "/x, above CALLED, is a folder that other users can write, and its sticky bit does not protect /x/y, which is mounted in it: mount that elsewhere"),
+        ("linux", 0o1777, 8, "/x, above CALLED, is a folder that other users can write, and its sticky bit does not protect /x/y, which is mounted in it: name storage.root_dir elsewhere"),
+        ("linux", 0o1775, 8, "/x, above CALLED, is a folder that other users can write, and its sticky bit does not protect /x/y, which is mounted in it: name storage.root_dir elsewhere"),
         ("linux", 0o777, 8, "/x, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir"),
         ("darwin", 0o777, 7, "/x, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir"),
     ):
@@ -1286,6 +1286,8 @@ def hidden_with(places, mounts=source_mounts, shown_by=disk):
         looked.append(place)
         if place not in places:
             raise FileNotFoundError(2, "No such file or directory", place)
+        if isinstance(places[place], Exception):
+            raise places[place]
         return places[place]
     saved_look, saved_table = module.look, module.mount_table
     module.look, module.mount_table = seen, lambda: source_mounts
@@ -1307,6 +1309,7 @@ for name, change, want, steps in (
     ("another mount hides it", {"/disk/a/kept": (Seen(FILE, 999), 3)}, "accepted", 4),
     ("a file system of another user hides the mount that shows it", {"/disk": (Seen(PLAIN), 4)},
      "/disk, on the way to CALLED, is a FUSE file system that user 999 runs: that user decides what it shows, so name storage.root_dir on another file system" + guide, 2),
+    ("a folder above it cannot be looked at", {"/disk/a": OSError(5, "Input/output error")}, "[Errno 5] Input/output error", 3),
     ("a folder above it is a link", {"/disk/a": (Seen(LINK), 2)},
      "/disk/a, above CALLED, is a symbolic link: name storage.root_dir by a path with no link in it" + guide, 3),
     ("a folder above it is another user's", {"/disk/a": (Seen(PLAIN, 999), 2)},
@@ -1314,7 +1317,7 @@ for name, change, want, steps in (
     ("a folder above the mount that shows it is one that others can write", {"/": (Seen(stat.S_IFDIR | 0o777), 1)},
      "/, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir" + guide, 1),
     ("another mount hides a folder above it, in a folder that others can write", {"/disk": (Seen(stat.S_IFDIR | 0o1777), 2), "/disk/a": (Seen(PLAIN), 3)},
-     "/disk, above CALLED, is a folder that other users can write, and its sticky bit does not protect /disk/a, which is mounted in it: mount that elsewhere" + guide, 3),
+     "/disk, above CALLED, is a folder that other users can write, and its sticky bit does not protect /disk/a, which is mounted in it: name storage.root_dir elsewhere" + guide, 3),
     ("another mount hides a folder above it, over one that shows a folder", {"/disk/a": (Seen(PLAIN), 5)},
      "/disk/a, on the way to CALLED, holds two mounts, one over the other, and the lower one shows /theirs of its file system: unmount one of them" + guide, 3),
     ("a mount that the table does not have", {"/disk/a": (Seen(PLAIN), 99)},

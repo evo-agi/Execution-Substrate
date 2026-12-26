@@ -273,7 +273,7 @@ def check_point(path: TrustedPath, called: str, folder: Sight, at: Sight) -> Non
     mount.
     """
     if at.mount != folder.mount and others_can_write(folder.info):
-        path.refuse(f"{folder.place}, above {called}, is a folder that other users can write, and its sticky bit does not protect {at.place}, which is mounted in it: mount that elsewhere")
+        path.refuse(f"{folder.place}, above {called}, is a folder that other users can write, and its sticky bit does not protect {at.place}, which is mounted in it: name {path.name} elsewhere")
 
 
 def check_folder(path: TrustedPath, called: str, folder: str, info: os.stat_result) -> None:
