@@ -1355,18 +1355,15 @@ try:
         overflow = int(file.read().strip())
 except (OSError, ValueError):
     pass
-# From / down: in a folder that passed, no other account can replace a folder
-# that passes next, so each one stays where it was looked at. The path has no
-# link in it, so a link here was put in since then and is refused.
-for path in [*reversed(base.parents), base]:
-    info = os.lstat(path)
+
+def judge(path, info):
     problem = ""
     if not stat.S_ISDIR(info.st_mode):
         problem = "is not a folder"
     elif info.st_uid not in trusted:
         problem = f"belongs to another account (uid {info.st_uid})"
     elif info.st_mode & stat.S_ISVTX:
-        continue
+        return
     elif info.st_mode & stat.S_IWOTH:
         problem = "can be changed by every account"
     elif info.st_mode & stat.S_IWGRP:
@@ -1376,6 +1373,15 @@ for path in [*reversed(base.parents), base]:
         if str(path) == "/" or info.st_uid == overflow:
             sys.exit(2)
         sys.exit(1)
+
+# From / down: in a folder that passed, no other account can replace a folder
+# that passes next, so each one stays where it was looked at. The path has no
+# link in it, so a link here was put in since then and is refused. A folder that
+# passed by its name is then judged from inside, by its entry ".", as its user
+# finds it.
+for path in [*reversed(base.parents), base]:
+    judge(path, os.lstat(path))
+    judge(path, os.stat(os.path.join(path, ".")))
 print(os.path.join(base, ""))
 PY
   )"; then
