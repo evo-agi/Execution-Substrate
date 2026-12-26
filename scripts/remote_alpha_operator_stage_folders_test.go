@@ -385,8 +385,11 @@ func wrapFakeRemoteAlphaCommand(t *testing.T, localBin, name, body string) {
 // Another account takes the stage name before the staging step runs. Staging
 // fails, and the route copies nothing there and runs nothing from it.
 func TestRemoteAlphaOperatorRoutesStopWhenTheStageNameIsTaken(t *testing.T) {
+	t.Parallel()
 	for _, route := range remoteAlphaOperatorFakeStageRoutes {
+		route := route
 		t.Run(route.name, func(t *testing.T) {
+			t.Parallel()
 			r := route.setup(t)
 			wrapFakeRemoteAlphaCommand(t, r.localBin, "ssh", `
 if [[ "${1:-}" != "-tt" && "${2:-}" == "/bin/bash" && "${3:-}" == "-s" && "${4:-}" == "--" && "${5:-}" == /tmp/execution-substrate-remote-alpha-* && ! -e "${FAKE_REMOTE_ROOT}${5}" ]]; then
@@ -414,13 +417,16 @@ exec "${fake}" "$@"
 // The stage folder stops being a private folder of the SSH user between the
 // copy and the run step: the run step refuses to run anything from it.
 func TestRemoteAlphaOperatorRoutesRefuseAStageFolderThatIsNoLongerPrivate(t *testing.T) {
+	t.Parallel()
 	changes := map[string]string{
 		"open":   `chmod 0755 "${stage}"`,
 		"linked": `if [[ ! -L "${stage}" ]]; then mv -- "${stage}" "${stage}.moved"; ln -s -- "${stage}.moved" "${stage}"; fi`,
 	}
 	for change, script := range changes {
 		for _, route := range remoteAlphaOperatorFakeStageRoutes {
+			change, script, route := change, script, route
 			t.Run(change+"/"+route.name, func(t *testing.T) {
+				t.Parallel()
 				r := route.setup(t)
 				wrapFakeRemoteAlphaCommand(t, r.localBin, "scp", `
 "${fake}" "$@"
