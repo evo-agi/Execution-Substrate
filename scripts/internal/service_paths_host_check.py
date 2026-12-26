@@ -12,6 +12,7 @@ folders, at every start.
 
 Usage: service_paths_host_check.py <service> <config> <UID the service runs as> <UID of the launcher>
        service_paths_host_check.py --list <service> <config>
+       service_paths_host_check.py --folder <name> <folder> <UID of the user who keeps state in it>
 
 <service> is ars, egs, ags or es. The paths are the config file itself,
 every "*_file" of the config, ARS's storage.root_dir, storage.runtime_dir and
@@ -20,7 +21,8 @@ Two paths that ES checks are not here: execution.runtime_support_binary,
 because ES runs the image's copy in its container, and the CA file that
 SSL_CERT_FILE names, because the launcher does not pass that variable on.
 --list prints each path's name and value, separated by a tab, and checks
-nothing.
+nothing. --folder holds one folder that no config names to the same rule;
+scripts/01_bringup.sh up uses it for the BRINGUP_DIR that its caller names.
 
 A file or folder may belong to root, to the user the service runs as or,
 except for state.dir and the folders above it, to the user of the launcher:
@@ -175,8 +177,13 @@ def check_form(path: TrustedPath, config_path: str) -> None:
         path.refuse(f"{name}{place} holds U+FFFD or an escaped lone surrogate such as \\udc80: name {path.what} by a path in valid UTF-8 without U+FFFD")
     if ":" in value:
         path.refuse(f"{name} {value}{place} contains a colon, which `docker run -v` reads as a separator: name {path.what} by a path without one")
+    check_absolute(path, place)
+
+
+def check_absolute(path: TrustedPath, place: str = "") -> None:
+    value = path.value
     if not value.startswith("/") or "//" in value or os.path.normpath(value) != value or value == "/":
-        path.refuse(f"{name} {value}{place} must be an absolute path without a trailing slash, . or ..")
+        path.refuse(f"{path.name} {value}{place} must be an absolute path without a trailing slash, . or ..")
 
 
 def others_can_write(info: os.stat_result) -> bool:
@@ -373,9 +380,26 @@ def source_of(mount: Mount, table: list[Mount]) -> tuple[str, list[str]]:
     return source, hidden
 
 
+def check_named_folder(args: list[str]) -> None:
+    if len(args) != 3 or not UID.match(args[2]):
+        raise Refusal("usage: service_paths_host_check.py --folder <name> <folder> <numeric UID of the user who keeps state in it>")
+    name, value, uid = args[0], args[1], int(args[2])
+    folder = TrustedPath(name, value, True, {0: "root", uid: f"user {uid}, who keeps state in it"}, uid)
+    check_absolute(folder)
+    try:
+        check(folder)
+    except Refusal as refusal:
+        # What is in it may have come from whoever could write it.
+        raise Refusal(f"{refusal}; if another user could write it until now, name a new folder instead") from None
+
+
 def main(args: list[str]) -> int:
     label = "Service"
     try:
+        if args[:1] == ["--folder"]:
+            label = "Bring-up"
+            check_named_folder(args[1:])
+            return 0
         listing = args[:1] == ["--list"]
         if listing:
             args = args[1:] + ["0", "0"]

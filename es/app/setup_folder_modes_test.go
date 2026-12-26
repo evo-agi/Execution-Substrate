@@ -38,7 +38,7 @@ setup`,
 		{
 			name: "01_bringup.sh",
 			body: `source "$1/01_bringup.sh" --help >/dev/null
-wait_for_nomad_leader() { echo reached; exit 0; }
+write_nomad_provisioning_files() { echo reached; exit 0; }
 provision_bringup_nomad_acl`,
 			folders: []string{"bringup", "bringup/nomad-acl", "es", "es/token"},
 		},
@@ -100,6 +100,7 @@ echo reached`,
 				command.Env = auditControlledScriptEnv(t,
 					"SUPPORTED_LOCAL_PROOF_DIR="+filepath.Join(workspace, "proof"),
 					"ES_CONFIG="+config, "ARS_CONFIG="+arsConfig, "BRINGUP_DIR="+filepath.Join(workspace, "bringup"),
+					"NOMAD_CONFIG="+filepath.Join(workspace, "nomad.hcl"),
 				)
 				output, err := command.CombinedOutput()
 				if err != nil || string(output) != "reached\n" {

@@ -222,9 +222,10 @@ class _NoPlainHTTP(urllib.request.HTTPHandler):
         raise urllib.error.URLError("plain http is not used")
 
 
-def nomad_tls_context(ca_file: str) -> ssl.SSLContext:
+def nomad_tls_context(ca_file: str, client_cert: str | None = None, client_key: str | None = None) -> ssl.SSLContext:
     """TLS 1.3, trusting only Nomad's own CA (no system CAs) and checking that
-    the certificate names the loopback address."""
+    the certificate names the loopback address. A Nomad that asks its clients
+    for a certificate is shown client_cert."""
     try:
         info = os.lstat(ca_file)
         if not stat.S_ISREG(info.st_mode):
@@ -233,11 +234,25 @@ def nomad_tls_context(ca_file: str) -> ssl.SSLContext:
     except (OSError, ssl.SSLError, ValueError):
         raise Refusal("--ca-file must name Nomad's CA certificate file (PEM)") from None
     context.minimum_version = ssl.TLSVersion.TLSv1_3
+    if client_cert is not None or client_key is not None:
+        if client_cert is None or client_key is None:
+            raise Refusal("--client-cert and --client-key go together")
+        try:
+            context.load_cert_chain(client_cert, client_key)
+        except (OSError, ssl.SSLError, ValueError):
+            raise Refusal("--client-cert and --client-key must name a certificate (PEM) and its key") from None
     return context
 
 
 class Nomad:
-    def __init__(self, address: str, ca_file: str, nomad_uid: int = 0) -> None:
+    def __init__(
+        self,
+        address: str,
+        ca_file: str,
+        nomad_uid: int = 0,
+        client_cert: str | None = None,
+        client_key: str | None = None,
+    ) -> None:
         parsed = urllib.parse.urlsplit(address)
         host = parsed.hostname or ""
         if (
@@ -252,7 +267,7 @@ class Nomad:
         ):
             raise Refusal("nomad address must be https://127.0.0.1:<port> or https://[::1]:<port>")
         self.base = address.rstrip("/")
-        tls = nomad_tls_context(ca_file)
+        tls = nomad_tls_context(ca_file, client_cert, client_key)
         # Never follow redirects, never use a proxy and never send plain HTTP:
         # a token must reach only the loopback Nomad named here, over TLS, and
         # only once the kernel shows that Nomad's user owns the socket that
@@ -844,7 +859,7 @@ def require_designed_policy(nomad: Nomad, token: str, name: str, rules: str, req
 
 
 def command_provision(args) -> None:
-    nomad = Nomad(args.addr, args.ca_file, args.nomad_uid)
+    nomad = Nomad(args.addr, args.ca_file, args.nomad_uid, args.client_cert, args.client_key)
     es_uid, es_gid = parse_owner(args.es_token_owner)
     observer_owner = None
     if args.observer_token_file:
@@ -1175,6 +1190,8 @@ def main(argv: list[str]) -> int:
     provision.add_argument("--addr", required=True, help=ADDR_HELP)
     provision.add_argument("--ca-file", required=True, help=CA_FILE_HELP)
     provision.add_argument("--nomad-uid", type=_non_negative_int, default=0, help=NOMAD_UID_HELP)
+    provision.add_argument("--client-cert", help="certificate (PEM) for a Nomad that asks its clients for one")
+    provision.add_argument("--client-key", help="the key (PEM) of --client-cert")
     provision.add_argument("--management-token-file", required=True)
     provision.add_argument("--es-token-file", required=True)
     provision.add_argument("--es-token-owner", required=True, help="<uid>:<gid> of the user ES runs as")

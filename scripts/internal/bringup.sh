@@ -645,13 +645,16 @@ check_nomad_ready_once() {
   return "${status}"
 }
 
+# wait_for_nomad_leader [seconds [curl option...]]: wait until Nomad names a
+# leader, 30 seconds when nothing is said, asking with the given curl options.
 wait_for_nomad_leader() {
   local timeout_seconds=${1:-30}
   local deadline=$((SECONDS + timeout_seconds))
   local leader=""
+  (($# == 0)) || shift
 
   while ((SECONDS < deadline)); do
-    if leader="$(nomad_curl --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+    if leader="$(nomad_curl "$@" --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
       return 0
     fi
     sleep 1
@@ -681,6 +684,86 @@ PY
 # use it.
 bringup_nomad_acl_dir() {
   printf '%s/nomad-acl\n' "${BRINGUP_DIR:-$(bringup_repo_root)/.tmp/bringup}"
+}
+
+# private_folder <folder>: make the folder, or take one that exists, for its
+# owner only: mode 0700 and no access control list. What is made in a folder
+# inherits its list, and then the umask does not count. A link is not followed,
+# and a folder of another user is refused, also when root asks.
+private_folder() {
+  (umask g-w,o-w && mkdir -p -m 0700 -- "$1") && python3 -I -X utf8 - "$1" <<'PY'
+import errno
+import os
+import subprocess
+import sys
+
+folder = sys.argv[1]
+try:
+    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if os.fstat(opened).st_uid != os.geteuid():
+        raise PermissionError(errno.EPERM, "it belongs to another user")
+    os.fchmod(opened, 0o700)
+except OSError as err:
+    sys.exit(f"bring-up: cannot keep {folder} for its owner only ({err.strerror}): it must be a folder of yours and no link")
+if sys.platform == "darwin":
+    sys.exit(subprocess.run(["/bin/chmod", "-N", folder]).returncode)
+for name in ("system.posix_acl_default", "system.posix_acl_access"):
+    try:
+        os.removexattr(opened, name)
+    except OSError as err:
+        # The folder has no such list, or its file system knows none.
+        if err.errno not in (errno.ENODATA, errno.EOPNOTSUPP):
+            raise
+PY
+}
+
+# make_bringup_dir makes BRINGUP_DIR, where bring-up keeps its Nomad's config
+# and tokens, the services' process IDs and their logs, for its owner only. It
+# does so at every start, also for the folders that an earlier one left in it. A
+# folder that the caller names is first held to the rule for the paths that a
+# service trusts (configuration.md). The default one lies in this repository,
+# beside the scripts that use it, so only .tmp is not left to others.
+make_bringup_dir() {
+  local default_dir
+  default_dir="$(bringup_repo_root)/.tmp/bringup"
+  (umask g-w,o-w && mkdir -p -m 0700 -- "${BRINGUP_DIR}") || return 1
+  if [[ "${BRINGUP_DIR}" == "${default_dir}" ]]; then
+    chmod go-w "${default_dir%/*}" || return 1
+  else
+    python3 -I -X utf8 "$(bringup_repo_root)/scripts/internal/service_paths_host_check.py" --folder BRINGUP_DIR "${BRINGUP_DIR}" "${EUID}" || return 1
+  fi
+  private_folder "${BRINGUP_DIR}" && private_folder "${BRINGUP_DIR}/pids" && private_folder "${BRINGUP_DIR}/logs"
+}
+
+# write_nomad_provisioning_files <folder>: make the folder (owner only) for the
+# start in which bring-up provisions Nomad's ACLs. With its nomad.json as
+# NOMAD_PROVISIONING_CONFIG, 06_start_nomad.sh starts a Nomad that takes HTTP
+# and RPC only over TLS and only from clients with a certificate of the CA in
+# ca.pem. That CA is made for this start alone and signs client.pem only; its
+# key is removed at once. Nomad's own CA is not in ca.pem, so Nomad's node
+# registers in the next start. To Nomad an empty config file is a valid one, so
+# nomad.json appears whole.
+write_nomad_provisioning_files() {
+  local dir=$1
+
+  if ! (
+    umask 077 &&
+      rm -rf "${dir}" &&
+      mkdir -p "${dir}" &&
+      cd "${dir}" &&
+      nomad tls ca create -days 1 >/dev/null &&
+      nomad tls cert create -cli -region global -days 1 >/dev/null &&
+      rm nomad-agent-ca-key.pem &&
+      mv nomad-agent-ca.pem ca.pem &&
+      mv global-cli-nomad.pem client.pem &&
+      mv global-cli-nomad-key.pem client-key.pem &&
+      python3 -I -c 'import json, sys; print(json.dumps({"tls": {"http": True, "rpc": True, "ca_file": sys.argv[1], "verify_https_client": True}}))' \
+        "${PWD}/ca.pem" >nomad.json.new &&
+      mv nomad.json.new nomad.json
+  ); then
+    echo "nomad: could not make the certificate that provisioning Nomad's ACLs needs in ${dir}" >&2
+    return 1
+  fi
 }
 
 default_bringup_nomad_token_file() {

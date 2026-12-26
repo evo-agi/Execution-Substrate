@@ -36,6 +36,7 @@ func (step bringUpFullProfileStep) name() string {
 // starts, and ARS's readiness and Vault blob checks; the Nomad bullet holds
 // the access control and the readiness wait.
 var bringUpFullProfileSteps = []bringUpFullProfileStep{
+	{"make_bringup_dir", nil, "- makes `BRINGUP_DIR`"},
 	{"check_docker_ready", nil, "- verifies Docker readiness"},
 	{"ensure_control_plane_image", nil, "- regenerates `.out/Dockerfile`"},
 	{"probe_control_plane_host_loopback", nil, "- proves that Docker host networking"},
@@ -49,8 +50,8 @@ var bringUpFullProfileSteps = []bringUpFullProfileStep{
 	{"wait_for_service_ready", []string{`"execution-governance"`}, "- starts EGS and AGS"},
 	{"start_managed_service", []string{`"ags"`, `"${SCRIPT_DIR}/04_start_ags.sh"`}, "- starts EGS and AGS"},
 	{"wait_for_service_ready", []string{`"artifact-governance"`}, "- starts EGS and AGS"},
-	{"start_managed_service", []string{`"nomad"`, `"${SCRIPT_DIR}/06_start_nomad.sh"`}, "- starts Nomad from `NOMAD_CONFIG`"},
 	{"provision_bringup_nomad_acl", nil, "- starts Nomad from `NOMAD_CONFIG`"},
+	{"start_managed_service", []string{`"nomad"`, `"${SCRIPT_DIR}/06_start_nomad.sh"`}, "- starts Nomad from `NOMAD_CONFIG`"},
 	{"wait_for_nomad_ready", nil, "- starts Nomad from `NOMAD_CONFIG`"},
 	{"start_managed_service", []string{`"es"`, `"${SCRIPT_DIR}/05_start_es.sh"`}, "- starts ES and waits"},
 	{"wait_for_service_ready", []string{`"execution"`}, "- starts ES and waits"},
@@ -298,6 +299,25 @@ func TestBringUpRunbookListsTheFullProfileInTheScriptsOrder(t *testing.T) {
 	for _, problem := range bringUpOrderProblems(mustRead(t, bringUpScriptPath), mustRead(t, bringUpRunbookPath)) {
 		t.Error(problem)
 	}
+}
+
+// TestBringUpDocsSayWhenItsNomadAnswers: es/app's tests hold what the
+// sentences say (bringup_nomad_provisioning_test.go).
+func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
+	assertContainsAll(t, "bring-up's own Nomad", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
+		"full-profile `scripts/01_bringup.sh up` starts its Nomad twice.",
+		"one more config file, which comes last, switches TLS on for HTTP and RPC, sets `verify_https_client = true` and names a CA that bring-up makes for that start alone.",
+		"So Nomad answers only a client with a certificate from that CA, and bring-up has the only one, in `nomad-provisioning` under `BRINGUP_DIR` (owner only).",
+		"`NOMAD_CONFIG` must not name `rpc_upgrade_mode`, which no later file can switch off, and must not write a character by its number, such as `\\x5f` for `_`.",
+		"When another Nomad already runs at `NOMAD_ADDR`, bring-up stops and leaves that one as it is.",
+		"When the tokens are in place, bring-up stops the Nomad it started, removes the folder and starts Nomad from `NOMAD_CONFIG` as it is.",
+		"When provisioning fails, it stops Nomad and does not start it again.",
+		"`scripts/06_start_nomad.sh` run by hand does neither: it starts Nomad from `NOMAD_CONFIG` as it is and provisions nothing.",
+	)
+	assertContainsAll(t, "the full profile's Nomad", compactText(mustRead(t, bringUpRunbookPath)),
+		"In the first start Nomad answers only bring-up, which provisions its access control and so writes the token file ES reads (`nomad.token_file`); then bring-up stops it and starts it for its clients.",
+		"- makes `BRINGUP_DIR`, where it keeps its own state, for you only: mode 0700 and no access control list, also when the folder exists. It refuses a folder of another user, also when you are root. A folder that you name there must hold nothing else and be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), \"Paths a service trusts\"); the refusal begins with `Bring-up start refused:`. The default is `.tmp/bringup` in this repository",
+	)
 }
 
 // TestBringUpOrderCheckRefusesEachDrift moves one step at a time, in the

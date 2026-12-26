@@ -131,6 +131,21 @@ can write.
   looked at, because ES then uses the copy in its image. And a path must also
   hold no control character, no colon and no U+FFFD, which `docker run -v` and
   the service could read as different paths.
+- `scripts/01_bringup.sh up` holds a `BRINGUP_DIR` that its caller names to the
+  same rule, for root and that caller, before it writes there: it keeps its
+  Nomad's config and tokens, the services' process IDs and their logs in that
+  folder. The default one, `.tmp/bringup`, lies in the repository beside the
+  scripts that use it, so `up` only takes the write permission for `.tmp` from
+  its group and others. Then `up` makes the folder, and each folder that it
+  makes in it, for its owner only: mode 0700 and no access control list. It
+  does so at every start and removes a list that it finds, one for new files
+  included, so name a folder that holds nothing else, and run `check`, `down`
+  and `scripts/70_diagnostics.sh` as the same user. A link or a folder of
+  another user in place of `BRINGUP_DIR` or of `pids`, `logs` or `nomad-acl` in
+  it is refused, also when root runs `up`. The files that `up` writes there are
+  new ones each time, except for the tokens in `nomad-acl`. It leaves other
+  files as they are, so when another user could write the folder until now,
+  start with a new one.
 - Where a service runs as root, as ES does in supported-local, and the
   launcher does not, the launcher runs that check as root through `sudo -n`
   when sudo asks for no password, because the retained-result key may lie in
@@ -1226,6 +1241,21 @@ bypass ES admission. ES therefore submits only to a Nomad that enforces them.
   `provision` also waits up to 30 s for Nomad to name a leader before it
   bootstraps. ES's own requests and the observer token's readiness requests
   rely on TLS (and, for ES, the pin) alone.
+- **Bring-up's own Nomad**: full-profile `scripts/01_bringup.sh up` starts
+  its Nomad twice. The first start is only for provisioning: one more config
+  file, which comes last, switches TLS on for HTTP and RPC, sets
+  `verify_https_client = true` and names a CA that bring-up makes for that
+  start alone. So Nomad answers only a client with a certificate from that
+  CA, and bring-up has the only one, in `nomad-provisioning` under
+  `BRINGUP_DIR` (owner only). `NOMAD_CONFIG` must not name
+  `rpc_upgrade_mode`, which no later file can switch off, and must not write a
+  character by its number, such as `\x5f` for `_`. When another Nomad
+  already runs at `NOMAD_ADDR`, bring-up stops and leaves that one as it is.
+  When the tokens are in place, bring-up stops the Nomad it started, removes
+  the folder and starts Nomad from `NOMAD_CONFIG` as it is. When
+  provisioning fails, it stops Nomad and does not start it again.
+  `scripts/06_start_nomad.sh` run by hand does neither: it starts Nomad from
+  `NOMAD_CONFIG` as it is and provisions nothing.
 - **ES token** (`nomad.token_file`): a client token with only policy
   `es-submit-v1` (`submit-job`, `read-job`, `read-logs` in namespace
   `es-submit-v1`). It cannot read nodes or the agent, write policies or
