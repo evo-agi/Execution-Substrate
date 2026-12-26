@@ -349,7 +349,7 @@ def shown(path):
 
 def roots_alone(path, st):
     """Whether only root can change a file or folder, of which this is the
-    lstat."""
+    lstat or, for a folder, the stat of its entry "."."""
     return st.st_uid == os.geteuid() and not st.st_mode & 0o022 and not acls(host(path))
 
 
@@ -404,21 +404,23 @@ def entry_problem(path, *kinds, mounts=()):
     """What is wrong with a path that the setup makes as one of these kinds,
     file or folder, for root alone, or None. Nothing there is right too: a
     service that misses it does not run, and a rollback makes it again. A
-    folder is judged from inside, by its entry ".", as its user finds it."""
+    folder is judged by its name first, so that nobody else can put something
+    else there, and then from inside, by its entry ".", as its user finds it."""
     name = shown(path)
     try:
-        st = os.lstat(host(path))
+        st = inside = os.lstat(host(path))
         if stat.S_ISDIR(st.st_mode):
             try:
-                st = os.stat(os.path.join(host(path), "."))
+                inside = os.stat(os.path.join(host(path), "."))
             except FileNotFoundError:  # The folder is there, so this is not "nothing there".
                 return f"{name} cannot be entered; repair or end what mounts a file system there"
         kind = "folder" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "special file"
         if kind not in kinds:
             return f"{name} is a {kind}; put the {' or '.join(kinds)} itself there"
-        if not roots_alone(path, st):
-            return f"someone other than root can change {name} (uid {st.st_uid}, gid {st.st_gid}, mode {stat.S_IMODE(st.st_mode):04o}" \
-                f"{', with an ACL' if acls(host(path)) else ''}); make it root's alone, or set the host up again if you do not trust that someone"
+        for look in (st, inside):
+            if not roots_alone(path, look):
+                return f"someone other than root can change {name} (uid {look.st_uid}, gid {look.st_gid}, mode {stat.S_IMODE(look.st_mode):04o}" \
+                    f"{', with an ACL' if acls(host(path)) else ''}); make it root's alone, or set the host up again if you do not trust that someone"
         if locked(path):
             return f"{name} is immutable or append-only; end that with chattr -i -a"
         if path in mounts:

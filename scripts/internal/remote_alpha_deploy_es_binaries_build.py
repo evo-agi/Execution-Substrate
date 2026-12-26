@@ -553,8 +553,9 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     led. Every folder and link reached is judged, so a link in the middle of
     a path, and the folder that holds it, are judged too, however many links
     the path passes through (RT95-1 of the red-team of PR 95). A folder is
-    judged from inside, by its entry ".", as the build finds it. On macOS a
-    folder or file on a volume that ignores ownership is refused
+    judged by its name first, so that no other account can put something else
+    there, and then from inside, by its entry ".", as the build finds it. On
+    macOS a folder or file on a volume that ignores ownership is refused
     (build_volume_problem, RT95-4)."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return [f"{path!r} is not an absolute path"]
@@ -563,9 +564,10 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     volumes = set()
 
     def judge(shown, st, sticky):
-        if (shown, sticky) in judged:
+        look = (shown, sticky, st.st_dev, st.st_ino)
+        if look in judged:
             return
-        judged.add((shown, sticky))
+        judged.add(look)
         # Once for each volume reached, by its first folder or file: a
         # link lies on the volume of the folder that holds it.
         if BUILD_VOLUME_FLAGS and not stat.S_ISLNK(st.st_mode) and st.st_dev not in volumes:
@@ -614,6 +616,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     real = "/"
                 names = [part for part in target.split("/") if part] + names
             elif stat.S_ISDIR(st.st_mode):
+                judge(shown, st, True)
                 judge(shown, os.stat(os.path.join(shown, ".")), True)
                 real = shown
             elif names:
@@ -627,9 +630,9 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
             if mode & 0o022 and mode & stat.S_ISVTX:
                 problems.append(f"{path} does not exist, and another account could make it first in {real}")
             return found()
-        st = os.lstat(real)
+        st = inside = os.lstat(real)
         if stat.S_ISDIR(st.st_mode):
-            st = os.stat(os.path.join(real, "."))
+            inside = os.stat(os.path.join(real, "."))
     except OSError as exc:
         return found() + [f"{exc.filename or path}: {exc.strerror}"]
     # Where the path leads, judged as the path itself.
@@ -641,6 +644,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         return found() + [f"{real} is not a folder"]
     else:
         judge(real, st, sticky_ok)
+        judge(real, inside, sticky_ok)
     if walk:
         def walk_error(exc):
             problems.append(f"{exc.filename}: {exc.strerror}")
@@ -649,9 +653,9 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
             for name in dirs + files:
                 entry = os.path.join(top, name)
                 try:
-                    st = os.lstat(entry)
+                    st = inside = os.lstat(entry)
                     if stat.S_ISDIR(st.st_mode):
-                        st = os.stat(os.path.join(entry, "."))
+                        inside = os.stat(os.path.join(entry, "."))
                 except OSError as exc:
                     problems.append(f"{entry}: {exc.strerror}")
                     continue
@@ -661,6 +665,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     problems.append(f"{entry} is neither a folder nor a regular file")
                 else:
                     judge(entry, st, False)
+                    judge(entry, inside, False)
     return found()
 
 
