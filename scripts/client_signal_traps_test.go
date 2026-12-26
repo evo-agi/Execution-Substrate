@@ -35,7 +35,7 @@ state() {
   trap 'debug_hook "${BASH_COMMAND}"' DEBUG
 }
 debug_hook() {
-  if [[ "${BASH_COMMAND}" == "/bin/sh -c "* ]]; then
+  if [[ "${BASH_COMMAND}" == "sh -c "* || "${BASH_COMMAND}" == "/bin/sh -c "* ]]; then
     trap - DEBUG
     echo "[during curl]" >&5
     trap -p >&5
@@ -93,7 +93,11 @@ state "without a temporary folder"`
 		exit = "trap -- ':' EXIT\n"
 		idle = exit + trap("HUP") + trap("INT") + trap("TERM")
 	}
-	during := "[before curl]\n" + idle + "[during curl]\n" + exit + trap("INT")
+	status := "trap -- 'client_request_hup=\"true\"' SIGHUP\n" + trap("INT")
+	if version == "3" {
+		status = exit + status + trap("TERM")
+	}
+	during := "[before curl]\n" + status + "[during curl]\n" + exit + trap("INT")
 	want := "[sourced]\n" + idle +
 		during + "[after curl]\n" + idle +
 		during + "exit 52\n[after a failed curl]\n" + idle +

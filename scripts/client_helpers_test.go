@@ -138,6 +138,9 @@ func (ws clientStubWorkspace) wantRequestTimeLimits(t *testing.T, run clientScri
 		t.Fatalf("made no requests:\n%s", run.output)
 	}
 	for _, call := range run.calls {
+		if call.FirstArg != "-q" {
+			t.Errorf("%s %s passed first curl argument %q, want -q", call.Method, call.Path, call.FirstArg)
+		}
 		if call.ConnectTimeout != "10" || call.MaxTime != "300" {
 			t.Errorf("%s %s passed --connect-timeout %q and --max-time %q, want 10 and 300", call.Method, call.Path, call.ConnectTimeout, call.MaxTime)
 		}
@@ -808,5 +811,365 @@ func TestClientScriptsHereDocsInCommandSubstitutionsHavePairedQuotes(t *testing.
 				t.Fatalf("problems = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// clientCurlCommand is one curl command start found in shell source.
+type clientCurlCommand struct {
+	line     int
+	after    string
+	lineText string
+}
+
+var (
+	curlCommandWord    = regexp.MustCompile(`\bcurl\b`)
+	curlAssignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=.*$`)
+	curlShellC         = regexp.MustCompile(`(?:^|\n|[\s;&|(])(?:/[^\s;&|(]+/)?(?:ba|da)?sh[ \t]+-c[ \t]+$`)
+	curlPrefixWords    = map[string]bool{
+		"if": true, "elif": true, "then": true, "else": true, "do": true,
+		"while": true, "until": true, "!": true, "exec": true, "sudo": true,
+		"time": true, "command": true, "builtin": true, "nohup": true,
+		"env": true, "{": true, "}": true,
+	}
+)
+
+type curlMasker struct {
+	text string
+	out  []byte
+}
+
+type curlHereDoc struct {
+	delimiter string
+	stripTabs bool
+}
+
+func (m *curlMasker) maskCode(i int, stopParen bool, depth int) int {
+	var pending []curlHereDoc
+	for i < len(m.text) {
+		c := m.text[i]
+		if c == '\r' {
+			m.out[i] = ' '
+			i++
+			continue
+		}
+		if c == '\n' {
+			m.out[i] = '\n'
+			i++
+			for _, doc := range pending {
+				i = m.skipHereDoc(i, doc)
+			}
+			pending = nil
+			continue
+		}
+		if c == '#' && (i == 0 || m.text[i-1] == '\n' || m.text[i-1] == '\r' ||
+			shellWordStartsComment(m.text[:i], i)) {
+			for i < len(m.text) && m.text[i] != '\n' {
+				m.out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if c == '\'' {
+			j := strings.IndexByte(m.text[i+1:], '\'')
+			if j < 0 {
+				j = len(m.text)
+			} else {
+				j = i + 1 + j
+			}
+			if curlShellC.MatchString(m.text[:i]) {
+				m.out[i] = ';'
+				bodyStart, bodyEnd := i+1, j
+				subText := m.text[bodyStart:bodyEnd]
+				sub := &curlMasker{text: subText, out: make([]byte, len(subText))}
+				for k := range sub.out {
+					sub.out[k] = ' '
+				}
+				sub.maskCode(0, false, 0)
+				copy(m.out[bodyStart:bodyEnd], sub.out)
+				if j < len(m.text) {
+					m.out[j] = ';'
+				}
+				i = j + 1
+				continue
+			}
+			for k := i; k <= j && k < len(m.text); k++ {
+				if m.text[k] == '\n' {
+					m.out[k] = '\n'
+				} else {
+					m.out[k] = ' '
+				}
+			}
+			i = j + 1
+			continue
+		}
+		if c == '"' {
+			i = m.maskDoubleQuote(i)
+			continue
+		}
+		if c == '`' {
+			j := strings.IndexByte(m.text[i+1:], '`')
+			end := len(m.text)
+			if j >= 0 {
+				end = i + 1 + j
+			}
+			for k := i; k <= end && k < len(m.text); k++ {
+				if m.text[k] == '\n' {
+					m.out[k] = '\n'
+				} else {
+					m.out[k] = ' '
+				}
+			}
+			i = end + 1
+			continue
+		}
+		if c == '<' && i+1 < len(m.text) && m.text[i+1] == '<' &&
+			(i+2 >= len(m.text) || m.text[i+2] != '<') {
+			if match := hereDocOpener.FindStringSubmatch(m.text[i:]); match != nil {
+				delimiter := match[2] + match[3] + match[4] + match[5]
+				if delimiter != "" {
+					pending = append(pending, curlHereDoc{delimiter: delimiter, stripTabs: match[1] == "-"})
+					for k := 0; k < len(match[0]); k++ {
+						m.out[i+k] = ' '
+					}
+					i += len(match[0])
+					continue
+				}
+			}
+		}
+		if stopParen {
+			if c == '(' {
+				depth++
+				m.out[i] = '('
+				i++
+				continue
+			}
+			if c == ')' {
+				if depth == 0 {
+					m.out[i] = ' '
+					return i + 1
+				}
+				depth--
+				m.out[i] = ')'
+				i++
+				continue
+			}
+		}
+		if c == '\\' {
+			m.out[i] = ' '
+			if i+1 < len(m.text) {
+				if m.text[i+1] == '\n' {
+					m.out[i+1] = '\n'
+				} else {
+					m.out[i+1] = ' '
+				}
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		m.out[i] = c
+		i++
+	}
+	return i
+}
+
+func (m *curlMasker) maskDoubleQuote(i int) int {
+	m.out[i] = ' '
+	i++
+	for i < len(m.text) {
+		c := m.text[i]
+		if c == '"' {
+			m.out[i] = ' '
+			return i + 1
+		}
+		if c == '\\' {
+			m.out[i] = ' '
+			if i+1 < len(m.text) {
+				if m.text[i+1] == '\n' {
+					m.out[i+1] = '\n'
+				} else {
+					m.out[i+1] = ' '
+				}
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if c == '$' && i+1 < len(m.text) && m.text[i+1] == '(' {
+			m.out[i] = ' '
+			m.out[i+1] = '('
+			i = m.maskCode(i+2, true, 0)
+			continue
+		}
+		if c == '\n' {
+			m.out[i] = '\n'
+		} else {
+			m.out[i] = ' '
+		}
+		i++
+	}
+	return i
+}
+
+func (m *curlMasker) skipHereDoc(i int, doc curlHereDoc) int {
+	for i < len(m.text) {
+		end := strings.IndexByte(m.text[i:], '\n')
+		lineEnd := len(m.text)
+		next := len(m.text)
+		if end >= 0 {
+			lineEnd = i + end
+			next = lineEnd + 1
+		}
+		for k := i; k < lineEnd; k++ {
+			m.out[k] = ' '
+		}
+		line := strings.TrimSuffix(m.text[i:lineEnd], "\r")
+		if doc.stripTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if next < len(m.text) {
+			m.out[lineEnd] = '\n'
+		}
+		if line == doc.delimiter {
+			return next
+		}
+		i = next
+	}
+	return i
+}
+
+func curlCommandAtStart(masked string, index int) bool {
+	start := index
+	for start > 0 {
+		c := masked[start-1]
+		if c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' ||
+			c == '{' || c == '}' || c == '<' || c == '>' {
+			break
+		}
+		start--
+	}
+	segment := strings.TrimSpace(masked[start:index])
+	if segment == "" {
+		return true
+	}
+	for _, word := range strings.Fields(segment) {
+		if curlPrefixWords[word] || curlAssignmentWord.MatchString(word) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// clientCurlCommands returns each curl command start in shell source. It
+// finds curl after operators, prefixes, parentheses and command
+// substitutions, and leaves alone comments, messages, quoted strings and
+// here-documents.
+func clientCurlCommands(source string) []clientCurlCommand {
+	masker := &curlMasker{text: source, out: make([]byte, len(source))}
+	for i := range masker.out {
+		if source[i] == '\n' {
+			masker.out[i] = '\n'
+		} else {
+			masker.out[i] = ' '
+		}
+	}
+	masker.maskCode(0, false, 0)
+	masked := string(masker.out)
+	lines := strings.Split(source, "\n")
+	var commands []clientCurlCommand
+	for _, loc := range curlCommandWord.FindAllStringIndex(masked, -1) {
+		if !curlCommandAtStart(masked, loc[0]) {
+			continue
+		}
+		line := 1 + strings.Count(masked[:loc[0]], "\n")
+		after := source[loc[1]:]
+		if cut := strings.IndexByte(after, '\n'); cut >= 0 {
+			after = after[:cut]
+		}
+		lineText := ""
+		if line <= len(lines) {
+			lineText = lines[line-1]
+		}
+		commands = append(commands, clientCurlCommand{
+			line:     line,
+			after:    strings.TrimSpace(after),
+			lineText: lineText,
+		})
+	}
+	return commands
+}
+
+func TestClientCurlCommandSearchFindsAndLeavesAlone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		text string
+		want int
+	}{
+		{"line start", `curl --silent URL`, 1},
+		{"assignment command substitution", `answer="$(curl --silent URL)"`, 1},
+		{"pipe", `printf '{}' | curl --silent URL`, 1},
+		{"and", `true && curl --silent URL`, 1},
+		{"or", `true || curl --silent URL`, 1},
+		{"semicolon", `true; curl --silent URL`, 1},
+		{"subshell", `(curl --silent URL)`, 1},
+		{"substitution", `$(curl --silent URL)`, 1},
+		{"if and exec", "if ! exec curl --silent URL", 1},
+		{"sh c string", `sh -c 'curl --silent URL'`, 1},
+		{"quiet still command", `curl -q --silent URL`, 1},
+		{"comment", `# curl --silent URL`, 0},
+		{"comment after text", "true\n# curl --silent URL\n", 0},
+		{"double quoted message", `echo "curl --silent URL"`, 0},
+		{"message with apostrophe", `echo "the service's curl failed"`, 0},
+		{"assigned message", `detail="curl failed"`, 0},
+		{"single quoted print", `printf '+ curl --silent URL\n'`, 0},
+		{"argument", `require_command curl`, 0},
+		{"echo word", `echo curl --silent URL`, 0},
+		{"here document", "cat <<'EOF'\ncurl --silent URL\nEOF\n", 0},
+		{"unquoted here document", "cat <<EOF\ncurl --silent URL\nEOF\n", 0},
+		{"here document inside substitution", "x=$(cat <<'EOF'\ncurl --silent URL\nEOF\n)\n", 0},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if got := len(clientCurlCommands(tc.text)); got != tc.want {
+				t.Errorf("found %d curl commands in %q, want %d", got, tc.text, tc.want)
+			}
+		})
+	}
+}
+
+// The client scripts start every curl with -q as its first argument.
+func TestClientScriptsStartEveryCurlWithQ(t *testing.T) {
+	t.Parallel()
+	sites := map[string]int{}
+	for _, rel := range clientScriptsForMacOSBash(t) {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range clientCurlCommands(string(body)) {
+			sites[rel]++
+			if command.after == "" || !strings.HasPrefix(command.after, "-q") ||
+				(len(command.after) > 2 && command.after[2] != ' ' &&
+					command.after[2] != '\t' && command.after[2] != '\'' &&
+					command.after[2] != '"') {
+				t.Errorf("%s:%d starts curl without -q first: %s",
+					rel, command.line, command.lineText)
+			}
+		}
+	}
+	for _, rel := range []string{
+		"scripts/internal/client_failures.sh",
+		"scripts/internal/bringup.sh",
+		"scripts/internal/nomad_acl.sh",
+		"scripts/72_supported_local_setup.sh",
+		"scripts/73_supported_local_proof.sh",
+	} {
+		if sites[rel] == 0 {
+			t.Errorf("%s has no curl command found by the scan", rel)
+		}
 	}
 }

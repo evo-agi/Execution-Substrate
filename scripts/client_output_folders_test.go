@@ -363,8 +363,12 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					if tc.base == "link" {
 						base = mine
 					}
+					nextStep := clientOutputFolderOldNextStep
+					if setting != "TMPDIR" {
+						nextStep = "Run chmod go-w on the folder named last if it is yours, or name another output folder with " + tool.base + ", then retry."
+					}
 					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base +
-						" is refused: " + shared + " " + tc.problem + "\nnext: " + clientOutputFolderOldNextStep + "\n"
+						" is refused: " + shared + " " + tc.problem + "\nnext: " + nextStep + "\n"
 					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
 						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
 					}
@@ -819,7 +823,11 @@ exec mktemp "$@"
 				t.Fatal(err)
 			}
 			run := ws.run(t, "bash", tool.script, tool.args(t), map[string]string{"TMPDIR": ""})
-			want := temporaryFileFailureReport(tool.phase, "/tmp")
+			advicePhase := tool.phase
+			if tool.phase == "internal" {
+				advicePhase = "setup"
+			}
+			want := temporaryFileFailureReportForAdvice(tool.phase, advicePhase, "/tmp")
 			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
 				t.Fatalf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
 					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
@@ -841,5 +849,240 @@ func TestClientOutputFolderDocs(t *testing.T) {
 		help := compactText(ws.run(t, "bash", tool.script, []string{"--help"}, nil).output)
 		assertContainsAll(t, tool.script+" --help", help, append(tool.help,
 			tool.prefix+"* in $TMPDIR, or in /tmp. A base directory that another account can change, also as a member of its group, is refused")...)
+	}
+}
+
+// An output folder that cannot be made names the setting that named it, so
+// the caller changes that setting instead of TMPDIR; a folder from TMPDIR
+// keeps the TMPDIR advice.
+func TestClientHelpersNameTheSettingOfAnOutputFolderThatCannotBeMade(t *testing.T) {
+	blockedName := "not-a-dir"
+	makeBase := func(t *testing.T, ws clientStubWorkspace) string {
+		t.Helper()
+		blocked := filepath.Join(ws.dir, blockedName)
+		if err := os.WriteFile(blocked, []byte("file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(blocked, "below")
+	}
+	adviceEnd := clientFailureAdviceEnd("input")
+	for _, tc := range []struct {
+		name    string
+		script  string
+		args    func(t *testing.T, ws clientStubWorkspace) []string
+		env     func(t *testing.T, ws clientStubWorkspace, base string) map[string]string
+		heading string
+		next    func(base string) string
+	}{
+		{
+			name:   "60 WORKDIR_BASE",
+			script: "scripts/60_execute_loop.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"WORKDIR_BASE": base, "AGS_URL": ""}
+			},
+			heading: "internal: failed",
+			next: func(base string) string {
+				return "No request was sent. Name another output folder with WORKDIR_BASE before retrying setup." + adviceEnd
+			},
+		},
+		{
+			name:   "70 DIAGNOSTICS_OUTPUT_DIR",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--category", "input"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"DIAGNOSTICS_OUTPUT_DIR": base}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "No request was sent. Name another output folder with DIAGNOSTICS_OUTPUT_DIR before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 --output-dir",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--category", "input", "--output-dir", "__BASE__"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"DIAGNOSTICS_OUTPUT_DIR": filepath.Join(ws.dir, "other")}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "No request was sent. Name another output folder with --output-dir before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 --output-dir for a run",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef", "--output-dir", "__BASE__"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "Name another output folder with --output-dir before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 empty --output-dir",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--category", "input", "--output-dir", ""}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{
+					"TMPDIR":                 base,
+					"DIAGNOSTICS_OUTPUT_DIR": filepath.Join(ws.dir, "other"),
+				}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "No request was sent. Free space in the temporary folder named in the message, " +
+					"or set TMPDIR to a writable folder with free space before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 run from missing TMPDIR",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"TMPDIR": base}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "Free space in the temporary folder named in the message, " +
+					"or set TMPDIR to a writable folder with free space before retrying diagnostics." + adviceEnd
+			},
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			base := makeBase(t, ws)
+			args := tc.args(t, ws)
+			for index, arg := range args {
+				if arg == "__BASE__" {
+					args[index] = base
+				}
+			}
+			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", append([]string{repoPath(tc.script)}, args...)...)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(tc.env(t, ws, base))
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if err == nil || !errors.As(err, &exitErr) {
+				t.Fatalf("run %s: %v\n%s", tc.script, err, output)
+			}
+			run := clientScriptRun{output: string(output), exitCode: exitErr.ExitCode(), calls: readStubCurlCalls(t, ws.log)}
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			want := tc.heading + "\nfailure category: " + temporaryFileCategory + "\n" +
+				"message: cannot create a temporary file in " + base + "\n" +
+				"next: " + tc.next(base) + "\n"
+			if run.output != want {
+				t.Fatalf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+			}
+		})
+	}
+}
+
+// The failure after the output folder's own mktemp -d keeps its setting and
+// run-known advice, not only the mkdir failure before the check.
+func TestClientOutputFolderMktempFailureKeepsSettingAndRunKnown(t *testing.T) {
+	adviceEnd := clientFailureAdviceEnd("input")
+	for _, tc := range []struct {
+		name    string
+		script  string
+		args    func(t *testing.T, ws clientStubWorkspace, base string) []string
+		env     func(t *testing.T, ws clientStubWorkspace, base string) map[string]string
+		heading string
+		next    string
+	}{
+		{
+			name:   "60 WORKDIR_BASE",
+			script: "scripts/60_execute_loop.sh",
+			args: func(t *testing.T, ws clientStubWorkspace, base string) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"WORKDIR_BASE": base, "AGS_URL": ""}
+			},
+			heading: "internal: failed",
+			next:    "No request was sent. Name another output folder with WORKDIR_BASE before retrying setup." + adviceEnd,
+		},
+		{
+			name:   "70 run with --output-dir",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace, base string) []string {
+				return []string{"--run-id", "run-0123456789abcdef", "--output-dir", base}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{}
+			},
+			heading: "diagnostics: failed",
+			next:    "Name another output folder with --output-dir before retrying diagnostics." + adviceEnd,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			base := filepath.Join(ws.dir, "named-base")
+			if err := os.Mkdir(base, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			realMktemp, err := exec.LookPath("mktemp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			standIn := "#!/bin/sh\n" +
+				"if [ \"${1:-}\" = \"-d\" ]; then\n" +
+				"  printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"  exit 1\n" +
+				"fi\n" +
+				"exec \"" + realMktemp + "\" \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(standIn), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", append([]string{repoPath(tc.script)}, tc.args(t, ws, base)...)...)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(tc.env(t, ws, base))
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if err == nil || !errors.As(err, &exitErr) {
+				t.Fatalf("run %s: %v\n%s", tc.script, err, output)
+			}
+			run := clientScriptRun{output: string(output), exitCode: exitErr.ExitCode(), calls: readStubCurlCalls(t, ws.log)}
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			want := tc.heading + "\nfailure category: " + temporaryFileCategory + "\n" +
+				"message: cannot create a temporary file in " + base + "\n" +
+				"next: " + tc.next + "\n"
+			if run.output != want {
+				t.Fatalf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+			}
+		})
 	}
 }

@@ -27,7 +27,7 @@ import (
 // --fail-with-body, and appends each request, with its JSON body and the
 // client certificate and key it names, to the file STUB_CURL_LOG names.
 const stubCurlProgram = `#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, shutil, sys, time
 
 args = sys.argv[1:]
 output = None
@@ -72,7 +72,10 @@ while index < len(args):
 
 path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
+    entry = {"method": method, "path": path, "body": body, "cert": cert, "key": key,
+             "connect_timeout": connect_timeout, "max_time": max_time,
+             "first_arg": args[0] if args else ""}
+    log.write(json.dumps(entry) + "\n")
 
 def wait_for_release(marker_env, release_env):
     marker = os.environ.get(marker_env)
@@ -129,6 +132,9 @@ if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
     sys.stderr.write("stand-in curl timed out holding the status request\n")
     raise SystemExit(1)
 
+if path.endswith("/status") and os.environ.get("STUB_STATUS_REMOVE_TMPDIR"):
+    shutil.rmtree(os.environ["STUB_STATUS_REMOVE_TMPDIR"], ignore_errors=True)
+
 if path.endswith("/status") and os.environ.get("STUB_STATUS_CURL_EXIT"):
     if output is not None:
         with open(output, "wb"):
@@ -145,6 +151,14 @@ if path.endswith("/logs") and os.environ.get("STUB_LOGS_CURL_EXIT"):
     if detail:
         sys.stderr.write(detail)
     raise SystemExit(int(os.environ["STUB_LOGS_CURL_EXIT"]))
+if path.endswith(":cancel") and method == "POST" and os.environ.get("STUB_CANCEL_CURL_EXIT"):
+    if output is not None:
+        with open(output, "wb"):
+            pass
+    detail = os.environ.get("STUB_CANCEL_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_CANCEL_CURL_EXIT"]))
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     failure_body = os.environ.get("STUB_SUBMIT_FAILURE_BODY", "")
@@ -267,6 +281,7 @@ type stubCurlCall struct {
 	Key            string         `json:"key"`
 	ConnectTimeout string         `json:"connect_timeout"`
 	MaxTime        string         `json:"max_time"`
+	FirstArg       string         `json:"first_arg"`
 }
 
 type clientScriptRun struct {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -974,4 +975,110 @@ func TestBringupHelperProgramsRefuseUnreadableInputs(t *testing.T) {
 			t.Fatalf("nomad_cpu_total_compute_override_value verbose stdout = %q, want %q", got, want)
 		}
 	})
+}
+
+func TestBringupDownWorksWithInvalidReadyTimeout(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bringupDir := filepath.Join(root, "bringup")
+	pidsDir := filepath.Join(bringupDir, "pids")
+	if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(root, "commands.log")
+	realTr, err := exec.LookPath("tr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realRm, err := exec.LookPath("rm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scripts := map[string]string{
+		"docker":  "#!/bin/sh\nprintf 'docker %s\\n' \"$*\" >> \"${STUB_DOWN_LOG}\"\nexit 0\n",
+		"pkill":   "#!/bin/sh\nprintf 'pkill %s\\n' \"$*\" >> \"${STUB_DOWN_LOG}\"\nexit 0\n",
+		"python3": "#!/bin/sh\nprintf 'python3 %s\\n' \"$*\" >> \"${STUB_DOWN_LOG}\"\nprintf 'test-container\\n'\n",
+		"sleep":   "#!/bin/sh\nprintf 'sleep %s\\n' \"$*\" >> \"${STUB_DOWN_LOG}\"\nexit 0\n",
+		"tr":      "#!/bin/sh\nprintf 'tr %s\\n' \"$*\" >> \"${STUB_DOWN_LOG}\"\nexec \"" + realTr + "\" \"$@\"\n",
+		"rm":      "#!/bin/sh\nprintf 'rm %s\\n' \"$*\" >> \"${STUB_DOWN_LOG}\"\nexec \"" + realRm + "\" \"$@\"\n",
+	}
+	for name, body := range scripts {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := exec.Command("sleep", "60")
+	child.Dir = executionSubstrateRepoRoot
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	childDone := make(chan error, 1)
+	go func() {
+		childDone <- child.Wait()
+	}()
+	childFinished := false
+	t.Cleanup(func() {
+		if childFinished {
+			return
+		}
+		if err := child.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("kill stand-in service: %v", err)
+		}
+		<-childDone
+	})
+	childPid := child.Process.Pid
+	pidFile := filepath.Join(pidsDir, "es.pid")
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(childPid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := runBringupScript(t, "bash scripts/01_bringup.sh down", nil,
+		"READY_TIMEOUT_SECONDS=0",
+		"BRINGUP_DIR="+bringupDir,
+		"STUB_DOWN_LOG="+logPath,
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	requireBringupExitCode(t, "01_bringup.sh down with READY_TIMEOUT_SECONDS=0", result.err, 0)
+	requireBringupNoTraceback(t, "01_bringup.sh down", result)
+	if strings.Contains(result.stderr, "READY_TIMEOUT_SECONDS must be") {
+		t.Fatalf("01_bringup.sh down refused the timeout: %s", result.stderr)
+	}
+	for _, want := range []string{
+		"==> stopping es (pid " + strconv.Itoa(childPid) + ")\n",
+		"bring-up processes stopped\n",
+	} {
+		if !strings.Contains(result.stdout, want) {
+			t.Errorf("down output lacks %q:\n%s", want, result.stdout)
+		}
+	}
+	logBody, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"python3 ",
+		"tr -d ",
+		"docker stop test-container",
+		"docker rm -f test-container",
+		"pkill -TERM -P " + strconv.Itoa(childPid),
+		"rm -f " + pidFile,
+	} {
+		if !strings.Contains(string(logBody), want) {
+			t.Errorf("down work log lacks %q:\n%s", want, logBody)
+		}
+	}
+	if _, err := os.Stat(pidFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("down did not remove the pid file: %v", err)
+	}
+	select {
+	case err := <-childDone:
+		childFinished = true
+		if err == nil {
+			t.Errorf("the service child ended without a signal: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("down did not stop the running service")
+	}
 }

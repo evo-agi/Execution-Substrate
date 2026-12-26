@@ -1735,7 +1735,7 @@ func TestClientFailuresRulesStopActiveRequestKillsChildThatIgnoresTerm(t *testin
 
 func TestClientFailuresRulesRunRequestTemporaryFailureAndStalePID(t *testing.T) {
 	t.Parallel()
-	t.Run("status mktemp failure names folder and removes own folder", func(t *testing.T) {
+	t.Run("status file failure names folder and removes own folder", func(t *testing.T) {
 		t.Parallel()
 		ws := newClientStubWorkspace(t)
 		realMktemp, err := exec.LookPath("mktemp")
@@ -1743,11 +1743,12 @@ func TestClientFailuresRulesRunRequestTemporaryFailureAndStalePID(t *testing.T) 
 			t.Fatal(err)
 		}
 		mktempStandIn := "#!/bin/sh\n" +
-			"case \"$*\" in\n" +
-			"  *client-run-request-status*)\n" +
-			"    exit 1\n" +
-			"    ;;\n" +
-			"esac\n" +
+			"if [ \"${1:-}\" = -d ]; then\n" +
+			"  out=\"$(\"" + realMktemp + "\" \"$@\")\" || exit $?\n" +
+			"  mkdir \"${out}/client-run-request-status\" || exit $?\n" +
+			"  printf '%s\\n' \"${out}\"\n" +
+			"  exit 0\n" +
+			"fi\n" +
 			"exec \"" + realMktemp + "\" \"$@\"\n"
 		if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(mktempStandIn), 0o700); err != nil {
 			t.Fatal(err)
@@ -1778,14 +1779,14 @@ func TestClientFailuresRulesRunRequestTemporaryFailureAndStalePID(t *testing.T) 
 			"client_run_request: cannot create a temporary file in " + ws.dir + "\n",
 		} {
 			if !strings.Contains(run.output, want) {
-				t.Errorf("status mktemp failure output lacks %q:\n%s", want, run.output)
+				t.Errorf("status file failure output lacks %q:\n%s", want, run.output)
 			}
 		}
 		if strings.Contains(run.output, "leftover=") {
-			t.Errorf("status mktemp failure left its temporary folder behind:\n%s", run.output)
+			t.Errorf("status file failure left its temporary folder behind:\n%s", run.output)
 		}
 		if len(run.calls) != 0 {
-			t.Errorf("request was sent after status mktemp failure: %v", stubCallPaths(run.calls))
+			t.Errorf("request was sent after status file failure: %v", stubCallPaths(run.calls))
 		}
 	})
 	t.Run("stale request pid file is removed before curl writes its own", func(t *testing.T) {
@@ -1891,4 +1892,27 @@ func TestClientFailuresRulesCreateTemporaryFileFillsNameAndExitsOnFailure(t *tes
 			t.Errorf("created path is not in this run's private folder:\n%s", run.output)
 		}
 	})
+}
+
+func TestClientFailuresRulesAdviceNeverNamesTheInternalPhase(t *testing.T) {
+	t.Parallel()
+	for _, category := range []string{
+		authCategory,
+		trustCategory,
+		"runtime-config reference or blob failure",
+		readinessCategory,
+		substrateCategory,
+		"execution failure after successful submit",
+		inputCategory,
+		policyRefusalCategory,
+		temporaryFileCategory,
+	} {
+		next, err := runClientFailuresFunction(t, "client_next_step_for_category", category, "internal")
+		if err != nil {
+			t.Fatalf("next step for %s: %v %s", category, err, next)
+		}
+		if strings.Contains(strings.ToLower(next), "internal") {
+			t.Errorf("advice for %s with phase internal names internal: %s", category, next)
+		}
+	}
 }

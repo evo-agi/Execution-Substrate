@@ -594,7 +594,7 @@ prepare_spire_distribution() {
     install_prebuilt_file "${PREBUILT_SPIRE_TARBALL}" "${tarball_path}" "SPIRE distribution"
   else
     echo "==> downloading official SPIRE distribution ${SPIRE_VERSION}"
-    curl -L --fail --silent --show-error -o "${tarball_path}" "${download_url}"
+    curl -q -L --fail --silent --show-error -o "${tarball_path}" "${download_url}"
   fi
   chmod 600 "${tarball_path}"
   if ! spire_release_verify "${tarball_path}" "${asset_name}"; then
@@ -1073,7 +1073,7 @@ proof_vault_api_read() {
   local vault_root_token=$3
   local api_path=$4
 
-  curl --fail-with-body --silent --show-error \
+  curl -q --fail-with-body --silent --show-error \
     --cacert "${proof_dir}/tls/vault-dev/vault-ca.pem" \
     -H "X-Vault-Token: ${vault_root_token}" \
     "${vault_local_address}/v1/${api_path#/}"

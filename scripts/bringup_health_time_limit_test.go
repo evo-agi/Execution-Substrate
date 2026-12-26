@@ -317,6 +317,8 @@ func TestBringupWaitForServiceReadyUsesRemainingTime(t *testing.T) {
 	root := t.TempDir()
 	logPath := filepath.Join(root, "remaining-time.log")
 	script := `source scripts/internal/bringup.sh
+unset SECONDS
+SECONDS=0
 sleep() { SECONDS=$((SECONDS + 1)); }
 check_service_ready_once() {
   printf '%s\n' "$4" >> "$BRINGUP_TEST_REMAINING_TIME_LOG"
@@ -428,4 +430,65 @@ printf '%s\n200' '` + blob + `'
 			t.Fatalf("%s stderr = %q, want %q:\nstdout=%s", label, got, want, result.stdout)
 		}
 	})
+}
+
+func TestBringupRefusesInvalidReadyTimeout(t *testing.T) {
+	invalid := []string{"0", "-1", "abc", "1.5", "08", " 5", "3601", "18446744073709551646"}
+	helpUsage := []struct {
+		script string
+		want   string
+	}{
+		{"bash scripts/01_bringup.sh --help", "READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency, a whole number"},
+		{"bash scripts/10_health_check.sh --help", "READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency, a whole number from 1 to 3600"},
+	}
+	for _, value := range invalid {
+		for _, row := range helpUsage {
+			result := runBringupScript(t, row.script, nil, "READY_TIMEOUT_SECONDS="+value)
+			label := row.script + " READY_TIMEOUT_SECONDS=" + value
+			requireBringupExitCode(t, label, result.err, 0)
+			requireBringupNoTraceback(t, label, result)
+			if strings.TrimSpace(result.stderr) != "" {
+				t.Errorf("%s wrote stderr: %q", label, result.stderr)
+			}
+			if !strings.Contains(result.stdout, row.want) {
+				t.Errorf("%s usage lacks %q:\n%s", label, row.want, result.stdout)
+			}
+		}
+	}
+	for _, value := range []string{"1", "3600"} {
+		for _, row := range helpUsage {
+			result := runBringupScript(t, row.script, nil, "READY_TIMEOUT_SECONDS="+value)
+			label := row.script + " READY_TIMEOUT_SECONDS=" + value
+			requireBringupExitCode(t, label, result.err, 0)
+			requireBringupNoTraceback(t, label, result)
+			if !strings.Contains(result.stdout, row.want) {
+				t.Errorf("%s usage lacks %q:\n%s", label, row.want, result.stdout)
+			}
+		}
+	}
+	for _, value := range invalid {
+		for _, tc := range []struct {
+			script string
+			extra  string
+		}{
+			{"bash scripts/01_bringup.sh check", "ARS_CONFIG is required"},
+			{"bash scripts/01_bringup.sh up", "ARS_CONFIG is required"},
+			{"bash scripts/10_health_check.sh", "ARS_URL is required"},
+		} {
+			result := runBringupScript(t, tc.script, nil, "READY_TIMEOUT_SECONDS="+value)
+			label := tc.script + " READY_TIMEOUT_SECONDS=" + value
+			requireBringupExitCode(t, label, result.err, 1)
+			requireBringupNoTraceback(t, label, result)
+			want := "READY_TIMEOUT_SECONDS must be a whole number from 1 to 3600: " + value
+			if got := strings.TrimSpace(result.stderr); got != want {
+				t.Fatalf("%s stderr = %q, want %q", label, got, want)
+			}
+			if result.stdout != "" {
+				t.Errorf("%s printed to stdout: %q", label, result.stdout)
+			}
+			if strings.Contains(result.stderr, tc.extra) {
+				t.Errorf("%s reached the environment check before refusing the timeout: %s", label, result.stderr)
+			}
+		}
+	}
 }

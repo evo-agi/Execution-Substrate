@@ -231,7 +231,13 @@ client_next_step_for_category() {
   # on, so its next step follows the run instead of asking for the request
   # again.
   local include_retry=${4:-true}
+  # A named output folder names the setting to change; when the folder came
+  # from TMPDIR this stays empty. "true" when the caller already has a run ID:
+  # then no advice says that no request was sent.
+  local folder_setting=${5:-}
+  local run_known=${6:-false}
   local retry_tail="."
+  local no_request_sent="No request was sent. "
   local auth_retry="."
   local policy_retry=""
   local policy_after_grant="ask the operator"
@@ -241,7 +247,12 @@ client_next_step_for_category() {
   local certificate_verify_note=""
   local reference
   local diagnostics
+  local advice_prefix=""
 
+  if [[ "${phase}" == "internal" ]]; then
+    # "internal" names no step a reader knows; the loop's first step is setup.
+    phase="setup"
+  fi
   if [[ "${include_retry}" == "true" ]]; then
     retry_tail=" before retrying ${phase}."
     auth_retry=", then retry ${phase}."
@@ -326,9 +337,20 @@ client_next_step_for_category() {
       printf '%s\n' "${policy_message}"
       ;;
     "$(client_subshell_prepare; client_category_temporary_file)")
-      printf '%s%s\n' \
-        "No request was sent. Free space in the temporary folder named in the message, " \
-        "or set TMPDIR to a writable folder with free space${retry_tail} ${diagnostics} ${reference}"
+      if [[ "${include_retry}" != "false" && "${run_known}" != "true" ]]; then
+        advice_prefix="${no_request_sent}"
+      fi
+      if [[ -n "${folder_setting}" ]]; then
+        printf '%s%s%s\n' \
+          "${advice_prefix}" \
+          "Name another output folder with ${folder_setting}${retry_tail} " \
+          "${diagnostics} ${reference}"
+      else
+        printf '%s%s%s\n' \
+          "${advice_prefix}" \
+          "Free space in the temporary folder named in the message, " \
+          "or set TMPDIR to a writable folder with free space${retry_tail} ${diagnostics} ${reference}"
+      fi
       ;;
     *)
       if [[ "${include_retry}" == "true" ]]; then
@@ -908,15 +930,15 @@ client_run_request_run() {
     fi
     client_request_created_folder="true"
   fi
-  local client_request_status_file="${CLIENT_TEMPORARY_FOLDER}/status-path"
-  local client_request_status_template="${CLIENT_TEMPORARY_FOLDER}/client-run-request-status.$$.XXXXXXXXXX"
-  # The status path comes back through a file, not "$(...)": bash 5.2 can end
-  # a script with a syntax error and exit code 2 when a signal trap runs while
-  # a command substitution is parsed. No command substitution runs while this
-  # trap is set.
+  local client_request_status_path="${CLIENT_TEMPORARY_FOLDER}/client-run-request-status"
+  # The status file has a fixed name inside this run's private folder; its
+  # name is not read back through "$(...)": bash 5.2 can end a script with a
+  # syntax error and exit code 2 when a signal trap runs while a command
+  # substitution is parsed. No command substitution runs while this trap is
+  # set.
   trap 'client_request_hup="true"' HUP
   trap 'trap - INT; kill -INT "$$"' INT
-  if ! { mktemp "${client_request_status_template}" > "${client_request_status_file}"; } 2>/dev/null; then
+  if ! { : > "${client_request_status_path}"; } 2>/dev/null; then
     client_default_signals INT HUP
     if [[ "${client_request_hup}" == "true" ]]; then
       kill -HUP "$$"
@@ -927,14 +949,13 @@ client_run_request_run() {
     printf 'client_run_request: cannot create a temporary file in %s\n' "${TMPDIR:-/tmp}" >&2
     return "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
   fi
-  IFS= read -r client_request_status_path < "${client_request_status_file}" || client_request_status_path=""
+  exec 3<>"${client_request_status_path}"
+  exec 4<"${client_request_status_path}"
+  rm -f "${client_request_status_path}" 2>/dev/null || true
   client_default_signals INT HUP
   if [[ "${client_request_hup}" == "true" ]]; then
     kill -HUP "$$"
   fi
-  exec 3<>"${client_request_status_path}"
-  exec 4<"${client_request_status_path}"
-  rm -f "${client_request_status_path}" "${client_request_status_file}"
   local client_request_pid_file="${CLIENT_TEMPORARY_FOLDER}/request.pid"
   trap 'trap - INT; kill -INT "$$"' INT
   # No trap for these two while curl runs: bash would wait for curl to end
@@ -943,7 +964,7 @@ client_run_request_run() {
   set +e
   rm -f "${client_request_pid_file}" 2>/dev/null || true
   CLIENT_REQUEST_PID_FILE="${client_request_pid_file}"
-  /bin/sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; shift; exec curl "$@"' \
+  sh -c 'if ! printf "%s\n" "$$" 2>/dev/null > "$1"; then exit 125; fi; if [ ! -f "$1" ]; then exit 125; fi; shift; exec curl -q "$@"' \
     client-run-request "${client_request_pid_file}" "${args[@]}" "${url}" >&3 2>"${stderr_path}"
   curl_exit=$?
   rm -f "${client_request_pid_file}" 2>/dev/null || true
@@ -983,10 +1004,19 @@ client_stop_active_request() {
     return 0
   fi
   CLIENT_REQUEST_PID_FILE=""
-  if [[ -r "${pid_file}" ]]; then
-    IFS= read -r pid < "${pid_file}" || pid=""
+  # A directory here means no shell has opened its PID file and none can any
+  # more: the shell's own write fails, as does its check after the write. Up
+  # to then the folder and everything in it stay for the exit handler.
+  if mkdir -- "${pid_file}" 2>/dev/null; then
+    return 0
   fi
-  rm -f "${pid_file}" 2>/dev/null || true
+  if [[ ! -e "${pid_file}" ]]; then
+    return 0
+  fi
+  # Open the file first, remove its name, and only then read the number: a
+  # shell that already opened it writes into the open file, and the reader
+  # sees the number once the shell has written it.
+  { rm -f "${pid_file}"; IFS= read -r pid; } < "${pid_file}" || pid=""
   if [[ -z "${pid}" ]]; then
     return 0
   fi
@@ -1275,6 +1305,7 @@ client_next_step_for_transport_failure() {
   local detail=$3
   local category=$4
   local include_retry=${5:-true}
+  local run_known=${6:-false}
   local advice
   local suffix
   local cause
@@ -1283,7 +1314,7 @@ client_next_step_for_transport_failure() {
 
   if client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
     cause="$(client_subshell_prepare; client_category_temporary_file)"
-    advice="$(client_subshell_prepare; client_next_step_for_category "${cause}" "${phase}")"
+    advice="$(client_subshell_prepare; client_next_step_for_category "${cause}" "${phase}" "" "${include_retry}" "" "${run_known}")"
     printf '%s%s\n' "${advice}" "${suffix}"
     return 0
   fi
@@ -1346,34 +1377,40 @@ client_temporary_file_failure_message() {
 client_report_temporary_file_failure() {
   local phase=$1
   local folder=${2:-${TMPDIR:-/tmp}}
+  local folder_setting=${3:-}
+  local run_known=${4:-false}
   local category
   local message
   local next_step
 
   category="$(client_subshell_prepare; client_category_temporary_file)"
   message="$(client_subshell_prepare; client_temporary_file_failure_message "${folder}")"
-  next_step="$(client_subshell_prepare; client_next_step_for_category "${category}" "${phase}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_category \
+    "${category}" "${phase}" "" "true" "${folder_setting}" "${run_known}")"
   client_report_local_failure "${phase}" "${category}" "${message}" "${next_step}"
 }
 
 client_exit_temporary_file_failure() {
   local phase=$1
   local folder=${2:-${TMPDIR:-/tmp}}
+  local folder_setting=${3:-}
+  local run_known=${4:-false}
 
-  client_report_temporary_file_failure "${phase}" "${folder}"
+  client_report_temporary_file_failure "${phase}" "${folder}" "${folder_setting}" "${run_known}"
   exit "${CLIENT_TEMPORARY_FILE_EXIT_CODE}"
 }
 
 client_create_temporary_file() {
   local phase=$1
   local variable=$2
+  local run_known=${3:-false}
   local path
 
   if ! client_ensure_temporary_folder; then
-    client_exit_temporary_file_failure "${phase}"
+    client_exit_temporary_file_failure "${phase}" "" "" "${run_known}"
   fi
   if ! path="$(client_subshell_prepare; mktemp "${CLIENT_TEMPORARY_FOLDER}/tmp.XXXXXXXXXX" 2>/dev/null)"; then
-    client_exit_temporary_file_failure "${phase}"
+    client_exit_temporary_file_failure "${phase}" "" "" "${run_known}"
   fi
   printf -v "${variable}" '%s' "${path}"
 }
@@ -1384,6 +1421,7 @@ client_report_transport_failure() {
   local stderr_path=$3
   local url=$4
   local include_retry=${5:-true}
+  local run_known=${6:-false}
   local detail
   local category
   local next_step
@@ -1395,7 +1433,8 @@ client_report_transport_failure() {
     detail="curl failed for ${url}"
   fi
   category="$(client_subshell_prepare; client_category_for_transport_failure "${curl_exit}" "${stderr_path}")"
-  next_step="$(client_subshell_prepare; client_next_step_for_transport_failure "${phase}" "${curl_exit}" "${detail}" "${category}" "${include_retry}")"
+  next_step="$(client_subshell_prepare; client_next_step_for_transport_failure \
+    "${phase}" "${curl_exit}" "${detail}" "${category}" "${include_retry}" "${run_known}")"
   client_print_failure_report "${phase}" "${category}" "${detail}" "${next_step}"
   if [[ -s "${stderr_path}" ]] && ! client_transport_failure_is_temporary_file_failure "${curl_exit}"; then
     printf 'curl stderr:\n' >&2
@@ -1515,13 +1554,15 @@ client_make_output_folder_or_die() {
   local phase=$1
   local base=$2
   local name=$3
+  local folder_setting=${4:-}
+  local run_known=${5:-false}
   local checked
   local check_status
   local next_step
   local created
 
   if ! (umask 077 && mkdir -p -- "${base}") 2>/dev/null; then
-    client_exit_temporary_file_failure "${phase}" "${base}"
+    client_exit_temporary_file_failure "${phase}" "${base}" "${folder_setting}" "${run_known}"
   fi
   # The answer is BASE's real path with a slash at the end: a link on the way
   # that somebody changes later leads nowhere else.
@@ -1574,15 +1615,20 @@ PY
     :
   else
     check_status=$?
-    next_step="Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+    next_step="Run chmod go-w on the folder named last if it is yours, or name another output folder"
     if [[ ${check_status} -eq 2 ]]; then
       next_step="The script cannot tell accounts apart in this sandbox, so run it outside the sandbox and retry."
+    else
+      if [[ -n "${folder_setting}" ]]; then
+        next_step="${next_step} with ${folder_setting}"
+      fi
+      next_step="${next_step}, then retry."
     fi
     client_report_local_failure "${phase}" "$(client_subshell_prepare; client_category_input)" "${checked:-cannot check the output folder ${base}}" "${next_step}"
     exit 1
   fi
   if ! created="$(client_subshell_prepare; mktemp -d "${checked}${name}-XXXXXX" 2>/dev/null)"; then
-    client_exit_temporary_file_failure "${phase}" "${base}"
+    client_exit_temporary_file_failure "${phase}" "${base}" "${folder_setting}" "${run_known}"
   fi
   printf '%s\n' "${created}"
 }

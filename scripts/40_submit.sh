@@ -27,12 +27,12 @@ client_require_readable_file_or_die "${PHASE}" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "${PHASE}" "CALLER_KEY" "${CALLER_KEY}"
 client_require_json_file_or_die "${PHASE}" "SUBMIT_JSON" "${SUBMIT_JSON}"
 
+tmp_response=""
+tmp_stderr=""
 # "true" from just before submit is sent until the outcome is recorded: the
 # accepted run ID, or the failure report. An end in between without a failure
 # report, as when a signal ends curl before it reaches this script, must not
 # leave the caller without a word about the run.
-tmp_response=""
-tmp_stderr=""
 SUBMIT_IN_FLIGHT="false"
 submit_status=""
 ACCEPTED_RUN_ID=""

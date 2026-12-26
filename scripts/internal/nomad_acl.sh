@@ -48,7 +48,7 @@ nomad_curl() {
     echo "nomad: NOMAD_CACERT must name Nomad's CA certificate file (for example /etc/nomad.d/tls/ca.pem)" >&2
     return 1
   fi
-  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+  curl -q --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
     --connect-timeout 5 --max-time 10 "$@"
 }
 

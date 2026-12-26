@@ -26,8 +26,9 @@ Usage:
 Environment:
   BRINGUP_PROFILE=full|prepare-only   default: full
   BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root
-  READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency; ARS's starts
-                                      once its launcher's storage check has passed
+  READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency, a whole number
+                                      from 1 to 3600; ARS's starts once its launcher's storage
+                                      check has passed
 
 Required for up:
   ARS_CONFIG EGS_CONFIG AGS_CONFIG ES_CONFIG
@@ -306,6 +307,7 @@ handle_failure() {
 }
 
 cmd_up() {
+  validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}"
   require_bringup_common_env "${PROFILE}"
   trap handle_failure EXIT
 
@@ -376,6 +378,7 @@ cmd_up() {
 }
 
 cmd_check() {
+  validate_bringup_time_limit READY_TIMEOUT_SECONDS "${READY_TIMEOUT_SECONDS}"
   require_bringup_check_env "${PROFILE}"
   default_bringup_nomad_token_file
   VERIFY_RUNTIME_CONFIG=1 "${SCRIPT_DIR}/10_health_check.sh"

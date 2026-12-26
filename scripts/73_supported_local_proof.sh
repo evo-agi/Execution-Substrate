@@ -509,7 +509,7 @@ stage_spire_distribution() {
     if ! cp "${SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL}" "${staged}"; then
       return 1
     fi
-  elif ! curl -L --fail --silent --show-error -o "${staged}" "${SUPPORTED_LOCAL_SPIRE_URL}"; then
+  elif ! curl -q -L --fail --silent --show-error -o "${staged}" "${SUPPORTED_LOCAL_SPIRE_URL}"; then
     return 1
   fi
   if ! spire_release_verify "${staged}" "${SUPPORTED_LOCAL_SPIRE_ASSET}"; then

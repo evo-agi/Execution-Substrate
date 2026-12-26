@@ -16185,7 +16185,7 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 			"starts no process per directory, because ARS's blob layout `sha256/xx/yy/<digest>` grows to 65,794 directories with the root",
 			"`TestARSStorageCheckScalesToARSFullFanOut` pins that cost by structure, not by time: it counts the processes the check starts at that size",
 			"and requires fewer than one per 32 directories",
-			"ARS's readiness wait (`READY_TIMEOUT_SECONDS`) starts only once the launcher reports that its check passed",
+			"ARS's readiness wait (`READY_TIMEOUT_SECONDS`, a whole number from 1 to 3600, 30 s by default) starts only once the launcher reports that its check passed",
 			"the report cannot skip the check",
 			"the check passes the first such signal on to its probe and waits until the probe has removed its files and ended, however often it is signalled again",
 			"can leave at most one batch of its empty `.ars-storage-check.*` files, those of 256 directories",
@@ -16195,7 +16195,8 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 			"so the refusal prints the form to write instead",
 			"finds its file again by listing each storage directory",
 			"The check takes seconds even when ARS's storage holds all 65,794 directories its `sha256/xx/yy` layout can create",
-			"ARS's readiness wait (`READY_TIMEOUT_SECONDS`, 30 s by default) starts only once ARS's launcher has passed its own run of the check",
+			"ARS's readiness wait (`READY_TIMEOUT_SECONDS`, a whole number from 1 to 3600, 30 s by default) " +
+				"starts only once ARS's launcher has passed its own run of the check",
 			"Ctrl-C during the check, or during `up` while ARS's launcher runs it, leaves the storage as it was",
 		}},
 		{".docs/system_overview/configuration.md", []string{

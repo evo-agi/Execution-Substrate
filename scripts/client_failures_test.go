@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -61,14 +63,22 @@ func clientFailureAdviceEnd(categoryKey string) string {
 }
 
 func temporaryFileNextStep(phase string) string {
+	return temporaryFileNextStepForAdvice(phase, phase)
+}
+
+func temporaryFileNextStepForAdvice(phase string, advicePhase string) string {
 	return "No request was sent. Free space in the temporary folder named in the message, " +
-		"or set TMPDIR to a writable folder with free space before retrying " + phase + "." + clientFailureAdviceEnd("input")
+		"or set TMPDIR to a writable folder with free space before retrying " + advicePhase + "." + clientFailureAdviceEnd("input")
 }
 
 func temporaryFileFailureReport(phase string, folder string) string {
+	return temporaryFileFailureReportForAdvice(phase, phase, folder)
+}
+
+func temporaryFileFailureReportForAdvice(phase string, advicePhase string, folder string) string {
 	return phase + ": failed\nfailure category: " + temporaryFileCategory + "\n" +
 		"message: cannot create a temporary file in " + folder + "\n" +
-		"next: " + temporaryFileNextStep(phase) + "\n"
+		"next: " + temporaryFileNextStepForAdvice(phase, advicePhase) + "\n"
 }
 
 func bashPrintfQAll(t *testing.T, values ...string) []string {
@@ -1290,6 +1300,73 @@ func TestSubmitScriptReportsALostAnswerMayHaveStartedARun(t *testing.T) {
 	}
 }
 
+// The caller's curlrc must not repeat a submit. The real curl reads a
+// curlrc with retry = 2 only when -q is missing, so the server counts one
+// request.
+func TestSubmitScriptIgnoresOperatorCurlrcRetryWithRealCurl(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int64
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if _, err := w.Write([]byte(`{"success":false,"error":"busy","code":"submission_failed"}`)); err != nil {
+			return
+		}
+	})}
+	go func() {
+		_ = server.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+	})
+	ws := newClientStubWorkspace(t)
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".curlrc"), []byte("retry = 2\nretry-delay = 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	const limit = 60 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", repoPath("scripts/40_submit.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"TMPDIR=" + ws.dir,
+		"LANG=C",
+		"ES_URL=http://127.0.0.1:" + strconv.Itoa(port),
+		"CA_CERT=" + filepath.Join(ws.dir, "ca.pem"),
+		"CALLER_CERT=" + filepath.Join(ws.dir, "caller-cert.pem"),
+		"CALLER_KEY=" + filepath.Join(ws.dir, "caller-key.pem"),
+		"SUBMIT_JSON=" + writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = limit
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("submit helper did not end within %s (%v):\n%s", limit, err, output)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("submit helper: %v\n%s", err, output)
+	}
+	if exitErr.ExitCode() != 22 {
+		t.Fatalf("exit code %d, want 22:\n%s", exitErr.ExitCode(), output)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("server received %d submit requests, want 1:\n%s", got, output)
+	}
+	if !strings.Contains(string(output), "http status: 503\n") {
+		t.Errorf("output lacks the submit status:\n%s", output)
+	}
+}
+
 // copySubmitScriptWithMaxTime copies the submit helper and the files it
 // sources, with CLIENT_MAX_TIME_SECONDS lowered to maxTime, so the real
 // curl test can wait for the request limit without waiting for the
@@ -1617,68 +1694,71 @@ func isolateMktemp(t *testing.T, ws clientStubWorkspace) {
 	}
 }
 
-// installWaitingMktemp installs a mktemp that creates the status file, writes
-// its path to STUB_MKTEMP_WAIT_MARKER, and waits there. Calls without a
-// client-run-request-status template behave like isolateMktemp.
-func installWaitingMktemp(t *testing.T, ws clientStubWorkspace) {
-	t.Helper()
-	real, err := exec.LookPath("mktemp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := "#!/bin/sh\n" +
-		"if [ \"$#\" -gt 0 ]; then\n" +
-		"  case \"$1\" in\n" +
-		"    *client-run-request-status*)\n" +
-		"      if [ -n \"${STUB_MKTEMP_WAIT_MARKER:-}\" ]; then\n" +
-		"        skip=\"${STUB_MKTEMP_WAIT_SKIP:-0}\"\n" +
-		"        count=\"${STUB_MKTEMP_WAIT_MARKER}.count\"\n" +
-		"        seen=0\n" +
-		"        if [ -f \"${count}\" ]; then seen=\"$(cat \"${count}\")\"; fi\n" +
-		"        if [ \"${seen}\" -lt \"${skip}\" ]; then\n" +
-		"          printf '%s\\n' \"$((seen + 1))\" > \"${count}\"\n" +
-		"          exec \"" + real + "\" \"$@\"\n" +
-		"        fi\n" +
-		"        out=\"$(\"" + real + "\" \"$@\")\" || exit $?\n" +
-		"        trap 'exit 130' INT\n" +
-		"        trap 'exit 143' TERM\n" +
-		"        trap 'trap - HUP; kill -HUP 0; exit 129' HUP\n" +
-		"        printf '%s\\n' \"${out}\" > \"${STUB_MKTEMP_WAIT_MARKER}\"\n" +
-		"        deadline=$(( $(date +%s) + 110 ))\n" +
-		"        if [ -n \"${STUB_MKTEMP_RELEASE:-}\" ]; then\n" +
-		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
-		"          if [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; then\n" +
-		"            printf 'stand-in mktemp timed out waiting for its release file\\n' >&2\n" +
-		"            exit 1\n" +
-		"          fi\n" +
-		"          printf '%s\\n' \"${out}\"\n" +
-		"          exit 0\n" +
-		"        fi\n" +
-		"        while [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 1; done\n" +
-		"        printf 'stand-in mktemp timed out\\n' >&2\n" +
-		"        exit 1\n" +
-		"      fi\n" +
-		"      ;;\n" +
-		"  esac\n" +
-		"  exec \"" + real + "\" \"$@\"\n" +
-		"fi\n" +
-		"exec \"" + real + "\" \"" + filepath.Join(ws.dir, "tmp.XXXXXXXXXX") + "\"\n"
-	if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// installWaitingRm installs an rm whose first armed call writes
-// STUB_RM_WAIT_MARKER and waits for STUB_RM_RELEASE before removing
-// anything, so a test can signal while the exit handler is still working.
-func installWaitingRm(t *testing.T, ws clientStubWorkspace) {
+// installWaitingStatus installs an rm that waits when the client removes
+// its fixed status file, and that also waits on its first armed call so a
+// test can signal while the exit handler is still working. It writes
+// STUB_STATUS_WAIT_MARKER when the status removal starts, and waits for
+// STUB_STATUS_RELEASE when that is set, or for STUB_RM_RELEASE when the
+// armed cleanup wait starts. STUB_STATUS_WAIT_SKIP skips that many status
+// removals first; STUB_STATUS_EXIT_ZERO_ON_INT makes the status wait end
+// successfully on SIGINT.
+func installWaitingStatus(t *testing.T, ws clientStubWorkspace) {
 	t.Helper()
 	real, err := exec.LookPath("rm")
 	if err != nil {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\n" +
-		"if [ -n \"${STUB_RM_ARMED:-}\" ] && [ -e \"${STUB_RM_ARMED}\" ] && [ -n \"${STUB_RM_WAIT_MARKER:-}\" ] && [ ! -e \"${STUB_RM_WAIT_MARKER}\" ]; then\n" +
+		"status_match=0\n" +
+		"for arg in \"$@\"; do\n" +
+		"  case \"${arg}\" in\n" +
+		"    */client-run-request-status) status_match=1 ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"if [ \"${status_match}\" = 1 ] && [ -n \"${STUB_STATUS_WAIT_MARKER:-}\" ]; then\n" +
+		"  count=\"${STUB_STATUS_WAIT_MARKER}.count\"\n" +
+		"  seen=0\n" +
+		"  if [ -f \"${count}\" ]; then seen=\"$(cat \"${count}\")\"; fi\n" +
+		"  if [ \"${seen}\" -lt \"${STUB_STATUS_WAIT_SKIP:-0}\" ]; then\n" +
+		"    printf '%s\\n' \"$((seen + 1))\" > \"${count}\"\n" +
+		"    exec \"" + real + "\" \"$@\"\n" +
+		"  fi\n" +
+		"  if [ -n \"${STUB_STATUS_EXIT_ZERO_ON_INT:-}\" ]; then\n" +
+		"    interrupted=0\n" +
+		"    trap 'interrupted=1' INT\n" +
+		"    : > \"${STUB_STATUS_WAIT_MARKER}\"\n" +
+		"    deadline=$(( $(date +%s) + 110 ))\n" +
+		"    while [ \"${interrupted}\" -eq 0 ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
+		"    if [ \"${interrupted}\" -eq 1 ]; then exit 0; fi\n" +
+		"    printf 'stand-in rm timed out waiting for a signal\\n' >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
+		"  trap 'exit 130' INT\n" +
+		"  trap 'exit 143' TERM\n" +
+		"  trap 'exit 129' HUP\n" +
+		"  : > \"${STUB_STATUS_WAIT_MARKER}\"\n" +
+		"  deadline=$(( $(date +%s) + 110 ))\n" +
+		"  if [ -n \"${STUB_STATUS_RELEASE:-}\" ]; then\n" +
+		"    while [ ! -e \"${STUB_STATUS_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
+		"    if [ ! -e \"${STUB_STATUS_RELEASE}\" ]; then\n" +
+		"      printf 'stand-in rm timed out waiting for its release file\\n' >&2\n" +
+		"      exit 1\n" +
+		"    fi\n" +
+		"  else\n" +
+		"    while [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 1; done\n" +
+		"    printf 'stand-in rm timed out\\n' >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
+		"fi\n" +
+		"armed_match=1\n" +
+		"if [ -n \"${STUB_RM_ARMED_CONTAINS:-}\" ]; then\n" +
+		"  armed_match=0\n" +
+		"  for arg in \"$@\"; do\n" +
+		"    case \"${arg}\" in *\"${STUB_RM_ARMED_CONTAINS}\"*) armed_match=1 ;; esac\n" +
+		"  done\n" +
+		"fi\n" +
+		"if [ \"${armed_match}\" = 1 ] && [ -n \"${STUB_RM_ARMED:-}\" ] && [ -e \"${STUB_RM_ARMED}\" ] &&\n" +
+		"   [ -n \"${STUB_RM_WAIT_MARKER:-}\" ] && [ ! -e \"${STUB_RM_WAIT_MARKER}\" ]; then\n" +
 		"  : > \"${STUB_RM_WAIT_MARKER}\"\n" +
 		"  deadline=$(( $(date +%s) + 110 ))\n" +
 		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
@@ -1740,7 +1820,7 @@ func wantInterruptedSubmitSummary(t *testing.T, run clientScriptRun) {
 	}
 }
 
-type waitingMktempCase struct {
+type waitingStatusHelperCase struct {
 	name                  string
 	script                string
 	args                  func(t *testing.T, ws clientStubWorkspace) []string
@@ -1749,8 +1829,8 @@ type waitingMktempCase struct {
 	wantInterruptedSubmit bool
 }
 
-func waitingMktempCases() []waitingMktempCase {
-	return []waitingMktempCase{
+func waitingStatusHelperCases() []waitingStatusHelperCase {
+	return []waitingStatusHelperCase{
 		{
 			name:   "20_publish",
 			script: "scripts/20_publish.sh",
@@ -1789,7 +1869,7 @@ func waitingMktempCases() []waitingMktempCase {
 				return map[string]string{
 					"WORKDIR_BASE":          filepath.Join(ws.dir, "workdirs"),
 					"AGS_URL":               "",
-					"STUB_MKTEMP_WAIT_SKIP": "1",
+					"STUB_STATUS_WAIT_SKIP": "1",
 				}
 			},
 			wantCalls:             "POST /v1/executions:prepare",
@@ -1809,7 +1889,7 @@ func waitingMktempCases() []waitingMktempCase {
 }
 
 func TestHelpersLeaveNoTemporaryFilesWhenSignalArrivesBeforeRequest(t *testing.T) {
-	for _, hc := range waitingMktempCases() {
+	for _, hc := range waitingStatusHelperCases() {
 		hc := hc
 		for _, tc := range []struct {
 			name   string
@@ -1823,13 +1903,13 @@ func TestHelpersLeaveNoTemporaryFilesWhenSignalArrivesBeforeRequest(t *testing.T
 			t.Run(hc.name+"_closed_pipe_"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				ws := newClientStubWorkspace(t)
-				installWaitingMktemp(t, ws)
+				installWaitingStatus(t, ws)
 				var args []string
 				if hc.args != nil {
 					args = hc.args(t, ws)
 				}
 				run := ws.runWithClosedOutputPipeAndSignal(t, "bash", hc.script, args, hc.extra(t, ws),
-					"STUB_MKTEMP_WAIT_MARKER", 0, tc.signal, nil)
+					"STUB_STATUS_WAIT_MARKER", 0, tc.signal, nil)
 				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
 					t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
 				}
@@ -1842,13 +1922,13 @@ func TestHelpersLeaveNoTemporaryFilesWhenSignalArrivesBeforeRequest(t *testing.T
 		t.Run(hc.name+"_reader_present", func(t *testing.T) {
 			t.Parallel()
 			ws := newClientStubWorkspace(t)
-			installWaitingMktemp(t, ws)
+			installWaitingStatus(t, ws)
 			var args []string
 			if hc.args != nil {
 				args = hc.args(t, ws)
 			}
 			run := ws.runUntilRequestAndInterrupt(t, "bash", hc.script, args, hc.extra(t, ws),
-				"STUB_MKTEMP_WAIT_MARKER", syscall.SIGTERM, false, false)
+				"STUB_STATUS_WAIT_MARKER", syscall.SIGTERM, false, false)
 			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
 				t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
 			}
@@ -1861,18 +1941,17 @@ func TestHelpersLeaveNoTemporaryFilesWhenSignalArrivesBeforeRequest(t *testing.T
 }
 
 func TestHelpersFinishCleanupWhenSecondSignalArrives(t *testing.T) {
-	for _, hc := range waitingMktempCases() {
+	for _, hc := range waitingStatusHelperCases() {
 		hc := hc
 		t.Run(hc.name+"_SIGTERM_twice", func(t *testing.T) {
 			t.Parallel()
 			ws := newClientStubWorkspace(t)
-			installWaitingMktemp(t, ws)
-			installWaitingRm(t, ws)
+			installWaitingStatus(t, ws)
 			var args []string
 			if hc.args != nil {
 				args = hc.args(t, ws)
 			}
-			run := ws.runWithWaitingMktempAndTwoSignals(t, "bash", hc.script, args, hc.extra(t, ws),
+			run := ws.runWithWaitingStatusAndTwoSignals(t, "bash", hc.script, args, hc.extra(t, ws),
 				syscall.SIGTERM, syscall.SIGTERM)
 			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
 				t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
@@ -1883,7 +1962,7 @@ func TestHelpersFinishCleanupWhenSecondSignalArrives(t *testing.T) {
 			wantNoLeftoverTempFiles(t, ws.dir)
 		})
 	}
-	for _, hc := range waitingMktempCases() {
+	for _, hc := range waitingStatusHelperCases() {
 		if hc.name != "40_submit" && hc.name != "60_execute_loop" {
 			continue
 		}
@@ -1891,13 +1970,12 @@ func TestHelpersFinishCleanupWhenSecondSignalArrives(t *testing.T) {
 		t.Run(hc.name+"_SIGINT_twice", func(t *testing.T) {
 			t.Parallel()
 			ws := newClientStubWorkspace(t)
-			installWaitingMktemp(t, ws)
-			installWaitingRm(t, ws)
+			installWaitingStatus(t, ws)
 			var args []string
 			if hc.args != nil {
 				args = hc.args(t, ws)
 			}
-			run := ws.runWithWaitingMktempAndTwoSignals(t, "bash", hc.script, args, hc.extra(t, ws),
+			run := ws.runWithWaitingStatusAndTwoSignals(t, "bash", hc.script, args, hc.extra(t, ws),
 				syscall.SIGINT, syscall.SIGINT)
 			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != hc.wantCalls {
 				t.Fatalf("requests\n  %s\nwant\n  %s", got, hc.wantCalls)
@@ -2044,14 +2122,14 @@ func TestClientHelpersRemoveOwnTemporaryFilesWhenOutputReaderLeaves(t *testing.T
 	}
 }
 
-func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {
+func TestClientRunRequestEndsByHUPWhenStatusSetupWaits(t *testing.T) {
 	ws := newClientStubWorkspace(t)
-	installWaitingMktemp(t, ws)
+	installWaitingStatus(t, ws)
 	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(ws.dir, "mktemp-arrived")
-	release := filepath.Join(ws.dir, "mktemp-release")
+	marker := filepath.Join(ws.dir, "status-arrived")
+	release := filepath.Join(ws.dir, "status-release")
 	outputPath := filepath.Join(ws.dir, "helper-output.txt")
 	outputFile, err := os.Create(outputPath)
 	if err != nil {
@@ -2061,8 +2139,8 @@ func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = ws.env(map[string]string{
 		"SUBMIT_JSON":             writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
-		"STUB_MKTEMP_WAIT_MARKER": marker,
-		"STUB_MKTEMP_RELEASE":     release,
+		"STUB_STATUS_WAIT_MARKER": marker,
+		"STUB_STATUS_RELEASE":     release,
 	})
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = outputFile
@@ -2086,13 +2164,13 @@ func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {
 		}
 		select {
 		case err := <-done:
-			t.Fatalf("helper ended before status mktemp arrived: %v", err)
+			t.Fatalf("helper ended before status setup waited: %v", err)
 		default:
 		}
 		if time.Now().After(deadline) {
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			<-done
-			t.Fatalf("status mktemp did not arrive within %s", limit)
+			t.Fatalf("status setup did not arrive within %s", limit)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -2280,25 +2358,33 @@ func (ws clientStubWorkspace) runWithClosedOutputPipeAndSignal(t *testing.T, bas
 	return run
 }
 
-// runWithWaitingMktempAndTwoSignals starts a client helper with the waiting
-// mktemp and rm stand-ins, sends first after the status file exists, sends
+// runWithWaitingStatusAndTwoSignals starts a client helper with the waiting
+// status and cleanup rm stand-ins, sends first after the status file removal starts, sends
 // second while the exit handler is inside the waiting rm, and checks that the
 // helper ends by one of those signals.
-func (ws clientStubWorkspace) runWithWaitingMktempAndTwoSignals(t *testing.T, bash string, script string, args []string, extra map[string]string, first syscall.Signal, second syscall.Signal) clientScriptRun {
+func (ws clientStubWorkspace) runWithWaitingStatusAndTwoSignals(
+	t *testing.T,
+	bash string,
+	script string,
+	args []string,
+	extra map[string]string,
+	first syscall.Signal,
+	second syscall.Signal,
+) clientScriptRun {
 	t.Helper()
 	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mktempMarker := filepath.Join(ws.dir, "mktemp-arrived")
+	statusMarker := filepath.Join(ws.dir, "status-arrived")
 	rmMarker := filepath.Join(ws.dir, "rm-arrived")
 	rmRelease := filepath.Join(ws.dir, "rm-release")
-	for _, path := range []string{mktempMarker, rmMarker, rmRelease, filepath.Join(ws.dir, "rm-armed")} {
+	for _, path := range []string{statusMarker, rmMarker, rmRelease, filepath.Join(ws.dir, "rm-armed")} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
 	}
 	envExtra := map[string]string{
-		"STUB_MKTEMP_WAIT_MARKER": mktempMarker,
+		"STUB_STATUS_WAIT_MARKER": statusMarker,
 		"STUB_RM_WAIT_MARKER":     rmMarker,
 		"STUB_RM_RELEASE":         rmRelease,
 		"STUB_RM_ARMED":           filepath.Join(ws.dir, "rm-armed"),
@@ -2351,7 +2437,7 @@ func (ws clientStubWorkspace) runWithWaitingMktempAndTwoSignals(t *testing.T, ba
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	waitFor(mktempMarker, "the status mktemp")
+	waitFor(statusMarker, "the status file removal")
 	if err := os.WriteFile(filepath.Join(ws.dir, "rm-armed"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -3844,11 +3930,13 @@ func TestMissingTemporaryFolderFailsBeforeSubmit(t *testing.T) {
 
 func TestClientFailureTemporaryFileCreationInEveryHelper(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		script string
-		phase  string
-		args   func(*testing.T, clientStubWorkspace) []string
-		extra  func(*testing.T, clientStubWorkspace) map[string]string
+		name        string
+		script      string
+		phase       string
+		advicePhase string
+		runKnown    bool
+		args        func(*testing.T, clientStubWorkspace) []string
+		extra       func(*testing.T, clientStubWorkspace) map[string]string
 	}{
 		{
 			name:   "20_publish",
@@ -3875,17 +3963,19 @@ func TestClientFailureTemporaryFileCreationInEveryHelper(t *testing.T) {
 			},
 		},
 		{
-			name:   "50_lifecycle",
-			script: "scripts/50_lifecycle.sh",
-			phase:  "lifecycle",
+			name:     "50_lifecycle",
+			script:   "scripts/50_lifecycle.sh",
+			phase:    "lifecycle",
+			runKnown: true,
 			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
 				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
 			},
 		},
 		{
-			name:   "60_execute_loop",
-			script: "scripts/60_execute_loop.sh",
-			phase:  "internal",
+			name:        "60_execute_loop",
+			script:      "scripts/60_execute_loop.sh",
+			phase:       "internal",
+			advicePhase: "setup",
 			args: func(t *testing.T, ws clientStubWorkspace) []string {
 				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
 			},
@@ -3902,7 +3992,14 @@ func TestClientFailureTemporaryFileCreationInEveryHelper(t *testing.T) {
 				args = tc.args(t, ws)
 			}
 			run := ws.run(t, "bash", tc.script, args, tc.extra(t, ws))
-			want := temporaryFileFailureReport(tc.phase, ws.dir)
+			advicePhase := tc.advicePhase
+			if advicePhase == "" {
+				advicePhase = tc.phase
+			}
+			want := temporaryFileFailureReportForAdvice(tc.phase, advicePhase, ws.dir)
+			if tc.runKnown {
+				want = strings.Replace(want, "next: No request was sent. ", "next: ", 1)
+			}
 			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
 				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
 					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
@@ -3923,6 +4020,7 @@ func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
 		phase      string
 		requestURL string
 		bodyKey    string
+		runKnown   bool
 		extra      func(*testing.T, clientStubWorkspace) map[string]string
 	}{
 		{
@@ -3946,9 +4044,10 @@ func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
 			},
 		},
 		{
-			name:   "50_lifecycle",
-			script: "scripts/50_lifecycle.sh",
-			phase:  "lifecycle",
+			name:     "50_lifecycle",
+			script:   "scripts/50_lifecycle.sh",
+			phase:    "lifecycle",
+			runKnown: true,
 			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
 				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
 			},
@@ -3957,15 +4056,13 @@ func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
 			script := "#!/bin/sh\n" +
-				"for arg in \"$@\"; do\n" +
-				"  case \"${arg}\" in\n" +
-				"    *client-run-request-status*)\n" +
-				"      printf 'stand-in mktemp: refused\\n' >&2\n" +
-				"      exit 1\n" +
-				"      ;;\n" +
-				"  esac\n" +
-				"done\n" +
-				"exec " + realMktemp + " \"$@\"\n"
+				"if [ \"${1:-}\" = -d ]; then\n" +
+				"  out=\"$(\"" + realMktemp + "\" \"$@\")\" || exit $?\n" +
+				"  mkdir \"${out}/client-run-request-status\" || exit $?\n" +
+				"  printf '%s\\n' \"${out}\"\n" +
+				"  exit 0\n" +
+				"fi\n" +
+				"exec \"" + realMktemp + "\" \"$@\"\n"
 			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -3977,6 +4074,9 @@ func TestClientFailureTemporaryStatusFileInEveryHelper(t *testing.T) {
 			}
 			want += "client_run_request: cannot create a temporary file in " + ws.dir + "\n" +
 				temporaryFileFailureReport(tc.phase, ws.dir)
+			if tc.runKnown {
+				want = strings.Replace(want, "next: No request was sent. ", "next: ", 1)
+			}
 			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
 				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
 					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
@@ -4034,7 +4134,7 @@ func TestClientFailureTemporaryFileTransportClassification(t *testing.T) {
 		t.Fatalf("after-accept next step: %v\n%s", err, after)
 	}
 	wantAfter := "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=run-0123456789abcdef scripts/50_lifecycle.sh. " +
-		"No request was sent. Free space in the temporary folder named in the message, or set TMPDIR to a writable folder with free space." +
+		"Free space in the temporary folder named in the message, or set TMPDIR to a writable folder with free space." +
 		clientFailureAdviceEnd("input")
 	if after != wantAfter || strings.Contains(after, "retry") {
 		t.Errorf("after-accept next step\ngot:\n%s\nwant:\n%s", after, wantAfter)
@@ -4089,7 +4189,7 @@ func TestClientFailureTemporaryWorkFolder(t *testing.T) {
 					"AGS_URL": "",
 					"TMPDIR":  tmpdir,
 				})
-			want := temporaryFileFailureReport("internal", tmpdir)
+			want := temporaryFileFailureReportForAdvice("internal", "setup", tmpdir)
 			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
 				t.Errorf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
 					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
@@ -4104,7 +4204,7 @@ func TestClientFailureTemporaryCancellationFileInLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, failOn := range []int{8, 9} {
+	for _, failOn := range []int{6, 7} {
 		t.Run("mktemp_call_"+strconv.Itoa(failOn), func(t *testing.T) {
 			ws := newClientStubWorkspace(t)
 			countPath := filepath.Join(ws.dir, "mktemp-count")
@@ -4133,7 +4233,7 @@ func TestClientFailureTemporaryCancellationFileInLifecycle(t *testing.T) {
 			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
 				t.Fatalf("requests\n  %s\nwant status and logs only\n%s", got, run.output)
 			}
-			wantReport := temporaryFileFailureReport("cancel", ws.dir)
+			wantReport := strings.Replace(temporaryFileFailureReport("cancel", ws.dir), "next: No request was sent. ", "next: ", 1)
 			if !strings.HasSuffix(run.output, wantReport) {
 				t.Errorf("output does not end with the cancellation report:\n%s\nwant suffix:\n%s", run.output, wantReport)
 			}
@@ -4142,14 +4242,57 @@ func TestClientFailureTemporaryCancellationFileInLifecycle(t *testing.T) {
 	}
 }
 
+// Each temporary file a caller with a run ID makes in 50_lifecycle.sh keeps
+// its run-known advice, so none of them tells the caller that no request was
+// sent.
+func TestLifecycleTemporaryFileCreationNamesCallerRun(t *testing.T) {
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, failOn := range []int{3, 4, 5} {
+		t.Run("mktemp_call_"+strconv.Itoa(failOn), func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			countPath := filepath.Join(ws.dir, "mktemp-count")
+			script := "#!/bin/sh\n" +
+				"count=0\n" +
+				"if [ -f \"${MKTEMP_COUNT}\" ]; then count=\"$(cat \"${MKTEMP_COUNT}\")\"; fi\n" +
+				"count=$((count + 1))\n" +
+				"printf '%s\\n' \"${count}\" > \"${MKTEMP_COUNT}\"\n" +
+				"if [ \"${count}\" -ge " + strconv.Itoa(failOn) + " ]; then\n" +
+				"  printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"  exit 1\n" +
+				"fi\n" +
+				"exec " + realMktemp + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
+				"RUN_ID":       "run-0123456789abcdef",
+				"MKTEMP_COUNT": countPath,
+			})
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v before the temporary file failed:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			wantReport := strings.Replace(temporaryFileFailureReport("lifecycle", ws.dir), "next: No request was sent. ", "next: ", 1)
+			if run.output != wantReport {
+				t.Errorf("output\ngot:\n%s\nwant:\n%s", run.output, wantReport)
+			}
+		})
+	}
+}
+
 func TestExecuteLoopWritesSummaryBeforeInterruptedSubmitReport(t *testing.T) {
 	ws := newClientStubWorkspace(t)
-	installWaitingMktemp(t, ws)
+	installWaitingStatus(t, ws)
 	spec := executeLoopSpec(t, t.TempDir(), false)
 	run := ws.runWithClosedOutputPipeAndSignal(t, "bash", "scripts/60_execute_loop.sh",
 		[]string{"--artifact-digest", stubRunDigest, spec},
-		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_MKTEMP_WAIT_SKIP": "1"},
-		"STUB_MKTEMP_WAIT_MARKER", 0, syscall.SIGINT, nil)
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_STATUS_WAIT_SKIP": "1"},
+		"STUB_STATUS_WAIT_MARKER", 0, syscall.SIGINT, nil)
 	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare"; got != want {
 		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
 	}
@@ -4600,5 +4743,87 @@ func TestClientScriptsGuardEveryCommandSubstitution(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+// A lifecycle helper already has a run ID, so its temporary-file failure
+// advice does not say that no request was sent, for status, logs or cancel.
+func TestLifecycleTemporaryTransportFailureDoesNotSayNoRequestSent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		phase string
+		env   map[string]string
+		calls string
+	}{
+		{
+			name:  "status",
+			phase: "lifecycle",
+			env: map[string]string{
+				"STUB_STATUS_CURL_EXIT": "125",
+				"STUB_STATUS_STDERR":    "stand-in failure\n",
+			},
+			calls: "GET /v1/executions/run-0123456789abcdef/status",
+		},
+		{
+			name:  "logs",
+			phase: "logs",
+			env: map[string]string{
+				"STUB_LOGS_CURL_EXIT": "125",
+				"STUB_LOGS_STDERR":    "stand-in failure\n",
+			},
+			calls: "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs",
+		},
+		{
+			name:  "cancel",
+			phase: "cancel",
+			env: map[string]string{
+				"DO_CANCEL":             "1",
+				"STUB_CANCEL_CURL_EXIT": "125",
+				"STUB_CANCEL_STDERR":    "stand-in failure\n",
+			},
+			calls: "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs\nPOST /v1/executions/run-0123456789abcdef:cancel",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			env := map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			for name, value := range tc.env {
+				env[name] = value
+			}
+			run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, env)
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != tc.calls {
+				t.Errorf("requests\n  %s\nwant\n  %s\n%s", got, tc.calls, run.output)
+			}
+			for _, want := range []string{
+				tc.phase + ": failed\n",
+				"failure category: " + temporaryFileCategory + "\n",
+				"message: cannot create a temporary file in " + ws.dir + "\n",
+				"Free space in the temporary folder named in the message, or set TMPDIR to a writable folder with free space before retrying " + tc.phase + ".",
+			} {
+				if !strings.Contains(run.output, want) {
+					t.Errorf("output lacks %q:\n%s", want, run.output)
+				}
+			}
+			if strings.Contains(run.output, "No request was sent.") {
+				t.Errorf("%s with a run ID says no request was sent:\n%s", tc.phase, run.output)
+			}
+		})
+	}
+}
+
+func TestTemporaryFileTransportNextStepHonoursNoRetry(t *testing.T) {
+	got, err := runClientFailuresFunction(t, "client_next_step_for_transport_failure",
+		"execution", "125", "cannot create a temporary file", temporaryFileCategory, "false")
+	if err != nil {
+		t.Fatalf("next step: %v\n%s", err, got)
+	}
+	want := "Free space in the temporary folder named in the message, " +
+		"or set TMPDIR to a writable folder with free space." + clientFailureAdviceEnd("input")
+	if got != want {
+		t.Errorf("next step\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
