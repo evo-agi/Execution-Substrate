@@ -6967,12 +6967,6 @@ func (reference typedReference) String() string {
 	return fmt.Sprintf("%s|%s@%s:%d:%d[%s->%s]", reference.packagePath, reference.site, filepath.Base(reference.position.Filename), reference.position.Line, reference.position.Column, reference.referenceKind, reference.objectIdentity)
 }
 
-type typedReferenceInventory struct {
-	label  string
-	target *types.Func
-	want   map[string]int
-}
-
 func repositoryRootForAdmissionGuard(t *testing.T) string {
 	t.Helper()
 	current, err := os.Getwd()

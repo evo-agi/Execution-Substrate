@@ -391,7 +391,6 @@ type claimStoreErrorKind uint8
 
 const (
 	claimStoreErrorNotFound claimStoreErrorKind = iota + 1
-	claimStoreErrorStaleRevision
 	claimStoreErrorBusy
 	claimStoreErrorUnavailable
 	claimStoreErrorUnsupported
@@ -403,7 +402,6 @@ const (
 
 var (
 	errClaimStoreNotFound              = claimStoreError{kind: claimStoreErrorNotFound}
-	errClaimStoreStaleRevision         = claimStoreError{kind: claimStoreErrorStaleRevision}
 	errClaimStoreBusy                  = claimStoreError{kind: claimStoreErrorBusy}
 	errClaimStoreUnavailable           = claimStoreError{kind: claimStoreErrorUnavailable}
 	errClaimStoreUnsupported           = claimStoreError{kind: claimStoreErrorUnsupported}
@@ -421,8 +419,6 @@ func (e claimStoreError) Error() string {
 	switch e.kind {
 	case claimStoreErrorNotFound:
 		return "reliable submit store: claim not found"
-	case claimStoreErrorStaleRevision:
-		return "reliable submit store: stale revision"
 	case claimStoreErrorBusy:
 		return "reliable submit store: busy"
 	case claimStoreErrorUnavailable:
