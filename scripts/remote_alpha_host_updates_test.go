@@ -1559,7 +1559,14 @@ func TestHostUpdatesUpgradeEndsAtAnInterruptOfTheDownload(t *testing.T) {
 		t.Run(test.signal+" "+test.before, func(t *testing.T) {
 			t.Parallel()
 			h := newUpdatesHost(t)
-			h.write("/fake/on/curl", "#!/bin/bash\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -"+test.signal+" \"$(cat '"+h.path("/fake/tool-pid")+"')\"\nsleep 0.2\n", 0o755)
+			toolPID := h.path("/fake/tool-pid")
+			h.write("/fake/on/curl", "#!/bin/bash\n"+
+				"pid_file='"+toolPID+"'\n"+
+				"start=$SECONDS\n"+
+				"while [[ ! -s \"${pid_file}\" ]] && (( SECONDS - start < 110 )); do sleep 0.05; done\n"+
+				"[[ -s \"${pid_file}\" ]] || exit 1\n"+
+				"kill -"+test.signal+" \"$(cat \"${pid_file}\")\"\n"+
+				"sleep 0.2\n", 0o755)
 			// A shell starts its background jobs, a test run among them, with
 			// SIGINT ignored, and nohup a program with SIGHUP ignored. The tool
 			// inherits that.
@@ -1592,8 +1599,14 @@ func TestHostUpdatesFinishesTheUpgradeAfterASignal(t *testing.T) {
 		t.Run(signal, func(t *testing.T) {
 			t.Parallel()
 			h := newUpdatesHost(t)
-			h.write("/fake/on/stop-nomad.service", "#!/bin/bash\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -"+signal+
-				" \"$(cat '"+h.path("/fake/tool-pid")+"')\"\nsleep 0.2\n", 0o755)
+			toolPID := h.path("/fake/tool-pid")
+			h.write("/fake/on/stop-nomad.service", "#!/bin/bash\n"+
+				"pid_file='"+toolPID+"'\n"+
+				"start=$SECONDS\n"+
+				"while [[ ! -s \"${pid_file}\" ]] && (( SECONDS - start < 110 )); do sleep 0.05; done\n"+
+				"[[ -s \"${pid_file}\" ]] || exit 1\n"+
+				"kill -"+signal+" \"$(cat \"${pid_file}\")\"\n"+
+				"sleep 0.2\n", 0o755)
 			cmd := h.command("upgrade-nomad")
 			var output bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &output, &output
@@ -2084,7 +2097,14 @@ func TestHostUpdatesTheNextWindowFinishesOneThatWasKilled(t *testing.T) {
 				h.replaced("containerd", "10", replacedLibrary, "/usr/bin/containerd")
 				h.replaced("docker", "11", replacedLibrary, "/usr/bin/dockerd")
 			}
-			h.write("/fake/on/"+test.killedAt, "#!/bin/bash\n: >'"+h.path("/fake/apt-simulation")+"'\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -KILL \"$(cat '"+h.path("/fake/tool-pid")+"')\"\n", 0o755)
+			toolPID := h.path("/fake/tool-pid")
+			h.write("/fake/on/"+test.killedAt, "#!/bin/bash\n"+
+				": >'"+h.path("/fake/apt-simulation")+"'\n"+
+				"pid_file='"+toolPID+"'\n"+
+				"start=$SECONDS\n"+
+				"while [[ ! -s \"${pid_file}\" ]] && (( SECONDS - start < 110 )); do sleep 0.05; done\n"+
+				"[[ -s \"${pid_file}\" ]] || exit 1\n"+
+				"kill -KILL \"$(cat \"${pid_file}\")\"\n", 0o755)
 			cmd := h.command("run-window")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)

@@ -211,8 +211,12 @@ def execute_child(self, args, *a, **kw):
     real_execute(self, args, *a, **kw)
     remember(self.pid)
     os.kill(os.getpid(), signal.SIGTERM)
-    while not os.path.exists(first_marker):
+    deadline = time.monotonic() + 110
+    while not os.path.exists(first_marker) and time.monotonic() < deadline:
         time.sleep(0.001)
+    if not os.path.exists(first_marker):
+        sys.stderr.write("second signal hook timed out waiting for first-handled\n")
+        raise SystemExit(1)
     os.kill(os.getpid(), signal.SIGHUP)
 
 subprocess.Popen._execute_child = execute_child
@@ -584,11 +588,15 @@ then
     touch "$s/stop-es-armed"
     (
         exec python3 -I -c '
-import os, signal, time
+import os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 release = os.path.join(os.environ["FAKE_STATE"], "let-systemctl-go")
-while not os.path.exists(release):
+deadline = time.monotonic() + 110
+while not os.path.exists(release) and time.monotonic() < deadline:
     time.sleep(0.01)
+if not os.path.exists(release):
+    sys.stderr.write("systemctl stop stand-in timed out waiting for let-systemctl-go\n")
+    raise SystemExit(1)
 path = os.path.join(os.environ["FAKE_HOST_ROOT"], "etc/execution-substrate/command-changed-host")
 with open(path, "w", encoding="utf-8") as handle:
     handle.write("x")
@@ -618,8 +626,12 @@ def execute_child(self, args, *a, **kw):
         if args[1] == "stop" and args[2] == "es":
             fired = True
             ready = os.path.join(os.environ["FAKE_STATE"], "stop-es-ready")
-            while not os.path.exists(ready):
+            deadline = time.monotonic() + 110
+            while not os.path.exists(ready) and time.monotonic() < deadline:
                 time.sleep(0.001)
+            if not os.path.exists(ready):
+                sys.stderr.write("systemctl stop hook timed out waiting for stop-es-ready\n")
+                raise SystemExit(1)
             pidfile = os.path.join(os.environ["FAKE_STATE"], "signalled-child.pid")
             with open(pidfile, "w", encoding="utf-8") as handle:
                 handle.write(str(self.pid))

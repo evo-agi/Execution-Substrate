@@ -204,7 +204,11 @@ while True:
         time.sleep(0.02)
 time.sleep(float(sys.argv[2]))
 s.listen(64)
-time.sleep(3600)
+deadline = time.monotonic() + 110
+while time.monotonic() < deadline:
+    time.sleep(0.2)
+sys.stderr.write("fake systemctl listener timed out\n")
+sys.exit(1)
 ' "$port" "$delay" </dev/null >/dev/null 2>&1 &
   echo $! > "$s/listener-$1.pid"
 }

@@ -1209,6 +1209,14 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveEarlyStopRecordsOnlyWhatRa
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0, kept: true, detail: unseenSummary},
 		{name: "a signal ends ssh during apply", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=137"},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 137.0, kept: true, detail: unseenSummary},
+		{name: "a signal ends ssh during apply at the edge", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=128"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 128.0, kept: true, detail: unseenSummary},
+		{name: "a hangup ends ssh during apply", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=129"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 129.0, kept: true, detail: unseenSummary},
+		{name: "interrupt ends ssh during apply", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=130"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 130.0, kept: true, detail: unseenSummary},
+		{name: "ssh ends during apply before the signal status range", report: "no summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=127"},
+			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 127.0, detail: noSummary},
 		{name: "the connection ends after apply", env: []string{"FAKE_REMOTE_APPLY_EXIT=255"},
 			helper: applied, staged: true, check: true, checkExit: 0.0, apply: true, applyExit: 255.0},
 		{name: "apply stops with an empty summary", report: "empty summary", env: []string{"FAKE_REMOTE_APPLY_EXIT=1", "FAKE_REMOTE_APPLY_UNNAMED=true"},
@@ -1308,7 +1316,12 @@ func TestRemoteAlphaESBinaryDeploymentStageInteractiveHelperCannotStartAfterTheR
 			outputDir, runEnded, batchStatus := filepath.Join(tmpDir, "output"), filepath.Join(tmpDir, "run-ended"), filepath.Join(tmpDir, "batch-status")
 			output, err := runSourcedESBinaryDeploymentHelper(t, h.env(), interactiveESBinaryDeploymentStageShellWithBatch("late-batch", outputDir, tc.batch, fmt.Sprintf(`
     (
-      for ((i = 0; i < 600; i++)); do [[ -e %q ]] && break; sleep 0.1; done
+      found=0
+      for ((i = 0; i < 1100; i++)); do
+        if [[ -e %q ]]; then found=1; break; fi
+        sleep 0.1
+      done
+      if (( ! found )); then echo 'late batch timed out waiting for the run to end' >&2; exit 1; fi
       status=0
       remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" "$@" || status=$?
       printf '%%s\n' "${status}" >%q.new

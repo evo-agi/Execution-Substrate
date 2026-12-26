@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,6 +138,9 @@ func (ws clientStubWorkspace) wantRequestTimeLimits(t *testing.T, run clientScri
 		t.Fatalf("made no requests:\n%s", run.output)
 	}
 	for _, call := range run.calls {
+		if call.FirstArg != "-q" {
+			t.Errorf("%s %s passed first curl argument %q, want -q", call.Method, call.Path, call.FirstArg)
+		}
 		if call.ConnectTimeout != "10" || call.MaxTime != "300" {
 			t.Errorf("%s %s passed --connect-timeout %q and --max-time %q, want 10 and 300", call.Method, call.Path, call.ConnectTimeout, call.MaxTime)
 		}
@@ -499,5 +503,673 @@ func TestClientScriptListFollowsEachSourceForm(t *testing.T) {
 	}
 	if want := "a.sh b_2.sh c.sh d.sh"; strings.Join(got, " ") != want {
 		t.Fatalf("followed %v, want %s", got, want)
+	}
+}
+
+// A heredoc inside a command substitution is parsed by GNU bash 3.2, which
+// macOS ships as /bin/bash, as if its text were shell code: a quote without
+// a partner ends the parse with a syntax error. Newer bash versions and a
+// heredoc outside a command substitution accept the same text.
+type hereDocQuoteProblem struct {
+	line  int
+	quote byte
+}
+
+type hereDocBodyLine struct {
+	number int
+	text   string
+}
+
+type pendingHereDoc struct {
+	delimiter    string
+	stripTabs    bool
+	inCommandSub bool
+	body         []hereDocBodyLine
+}
+
+type shellCommandSub struct {
+	parenDepth int
+	quotes     []byte
+}
+
+var hereDocOpener = regexp.MustCompile(`^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))`)
+
+func quoteProblemName(quote byte) string {
+	switch quote {
+	case '\'':
+		return "single quote"
+	case '"':
+		return "double quote"
+	case '`':
+		return "backtick"
+	}
+	return string(quote)
+}
+
+func shellWordStartsComment(line string, index int) bool {
+	if index == 0 {
+		return true
+	}
+	return strings.ContainsRune(" \t;|&()<>", rune(line[index-1]))
+}
+
+func quoteProblemsInHereDocBody(body []hereDocBodyLine) []hereDocQuoteProblem {
+	type openQuote struct {
+		quote byte
+		line  int
+	}
+	var open []openQuote
+	for _, bodyLine := range body {
+		line := bodyLine.text
+		for i := 0; i < len(line); {
+			c := line[i]
+			top := byte(0)
+			if len(open) > 0 {
+				top = open[len(open)-1].quote
+			}
+			switch top {
+			case '\'':
+				if c == '\'' {
+					open = open[:len(open)-1]
+				}
+				i++
+			case '"':
+				if c == '\\' {
+					if i+1 < len(line) {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if c == '"' {
+					open = open[:len(open)-1]
+					i++
+					continue
+				}
+				if c == '`' {
+					open = append(open, openQuote{quote: c, line: bodyLine.number})
+				}
+				i++
+			case '`':
+				if c == '\\' {
+					if i+1 < len(line) {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if c == '`' {
+					open = open[:len(open)-1]
+				}
+				i++
+			default:
+				if c == '\\' {
+					if i+1 < len(line) {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if c == '\'' || c == '"' || c == '`' {
+					open = append(open, openQuote{quote: c, line: bodyLine.number})
+				}
+				i++
+			}
+		}
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	unmatched := open[len(open)-1]
+	return []hereDocQuoteProblem{{line: unmatched.line, quote: unmatched.quote}}
+}
+
+// findHereDocQuoteProblems returns the unmatched quotes and backticks in the
+// bodies of here-documents that start inside a $( ... ) command substitution.
+// A here-document outside a command substitution is always accepted, and its
+// body is not inspected.
+func findHereDocQuoteProblems(source string) []hereDocQuoteProblem {
+	lines := strings.Split(source, "\n")
+	var problems []hereDocQuoteProblem
+	var pending []*pendingHereDoc
+	var quotes []byte
+	var commandSubs []shellCommandSub
+	for index := 0; index < len(lines); index++ {
+		line := lines[index]
+		lineNumber := index + 1
+		if len(pending) > 0 {
+			current := pending[0]
+			delimiterLine := line
+			if current.stripTabs {
+				delimiterLine = strings.TrimLeft(delimiterLine, "\t")
+			}
+			if delimiterLine == current.delimiter {
+				if current.inCommandSub {
+					problems = append(problems, quoteProblemsInHereDocBody(current.body)...)
+				}
+				pending = pending[1:]
+				continue
+			}
+			current.body = append(current.body, hereDocBodyLine{number: lineNumber, text: line})
+			continue
+		}
+		var linePending []*pendingHereDoc
+		for i := 0; i < len(line); {
+			topQuote := byte(0)
+			if len(quotes) > 0 {
+				topQuote = quotes[len(quotes)-1]
+			}
+			c := line[i]
+			switch topQuote {
+			case '\'':
+				if c == '\'' {
+					quotes = quotes[:len(quotes)-1]
+				}
+				i++
+				continue
+			case '"':
+				if c == '\\' {
+					if i+1 < len(line) {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if c == '"' {
+					quotes = quotes[:len(quotes)-1]
+				} else if c == '`' {
+					quotes = append(quotes, '`')
+				} else if c == '$' && i+1 < len(line) && line[i+1] == '(' {
+					saved := append([]byte(nil), quotes...)
+					commandSubs = append(commandSubs, shellCommandSub{quotes: saved})
+					quotes = nil
+					i += 2
+					continue
+				}
+				i++
+				continue
+			case '`':
+				if c == '\\' {
+					if i+1 < len(line) {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if c == '`' {
+					quotes = quotes[:len(quotes)-1]
+				}
+				i++
+				continue
+			}
+			if c == '\\' {
+				if i+1 < len(line) {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			if c == '#' && shellWordStartsComment(line, i) {
+				break
+			}
+			if c == '\'' || c == '"' || c == '`' {
+				quotes = append(quotes, c)
+				i++
+				continue
+			}
+			if c == '$' && i+1 < len(line) && line[i+1] == '(' {
+				saved := append([]byte(nil), quotes...)
+				commandSubs = append(commandSubs, shellCommandSub{quotes: saved})
+				quotes = nil
+				i += 2
+				continue
+			}
+			if len(commandSubs) > 0 && c == '(' {
+				commandSubs[len(commandSubs)-1].parenDepth++
+				i++
+				continue
+			}
+			if len(commandSubs) > 0 && c == ')' {
+				if commandSubs[len(commandSubs)-1].parenDepth > 0 {
+					commandSubs[len(commandSubs)-1].parenDepth--
+					i++
+					continue
+				}
+				quotes = commandSubs[len(commandSubs)-1].quotes
+				commandSubs = commandSubs[:len(commandSubs)-1]
+				i++
+				continue
+			}
+			if c == '<' && i+1 < len(line) && line[i+1] == '<' && (i+2 >= len(line) || line[i+2] != '<') {
+				if match := hereDocOpener.FindStringSubmatch(line[i:]); match != nil {
+					delimiter := match[2] + match[3] + match[4] + match[5]
+					linePending = append(linePending, &pendingHereDoc{
+						delimiter:    delimiter,
+						stripTabs:    match[1] == "-",
+						inCommandSub: len(commandSubs) > 0,
+					})
+					i += len(match[0])
+					continue
+				}
+			}
+			i++
+		}
+		pending = append(pending, linePending...)
+	}
+	for _, current := range pending {
+		if current.inCommandSub {
+			problems = append(problems, quoteProblemsInHereDocBody(current.body)...)
+		}
+	}
+	return problems
+}
+
+func TestClientScriptsHereDocsInCommandSubstitutionsHavePairedQuotes(t *testing.T) {
+	for _, rel := range clientScriptsForMacOSBash(t) {
+		for _, problem := range findHereDocQuoteProblems(mustRead(t, rel)) {
+			t.Errorf("%s:%d: here-document inside $(...) has an unmatched %s", rel, problem.line, quoteProblemName(problem.quote))
+		}
+	}
+	const heredocInside = "x=$(cat <<'EOF'\n%s\nEOF\n)\n"
+	const heredocOutside = "cat <<'EOF'\n%s\nEOF\n"
+	// Each text below was checked once with /bin/bash -n (GNU bash 3.2.57)
+	// on macOS: unmatched single quotes, double quotes and backticks inside
+	// such a here-document are refused there, and the good texts are accepted.
+	for _, tc := range []struct {
+		name string
+		text string
+		want []hereDocQuoteProblem
+	}{
+		{"paired single quotes", fmt.Sprintf(heredocInside, "a 'b' c"), nil},
+		{"paired double quotes", fmt.Sprintf(heredocInside, `a "b" c`), nil},
+		{"paired backticks", fmt.Sprintf(heredocInside, "a `b` c"), nil},
+		{"apostrophe inside double quotes", fmt.Sprintf(heredocInside, `say "it's" now`), nil},
+		{"double quote inside single quotes", fmt.Sprintf(heredocInside, `say 'a " b'`), nil},
+		{"backtick inside single quotes", fmt.Sprintf(heredocInside, "a '`' b"), nil},
+		{"escaped apostrophe", fmt.Sprintf(heredocInside, `it\'s fine`), nil},
+		{"pair across body lines", fmt.Sprintf(heredocInside, "a '\nb' c"), nil},
+		{"unmatched apostrophe outside", fmt.Sprintf(heredocOutside, "it's"), nil},
+		{"unmatched double quote outside", fmt.Sprintf(heredocOutside, `say "hi`), nil},
+		{"unmatched backtick outside", fmt.Sprintf(heredocOutside, "a `b"), nil},
+		{"unmatched single quote", fmt.Sprintf(heredocInside, "it's"), []hereDocQuoteProblem{{line: 2, quote: '\''}}},
+		{"unmatched double quote", fmt.Sprintf(heredocInside, `say "hi`), []hereDocQuoteProblem{{line: 2, quote: '"'}}},
+		{"unmatched backtick", fmt.Sprintf(heredocInside, "a `b"), []hereDocQuoteProblem{{line: 2, quote: '`'}}},
+		{"unmatched quote on later line", "x=$(cat <<'EOF'\nfirst\nit's\nEOF\n)\n", []hereDocQuoteProblem{{line: 3, quote: '\''}}},
+		{"unmatched backtick inside double quotes", fmt.Sprintf(heredocInside, "say \"a ` b\""), []hereDocQuoteProblem{{line: 2, quote: '`'}}},
+		{"unmatched quote in double-quoted command substitution", "x=\"$(cat <<'EOF'\nit's\nEOF\n)\"\n", []hereDocQuoteProblem{{line: 2, quote: '\''}}},
+		{"paired quote in double-quoted command substitution", "x=\"$(cat <<'EOF'\na 'b' c\nEOF\n)\"\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := findHereDocQuoteProblems(tc.text)
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("problems = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// clientCurlCommand is one curl command start found in shell source.
+type clientCurlCommand struct {
+	line     int
+	after    string
+	lineText string
+}
+
+var (
+	curlCommandWord    = regexp.MustCompile(`\bcurl\b`)
+	curlAssignmentWord = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=.*$`)
+	curlShellC         = regexp.MustCompile(`(?:^|\n|[\s;&|(])(?:/[^\s;&|(]+/)?(?:ba|da)?sh[ \t]+-c[ \t]+$`)
+	curlPrefixWords    = map[string]bool{
+		"if": true, "elif": true, "then": true, "else": true, "do": true,
+		"while": true, "until": true, "!": true, "exec": true, "sudo": true,
+		"time": true, "command": true, "builtin": true, "nohup": true,
+		"env": true, "{": true, "}": true,
+	}
+)
+
+type curlMasker struct {
+	text string
+	out  []byte
+}
+
+type curlHereDoc struct {
+	delimiter string
+	stripTabs bool
+}
+
+func (m *curlMasker) maskCode(i int, stopParen bool, depth int) int {
+	var pending []curlHereDoc
+	for i < len(m.text) {
+		c := m.text[i]
+		if c == '\r' {
+			m.out[i] = ' '
+			i++
+			continue
+		}
+		if c == '\n' {
+			m.out[i] = '\n'
+			i++
+			for _, doc := range pending {
+				i = m.skipHereDoc(i, doc)
+			}
+			pending = nil
+			continue
+		}
+		if c == '#' && (i == 0 || m.text[i-1] == '\n' || m.text[i-1] == '\r' ||
+			shellWordStartsComment(m.text[:i], i)) {
+			for i < len(m.text) && m.text[i] != '\n' {
+				m.out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if c == '\'' {
+			j := strings.IndexByte(m.text[i+1:], '\'')
+			if j < 0 {
+				j = len(m.text)
+			} else {
+				j = i + 1 + j
+			}
+			if curlShellC.MatchString(m.text[:i]) {
+				m.out[i] = ';'
+				bodyStart, bodyEnd := i+1, j
+				subText := m.text[bodyStart:bodyEnd]
+				sub := &curlMasker{text: subText, out: make([]byte, len(subText))}
+				for k := range sub.out {
+					sub.out[k] = ' '
+				}
+				sub.maskCode(0, false, 0)
+				copy(m.out[bodyStart:bodyEnd], sub.out)
+				if j < len(m.text) {
+					m.out[j] = ';'
+				}
+				i = j + 1
+				continue
+			}
+			for k := i; k <= j && k < len(m.text); k++ {
+				if m.text[k] == '\n' {
+					m.out[k] = '\n'
+				} else {
+					m.out[k] = ' '
+				}
+			}
+			i = j + 1
+			continue
+		}
+		if c == '"' {
+			i = m.maskDoubleQuote(i)
+			continue
+		}
+		if c == '`' {
+			j := strings.IndexByte(m.text[i+1:], '`')
+			end := len(m.text)
+			if j >= 0 {
+				end = i + 1 + j
+			}
+			for k := i; k <= end && k < len(m.text); k++ {
+				if m.text[k] == '\n' {
+					m.out[k] = '\n'
+				} else {
+					m.out[k] = ' '
+				}
+			}
+			i = end + 1
+			continue
+		}
+		if c == '<' && i+1 < len(m.text) && m.text[i+1] == '<' &&
+			(i+2 >= len(m.text) || m.text[i+2] != '<') {
+			if match := hereDocOpener.FindStringSubmatch(m.text[i:]); match != nil {
+				delimiter := match[2] + match[3] + match[4] + match[5]
+				if delimiter != "" {
+					pending = append(pending, curlHereDoc{delimiter: delimiter, stripTabs: match[1] == "-"})
+					for k := 0; k < len(match[0]); k++ {
+						m.out[i+k] = ' '
+					}
+					i += len(match[0])
+					continue
+				}
+			}
+		}
+		if stopParen {
+			if c == '(' {
+				depth++
+				m.out[i] = '('
+				i++
+				continue
+			}
+			if c == ')' {
+				if depth == 0 {
+					m.out[i] = ' '
+					return i + 1
+				}
+				depth--
+				m.out[i] = ')'
+				i++
+				continue
+			}
+		}
+		if c == '\\' {
+			m.out[i] = ' '
+			if i+1 < len(m.text) {
+				if m.text[i+1] == '\n' {
+					m.out[i+1] = '\n'
+				} else {
+					m.out[i+1] = ' '
+				}
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		m.out[i] = c
+		i++
+	}
+	return i
+}
+
+func (m *curlMasker) maskDoubleQuote(i int) int {
+	m.out[i] = ' '
+	i++
+	for i < len(m.text) {
+		c := m.text[i]
+		if c == '"' {
+			m.out[i] = ' '
+			return i + 1
+		}
+		if c == '\\' {
+			m.out[i] = ' '
+			if i+1 < len(m.text) {
+				if m.text[i+1] == '\n' {
+					m.out[i+1] = '\n'
+				} else {
+					m.out[i+1] = ' '
+				}
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if c == '$' && i+1 < len(m.text) && m.text[i+1] == '(' {
+			m.out[i] = ' '
+			m.out[i+1] = '('
+			i = m.maskCode(i+2, true, 0)
+			continue
+		}
+		if c == '\n' {
+			m.out[i] = '\n'
+		} else {
+			m.out[i] = ' '
+		}
+		i++
+	}
+	return i
+}
+
+func (m *curlMasker) skipHereDoc(i int, doc curlHereDoc) int {
+	for i < len(m.text) {
+		end := strings.IndexByte(m.text[i:], '\n')
+		lineEnd := len(m.text)
+		next := len(m.text)
+		if end >= 0 {
+			lineEnd = i + end
+			next = lineEnd + 1
+		}
+		for k := i; k < lineEnd; k++ {
+			m.out[k] = ' '
+		}
+		line := strings.TrimSuffix(m.text[i:lineEnd], "\r")
+		if doc.stripTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if next < len(m.text) {
+			m.out[lineEnd] = '\n'
+		}
+		if line == doc.delimiter {
+			return next
+		}
+		i = next
+	}
+	return i
+}
+
+func curlCommandAtStart(masked string, index int) bool {
+	start := index
+	for start > 0 {
+		c := masked[start-1]
+		if c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' ||
+			c == '{' || c == '}' || c == '<' || c == '>' {
+			break
+		}
+		start--
+	}
+	segment := strings.TrimSpace(masked[start:index])
+	if segment == "" {
+		return true
+	}
+	for _, word := range strings.Fields(segment) {
+		if curlPrefixWords[word] || curlAssignmentWord.MatchString(word) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// clientCurlCommands returns each curl command start in shell source. It
+// finds curl after operators, prefixes, parentheses and command
+// substitutions, and leaves alone comments, messages, quoted strings and
+// here-documents.
+func clientCurlCommands(source string) []clientCurlCommand {
+	masker := &curlMasker{text: source, out: make([]byte, len(source))}
+	for i := range masker.out {
+		if source[i] == '\n' {
+			masker.out[i] = '\n'
+		} else {
+			masker.out[i] = ' '
+		}
+	}
+	masker.maskCode(0, false, 0)
+	masked := string(masker.out)
+	lines := strings.Split(source, "\n")
+	var commands []clientCurlCommand
+	for _, loc := range curlCommandWord.FindAllStringIndex(masked, -1) {
+		if !curlCommandAtStart(masked, loc[0]) {
+			continue
+		}
+		line := 1 + strings.Count(masked[:loc[0]], "\n")
+		after := source[loc[1]:]
+		if cut := strings.IndexByte(after, '\n'); cut >= 0 {
+			after = after[:cut]
+		}
+		lineText := ""
+		if line <= len(lines) {
+			lineText = lines[line-1]
+		}
+		commands = append(commands, clientCurlCommand{
+			line:     line,
+			after:    strings.TrimSpace(after),
+			lineText: lineText,
+		})
+	}
+	return commands
+}
+
+func TestClientCurlCommandSearchFindsAndLeavesAlone(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		text string
+		want int
+	}{
+		{"line start", `curl --silent URL`, 1},
+		{"assignment command substitution", `answer="$(curl --silent URL)"`, 1},
+		{"pipe", `printf '{}' | curl --silent URL`, 1},
+		{"and", `true && curl --silent URL`, 1},
+		{"or", `true || curl --silent URL`, 1},
+		{"semicolon", `true; curl --silent URL`, 1},
+		{"subshell", `(curl --silent URL)`, 1},
+		{"substitution", `$(curl --silent URL)`, 1},
+		{"if and exec", "if ! exec curl --silent URL", 1},
+		{"sh c string", `sh -c 'curl --silent URL'`, 1},
+		{"quiet still command", `curl -q --silent URL`, 1},
+		{"comment", `# curl --silent URL`, 0},
+		{"comment after text", "true\n# curl --silent URL\n", 0},
+		{"double quoted message", `echo "curl --silent URL"`, 0},
+		{"message with apostrophe", `echo "the service's curl failed"`, 0},
+		{"assigned message", `detail="curl failed"`, 0},
+		{"single quoted print", `printf '+ curl --silent URL\n'`, 0},
+		{"argument", `require_command curl`, 0},
+		{"echo word", `echo curl --silent URL`, 0},
+		{"here document", "cat <<'EOF'\ncurl --silent URL\nEOF\n", 0},
+		{"unquoted here document", "cat <<EOF\ncurl --silent URL\nEOF\n", 0},
+		{"here document inside substitution", "x=$(cat <<'EOF'\ncurl --silent URL\nEOF\n)\n", 0},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			if got := len(clientCurlCommands(tc.text)); got != tc.want {
+				t.Errorf("found %d curl commands in %q, want %d", got, tc.text, tc.want)
+			}
+		})
+	}
+}
+
+// The client scripts start every curl with -q as its first argument.
+func TestClientScriptsStartEveryCurlWithQ(t *testing.T) {
+	t.Parallel()
+	sites := map[string]int{}
+	for _, rel := range clientScriptsForMacOSBash(t) {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range clientCurlCommands(string(body)) {
+			sites[rel]++
+			if command.after == "" || !strings.HasPrefix(command.after, "-q") ||
+				(len(command.after) > 2 && command.after[2] != ' ' &&
+					command.after[2] != '\t' && command.after[2] != '\'' &&
+					command.after[2] != '"') {
+				t.Errorf("%s:%d starts curl without -q first: %s",
+					rel, command.line, command.lineText)
+			}
+		}
+	}
+	for _, rel := range []string{
+		"scripts/internal/client_failures.sh",
+		"scripts/internal/bringup.sh",
+		"scripts/internal/nomad_acl.sh",
+		"scripts/72_supported_local_setup.sh",
+		"scripts/73_supported_local_proof.sh",
+	} {
+		if sites[rel] == 0 {
+			t.Errorf("%s has no curl command found by the scan", rel)
+		}
 	}
 }

@@ -30,6 +30,120 @@ const (
 		"and look in es.log for a line about this run_id."
 )
 
+const (
+	acceptedRunAdviceSubstrate = "Re-run scripts/01_bringup.sh check, then verify Docker, " +
+		"required runtime-profile images, Nomad leader/client readiness, and ES submit config."
+	acceptedRunAdviceReadiness = "Re-run scripts/01_bringup.sh check and restore service health or prepare-ready state."
+	acceptedRunAdviceInput     = "Check request JSON, env vars, readable file paths, and run_id values."
+	acceptedRunAdviceForgotten = "Check the run_id, and ask with the caller identity that submitted the run: " +
+		"ES gives every other caller this answer. If both are right, Nomad no longer shows the run, " +
+		"and its workload may still be running: ask the operator to check that before you submit it as a new run."
+)
+
+var acceptedRunAdviceForbiddenWords = []string{
+	"publish under",
+	"publish the artifact",
+	"publish again",
+	"publish a ",
+	"submit again",
+	"retry submit",
+	"resubmit",
+	"before retrying",
+	"change the payload",
+	"change the script",
+	"change the request",
+	"change the artifact",
+	"change the command",
+}
+
+func endedRunOutcomeNextStep(runID string) string {
+	return "The run has ended. Do not submit it again. See how it ended with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
+}
+
+func acceptedRunOutcomeNextStep(runID string) string {
+	return "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
+}
+
+// An accepted run goes on, so no category's advice for it may tell the
+// reader to publish, to submit, or to change the payload, the script or the
+// request. The advice for a run that was not accepted keeps its text.
+func TestAcceptedRunCategoryAdviceDoesNotAskForAnotherRequest(t *testing.T) {
+	for _, category := range []string{
+		authCategory,
+		trustCategory,
+		runtimeConfigCategory,
+		readinessCategory,
+		substrateCategory,
+		endedRunExecutionFailureCategory,
+		inputCategory,
+		policyRefusalCategory,
+	} {
+		category := category
+		causes := []string{""}
+		if category == readinessCategory {
+			causes = []string{"", "logs_unavailable", "result_unavailable"}
+		}
+		if category == endedRunExecutionFailureCategory {
+			causes = []string{"", "exit_code_7", "execution_timeout"}
+		}
+		if category == inputCategory {
+			causes = []string{"", "curl_certificate_verify", "curl_certificate_verify_60", "execution_not_found"}
+		}
+		for _, cause := range causes {
+			cause := cause
+			name := category
+			if cause != "" {
+				name = category + "/" + cause
+			}
+			t.Run(name, func(t *testing.T) {
+				advice, err := runClientFailuresFunction(
+					t,
+					"client_next_step_for_category",
+					category,
+					"execution",
+					cause,
+					"false",
+				)
+				if err != nil {
+					t.Fatalf("next step: %v %s", err, advice)
+				}
+				lower := strings.ToLower(advice)
+				for _, wrong := range acceptedRunAdviceForbiddenWords {
+					if strings.Contains(lower, wrong) {
+						t.Errorf("advice for accepted run tells reader %q: %s", wrong, advice)
+					}
+				}
+				if category == policyRefusalCategory && !strings.Contains(advice, "Only the operator can manage workload grants, so ask the operator.") {
+					t.Errorf("advice for an accepted policy refusal names no clear owner: %s", advice)
+				}
+				if category == policyRefusalCategory && (strings.Contains(advice, "ask them") || strings.Contains(advice, "manage them")) {
+					t.Errorf("advice for an accepted policy refusal still says them: %s", advice)
+				}
+				if !strings.Contains(advice, "scripts/70_diagnostics.sh ") {
+					t.Errorf("advice lacks diagnostics command: %s", advice)
+				}
+			})
+		}
+	}
+}
+
+func outcomeNextStep(runID string, ended bool, advice string, categoryKey string) string {
+	lead := acceptedRunOutcomeNextStep(runID)
+	if ended {
+		lead = endedRunOutcomeNextStep(runID)
+	}
+	if advice == "" {
+		return lead
+	}
+	if categoryKey == "execution" {
+		end := " Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id, " +
+			"or scripts/70_diagnostics.sh --category execution otherwise, to collect the bounded diagnostics bundle. " +
+			"See \"" + repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md") + "\" for the troubleshooting matrix."
+		return lead + " " + advice + end
+	}
+	return lead + " " + advice + clientFailureAdviceEnd(categoryKey)
+}
+
 // endedRunCurlProgram stands in for curl for the ended-run rows. Each answer
 // is a raw body, so the tests compare the bytes the script received and the
 // bytes it wrote instead of encoding them with the script's own shape.
@@ -82,8 +196,12 @@ def wait_for_release(marker_env, release_env):
     with open(marker, "w", encoding="utf-8") as handle:
         handle.write("request waiting\n")
     release = os.environ.get(release_env)
-    while not release or not os.path.exists(release):
+    deadline = time.monotonic() + 110
+    while (not release or not os.path.exists(release)) and time.monotonic() < deadline:
         time.sleep(0.02)
+    if not release or not os.path.exists(release):
+        sys.stderr.write("stand-in curl timed out waiting for its release file\n")
+        raise SystemExit(1)
 
 if path == "/v1/artifacts:publish":
     wait_for_release("STUB_PUBLISH_WAIT_MARKER", "STUB_PUBLISH_WAIT_RELEASE")
@@ -97,6 +215,17 @@ if path.endswith("/logs"):
     wait_for_release("STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
 if path.endswith("/result"):
     wait_for_release("STUB_RESULT_WAIT_MARKER", "STUB_RESULT_WAIT_RELEASE")
+
+if path.endswith("/status") and os.environ.get("STUB_STATUS_CURL_EXIT"):
+    detail = os.environ.get("STUB_STATUS_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_STATUS_CURL_EXIT"]))
+if path.endswith("/logs") and os.environ.get("STUB_LOGS_CURL_EXIT"):
+    detail = os.environ.get("STUB_LOGS_STDERR", "")
+    if detail:
+        sys.stderr.write(detail)
+    raise SystemExit(int(os.environ["STUB_LOGS_CURL_EXIT"]))
 
 status = 404
 answer = b'{"code":"not_found"}'
@@ -137,6 +266,9 @@ elif path.endswith("/status"):
     if terminal and ended_marker and not os.path.exists(ended_marker):
         with open(ended_marker, "w", encoding="utf-8") as handle:
             handle.write(str(time.time()))
+    if os.environ.get("STUB_STATUS_STATUS"):
+        status = int(os.environ["STUB_STATUS_STATUS"])
+        answer = os.environ.get("STUB_STATUS_BODY", "").encode("utf-8")
 elif path.endswith("/logs"):
     mode = os.environ.get("STUB_LOGS_MODE", "ok")
     calls = request_count(path)
@@ -173,6 +305,9 @@ elif path.endswith("/logs"):
         status, answer = 200, b'STUB-WORKLOAD-LOG-SECOND\n'
     else:
         status, answer = 200, b'STUB-WORKLOAD-LOG\n'
+    if os.environ.get("STUB_LOGS_STATUS"):
+        status = int(os.environ["STUB_LOGS_STATUS"])
+        answer = os.environ.get("STUB_LOGS_BODY", "").encode("utf-8")
 elif path.endswith("/result"):
     mode = os.environ.get("STUB_RESULT_MODE", "ok")
     calls = request_count(path)
@@ -621,6 +756,209 @@ func TestLifecycleKeepsNotReadyAndOtherLogAnswers(t *testing.T) {
 	}
 }
 
+func endedRunStderrNextStep(t *testing.T, stderr string) string {
+	t.Helper()
+	found := 0
+	got := ""
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "next: ") {
+			found++
+			got = strings.TrimPrefix(line, "next: ")
+		}
+	}
+	if found != 1 {
+		t.Fatalf("stderr holds %d next lines, want 1:\n%s", found, stderr)
+	}
+	return got
+}
+
+// A failure of a status or logs request after ES accepted the submit starts
+// its next step with the accepted-run sentence, or with the ended-run sentence
+// once the run has ended, and then the category's repair advice without a
+// retry instruction. The whole next step is compared, on stderr and in
+// summary.json.
+func TestExecuteLoopPostAcceptanceFailuresNameTheRun(t *testing.T) {
+	const (
+		status503Body  = `{"success":false,"error":"execution runtime is unavailable","code":"execution_runtime_unavailable"}`
+		status404Body  = `{"success":false,"error":"execution was not found","code":"execution_not_found"}`
+		logs503Body    = `{"success":false,"error":"execution runtime is unavailable","code":"execution_runtime_unavailable"}`
+		logs404Body    = `{"success":false,"error":"execution was not found","code":"execution_not_found"}`
+		logsConflict   = "logs conflict without a code"
+		curlTimeout    = "curl: (28) Operation timed out after 1000 milliseconds\n"
+		statusRawError = "internal server error"
+	)
+	for _, tc := range []struct {
+		name         string
+		env          map[string]string
+		wantPhase    string
+		wantCategory string
+		wantNext     string
+	}{
+		{
+			name:         "status 503 before the run ended",
+			env:          map[string]string{"STUB_STATUS_STATUS": "503", "STUB_STATUS_BODY": status503Body},
+			wantPhase:    "execution",
+			wantCategory: substrateCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceSubstrate, "substrate"),
+		},
+		{
+			name:         "status 404 before the run ended",
+			env:          map[string]string{"STUB_STATUS_STATUS": "404", "STUB_STATUS_BODY": status404Body},
+			wantPhase:    "execution",
+			wantCategory: inputCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceForgotten, "input"),
+		},
+		{
+			name: "status with no answer before the run ended",
+			env: map[string]string{
+				"STUB_STATUS_CURL_EXIT": "28",
+				"STUB_STATUS_STDERR":    curlTimeout,
+			},
+			wantPhase:    "execution",
+			wantCategory: readinessCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceReadiness, "readiness"),
+		},
+		{
+			name:         "status 503 answer that is not JSON",
+			env:          map[string]string{"STUB_STATUS_STATUS": "503", "STUB_STATUS_BODY": statusRawError},
+			wantPhase:    "execution",
+			wantCategory: substrateCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceSubstrate, "substrate"),
+		},
+		{
+			name: "logs 503 while the run runs",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "running",
+				"STUB_LOGS_STATUS": "503",
+				"STUB_LOGS_BODY":   logs503Body,
+			},
+			wantPhase:    "logs",
+			wantCategory: substrateCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceSubstrate, "substrate"),
+		},
+		{
+			name: "logs 404 while the run runs",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "running",
+				"STUB_LOGS_STATUS": "404",
+				"STUB_LOGS_BODY":   logs404Body,
+			},
+			wantPhase:    "logs",
+			wantCategory: inputCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceForgotten, "input"),
+		},
+		{
+			name: "logs with no answer while the run runs",
+			env: map[string]string{
+				"STUB_STATUS_MODE":    "running",
+				"STUB_LOGS_CURL_EXIT": "28",
+				"STUB_LOGS_STDERR":    curlTimeout,
+			},
+			wantPhase:    "logs",
+			wantCategory: readinessCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceReadiness, "readiness"),
+		},
+		{
+			name: "logs 409 with an answer that is not JSON while the run runs",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "running",
+				"STUB_LOGS_STATUS": "409",
+				"STUB_LOGS_BODY":   logsConflict,
+			},
+			wantPhase:    "logs",
+			wantCategory: inputCategory,
+			wantNext:     outcomeNextStep(endedRunID, false, acceptedRunAdviceInput, "input"),
+		},
+		{
+			name: "logs 503 after the run ended",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "terminal_zero",
+				"STUB_LOGS_STATUS": "503",
+				"STUB_LOGS_BODY":   logs503Body,
+			},
+			wantPhase:    "logs",
+			wantCategory: substrateCategory,
+			wantNext:     outcomeNextStep(endedRunID, true, acceptedRunAdviceSubstrate, "substrate"),
+		},
+		{
+			name: "logs 404 after the run ended",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "terminal_zero",
+				"STUB_LOGS_STATUS": "404",
+				"STUB_LOGS_BODY":   logs404Body,
+			},
+			wantPhase:    "logs",
+			wantCategory: inputCategory,
+			wantNext:     outcomeNextStep(endedRunID, true, acceptedRunAdviceInput, "input"),
+		},
+		{
+			name: "logs with no answer after the run ended",
+			env: map[string]string{
+				"STUB_STATUS_MODE":    "terminal_zero",
+				"STUB_LOGS_CURL_EXIT": "28",
+				"STUB_LOGS_STDERR":    curlTimeout,
+			},
+			wantPhase:    "logs",
+			wantCategory: readinessCategory,
+			wantNext:     outcomeNextStep(endedRunID, true, acceptedRunAdviceReadiness, "readiness"),
+		},
+		{
+			name: "logs 409 with an answer that is not JSON after the run ended",
+			env: map[string]string{
+				"STUB_STATUS_MODE": "terminal_zero",
+				"STUB_LOGS_STATUS": "409",
+				"STUB_LOGS_BODY":   logsConflict,
+			},
+			wantPhase:    "logs",
+			wantCategory: inputCategory,
+			wantNext:     outcomeNextStep(endedRunID, true, acceptedRunAdviceInput, "input"),
+		},
+		{
+			name: "logs gone after the run ended still says the run ended",
+			env: map[string]string{
+				"STUB_STATUS_MODE":      "terminal_nonzero",
+				"STUB_EXIT_CODE":        "7",
+				"STUB_LOGS_MODE":        "gone",
+				"POLL_INTERVAL_SECONDS": "1",
+			},
+			wantPhase:    "execution",
+			wantCategory: endedRunExecutionFailureCategory,
+			wantNext:     outcomeNextStep(endedRunID, true, executionOutcomeAdvice(), "execution"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newEndedRunStubWorkspace(t)
+			env := map[string]string{
+				"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":      "",
+			}
+			for name, value := range tc.env {
+				env[name] = value
+			}
+			run := ws.runEndedRunScript(t, "scripts/60_execute_loop.sh", endedRunLoopArgs(t, 10), env)
+			raw, summary := readEndedRunSummary(t, run)
+			if summary.FailedPhase != tc.wantPhase ||
+				summary.FailureCategory != tc.wantCategory ||
+				summary.NextStep != tc.wantNext {
+				t.Fatalf("summary %+v, want phase %q, category %q, next %q: %s", summary, tc.wantPhase, tc.wantCategory, tc.wantNext, raw)
+			}
+			if got := endedRunStderrNextStep(t, run.stderr); got != tc.wantNext {
+				t.Errorf("stderr next step %q, want %q:\n%s", got, tc.wantNext, run.combined)
+			}
+			for _, wrong := range []string{"before retrying execution", "before retrying logs"} {
+				if strings.Contains(summary.NextStep, wrong) || strings.Contains(run.stderr, wrong) {
+					t.Errorf("next step contains %q:\n%s", wrong, run.combined)
+				}
+			}
+		})
+	}
+}
+
+func executionOutcomeAdvice() string {
+	return "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, " +
+		"including successful, failed, canceled, lost, and ambiguous outcomes."
+}
+
 func TestExecuteLoopReportsEndedRunWhenLogsAreGone(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -1026,7 +1364,7 @@ func TestExecuteLoopResultUnavailableRetriesThenSucceedsOrReportsReadiness(t *te
 			"http status: 409",
 			"service code: result_unavailable",
 			"message: execution result bundle is not available",
-			"next: "+endedRunResultUnavailableAdvice+clientFailureAdviceEnd("readiness"),
+			"next: "+outcomeNextStep(endedRunID, true, endedRunResultUnavailableAdvice, "readiness"),
 		)
 		if strings.Contains(run.combined, "Check request JSON") {
 			t.Errorf("result_unavailable advice mentions the request JSON:\n%s", run.combined)
@@ -1129,6 +1467,17 @@ func TestExecuteLoopReportsOtherResultAnswers(t *testing.T) {
 				summary.Message != tc.wantMsg ||
 				summary.ResultAvailable {
 				t.Fatalf("summary %+v, want result failure %d %s: %s", summary, tc.wantStatus, tc.wantCat, raw)
+			}
+			advice := acceptedRunAdviceInput
+			key := "input"
+			if tc.wantCat == substrateCategory {
+				advice = acceptedRunAdviceSubstrate
+				key = "substrate"
+			}
+			wantNext := outcomeNextStep(endedRunID, true, advice, key)
+			if summary.NextStep != wantNext || endedRunStderrNextStep(t, run.stderr) != wantNext {
+				t.Errorf("next step summary %q, stderr %q, want %q:\n%s",
+					summary.NextStep, endedRunStderrNextStep(t, run.stderr), wantNext, run.combined)
 			}
 			resultPath := "/v1/executions/" + endedRunID + "/result"
 			if got := endedRunCallsTo(run.calls, resultPath); got != 1 {

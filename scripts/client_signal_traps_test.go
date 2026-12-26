@@ -24,21 +24,43 @@ func TestClientHelpersTrapSignalsOnlyInTheBashOfMacOS(t *testing.T) {
 	t.Parallel()
 	const script = `source "$1" || exit 1
 folder=$2
+export PATH="$folder:$PATH"
 CA_CERT=ca.pem
 stub_exit=0
 exec 5>&1
-state() { echo "[$1]" >&5; trap -p >&5; }
-rm() { state "before curl"; command rm "$@"; }
-curl() { state "during curl"; printf 200; return "${stub_exit}"; }
+state() {
+  trap - DEBUG
+  echo "[$1]" >&5
+  trap -p >&5
+  trap 'debug_hook "${BASH_COMMAND}"' DEBUG
+}
+debug_hook() {
+  if [[ "${BASH_COMMAND}" == "sh -c "* || "${BASH_COMMAND}" == "/bin/sh -c "* ]]; then
+    trap - DEBUG
+    echo "[during curl]" >&5
+    trap -p >&5
+    trap 'debug_hook "${BASH_COMMAND}"' DEBUG
+  fi
+}
+trap 'debug_hook "${BASH_COMMAND}"' DEBUG
+rm() {
+  if [[ "$*" == *client-run-request-status* ]]; then
+    state "before curl"
+  fi
+  command rm "$@"
+}
 request() {
   local answer=""
   client_run_request GET https://es.stub.test/ "" "${folder}/response" "" cert.pem key.pem "${folder}/stderr" answer || echo "exit $?"
 }
+export STUB_CURL_EXIT
 echo "${BASH_VERSINFO[0]}"
 state "sourced"
+STUB_CURL_EXIT=0
 request
 state "after curl"
 stub_exit=52
+STUB_CURL_EXIT=52
 request
 state "after a failed curl"
 TMPDIR="${folder}/missing"
@@ -48,8 +70,15 @@ state "without a temporary folder"`
 	if runtime.GOOS == "darwin" {
 		bash = "/bin/bash"
 	}
-	cmd := exec.Command(bash, "-c", script, "client-signal-traps-test", repoPath("scripts/internal/client_failures.sh"), t.TempDir())
+	folder := t.TempDir()
+	curlStandIn := "#!/bin/sh\nprintf '200'\nexit \"${STUB_CURL_EXIT:-0}\"\n"
+	if err := os.WriteFile(filepath.Join(folder, "curl"), []byte(curlStandIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, "-c", script, "client-signal-traps-test", repoPath("scripts/internal/client_failures.sh"), folder)
 	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = environmentWithValues(os.Environ(),
+		"PATH="+folder+string(os.PathListSeparator)+os.Getenv("PATH"))
 	output, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("bash: %v\n%s", err, output)
@@ -64,11 +93,15 @@ state "without a temporary folder"`
 		exit = "trap -- ':' EXIT\n"
 		idle = exit + trap("HUP") + trap("INT") + trap("TERM")
 	}
-	during := "[before curl]\n" + idle + "[during curl]\n" + exit + trap("INT")
+	status := "trap -- 'client_request_hup=\"true\"' SIGHUP\n" + trap("INT")
+	if version == "3" {
+		status = exit + status + trap("TERM")
+	}
+	during := "[before curl]\n" + status + "[during curl]\n" + exit + trap("INT")
 	want := "[sourced]\n" + idle +
 		during + "[after curl]\n" + idle +
 		during + "exit 52\n[after a failed curl]\n" + idle +
-		"exit 7\n[without a temporary folder]\n" + idle
+		"exit 125\n[without a temporary folder]\n" + idle
 	if got != want {
 		t.Errorf("bash %s has these traps:\n%s\nwant:\n%s", version, got, want)
 	}

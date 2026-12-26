@@ -27,12 +27,24 @@ client_require_readable_file_or_die "${PHASE}" "CALLER_CERT" "${CALLER_CERT}"
 client_require_readable_file_or_die "${PHASE}" "CALLER_KEY" "${CALLER_KEY}"
 client_require_json_file_or_die "${PHASE}" "PREPARE_JSON" "${PREPARE_JSON}"
 
-tmp_response="$(mktemp)"
-tmp_stderr="$(mktemp)"
-trap 'trap "" INT TERM HUP PIPE; rm -f "${tmp_response}" "${tmp_stderr}"; client_cleanup_request_status_files' EXIT
+prepare_response_existed_before="false"
+tmp_response=""
+tmp_stderr=""
+cleanup() {
+  trap '' INT TERM HUP PIPE
+  client_stop_active_request
+  rm -f "${tmp_response}" "${tmp_stderr}"
+  client_cleanup_request_status_files
+}
+trap cleanup EXIT
 # A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
 trap '' PIPE
+client_create_temporary_file "${PHASE}" tmp_response
+client_create_temporary_file "${PHASE}" tmp_stderr
 
+if [[ -n "${PREPARE_RESPONSE:-}" && -f "${PREPARE_RESPONSE}" ]]; then
+  prepare_response_existed_before="true"
+fi
 client_print_request_line POST "${PREPARE_URL}" "${PREPARE_JSON}" "${ES_RESOLVE:-}" "${CALLER_CERT}" "${CALLER_KEY}"
 
 prepare_status=""
@@ -40,10 +52,14 @@ if client_run_request POST "${PREPARE_URL}" "${PREPARE_JSON}" "${tmp_response}" 
   :
 else
   curl_exit=$?
-  if [[ -n "${PREPARE_RESPONSE:-}" ]]; then
-    cp "${tmp_response}" "${PREPARE_RESPONSE}" 2>/dev/null || true
-  fi
+  client_save_failed_response "${PREPARE_RESPONSE:-}" "${tmp_response}"
   client_report_transport_failure "${PHASE}" "${curl_exit}" "${tmp_stderr}" "${PREPARE_URL}"
+  if [[ "${CLIENT_RESPONSE_SAVE_FAILED}" == "true" ]]; then
+    client_print_response_save_failure "${PHASE}" "${PREPARE_RESPONSE}"
+  fi
+  if client_saved_answer_was_left_alone "${PREPARE_RESPONSE:-}" "${prepare_response_existed_before}"; then
+    client_print_unchanged_saved_answer "${PREPARE_RESPONSE}"
+  fi
   exit "${curl_exit}"
 fi
 

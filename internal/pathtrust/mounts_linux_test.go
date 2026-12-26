@@ -390,7 +390,7 @@ try:
 except check["Refusal"] as refusal:
     print(refusal)
 `, testutil.Path("scripts/internal/service_paths_host_check.py"), setup, folder, os.Geteuid(), launcher, os.Geteuid())
-	command := exec.Command("python3", "-I", "-c", ask)
+	command := exec.Command("python3", "-I", "-B", "-c", ask)
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	if err != nil {

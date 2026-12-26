@@ -53,7 +53,7 @@ func rulesWriteTLSConfig(t *testing.T, nomad map[string]any) string {
 func rulesRunTLSIdentityInDir(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
 	tool := filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "nomad_tls_identity.py")
-	command := exec.Command("python3", append([]string{"-I", tool}, args...)...)
+	command := exec.Command("python3", append([]string{"-I", "-B", tool}, args...)...)
 	command.Dir = dir
 	command.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output, err := command.CombinedOutput()

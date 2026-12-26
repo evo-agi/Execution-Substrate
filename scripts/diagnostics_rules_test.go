@@ -1238,14 +1238,32 @@ func TestDiagnosticsRulesOutputDirectoryDefaultsAndOverrides(t *testing.T) {
 		}
 	})
 	for _, category := range []string{"readiness", "runtime-config", "substrate"} {
-		t.Run("aborts_when_a_log_cannot_be_copied_after_the_checks_of_"+category, func(t *testing.T) {
+		t.Run("writes_the_bundle_when_no_log_can_be_copied_after_the_checks_of_"+category, func(t *testing.T) {
 			stub := newDiagnosticsRulesStub(t)
 			writeExecutable(t, filepath.Join(stub.ws.dir, "rules-bin"), "cp", "#!/bin/sh\necho 'cp stand-in: no space left' >&2\nexit 1\n")
 			args := []string{"--category", category, "--output-dir", filepath.Join(stub.ws.dir, "bundles")}
 			extra := map[string]string{"BRINGUP_DIR": clientDiagnosticsRulesCopyLogs(t, stub.ws), "NOMAD_ADDR": "https://nomad.stub.test:4646"}
 			run := stub.clientDiagnosticsRulesRun(t, "scripts/70_diagnostics.sh", args, extra)
-			if run.exitCode == 0 || strings.Contains(run.output, "diagnostics bundle ready") || !strings.Contains(run.output, "cp stand-in: no space left") {
-				t.Errorf("exit code %d after a failed copy:\n%s", run.exitCode, run.output)
+			if run.exitCode != 0 || !strings.Contains(run.output, "diagnostics bundle ready") {
+				t.Fatalf("exit code %d after a failed copy:\n%s", run.exitCode, run.output)
+			}
+			bundleDir := clientDiagnosticsRulesOutputValue(t, run.output, "bundle_dir")
+			logs := 0
+			for _, service := range []string{"ars", "egs", "ags", "es", "nomad"} {
+				if !strings.Contains(readDiagnosticsBundleFile(t, bundleDir, "components.tsv"), "log:"+service+"\t") {
+					continue
+				}
+				logs++
+				if got := diagnosticsComponentStatus(t, bundleDir, "log:"+service); got != "failed" {
+					t.Errorf("log:%s status %q, want failed", service, got)
+				}
+				note := readDiagnosticsBundleFile(t, bundleDir, "logs/"+service+".log.missing")
+				if !strings.HasPrefix(note, "bring-up log could not be copied: ") {
+					t.Errorf("logs/%s.log.missing is %q", service, note)
+				}
+			}
+			if logs == 0 {
+				t.Fatalf("the bundle of %s names no log:\n%s", category, run.output)
 			}
 		})
 	}
@@ -2026,8 +2044,8 @@ func TestDiagnosticsRulesRunBundleReportsTemporaryFileFailure(t *testing.T) {
 	}
 	for _, rel := range []string{"run/status.stderr", "run/logs.stderr"} {
 		body := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, rel))
-		if !strings.Contains(body, "curl_exit=7") {
-			t.Errorf("%s lacks curl_exit=7:\n%s", rel, body)
+		if !strings.Contains(body, "curl_exit=125") {
+			t.Errorf("%s lacks curl_exit=125:\n%s", rel, body)
 		}
 	}
 	for _, rel := range []string{"run/status.http", "run/logs.http"} {

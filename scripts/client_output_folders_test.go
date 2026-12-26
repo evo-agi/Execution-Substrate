@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -59,6 +60,104 @@ var clientOutputFolders = []clientOutputFolder{
 			"A bundle is a new directory that only the caller can open.",
 		},
 	},
+}
+
+const (
+	clientOutputFolderOtherAccount    = 4242
+	clientOutputFolderOldNextStep     = "Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+	clientOutputFolderSandboxNextStep = "The script cannot tell accounts apart in this sandbox, so run it outside the sandbox and retry."
+)
+
+// clientOutputFolderOwnerPython is a stand-in for python3 that can report one
+// folder as another account and choose what the overflow user file says. It
+// runs the helper's own code from stdin like the real interpreter does.
+const clientOutputFolderOwnerPython = `#!/bin/sh
+PATH=${PATH#*:}
+shift 2
+exec python3 -I -c '
+import builtins
+import io
+import os
+import sys
+
+code = sys.stdin.read()
+overflow_text = os.environ.get("OVERFLOWUID_TEXT")
+owner_path = os.environ.get("OWNER_PATH", "")
+owner_uid = int(os.environ.get("OWNER_UID", "-1"))
+look = os.lstat
+real_open = builtins.open
+
+def fake_open(file, *args, **kwargs):
+    if os.fspath(file) == "/proc/sys/kernel/overflowuid":
+        if overflow_text == "missing":
+            raise FileNotFoundError(2, "No such file or directory", file)
+        if overflow_text == "unreadable":
+            raise PermissionError(13, "Permission denied", file)
+        if overflow_text == "directory":
+            raise IsADirectoryError(21, "Is a directory", file)
+        if overflow_text == "empty":
+            return io.StringIO("")
+        if overflow_text == "malformed":
+            return io.StringIO("not-a-number\n")
+        if overflow_text is not None:
+            return io.StringIO(overflow_text)
+    return real_open(file, *args, **kwargs)
+
+def altered_look(path, *args, **kwargs):
+    info = look(path, *args, **kwargs)
+    if owner_path and os.fspath(path) == owner_path:
+        values = list(info)
+        values[4] = owner_uid
+        return os.stat_result(values)
+    return info
+
+builtins.open = fake_open
+os.lstat = altered_look
+exec(compile(code, "check", "exec"))
+' "$@"
+`
+
+func installClientOutputFolderOwnerPython(t *testing.T, bin string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte(clientOutputFolderOwnerPython), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clientOutputFolderEnv(extra ...string) []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "SUDO_UID=") {
+			env = append(env, entry)
+		}
+	}
+	return append(env, extra...)
+}
+
+func requireClientOutputFolderRefusal(t *testing.T, output string, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("wanted a refusal, got success:\n%s", output)
+	}
+	if output != want {
+		t.Errorf("refusal (exit error %v) does not match:\ngot:\n%s\nwant:\n%s", err, output, want)
+	}
+}
+
+func clientOutputFolderOverflowUID(t *testing.T) (int, bool) {
+	t.Helper()
+	text, err := os.ReadFile("/proc/sys/kernel/overflowuid")
+	if os.IsNotExist(err) {
+		return 0, false
+	}
+	if err != nil {
+		t.Fatalf("read /proc/sys/kernel/overflowuid: %v", err)
+	}
+	uid, err := strconv.Atoi(strings.TrimSpace(string(text)))
+	if err != nil {
+		t.Fatalf("parse /proc/sys/kernel/overflowuid %q: %v", text, err)
+	}
+	return uid, true
 }
 
 // clientPrivateTempDir is the real path of a new temporary folder that a helper
@@ -200,7 +299,8 @@ func TestDiagnosticsOutputDirOptionNamesTheBundlesParent(t *testing.T) {
 // A helper sends requests from its folder, so it makes none where another
 // account could put a different folder in its place.
 func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
-	const everyone, group, other = "can be changed by every account", "can be changed by its group", "belongs to another account (uid 65534)"
+	const everyone, group = "can be changed by every account", "can be changed by its group"
+	other := fmt.Sprintf("belongs to another account (uid %d)", clientOutputFolderOtherAccount)
 	for _, tool := range clientOutputFolders {
 		t.Run(filepath.Base(tool.script), func(t *testing.T) {
 			for _, tc := range []struct {
@@ -232,8 +332,8 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 				{name: "one of root's that its group can write", mode: 0o775, ofRoot: true, base: "shared/mine", problem: group},
 				{name: "one that its group can write and that is sticky", mode: 0o1770, base: "shared"},
 				{name: "one that its group and others can only read", mode: 0o755, base: "shared"},
-				{name: "one of another account", mode: 0o755, owner: remoteAlphaOutputDirOtherAccount, base: "shared/mine", problem: other},
-				{name: "a sticky one of another account", mode: 0o1777, owner: remoteAlphaOutputDirOtherAccount, base: "shared", problem: other},
+				{name: "one of another account", mode: 0o755, owner: clientOutputFolderOtherAccount, base: "shared/mine", problem: other},
+				{name: "a sticky one of another account", mode: 0o1777, owner: clientOutputFolderOtherAccount, base: "shared", problem: other},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ws := newClientStubWorkspace(t)
@@ -263,7 +363,12 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					if tc.base == "link" {
 						base = mine
 					}
-					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base + " is refused: " + shared + " " + tc.problem + "\nnext: Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry.\n"
+					nextStep := clientOutputFolderOldNextStep
+					if setting != "TMPDIR" {
+						nextStep = "Run chmod go-w on the folder named last if it is yours, or name another output folder with " + tool.base + ", then retry."
+					}
+					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base +
+						" is refused: " + shared + " " + tc.problem + "\nnext: " + nextStep + "\n"
 					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
 						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
 					}
@@ -273,6 +378,145 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					requireEmptyDir(t, mine)
 					if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
 						t.Errorf("%s holds %v (%v), want nothing new", shared, entries, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// When a folder below / belongs to the overflow user, or / itself is refused,
+// the helper cannot tell accounts apart in a sandbox and says to run there
+// instead of naming a chmod. A folder of another account keeps the old step,
+// and a machine without /proc/sys/kernel/overflowuid treats every owner as
+// another account.
+func TestClientOutputFolderRefusalNamesASandboxWhenAccountsCannotBeToldApart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rootFolder bool
+		ownerUID   string
+		overflow   string
+		next       string
+	}{
+		{
+			name:     "an overflow owner below the root",
+			ownerUID: "4242",
+			overflow: "4242\n",
+			next:     clientOutputFolderSandboxNextStep,
+		},
+		{
+			name:       "the root folder with another overflow user configured",
+			rootFolder: true,
+			ownerUID:   "4242",
+			overflow:   "65534\n",
+			next:       clientOutputFolderSandboxNextStep,
+		},
+		{
+			name:       "the root folder without an overflow user file",
+			rootFolder: true,
+			ownerUID:   "65534",
+			overflow:   "missing",
+			next:       clientOutputFolderSandboxNextStep,
+		},
+		{
+			name:     "another account below the root",
+			ownerUID: "4242",
+			overflow: "65534\n",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "another account below the root without an overflow user file",
+			ownerUID: "65534",
+			overflow: "missing",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "an overflow user file that cannot be read",
+			ownerUID: "65534",
+			overflow: "unreadable",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "an empty overflow user file",
+			ownerUID: "65534",
+			overflow: "empty",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "a malformed overflow user file",
+			ownerUID: "65534",
+			overflow: "malformed",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "an overflow user file that is a directory",
+			ownerUID: "65534",
+			overflow: "directory",
+			next:     clientOutputFolderOldNextStep,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := clientPrivateTempDir(t)
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			installClientOutputFolderOwnerPython(t, bin)
+			shared := filepath.Join(dir, "shared")
+			if err := os.Mkdir(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ownerPath := shared
+			if tc.rootFolder {
+				ownerPath = "/"
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("SUDO_UID", "")
+			t.Setenv("OWNER_PATH", ownerPath)
+			t.Setenv("OWNER_UID", tc.ownerUID)
+			t.Setenv("OVERFLOWUID_TEXT", tc.overflow)
+			output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", shared, "run")
+			want := "test: failed\nfailure category: invalid input\nmessage: the output folder " + shared +
+				" is refused: " + ownerPath + " belongs to another account (uid " + tc.ownerUID + ")\nnext: " + tc.next
+			requireClientOutputFolderRefusal(t, output, err, want)
+			requireEmptyDir(t, shared)
+		})
+	}
+}
+
+// Both client helpers refuse their default and named output folders with the
+// sandbox next step when the root folder belongs to another account, and send
+// no request first.
+func TestClientHelpersRefuseAnOutputFolderInASandbox(t *testing.T) {
+	for _, tool := range clientOutputFolders {
+		t.Run(filepath.Base(tool.script), func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				base bool
+			}{
+				{name: "the default output folder"},
+				{name: "a named output folder", base: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ws := newClientStubWorkspace(t)
+					installClientOutputFolderOwnerPython(t, ws.bin)
+					parent := ws.dir
+					extra := map[string]string{
+						"OWNER_PATH":       "/",
+						"OWNER_UID":        "4242",
+						"OVERFLOWUID_TEXT": "65534\n",
+					}
+					if tc.base {
+						parent = filepath.Join(ws.dir, "named")
+						extra[tool.base] = parent
+					}
+					run := ws.run(t, "bash", tool.script, tool.args(t), extra)
+					want := tool.phase + ": failed\nfailure category: invalid input\n" +
+						"message: the output folder " + parent + " is refused: / belongs to another account (uid 4242)\n" +
+						"next: " + clientOutputFolderSandboxNextStep + "\n"
+					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
+						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s",
+							run.exitCode, stubCallPaths(run.calls), want, run.output)
 					}
 				})
 			}
@@ -562,8 +806,8 @@ echo 20260102T030405Z
 	}
 }
 
-// With no TMPDIR either, a helper asks for a folder in /tmp. It stops when it
-// gets none.
+// With no TMPDIR either, a helper asks for a folder in /tmp. When it cannot
+// make that folder it stops with the temporary-file cause and sends no request.
 func TestClientHelpersStopWithoutAnOutputFolder(t *testing.T) {
 	const mktemp = `#!/bin/sh
 case "$*" in
@@ -579,14 +823,14 @@ exec mktemp "$@"
 				t.Fatal(err)
 			}
 			run := ws.run(t, "bash", tool.script, tool.args(t), map[string]string{"TMPDIR": ""})
-			// macOS has /tmp behind a link, and the helpers use the real path.
-			tmp, err := filepath.EvalSymlinks("/tmp")
-			if err != nil {
-				t.Fatal(err)
+			advicePhase := tool.phase
+			if tool.phase == "internal" {
+				advicePhase = "setup"
 			}
-			asked := regexp.MustCompile(`stand-in mktemp: no folder for -d ` + regexp.QuoteMeta(tmp) + `/` + tool.prefix + tool.name + `-[0-9]{8}T[0-9]{6}Z-XXXXXX\n$`)
-			if run.exitCode == 0 || !asked.MatchString(run.output) || len(run.calls) != 0 {
-				t.Fatalf("exit code %d after requests %v, want a stop at the folder and no request:\n%s", run.exitCode, stubCallPaths(run.calls), run.output)
+			want := temporaryFileFailureReportForAdvice(tool.phase, advicePhase, "/tmp")
+			if run.exitCode != temporaryFileExitCode || run.output != want || len(run.calls) != 0 {
+				t.Fatalf("exit code %d after requests %v, want exit %d, no request, and:\n%s\ngot:\n%s",
+					run.exitCode, stubCallPaths(run.calls), temporaryFileExitCode, want, run.output)
 			}
 		})
 	}
@@ -605,5 +849,240 @@ func TestClientOutputFolderDocs(t *testing.T) {
 		help := compactText(ws.run(t, "bash", tool.script, []string{"--help"}, nil).output)
 		assertContainsAll(t, tool.script+" --help", help, append(tool.help,
 			tool.prefix+"* in $TMPDIR, or in /tmp. A base directory that another account can change, also as a member of its group, is refused")...)
+	}
+}
+
+// An output folder that cannot be made names the setting that named it, so
+// the caller changes that setting instead of TMPDIR; a folder from TMPDIR
+// keeps the TMPDIR advice.
+func TestClientHelpersNameTheSettingOfAnOutputFolderThatCannotBeMade(t *testing.T) {
+	blockedName := "not-a-dir"
+	makeBase := func(t *testing.T, ws clientStubWorkspace) string {
+		t.Helper()
+		blocked := filepath.Join(ws.dir, blockedName)
+		if err := os.WriteFile(blocked, []byte("file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(blocked, "below")
+	}
+	adviceEnd := clientFailureAdviceEnd("input")
+	for _, tc := range []struct {
+		name    string
+		script  string
+		args    func(t *testing.T, ws clientStubWorkspace) []string
+		env     func(t *testing.T, ws clientStubWorkspace, base string) map[string]string
+		heading string
+		next    func(base string) string
+	}{
+		{
+			name:   "60 WORKDIR_BASE",
+			script: "scripts/60_execute_loop.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"WORKDIR_BASE": base, "AGS_URL": ""}
+			},
+			heading: "internal: failed",
+			next: func(base string) string {
+				return "No request was sent. Name another output folder with WORKDIR_BASE before retrying setup." + adviceEnd
+			},
+		},
+		{
+			name:   "70 DIAGNOSTICS_OUTPUT_DIR",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--category", "input"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"DIAGNOSTICS_OUTPUT_DIR": base}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "No request was sent. Name another output folder with DIAGNOSTICS_OUTPUT_DIR before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 --output-dir",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--category", "input", "--output-dir", "__BASE__"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"DIAGNOSTICS_OUTPUT_DIR": filepath.Join(ws.dir, "other")}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "No request was sent. Name another output folder with --output-dir before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 --output-dir for a run",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef", "--output-dir", "__BASE__"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "Name another output folder with --output-dir before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 empty --output-dir",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--category", "input", "--output-dir", ""}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{
+					"TMPDIR":                 base,
+					"DIAGNOSTICS_OUTPUT_DIR": filepath.Join(ws.dir, "other"),
+				}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "No request was sent. Free space in the temporary folder named in the message, " +
+					"or set TMPDIR to a writable folder with free space before retrying diagnostics." + adviceEnd
+			},
+		},
+		{
+			name:   "70 run from missing TMPDIR",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef"}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"TMPDIR": base}
+			},
+			heading: "diagnostics: failed",
+			next: func(base string) string {
+				return "Free space in the temporary folder named in the message, " +
+					"or set TMPDIR to a writable folder with free space before retrying diagnostics." + adviceEnd
+			},
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			base := makeBase(t, ws)
+			args := tc.args(t, ws)
+			for index, arg := range args {
+				if arg == "__BASE__" {
+					args[index] = base
+				}
+			}
+			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", append([]string{repoPath(tc.script)}, args...)...)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(tc.env(t, ws, base))
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if err == nil || !errors.As(err, &exitErr) {
+				t.Fatalf("run %s: %v\n%s", tc.script, err, output)
+			}
+			run := clientScriptRun{output: string(output), exitCode: exitErr.ExitCode(), calls: readStubCurlCalls(t, ws.log)}
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			want := tc.heading + "\nfailure category: " + temporaryFileCategory + "\n" +
+				"message: cannot create a temporary file in " + base + "\n" +
+				"next: " + tc.next(base) + "\n"
+			if run.output != want {
+				t.Fatalf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+			}
+		})
+	}
+}
+
+// The failure after the output folder's own mktemp -d keeps its setting and
+// run-known advice, not only the mkdir failure before the check.
+func TestClientOutputFolderMktempFailureKeepsSettingAndRunKnown(t *testing.T) {
+	adviceEnd := clientFailureAdviceEnd("input")
+	for _, tc := range []struct {
+		name    string
+		script  string
+		args    func(t *testing.T, ws clientStubWorkspace, base string) []string
+		env     func(t *testing.T, ws clientStubWorkspace, base string) map[string]string
+		heading string
+		next    string
+	}{
+		{
+			name:   "60 WORKDIR_BASE",
+			script: "scripts/60_execute_loop.sh",
+			args: func(t *testing.T, ws clientStubWorkspace, base string) []string {
+				return []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{"WORKDIR_BASE": base, "AGS_URL": ""}
+			},
+			heading: "internal: failed",
+			next:    "No request was sent. Name another output folder with WORKDIR_BASE before retrying setup." + adviceEnd,
+		},
+		{
+			name:   "70 run with --output-dir",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace, base string) []string {
+				return []string{"--run-id", "run-0123456789abcdef", "--output-dir", base}
+			},
+			env: func(t *testing.T, ws clientStubWorkspace, base string) map[string]string {
+				return map[string]string{}
+			},
+			heading: "diagnostics: failed",
+			next:    "Name another output folder with --output-dir before retrying diagnostics." + adviceEnd,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			base := filepath.Join(ws.dir, "named-base")
+			if err := os.Mkdir(base, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			realMktemp, err := exec.LookPath("mktemp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			standIn := "#!/bin/sh\n" +
+				"if [ \"${1:-}\" = \"-d\" ]; then\n" +
+				"  printf 'stand-in mktemp: refused\\n' >&2\n" +
+				"  exit 1\n" +
+				"fi\n" +
+				"exec \"" + realMktemp + "\" \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(ws.bin, "mktemp"), []byte(standIn), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", append([]string{repoPath(tc.script)}, tc.args(t, ws, base)...)...)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = ws.env(tc.env(t, ws, base))
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if err == nil || !errors.As(err, &exitErr) {
+				t.Fatalf("run %s: %v\n%s", tc.script, err, output)
+			}
+			run := clientScriptRun{output: string(output), exitCode: exitErr.ExitCode(), calls: readStubCurlCalls(t, ws.log)}
+			if run.exitCode != temporaryFileExitCode {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, temporaryFileExitCode, run.output)
+			}
+			if len(run.calls) != 0 {
+				t.Fatalf("made requests %v:\n%s", stubCallPaths(run.calls), run.output)
+			}
+			want := tc.heading + "\nfailure category: " + temporaryFileCategory + "\n" +
+				"message: cannot create a temporary file in " + base + "\n" +
+				"next: " + tc.next + "\n"
+			if run.output != want {
+				t.Fatalf("output\ngot:\n%s\nwant:\n%s", run.output, want)
+			}
+		})
 	}
 }

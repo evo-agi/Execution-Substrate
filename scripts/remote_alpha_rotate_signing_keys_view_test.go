@@ -794,33 +794,43 @@ func TestSigningKeyRotationAdviceAfterARunThatDidNotFinishIsWhatARollbackDoes(t 
 	}
 }
 
+// rotationSeenByStandIn is the process that stands in for the unit's main
+// process. It ends by itself with an error after 110 seconds, so a test
+// that breaks off leaves no process behind.
+const rotationSeenByStandIn = `import sys, time
+time.sleep(110)
+sys.stderr.write("stand-in main process timed out\n")
+sys.exit(1)
+`
+
 // startSeenBy starts a process that stands in for the unit's main process,
 // in a mount namespace of its own when mounts is not empty (each pair binds
 // its first file over its second), and names it in the fake systemctl's
-// MainPID. It returns once the process sleeps, its mounts made.
+// MainPID. It returns once the stand-in has started, its mounts made.
 func (h *rotationHost) startSeenBy(unit string, mounts [][2]string) {
 	h.t.Helper()
 	script := ""
 	for _, m := range mounts {
 		script += fmt.Sprintf("mount --bind %q %q && ", m[0], m[1])
 	}
-	argv := []string{"unshare", "-m", "sh", "-c", script + "exec sleep 600"}
-	if len(mounts) == 0 {
-		argv = []string{"sleep", "600"}
+	argv := []string{"python3", "-I", "-B", "-c", rotationSeenByStandIn}
+	if len(mounts) != 0 {
+		argv = []string{"unshare", "-m", "sh", "-c", script + "exec python3 -I -B -c " + shellQuote(rotationSeenByStandIn)}
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = h.state
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
 	}
 	h.t.Cleanup(func() {
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_, _ = cmd.Process.Wait()
 	})
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", cmd.Process.Pid))
-		if strings.TrimSpace(string(comm)) == "sleep" {
+		if strings.HasPrefix(strings.TrimSpace(string(comm)), "python3") {
 			break
 		}
 		if time.Now().After(deadline) {

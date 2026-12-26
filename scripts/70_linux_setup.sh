@@ -1430,6 +1430,20 @@ from decimal import Decimal
 
 HTTP_TIMEOUT_SECONDS = 10
 
+
+def bounded_display_text(value):
+    text = value.strip()
+    shown = []
+    length = 0
+    for character in text:
+        piece = character if character.isprintable() else ascii(character)[1:-1]
+        if length + len(piece) > 200:
+            break
+        shown.append(piece)
+        length += len(piece)
+    return "".join(shown)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -1603,7 +1617,7 @@ def node_display_name(node):
     for key in ("Name", "ID"):
         value = node.get(key)
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            return bounded_display_text(value)
     return "unknown"
 
 
@@ -1612,16 +1626,9 @@ def detail_unavailable_reason(error):
         return f"HTTP {error.code}"
     reason = getattr(error, "reason", error)
     text = " ".join(str(reason).split())
-    shown = []
-    length = 0
-    for character in text:
-        piece = character if character.isprintable() else ascii(character)[1:-1]
-        if length + len(piece) > 200:
-            break
-        shown.append(piece)
-        length += len(piece)
+    shown = bounded_display_text(text)
     if shown:
-        return "".join(shown)
+        return shown
     return type(error).__name__
 
 
@@ -1686,7 +1693,8 @@ for node in ready:
         reasons.append(f"{node_name}=cpu.totalcompute:{cpu_total_compute}")
         continue
     if docker.get("Healthy") is not True:
-        reasons.append(f"{node_name}=docker:{docker.get('HealthDescription') or 'unhealthy'}")
+        description = bounded_display_text(str(docker.get("HealthDescription") or "unhealthy"))
+        reasons.append(f"{node_name}=docker:{description or 'unhealthy'}")
         continue
     # ES's jobs need a host-mode network on the node (network_interface above).
     if not any(isinstance(network, dict) and network.get("Mode") == "host" for network in networks):
@@ -1701,7 +1709,11 @@ if not schedulable:
     raise SystemExit(reason)
 
 details = ", ".join(f"{name}:cpu.totalcompute={cpu}" for name, cpu in schedulable)
-print(f"nomad: leader={leader} mode=non-dev gossip=encrypted ready_nodes={len(ready)} schedulable_nodes={len(schedulable)} {details}")
+leader_display = bounded_display_text(leader)
+print(
+    f"nomad: leader={leader_display} mode=non-dev gossip=encrypted ready_nodes={len(ready)} "
+    f"schedulable_nodes={len(schedulable)} {details}"
+)
 PY
   then
     cleanup_tempfiles "${leader_path}" "${agent_path}" "${nodes_path}"

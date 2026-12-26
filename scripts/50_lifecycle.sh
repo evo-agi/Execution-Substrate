@@ -21,25 +21,35 @@ required_envs=(
 )
 
 for name in "${required_envs[@]}"; do
-  client_require_env_or_die "lifecycle" "${name}"
+  client_require_env_or_die "lifecycle" "${name}" "false"
 done
 
-client_require_readable_file_or_die "lifecycle" "CA_CERT" "${CA_CERT}"
-client_require_readable_file_or_die "lifecycle" "CALLER_CERT" "${CALLER_CERT}"
-client_require_readable_file_or_die "lifecycle" "CALLER_KEY" "${CALLER_KEY}"
-client_validate_run_id_or_die "lifecycle" "${RUN_ID}"
-client_validate_integer_setting "lifecycle" "TIMEOUT_SECONDS" "${TIMEOUT_SECONDS}" 0 604800
-client_validate_integer_setting "lifecycle" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600
+client_require_readable_file_or_die "lifecycle" "CA_CERT" "${CA_CERT}" "false"
+client_require_readable_file_or_die "lifecycle" "CALLER_CERT" "${CALLER_CERT}" "false"
+client_require_readable_file_or_die "lifecycle" "CALLER_KEY" "${CALLER_KEY}" "false"
+client_validate_run_id_or_die "lifecycle" "${RUN_ID}" "false"
+client_validate_integer_setting "lifecycle" "TIMEOUT_SECONDS" "${TIMEOUT_SECONDS}" 0 604800 "false"
+client_validate_integer_setting "lifecycle" "POLL_INTERVAL_SECONDS" "${POLL_INTERVAL_SECONDS}" 1 3600 "false"
 
-status_path="$(mktemp)"
-logs_path="$(mktemp)"
-status_stderr="$(mktemp)"
-logs_stderr="$(mktemp)"
+status_path=""
+logs_path=""
+status_stderr=""
+logs_stderr=""
 cancel_path=""
 cancel_stderr=""
-trap 'trap "" INT TERM HUP PIPE; rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"; client_cleanup_request_status_files' EXIT
+cleanup() {
+  trap '' INT TERM HUP PIPE
+  client_stop_active_request
+  rm -f "${status_path}" "${logs_path}" "${status_stderr}" "${logs_stderr}" "${cancel_path}" "${cancel_stderr}"
+  client_cleanup_request_status_files
+}
+trap cleanup EXIT
 # A closed output pipe must not end the trap with SIGPIPE before temporary files are removed.
 trap '' PIPE
+client_create_temporary_file "lifecycle" status_path "true"
+client_create_temporary_file "lifecycle" logs_path "true"
+client_create_temporary_file "lifecycle" status_stderr "true"
+client_create_temporary_file "lifecycle" logs_stderr "true"
 
 status_url="${ES_URL}/v1/executions/${RUN_ID}/status"
 logs_url="${ES_URL}/v1/executions/${RUN_ID}/logs"
@@ -51,12 +61,12 @@ fetch_status() {
     :
   else
     curl_exit=$?
-    client_report_transport_failure "lifecycle" "${curl_exit}" "${status_stderr}" "${status_url}"
+    client_report_transport_failure "lifecycle" "${curl_exit}" "${status_stderr}" "${status_url}" "true" "true"
     exit "${curl_exit}"
   fi
 
   if [[ "${status_http}" != "200" ]]; then
-    client_report_http_failure "lifecycle" "${status_http}" "${status_path}"
+    client_report_http_failure "lifecycle" "${status_http}" "${status_path}" "false"
     exit 22
   fi
 }
@@ -123,7 +133,10 @@ print(payload.get("status", ""))
 PY
 )"
     if ((SECONDS >= deadline)); then
-      client_report_local_failure "lifecycle" "$(client_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "execution_timeout")"
+      execution_category="$(client_category_execution)"
+      timeout_next_step="$(client_next_step_for_category "${execution_category}" "lifecycle" "execution_timeout" "false")"
+      client_report_local_failure "lifecycle" "${execution_category}" \
+        "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s" "${timeout_next_step}"
       print_status_json
       exit 1
     fi
@@ -147,7 +160,7 @@ while true; do
     :
   else
     curl_exit=$?
-    client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}"
+    client_report_transport_failure "logs" "${curl_exit}" "${logs_stderr}" "${logs_url}" "true" "true"
     exit "${curl_exit}"
   fi
 
@@ -170,7 +183,7 @@ while true; do
       break
     fi
   fi
-  client_report_http_failure "logs" "${logs_http}" "${logs_path}"
+  client_report_http_failure "logs" "${logs_http}" "${logs_path}" "false"
   # A run that failed gets its exit code explained below. And what a run prints
   # must not keep it from being canceled: ES refuses a log that is too large
   # while the run still goes on.
@@ -183,29 +196,34 @@ done
 
 if [[ "${terminal_state}" == "true" ]]; then
   if [[ "${exit_code_json}" == "null" ]]; then
-    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state without an exit_code"
+    execution_category="$(client_category_execution)"
+    client_report_local_failure "lifecycle" "${execution_category}" \
+      "execution ${RUN_ID} reached terminal state without an exit_code" "" "false"
     exit 1
   fi
   if [[ "${exit_code_json}" != "0" ]]; then
-    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "exit_code_${exit_code_json}")"
+    execution_category="$(client_category_execution)"
+    exit_code_next_step="$(client_next_step_for_category "${execution_category}" "lifecycle" "exit_code_${exit_code_json}" "false")"
+    client_report_local_failure "lifecycle" "${execution_category}" \
+      "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}" "${exit_code_next_step}"
     exit 1
   fi
   echo "lifecycle: execution completed successfully"
 fi
 
 if [[ "${DO_CANCEL}" == "1" ]]; then
-  cancel_path="$(mktemp)"
-  cancel_stderr="$(mktemp)"
+  client_create_temporary_file "cancel" cancel_path "true"
+  client_create_temporary_file "cancel" cancel_stderr "true"
   cancel_http=""
   if client_run_request POST "${cancel_url}" "" "${cancel_path}" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}" "${cancel_stderr}" cancel_http; then
     :
   else
     curl_exit=$?
-    client_report_transport_failure "cancel" "${curl_exit}" "${cancel_stderr}" "${cancel_url}"
+    client_report_transport_failure "cancel" "${curl_exit}" "${cancel_stderr}" "${cancel_url}" "true" "true"
     exit "${curl_exit}"
   fi
   if [[ "${cancel_http}" != "200" ]]; then
-    client_report_http_failure "cancel" "${cancel_http}" "${cancel_path}"
+    client_report_http_failure "cancel" "${cancel_http}" "${cancel_path}" "false"
     exit 22
   fi
   client_print_request_line POST "${cancel_url}" "" "$(resolve_value ES_RESOLVE)" "${CALLER_CERT}" "${CALLER_KEY}"

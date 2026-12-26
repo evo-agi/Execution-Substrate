@@ -839,6 +839,16 @@ func TestRemoteAlphaESServiceTLSStatusReaderDocumentAcceptance(t *testing.T) {
 	})
 }
 
+// remoteAlphaESTLSStatusReason is the reason the status reader refused a
+// record, without the exit status that the stand-in prefix adds.
+func remoteAlphaESTLSStatusReason(err error) string {
+	reason := strings.TrimSpace(err.Error())
+	if _, after, ok := strings.Cut(reason, "exit status 1: "); ok {
+		return strings.TrimSpace(after)
+	}
+	return reason
+}
+
 func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 	ars := setupRemoteAlphaESServiceTLSFixture(t, false)
 	egs := setupRemoteAlphaESGovernanceTLSFixture(t, false)
@@ -907,26 +917,31 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 		name   string
 		base   map[string]any
 		root   string
+		want   string
 		mutate func(map[string]any)
 	}{
-		{"expired date with false flag and aggregate pass", arsPass, ars.root, func(r map[string]any) {
+		{"expired date with false flag and aggregate pass", arsPass, ars.root, "record_certificate_validity", func(r map[string]any) {
+			cert := r["certificates"].([]any)[0].(map[string]any)
+			cert["not_before"], cert["not_after"] = "1999-01-01T00:00:00Z", "2000-01-01T00:00:00Z"
+		}},
+		{"expired date before not before with false flag and aggregate pass", arsPass, ars.root, "record_certificate_time", func(r map[string]any) {
 			r["certificates"].([]any)[0].(map[string]any)["not_after"] = "2000-01-01T00:00:00Z"
 		}},
-		{"future not before with false flag", arsPass, ars.root, func(r map[string]any) {
+		{"future not before with false flag", arsPass, ars.root, "record_certificate_validity", func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
 			cert["not_before"], cert["not_after"] = "2099-01-01T00:00:00Z", "2100-01-01T00:00:00Z"
 		}},
-		{"inverted interval", arsPass, ars.root, func(r map[string]any) {
+		{"inverted interval", arsPass, ars.root, "record_certificate_time", func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
 			cert["not_before"], cert["not_after"] = "2099-01-01T00:00:00Z", "2000-01-01T00:00:00Z"
 		}},
-		{"fixed label wrong role", arsPass, ars.root, func(r map[string]any) {
+		{"fixed label wrong role", arsPass, ars.root, "record_certificate_shape", func(r map[string]any) {
 			r["certificates"].([]any)[0].(map[string]any)["role"] = "server"
 		}},
-		{"certificate with key code", arsPass, ars.root, func(r map[string]any) {
+		{"certificate with key code", arsPass, ars.root, "record_code", func(r map[string]any) {
 			setFailure(r, r["certificates"].([]any)[0].(map[string]any), "key_malformed")
 		}},
-		{"required config failure with passing bindings", arsPass, ars.root, func(r map[string]any) {
+		{"required config failure with passing bindings", arsPass, ars.root, "record_topology_relationship", func(r map[string]any) {
 			for _, item := range r["topology"].([]any) {
 				if rec := item.(map[string]any); rec["id"] == "ars_config" {
 					rec["status"], rec["code"] = "fail", "config_missing"
@@ -934,13 +949,13 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 			resettle(r)
 		}},
-		{"malformed optional certificate hash", arsPass, ars.root, func(r map[string]any) {
+		{"malformed optional certificate hash", arsPass, ars.root, "record_certificate_hash", func(r map[string]any) {
 			r["certificates"].([]any)[0].(map[string]any)["sha256"] = "not-a-hash"
 		}},
-		{"certificate role flag on CA", arsPass, ars.root, func(r map[string]any) {
+		{"certificate role flag on CA", arsPass, ars.root, "record_certificate_role_flag", func(r map[string]any) {
 			r["certificates"].([]any)[0].(map[string]any)["eku_match"] = true
 		}},
-		{"certificate with missing metadata hash", arsPass, ars.root, func(r map[string]any) {
+		{"certificate with missing metadata hash", arsPass, ars.root, "record_certificate_metadata", func(r map[string]any) {
 			r["certificates"].([]any)[0].(map[string]any)["sha256"] = nil
 			for _, item := range r["verification"].([]any)[:2] {
 				rec := item.(map[string]any)
@@ -948,32 +963,32 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 			resettle(r)
 		}},
-		{"certificate wrong failure code with matching status", arsPass, ars.root, func(r map[string]any) {
+		{"certificate wrong failure code with matching status", arsPass, ars.root, "record_certificate_semantics", func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
 			cert["not_before"], cert["not_after"], cert["expired"] = "1999-01-01T00:00:00Z", "2000-01-01T00:00:00Z", true
 			cert["status"], cert["code"] = "fail", "san_mismatch"
 			resettle(r)
 		}},
-		{"expired time with false flag and typed code", arsPass, ars.root, func(r map[string]any) {
+		{"expired time with false flag and typed code", arsPass, ars.root, "record_certificate_validity", func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
 			cert["not_before"], cert["not_after"] = "1999-01-01T00:00:00Z", "2000-01-01T00:00:00Z"
 			cert["status"], cert["code"] = "fail", "certificate_expired"
 			resettle(r)
 		}},
-		{"inverted interval with consistent flags", arsPass, ars.root, func(r map[string]any) {
+		{"inverted interval with consistent flags", arsPass, ars.root, "record_certificate_time", func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
 			cert["not_before"], cert["not_after"] = "2099-01-01T00:00:00Z", "2000-01-01T00:00:00Z"
 			cert["expired"], cert["not_yet_valid"] = true, true
 			cert["status"], cert["code"] = "fail", "certificate_expired"
 			resettle(r)
 		}},
-		{"trust anchor mismatch with reported metadata", arsPass, ars.root, func(r map[string]any) {
+		{"trust anchor mismatch with reported metadata", arsPass, ars.root, "record_certificate_absence", func(r map[string]any) {
 			setFailure(r, r["certificates"].([]any)[0].(map[string]any), "trust_anchor_count_mismatch")
 		}},
-		{"trust anchor mismatch on non CA role", arsPass, ars.root, func(r map[string]any) {
+		{"trust anchor mismatch on non CA role", arsPass, ars.root, "record_trust_anchor_role", func(r map[string]any) {
 			setFailure(r, r["certificates"].([]any)[1].(map[string]any), "trust_anchor_count_mismatch")
 		}},
-		{"trust anchor mismatch on non CA role without metadata", arsPass, ars.root, func(r map[string]any) {
+		{"trust anchor mismatch on non CA role without metadata", arsPass, ars.root, "record_trust_anchor_role", func(r map[string]any) {
 			cert := r["certificates"].([]any)[1].(map[string]any)
 			setFailure(r, cert, "trust_anchor_count_mismatch")
 			for _, key := range []string{"not_before", "not_after", "expired", "not_yet_valid", "sha256", "fingerprint_sha256", "public_key_sha256", "subject_sha256", "issuer_sha256", "san_match", "eku_match"} {
@@ -989,14 +1004,14 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 			resettle(r)
 		}},
-		{"trust anchor mismatch with verification pass", arsPass, ars.root, func(r map[string]any) {
+		{"trust anchor mismatch with verification pass", arsPass, ars.root, "record_verification_relationship", func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
 			setFailure(r, cert, "trust_anchor_count_mismatch")
 			for _, key := range []string{"not_before", "not_after", "expired", "not_yet_valid", "sha256", "fingerprint_sha256", "public_key_sha256", "subject_sha256", "issuer_sha256", "san_match", "eku_match"} {
 				cert[key] = nil
 			}
 		}},
-		{"P0t only code in P0s disjoint check", arsPass, ars.root, func(r map[string]any) {
+		{"P0t only code in P0s disjoint check", arsPass, ars.root, "record_topology_code", func(r map[string]any) {
 			for _, item := range r["topology"].([]any) {
 				if check := item.(map[string]any); check["id"] == "related_service_tls_disjoint" {
 					setFailure(r, check, "ags_scope_present")
@@ -1005,7 +1020,7 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 			t.Fatal("missing disjoint check")
 		}},
-		{"disjoint malformed with valid related config", arsPass, ars.root, func(r map[string]any) {
+		{"disjoint malformed with valid related config", arsPass, ars.root, "record_topology_relationship", func(r map[string]any) {
 			for _, item := range r["topology"].([]any) {
 				if check := item.(map[string]any); check["id"] == "related_service_tls_disjoint" {
 					setFailure(r, check, "related_config_malformed")
@@ -1014,7 +1029,7 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 			t.Fatal("missing disjoint check")
 		}},
-		{"disjoint missing with all required configs present", arsPass, ars.root, func(r map[string]any) {
+		{"disjoint missing with all required configs present", arsPass, ars.root, "record_topology_relationship", func(r map[string]any) {
 			for _, item := range r["topology"].([]any) {
 				if check := item.(map[string]any); check["id"] == "related_service_tls_disjoint" {
 					setFailure(r, check, "config_missing")
@@ -1023,49 +1038,49 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 			t.Fatal("missing disjoint check")
 		}},
-		{"pass with failed child", arsExpired, expired.root, func(r map[string]any) {
+		{"pass with failed child", arsExpired, expired.root, "record_blockers", func(r map[string]any) {
 			r["blockers"] = []any{}
 			r["result"] = map[string]any{"status": "pass", "ok": true}
 		}},
-		{"fail with missing blockers", arsExpired, expired.root, func(r map[string]any) {
+		{"fail with missing blockers", arsExpired, expired.root, "record_blockers", func(r map[string]any) {
 			r["blockers"] = []any{}
 		}},
-		{"fail with inconsistent blockers", arsExpired, expired.root, func(r map[string]any) {
+		{"fail with inconsistent blockers", arsExpired, expired.root, "record_blockers", func(r map[string]any) {
 			r["blockers"] = []any{"key_mismatch"}
 		}},
-		{"unknown nested certificate field", arsPass, ars.root, func(r map[string]any) {
+		{"unknown nested certificate field", arsPass, ars.root, "record_certificate_shape", func(r map[string]any) {
 			r["certificates"].([]any)[0].(map[string]any)["unexpected"] = true
 		}},
-		{"invented exists field", arsMissing, missing.root, func(r map[string]any) {
+		{"invented exists field", arsMissing, missing.root, "record_certificate_shape", func(r map[string]any) {
 			r["certificates"].([]any)[1].(map[string]any)["exists"] = false
 		}},
-		{"missing certificate with digest", arsMissing, missing.root, func(r map[string]any) {
+		{"missing certificate with digest", arsMissing, missing.root, "record_certificate_absence", func(r map[string]any) {
 			r["certificates"].([]any)[1].(map[string]any)["sha256"] = strings.Repeat("a", 64)
 		}},
-		{"pair unavailable with available cert", arsPass, ars.root, func(r map[string]any) {
+		{"pair unavailable with available cert", arsPass, ars.root, "record_pair_relationship", func(r map[string]any) {
 			pair := r["key_pairs"].([]any)[0].(map[string]any)
 			setFailure(r, pair, "certificate_unavailable")
 			pair["matches"] = false
 		}},
-		{"pair matches flag disagrees with status", arsPass, ars.root, func(r map[string]any) {
+		{"pair matches flag disagrees with status", arsPass, ars.root, "record_pair_consistency", func(r map[string]any) {
 			r["key_pairs"].([]any)[0].(map[string]any)["matches"] = false
 		}},
-		{"chain unavailable with available certs", arsPass, ars.root, func(r map[string]any) {
+		{"chain unavailable with available certs", arsPass, ars.root, "record_verification_relationship", func(r map[string]any) {
 			setFailure(r, r["verification"].([]any)[0].(map[string]any), "certificate_unavailable")
 		}},
-		{"topology record with extra field", arsPass, ars.root, func(r map[string]any) {
+		{"topology record with extra field", arsPass, ars.root, "record_topology_shape", func(r map[string]any) {
 			r["topology"].([]any)[0].(map[string]any)["extra"] = true
 		}},
-		{"verification record with extra field", arsPass, ars.root, func(r map[string]any) {
+		{"verification record with extra field", arsPass, ars.root, "record_verification_shape", func(r map[string]any) {
 			r["verification"].([]any)[0].(map[string]any)["extra"] = true
 		}},
-		{"key pair record with extra field", arsPass, ars.root, func(r map[string]any) {
+		{"key pair record with extra field", arsPass, ars.root, "record_pair_shape", func(r map[string]any) {
 			r["key_pairs"].([]any)[0].(map[string]any)["extra"] = true
 		}},
-		{"verification record names another purpose", arsPass, ars.root, func(r map[string]any) {
+		{"verification record names another purpose", arsPass, ars.root, "record_verification_shape", func(r map[string]any) {
 			r["verification"].([]any)[0].(map[string]any)["purpose"] = "sslserver"
 		}},
-		{"verification record names another hostname", arsPass, ars.root, func(r map[string]any) {
+		{"verification record names another hostname", arsPass, ars.root, "record_verification_shape", func(r map[string]any) {
 			r["verification"].([]any)[2].(map[string]any)["hostname"] = "other.artifact-registry.internal"
 		}},
 	}
@@ -1073,8 +1088,12 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			record := copyRemoteAlphaESTLSRecord(t, tc.base)
 			tc.mutate(record)
-			if err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", tc.root); err == nil {
-				t.Fatal("contradictory record accepted")
+			err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", tc.root)
+			if err == nil {
+				t.Fatalf("contradictory record accepted, want Incomplete:%s", tc.want)
+			}
+			if got, want := strings.TrimSpace(err.Error()), "exit status 1: Incomplete:"+tc.want; got != want {
+				t.Fatalf("refusal = %q, want %q", got, want)
 			}
 		})
 	}
@@ -1116,8 +1135,8 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			record := copyRemoteAlphaESTLSRecord(t, arsPass)
 			tc.mutate(record)
 			err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", ars.root)
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("shape refusal = %v, want %s", err, tc.want)
+			if err == nil || remoteAlphaESTLSStatusReason(err) != tc.want {
+				t.Fatalf("shape refusal = %v, want %s", remoteAlphaESTLSStatusReason(err), tc.want)
 			}
 		})
 	}
@@ -1163,7 +1182,9 @@ import os, sys, time
 mode=sys.argv[1]
 if mode in ("timeout", "signal"):
     open(sys.argv[2], "w").write(str(os.getpid()))
-    time.sleep(10)
+    time.sleep(110)
+    print("fake openssl timed out", file=sys.stderr)
+    sys.exit(1)
 elif mode == "stdout": sys.stdout.buffer.write(b"x"*70000)
 elif mode == "stderr": sys.stderr.buffer.write(b"x"*9000)
 elif mode == "stdout_limit": sys.stdout.buffer.write(b"x"*65536)
@@ -2039,7 +2060,7 @@ spec=importlib.util.spec_from_file_location("status_setup",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `root=pathlib.Path(root)
 child=root/"fixture-openssl"
-child.write_text('#!/usr/bin/python3\nimport time\ntime.sleep(10)\n')
+child.write_text('#!/usr/bin/python3\nimport sys,time\ntime.sleep(110)\nsys.stderr.write("fake openssl timed out\\n")\nsys.exit(1)\n')
 child.chmod(0o700)
 module.OPENSSL=str(child);module.CHILD_GRACE=0.5
 canonical=root/"es-service-tls-status-summary.json";canonical.write_bytes(b"old_generation\n")
@@ -4235,8 +4256,8 @@ canonical.write_bytes(b"previous generation\n")
 child.write_text("#!/usr/bin/python3\nimport os,signal,sys,time\n"
                  "def close_std():\n    for fd in (0,1,2):\n        try:os.close(fd)\n        except OSError:pass\n"
                  "if os.fork()==0:\n    pid=os.fork()\n    if pid==0:\n"
-                 "        signal.signal(signal.SIGTERM,signal.SIG_IGN);close_std();time.sleep(3);os._exit(0)\n"
-                 "    os.setpgid(0,0);hold=os.open(sys.argv[1]+'.release',os.O_RDONLY|os.O_NONBLOCK);os.set_blocking(hold,True)\n"
+                 "        signal.signal(signal.SIGTERM,signal.SIG_IGN);close_std();time.sleep(110);os._exit(1)\n"
+                 "    os.setpgid(0,0);signal.signal(signal.SIGALRM,lambda *_args:os._exit(1));signal.alarm(118);hold=os.open(sys.argv[1]+'.release',os.O_RDONLY|os.O_NONBLOCK);os.set_blocking(hold,True)\n"
                  "    open(sys.argv[1],'w').write(str(pid));close_std()\n"
                  "    try:os.read(hold,1)\n    except OSError:pass\n"
                  "    try:os.waitpid(pid,0)\n    except OSError:pass\n"
@@ -4247,7 +4268,7 @@ child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=60.0;module.CH
 module.validate_process_capability=lambda: None
 module.PROCESS_CAPABILITY_READY=True
 real_popen=module.subprocess.Popen;real_killpg=os.killpg;real_listdir=os.listdir
-unrelated=real_popen([sys.executable,"-I","-B","-c","import time;time.sleep(3)"],start_new_session=True)
+unrelated=real_popen([sys.executable,"-I","-B","-c","import sys,time;time.sleep(110);sys.exit(1)"],start_new_session=True)
 spawned=[];signaled=[];pins={};post_reap=[False];gate=threading.Event();transient=[False];identity_reads=[0];poll_faults=[0]
 stage=[0];looks=[0];waiting=[False];early=[False];kept=[None];released=[False];seen=threading.Event();release_lock=threading.Lock()
 release_path=str(pidfile)+".release";os.mkfifo(release_path,0o600)
@@ -4686,7 +4707,7 @@ spec=importlib.util.spec_from_file_location("status_signaling",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `root=pathlib.Path(root);child=root/"sleep-openssl";canonical=root/"canonical.json"
 canonical.write_bytes(b"old generation\n")
-child.write_text('#!/usr/bin/python3\nimport signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(10)\n')
+child.write_text('#!/usr/bin/python3\nimport signal,sys,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(110)\nsys.stderr.write("fake openssl timed out\\n")\nsys.exit(1)\n')
 child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=0.2;module.CHILD_GRACE=0.2
 spawned=[];original_popen=module.subprocess.Popen;original_killpg=module.os.killpg
 post_reap_signal=[False]
@@ -4781,8 +4802,8 @@ if pid==0:
     for fd in (0,1,2):
         try: os.close(fd)
         except OSError: pass
-    time.sleep(2)
-    os._exit(0)
+    time.sleep(110)
+    os._exit(1)
 open(sys.argv[1],"w").write(str(pid))
 ''')
 # The fixed child ends by itself; Python's start alone can exceed a short

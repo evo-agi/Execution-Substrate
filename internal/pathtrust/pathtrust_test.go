@@ -373,7 +373,7 @@ func TestCheckAcceptsRootAndTheServicesOwnUser(t *testing.T) {
 // prints and its exit code. services_test.go uses it too.
 func HostCheck(t *testing.T, args ...string) (string, int) {
 	t.Helper()
-	command := exec.Command("python3", append([]string{"-I", "-X", "utf8", testutil.Path("scripts/internal/service_paths_host_check.py")}, args...)...)
+	command := exec.Command("python3", append([]string{"-I", "-B", "-X", "utf8", testutil.Path("scripts/internal/service_paths_host_check.py")}, args...)...)
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	if err != nil && !errors.As(err, new(*exec.ExitError)) {

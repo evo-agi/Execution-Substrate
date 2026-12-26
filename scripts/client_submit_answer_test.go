@@ -548,6 +548,9 @@ func TestSubmitAnswerWithRunIDIsAcceptedByBothScripts(t *testing.T) {
 		t.Fatalf("40_submit exit code %d signaled %t, want 0:\n%s", run40.exitCode, run40.signaled, run40.output())
 	}
 	requireNoTraceback(t, "40_submit", run40)
+	if run40.stderr != "" {
+		t.Fatalf("40_submit wrote stderr for an accepted run:\n%s", run40.stderr)
+	}
 	for _, want := range []string{
 		"submit: accepted\n",
 		"RUN_ID=run-0123456789abcdef\n",
@@ -1592,6 +1595,100 @@ func TestSubmitResponseHelpersJudgeFieldsWithoutTracebacks(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSubmitResponseRunIDStrictRefusesESErrorAnswerFields(t *testing.T) {
+	const runID = "run-0123456789abcdef"
+	acceptedBody := `{"success":true,"submitted":true,"run_id":"` + runID + `","status":"submitted"}`
+	path := writeClientFailureTextFile(t, "response.json", acceptedBody)
+	for _, args := range [][]string{{path, "strict"}, {path}} {
+		got, err := runClientFailuresFunction(t, "client_submit_response_run_id", args...)
+		if err != nil || got != runID {
+			t.Fatalf("full ES accepted answer with %v: got %q (error %v), want %q", args, got, err, runID)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"success false", `{"success":false,"run_id":"` + runID + `"}`},
+		{"success number one", `{"success":1,"run_id":"` + runID + `"}`},
+		{"success string true", `{"success":"true","run_id":"` + runID + `"}`},
+		{"success null", `{"success":null,"run_id":"` + runID + `"}`},
+		{"error field", `{"error":"refused","run_id":"` + runID + `"}`},
+		{"message field", `{"message":"refused","run_id":"` + runID + `"}`},
+		{"code field", `{"code":"submission_failed","run_id":"` + runID + `"}`},
+		{"all error fields", `{"success":false,"error":"refused","code":"submission_failed","message":"refused","run_id":"` + runID + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeClientFailureTextFile(t, "response.json", tc.body)
+			got, err := runClientFailuresFunction(t, "client_submit_response_run_id", path, "strict")
+			if err == nil {
+				t.Fatalf("strict form accepted a refusal body, got %q", got)
+			}
+			if strings.Contains(got, "Traceback") {
+				t.Fatalf("strict form printed a Python traceback:\n%s", got)
+			}
+			got, err = runClientFailuresFunction(t, "client_submit_response_run_id", path)
+			if err != nil || got != runID {
+				t.Fatalf("ordinary caller got %q (error %v), want %q", got, err, runID)
+			}
+		})
+	}
+	shortPath := writeClientFailureTextFile(t, "response.json", `{"run_id":"`+runID+`"}`)
+	for _, args := range [][]string{{shortPath, "strict"}, {shortPath}} {
+		got, err := runClientFailuresFunction(t, "client_submit_response_run_id", args...)
+		if err != nil || got != runID {
+			t.Fatalf("short run_id answer with %v: got %q (error %v), want %q", args, got, err, runID)
+		}
+	}
+}
+
+func TestExecuteLoopCutsALongSummaryMessage(t *testing.T) {
+	longMessage := strings.Repeat("x", 200000)
+	server := startAnswerServer(t, func(conn net.Conn, request answerRequest, stop <-chan struct{}) {
+		switch request.Path {
+		case "/v1/executions:prepare":
+			writeAnswer(conn, http.StatusOK, `{"success":true}`)
+		case "/v1/executions:submit":
+			writeAnswer(conn, http.StatusAccepted, submitAnswerGoodBody)
+		case "/v1/executions/run-0123456789abcdef/status":
+			writeAnswer(conn, http.StatusServiceUnavailable, `{"code":"execution_runtime_unavailable","message":"`+longMessage+`"}`)
+		default:
+			writeAnswer(conn, http.StatusNotFound, `{"code":"not_found"}`)
+		}
+	})
+	ws := newAnswerWorkspace(t)
+	args, extra := submitAnswerTargets()[1].setup(t, ws)
+	run := ws.runAnswerScript(t, server, "scripts/60_execute_loop.sh", args, extra)
+	if run.exitCode != 1 || run.signaled {
+		t.Fatalf("60_execute_loop exit code %d signaled %t, want 1:\n%s", run.exitCode, run.signaled, run.output())
+	}
+	requireNoTraceback(t, "60_execute_loop", run)
+	summary := run.readSummary(t)
+	if !strings.HasPrefix(summary.Message, strings.Repeat("x", 1000)) {
+		t.Errorf("summary message does not start with the service message: %.80q", summary.Message)
+	}
+	if len(summary.Message) >= len(longMessage) {
+		t.Errorf("summary message has %d characters, want it cut below %d", len(summary.Message), len(longMessage))
+	}
+	for _, want := range []string{"truncated", "cut"} {
+		if !strings.Contains(summary.Message, want) {
+			t.Errorf("summary message does not say it was %s: %.200q", want, summary.Message)
+		}
+	}
+	if !strings.Contains(run.stderr, "message: "+summary.Message+"\n") {
+		t.Errorf("failure report does not carry the same cut message as summary.json")
+	}
+	entries, err := os.ReadDir(run.workdirs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Errorf("workdir left temporary file %s", entry.Name())
+		}
 	}
 }
 

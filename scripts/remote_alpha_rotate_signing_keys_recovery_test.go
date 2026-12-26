@@ -467,7 +467,7 @@ spec = importlib.util.spec_from_file_location("rotation", sys.argv[1])
 rotation = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rotation)
 try:
-    rotation.run(["/bin/sh", "-c", "(while :; do echo x >> %s; sleep 0.05; done) & sleep 300"], timeout=1)
+    rotation.run(["/bin/sh", "-c", "(i=0; while [ $i -lt 2200 ]; do echo x >> %s; sleep 0.05; i=$((i+1)); done; exit 1) & i=0; while [ $i -lt 2200 ]; do sleep 0.05; i=$((i+1)); done; exit 1"], timeout=1)
 except rotation.Refusal as exc:
     print("refused:", exc)
 time.sleep(0.3)

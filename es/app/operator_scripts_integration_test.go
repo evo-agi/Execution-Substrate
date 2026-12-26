@@ -1370,6 +1370,7 @@ var bringupMatrixCategories = []string{
 	"execution outcome after successful submit",
 	"invalid input",
 	"admission policy refusal",
+	"local temporary file failure",
 }
 
 // The helpers still print this label for the execution category; the
@@ -1488,6 +1489,7 @@ func clientCategoryLabels(t *testing.T, repoRoot string) map[string]string {
 		"client_category_execution",
 		"client_category_input",
 		"client_category_policy",
+		"client_category_temporary_file",
 	}
 	if strings.Join(functions, " ") != strings.Join(want, " ") {
 		t.Fatalf("client_failures.sh label functions are %v, want %v", functions, want)

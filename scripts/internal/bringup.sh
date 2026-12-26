@@ -57,6 +57,16 @@ validate_bringup_profile() {
   esac
 }
 
+validate_bringup_time_limit() {
+  local name=$1
+  local value=$2
+  if (LC_ALL=C; [[ "${value}" =~ ^(0|[1-9][0-9]{0,9})$ ]]) && (( 10#${value} >= 1 && 10#${value} <= 3600 )); then
+    return 0
+  fi
+  echo "${name} must be a whole number from 1 to 3600: ${value}" >&2
+  return 1
+}
+
 nomad_managed_locally() {
   local pid_file
   local pid
@@ -103,7 +113,12 @@ import pathlib
 import re
 import sys
 
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+path = pathlib.Path(sys.argv[1])
+try:
+    text = path.read_text(encoding="utf-8")
+except (OSError, UnicodeDecodeError):
+    print(f"nomad: could not read the cpu_total_compute override file {path}", file=sys.stderr)
+    raise SystemExit(1)
 match = re.search(r"cpu_total_compute\s*=\s*([0-9]+)", text)
 if not match:
     raise SystemExit(1)
@@ -155,7 +170,7 @@ require_env() {
 require_readable_path() {
   local label=$1
   local path=$2
-  if [[ ! -r "$path" ]]; then
+  if [[ ! -r "$path" || -d "$path" ]]; then
     echo "${label} must point to a readable file: ${path}" >&2
     return 1
   fi
@@ -199,7 +214,11 @@ import pathlib
 import sys
 
 path = pathlib.Path(sys.argv[1])
-raw = path.read_bytes()
+try:
+    raw = path.read_bytes()
+except OSError:
+    print(f"bringup: the curl answer file could not be read: {path}", file=sys.stderr)
+    raise SystemExit(1)
 body, separator, code_bytes = raw.rpartition(b"\n")
 code = ""
 if separator:
@@ -218,13 +237,19 @@ curl_tls_get_to_file() {
   local output_path=$1
   local url=$2
   local resolve="${3:-}"
+  local max_time_seconds="${READY_TIMEOUT_SECONDS:-30}"
   shift 3
+  if (($# > 0)) && [[ "$1" != -* ]]; then
+    max_time_seconds=$1
+    shift
+  fi
 
   local -a args
   args=(
     --fail-with-body
     --silent
     --show-error
+    --max-time "${max_time_seconds}"
     --write-out $'\n%{http_code}'
     --cacert "${CA_CERT}"
   )
@@ -240,7 +265,7 @@ curl_tls_get_to_file() {
 
   args+=("$url")
   local curl_status=0
-  if curl "${args[@]}" >"$output_path"; then
+  if curl -q "${args[@]}" >"$output_path"; then
     curl_status=0
   else
     curl_status=$?
@@ -275,7 +300,11 @@ import json
 import pathlib
 import sys
 
-raw = pathlib.Path(sys.argv[1]).read_bytes()
+try:
+    raw = pathlib.Path(sys.argv[1]).read_bytes()
+except OSError:
+    print(f"{sys.argv[2]}: health answer could not be read")
+    raise SystemExit(1)
 try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
@@ -305,7 +334,10 @@ import json
 import pathlib
 import sys
 
-raw = pathlib.Path(sys.argv[1]).read_bytes()
+try:
+    raw = pathlib.Path(sys.argv[1]).read_bytes()
+except OSError:
+    raise SystemExit(0)
 try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
@@ -323,11 +355,13 @@ check_service_ready_once() {
   local fallback_service=$1
   local url=$2
   local resolve="${3:-}"
+  local max_time_seconds="${4:-${READY_TIMEOUT_SECONDS:-30}}"
   local cert_key
   local cert
   local key
   local response_path
   local summary
+  local curl_status=0
   local status=0
   local http_status=""
 
@@ -337,20 +371,29 @@ check_service_ready_once() {
 
   response_path="$(mktemp)"
 
-  if ! curl_tls_get_to_file "${response_path}" "${url}/health" "${resolve}" --cert "${cert}" --key "${key}"; then
+  if curl_tls_get_to_file "${response_path}" "${url}/health" "${resolve}" "${max_time_seconds}" --cert "${cert}" --key "${key}"; then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+  if (( curl_status != 0 )); then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
-    case "${http_status}" in
-      [1-9][0-9][0-9])
-        if curl_failure_names_http_status "${http_status}"; then
-          echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
-        else
+    if (( curl_status == 28 )); then
+      echo "${fallback_service}: did not answer in time within ${max_time_seconds}s" >&2
+    else
+      case "${http_status}" in
+        [1-9][0-9][0-9])
+          if curl_failure_names_http_status "${http_status}"; then
+            echo "${fallback_service}: health request failed for ${url}/health: HTTP ${http_status}" >&2
+          else
+            echo "${fallback_service}: health request failed for ${url}/health" >&2
+          fi
+          ;;
+        *)
           echo "${fallback_service}: health request failed for ${url}/health" >&2
-        fi
-        ;;
-      *)
-        echo "${fallback_service}: health request failed for ${url}/health" >&2
-        ;;
-    esac
+          ;;
+      esac
+    fi
     status=1
   elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
@@ -378,9 +421,14 @@ wait_for_service_ready() {
   local timeout_seconds=${4:-30}
   local deadline=$((SECONDS + timeout_seconds))
   local last_error=""
+  local remaining_seconds
 
   while ((SECONDS < deadline)); do
-    if last_error="$(check_service_ready_once "${fallback_service}" "${url}" "${resolve}" 2>&1)"; then
+    remaining_seconds=$((deadline - SECONDS))
+    if (( remaining_seconds < 1 )); then
+      remaining_seconds=1
+    fi
+    if last_error="$(check_service_ready_once "${fallback_service}" "${url}" "${resolve}" "${remaining_seconds}" 2>&1)"; then
       echo "${last_error}"
       return 0
     fi
@@ -396,43 +444,119 @@ wait_for_service_ready() {
 nomad_ready_summary() {
   python3 -I - <<'PY' "$@"
 import glob
+import http.client
+import io
 import json
 import os
 import pathlib
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 HTTP_TIMEOUT_SECONDS = 10
+MAX_ANSWER_BYTES = 16 * 1024 * 1024
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
-# HTTPS with TLS 1.3, trusting only Nomad's CA; no proxy and no redirects:
-# a token reaches only the loopback Nomad.
-nomad_tls = ssl.create_default_context(cafile=sys.argv[6])
-nomad_tls.minimum_version = ssl.TLSVersion.TLSv1_3
-nomad_opener = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=nomad_tls), _NoRedirect()
-)
+class _DeadlineRaw(io.RawIOBase):
+    def __init__(self, sock, deadline, release):
+        self._sock = sock
+        self._deadline = deadline
+        self._release = release
+        self._released = False
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+        try:
+            return self._sock.recv_into(buffer)
+        except TimeoutError:
+            raise TimeoutError("timed out") from None
+
+    def close(self):
+        if not self._released:
+            self._released = True
+            self._sock.close()
+            self._release()
+        super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+        self._open_files = 0
+
+    def sendall(self, data):
+        return self._sock.sendall(data)
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        if "r" in mode and "b" in mode:
+            self._open_files += 1
+            return io.BufferedReader(_DeadlineRaw(self._sock, self._deadline, self._release_file))
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def _release_file(self):
+        self._open_files -= 1
+
+    def close(self):
+        if self._open_files == 0:
+            self._sock.close()
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        self.sock = _DeadlineSocket(self.sock, time.monotonic() + HTTP_TIMEOUT_SECONDS)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
+
 
 base_url = sys.argv[1].rstrip("/")
 if not base_url.startswith("https://"):
     print("nomad: NOMAD_ADDR must use https", file=sys.stderr)
     raise SystemExit(1)
-with open(sys.argv[5], encoding="ascii") as token_file:
-    nomad_token = token_file.readline().strip()
-leader = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+try:
+    with open(sys.argv[5], encoding="ascii") as token_file:
+        nomad_token = token_file.readline().strip()
+except (OSError, UnicodeDecodeError):
+    print(f"nomad: the token file could not be read: {sys.argv[5]}", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    leader = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, ValueError):
+    print("nomad: the leader answer could not be read (GET /v1/status/leader)", file=sys.stderr)
+    raise SystemExit(1)
 if not isinstance(leader, str) or not leader.strip():
     print("nomad: leader missing", file=sys.stderr)
     raise SystemExit(1)
 
-agent_self = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
-config = agent_self.get("config") or {}
+try:
+    agent_self = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, ValueError):
+    print("nomad: the agent answer could not be read (GET /v1/agent/self)", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(agent_self, dict):
+    print("nomad: the agent answer is not a JSON object (GET /v1/agent/self)", file=sys.stderr)
+    raise SystemExit(1)
+config = agent_self.get("config")
+if not isinstance(config, dict):
+    print("nomad: the agent config is not a JSON object (GET /v1/agent/self)", file=sys.stderr)
+    raise SystemExit(1)
 if config.get("DevMode") is True:
     print(
         "nomad: agent is running in -dev mode; this is unsupported for the slice-0 supported environment",
@@ -450,19 +574,8 @@ if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nod
     raise SystemExit(1)
 
 
-def node_display_name(node):
-    for key in ("Name", "ID"):
-        value = node.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return "unknown"
-
-
-def detail_unavailable_reason(error):
-    if isinstance(error, urllib.error.HTTPError):
-        return f"HTTP {error.code}"
-    reason = getattr(error, "reason", error)
-    text = " ".join(str(reason).split())
+def bounded_display_text(value):
+    text = value.strip()
     shown = []
     length = 0
     for character in text:
@@ -471,9 +584,40 @@ def detail_unavailable_reason(error):
             break
         shown.append(piece)
         length += len(piece)
+    return "".join(shown)
+
+
+def node_display_name(node):
+    for key in ("Name", "ID"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            return bounded_display_text(value)
+    return "unknown"
+
+
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    shown = bounded_display_text(text)
     if shown:
-        return "".join(shown)
+        return shown
     return type(error).__name__
+
+
+def read_detail_answer(response):
+    chunks = []
+    total = 0
+    while True:
+        chunk = response.read1(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_ANSWER_BYTES:
+            raise ValueError("answer is larger than 16 MiB")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 ready_nodes = [node for node in nodes if node.get("Status") == "ready"]
@@ -487,6 +631,18 @@ if len(ready_nodes) > 1:
         file=sys.stderr,
     )
     raise SystemExit(1)
+
+# HTTPS with TLS 1.3, trusting only Nomad's CA; no proxy and no redirects:
+# a token reaches only the loopback Nomad.
+try:
+    nomad_tls = ssl.create_default_context(cafile=sys.argv[6])
+    nomad_tls.minimum_version = ssl.TLSVersion.TLSv1_3
+except (OSError, ssl.SSLError):
+    print(f"nomad: could not read NOMAD_CACERT {sys.argv[6]}", file=sys.stderr)
+    raise SystemExit(1)
+nomad_opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _DeadlineHTTPSHandler(context=nomad_tls), _NoRedirect()
+)
 
 def parse_int(value):
     try:
@@ -511,7 +667,7 @@ for node in ready_nodes:
             headers={"X-Nomad-Token": nomad_token},
         )
         with nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            detail = json.load(response)
+            detail = json.loads(read_detail_answer(response))
     except Exception as exc:
         reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
         continue
@@ -547,7 +703,8 @@ for node in ready_nodes:
         reasons.append(f"{node_name}=cpu.totalcompute:{cpu_total_compute}")
         continue
     if docker.get("Healthy") is not True:
-        reasons.append(f"{node_name}=docker:{docker.get('HealthDescription') or 'unhealthy'}")
+        description = bounded_display_text(str(docker.get("HealthDescription") or "unhealthy"))
+        reasons.append(f"{node_name}=docker:{description or 'unhealthy'}")
         continue
     # ES's jobs (network mode none, or bridge, and no Nomad network block)
     # need a host-mode network on the node; without one, every plan fails
@@ -577,7 +734,11 @@ if not schedulable:
                 "nomad: this host is not naturally self-schedulable for slice-0 bring-up; rerun only with explicit NOMAD_CLIENT_CPU_TOTAL_COMPUTE as a bounded troubleshooting override",
                 file=sys.stderr,
             )
-            cpuinfo_text = pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+            try:
+                cpuinfo_text = pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                print("nomad: /proc/cpuinfo could not be read", file=sys.stderr)
+                cpuinfo_text = ""
             freq_candidates = []
             for pattern in (
                 "/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq",
@@ -606,7 +767,11 @@ if not schedulable:
     raise SystemExit(1)
 
 details = ", ".join(f"{name}:cpu.totalcompute={cpu}" for name, cpu in schedulable)
-print(f"nomad: leader={leader} mode=non-dev ready_nodes={len(ready_nodes)} schedulable_nodes={len(schedulable)} {details}")
+leader_display = bounded_display_text(leader)
+print(
+    f"nomad: leader={leader_display} mode=non-dev ready_nodes={len(ready_nodes)} "
+    f"schedulable_nodes={len(schedulable)} {details}"
+)
 PY
 }
 
@@ -616,6 +781,11 @@ check_nomad_ready_once() {
   local agent_path
   local summary
   local status=0
+
+  if [[ -z "${NOMAD_ADDR:-}" ]]; then
+    echo "nomad: NOMAD_ADDR is not set" >&2
+    return 1
+  fi
 
   leader_path="$(mktemp)"
   nodes_path="$(mktemp)"
@@ -665,11 +835,30 @@ es_config_nomad_token_file() {
   python3 -I - "${config_path}" <<'PY'
 import json
 import os
+import pathlib
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as handle:
-    cfg = json.load(handle)
-value = (cfg.get("nomad") or {}).get("token_file") if isinstance(cfg, dict) else None
+config_path = sys.argv[1]
+try:
+    raw = pathlib.Path(config_path).read_bytes()
+except OSError:
+    raise SystemExit(f"es config: {config_path} could not be read")
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(f"es config: {config_path} is not valid UTF-8")
+try:
+    cfg = json.loads(text)
+except ValueError:
+    raise SystemExit(f"es config: {config_path} is not valid JSON")
+if not isinstance(cfg, dict):
+    raise SystemExit(f"es config: {config_path} is not a JSON object")
+nomad = cfg.get("nomad")
+if nomad is None:
+    nomad = {}
+elif not isinstance(nomad, dict):
+    raise SystemExit(f"es config: nomad must be an object in {config_path}")
+value = nomad.get("token_file")
 if not isinstance(value, str) or not os.path.isabs(value) or os.path.normpath(value) != value:
     raise SystemExit("es config: nomad.token_file must be a clean absolute path")
 print(value)
@@ -725,12 +914,34 @@ import json
 import pathlib
 import sys
 
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-execution = cfg.get("execution") or {}
-runtime_profiles = execution.get("runtime_profiles") or {}
+config_path = sys.argv[1]
+try:
+    raw = pathlib.Path(config_path).read_bytes()
+except OSError:
+    raise SystemExit(f"runtime profile image: {config_path} could not be read")
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(f"runtime profile image: {config_path} is not valid UTF-8")
+try:
+    cfg = json.loads(text)
+except ValueError:
+    raise SystemExit(f"runtime profile image: {config_path} is not valid JSON")
+if not isinstance(cfg, dict):
+    raise SystemExit(f"runtime profile image: {config_path} is not a JSON object")
+
+def object_block(value, field):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise SystemExit(f"runtime profile image: {field} must be an object in {config_path}")
+    return value
+
+execution = object_block(cfg.get("execution"), "execution")
+runtime_profiles = object_block(execution.get("runtime_profiles"), "execution.runtime_profiles")
 
 for key in ("control_plane_normal_shell", "agent"):
-    profile = runtime_profiles.get(key) or {}
+    profile = object_block(runtime_profiles.get(key), f"execution.runtime_profiles.{key}")
     if profile.get("enabled") is True:
         image = profile.get("image")
         if not isinstance(image, str) or not image.strip():
@@ -755,9 +966,11 @@ workload_egress_line() {
   local config_path=$1
   python3 -I - "${config_path}" <<'PY'
 import json
+import pathlib
 import sys
 
 REFUSED = "; ES refuses such a file"
+config_path = sys.argv[1]
 
 
 def exact_pairs(pairs):
@@ -773,8 +986,8 @@ def refuse_constant(name):
     raise SystemExit(f"es config: {name} is not JSON{REFUSED}")
 
 
-def member(value, key, where):
-    if not isinstance(value, dict):
+def get_exact(value, key, where):
+    if value is None:
         return None
     for other in value:
         if other != key and other.casefold() == key.casefold():
@@ -782,17 +995,43 @@ def member(value, key, where):
     return value.get(key)
 
 
-with open(sys.argv[1], encoding="utf-8") as handle:
-    cfg = json.load(handle, object_pairs_hook=exact_pairs, parse_constant=refuse_constant)
-policy = member(cfg, "admission_policy", "")
-grants = member(policy, "workload_grants", "admission_policy.")
-rules = member(grants, "rules", "admission_policy.workload_grants.")
+try:
+    raw = pathlib.Path(config_path).read_bytes()
+except OSError:
+    raise SystemExit(f"es config: {config_path} could not be read")
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(f"es config: {config_path} is not valid UTF-8")
+try:
+    cfg = json.loads(text, object_pairs_hook=exact_pairs, parse_constant=refuse_constant)
+except ValueError:
+    raise SystemExit(f"es config: {config_path} is not valid JSON")
+if not isinstance(cfg, dict):
+    raise SystemExit(f"es config: {config_path} is not a JSON object")
+policy = get_exact(cfg, "admission_policy", "")
+if policy is not None and not isinstance(policy, dict):
+    raise SystemExit(f"es config: admission_policy must be an object in {config_path}")
+grants = get_exact(policy, "workload_grants", "admission_policy.")
+if grants is not None and not isinstance(grants, dict):
+    raise SystemExit(f"es config: admission_policy.workload_grants must be an object in {config_path}")
+rules = get_exact(grants, "rules", "admission_policy.workload_grants.")
 if rules is not None and not isinstance(rules, list):
     raise SystemExit("es config: admission_policy.workload_grants.rules must be a list")
-unrestricted = [
-    rule for index, rule in enumerate(rules or [])
-    if member(rule, "egress_lane", f"admission_policy.workload_grants.rules[{index}].") == "unrestricted"
-]
+unrestricted = []
+for index, rule in enumerate(rules or []):
+    if not isinstance(rule, dict):
+        raise SystemExit(
+            f"es config: admission_policy.workload_grants.rules[{index}] must be an object in {config_path}"
+        )
+    lane = get_exact(rule, "egress_lane", f"admission_policy.workload_grants.rules[{index}].")
+    if lane is not None and not isinstance(lane, str):
+        raise SystemExit(
+            f"es config: admission_policy.workload_grants.rules[{index}].egress_lane "
+            f"must be a string in {config_path}"
+        )
+    if lane == "unrestricted":
+        unrestricted.append(rule)
 if unrestricted:
     print(f"workload_egress_unrestricted=true ({len(unrestricted)} workload grant rule(s) give the egress lane "
           "unrestricted: granted runs have no egress filter of their own until egress lanes land)")
@@ -837,19 +1076,69 @@ import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+answer_path = sys.argv[1]
+WHAT = "runtime profile image durability: nomad agent self answer"
+REQUEST = " (GET /v1/agent/self)"
+try:
+    raw = pathlib.Path(answer_path).read_bytes()
+except OSError:
+    print(f"{WHAT} could not be read: {answer_path}{REQUEST}", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    print(f"{WHAT} is not valid UTF-8{REQUEST}", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    payload = json.loads(text)
+except ValueError:
+    print(f"{WHAT} is not valid JSON{REQUEST}", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(payload, dict):
+    print(f"{WHAT} is not a JSON object{REQUEST}", file=sys.stderr)
+    raise SystemExit(1)
 images = [line.split(None, 1)[1].strip() for line in sys.argv[2].splitlines() if line.strip()]
-config = payload.get("config") or {}
+config = payload.get("config")
+if config is None:
+    config = {}
+elif not isinstance(config, dict):
+    print(f"{WHAT} config must be an object{REQUEST}", file=sys.stderr)
+    raise SystemExit(1)
 # The supported Nomad sets image garbage collection in its explicit Docker
 # plugin block, so readiness reads it there (the older client option
 # docker.cleanup.image is no longer written).
-plugins = [plugin for plugin in (config.get("Plugins") or []) if isinstance(plugin, dict) and plugin.get("Name") == "docker"]
-plugin_config = (plugins[0].get("Config") or {}) if len(plugins) == 1 else {}
-gc = plugin_config.get("gc") if isinstance(plugin_config, dict) else None
+plugins_value = config.get("Plugins")
+if plugins_value is None:
+    plugins_value = []
+elif not isinstance(plugins_value, list):
+    print(f"{WHAT} config.Plugins must be a list{REQUEST}", file=sys.stderr)
+    raise SystemExit(1)
+for index, plugin in enumerate(plugins_value):
+    if not isinstance(plugin, dict):
+        print(f"{WHAT} config.Plugins[{index}] must be an object{REQUEST}", file=sys.stderr)
+        raise SystemExit(1)
+plugins = [(index, plugin) for index, plugin in enumerate(plugins_value) if plugin.get("Name") == "docker"]
+plugin_config = {}
+gc = None
+if len(plugins) == 1:
+    plugin_index, plugin = plugins[0]
+    plugin_config = plugin.get("Config")
+    if plugin_config is None:
+        plugin_config = {}
+    elif not isinstance(plugin_config, dict):
+        print(f"{WHAT} config.Plugins[{plugin_index}].Config must be an object{REQUEST}", file=sys.stderr)
+        raise SystemExit(1)
+    gc = plugin_config.get("gc")
 # Nomad 2.1 reports a plugin's nested block as an object, Nomad 2.0 as a
 # list that holds one object.
 if isinstance(gc, list) and len(gc) == 1:
     gc = gc[0]
+if gc is not None and not isinstance(gc, dict):
+    print(
+        f"{WHAT} config.Plugins[{plugin_index}].Config.gc must be an object or a one-element list{REQUEST}",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 if not isinstance(gc, dict) or gc.get("image") is not False:
     image_list = ", ".join(images)
     print(
@@ -899,7 +1188,21 @@ import pathlib
 import stat
 import sys
 
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+config_path = sys.argv[1]
+try:
+    raw = pathlib.Path(config_path).read_bytes()
+except OSError:
+    raise SystemExit(f"ES submit config: {config_path} could not be read")
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(f"ES submit config: {config_path} is not valid UTF-8")
+try:
+    cfg = json.loads(text)
+except ValueError:
+    raise SystemExit(f"ES submit config: {config_path} is not valid JSON")
+if not isinstance(cfg, dict):
+    raise SystemExit(f"ES submit config: {config_path} is not a JSON object")
 
 def require_non_empty(path):
     cur = cfg
@@ -938,7 +1241,21 @@ import stat
 import sys
 from urllib.parse import urlparse
 
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+config_path = sys.argv[1]
+try:
+    raw = pathlib.Path(config_path).read_bytes()
+except OSError:
+    raise SystemExit(f"es submit config: {config_path} could not be read")
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(f"es submit config: {config_path} is not valid UTF-8")
+try:
+    cfg = json.loads(text)
+except ValueError:
+    raise SystemExit(f"es submit config: {config_path} is not valid JSON")
+if not isinstance(cfg, dict):
+    raise SystemExit(f"es submit config: {config_path} is not a JSON object")
 
 def require_non_empty(path):
     cur = cfg
@@ -1077,10 +1394,39 @@ import json
 import pathlib
 import sys
 
-cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-runtime_cfg = cfg.get("runtime_config") or {}
-vault_ref = runtime_cfg.get("workload_zone_vault_config_ref") or {}
-digest = (vault_ref.get("digest") or "").strip()
+config_path = sys.argv[1]
+try:
+    raw = pathlib.Path(config_path).read_bytes()
+except OSError:
+    raise SystemExit(f"es config: {config_path} could not be read")
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    raise SystemExit(f"es config: {config_path} is not valid UTF-8")
+try:
+    cfg = json.loads(text)
+except ValueError:
+    raise SystemExit(f"es config: {config_path} is not valid JSON")
+if not isinstance(cfg, dict):
+    raise SystemExit(f"es config: {config_path} is not a JSON object")
+runtime_cfg = cfg.get("runtime_config")
+if runtime_cfg is None:
+    runtime_cfg = {}
+elif not isinstance(runtime_cfg, dict):
+    raise SystemExit(f"es config: runtime_config must be an object in {config_path}")
+vault_ref = runtime_cfg.get("workload_zone_vault_config_ref")
+if vault_ref is None:
+    vault_ref = {}
+elif not isinstance(vault_ref, dict):
+    raise SystemExit(
+        f"es config: runtime_config.workload_zone_vault_config_ref must be an object in {config_path}"
+    )
+digest_value = vault_ref.get("digest")
+if digest_value is not None and not isinstance(digest_value, str):
+    raise SystemExit(
+        f"es config: runtime_config.workload_zone_vault_config_ref.digest must be a string in {config_path}"
+    )
+digest = (digest_value or "").strip()
 if not digest:
     raise SystemExit("runtime_config.workload_zone_vault_config_ref.digest is required for workload-zone Vault blob verification")
 print(digest)
@@ -1097,7 +1443,12 @@ import ssl
 import sys
 from urllib.parse import urlparse
 
-raw = pathlib.Path(sys.argv[1]).read_bytes()
+answer_path = sys.argv[1]
+try:
+    raw = pathlib.Path(answer_path).read_bytes()
+except OSError:
+    print(f"workload-zone vault blob answer could not be read: {answer_path}", file=sys.stderr)
+    raise SystemExit(1)
 try:
     text = raw.decode("utf-8")
 except UnicodeDecodeError:
@@ -1109,21 +1460,32 @@ except ValueError:
     print("workload-zone vault blob answer is not valid JSON", file=sys.stderr)
     raise SystemExit(1)
 if not isinstance(payload, dict):
-    print("workload-zone vault blob is missing vault_config", file=sys.stderr)
+    print("workload-zone vault blob answer is not a JSON object", file=sys.stderr)
     raise SystemExit(1)
 vault = payload.get("vault_config")
 if not isinstance(vault, dict):
-    print("workload-zone vault blob is missing vault_config", file=sys.stderr)
+    if vault is None:
+        print("workload-zone vault blob is missing vault_config", file=sys.stderr)
+    else:
+        print("workload-zone vault blob has invalid vault_config", file=sys.stderr)
     raise SystemExit(1)
 
-address = (vault.get("address") or "").strip()
+raw_address = vault.get("address")
+if raw_address is not None and not isinstance(raw_address, str):
+    print("workload-zone vault blob has invalid vault_config.address", file=sys.stderr)
+    raise SystemExit(1)
+address = (raw_address or "").strip()
 parsed = urlparse(address)
 if not address or parsed.scheme != "https" or not parsed.netloc:
     print("workload-zone vault blob has invalid vault_config.address", file=sys.stderr)
     raise SystemExit(1)
 
 for field in ("auth_mount", "auth_role", "jwt_audience"):
-    value = (vault.get(field) or "").strip()
+    raw_value = vault.get(field)
+    if raw_value is not None and not isinstance(raw_value, str):
+        print(f"workload-zone vault blob has invalid vault_config.{field}", file=sys.stderr)
+        raise SystemExit(1)
+    value = (raw_value or "").strip()
     if not value:
         print(f"workload-zone vault blob is missing vault_config.{field}", file=sys.stderr)
         raise SystemExit(1)
@@ -1154,6 +1516,9 @@ check_workload_zone_vault_blob() {
   local digest
   local response_path
   local summary
+  # ARS stores blobs up to 32 MiB, and a slow disk can take minutes to serve one, so allow five minutes.
+  local blob_timeout_seconds=300
+  local curl_status=0
   local status=0
   local http_status=""
 
@@ -1165,20 +1530,29 @@ check_workload_zone_vault_blob() {
 
   response_path="$(mktemp)"
 
-  if ! curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" --cert "${cert}" --key "${key}"; then
+  if curl_tls_get_to_file "${response_path}" "${ARS_URL}/v1/blobs/${digest}:json" "${resolve}" "${blob_timeout_seconds}" --cert "${cert}" --key "${key}"; then
+    curl_status=0
+  else
+    curl_status=$?
+  fi
+  if (( curl_status != 0 )); then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"
-    case "${http_status}" in
-      [1-9][0-9][0-9])
-        if curl_failure_names_http_status "${http_status}"; then
-          echo "workload-zone vault blob read failed for digest ${digest}: HTTP ${http_status}" >&2
-        else
+    if (( curl_status == 28 )); then
+      echo "workload-zone vault blob read failed for digest ${digest}: artifact-registry did not answer in time within ${blob_timeout_seconds}s" >&2
+    else
+      case "${http_status}" in
+        [1-9][0-9][0-9])
+          if curl_failure_names_http_status "${http_status}"; then
+            echo "workload-zone vault blob read failed for digest ${digest}: HTTP ${http_status}" >&2
+          else
+            echo "workload-zone vault blob read failed for digest ${digest}" >&2
+          fi
+          ;;
+        *)
           echo "workload-zone vault blob read failed for digest ${digest}" >&2
-        fi
-        ;;
-      *)
-        echo "workload-zone vault blob read failed for digest ${digest}" >&2
-        ;;
-    esac
+          ;;
+      esac
+    fi
     status=1
   elif [[ "${CURL_TLS_GET_TO_FILE_STATUS:-}" != "200" ]]; then
     http_status="${CURL_TLS_GET_TO_FILE_STATUS:-}"

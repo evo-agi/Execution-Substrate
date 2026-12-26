@@ -1772,6 +1772,634 @@ func TestNomadCheckTimeLimitDetailReasonIsBoundedAndEscaped(t *testing.T) {
 	}
 }
 
+type nomadDisplayNameRow struct {
+	name        string
+	nameJSON    string
+	idJSON      string
+	wantShown   string
+	wantSuccess bool
+}
+
+func nomadDisplayNameRows() []nomadDisplayNameRow {
+	return []nomadDisplayNameRow{
+		{
+			name:        "line break",
+			nameJSON:    `"line\nbreak"`,
+			idJSON:      `"node-1"`,
+			wantShown:   `line\nbreak`,
+			wantSuccess: true,
+		},
+		{
+			name:        "escape character",
+			nameJSON:    `"esc\u001b"`,
+			idJSON:      `"node-1"`,
+			wantShown:   `esc\x1b`,
+			wantSuccess: true,
+		},
+		{
+			name:        "carriage return",
+			nameJSON:    `"car\rriage"`,
+			idJSON:      `"node-1"`,
+			wantShown:   `car\rriage`,
+			wantSuccess: true,
+		},
+		{
+			name:        "lone surrogate",
+			nameJSON:    `"lone\ud800"`,
+			idJSON:      `"node-1"`,
+			wantShown:   `lone\ud800`,
+			wantSuccess: true,
+		},
+		{
+			name:        "text direction",
+			nameJSON:    `"dir\u202eend"`,
+			idJSON:      `"node-1"`,
+			wantShown:   `dir\u202eend`,
+			wantSuccess: true,
+		},
+		{
+			name:        "plain name with an umlaut",
+			nameJSON:    `"Grüße  node"`,
+			idJSON:      `"node-1"`,
+			wantShown:   "Grüße  node",
+			wantSuccess: true,
+		},
+		{
+			name:        "trimmed ends",
+			nameJSON:    `" \t padded  name\n "`,
+			idJSON:      `"node-1"`,
+			wantShown:   "padded  name",
+			wantSuccess: true,
+		},
+		{
+			name:        "blank name falls back to ID with escapes",
+			nameJSON:    `"   "`,
+			idJSON:      `"id\nwith\u001b"`,
+			wantShown:   `id\nwith\x1b`,
+			wantSuccess: true,
+		},
+		{
+			name:        "missing name falls back to ID",
+			nameJSON:    `null`,
+			idJSON:      `"node-1"`,
+			wantShown:   "node-1",
+			wantSuccess: true,
+		},
+		{
+			name:        "empty name and ID show unknown",
+			nameJSON:    `""`,
+			idJSON:      `""`,
+			wantShown:   "unknown",
+			wantSuccess: false,
+		},
+		{
+			name:        "long plain name",
+			nameJSON:    `"` + strings.Repeat("a", 201) + `"`,
+			idJSON:      `"node-1"`,
+			wantShown:   strings.Repeat("a", 200),
+			wantSuccess: true,
+		},
+		{
+			name:        "long escaped name",
+			nameJSON:    `"` + strings.Repeat(`\u001b`, 60) + `"`,
+			idJSON:      `"node-1"`,
+			wantShown:   strings.Repeat(`\x1b`, 50),
+			wantSuccess: true,
+		},
+	}
+}
+
+func runBringupNomadDisplayCheck(
+	t *testing.T,
+	function string,
+	address string,
+	caFile string,
+	leader string,
+	nodes string,
+) bringupRunResult {
+	t.Helper()
+	root := t.TempDir()
+	leaderPath := filepath.Join(root, "leader.json")
+	nodesPath := filepath.Join(root, "nodes.json")
+	agentPath := filepath.Join(root, "agent.json")
+	tokenPath := filepath.Join(root, "token")
+	writeBringupTestFile(t, leaderPath, []byte(leader))
+	writeBringupTestFile(t, nodesPath, []byte(nodes))
+	writeBringupTestFile(t, agentPath, []byte(NomadCheckTimeLimitAgent))
+	writeBringupTestFile(t, tokenPath, []byte(NomadCheckTimeLimitToken+"\n"))
+	args := []string{address, leaderPath, nodesPath, agentPath, tokenPath, caFile}
+	return runBringupExtractedFunction(t, function, "nomad_ready_summary", args...)
+}
+
+func runLinuxSetupQualifyDisplayCheck(
+	t *testing.T,
+	function string,
+	address string,
+	caFile string,
+	leader string,
+	nodes string,
+	agent string,
+) bringupRunResult {
+	t.Helper()
+	preamble := `sudo() { "$@"; }
+systemctl() { return 0; }
+restart_nomad() { return 0; }
+docker_ready_for_operator() { return 0; }
+save_nomad_management_token() { return 0; }
+bootstrap_nomad_acl() { return 0; }
+finish_nomad_first_start() { return 0; }
+require_nomad_listener() { return 0; }
+cleanup_tempfiles() { rm -f "$@"; }
+nomad_curl() {
+  local arg last=""
+  for arg in "$@"; do
+    last="$arg"
+  done
+  case "$last" in
+    */v1/agent/self) printf '%s\n' "${FAKE_NOMAD_AGENT}" ;;
+    */v1/nodes) printf '%s\n' "${FAKE_NOMAD_NODES}" ;;
+    */v1/status/leader) printf '%s\n' "${FAKE_NOMAD_LEADER}" ;;
+    *) return 1 ;;
+  esac
+}
+nomad_token_curl() {
+  shift
+  nomad_curl "$@"
+}
+`
+	script := preamble + function + `
+if qualify_supported_substrate; then
+  printf 'QUALIFY_READY=%s\n' "${SUPPORTED_SUBSTRATE_READY:-}"
+else
+  printf 'QUALIFY_FAILED\n'
+  exit 1
+fi
+`
+	return runBringupScript(t, script, nil,
+		"NOMAD_HTTP_ADDR="+address,
+		"NOMAD_QUALIFY_TOKEN="+NomadCheckTimeLimitToken,
+		"NOMAD_CACERT="+caFile,
+		"FAKE_NOMAD_AGENT="+agent,
+		"FAKE_NOMAD_NODES="+nodes,
+		"FAKE_NOMAD_LEADER="+leader,
+	)
+}
+
+func requireNomadDisplayOutput(
+	t *testing.T,
+	label string,
+	result bringupRunResult,
+	wantStdout string,
+	wantStderr string,
+	wantExit int,
+) {
+	t.Helper()
+	requireBringupExitCode(t, label, result.err, wantExit)
+	requireBringupNoTraceback(t, label, result)
+	if result.stdout != wantStdout {
+		t.Fatalf("%s stdout = %q, want %q", label, result.stdout, wantStdout)
+	}
+	if result.stderr != wantStderr {
+		t.Fatalf("%s stderr = %q, want %q", label, result.stderr, wantStderr)
+	}
+}
+
+func nomadDisplayDetailBody(descriptionJSON string) string {
+	return `{"Attributes":{"cpu.totalcompute":"4000"},` +
+		`"Drivers":{"docker":{"Healthy":false,"HealthDescription":` + descriptionJSON + `}},` +
+		`"NodeResources":{"Networks":[{"Mode":"host"}]}}`
+}
+
+func TestBringupNomadReadySummaryEscapesDisplayedValues(t *testing.T) {
+	bringup := mustRead(t, repoPath("scripts/internal/bringup.sh"))
+	function := NomadCheckTimeLimitShorten(t, NomadCheckTimeLimitFunction(t, bringup, "nomad_ready_summary"))
+	defaultLeader := `"127.0.0.1:4647"`
+	defaultNodes := NomadCheckTimeLimitNodesBody()
+	for _, row := range nomadDisplayNameRows() {
+		t.Run(row.name, func(t *testing.T) {
+			singleNodes := fmt.Sprintf(
+				`[{"ID":%s,"Name":%s,"Status":"ready"}]`,
+				row.idJSON,
+				row.nameJSON,
+			)
+			if row.wantSuccess {
+				server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+					t,
+					NomadCheckTimeLimitDetailRight,
+					singleNodes,
+					NomadCheckTimeLimitReadyDetail,
+				)
+				result := runBringupNomadDisplayCheck(
+					t,
+					function,
+					server.URL,
+					caFile,
+					defaultLeader,
+					singleNodes,
+				)
+				wantStdout := fmt.Sprintf(
+					"nomad: leader=127.0.0.1:4647 mode=non-dev ready_nodes=1 schedulable_nodes=1 "+
+						"%s:cpu.totalcompute=4000\n",
+					row.wantShown,
+				)
+				requireNomadDisplayOutput(t, "nomad_ready_summary "+row.name, result, wantStdout, "", 0)
+			}
+			twoNodes := fmt.Sprintf(
+				`[{"ID":%s,"Name":%s,"Status":"ready"},`+
+					`{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+				row.idJSON,
+				row.nameJSON,
+			)
+			caFile := NomadCheckTimeLimitIssueTLSMaterial(t).CAFile
+			result := runBringupNomadDisplayCheck(
+				t,
+				function,
+				"https://127.0.0.1:1",
+				caFile,
+				defaultLeader,
+				twoNodes,
+			)
+			wantStderr := fmt.Sprintf(
+				"nomad: 2 ready client nodes (%s, second-node); ES supports exactly one: stop the others\n",
+				row.wantShown,
+			)
+			requireNomadDisplayOutput(
+				t,
+				"nomad_ready_summary "+row.name+" two ready nodes",
+				result,
+				"",
+				wantStderr,
+				1,
+			)
+		})
+	}
+	t.Run("leader with control characters", func(t *testing.T) {
+		leader := `"lead\ner\u001b\r\u202e\ud800"`
+		wantLeader := `lead\ner\x1b\r\u202e\ud800`
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			NomadCheckTimeLimitReadyDetail,
+		)
+		result := runBringupNomadDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			leader,
+			defaultNodes,
+		)
+		wantStdout := fmt.Sprintf(
+			"nomad: leader=%s mode=non-dev ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000\n",
+			wantLeader,
+		)
+		requireNomadDisplayOutput(t, "nomad_ready_summary leader", result, wantStdout, "", 0)
+	})
+	t.Run("leader longer than 200 characters", func(t *testing.T) {
+		leader := `"` + strings.Repeat("l", 250) + `"`
+		wantLeader := strings.Repeat("l", 200)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			NomadCheckTimeLimitReadyDetail,
+		)
+		result := runBringupNomadDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			leader,
+			defaultNodes,
+		)
+		wantStdout := fmt.Sprintf(
+			"nomad: leader=%s mode=non-dev ready_nodes=1 schedulable_nodes=1 fixture:cpu.totalcompute=4000\n",
+			wantLeader,
+		)
+		requireNomadDisplayOutput(t, "nomad_ready_summary long leader", result, wantStdout, "", 0)
+	})
+	t.Run("driver message with control characters", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`"bad\ner\u001b\r\u202e\ud800\u00fc"`)
+		wantDescription := "bad\\ner\\x1b\\r\\u202e\\ud800ü"
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runBringupNomadDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network\n" +
+			"nomad: fixture=docker:" + wantDescription + "\n"
+		requireNomadDisplayOutput(t, "nomad_ready_summary driver message", result, "", wantStderr, 1)
+	})
+	t.Run("driver message longer than 200 characters", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`"` + strings.Repeat("d", 250) + `"`)
+		wantDescription := strings.Repeat("d", 200)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runBringupNomadDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network\n" +
+			"nomad: fixture=docker:" + wantDescription + "\n"
+		requireNomadDisplayOutput(t, "nomad_ready_summary long driver message", result, "", wantStderr, 1)
+	})
+	t.Run("blank driver message falls back to unhealthy", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`"   "`)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runBringupNomadDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network\n" +
+			"nomad: fixture=docker:unhealthy\n"
+		requireNomadDisplayOutput(t, "nomad_ready_summary blank driver message", result, "", wantStderr, 1)
+	})
+	t.Run("non-string driver message is printed", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`7`)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runBringupNomadDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network\n" +
+			"nomad: fixture=docker:7\n"
+		requireNomadDisplayOutput(t, "nomad_ready_summary non-string driver message", result, "", wantStderr, 1)
+	})
+}
+
+func TestLinuxSetupQualifyEscapesDisplayedValues(t *testing.T) {
+	linuxSetup := mustRead(t, repoPath("scripts/70_linux_setup.sh"))
+	function := NomadCheckTimeLimitShorten(t, NomadCheckTimeLimitFunction(t, linuxSetup, "qualify_supported_substrate"))
+	defaultLeader := `"127.0.0.1:4647"`
+	defaultNodes := NomadCheckTimeLimitNodesBody()
+	for _, row := range nomadDisplayNameRows() {
+		t.Run(row.name, func(t *testing.T) {
+			singleNodes := fmt.Sprintf(
+				`[{"ID":%s,"Name":%s,"Status":"ready"}]`,
+				row.idJSON,
+				row.nameJSON,
+			)
+			if row.wantSuccess {
+				server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+					t,
+					NomadCheckTimeLimitDetailRight,
+					singleNodes,
+					NomadCheckTimeLimitReadyDetail,
+				)
+				result := runLinuxSetupQualifyDisplayCheck(
+					t,
+					function,
+					server.URL,
+					caFile,
+					defaultLeader,
+					singleNodes,
+					NomadCheckTimeLimitAgent,
+				)
+				wantStdout := "==> Enabling and starting Nomad\n" +
+					fmt.Sprintf(
+						"nomad: leader=127.0.0.1:4647 mode=non-dev gossip=encrypted ready_nodes=1 "+
+							"schedulable_nodes=1 %s:cpu.totalcompute=4000\n",
+						row.wantShown,
+					) +
+					"QUALIFY_READY=1\n"
+				requireNomadDisplayOutput(t, "qualify "+row.name, result, wantStdout, "", 0)
+			}
+			twoNodes := fmt.Sprintf(
+				`[{"ID":%s,"Name":%s,"Status":"ready"},`+
+					`{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+				row.idJSON,
+				row.nameJSON,
+			)
+			caFile := NomadCheckTimeLimitIssueTLSMaterial(t).CAFile
+			result := runLinuxSetupQualifyDisplayCheck(
+				t,
+				function,
+				"https://127.0.0.1:1",
+				caFile,
+				defaultLeader,
+				twoNodes,
+				NomadCheckTimeLimitAgent,
+			)
+			wantStderr := fmt.Sprintf(
+				"nomad: 2 ready client nodes (%s, second-node); ES supports exactly one: stop the others\n",
+				row.wantShown,
+			)
+			requireNomadDisplayOutput(
+				t,
+				"qualify "+row.name+" two ready nodes",
+				result,
+				"==> Enabling and starting Nomad\nQUALIFY_FAILED\n",
+				wantStderr,
+				1,
+			)
+		})
+	}
+	t.Run("leader with control characters", func(t *testing.T) {
+		leader := `"lead\ner\u001b\r\u202e\ud800"`
+		wantLeader := `lead\ner\x1b\r\u202e\ud800`
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			NomadCheckTimeLimitReadyDetail,
+		)
+		result := runLinuxSetupQualifyDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			leader,
+			defaultNodes,
+			NomadCheckTimeLimitAgent,
+		)
+		wantStdout := "==> Enabling and starting Nomad\n" +
+			fmt.Sprintf(
+				"nomad: leader=%s mode=non-dev gossip=encrypted ready_nodes=1 "+
+					"schedulable_nodes=1 fixture:cpu.totalcompute=4000\n",
+				wantLeader,
+			) +
+			"QUALIFY_READY=1\n"
+		requireNomadDisplayOutput(t, "qualify leader", result, wantStdout, "", 0)
+	})
+	t.Run("leader longer than 200 characters", func(t *testing.T) {
+		leader := `"` + strings.Repeat("l", 250) + `"`
+		wantLeader := strings.Repeat("l", 200)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			NomadCheckTimeLimitReadyDetail,
+		)
+		result := runLinuxSetupQualifyDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			leader,
+			defaultNodes,
+			NomadCheckTimeLimitAgent,
+		)
+		wantStdout := "==> Enabling and starting Nomad\n" +
+			fmt.Sprintf(
+				"nomad: leader=%s mode=non-dev gossip=encrypted ready_nodes=1 "+
+					"schedulable_nodes=1 fixture:cpu.totalcompute=4000\n",
+				wantLeader,
+			) +
+			"QUALIFY_READY=1\n"
+		requireNomadDisplayOutput(t, "qualify long leader", result, wantStdout, "", 0)
+	})
+	t.Run("driver message with control characters", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`"bad\ner\u001b\r\u202e\ud800\u00fc"`)
+		wantDescription := "bad\\ner\\x1b\\r\\u202e\\ud800ü"
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runLinuxSetupQualifyDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+			NomadCheckTimeLimitAgent,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network; " +
+			"fixture=docker:" + wantDescription + "\n"
+		requireNomadDisplayOutput(
+			t,
+			"qualify driver message",
+			result,
+			"==> Enabling and starting Nomad\nQUALIFY_FAILED\n",
+			wantStderr,
+			1,
+		)
+	})
+	t.Run("driver message longer than 200 characters", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`"` + strings.Repeat("d", 250) + `"`)
+		wantDescription := strings.Repeat("d", 200)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runLinuxSetupQualifyDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+			NomadCheckTimeLimitAgent,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network; " +
+			"fixture=docker:" + wantDescription + "\n"
+		requireNomadDisplayOutput(
+			t,
+			"qualify long driver message",
+			result,
+			"==> Enabling and starting Nomad\nQUALIFY_FAILED\n",
+			wantStderr,
+			1,
+		)
+	})
+	t.Run("blank driver message falls back to unhealthy", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`"   "`)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runLinuxSetupQualifyDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+			NomadCheckTimeLimitAgent,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network; " +
+			"fixture=docker:unhealthy\n"
+		requireNomadDisplayOutput(
+			t,
+			"qualify blank driver message",
+			result,
+			"==> Enabling and starting Nomad\nQUALIFY_FAILED\n",
+			wantStderr,
+			1,
+		)
+	})
+	t.Run("non-string driver message is printed", func(t *testing.T) {
+		detailBody := nomadDisplayDetailBody(`7`)
+		server, caFile, _ := NomadCheckTimeLimitTLSStandIn(
+			t,
+			NomadCheckTimeLimitDetailRight,
+			defaultNodes,
+			detailBody,
+		)
+		result := runLinuxSetupQualifyDisplayCheck(
+			t,
+			function,
+			server.URL,
+			caFile,
+			defaultLeader,
+			defaultNodes,
+			NomadCheckTimeLimitAgent,
+		)
+		wantStderr := "nomad: no ready client nodes with positive cpu.totalcompute, healthy docker driver and a host-mode network; " +
+			"fixture=docker:7\n"
+		requireNomadDisplayOutput(
+			t,
+			"qualify non-string driver message",
+			result,
+			"==> Enabling and starting Nomad\nQUALIFY_FAILED\n",
+			wantStderr,
+			1,
+		)
+	})
+}
+
 func TestNomadCheckTimeLimitWrongDetailPartsAreRefused(t *testing.T) {
 	linuxSetup := mustRead(t, repoPath("scripts/70_linux_setup.sh"))
 	bringup := mustRead(t, repoPath("scripts/internal/bringup.sh"))

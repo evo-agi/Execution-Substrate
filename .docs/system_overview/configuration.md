@@ -2530,4 +2530,5 @@ For operator diagnostics in the current bounded slice:
   - execution failure after successful submit
   - invalid input
   - admission policy refusal (ES admission policy reason codes such as `network_access_not_granted`)
+  - local temporary file failure (the helper cannot create a temporary file; before a run exists it sends no request and exits `125`, and `scripts/60_execute_loop.sh` uses `125` only before a run exists)
 - the compact troubleshooting matrix for those classes now lives in `.runbooks/system/Governed Execution ES System Bring-Up.md`; it maps each surfaced category to the authoritative check, the most relevant service logs, when retained staging is actually useful, and the next operator action
