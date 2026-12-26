@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -157,4 +158,268 @@ func TestSupportedLocalSecretFilesDocs(t *testing.T) {
 		compactText(mustRead(t, ".docs/system_overview/configuration.md")),
 		"- that setup makes the SPIRE server and agent logs, the Vault dev log, `spire-join-token.txt` and `managed-secrets.conf` of the proof root as new files with mode `0600`, whatever the caller's umask, before their first byte, because each can hold a token or another secret; it stops when the name exists already",
 	)
+}
+
+const supportedLocalSetupFolderStub = `source "$1"
+uname() { echo Linux; }
+nothing() { :; }
+for step in require_command stop_background_process stop_vault_dev_listener detect_docker_bridge_gateway \
+  $(compgen -A function preflight_supported_local_setup_); do
+  eval "${step}() { nothing; }"
+done
+provision_supported_local_execution_roots() { exit 0; }
+umask "$2"
+setup
+`
+
+func runSupportedLocalSetupToFolders(t *testing.T, workspace, umask string) (string, error) {
+	t.Helper()
+	command := exec.Command("/bin/bash", "-c", supportedLocalSetupFolderStub, "bash", repoPath("scripts/72_supported_local_setup.sh"), umask)
+	command.Dir = repoPath(".")
+	command.Env = append(os.Environ(), "SUPPORTED_LOCAL_PROOF_DIR="+filepath.Join(workspace, "proof"))
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+func TestSupportedLocalSetupMakesPrivateFolders(t *testing.T) {
+	folders := []string{
+		"proof",
+		"proof/tls",
+		"proof/ars-storage",
+		"proof/bin",
+		"proof/logs",
+		"proof/workdirs",
+		"proof/downloads",
+		"proof/spire",
+	}
+	for _, umask := range []string{"022", "002", "077"} {
+		t.Run("umask "+umask, func(t *testing.T) {
+			workspace := clientPrivateTempDir(t)
+			output, err := runSupportedLocalSetupToFolders(t, workspace, umask)
+			if err != nil {
+				t.Fatalf("setup: %v\n%s", err, output)
+			}
+			for _, name := range folders {
+				info, err := os.Lstat(filepath.Join(workspace, name))
+				if err != nil {
+					t.Fatalf("lstat %s: %v", name, err)
+				}
+				if !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+					t.Errorf("%s has mode %v, want a folder with mode 0700", name, info.Mode())
+				}
+			}
+		})
+	}
+
+	t.Run("an earlier wider proof folder is narrowed", func(t *testing.T) {
+		workspace := clientPrivateTempDir(t)
+		proof := filepath.Join(workspace, "proof")
+		if err := os.Mkdir(proof, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(proof, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		output, err := runSupportedLocalSetupToFolders(t, workspace, "022")
+		if err != nil {
+			t.Fatalf("setup: %v\n%s", err, output)
+		}
+		info, err := os.Lstat(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+			t.Errorf("proof has mode %v, want a folder with mode 0700", info.Mode())
+		}
+	})
+
+	for _, kind := range []string{"file", "link"} {
+		t.Run("proof is a "+kind, func(t *testing.T) {
+			workspace := clientPrivateTempDir(t)
+			proof := filepath.Join(workspace, "proof")
+			if kind == "file" {
+				if err := os.WriteFile(proof, []byte("before\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				target := filepath.Join(workspace, "target")
+				if err := os.Mkdir(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, proof); err != nil {
+					t.Fatal(err)
+				}
+			}
+			output, err := runSupportedLocalSetupToFolders(t, workspace, "022")
+			want := "is not a real folder: remove it and run the setup again"
+			if err == nil || !strings.Contains(output, want) {
+				t.Fatalf("setup: %v, output %q; want a refusal saying %q", err, output, want)
+			}
+		})
+	}
+}
+
+func TestSupportedLocalSetupNestedFoldersUseFixedModes(t *testing.T) {
+	want := map[string]os.FileMode{
+		"spire":                0o700,
+		"spire/server":         0o700,
+		"spire/agent":          0o700,
+		"spire-server":         0o700,
+		"spire-server/private": 0o700,
+		"spire-agent":          0o700,
+		"spire-agent/public":   0o755,
+		"spire-data":           0o700,
+		"spire-data/server":    0o700,
+		"spire-data/agent":     0o700,
+	}
+	for _, umask := range []string{"022", "002", "077"} {
+		t.Run("umask "+umask, func(t *testing.T) {
+			s := newSigningKeyRenderSetup(t)
+			output, err := s.bash(`umask ` + umask + `
+write_spire_configs "$SUPPORTED_LOCAL_PROOF_DIR"`)
+			if err != nil {
+				t.Fatalf("write_spire_configs: %v\n%s", err, output)
+			}
+			for name, mode := range want {
+				info, err := os.Lstat(filepath.Join(s.proof, name))
+				if err != nil {
+					t.Fatalf("lstat %s: %v", name, err)
+				}
+				if !info.IsDir() || info.Mode() != os.ModeDir|mode {
+					t.Errorf("%s has mode %v, want a folder with mode %04o", name, info.Mode(), mode)
+				}
+			}
+		})
+	}
+
+	t.Run("an earlier wider folder is narrowed", func(t *testing.T) {
+		s := newSigningKeyRenderSetup(t)
+		server := filepath.Join(s.proof, "spire-data", "server")
+		if err := os.MkdirAll(server, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(server, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		output, err := s.bash(`umask 022
+write_spire_configs "$SUPPORTED_LOCAL_PROOF_DIR"`)
+		if err != nil {
+			t.Fatalf("write_spire_configs: %v\n%s", err, output)
+		}
+		info, err := os.Lstat(server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+			t.Errorf("spire-data/server has mode %v, want a folder with mode 0700", info.Mode())
+		}
+	})
+}
+
+func TestSupportedLocalSetupRefusesAnExistingProofFolder(t *testing.T) {
+	s := newSigningKeyRenderSetup(t)
+	output, err := s.bash(`preflight_supported_local_setup_execution_roots`)
+	want := "is left from an earlier proof: remove it, or choose another SUPPORTED_LOCAL_PROOF_DIR"
+	if err == nil || !strings.Contains(output, want) {
+		t.Fatalf("preflight_supported_local_setup_execution_roots: %v, output %q; want a refusal saying %q", err, output, want)
+	}
+}
+
+func TestSupportedLocalVaultDevFolderIsNarrowed(t *testing.T) {
+	s, run := supportedLocalSecretHost(t)
+	output, err := run(`start_vault_dev_server "$P/logs/vault-dev.log" "$P/vault-dev.pid" secret-root-token host.example`)
+	if err != nil || strings.Contains(output, "chmod") {
+		t.Fatalf("start_vault_dev_server: %v, output %q; want success without a chmod", err, output)
+	}
+	for _, name := range []string{"tls", "tls/vault-dev"} {
+		info, err := os.Lstat(filepath.Join(s.proof, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+			t.Errorf("%s has mode %v, want a folder with mode 0700", name, info.Mode())
+		}
+	}
+}
+
+func TestSupportedLocalVaultPolicyFolderIsPrivate(t *testing.T) {
+	s := newSigningKeyRenderSetup(t)
+	output, err := s.bash(`umask 022
+ensure_vault_auth_mount() { :; }
+ensure_vault_kv_v2_mount() { :; }
+vault_with_proof_env() { :; }
+configure_vault_dev_target "$SUPPORTED_LOCAL_PROOF_DIR" https://127.0.0.1:1 token value proof-secrets/data/first api_key second`)
+	if err != nil {
+		t.Fatalf("configure_vault_dev_target: %v\n%s", err, output)
+	}
+	info, err := os.Lstat(filepath.Join(s.proof, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+		t.Errorf("vault has mode %v, want a folder with mode 0700", info.Mode())
+	}
+	if err := os.Chmod(filepath.Join(s.proof, "vault"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	output, err = s.bash(`umask 077
+ensure_vault_auth_mount() { :; }
+ensure_vault_kv_v2_mount() { :; }
+vault_with_proof_env() { :; }
+configure_vault_dev_target "$SUPPORTED_LOCAL_PROOF_DIR" https://127.0.0.1:1 token value proof-secrets/data/first api_key second`)
+	if err != nil {
+		t.Fatalf("configure_vault_dev_target: %v\n%s", err, output)
+	}
+	info, err = os.Lstat(filepath.Join(s.proof, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+		t.Errorf("vault has mode %v after narrowing, want a folder with mode 0700", info.Mode())
+	}
+}
+
+func TestSupportedLocalSigningFolderUsesPrivateMode(t *testing.T) {
+	s := newSigningKeyRenderSetup(t)
+	bin := t.TempDir()
+	fakeGo := `#!/bin/sh
+if [ "$1" = "version" ]; then
+  echo "go version go1.26.12 linux/amd64"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "./scripts/internal/signingkeygen" ]; then
+  printf '{}\n' > "$4"
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(fakeGo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pathEnv := "PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")
+	for _, umask := range []string{"022", "002", "077"} {
+		t.Run("umask "+umask, func(t *testing.T) {
+			output, err := s.bash(`umask `+umask+`
+generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`, pathEnv)
+			if err != nil {
+				t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+			}
+			info, err := os.Lstat(s.signingDir())
+			if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+				t.Fatalf("signing folder = %v (err=%v), want a directory of mode 0700", info, err)
+			}
+		})
+	}
+	if err := os.Chmod(s.signingDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	output, err := s.bash(`umask 022
+generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`, pathEnv)
+	if err != nil {
+		t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+	}
+	info, err := os.Lstat(s.signingDir())
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("signing folder = %v (err=%v), want a directory of mode 0700 after narrowing", info, err)
+	}
 }

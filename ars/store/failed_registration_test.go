@@ -1,7 +1,6 @@
 package store
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -112,7 +111,7 @@ func TestAFailureOfAnotherWriteRecordsTheRegistrationUnderWay(t *testing.T) {
 	t.Cleanup(func() { overwriteRuntimeRecord = overwrite })
 	overwriteRuntimeRecord = func(record *os.File, page []byte) (int, error) {
 		n, err := overwrite(record, page)
-		if strings.HasPrefix(filepath.Base(synced), ".artifact-index-") && bytes.Equal(page, blankRuntimeRecord()) {
+		if strings.HasPrefix(filepath.Base(synced), ".artifact-index-") && isBlank(page) {
 			// A blob write's sync fails right after the new index was synced
 			// and its mark cleared (syncLock is held here, as it is around
 			// stopWrites).

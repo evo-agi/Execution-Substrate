@@ -51,13 +51,13 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 	callerGID := strconv.Itoa(os.Getgid())
 	distinctGID := testDistinctGID()
 	const idCalls = "id -u\nid -g\n"
-	const launchEvents = idCalls + "docker image\ndocker rm\ndocker run\n"
+	const launchEvents = idCalls + "docker image\ndocker rm\ndocker container\ndocker container\ndocker run\n"
 	// ARS runs its storage check container before its own container. The
 	// launcher removes the ARS container it replaces first, because the
 	// check uses ARS's container name, and lets it end by itself before that
 	// (docker stop; see testARSLauncherEvents).
 	const arsLaunchEvents = launchEvents + "docker run\n"
-	const hostRefusalEvents = idCalls + "docker image\ndocker rm\n"
+	const hostRefusalEvents = idCalls + "docker image\ndocker rm\ndocker container\ndocker container\n"
 	const checkRefusalEvents = hostRefusalEvents + "docker run\n"
 	const chownHint = "if an earlier bring-up wrote this storage as root, or it is shared through another group, hand it back with: sudo "
 
@@ -1511,6 +1511,8 @@ exit 96
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"stop "*|"rm -f") exit 0 ;;
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
   "run --rm")
     for arg in "$@"; do
       if [ "$arg" = ars-storage-probe ]; then
@@ -1802,6 +1804,1682 @@ exec "$ROOT_REAL_DOCKER" "$@"
 	}
 }
 
+// TestBringupDownStopsARSWithSixtySecondTimeout pins that
+// scripts/01_bringup.sh down gives ARS's container 60 s to end by itself,
+// because ARS makes four syncs when it starts and an orderly stop waits for
+// the one under way, while the other services keep docker stop's default 10 s.
+func TestBringupDownStopsARSWithSixtySecondTimeout(t *testing.T) {
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(workspace, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	events := filepath.Join(workspace, "events")
+	fakeDocker := `#!/bin/sh
+printf 'docker' >> "$DOCKER_EVENTS"
+for arg in "$@"; do
+  printf ' %s' "$arg" >> "$DOCKER_EVENTS"
+done
+printf '\n' >> "$DOCKER_EVENTS"
+case "$1 $2" in
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fakeDocker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bringupDir := filepath.Join(workspace, "bringup")
+	command := exec.Command("/bin/bash", filepath.Join(executionPlatformRepoRoot(t), "scripts", "01_bringup.sh"), "down")
+	command.Dir = workspace
+	command.Env = auditControlledScriptEnv(t,
+		"PATH="+bin+string(os.PathListSeparator)+auditSafeScriptPath(t),
+		"DOCKER_EVENTS="+events,
+		"BRINGUP_DIR="+bringupDir,
+	)
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != "bring-up processes stopped\n" {
+		t.Fatalf("bring-up down: err=%v output=%q, want success with its stopped line", err, output)
+	}
+	eventBytes, err := os.ReadFile(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want strings.Builder
+	for _, service := range []struct {
+		name    string
+		timeout string
+	}{
+		{"es", ""},
+		{"ags", ""},
+		{"egs", ""},
+		{"ars", "-t 60 "},
+	} {
+		container := testControlPlaneContainerName(bringupDir, service.name)
+		want.WriteString("docker stop " + service.timeout + container + "\n")
+		want.WriteString("docker rm -f " + container + "\n")
+		want.WriteString("docker container inspect " + container + "\n")
+		want.WriteString("docker container ls -a --filter name=^/" + container + "$ --format {{.Names}}\n")
+	}
+	if string(eventBytes) != want.String() {
+		t.Fatalf("bring-up down docker calls = %q, want %q", eventBytes, want.String())
+	}
+}
+
+// TestBringupStopManagedServiceWaitsForARS pins how stop_managed_service in
+// scripts/01_bringup.sh waits for a launcher that still runs: an ARS that
+// ends after 15 seconds is not killed, while another service keeps ten
+// seconds and is killed after them. A stand-in sleep shortens the seconds.
+func TestBringupStopManagedServiceWaitsForARS(t *testing.T) {
+	repo := executionPlatformRepoRoot(t)
+	realSleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		service    string
+		wantEnded  bool
+		wantSleeps int
+		wantKilled bool
+	}{
+		{name: "ARS ends after 15 seconds and is not killed", service: "ars", wantEnded: true, wantSleeps: 15},
+		{name: "EGS is killed after 10 seconds as before", service: "egs", wantEnded: false, wantSleeps: 10, wantKilled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := filepath.Join(workspace, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			events := filepath.Join(workspace, "docker-events")
+			sleepCount := filepath.Join(workspace, "sleep-count")
+			started := filepath.Join(workspace, "started")
+			ended := filepath.Join(workspace, "ended")
+			launcherScript := filepath.Join(workspace, "launcher.sh")
+			launcherBody := `#!/bin/bash
+trap 'term_seen=1' TERM
+trap 'finish_seen=1' USR1
+: > "$L_STARTED"
+while [[ -z "${term_seen:-}" || -z "${finish_seen:-}" ]]; do
+  "$L_REAL_SLEEP" 0.02
+done
+: > "$L_ENDED"
+exit 0
+`
+			if err := os.WriteFile(launcherScript, []byte(launcherBody), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			launcher := exec.Command("/bin/bash", launcherScript)
+			launcher.Env = auditControlledScriptEnv(t,
+				"L_STARTED="+started,
+				"L_ENDED="+ended,
+				"L_REAL_SLEEP="+realSleep,
+			)
+			var launcherOutput bytes.Buffer
+			launcher.Stdout, launcher.Stderr = &launcherOutput, &launcherOutput
+			if err := launcher.Start(); err != nil {
+				t.Fatal(err)
+			}
+			launcherFinished := make(chan struct{})
+			var launcherErr error
+			go func() {
+				launcherErr = launcher.Wait()
+				close(launcherFinished)
+			}()
+			t.Cleanup(func() {
+				_ = launcher.Process.Kill()
+				select {
+				case <-launcherFinished:
+				case <-time.After(60 * time.Second):
+				}
+			})
+			for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+				select {
+				case <-launcherFinished:
+					t.Fatalf("the launcher ended before it started: %s", launcherOutput.String())
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the launcher did not start within 60 s")
+				}
+			}
+			sleepBody := `#!/bin/sh
+count=0
+if [ -f "$L_SLEEP_COUNT" ]; then
+  count=$(cat "$L_SLEEP_COUNT")
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$L_SLEEP_COUNT"
+if [ "$count" -eq "$L_FINISH_AFTER" ]; then
+  kill -USR1 "$L_LAUNCHER_PID"
+  while kill -0 "$L_LAUNCHER_PID" 2>/dev/null; do
+    "$L_REAL_SLEEP" 0.01
+  done
+fi
+exit 0
+`
+			dockerBody := `#!/bin/sh
+printf 'docker %s\n' "$*" >> "$L_DOCKER_EVENTS"
+case "$1 $2" in
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
+esac
+exit 0
+`
+			for name, body := range map[string]string{"sleep": sleepBody, "docker": dockerBody} {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bringupDir := filepath.Join(workspace, "bringup")
+			pidsDir := filepath.Join(bringupDir, "pids")
+			if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pid := strconv.Itoa(launcher.Process.Pid)
+			pidFile := filepath.Join(pidsDir, test.service+".pid")
+			if err := os.WriteFile(pidFile, []byte(pid+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			command := exec.CommandContext(ctx, "/bin/bash", filepath.Join(repo, "scripts", "01_bringup.sh"), "down")
+			command.Dir = workspace
+			command.Env = auditControlledScriptEnv(t,
+				"PATH="+bin+string(os.PathListSeparator)+auditSafeScriptPath(t),
+				"BRINGUP_DIR="+bringupDir,
+				"L_DOCKER_EVENTS="+events,
+				"L_SLEEP_COUNT="+sleepCount,
+				"L_LAUNCHER_PID="+pid,
+				"L_FINISH_AFTER=15",
+				"L_REAL_SLEEP="+realSleep,
+			)
+			var stdout, stderr bytes.Buffer
+			command.Stdout, command.Stderr = &stdout, &stderr
+			err = command.Run()
+			if ctx.Err() != nil {
+				t.Fatalf("bring-up down did not end within two minutes: %v stdout=%q stderr=%q", ctx.Err(), stdout.String(), stderr.String())
+			}
+			wantOutput := fmt.Sprintf("==> stopping %s (pid %s)\nbring-up processes stopped\n", test.service, pid)
+			if err != nil || stdout.String() != wantOutput || stderr.String() != "" {
+				t.Fatalf("bring-up down: err=%v stdout=%q stderr=%q, want stdout %q and no stderr", err, stdout.String(), stderr.String(), wantOutput)
+			}
+			select {
+			case <-launcherFinished:
+			case <-time.After(60 * time.Second):
+				t.Fatal("the launcher did not end within 60 s")
+			}
+			if test.wantKilled {
+				waitStatus, ok := launcher.ProcessState.Sys().(syscall.WaitStatus)
+				if !ok || !waitStatus.Signaled() || waitStatus.Signal() != syscall.SIGKILL {
+					t.Fatalf("the launcher ended with %v (err=%v), want SIGKILL", launcher.ProcessState, launcherErr)
+				}
+			} else if launcherErr != nil {
+				t.Fatalf("the launcher did not end in order: %v: %s", launcherErr, launcherOutput.String())
+			}
+			_, endedErr := os.Stat(ended)
+			if test.wantEnded {
+				if endedErr != nil {
+					t.Fatalf("the launcher did not end by itself: %v", endedErr)
+				}
+			} else if !os.IsNotExist(endedErr) {
+				t.Fatalf("the killed launcher wrote its ended mark: %v", endedErr)
+			}
+			sleepData, err := os.ReadFile(sleepCount)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotSleeps, err := strconv.Atoi(strings.TrimSpace(string(sleepData)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotSleeps != test.wantSleeps {
+				t.Fatalf("the stop waited %d sleep calls, want %d", gotSleeps, test.wantSleeps)
+			}
+			if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+				t.Fatalf("the stop left the pid file: %v", err)
+			}
+		})
+	}
+}
+
+// writeTestWaitStandIns puts into bin a stand-in docker and a stand-in sleep.
+// The docker stand-in logs every call into WAIT_DOCKER_EVENTS and answers
+// container inspect from files under WAIT_LOOKS_DIR, naming the service by the
+// container name's last part: a service in WAIT_STUCK_SERVICE always has its
+// container, one in WAIT_REMOVING_SERVICE or every one with
+// WAIT_REMOVING_ALL=1 has it for WAIT_REMOVING_LOOKS looks, and
+// WAIT_DOCKER_FAIL=1 makes inspect fail as when Docker does not answer, while
+// WAIT_DOCKER_ALL_FAIL=1 makes every call fail. WAIT_STOP_FAIL=1 makes every
+// docker stop fail, and WAIT_STOP_OK_SERVICE names the one service whose
+// docker stop succeeds when it is set. The sleep stand-in logs its argument
+// into WAIT_SLEEP_LOG and returns at once, so a test shortens the wait without
+// setting a timeout in the scripts.
+func writeTestWaitStandIns(t *testing.T, bin string) {
+	t.Helper()
+	for name, body := range map[string]string{
+		"docker": `#!/bin/sh
+printf 'docker' >> "$WAIT_DOCKER_EVENTS"
+for arg in "$@"; do
+  printf ' %s' "$arg" >> "$WAIT_DOCKER_EVENTS"
+done
+printf '\n' >> "$WAIT_DOCKER_EVENTS"
+if [ "$WAIT_DOCKER_ALL_FAIL" = "1" ]; then
+  printf 'docker: synthetic failure\n' >&2
+  exit 1
+fi
+case "$1 $2" in
+  "image inspect") exit 0 ;;
+  "rm -f") exit 0 ;;
+  "stop "*)
+    if [ "$WAIT_STOP_FAIL" = "1" ]; then
+      exit 1
+    fi
+    if [ -n "$WAIT_STOP_OK_SERVICE" ]; then
+      last=
+      for arg in "$@"; do
+        last=$arg
+      done
+      case "$last" in
+        *"-$WAIT_STOP_OK_SERVICE") exit 0 ;;
+        *) exit 1 ;;
+      esac
+    fi
+    exit 0 ;;
+  "run --rm") exit 0 ;;
+  "container inspect")
+    name=$3
+    service=${name##*-}
+    looks_file="$WAIT_LOOKS_DIR/$service"
+    count=0
+    if [ -f "$looks_file" ]; then
+      count=$(cat "$looks_file")
+    fi
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$looks_file"
+    if [ "$WAIT_DOCKER_FAIL" = "1" ]; then
+      printf 'Cannot connect to the Docker daemon\n' >&2
+      exit 1
+    fi
+    if [ "$service" = "$WAIT_STUCK_SERVICE" ]; then
+      exit 0
+    fi
+    removing=0
+    if [ "$WAIT_REMOVING_ALL" = "1" ]; then
+      removing=1
+    fi
+    if [ "$service" = "$WAIT_REMOVING_SERVICE" ]; then
+      removing=1
+    fi
+    if [ "$removing" = "1" ] && [ "$count" -le "$WAIT_REMOVING_LOOKS" ]; then
+      exit 0
+    fi
+    exit 1 ;;
+  "container ls")
+    if [ "$WAIT_DOCKER_FAIL" = "1" ]; then
+      printf 'Cannot connect to the Docker daemon\n' >&2
+      exit 1
+    fi
+    exit 0 ;;
+esac
+exit 1
+`,
+		"sleep": `#!/bin/sh
+printf '%s\n' "$*" >> "$WAIT_SLEEP_LOG"
+exit 0
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// readTestWaitLines reads the lines of a stand-in's log file, returning none
+// when the stand-in wrote nothing.
+func readTestWaitLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+}
+
+// readTestWaitCount reads the number of looks the docker stand-in saw for
+// service, zero when it saw none.
+func readTestWaitCount(t *testing.T, looksDir, service string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(looksDir, service))
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// requireTestWaitSleeps requires the sleep stand-in to have been called want
+// times, each with the wait's fraction of a second.
+func requireTestWaitSleeps(t *testing.T, sleepLog string, want int) {
+	t.Helper()
+	lines := readTestWaitLines(t, sleepLog)
+	if len(lines) != want {
+		t.Fatalf("sleep calls = %d (%q), want %d", len(lines), lines, want)
+	}
+	for _, line := range lines {
+		if line != "0.25" {
+			t.Fatalf("sleep argument = %q, want 0.25", line)
+		}
+	}
+}
+
+// requireTestWaitSleepCounts requires the sleep stand-in to hold seconds and
+// fraction seconds calls as named.
+func requireTestWaitSleepCounts(t *testing.T, sleepLog string, seconds, fractions int) {
+	t.Helper()
+	gotSeconds, gotFractions := 0, 0
+	for _, line := range readTestWaitLines(t, sleepLog) {
+		switch line {
+		case "1":
+			gotSeconds++
+		case "0.25":
+			gotFractions++
+		default:
+			t.Fatalf("unexpected sleep argument %q", line)
+		}
+	}
+	if gotSeconds != seconds || gotFractions != fractions {
+		t.Fatalf("sleep calls = %d of 1 s and %d of 0.25 s, want %d and %d", gotSeconds, gotFractions, seconds, fractions)
+	}
+}
+
+// TestARSLauncherWaitsUntilOldContainerIsGone pins that every start script
+// (02_start_ars.sh, 03_start_egs.sh, 04_start_ags.sh and 05_start_es.sh),
+// after docker rm -f (and docker stop for ARS), looks at Docker until the
+// container of that name is gone, at most 120 pauses of 0.25 s (30 s), that a
+// container that never existed costs one look and no sleep, and that a
+// container still there then is refused before the service starts.
+func TestARSLauncherWaitsUntilOldContainerIsGone(t *testing.T) {
+	for _, service := range []struct{ name, script string }{
+		{"ars", "02_start_ars.sh"},
+		{"egs", "03_start_egs.sh"},
+		{"ags", "04_start_ags.sh"},
+		{"es", "05_start_es.sh"},
+	} {
+		for _, test := range []struct {
+			name        string
+			removing    bool
+			stuck       bool
+			wantExit    int
+			wantLooks   int
+			wantSleeps  int
+			wantTimeout bool
+			wantRun     bool
+		}{
+			{
+				name:       "removing for a few looks then gone",
+				removing:   true,
+				wantExit:   0,
+				wantLooks:  4,
+				wantSleeps: 3,
+				wantRun:    true,
+			},
+			{
+				name:       "container that never existed costs one look",
+				wantExit:   0,
+				wantLooks:  1,
+				wantSleeps: 0,
+				wantRun:    true,
+			},
+			{
+				name:        "still there after 30 seconds refused before starting",
+				stuck:       true,
+				wantExit:    1,
+				wantLooks:   121,
+				wantSleeps:  120,
+				wantTimeout: true,
+			},
+		} {
+			t.Run(service.script+" "+test.name, func(t *testing.T) {
+				launch := newLocalStartRulesServiceLaunch(t, service.name)
+				writeTestWaitStandIns(t, launch.f.bin)
+				dockerEvents := filepath.Join(launch.f.workspace, "wait-docker-events")
+				sleepLog := filepath.Join(launch.f.workspace, "wait-sleep-log")
+				looksDir := filepath.Join(launch.f.workspace, "wait-looks")
+				if err := os.Mkdir(looksDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				env := []string{
+					strings.ToUpper(service.name) + "_CONFIG=" + launch.config,
+					"WAIT_DOCKER_EVENTS=" + dockerEvents,
+					"WAIT_SLEEP_LOG=" + sleepLog,
+					"WAIT_LOOKS_DIR=" + looksDir,
+				}
+				if test.removing {
+					env = append(env, "WAIT_REMOVING_SERVICE="+service.name, "WAIT_REMOVING_LOOKS=3")
+				}
+				if test.stuck {
+					env = append(env, "WAIT_STUCK_SERVICE="+service.name)
+				}
+				stdout, stderr, code := launch.f.LocalStartRulesRun(t, launch.script, env...)
+				if code != test.wantExit {
+					t.Fatalf("exit=%d stdout=%q stderr=%q, want exit %d", code, stdout, stderr, test.wantExit)
+				}
+				wantStderr := ""
+				if test.wantTimeout {
+					wantStderr = fmt.Sprintf(
+						"container %s still exists after waiting for it to be removed; remove it with: docker rm -f %s\n",
+						launch.name, launch.name,
+					)
+				}
+				if stderr != wantStderr {
+					t.Fatalf("stderr = %q, want %q", stderr, wantStderr)
+				}
+				ran := strings.HasPrefix(stdout, "+ docker run --rm --name "+launch.name+" ")
+				if ran != test.wantRun {
+					t.Fatalf("launcher ran %s = %v, want %v; stdout=%q stderr=%q",
+						service.name, ran, test.wantRun, stdout, stderr)
+				}
+				if looks := readTestWaitCount(t, looksDir, service.name); looks != test.wantLooks {
+					t.Fatalf("container looks = %d, want %d", looks, test.wantLooks)
+				}
+				requireTestWaitSleeps(t, sleepLog, test.wantSleeps)
+				events := readTestWaitLines(t, dockerEvents)
+				requireTestWaitOrder(t, events, launch.name, test.wantLooks, test.wantRun)
+			})
+		}
+	}
+}
+
+// requireTestWaitOrder requires events to hold one removal of container with
+// its exact name, then wantLooks looks for that exact name, then, when
+// wantRun is set, one docker run of a container with that exact name.
+func requireTestWaitOrder(t *testing.T, events []string, container string, wantLooks int, wantRun bool) {
+	t.Helper()
+	rm := "docker rm -f " + container
+	inspect := "docker container inspect " + container
+	listing := "docker container ls -a --filter name=^/" + container + "$ --format {{.Names}}"
+	runPrefix := "docker run --rm --name " + container + " "
+	rmIndex := -1
+	removals, inspects, listings, runs := 0, 0, 0, 0
+	for index, event := range events {
+		switch {
+		case strings.HasPrefix(event, "docker rm "):
+			removals++
+			if event != rm || rmIndex >= 0 {
+				t.Fatalf("docker rm calls = %q, want one %q", events, rm)
+			}
+			rmIndex = index
+		case strings.HasPrefix(event, "docker container inspect "):
+			inspects++
+			if event != inspect {
+				t.Fatalf("container look = %q, want %q", event, inspect)
+			}
+		case strings.HasPrefix(event, "docker container ls "):
+			listings++
+			if event != listing {
+				t.Fatalf("container listing = %q, want %q", event, listing)
+			}
+		case strings.HasPrefix(event, "docker run "):
+			runs++
+			if !strings.HasPrefix(event, runPrefix) {
+				t.Fatalf("docker run = %q, want one for %s", event, container)
+			}
+		}
+	}
+	if removals != 1 {
+		t.Fatalf("docker rm calls = %d, want one for %s; events=%q", removals, container, events)
+	}
+	if inspects != wantLooks {
+		t.Fatalf("container looks = %d, want %d; events=%q", inspects, wantLooks, events)
+	}
+	wantListings := 0
+	if wantRun {
+		wantListings = 1
+	}
+	if listings != wantListings {
+		t.Fatalf("container listings = %d, want %d; events=%q", listings, wantListings, events)
+	}
+	wantRuns := 0
+	if wantRun {
+		wantRuns = 1
+	}
+	if runs != wantRuns {
+		t.Fatalf("docker run calls = %d, want %d; events=%q", runs, wantRuns, events)
+	}
+	tail := events[rmIndex:]
+	if len(tail) != 1+wantLooks+wantListings+wantRuns {
+		t.Fatalf("docker calls after %q = %q, want %d looks, %d listings and %d runs", rm, tail, wantLooks, wantListings, wantRuns)
+	}
+	for index := 0; index < wantLooks; index++ {
+		if tail[1+index] != inspect {
+			t.Fatalf("docker call %d after %q = %q, want %q", index+1, rm, tail[1+index], inspect)
+		}
+	}
+	if wantListings == 1 && tail[1+wantLooks] != listing {
+		t.Fatalf("docker call %d after %q = %q, want %q", 1+wantLooks, rm, tail[1+wantLooks], listing)
+	}
+	if wantRun && !strings.HasPrefix(tail[len(tail)-1], runPrefix) {
+		t.Fatalf("docker run after %q = %q, want one for %s", rm, tail[len(tail)-1], container)
+	}
+}
+
+// testBringupDownWait is a workspace for running 01_bringup.sh down with the
+// docker and sleep stand-ins and no pid files, so every service takes the
+// path whose launcher is gone.
+type testBringupDownWait struct {
+	workspace, bringupDir, bin, dockerEvents, sleepLog, looksDir string
+}
+
+func newTestBringupDownWait(t *testing.T) testBringupDownWait {
+	t.Helper()
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(workspace, "bin")
+	looksDir := filepath.Join(workspace, "looks")
+	bringupDir := filepath.Join(workspace, "bringup")
+	for _, dir := range []string{bin, looksDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestWaitStandIns(t, bin)
+	return testBringupDownWait{
+		workspace:    workspace,
+		bringupDir:   bringupDir,
+		bin:          bin,
+		dockerEvents: filepath.Join(workspace, "docker-events"),
+		sleepLog:     filepath.Join(workspace, "sleep-log"),
+		looksDir:     looksDir,
+	}
+}
+
+func (w testBringupDownWait) env(t *testing.T, extra ...string) []string {
+	t.Helper()
+	base := []string{
+		"PATH=" + w.bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
+		"BRINGUP_DIR=" + w.bringupDir,
+		"WAIT_DOCKER_EVENTS=" + w.dockerEvents,
+		"WAIT_SLEEP_LOG=" + w.sleepLog,
+		"WAIT_LOOKS_DIR=" + w.looksDir,
+	}
+	return auditControlledScriptEnv(t, append(base, extra...)...)
+}
+
+func runTestWaitCommand(t *testing.T, command *exec.Cmd) (string, string, int) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	command.Stdout, command.Stderr = &stdout, &stderr
+	err := command.Run()
+	code := 0
+	if err != nil {
+		exit, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("%v could not run: %v", command.Args, err)
+		}
+		code = exit.ExitCode()
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+func (w testBringupDownWait) run(t *testing.T, extra ...string) (string, string, int) {
+	t.Helper()
+	command := exec.Command("/bin/bash", filepath.Join(executionPlatformRepoRoot(t), "scripts", "01_bringup.sh"), "down")
+	command.Dir = w.workspace
+	command.Env = w.env(t, extra...)
+	return runTestWaitCommand(t, command)
+}
+
+// requireTestDownStoppedEveryService requires down to have stopped and
+// removed every service container, and to have looked at Docker for each of
+// them after its removal, whatever earlier container kept it waiting.
+func requireTestDownStoppedEveryService(t *testing.T, w testBringupDownWait) {
+	t.Helper()
+	text := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+	for _, service := range []struct {
+		name, stop string
+	}{
+		{"es", "docker stop "},
+		{"ags", "docker stop "},
+		{"egs", "docker stop "},
+		{"ars", "docker stop -t 60 "},
+	} {
+		container := testControlPlaneContainerName(w.bringupDir, service.name)
+		removed := service.stop + container + "\ndocker rm -f " + container + "\ndocker container inspect " + container
+		if !strings.Contains(text, "\n"+removed) {
+			t.Fatalf("down did not stop and remove %s before looking for it to be gone: events=%q", service.name, text)
+		}
+		if strings.Count(text, "\n"+service.stop+container+"\n") != 1 {
+			t.Fatalf("down stopped %s %d times, want once: events=%q", service.name, strings.Count(text, "\n"+service.stop+container+"\n"), text)
+		}
+	}
+}
+
+// TestBringupDownWaitsForContainersToGo pins that down, for every service
+// container it removes, waits until Docker no longer has the container with
+// that name, at most 120 pauses of 0.25 s, looking several times a second;
+// containers removing for a few looks delay it and are gone before it ends,
+// and a container that never existed costs one look.
+func TestBringupDownWaitsForContainersToGo(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		env           []string
+		wantLooks     int
+		wantSleepEach int
+	}{
+		{
+			name:          "container that never existed costs one look",
+			wantLooks:     1,
+			wantSleepEach: 0,
+		},
+		{
+			name:          "containers removing for a few looks then gone",
+			env:           []string{"WAIT_REMOVING_ALL=1", "WAIT_REMOVING_LOOKS=2"},
+			wantLooks:     3,
+			wantSleepEach: 2,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			stdout, stderr, code := w.run(t, test.env...)
+			if code != 0 || stdout != "bring-up processes stopped\n" || stderr != "" {
+				t.Fatalf("down: exit=%d stdout=%q stderr=%q, want exit 0 and its stopped line", code, stdout, stderr)
+			}
+			for _, service := range []string{"es", "ags", "egs", "ars"} {
+				if looks := readTestWaitCount(t, w.looksDir, service); looks != test.wantLooks {
+					t.Fatalf("%s container looks = %d, want %d", service, looks, test.wantLooks)
+				}
+			}
+			requireTestWaitSleeps(t, w.sleepLog, 4*test.wantSleepEach)
+			requireTestDownStoppedEveryService(t, w)
+		})
+	}
+}
+
+// TestBringupDownReportsAndContinuesWhenContainerNeverGoes pins that down,
+// when a service container is still there after 30 s, prints one line with the
+// container and the command that removes it, prints it once, stops every
+// other service, writes on standard error that not all bring-up processes
+// stopped instead of its stopped line, and exits 1.
+func TestBringupDownReportsAndContinuesWhenContainerNeverGoes(t *testing.T) {
+	for _, service := range []string{"es", "ags", "egs", "ars"} {
+		t.Run(service, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			stdout, stderr, code := w.run(t, "WAIT_STUCK_SERVICE="+service)
+			container := testControlPlaneContainerName(w.bringupDir, service)
+			wantStderr := "container " + container + " still exists after waiting for it to be removed; remove it with: docker rm -f " + container + "\n"
+			wantStderr += "not all bring-up processes stopped\n"
+			if code != 1 {
+				t.Fatalf("down exit = %d, want 1; stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			if stdout != "" {
+				t.Fatalf("down stdout = %q, want nothing on standard output", stdout)
+			}
+			if stderr != wantStderr {
+				t.Fatalf("down stderr = %q, want %q", stderr, wantStderr)
+			}
+			for _, each := range []string{"es", "ags", "egs", "ars"} {
+				wantLooks := 1
+				if each == service {
+					wantLooks = 121
+				}
+				if looks := readTestWaitCount(t, w.looksDir, each); looks != wantLooks {
+					t.Fatalf("%s container looks = %d, want %d", each, looks, wantLooks)
+				}
+			}
+			requireTestWaitSleeps(t, w.sleepLog, 120)
+			requireTestDownStoppedEveryService(t, w)
+		})
+	}
+}
+
+// TestBringupDownWaitsForContainerAfterLauncherStops pins that down waits for
+// the container to be gone in the path where its launcher still ran too:
+// stop_managed_service removes the container by name after the launcher ends
+// and then waits for it to be gone, keeping the launcher's wait times and
+// reporting a container that never goes with exit 1.
+func TestBringupDownWaitsForContainerAfterLauncherStops(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		env           []string
+		wantResult    string
+		wantTimeout   bool
+		wantNoAnswer  bool
+		wantLooks     int
+		wantSeconds   int
+		wantFractions int
+	}{
+		{
+			name:          "removing for a few looks then gone",
+			env:           []string{"WAIT_REMOVING_SERVICE=es", "WAIT_REMOVING_LOOKS=2"},
+			wantResult:    "result-ok",
+			wantLooks:     3,
+			wantSeconds:   10,
+			wantFractions: 2,
+		},
+		{
+			name:          "still there after 30 seconds refused",
+			env:           []string{"WAIT_STUCK_SERVICE=es"},
+			wantResult:    "result-failed",
+			wantTimeout:   true,
+			wantLooks:     121,
+			wantSeconds:   10,
+			wantFractions: 120,
+		},
+		{
+			name:          "docker fails to answer fails the service",
+			env:           []string{"WAIT_DOCKER_FAIL=1"},
+			wantResult:    "result-failed",
+			wantNoAnswer:  true,
+			wantLooks:     1,
+			wantSeconds:   10,
+			wantFractions: 0,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			pidsDir := filepath.Join(w.bringupDir, "pids")
+			if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pidsDir, "es.pid"), []byte("4242\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			body := `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+pid_is_running() {
+  return 0
+}
+kill() {
+  :
+}
+pkill() {
+  :
+}
+if stop_managed_service es; then
+  echo result-ok
+else
+  echo result-failed
+fi
+`
+			command := exec.Command("/bin/bash", "-c", body, "bash")
+			command.Dir = w.workspace
+			env := append([]string{"TEST_REPO=" + executionPlatformRepoRoot(t)}, test.env...)
+			command.Env = w.env(t, env...)
+			stdout, stderr, code := runTestWaitCommand(t, command)
+			if code != 0 {
+				t.Fatalf("shell exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			wantStdout := "==> stopping es (pid 4242)\n" + test.wantResult + "\n"
+			if stdout != wantStdout {
+				t.Fatalf("stdout = %q, want %q", stdout, wantStdout)
+			}
+			container := testControlPlaneContainerName(w.bringupDir, "es")
+			wantStderr := ""
+			if test.wantTimeout {
+				wantStderr = "container " + container + " still exists after waiting for it to be removed; remove it with: docker rm -f " + container + "\n"
+			}
+			if test.wantNoAnswer {
+				wantStderr = testDockerNoAnswerLine(container)
+			}
+			if stderr != wantStderr {
+				t.Fatalf("stderr = %q, want %q", stderr, wantStderr)
+			}
+			if looks := readTestWaitCount(t, w.looksDir, "es"); looks != test.wantLooks {
+				t.Fatalf("container looks = %d, want %d", looks, test.wantLooks)
+			}
+			requireTestWaitSleepCounts(t, w.sleepLog, test.wantSeconds, test.wantFractions)
+			text := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+			removed := "docker rm -f " + container + "\ndocker container inspect " + container
+			if !strings.Contains(text, "\n"+removed) {
+				t.Fatalf("stop_managed_service did not remove %s before looking for it to be gone: events=%q", container, text)
+			}
+		})
+	}
+}
+
+// testDockerNoAnswerLine is the one line wait_for_container_gone prints when
+// Docker does not answer whether the container is gone.
+func testDockerNoAnswerLine(container string) string {
+	return "Docker did not answer, so it is not known whether the container " + container +
+		" is gone; check that Docker is reachable and run the command again\n"
+}
+
+// TestScriptsGoOnWhenDockerLookupFails pins that a Docker lookup which fails,
+// as when the daemon does not answer, is not taken as the container being
+// gone: the four start scripts print one line and go on to the docker run
+// that follows, while down prints the line for each service, tries them all,
+// says on standard error that not all bring-up processes stopped and exits 1.
+func TestScriptsGoOnWhenDockerLookupFails(t *testing.T) {
+	for _, service := range []string{"ars", "egs", "ags", "es"} {
+		t.Run("start "+service, func(t *testing.T) {
+			launch := newLocalStartRulesServiceLaunch(t, service)
+			writeTestWaitStandIns(t, launch.f.bin)
+			dockerEvents := filepath.Join(launch.f.workspace, "wait-docker-events")
+			sleepLog := filepath.Join(launch.f.workspace, "wait-sleep-log")
+			looksDir := filepath.Join(launch.f.workspace, "wait-looks")
+			if err := os.Mkdir(looksDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{
+				strings.ToUpper(service) + "_CONFIG=" + launch.config,
+				"WAIT_DOCKER_EVENTS=" + dockerEvents,
+				"WAIT_SLEEP_LOG=" + sleepLog,
+				"WAIT_LOOKS_DIR=" + looksDir,
+				"WAIT_DOCKER_FAIL=1",
+			}
+			stdout, stderr, code := launch.f.LocalStartRulesRun(t, launch.script, env...)
+			if code != 0 || stderr != testDockerNoAnswerLine(launch.name) ||
+				!strings.HasPrefix(stdout, "+ docker run --rm --name "+launch.name+" ") {
+				t.Fatalf("%s launcher: exit=%d stdout=%q stderr=%q, want it to print the line and start the service",
+					service, code, stdout, stderr)
+			}
+			if looks := readTestWaitCount(t, looksDir, service); looks != 1 {
+				t.Fatalf("container looks = %d, want 1", looks)
+			}
+			requireTestWaitSleeps(t, sleepLog, 0)
+		})
+	}
+	t.Run("down", func(t *testing.T) {
+		w := newTestBringupDownWait(t)
+		stdout, stderr, code := w.run(t, "WAIT_DOCKER_FAIL=1")
+		wantStderr := ""
+		for _, service := range []string{"es", "ags", "egs", "ars"} {
+			wantStderr += testDockerNoAnswerLine(testControlPlaneContainerName(w.bringupDir, service))
+		}
+		wantStderr += "not all bring-up processes stopped\n"
+		if code != 1 || stdout != "" || stderr != wantStderr {
+			t.Fatalf("down: exit=%d stdout=%q stderr=%q, want exit 1 with %q", code, stdout, stderr, wantStderr)
+		}
+		for _, service := range []string{"es", "ags", "egs", "ars"} {
+			if looks := readTestWaitCount(t, w.looksDir, service); looks != 1 {
+				t.Fatalf("%s container looks = %d, want 1", service, looks)
+			}
+		}
+		requireTestWaitSleeps(t, w.sleepLog, 0)
+		requireTestDownStoppedEveryService(t, w)
+	})
+	t.Run("down when every Docker call fails", func(t *testing.T) {
+		w := newTestBringupDownWait(t)
+		stdout, stderr, code := w.run(t, "WAIT_DOCKER_ALL_FAIL=1")
+		wantStderr := ""
+		for _, service := range []string{"es", "ags", "egs", "ars"} {
+			wantStderr += testDockerNoAnswerLine(testControlPlaneContainerName(w.bringupDir, service))
+		}
+		wantStderr += "not all bring-up processes stopped\n"
+		if code != 1 || stdout != "" || stderr != wantStderr {
+			t.Fatalf("down: exit=%d stdout=%q stderr=%q, want exit 1 with %q", code, stdout, stderr, wantStderr)
+		}
+		requireTestWaitSleeps(t, w.sleepLog, 0)
+		text := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+		for _, service := range []struct {
+			name, stop string
+		}{
+			{"es", "docker stop "},
+			{"ags", "docker stop "},
+			{"egs", "docker stop "},
+			{"ars", "docker stop -t 60 "},
+		} {
+			container := testControlPlaneContainerName(w.bringupDir, service.name)
+			if !strings.Contains(text, "\n"+service.stop+container+"\n") ||
+				!strings.Contains(text, "\ndocker rm -f "+container+"\n") ||
+				!strings.Contains(text, "\ndocker container inspect "+container+"\n") ||
+				!strings.Contains(text, "\ndocker container ls -a --filter name=^/"+container+"$ --format {{.Names}}\n") {
+				t.Fatalf("down did not try to stop and remove %s before looking for it: events=%q", service.name, text)
+			}
+		}
+	})
+}
+
+// TestBringupDownChecksEveryStopStep pins that stop_managed_service checks
+// each step that can fail: finding the pid file, reading it, finding the
+// container name (control_plane_container_name runs python3), and each rm -f
+// of the pid file. A failure writes one line naming the service and the next
+// action, returns 1, leaves the pid file, and does not stop the other
+// services from being stopped.
+func TestBringupDownChecksEveryStopStep(t *testing.T) {
+	const esFailurePrelude = `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+`
+	for _, test := range []struct {
+		name        string
+		overrides   string
+		wantStderr  func(w testBringupDownWait) string
+		wantStdout  string
+		wantESEvent bool
+	}{
+		{
+			name: "pid file path",
+			overrides: `pid_file_for() {
+  if [[ "$1" == "es" ]]; then
+    return 1
+  fi
+  printf '%s/%s.pid\n' "${PIDS_DIR}" "$1"
+}
+`,
+			wantStderr: func(w testBringupDownWait) string {
+				return "cannot find the pid file for es; check BRINGUP_DIR and run scripts/01_bringup.sh down again\n" +
+					"not all bring-up processes stopped\n"
+			},
+		},
+		{
+			name: "pid file read",
+			overrides: `tr() {
+  printf 'tr: synthetic failure\n' >&2
+  return 1
+}
+`,
+			wantStderr: func(w testBringupDownWait) string {
+				pidFile := filepath.Join(w.bringupDir, "pids", "es.pid")
+				return "cannot read the pid file " + pidFile + " for es; check its permissions and run scripts/01_bringup.sh down again\n" +
+					"not all bring-up processes stopped\n"
+			},
+		},
+		{
+			name: "container name",
+			overrides: `python3() {
+  if [[ "${5:-}" == "es" ]]; then
+    printf 'synthetic partial name\n'
+    printf 'python3: synthetic failure\n' >&2
+    return 1
+  fi
+  command python3 "$@"
+}
+`,
+			wantStderr: func(w testBringupDownWait) string {
+				return "cannot determine the container name for es; check that python3 -I works and run scripts/01_bringup.sh down again\n" +
+					"not all bring-up processes stopped\n"
+			},
+		},
+		{
+			name: "empty container name",
+			overrides: `definition="$(declare -f control_plane_container_name)"
+definition="${definition/control_plane_container_name/original_control_plane_container_name}"
+eval "${definition}"
+control_plane_container_name() {
+  if [[ "$1" == "es" ]]; then
+    return 0
+  fi
+  original_control_plane_container_name "$1"
+}
+`,
+			wantStderr: func(w testBringupDownWait) string {
+				return "cannot determine the container name for es; check that python3 -I works and run scripts/01_bringup.sh down again\n" +
+					"not all bring-up processes stopped\n"
+			},
+		},
+		{
+			name: "rm pid file when the launcher is gone",
+			overrides: `pid_is_running() {
+  return 1
+}
+rm() {
+  if [[ "${1:-}" == "-f" && "${2:-}" == "$TEST_ES_PID_FILE" ]]; then
+    printf 'rm: synthetic failure\n' >&2
+    return 1
+  fi
+  command rm "$@"
+}
+`,
+			wantStderr: func(w testBringupDownWait) string {
+				pidFile := filepath.Join(w.bringupDir, "pids", "es.pid")
+				return "cannot remove the pid file " + pidFile + " for es; check " + filepath.Join(w.bringupDir, "pids") +
+					" and run scripts/01_bringup.sh down again\n" +
+					"not all bring-up processes stopped\n"
+			},
+			wantESEvent: true,
+		},
+		{
+			name: "rm pid file when the launcher runs",
+			overrides: `pid_is_running() {
+  if [[ -n "${1:-}" ]]; then
+    return 0
+  fi
+  return 1
+}
+kill() {
+  :
+}
+pkill() {
+  :
+}
+rm() {
+  if [[ "${1:-}" == "-f" && "${2:-}" == "$TEST_ES_PID_FILE" ]]; then
+    printf 'rm: synthetic failure\n' >&2
+    return 1
+  fi
+  command rm "$@"
+}
+`,
+			wantStderr: func(w testBringupDownWait) string {
+				pidFile := filepath.Join(w.bringupDir, "pids", "es.pid")
+				return "cannot remove the pid file " + pidFile + " for es; check " + filepath.Join(w.bringupDir, "pids") +
+					" and run scripts/01_bringup.sh down again\n" +
+					"not all bring-up processes stopped\n"
+			},
+			wantStdout:  "==> stopping es (pid 4242)\n",
+			wantESEvent: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			pidsDir := filepath.Join(w.bringupDir, "pids")
+			if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(pidsDir, "es.pid")
+			if err := os.WriteFile(pidFile, []byte("4242\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			body := esFailurePrelude + test.overrides + `if cmd_down; then
+  echo cmd-result-ok
+else
+  echo cmd-result-failed
+fi
+`
+			command := exec.Command("/bin/bash", "-c", body, "bash")
+			command.Dir = w.workspace
+			command.Env = w.env(t,
+				"TEST_REPO="+executionPlatformRepoRoot(t),
+				"TEST_ES_PID_FILE="+pidFile,
+			)
+			stdout, stderr, code := runTestWaitCommand(t, command)
+			if code != 0 {
+				t.Fatalf("shell exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			wantStdout := test.wantStdout + "cmd-result-failed\n"
+			if stdout != wantStdout {
+				t.Fatalf("stdout = %q, want %q", stdout, wantStdout)
+			}
+			if wantStderr := test.wantStderr(w); stderr != wantStderr {
+				t.Fatalf("stderr = %q, want the one refusal line and the not-all line %q", stderr, wantStderr)
+			}
+			data, err := os.ReadFile(pidFile)
+			if err != nil || string(data) != "4242\n" {
+				t.Fatalf("pid file = %q (err=%v), want it left as it was", data, err)
+			}
+			events := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+			for _, service := range []struct{ name, stop string }{
+				{"ags", "docker stop "}, {"egs", "docker stop "}, {"ars", "docker stop -t 60 "},
+			} {
+				container := testControlPlaneContainerName(w.bringupDir, service.name)
+				if !strings.Contains(events, "\n"+service.stop+container+"\n") ||
+					!strings.Contains(events, "\ndocker rm -f "+container+"\n") {
+					t.Fatalf("%s was not stopped after es failed: events=%q", service.name, events)
+				}
+			}
+			esContainer := testControlPlaneContainerName(w.bringupDir, "es")
+			esSeen := strings.Contains(events, "docker stop "+esContainer+"\n") ||
+				strings.Contains(events, "docker rm -f "+esContainer+"\n")
+			if esSeen != test.wantESEvent {
+				t.Fatalf("es container stopped = %v, want %v: events=%q", esSeen, test.wantESEvent, events)
+			}
+		})
+	}
+}
+
+// TestBringupDownReportsProcessItMayNotSignal pins that a pid whose process
+// exists but that this user may not signal fails down for that service with
+// one line naming the pid and saying to run down as the user who started it,
+// leaves the pid file, sends no signal, and still stops the other services.
+func TestBringupDownReportsProcessItMayNotSignal(t *testing.T) {
+	w := newTestBringupDownWait(t)
+	pidsDir := filepath.Join(w.bringupDir, "pids")
+	if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(pidsDir, "es.pid")
+	if err := os.WriteFile(pidFile, []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	killLog := filepath.Join(w.workspace, "kill-calls")
+	body := `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+kill() {
+  printf '%s\n' "$*" >> "$TEST_KILL_LOG"
+  if [[ "${1:-}" == "-0" ]]; then
+    printf 'bash: kill: (%s) - Operation not permitted\n' "${2:-}" >&2
+    return 1
+  fi
+  return 0
+}
+if cmd_down; then
+  echo cmd-result-ok
+else
+  echo cmd-result-failed
+fi
+`
+	command := exec.Command("/bin/bash", "-c", body, "bash")
+	command.Dir = w.workspace
+	command.Env = w.env(t,
+		"TEST_REPO="+executionPlatformRepoRoot(t),
+		"TEST_KILL_LOG="+killLog,
+	)
+	stdout, stderr, code := runTestWaitCommand(t, command)
+	if code != 0 {
+		t.Fatalf("shell exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stdout != "cmd-result-failed\n" {
+		t.Fatalf("stdout = %q, want the failed result line", stdout)
+	}
+	wantStderr := "cannot stop es: pid 4242 belongs to another user; if it is the service, " +
+		"run scripts/01_bringup.sh down as that user, and if it isn't, remove " + pidFile + "\n" +
+		"not all bring-up processes stopped\n"
+	if stderr != wantStderr {
+		t.Fatalf("stderr = %q, want %q", stderr, wantStderr)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil || string(data) != "4242\n" {
+		t.Fatalf("pid file = %q (err=%v), want it left as it was", data, err)
+	}
+	if got := readTestWaitLines(t, killLog); len(got) != 1 || got[0] != "-0 4242" {
+		t.Fatalf("kill calls = %q, want only kill -0 4242", got)
+	}
+	events := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+	esContainer := testControlPlaneContainerName(w.bringupDir, "es")
+	if strings.Contains(events, "docker stop "+esContainer+"\n") ||
+		strings.Contains(events, "docker rm -f "+esContainer+"\n") {
+		t.Fatalf("down changed the es container it could not signal: events=%q", events)
+	}
+	for _, service := range []struct{ name, stop string }{
+		{"ags", "docker stop "}, {"egs", "docker stop "}, {"ars", "docker stop -t 60 "},
+	} {
+		container := testControlPlaneContainerName(w.bringupDir, service.name)
+		if !strings.Contains(events, "\n"+service.stop+container+"\n") ||
+			!strings.Contains(events, "\ndocker rm -f "+container+"\n") {
+			t.Fatalf("%s was not stopped after es failed: events=%q", service.name, events)
+		}
+	}
+}
+
+// TestBringupUpReportsProcessOfAnotherUserOrOwn pins that starting a service
+// whose pid file names a process of another user says so and gives the way
+// out without removing the pid file, while a pid of the caller's own process
+// keeps the existing already-running line.
+func TestBringupUpReportsProcessOfAnotherUserOrOwn(t *testing.T) {
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name       string
+		killMode   string
+		wantStderr func(pidFile string) string
+	}{
+		{
+			name:     "process of another user",
+			killMode: "denied",
+			wantStderr: func(pidFile string) string {
+				return "cannot start ags: pid 4242 belongs to another user; if it is the service, " +
+					"run scripts/01_bringup.sh down as that user, and if it isn't, remove " + pidFile + "\n"
+			},
+		},
+		{
+			name:     "process of the caller",
+			killMode: "own",
+			wantStderr: func(pidFile string) string {
+				return "ags is already running under " + pidFile + "\n"
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			pidsDir := filepath.Join(w.bringupDir, "pids")
+			if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(pidsDir, "ags.pid")
+			if err := os.WriteFile(pidFile, []byte("4242\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			killLog := filepath.Join(w.workspace, "kill-calls")
+			body := `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+kill() {
+  printf '%s\n' "$*" >> "$TEST_KILL_LOG"
+  if [[ "${1:-}" == "-0" && "${TEST_KILL_MODE:-}" == "denied" ]]; then
+    printf 'bash: kill: (%s) - Operation not permitted\n' "${2:-}" >&2
+    return 1
+  fi
+  return 0
+}
+if start_managed_service ags "$TEST_COMMAND"; then
+  echo cmd-result-ok
+else
+  echo cmd-result-failed
+fi
+`
+			command := exec.Command("/bin/bash", "-c", body, "bash")
+			command.Dir = w.workspace
+			command.Env = w.env(t,
+				"TEST_REPO="+executionPlatformRepoRoot(t),
+				"TEST_KILL_LOG="+killLog,
+				"TEST_KILL_MODE="+test.killMode,
+				"TEST_COMMAND="+truePath,
+			)
+			stdout, stderr, code := runTestWaitCommand(t, command)
+			if code != 0 || stdout != "cmd-result-failed\n" || stderr != test.wantStderr(pidFile) {
+				t.Fatalf("start_managed_service: exit=%d stdout=%q stderr=%q, want the failure line %q",
+					code, stdout, stderr, test.wantStderr(pidFile))
+			}
+			data, err := os.ReadFile(pidFile)
+			if err != nil || string(data) != "4242\n" {
+				t.Fatalf("pid file = %q (err=%v), want it left as it was", data, err)
+			}
+			if got := readTestWaitLines(t, killLog); len(got) != 1 || got[0] != "-0 4242" {
+				t.Fatalf("kill calls = %q, want only kill -0 4242", got)
+			}
+			if _, err := os.Stat(filepath.Join(w.bringupDir, "logs", "ags.log")); !os.IsNotExist(err) {
+				t.Fatalf("up started ags after refusing its pid file: %v", err)
+			}
+		})
+	}
+}
+
+// TestBringupDownTreatsNoSuchProcessAsGone pins that a pid whose process does
+// not exist is gone: down removes its pid file and stops the service.
+func TestBringupDownTreatsNoSuchProcessAsGone(t *testing.T) {
+	w := newTestBringupDownWait(t)
+	pidsDir := filepath.Join(w.bringupDir, "pids")
+	if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(pidsDir, "es.pid")
+	if err := os.WriteFile(pidFile, []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	killLog := filepath.Join(w.workspace, "kill-calls")
+	body := `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+kill() {
+  printf '%s\n' "$*" >> "$TEST_KILL_LOG"
+  printf 'bash: kill: (%s) - No such process\n' "${2:-}" >&2
+  return 1
+}
+if stop_managed_service es; then
+  echo result-ok
+else
+  echo result-failed
+fi
+`
+	command := exec.Command("/bin/bash", "-c", body, "bash")
+	command.Dir = w.workspace
+	command.Env = w.env(t,
+		"TEST_REPO="+executionPlatformRepoRoot(t),
+		"TEST_KILL_LOG="+killLog,
+	)
+	stdout, stderr, code := runTestWaitCommand(t, command)
+	if code != 0 || stdout != "result-ok\n" || stderr != "" {
+		t.Fatalf("stop_managed_service: exit=%d stdout=%q stderr=%q, want result-ok and no stderr",
+			code, stdout, stderr)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Fatalf("stop_managed_service left the pid file: %v", err)
+	}
+	if got := readTestWaitLines(t, killLog); len(got) != 1 || got[0] != "-0 4242" {
+		t.Fatalf("kill calls = %q, want only kill -0 4242", got)
+	}
+	events := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+	container := testControlPlaneContainerName(w.bringupDir, "es")
+	if !strings.Contains(events, "\ndocker stop "+container+"\n") ||
+		!strings.Contains(events, "\ndocker rm -f "+container+"\n") {
+		t.Fatalf("stop_managed_service did not stop the gone service: events=%q", events)
+	}
+}
+
+// TestBringupStopStartedServicesOnFailureStopsTheRest pins that the failure
+// cleanup of bring-up stops the other started services after one fails.
+func TestBringupStopStartedServicesOnFailureStopsTheRest(t *testing.T) {
+	w := newTestBringupDownWait(t)
+	pidsDir := filepath.Join(w.bringupDir, "pids")
+	if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(pidsDir, "es.pid")
+	if err := os.WriteFile(pidFile, []byte("4242\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := `source "$TEST_REPO/scripts/01_bringup.sh" --help >/dev/null
+tr() {
+  return 1
+}
+STARTED_SERVICES=(ars egs ags es)
+if stop_started_services_on_failure; then
+  echo result-ok
+else
+  echo result-failed
+fi
+`
+	command := exec.Command("/bin/bash", "-c", body, "bash")
+	command.Dir = w.workspace
+	command.Env = w.env(t, "TEST_REPO="+executionPlatformRepoRoot(t))
+	stdout, stderr, code := runTestWaitCommand(t, command)
+	wantStderr := "cannot read the pid file " + pidFile +
+		" for es; check its permissions and run scripts/01_bringup.sh down again\n"
+	if code != 0 || stdout != "result-failed\n" || stderr != wantStderr {
+		t.Fatalf("stop_started_services_on_failure: exit=%d stdout=%q stderr=%q, want result-failed and %q",
+			code, stdout, stderr, wantStderr)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil || string(data) != "4242\n" {
+		t.Fatalf("pid file = %q (err=%v), want it left as it was", data, err)
+	}
+	events := "\n" + strings.Join(readTestWaitLines(t, w.dockerEvents), "\n") + "\n"
+	for _, service := range []struct{ name, stop string }{
+		{"ags", "docker stop "}, {"egs", "docker stop "}, {"ars", "docker stop -t 60 "},
+	} {
+		container := testControlPlaneContainerName(w.bringupDir, service.name)
+		if !strings.Contains(events, "\n"+service.stop+container+"\n") ||
+			!strings.Contains(events, "\ndocker rm -f "+container+"\n") {
+			t.Fatalf("%s was not stopped after es failed: events=%q", service.name, events)
+		}
+	}
+}
+
+// TestBringupDownStopsARealProcess checks that down stops a real process of
+// the caller and removes its pid file, also when the caller is root.
+func TestBringupDownStopsARealProcess(t *testing.T) {
+	w := newTestBringupDownWait(t)
+	pidsDir := filepath.Join(w.bringupDir, "pids")
+	if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	process := exec.Command("/bin/sleep", "60")
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = process.Process.Kill() })
+	pid := strconv.Itoa(process.Process.Pid)
+	pidFile := filepath.Join(pidsDir, "es.pid")
+	if err := os.WriteFile(pidFile, []byte(pid+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := w.run(t)
+	wantStdout := "==> stopping es (pid " + pid + ")\nbring-up processes stopped\n"
+	if code != 0 || stdout != wantStdout || stderr != "" {
+		t.Fatalf("down: exit=%d stdout=%q stderr=%q, want exit 0 with %q", code, stdout, stderr, wantStdout)
+	}
+	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+		t.Fatalf("down left the pid file: %v", err)
+	}
+	if err := process.Wait(); err == nil {
+		t.Fatal("the process was not signalled")
+	}
+}
+
+// TestBringupDownWithoutDockerCommand pins that without a docker command at
+// all, down finds neither a pid file nor a container stopped and says that
+// there was nothing to stop under its BRINGUP_DIR.
+func TestBringupDownWithoutDockerCommand(t *testing.T) {
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(workspace, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"python3", "dirname", "rm", "tr", "sleep"} {
+		target, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bringupDir := filepath.Join(workspace, "bringup")
+	command := exec.Command("/bin/bash", filepath.Join(executionPlatformRepoRoot(t), "scripts", "01_bringup.sh"), "down")
+	command.Dir = workspace
+	command.Env = auditControlledScriptEnv(t,
+		"PATH="+bin,
+		"BRINGUP_DIR="+bringupDir,
+	)
+	stdout, stderr, code := runTestWaitCommand(t, command)
+	want := "nothing to stop under " + bringupDir + ": no pid file and no container; " +
+		"if the services were started with another BRINGUP_DIR, run down with that one\n"
+	if code != 0 || stdout != want || stderr != "" {
+		t.Fatalf("down without docker: exit=%d stdout=%q stderr=%q, want exit 0 and %q",
+			code, stdout, stderr, want)
+	}
+}
+
+// TestBringupDownSaysNothingToStop pins what down says when no service had a
+// pid file and no docker stop succeeded: the nothing-to-stop line for another
+// BRINGUP_DIR, and the stopped line when a container or a pid file was there.
+func TestBringupDownSaysNothingToStop(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		env        []string
+		writePid   bool
+		wantStdout func(w testBringupDownWait) string
+	}{
+		{
+			name: "nothing there",
+			env:  []string{"WAIT_STOP_FAIL=1"},
+			wantStdout: func(w testBringupDownWait) string {
+				return "nothing to stop under " + w.bringupDir + ": no pid file and no container; " +
+					"if the services were started with another BRINGUP_DIR, run down with that one\n"
+			},
+		},
+		{
+			name: "only a container there",
+			env:  []string{"WAIT_STOP_OK_SERVICE=es"},
+			wantStdout: func(w testBringupDownWait) string {
+				return "bring-up processes stopped\n"
+			},
+		},
+		{
+			name:     "only a pid file there",
+			env:      []string{"WAIT_STOP_FAIL=1"},
+			writePid: true,
+			wantStdout: func(w testBringupDownWait) string {
+				return "bring-up processes stopped\n"
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := newTestBringupDownWait(t)
+			var pidFile string
+			if test.writePid {
+				pidsDir := filepath.Join(w.bringupDir, "pids")
+				if err := os.MkdirAll(pidsDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				pidFile = filepath.Join(pidsDir, "es.pid")
+				if err := os.WriteFile(pidFile, []byte("2147483647\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stdout, stderr, code := w.run(t, test.env...)
+			if want := test.wantStdout(w); code != 0 || stdout != want || stderr != "" {
+				t.Fatalf("down: exit=%d stdout=%q stderr=%q, want exit 0 and %q",
+					code, stdout, stderr, want)
+			}
+			if test.writePid {
+				if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+					t.Fatalf("down left the pid file: %v", err)
+				}
+			}
+			requireTestWaitSleeps(t, w.sleepLog, 0)
+			requireTestDownStoppedEveryService(t, w)
+		})
+	}
+}
+
+// TestWaitForContainerGoneUsesDockerListingAndElapsedTime pins that a failed
+// docker container inspect asks Docker with an exact-name container listing:
+// an answer without the container means it is gone, an answer with it keeps
+// waiting, and no answer writes one line and returns 2. Slow docker calls
+// count toward the 30 seconds, and without a docker command it returns 0.
+func TestWaitForContainerGoneUsesDockerListingAndElapsedTime(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		body       string
+		wantStdout string
+		wantStderr string
+		wantLists  int
+	}{
+		{
+			name: "listing without the container means it is gone",
+			body: `docker() {
+  case "$1 $2" in
+    "container inspect") return 1 ;;
+    "container ls") return 0 ;;
+  esac
+  return 1
+}
+sleep() { :; }
+status=0
+wait_for_container_gone target-container || status=$?
+echo "status=${status}"
+`,
+			wantStdout: "status=0\n",
+		},
+		{
+			name: "listing with only a longer name means it is gone",
+			body: `docker() {
+  case "$1 $2" in
+    "container inspect") return 1 ;;
+    "container ls")
+      printf '%s\n' target-container-extra
+      return 0 ;;
+  esac
+  return 1
+}
+sleep() { :; }
+status=0
+wait_for_container_gone target-container || status=$?
+echo "status=${status}"
+`,
+			wantStdout: "status=0\n",
+		},
+		{
+			name: "listing with the container keeps waiting",
+			body: `looks=0
+sleeps=0
+docker() {
+  case "$1 $2" in
+    "container inspect")
+      looks=$((looks + 1))
+      return 1 ;;
+    "container ls")
+      printf '%s\n' "$2" >> "$TEST_LIST_LOG"
+      printf '%s\n' target-container
+      return 0 ;;
+  esac
+  return 1
+}
+sleep() { sleeps=$((sleeps + 1)); }
+status=0
+wait_for_container_gone target-container || status=$?
+echo "status=${status} looks=${looks} sleeps=${sleeps}"
+`,
+			wantStdout: "status=1 looks=121 sleeps=120\n",
+			wantStderr: "container target-container still exists after waiting for it to be removed; " +
+				"remove it with: docker rm -f target-container\n",
+			wantLists: 121,
+		},
+		{
+			name: "no answer writes one line and returns 2",
+			body: `sleeps=0
+docker() {
+  case "$1 $2" in
+    "container inspect"|"container ls") return 1 ;;
+  esac
+  return 1
+}
+sleep() { sleeps=$((sleeps + 1)); }
+status=0
+wait_for_container_gone target-container || status=$?
+echo "status=${status} sleeps=${sleeps}"
+`,
+			wantStdout: "status=2 sleeps=0\n",
+			wantStderr: "Docker did not answer, so it is not known whether the container target-container is gone; " +
+				"check that Docker is reachable and run the command again\n",
+		},
+		{
+			name: "slow docker calls count toward the 30 seconds",
+			body: `looks=0
+sleeps=0
+docker() {
+  case "$1 $2" in
+    "container inspect")
+      looks=$((looks + 1))
+      SECONDS=$((SECONDS + 20))
+      return 0 ;;
+  esac
+  return 1
+}
+sleep() { sleeps=$((sleeps + 1)); }
+SECONDS=0
+status=0
+wait_for_container_gone target-container || status=$?
+echo "status=${status} looks=${looks} sleeps=${sleeps}"
+`,
+			wantStdout: "status=1 looks=2 sleeps=1\n",
+			wantStderr: "container target-container still exists after waiting for it to be removed; " +
+				"remove it with: docker rm -f target-container\n",
+		},
+		{
+			name: "without a docker command nothing changes",
+			body: `PATH=/nonexistent
+status=0
+wait_for_container_gone target-container || status=$?
+echo "status=${status}"
+`,
+			wantStdout: "status=0\n",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			listLog := filepath.Join(workspace, "list-calls")
+			command := exec.Command("/bin/bash", "-c",
+				`source "$TEST_REPO/scripts/internal/control_plane.sh"
+`+test.body, "bash")
+			command.Dir = workspace
+			command.Env = auditControlledScriptEnv(t,
+				"TEST_REPO="+executionPlatformRepoRoot(t),
+				"TEST_LIST_LOG="+listLog,
+			)
+			stdout, stderr, code := runTestWaitCommand(t, command)
+			if code != 0 || stdout != test.wantStdout || stderr != test.wantStderr {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want exit 0 stdout %q stderr %q",
+					code, stdout, stderr, test.wantStdout, test.wantStderr)
+			}
+			lists := readTestWaitLines(t, listLog)
+			if len(lists) != test.wantLists {
+				t.Fatalf("container listing calls = %d (%q), want %d", len(lists), lists, test.wantLists)
+			}
+			for _, argument := range lists {
+				if argument != "ls" {
+					t.Fatalf("container listing argument = %q, want ls", argument)
+				}
+			}
+		})
+	}
+}
+
 // testBringupUp is a workspace for running 01_bringup.sh up with the
 // prepare-only profile: the configs and files up reads, a bin directory for
 // fakes that comes first on PATH, an events file the fakes append to, and the
@@ -2065,6 +3743,8 @@ esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "info "|"image inspect"|"stop "*|"rm -f") exit 0 ;;
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
@@ -2124,7 +3804,9 @@ fi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(eventBytes), "docker storage-check\ndocker image\ndocker stop\ndocker rm\ndocker launcher-storage-check\ndocker ars\n") {
+	wantEvents := "docker storage-check\ndocker image\ndocker stop\ndocker rm\ndocker container\ndocker container\n" +
+		"docker launcher-storage-check\ndocker ars\n"
+	if !strings.Contains(string(eventBytes), wantEvents) {
 		t.Fatalf("bring-up up events = %q, want its own storage check, then the launcher's, then ARS", eventBytes)
 	}
 	if elapsed < 6*time.Second {
@@ -2163,6 +3845,8 @@ esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
   "info "|"image inspect"|"stop "*|"rm -f") exit 0 ;;
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
@@ -2865,6 +4549,8 @@ case "$1 $2 $3" in
 esac
 case "$1 $2" in
   "image inspect"|"stop "*|"rm -f") exit 0 ;;
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
 esac
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
 exit 97
@@ -3006,7 +4692,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "stop "*|"rm -f") exec "$ROOT_REAL_DOCKER" "$@" ;;
+  "stop "*|"rm -f"|"container inspect"|"container ls") exec "$ROOT_REAL_DOCKER" "$@" ;;
   "info "|"image inspect") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
