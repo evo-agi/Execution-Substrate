@@ -72,7 +72,7 @@ control_plane_target_arch() {
 control_plane_binary_path() {
   local service=$1
   case "${service}" in
-    ars|ags|egs|es|cgs)
+    ars|ags|egs|es)
       printf '/usr/local/bin/%s\n' "${service}"
       ;;
     *)

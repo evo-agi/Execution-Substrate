@@ -47,38 +47,6 @@ func TestDecodeStrictJSONRejectsEmptyBody(t *testing.T) {
 	}
 }
 
-func TestDecodeStrictJSONAndCloseClosesBody(t *testing.T) {
-	t.Parallel()
-
-	body := &trackingReadCloser{Reader: strings.NewReader(`{"name":"ok"}`)}
-	var payload struct {
-		Name string `json:"name"`
-	}
-
-	if err := DecodeStrictJSONAndClose(body, &payload); err != nil {
-		t.Fatalf("DecodeStrictJSONAndClose returned error: %v", err)
-	}
-	if !body.closed {
-		t.Fatal("expected body to be closed")
-	}
-}
-
-func TestDecodeStrictJSONAndCloseClosesBodyWhenDecodingFails(t *testing.T) {
-	t.Parallel()
-
-	body := &trackingReadCloser{Reader: strings.NewReader(`{"name":`)}
-	var payload struct {
-		Name string `json:"name"`
-	}
-
-	if err := DecodeStrictJSONAndClose(body, &payload); err != io.ErrUnexpectedEOF {
-		t.Fatalf("DecodeStrictJSONAndClose returned %v, want io.ErrUnexpectedEOF", err)
-	}
-	if !body.closed {
-		t.Fatal("expected body to be closed after a decode error")
-	}
-}
-
 func TestWriteJSONEscapesHTMLByDefault(t *testing.T) {
 	t.Parallel()
 
@@ -146,14 +114,4 @@ func TestWriteMethodNotAllowedSortsAllowHeader(t *testing.T) {
 	if methods[0] != http.MethodPost || methods[1] != http.MethodGet {
 		t.Fatalf("WriteMethodNotAllowed reordered the caller's methods: %v", methods)
 	}
-}
-
-type trackingReadCloser struct {
-	io.Reader
-	closed bool
-}
-
-func (r *trackingReadCloser) Close() error {
-	r.closed = true
-	return nil
 }

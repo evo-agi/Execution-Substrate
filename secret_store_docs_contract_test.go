@@ -82,7 +82,7 @@ func TestSecretStoreImportProblemsFindsEachProblem(t *testing.T) {
 		"egs/app/app.go":      {support},
 		"es/app/app.go":       {vault},
 		"ars/app/app_test.go": {vault},
-		"cgs/app/app.go":      {"internal/secretstores"},
+		"other/app/app.go":    {"internal/secretstores"},
 	})
 	if want := []string{
 		"ars/app/app_test.go imports internal/secretstore/vault: only internal/secretstore/storeconfig names a product",

@@ -145,7 +145,7 @@ Workstream A decision explicitly classifies it that way.
 ### Purpose
 
 Define once what "authenticated SPIFFE caller identity" means for every
-current service boundary: ARS, AGS, EGS, CGS, and ES. Authentication answers
+current service boundary: ARS, AGS, EGS, and ES. Authentication answers
 who is calling. Authorization, which authenticated callers may use which
 route, stays with each service and is described in that service's section.
 
@@ -154,7 +154,7 @@ route, stays with each service and is described in that service's section.
 - Callers present an X.509 client certificate on a mutual-TLS connection.
   Each service's TLS listener requires a client certificate that verifies
   against that service's configured client CA bundle, including on `/health`.
-- ARS, AGS, EGS, CGS, and ES authenticate the caller of every route that
+- ARS, AGS, EGS, and ES authenticate the caller of every route that
   checks a caller with the one shared package `internal/callerauth`. No
   service keeps its own copy of these rules.
 - ES reads the caller from the TLS connection its server accepted: its
@@ -164,7 +164,7 @@ route, stays with each service and is described in that service's section.
   verified chains), hands the connection's TLS state to no other code and
   keeps the connection with its requests (the `http.Server` ConnContext
   hook); its API reads the caller from that connection, never from the
-  request, which carries no TLS state. ARS, AGS, EGS, and CGS read it from
+  request, which carries no TLS state. ARS, AGS, and EGS read it from
   the TLS state Go's TLS server records on the request. The rules below are
   the same on both paths.
 
@@ -261,7 +261,7 @@ route, stays with each service and is described in that service's section.
   bindings of one CA, and two bindings whose namespaces are equal or one
   lies within the other, and names the entry. Startup does not check that a bound CA is in the client
   CA bundle: a binding whose CA is absent leaves its namespace with no CA
-  that can vouch for it. ARS, EGS, and CGS have no such field and their
+  that can vouch for it. ARS and EGS have no such field and their
   client CA bundles must not hold a bound CA. On the Remote Alpha box,
   `scripts/remote_alpha_user_identity.sh` writes the one binding, `user` to
   the user CA, with every `allow`, and removes it with `revoke --remove-ca`
@@ -270,8 +270,8 @@ route, stays with each service and is described in that service's section.
 - After authentication, services authorize the canonical identity only: the
   path after `spiffe://execution.internal/` for path-prefix and exact-path
   allowlists, and the full canonical SPIFFE ID where a service compares
-  whole identities (AGS publication caller binding, CGS caller/workload
-  match). A path that is not in canonical form never reaches authorization.
+  whole identities (AGS publication caller binding).
+  A path that is not in canonical form never reaches authorization.
 - ARS, AGS, and ES read a request body only after they have authenticated the
   caller and authorized it for the route. A refused caller gets its `401` or
   `403` before the service reads any of its body, so a caller that may not use
@@ -290,8 +290,7 @@ route, stays with each service and is described in that service's section.
   not `operator/local-evil`. A prefix that fails the rule matches nothing.
 - A configured prefix whose first segment is `workload`, in any letter case,
   is refused at startup like any other prefix no caller could match, with
-  its own message, and `id.conf` loading refuses a workload identity as a
-  principal the same way.
+  its own message.
 
 ### Ownership boundary
 
@@ -305,8 +304,7 @@ route, stays with each service and is described in that service's section.
   and no route: which prefixes each of those services configures, and which
   routes they open, stay with that service.
 - Each service owns its authorization: ARS read prefixes and its writer
-  path, AGS and ES configured prefixes, EGS's fixed caller list, and CGS's
-  caller/workload match plus `id.conf`.
+  path, AGS and ES configured prefixes, and EGS's fixed caller list.
 
 ### Temporary compatibility edges
 
@@ -475,7 +473,7 @@ The authoritative E0 runtime-config ownership decision lives in
 - ES consumes the typed `WorkloadZoneVaultConfig` derived from that blob rather than owning ad hoc local parsing of the blob shape.
 - ARS remains the blob storage and read authority after the digest is known.
 - Runtime-config semantics are owned by the runtime-config contract surface,
-  not by ARS blob mechanics, ES startup placement, CGS, EGS publication
+  not by ARS blob mechanics, ES startup placement, EGS publication
   metadata, IM profiles, support bundles, or CP orchestration.
 - Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads,
   leases, Codex credential material, or runtime identity handoff.
@@ -822,7 +820,7 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   bounded runtime identity/workload credential handoff boundaries.
 - ES owns final admission policy for ES-bound executions. ES Admission Policy
   Layer v0 is a small local policy-evaluation seam in the shared
-  `:prepare`/`:submit` admission path, not a CGS/EGS policy-language
+  `:prepare`/`:submit` admission path, not a policy-language
   redesign, OPA/Rego surface, DSL, customer regex configuration, signed
   policy-bundle system, external policy service, or durable policy-decision
   store. The
@@ -1434,8 +1432,8 @@ Its signed `trust_model` shape:
 - The signed `runtime_trust` payload is intentionally limited to signer and
   artifact trust policy. It does not carry authorization decisions, runtime
   auth-plan material, or ES runtime handoff facts.
-- D1b does not expand this EGS surface. EGS remains signer/artifact
-  runtime-trust publication plus separate EGS-owned publication metadata only.
+- EGS remains signer/artifact runtime-trust publication plus separate EGS-owned
+  publication metadata only.
 - D1c is design-only and docs/tests-only. It does not implement EGS v2 or
   change the current `GET /v1/trust-model` route, wrapper, signed
   `runtime_trust` payload shape, or signing behavior.
@@ -1463,7 +1461,7 @@ Its signed `trust_model` shape:
   - compatibility routing or API version
   - non-authoritative service metadata
 - That future wrapper must not carry:
-  - CGS authorization decisions
+  - authorization decisions
   - Control Plane review/approval/checkpoint/finalization semantics
   - runtime auth plans
   - Vault token material
@@ -1502,167 +1500,9 @@ Its signed `trust_model` shape:
 - The current runtime-trust form and response wrapper are explicitly reopened in `PLANS.md`.
 - The current EGS surface is live, but its exact payload and wrapper shape must not be treated as frozen architecture.
 
-## 9. CGS Authorization Contract
+## 9. Retired contract
 
-### Purpose
-
-Provide a direct authorize-only decision boundary for credential-related
-access.
-
-### Current producers / consumers
-
-- Callers invoke CGS directly with their own authenticated SPIFFE identity.
-- The caller identity must match `workload.workload_identity_id`.
-- ES is not a current CGS consumer in the active ES hot path.
-
-### Public surface
-
-`Observed current contract`
-
-- `POST /v1/credential/authorize`
-
-Current request shape:
-
-- `workload`
-- `requested_capabilities`
-
-Current response shape:
-
-- `allowed`
-- `request_id`
-- `decision_id`
-- `decision` on allow
-- `audit`
-- optional `reason` on deny
-
-### Current invariants
-
-`Current invariant`
-
-- CGS exposes only `POST /v1/credential/authorize` in the current Go contract.
-- CGS requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A. A caller identity from any trust domain other than `execution.internal` is refused with `401` before policy evaluation.
-- The authenticated caller identity must equal `workload.workload_identity_id`.
-- CGS is a direct authorize-only boundary. The current request/response surface
-  does not carry runtime auth-plan fields, credential material, Vault token
-  material, JWT-SVID material, or ES runtime handoff facts.
-- CGS currently depends only on:
-  - `workload.type`
-  - `workload.workload_identity_id`
-- Removed location-convenience fields such as `module_path`, `file_path`, and `service_name` are not part of the active request contract.
-- `requested_capabilities` currently allows only `vault:read`.
-- `id.conf` is loaded at startup, parsed into explicit subject records, and used to:
-  - validate workload principals
-  - derive subject IDs from explicit policy records
-  - evaluate allow or deny decisions
-- The current supported `id.conf` grammar is:
-  - `subject "<id>" {`
-  - `type: "service" | "script"`
-  - `principal: "spiffe://..."`
-  - `role: "<role>"`
-  - `}`
-- A `principal` must be a SPIFFE ID that the caller authentication contract
-  in section 3A accepts, written exactly in that form. `id.conf` loading
-  refuses any other principal, because no authenticated caller could ever
-  match it.
-- The repo now carries a minimal checked-in baseline at `cgs/policy/id.conf`.
-  - It is grounded in current Go-repo tests/examples only.
-  - It must not be mistaken for a complete production policy file or final long-term policy grammar.
-- `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path`
-  remain local to current CGS v1 evaluation only. They are not a shared
-  policy language, not ES admission policy truth, not EGS trust truth, not
-  Control Plane review/approval/checkpoint/finalization policy truth, and not
-  Infrastructure Manager readiness/profile/support-bundle authority truth.
-- `policy.id_conf_path` remains a CGS-local configuration pointer for current
-  v1 only. It is not a repo-wide policy registry.
-- `id.conf` must not move into runtime-config ownership before Workstream E
-  and must not fold into runtime-identity handoff before Workstream F.
-- Allow and deny both return `200` in the current boundary.
-- Allow responses currently return:
-  - `role`
-  - optional decision constraints
-- Current authorize responses include no secret material and no runtime auth-plan payload.
-- `audit.policy_version` inside `audit` is CGS audit/evaluation metadata. It
-  is not transport, schema, or API versioning for the current authorize
-  surface.
-
-### Ownership boundary
-
-- CGS owns the current direct authorize-only decision surface only.
-- CGS does not own artifact publication, EGS runtime-trust publication, scheduler state, or the current ES admission path.
-
-### Temporary compatibility edges
-
-`Temporary compatibility edge`
-
-- The current request/response shape is the live CGS v1 compatibility surface.
-- `audit.policy_version` is audit/evaluation metadata, not transport/schema/API versioning.
-- `id.conf` remains current-CGS-v1 compatibility/config residue even while it is active today.
-- `id.conf` is an active local policy input and current authorize-shape
-  dependency, but it should not be mistaken for a permanent repo-wide policy
-  architecture just because it is currently in use.
-- The checked-in `cgs/policy/id.conf` baseline is implementation/config
-  residue, not future product policy architecture.
-- Semantic expansion of the CGS authorize surface requires explicit versioning before implementation; do not widen the current v1 surface in place.
-
-### D1b design-only future versioned boundary
-
-- D1b is design-only and docs/tests-only. It does not implement CGS v2 or
-  change the current `POST /v1/credential/authorize` route, DTO, wire shape,
-  or `id.conf` evaluation behavior.
-- The current `POST /v1/credential/authorize` request/response shape therefore
-  remains the live CGS v1 compatibility surface until an explicitly versioned
-  replacement exists.
-- If a future CGS v2 authorize contract is implemented, it must be explicitly
-  versioned before behavior changes land.
-- The allowed design-level shape of a future CGS v2 authorization fact is
-  limited to:
-  - allow/deny result
-  - opaque decision reference
-  - expiry or another bounded freshness indicator if justified
-  - audit/evaluation metadata that remains non-authoritative outside CGS
-- That future versioned fact must not carry:
-  - runtime auth plans
-  - Vault token material
-  - JWT-SVIDs
-  - credential payloads
-  - scheduler facts
-  - ES lifecycle/admission facts
-  - runtime-config refs
-  - workload-zone Vault ownership facts
-  - identity-handoff facts
-  - Control Plane review/approval/checkpoint/finalization semantics
-- ES remains a non-consumer in D1b. Any later ES consumption of a CGS fact
-  remains hypothetical and must be version-gated separately.
-- D1b does not expand EGS beyond signer/artifact runtime-trust publication and
-  does not settle Workstream E runtime-config ownership or Workstream F
-  runtime-identity handoff.
-
-### D1d design-only policy-input seam
-
-- D1d is design-only and docs/tests-only. It does not change current
-  `POST /v1/credential/authorize` behavior, does not implement CGS v2, and
-  does not change the current `id.conf` grammar, `policy.id_conf_path`, or
-  checked-in `cgs/policy/id.conf` baseline.
-- `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path`
-  remain current-CGS-v1 compatibility/config residue local to current CGS v1
-  evaluation only.
-- They are not a shared policy language, not ES admission policy truth, not
-  EGS trust truth, not Control Plane
-  review/approval/checkpoint/finalization policy truth, and not
-  Infrastructure Manager readiness/profile/support-bundle authority truth.
-- `policy.id_conf_path` remains a CGS-local current-v1 configuration pointer,
-  not a repo-wide policy registry.
-- `id.conf` must not be moved into runtime-config ownership before Workstream
-  E or folded into runtime-identity handoff before Workstream F.
-- Future policy-input redesign requires explicit Workstream D follow-up and,
-  if it changes CGS semantics, a versioned CGS contract.
-
-### Reopened seams
-
-- None. CGS is retired ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)), so its authorize DTO and `id.conf` policy-input model are not reopened: they go with CGS.
-- CGS remains live today, but its current wire and policy-input shape must not
-  be treated as the final core authorization contract or final policy
-  architecture.
+This section held the contract of CGS, which is retired and removed ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)). The number stays unused, so that references to the later sections keep their meaning.
 
 ## 10. Runtime Identity Handoff Contract
 
@@ -1793,9 +1633,7 @@ Current runtime rules:
   storage/read mechanics, digest-only runtime-config refs, and
   `workload_vault_auth.default_mode` are not runtime-identity or credential
   authority.
-- CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, CGS v1/v2 design docs, EGS
-  `publication.version`, EGS unsigned publication metadata, and AGS
+- EGS `publication.version`, EGS unsigned publication metadata, and AGS
   `policy_decisions` are not runtime-identity or credential authority.
 - Retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles,
   support bundles, logs, traces, reports, `.out` artifacts, and CP
@@ -1858,7 +1696,6 @@ The following active edges are compatibility-heavy enough to keep in one place:
 - `internal/contracts/evidence` now separates signed `claims` content from the `seal` envelope, but the package still remains the active shared artifact kernel and therefore still concentrates substantial cross-service meaning.
 - `ES` currently uses `/execution/staged`, `/execution/run`, `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, and the current ES-owned runtime-identity backing layout as active runtime conventions.
 - `ES` currently supports `control-plane-normal-shell/v1` as one bounded annotation-selected runtime-profile overlay for a CP-owned normal-shell attempt path, not as a general runtime-profile framework.
-- `CGS` currently uses `id.conf` as a local policy input format.
 
 ## 12. Reopened Redesign Seams
 

@@ -27,7 +27,6 @@ The current Go system is a governed publication + storage + policy + admission +
 | ARS | Blob storage, integrity verification, evidence-centered artifact registration, and runtime-facing artifact discoverability service |
 | AGS | Evidence-first artifact publication service |
 | EGS | Signed runtime-trust publication service |
-| CGS | Separate authorize-only policy service |
 | ES | Admission, submission, and Nomad-backed lifecycle projection service |
 | Nomad | Scheduler and authoritative submitted-execution lifecycle source |
 | Docker | Task runtime under Nomad for the current bounded execution slice |
@@ -52,15 +51,12 @@ publish caller -> AGS -> ARS
 execution caller -> ES -> ARS
                        -> EGS
                     -> Nomad -> Docker
-
-credential caller -> CGS
 ```
 
 Top-level interaction notes:
 
 - AGS is the write-time publication boundary. It publishes artifacts through ARS rather than owning storage itself.
 - ES is the main composition boundary. It consumes ARS, EGS, and startup-owned runtime-config inputs to admit and submit work.
-- CGS is active as a separate authorization surface, but it is intentionally outside the current ES hot path.
 - Nomad is the execution backend and lifecycle authority for submitted work.
 - ES status exposes a bounded `lifecycle_projection` fact derived from Nomad observation so consumers can compare status reads without inferring scheduler identifiers or ES-owned run persistence.
 - ES submit/status expose a bounded non-secret `authority_handoff` fact when ES can state the submitted runtime authority path from facts it selected and handed off. This is not live credential state or scheduler identity.
@@ -92,7 +88,7 @@ Top-level interaction notes:
   startup blob-fetch guarantee.
 - `internal/httpx` is cross-cutting transport support for strict JSON request decoding and consistent HTTP response writing.
 - `internal/observability` is cross-cutting support, not a system boundary.
-- `internal/callerauth` is cross-cutting caller authentication shared by all five services; authorization stays in each service.
+- `internal/callerauth` is cross-cutting caller authentication shared by every service; authorization stays in each service.
 - `internal/callerallowlist` is the cross-cutting path-prefix allowlist rule shared by ARS, AGS, and ES: which configured prefixes are valid and how a caller's path matches one. Each of those services owns its own allowlist.
 - `internal/pathtrust` is the cross-cutting startup check that ARS, AGS, EGS, and ES hold their paths to, so that only root and the service's user can replace a secret, a trust anchor, state or code it runs. Each service's `config` package lists its paths.
 - `internal/mountinfo` is the cross-cutting reader of Linux's table of mounts that `internal/pathtrust` and `es/admission` share.
@@ -142,31 +138,22 @@ Selected for the reliable keyed path ([submit and recovery](../execution_lifecyc
 
 ### Policy / authorization flow
 
-EGS and CGS occupy different roles today.
+EGS publishes runtime trust. ES consumes no authorization decision from another
+service.
 
 - EGS publishes signed runtime trust for signer and artifact trust only, plus
   separate EGS-owned publication metadata outside the signed payload.
-- CGS provides a direct authorize-only surface backed by authenticated
-  caller/workload identity matching and explicit `id.conf` subject records.
-- CGS responses remain bounded to decision and audit facts; they do not become
-  runtime auth plans or ES runtime handoff facts.
-- The current `GET /v1/trust-model` and `POST /v1/credential/authorize`
-  surfaces are v1 compatibility surfaces. `publication.version` and
-  `audit.policy_version` are service-owned metadata, not trust-contract or
+- The current `GET /v1/trust-model` surface is a v1 compatibility surface.
+  `publication.version` is service-owned metadata, not trust-contract or
   transport/API versioning.
-- D1 preserves that ES consumes no CGS facts. If a later slice lets ES consume
-  CGS output, it must do so through a separately versioned, bounded
-  authorization fact such as allow/deny plus opaque decision reference and
-  expiry, not through the current CGS v1 subject grammar, role/audit fields,
-  runtime auth plans, workload-vault fields, runtime-config refs, credential
-  material, or identity-handoff facts.
-- D1b keeps any future CGS v2 authorize contract design-only. If later
-  implemented, that versioned fact is limited to allow/deny, opaque decision
-  reference, and expiry or another bounded freshness indicator if justified,
-  with audit/evaluation metadata remaining non-authoritative outside CGS.
-- That hypothetical future fact must not carry Vault token material,
-  JWT-SVIDs, credential payloads, scheduler facts, ES lifecycle/admission
-  facts, workload-zone Vault ownership facts, or Control Plane
+- If a later slice lets ES consume an authorization decision of another
+  service, it must do so through a separately versioned, bounded authorization
+  fact that carries only allow/deny, an opaque decision reference, and expiry
+  or another bounded freshness indicator if justified.
+- That fact must not carry runtime auth plans, workload-vault fields, Vault
+  token material, JWT-SVIDs, credential payloads, scheduler facts, ES
+  lifecycle/admission facts, runtime-config refs, workload-zone Vault ownership
+  facts, identity-handoff facts, or Control Plane
   review/approval/checkpoint/finalization semantics.
 - D1c keeps any future EGS versioned runtime-trust wrapper design-only. The
   current `GET /v1/trust-model` route plus wrapper/payload shape remain the
@@ -176,31 +163,18 @@ EGS and CGS occupy different roles today.
   runtime-trust payload facts, unsigned publication/discovery metadata,
   compatibility routing or API version, and non-authoritative service
   metadata.
-- That hypothetical future wrapper must not carry CGS authorization
-  decisions, Control Plane review/approval/checkpoint/finalization semantics,
-  runtime auth plans, Vault token material, JWT-SVIDs, credential payloads,
-  scheduler truth, ES lifecycle/admission truth, runtime-config refs,
-  workload-zone Vault ownership facts, runtime identity handoff facts, or
-  AGS/ARS artifact-publication authority.
+- That hypothetical future wrapper must not carry authorization decisions,
+  Control Plane review/approval/checkpoint/finalization semantics, runtime auth
+  plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth,
+  ES lifecycle/admission truth, runtime-config refs, workload-zone Vault
+  ownership facts, runtime identity handoff facts, or AGS/ARS
+  artifact-publication authority.
 - D1c keeps ES consuming EGS only for signer/artifact runtime trust from the
-  signed payload and keeps ES consuming no CGS facts. D1c does not change the
-  accepted Workstream B artifact publication/storage/discoverability
-  semantics, does not change the accepted Workstream C ES admission/runtime
-  public model, and does not settle Workstream E runtime-config ownership or
-  Workstream F runtime-identity handoff ownership.
-- D1d keeps `id.conf`, the current CGS v1 subject grammar, and
-  `policy.id_conf_path` as current-CGS-v1 compatibility/config residue local
-  to CGS v1 evaluation only. They are not a shared policy language, not ES
-  admission policy input, not EGS trust input, not Control Plane
-  review/approval/checkpoint/finalization policy input, and not
-  Infrastructure Manager readiness/profile/support-bundle authority input.
-- D1d keeps `id.conf` out of Workstream E runtime-config ownership and
-  Workstream F runtime-identity handoff. Future policy-input redesign requires
-  explicit Workstream D follow-up and a versioned CGS contract if CGS
-  semantics change.
-- D1b does not expand EGS beyond signer/artifact runtime-trust publication.
-
-CGS is active, but it is intentionally not part of the current ES hot path.
+  signed payload. D1c does not change the accepted Workstream B artifact
+  publication/storage/discoverability semantics, does not change the accepted
+  Workstream C ES admission/runtime public model, and does not settle
+  Workstream E runtime-config ownership or Workstream F runtime-identity
+  handoff ownership.
 
 This current split clarifies today’s boundary only. It does not settle
 Workstream E runtime-config ownership or Workstream F runtime-identity handoff
@@ -233,13 +207,12 @@ brokerage, runtime-config authority, or a secret payload.
 - Nomad is authoritative for submitted execution lifecycle.
 - Docker is the task runtime under Nomad in the current bounded execution slice.
 - EGS publishes policy; it does not publish runtime state or own artifact execution.
-- CGS is a separate authorization boundary and is not in the current ES hot path.
 - `internal/contracts/evidence` is the only active shared artifact kernel in the current repo, and its scope must stay intentional rather than expanding casually.
-- `internal/contracts/runtimeconfig` is the current typed runtime-config
-  schema surface for workload-zone Vault config semantics. ARS blob mechanics,
-  ES startup placement, CGS, EGS publication metadata, IM profiles, support
-  bundles, CP orchestration state, and evidence/report artifacts are not
-  runtime-config authority.
+- `internal/contracts/runtimeconfig` is the current typed runtime-config schema
+  surface for workload-zone Vault config semantics. ARS blob mechanics, ES
+  startup placement, EGS publication metadata, IM profiles, support bundles, CP
+  orchestration state, and evidence/report artifacts are not runtime-config
+  authority.
 - ES must not bypass upstream ownership boundaries for artifact storage, trust publication, or lifecycle authority.
 - ES lifecycle projection revisions are read-coordination facts only; they do not create ES-owned lifecycle state or write preconditions.
 - ES-owned contracts are defined by this repository's `PLANS.md` and `.docs/` pages. Control Plane consumption docs may rely on accepted ES surfaces, but they do not widen or own ES core semantics.
@@ -302,7 +275,6 @@ These are current architectural absences, not omissions to fill automatically.
 - The containerized hot path currently relies on Docker host networking for control-plane reachability during slice 0; that is a temporary compatibility-heavy deployment convention, not the final control-plane network model.
 - Slice 0 by itself proves the Linux substrate and governed execution handoff only. The current bounded slice reaches strong workload identity through slice `1A` and slice `1B`, and the canonical supported-local proof path now exercises that runtime identity through a real SPIRE-backed JWT-SVID plus bounded Vault dev/test login.
 - AGS retains caller-supplied `policy_decisions` on the publish request even though AGS only normalizes them structurally rather than evaluating them semantically.
-- CGS remains tied to `id.conf` as the current explicit subject-policy grammar.
 - AGS no longer treats artifact identity as raw payload identity. The current bounded rule is instead: `artifact_digest` is a deterministic package identity derived by AGS from the payload digest, artifact type, intent digest and publisher (claims schema `v2`), while payload bytes remain explicitly discoverable through the runtime-facing payload reference and cross-checked against evidence claims.
 - The current aggregate evidence grammar is intentionally split into package-facing identity/publication claims, narrow derivation request-binding authorization claims, and execution/runtime claims rather than one mixed claim bag.
 

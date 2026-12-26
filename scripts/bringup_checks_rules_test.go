@@ -474,7 +474,7 @@ printf 'root=%s\n' "$(bringup_repo_root)"
 printf 'profile_default=%s\n' "$(bringup_profile)"
 printf 'profile_empty=%s\n' "$(BRINGUP_PROFILE= bringup_profile)"
 printf 'profile_explicit=%s\n' "$(BRINGUP_PROFILE=prepare-only bringup_profile)"
-for service in ars ags egs es cgs other; do
+for service in ars ags egs es other; do
   if managed_service_uses_container "$service"; then
     printf 'container_%s=yes\n' "$service"
   else
@@ -496,7 +496,6 @@ printf 'resolve_unset=[%s]\n' "$(resolve_value ARS_RESOLVE)"
 		"container_ags=yes",
 		"container_egs=yes",
 		"container_es=yes",
-		"container_cgs=yes",
 		"container_other=no",
 		"section=[\n==> service health]",
 		"resolve_set=host:443:127.0.0.1",

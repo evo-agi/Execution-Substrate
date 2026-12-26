@@ -167,7 +167,7 @@ func TestCommandPrintsOnlyThePublicPart(t *testing.T) {
 	if strings.Contains(stdout.String()+stderr.String(), full.PrivateKeyHex) {
 		t.Fatal("the private key reached stdout or stderr")
 	}
-	for _, args := range [][]string{{}, {"ags"}, {"cgs", filepath.Join(dir, "x.json")}, {"ags", "relative.json"}, {"ags", filepath.Join(dir, "y.json"), "extra"}} {
+	for _, args := range [][]string{{}, {"ags"}, {"ars", filepath.Join(dir, "x.json")}, {"ags", "relative.json"}, {"ags", filepath.Join(dir, "y.json"), "extra"}} {
 		cmd := exec.Command(bin, args...)
 		cmd.Dir = dir
 		var stdout, stderr bytes.Buffer
@@ -384,7 +384,7 @@ func TestCommandRefusesBadUsageFailedWritesAndAFullOutput(t *testing.T) {
 		{"no argument", func(string) []string { return nil }},
 		{"one argument", func(string) []string { return []string{"ags"} }},
 		{"three arguments", func(dir string) []string { return []string{"ags", filepath.Join(dir, "x.json"), "extra"} }},
-		{"service other than ags and egs", func(dir string) []string { return []string{"cgs", filepath.Join(dir, "x.json")} }},
+		{"service other than ags and egs", func(dir string) []string { return []string{"ars", filepath.Join(dir, "x.json")} }},
 		{"path that is not absolute", func(string) []string { return []string{"ags", "relative.json"} }},
 	}
 	for _, tc := range usageCases {

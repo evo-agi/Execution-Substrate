@@ -693,12 +693,12 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingWorkstreamsPath, "Workstream D planning direction", []string{
 			"## Workstream D decision record Current bounded planning direction:",
-			"Treat `id.conf` as current-CGS-v1 compatibility/config residue rather than as final repo-wide policy language.",
+			"Treat EGS `publication.version` as service-owned publication metadata, not transport/schema/API versioning.",
 		}},
 		{standingWorkstreamsPath, "Workstream E trust material, exclusions and guardrails", []string{
 			"Current docs/tests-only decision status for E0:",
 			"Optional workload-zone Vault CA trust material remains standard non-secret TLS/env-based trust configuration only.",
-			"E0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles,",
+			"E0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles,",
 			"and CP review/approval/checkpoint/finalization state outside runtime-config authority.",
 			"Workstream E guardrail status:",
 			"E0 and E1 are sufficient guardrails before Workstream F planning.",
@@ -731,7 +731,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks",
 		}},
 		{standingWorkstreamsPath, "Workstream F F0 exclusions", []string{
-			"F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs,",
+			"F0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, runtime-config refs,",
 			"and CP review/approval/checkpoint/finalization state outside runtime-identity and credential authority.",
 		}},
 	} {

@@ -166,7 +166,6 @@ What the rule does not cover:
   service's user removes a file or folder below `/tmp`, as a cleaner of old
   files does, anyone can make it again. So keep no path of a service below
   `/tmp`.
-- CGS does not hold its paths to the rule. It is retired and will be removed.
 
 ## Workload-Zone Vault Runtime Config
 
@@ -650,8 +649,8 @@ turns into `operator/local`.
   - regex-looking text is treated as literal text; there is no regex, glob,
     shell expression, Boolean policy language, OPA/Rego, DSL, customer policy
     bundle, external evaluator service, user-defined reason code,
-    user-defined API message, request-supplied policy entry, CP-supplied policy
-    input, or CGS `id.conf` reuse
+    user-defined API message, request-supplied policy entry, or
+    CP-supplied policy input
   - this policy compares exact text in one file, the package's top-level
     `entrypoint`, and is not protection: a script that does the same with other
     text, or from another file, passes
@@ -709,7 +708,7 @@ turns into `operator/local`.
     prints that line in its "workload grants" section. It is a `Temporary
     compatibility edge` that WI-4 removes.
 - `verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes
-- those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
+- those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff
 - `runtime_config.workload_zone_vault_config_ref.digest` must point at the current workload-zone Vault config blob in ARS
 - if `nomad` and `execution` are omitted, ES can still support `:prepare` but not `:submit`.
   A config with a submit setting that is present but blank (only white space)
@@ -1069,51 +1068,6 @@ only verifies; it refuses any other host shape and names what each part
 looks like; see `.docs/system_overview/remote_supported_host_alpha.md`,
 section "Remote ES Upgrade And Nomad HTTPS".
 
-## CGS
-
-### Required config groups
-
-- `http`
-- `tls`
-- `policy`
-- `security`
-
-### Required fields
-
-- `policy.id_conf_path`
-- `security.bootstrap_issuer_common_name`
-
-### Required external dependencies
-
-- local policy file
-
-### Minimal valid configuration
-
-- `policy.id_conf_path` must point to a valid policy file
-- the repo includes a minimal checked-in subject-policy baseline at `cgs/policy/id.conf`
-- that checked-in file is a current baseline only
-  - it is derived from current Go-repo tests/examples
-  - it is not documented as complete production policy or final long-term grammar
-- that checked-in file and `policy.id_conf_path` are current-CGS-v1 compatibility/config residue for the current authorize surface
-  - they are not documented as transport/schema/API versioning or final repo-wide policy language
-  - D1b does not rewrite the current `id.conf` grammar or evaluation and does not promote `id.conf` into repo-wide future policy language
-- `policy.id_conf_path` remains a CGS-local current-v1 configuration pointer
-  only. It is not a repo-wide policy registry, runtime-config owner surface,
-  or runtime-identity handoff input.
-- the current `id.conf` grammar and checked-in baseline remain local to
-  current CGS v1 evaluation only
-  - they are not ES admission policy truth
-  - they are not EGS trust truth
-  - they are not Control Plane review/approval/checkpoint/finalization policy truth
-  - they are not Infrastructure Manager readiness/profile/support-bundle authority truth
-  - D1d does not move `id.conf` into Workstream E runtime-config ownership or Workstream F runtime-identity handoff
-- the current `id.conf` grammar uses explicit `subject` records with:
-  - `type`
-  - `principal`
-  - `role`
-
-CGS is not required for the current ES hot path and is not part of the minimal governed execution bring-up runbook.
-
 ## Nomad And Docker
 
 These are not configured through the Go service config files, but they are required for the current bounded execution slice.
@@ -1399,8 +1353,6 @@ For the current bounded governed execution path, the practical minimum is:
 - Nomad
 - Docker
 
-CGS remains implemented but is not required for the current ES admission or execution path.
-
 For local operator bring-up against this practical minimum:
 
 - the supported-local setup and proof scripts below ran on the Mac VM, which is no longer an ES host, and no host is qualified to run them now ([host qualification](supported_linux_host_qualification.md) section 5)
@@ -1415,7 +1367,7 @@ For local operator bring-up against this practical minimum:
 - use `BRINGUP_PROFILE=prepare-only` only when you intentionally want ARS + EGS + AGS + ES preflight without Nomad submit
 - the current slice-0 bootstrap path targets one Linux host/VM and fails fast unless Docker host networking can actually reach host loopback from a container
 - that bounded path has now been functionally proved on Linux through the real ES -> Nomad -> Docker flow, also on the Mac VM (Lima `qemu` + Ubuntu 24.04 arm64 with pre-managed non-dev Nomad and positive natural `cpu.totalcompute`), the supported local reference host until 2026-12-18
-- `scripts/01_bringup.sh up` regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path (currently bundling `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs`) and records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
+- `scripts/01_bringup.sh up` regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path (currently bundling `ars`, `ags`, `egs`, `es`, and `es-runtime-support`) and records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
 - `CONTROL_PLANE_DOCKERFILE` remains an explicit operator override, but the default bring-up Dockerfile authority is `scripts/generate_control_plane_dockerfile.sh`; `.out/Dockerfile` is its checked-in generated projection and build input
 - `.out/` is the current repo-local generated-artifact area: `.out/Dockerfile` remains the tracked control-plane image projection, kept integration harness workspaces such as `es-submit-*` are created under `.out/`, and the supported-local proof workspaces that `scripts/73_supported_local_proof.sh` writes live under `.out/es-proof-<id>/`; those host proof workspaces are preserved evidence, not transient scratch
 - top-level `scripts/*.sh` remain the operator-facing entrypoints and manual fallback commands; `scripts/internal/*.sh` is the sourced-only helper layer behind those entrypoints
