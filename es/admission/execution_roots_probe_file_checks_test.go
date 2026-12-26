@@ -8,6 +8,10 @@ package admission
 // request #20, mutants R9 and R13).
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -43,4 +47,315 @@ func TestRetainedResultFileIdentityErrorNamesEachCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStagedFileProbeRefusesAPreExistingFileWithoutChangingIt(t *testing.T) {
+	directory := filepath.Join(physicalTestTempDir(t), "staged")
+	if err := os.Mkdir(directory, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	name := fmt.Sprintf("file-%04o", uint32(stableStageFileMode))
+	path := filepath.Join(directory, name)
+	if err := os.WriteFile(path, []byte("keep"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var directoryStat unix.Stat_t
+	if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+		_ = unix.Close(directoryFD)
+		t.Fatal(err)
+	}
+	owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
+	probeErr := probeStagedFile(directoryFD, stableStageFileMode, owner, uint64(directoryStat.Dev))
+	closeErr := unix.Close(directoryFD)
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if probeErr == nil {
+		t.Fatal("pre-existing staged probe file was accepted")
+	}
+	t.Logf("pre-existing staged probe file refusal: %v", probeErr)
+	if !errors.Is(probeErr, unix.EEXIST) {
+		t.Fatalf("pre-existing staged probe file refusal = %v, want EEXIST", probeErr)
+	}
+	after, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) || before.Mode() != after.Mode() || string(content) != "keep" {
+		t.Fatalf("pre-existing staged probe file changed: before=%v after=%v content=%q", before.Mode(), after.Mode(), content)
+	}
+}
+
+func TestStagedFileProbeNamesDeviceAndOwnershipRefusals(t *testing.T) {
+	t.Run("another device", func(t *testing.T) {
+		directory := filepath.Join(physicalTestTempDir(t), "device")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
+		probeErr := probeStagedFile(directoryFD, stableStageFileMode, owner, uint64(directoryStat.Dev)+1)
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if probeErr == nil {
+			t.Fatal("staged file probe accepted another device")
+		}
+		t.Logf("staged file probe device refusal: %v", probeErr)
+		if !strings.Contains(probeErr.Error(), "staged files report another device than the staging root") {
+			t.Fatalf("staged file probe refused for another reason: %v", probeErr)
+		}
+	})
+	t.Run("ownership change refused", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may give a file any group")
+		}
+		directory := filepath.Join(physicalTestTempDir(t), "ownership")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: os.Getuid(), GID: testGroupIDOutsideProcessGroups(t)}
+		probeErr := probeStagedFile(directoryFD, stableStageFileMode, owner, uint64(directoryStat.Dev))
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if probeErr == nil {
+			t.Fatal("staged file probe accepted a refused ownership change")
+		}
+		t.Logf("staged file probe ownership refusal: %v", probeErr)
+		if !errors.Is(probeErr, unix.EPERM) {
+			t.Fatalf("staged file probe ownership refusal = %v, want EPERM", probeErr)
+		}
+		if !strings.Contains(probeErr.Error(), "staged file ownership is unavailable") {
+			t.Fatalf("staged file probe named another refusal: %v", probeErr)
+		}
+	})
+}
+
+func TestRetainedResultFileProbeRefusesPreexistingAndNamesRefusals(t *testing.T) {
+	t.Run("pre-existing file", func(t *testing.T) {
+		directory := filepath.Join(physicalTestTempDir(t), "pre-existing")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(directory, "bundle")
+		if err := os.WriteFile(path, []byte("keep"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
+		probeFD, probeErr := probeRetainedResultFile(directoryFD, "bundle", retainedResultBundleFileMode, owner, uint64(directoryStat.Dev))
+		if probeFD != -1 {
+			_ = unix.Close(probeFD)
+		}
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if probeFD != -1 || probeErr == nil {
+			t.Fatalf("pre-existing retained probe file was accepted: fd=%d err=%v", probeFD, probeErr)
+		}
+		t.Logf("pre-existing retained probe file refusal: %v", probeErr)
+		if !errors.Is(probeErr, unix.EEXIST) {
+			t.Fatalf("pre-existing retained probe file refusal = %v, want EEXIST", probeErr)
+		}
+		after, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(before, after) || before.Mode() != after.Mode() || string(content) != "keep" {
+			t.Fatalf("pre-existing retained probe file changed: before=%v after=%v content=%q", before.Mode(), after.Mode(), content)
+		}
+	})
+	t.Run("another device", func(t *testing.T) {
+		directory := filepath.Join(physicalTestTempDir(t), "device")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
+		probeFD, probeErr := probeRetainedResultFile(directoryFD, "bundle", retainedResultBundleFileMode, owner, uint64(directoryStat.Dev)+1)
+		if probeFD != -1 {
+			_ = unix.Close(probeFD)
+		}
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if probeFD != -1 || probeErr == nil {
+			t.Fatalf("retained probe file accepted another device: fd=%d err=%v", probeFD, probeErr)
+		}
+		t.Logf("retained probe file device refusal: %v", probeErr)
+		if !strings.Contains(probeErr.Error(), "retained result files report another device than the results root") {
+			t.Fatalf("retained probe file refused for another reason: %v", probeErr)
+		}
+	})
+	t.Run("ownership change refused", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may give a file any group")
+		}
+		directory := filepath.Join(physicalTestTempDir(t), "ownership")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: os.Getuid(), GID: testGroupIDOutsideProcessGroups(t)}
+		probeFD, probeErr := probeRetainedResultFile(directoryFD, "bundle", retainedResultBundleFileMode, owner, uint64(directoryStat.Dev))
+		if probeFD != -1 {
+			_ = unix.Close(probeFD)
+		}
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if probeFD != -1 || probeErr == nil {
+			t.Fatalf("retained probe file accepted a refused ownership change: fd=%d err=%v", probeFD, probeErr)
+		}
+		t.Logf("retained probe file ownership refusal: %v", probeErr)
+		if !errors.Is(probeErr, unix.EPERM) {
+			t.Fatalf("retained probe file ownership refusal = %v, want EPERM", probeErr)
+		}
+		if !strings.Contains(probeErr.Error(), "retained result file ownership is unavailable") {
+			t.Fatalf("retained probe file named another refusal: %v", probeErr)
+		}
+	})
+	t.Run("successful file is writable", func(t *testing.T) {
+		directory := filepath.Join(physicalTestTempDir(t), "success")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
+		probeFD, probeErr := probeRetainedResultFile(directoryFD, "bundle", retainedResultBundleFileMode, owner, uint64(directoryStat.Dev))
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			if probeFD >= 0 {
+				_ = unix.Close(probeFD)
+			}
+			t.Fatal(closeErr)
+		}
+		if probeErr != nil || probeFD < 0 {
+			if probeFD >= 0 {
+				_ = unix.Close(probeFD)
+			}
+			t.Fatalf("retained probe file creation = fd %d err %v, want open file", probeFD, probeErr)
+		}
+		if _, writeErr := unix.Write(probeFD, []byte("ok")); writeErr != nil {
+			_ = unix.Close(probeFD)
+			t.Fatalf("retained probe file is not writable: %v", writeErr)
+		}
+		if closeErr := unix.Close(probeFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+	})
+	t.Run("refusal closes descriptor", func(t *testing.T) {
+		directory := filepath.Join(physicalTestTempDir(t), "refusal")
+		if err := os.Mkdir(directory, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		directoryFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var directoryStat unix.Stat_t
+		if err := unix.Fstat(directoryFD, &directoryStat); err != nil {
+			_ = unix.Close(directoryFD)
+			t.Fatal(err)
+		}
+		owner := executionPlatformStateOwner{UID: int(directoryStat.Uid), GID: int(directoryStat.Gid)}
+		before := openProcessDescriptorCount(t)
+		for attempt := 0; attempt < 8; attempt++ {
+			probeFD, probeErr := probeRetainedResultFile(
+				directoryFD, fmt.Sprintf("bundle-%d", attempt),
+				retainedResultBundleFileMode, owner, uint64(directoryStat.Dev)+1)
+			if probeFD != -1 {
+				_ = unix.Close(probeFD)
+				_ = unix.Close(directoryFD)
+				t.Fatal("refused retained probe file returned a descriptor")
+			}
+			if probeErr == nil {
+				_ = unix.Close(directoryFD)
+				t.Fatal("retained probe file accepted another device")
+			}
+			if attempt == 0 {
+				t.Logf("retained probe file refusal: %v", probeErr)
+				if !strings.Contains(probeErr.Error(), "retained result files report another device than the results root") {
+					_ = unix.Close(directoryFD)
+					t.Fatalf("retained probe file refused for another reason: %v", probeErr)
+				}
+			}
+		}
+		after := openProcessDescriptorCount(t)
+		if closeErr := unix.Close(directoryFD); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if after > before+2 {
+			t.Fatalf("retained probe file refusals leaked descriptors: before=%d after=%d", before, after)
+		}
+	})
 }
