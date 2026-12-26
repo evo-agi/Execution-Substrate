@@ -5,8 +5,8 @@ set -euo pipefail
 # baseline and then tries to qualify the repo's narrow supported Linux profile.
 # It stays explicit on purpose:
 # - no retry loops
-# - no polling, except one bounded wait (up to 30 s) for Nomad's leader,
-#   which the ACL bootstrap needs
+# - no polling, except a bounded wait (up to 30 s) for Nomad's leader, which
+#   the ACL bootstrap needs, and once more after Nomad's first start
 # - no background waiting
 # - one SSH key handoff for cloning, only when REPO_URL is an SSH URL (the
 #   default clones the public repository over HTTPS and needs no key)
@@ -136,6 +136,10 @@ NOMAD_SERVICE_UID=0
 NOMAD_CONFIG_CHANGED=0
 NOMAD_TLS_ISSUED=0
 NOMAD_GOSSIP_ISSUED=0
+# 1 until this script has bootstrapped the ACLs of a new Nomad: see
+# NOMAD_FIRST_START_ONLY.
+NOMAD_FIRST_START=0
+NOMAD_SAVED_TOKEN=""
 NOMAD_QUALIFY_TOKEN=""
 GO_REQUIRED_VERSION="go1.26.12"
 GO_DOWNLOAD_BASE_URL="https://go.dev/dl"
@@ -524,7 +528,7 @@ nomad_tls_as_root() {
 # set -C creates the name exclusively, so a link the data folder's former
 # owner left there is not followed.
 nomad_needs_restart() {
-  sudo sh -c 'umask 077 && rm -f -- "$1" && set -C && : >"$1"' sh "${NOMAD_RESTART_PENDING}"
+  sudo sh -c 'umask 077 && rm -f -- "$1" && set -C && : >"$1"' sh "${NOMAD_RESTART_PENDING}" || return 1
   NOMAD_CONFIG_CHANGED=1
 }
 
@@ -820,6 +824,14 @@ nomad_config_write() {
   fi
 }
 
+# A new Nomad answers only this script until the script has bootstrapped its
+# ACLs: nomad.hcl then asks each HTTPS client for a certificate of Nomad's CA.
+# The only one is Nomad's own, whose key root alone can read. A run that stops
+# before the bootstrap, or is cut off, leaves Nomad that way, and the next run
+# goes on from there (finish_nomad_first_start).
+NOMAD_OPEN_TO_CLIENTS="  verify_https_client    = false"
+NOMAD_FIRST_START_ONLY="  verify_https_client    = true"
+
 install_nomad_service_config() {
   local backup_suffix
 
@@ -841,6 +853,12 @@ install_nomad_service_config() {
   nomad_folder_take_back 0755 "${NOMAD_TLS_DIR}"
   install_nomad_tls_material
   install_nomad_gossip_keyring
+
+  # A Nomad without state is new. This looks before it reads nomad.hcl, because
+  # a second run at the same time may write that and start Nomad.
+  if ! sudo test -e "${NOMAD_DATA_DIR}/server/raft"; then
+    NOMAD_FIRST_START=1
+  fi
 
   # nomad.hcl is read, and backed up, only when it is a regular file and not a
   # link; a link there is replaced by the new file without being followed.
@@ -948,6 +966,15 @@ tls {
 }
 EOF
 )"
+  # A Nomad that ran without ACLs counts as new, and so does one whose first
+  # start an earlier run did not finish.
+  if [[ $'\n'"${previous_config}"$'\n' != *$'\nacl {\n  enabled = true\n}\n'* ||
+    $'\n'"${previous_config}"$'\n' == *$'\n'"${NOMAD_FIRST_START_ONLY}"$'\n'* ]]; then
+    NOMAD_FIRST_START=1
+  fi
+  if [[ "${NOMAD_FIRST_START}" == "1" ]]; then
+    config="${config/"${NOMAD_OPEN_TO_CLIENTS}"/"${NOMAD_FIRST_START_ONLY}"}"
+  fi
   if [[ "${config}" != "${previous_config}" ]]; then
     nomad_needs_restart
   fi
@@ -957,9 +984,14 @@ EOF
 # BEGIN nomad_acl_bootstrap (the tests run these functions on their own)
 # nomad_curl <curl args...>: HTTPS to Nomad only, TLS 1.3, trusting only
 # Nomad's CA, with no proxy; waits at most 5 seconds to connect and 10
-# seconds for the whole request.
+# seconds for the whole request. During Nomad's first start root shows Nomad's
+# own certificate; sudo passes on standard input, but no other open file.
 nomad_curl() {
-  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+  local -a curl=(curl)
+  if [[ "${NOMAD_FIRST_START}" == "1" ]]; then
+    curl=(sudo curl --cert "${NOMAD_TLS_DIR}/server.pem" --key "${NOMAD_TLS_DIR}/server-key.pem")
+  fi
+  "${curl[@]}" --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
     --connect-timeout 5 --max-time 10 "$@"
 }
 
@@ -1001,29 +1033,102 @@ require_nomad_listener() {
   fi
 }
 
-# nomad_token_curl <token> <curl args...>: the token reaches curl through a
-# configuration on a file descriptor, never through a command line, and only
+# nomad_token_curl <token> <curl args...>: the token reaches curl as a
+# configuration on its standard input, never through a command line, and only
 # a listener that Nomad's user owns.
 nomad_token_curl() {
   local token=$1
   shift
   require_nomad_listener || return 1
-  nomad_curl --config <(printf 'header = "X-Nomad-Token: %s"\n' "${token}") "$@"
+  nomad_curl --config - "$@" <<<"header = \"X-Nomad-Token: ${token}\""
 }
 
-# Bootstrap Nomad's ACLs once. The management secret is written root-only
-# before Nomad sees it, so a lost response never loses it, and a rerun reuses
-# it. A leader request must succeed and name a leader to end the wait. If the
-# saved token check gets no answer, it stops, keeps the secret file and can be
-# run again. Nomad elects a leader a few seconds after start, so this is the
-# script's one bounded wait.
-bootstrap_nomad_acl() {
+# nomad_token_has_form <text>: <text> is one Nomad token.
+nomad_token_has_form() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+}
+
+# nomad_management_token_write <path>: write standard input, a new token, to
+# <path>, root-only (0600), unless something is there: that may hold the only
+# copy of a token that Nomad knows. The name appears only when the contents
+# are on the disk, so a failed or killed write leaves no part of a token
+# there. The temporary name of a run that was cut off is removed first, also
+# when it is a second name of <path>, which scripts/nomad_acl_setup.sh
+# refuses. Runs do this one at a time, by a lock on Nomad's data directory,
+# which only root can open.
+nomad_management_token_write() {
+  local status=0
+  sudo flock -w 60 -E 75 -- "${NOMAD_DATA_DIR}" sh -c 'umask 077 && set -C && rm -f -- "$1" || exit 1
+    test ! -e "$2" || exit 0
+    cat >"$1" && sync -- "$1" && ln -T -- "$1" "$2" && rm -- "$1" && exit 0
+    rm -f -- "$1"
+    exit 1' sh "$1.execution-substrate-new" "$1" || status=$?
+  if [[ "${status}" == "75" ]]; then
+    echo "nomad acl: another process has locked ${NOMAD_DATA_DIR} for 60 seconds" >&2
+  fi
+  return "${status}"
+}
+
+# save_nomad_management_token: see to it that Nomad's management token file
+# holds one secret, root-only and on the disk, and take the secret from there
+# (NOMAD_SAVED_TOKEN). This runs before Nomad starts: a run that cannot save
+# the secret does not start Nomad, and Nomad's ACLs are bootstrapped only with
+# a secret that is saved. A secret that an earlier run saved is used again,
+# and nothing here or in bootstrap_nomad_acl ever removes or replaces one. The
+# caller turns errexit off in here (save_nomad_management_token || return 1),
+# so each step says itself that a failure ends it.
+save_nomad_management_token() {
+  local file="${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"
+  local stop="so this run did not start Nomad; fix the error above, then rerun"
   local secret=""
-  local created=0
-  local status
-  local response_path
+
+  if ! sudo test -d "${NOMAD_ACL_DIR}" && ! sudo install -d -o root -g root -m 0755 "${NOMAD_ACL_DIR}"; then
+    echo "nomad acl: could not make ${NOMAD_ACL_DIR} for Nomad's management token, ${stop}" >&2
+    return 1
+  fi
+  if ! secret="$(python3 -I -c 'import uuid; print(uuid.uuid4())')" || ! nomad_token_has_form "${secret}"; then
+    echo "nomad acl: could not make a management token, ${stop}" >&2
+    return 1
+  fi
+  # Not through a pipe from another process: if that one died, the write would
+  # take what came through for the whole secret.
+  if ! nomad_management_token_write "${file}" <<<"${secret}"; then
+    echo "nomad acl: could not save Nomad's management token in ${file}, ${stop}" >&2
+    return 1
+  fi
+  # Nomad gets what the file holds: the secret of an earlier run, or of a second
+  # run at the same time, stays there.
+  if ! secret="$(sudo cat "${file}")"; then
+    echo "nomad acl: could not read ${file}, ${stop}" >&2
+    return 1
+  fi
+  if ! nomad_token_has_form "${secret}"; then
+    echo "nomad acl: ${file} does not hold one Nomad token, so this run did not start Nomad; put Nomad's management token there (root, 0600), or remove the file if Nomad's ACLs were never bootstrapped, then rerun" >&2
+    return 1
+  fi
+  # The name must be on the disk too, also when an earlier run that was cut
+  # off left the file, so this syncs the whole file system it is on.
+  if ! sudo sync -f -- "${file}"; then
+    echo "nomad acl: could not sync ${file} to the disk, ${stop}" >&2
+    return 1
+  fi
+  NOMAD_SAVED_TOKEN="${secret}"
+}
+
+# nomad_takes_saved_token: Nomad knows the saved secret as a management token.
+# It leaves Nomad's answer in its caller's status ("000" without one) and
+# answer. Answers stay in memory: no file is needed once Nomad runs.
+nomad_takes_saved_token() {
+  answer="$(nomad_token_curl "${NOMAD_SAVED_TOKEN}" --silent --write-out '\n%{http_code}' "${NOMAD_HTTP_ADDR}/v1/acl/token/self")" || answer=$'\n000'
+  status="${answer##*$'\n'}"
+  [[ "${status}" == "200" && "${answer}" == *'"Type":"management"'* ]]
+}
+
+# wait_for_nomad_leader: Nomad needs a leader to answer; it elects one a few
+# seconds after each start. Only this function waits, and its wait is bounded.
+wait_for_nomad_leader() {
   local leader=""
-  local got_leader=0
   local deadline=$((SECONDS + NOMAD_LEADER_WAIT_SECONDS))
 
   # Nomad answers "" while it elects a leader; only a successful request that
@@ -1031,74 +1136,85 @@ bootstrap_nomad_acl() {
   while ((SECONDS < deadline)); do
     if leader="$(nomad_curl --fail --silent "${NOMAD_HTTP_ADDR}/v1/status/leader" 2>/dev/null)" &&
       (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
-      got_leader=1
-      break
+      return 0
     fi
     sleep 1
   done
-  if (( got_leader == 0 )); then
-    echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so ACLs cannot be bootstrapped" >&2
-    return 1
-  fi
+  echo "nomad: no leader within ${NOMAD_LEADER_WAIT_SECONDS}s, so this run stops here" >&2
+  return 1
+}
+
+# Bootstrap Nomad's ACLs once, with the secret that
+# save_nomad_management_token saved, so a lost response never loses it, and a
+# rerun reuses it. If the check of the saved token gets no answer, this stops
+# and sends no bootstrap request.
+bootstrap_nomad_acl() {
+  local status
+  local answer
+
+  wait_for_nomad_leader || return 1
   require_nomad_listener || return 1
 
-  if ! sudo test -d "${NOMAD_ACL_DIR}"; then
-    sudo install -d -o root -g root -m 0755 "${NOMAD_ACL_DIR}"
-  fi
-  if sudo test -e "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"; then
-    secret="$(sudo cat "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}")"
-  else
-    secret="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"
-    printf '%s\n' "${secret}" | sudo sh -c 'umask 077 && cat > "$1"' sh "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"
-    created=1
-  fi
-  if (LC_ALL=C; [[ ! "${secret}" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]); then
-    echo "nomad acl: ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} does not hold one Nomad token" >&2
-    return 1
-  fi
-
-  response_path="$(mktemp)"
-  status="$(nomad_token_curl "${secret}" --silent --output "${response_path}" --write-out '%{http_code}' "${NOMAD_HTTP_ADDR}/v1/acl/token/self")" || status="000"
-  if [[ "${status}" == "000" ]]; then
-    cleanup_tempfiles "${response_path}"
-    echo "nomad acl: the management token check got no answer; ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} is kept, and the script can be run again" >&2
-    return 1
-  fi
-  if [[ "${status}" == "200" ]] && grep -q '"Type":"management"' "${response_path}"; then
-    cleanup_tempfiles "${response_path}"
-    NOMAD_QUALIFY_TOKEN="${secret}"
+  if nomad_takes_saved_token; then
+    NOMAD_QUALIFY_TOKEN="${NOMAD_SAVED_TOKEN}"
     echo "nomad acl: enforced; management token in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only)"
     return 0
   fi
-  if [[ "${status}" == "200" ]] && grep -q '"AccessorID":"acls-disabled"' "${response_path}"; then
-    cleanup_tempfiles "${response_path}"
+  if [[ "${status}" == "000" ]]; then
+    echo "nomad acl: the management token check got no answer; ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} is kept, and the script can be run again" >&2
+    return 1
+  fi
+  if [[ "${status}" == "200" && "${answer}" == *'"AccessorID":"acls-disabled"'* ]]; then
     echo "nomad acl: Nomad still runs without ACLs; restart nomad.service so it reads the acl block" >&2
     return 1
   fi
 
-  if ! require_nomad_listener; then
-    cleanup_tempfiles "${response_path}"
-    return 1
-  fi
-  status="$(nomad_curl --silent --output "${response_path}" --write-out '%{http_code}' -X POST --data-binary @- \
-    "${NOMAD_HTTP_ADDR}/v1/acl/bootstrap" <<<"{\"BootstrapSecret\":\"${secret}\"}")" || status="000"
+  require_nomad_listener || return 1
+  answer="$(nomad_curl --silent --write-out '\n%{http_code}' -X POST --data-binary @- \
+    "${NOMAD_HTTP_ADDR}/v1/acl/bootstrap" <<<"{\"BootstrapSecret\":\"${NOMAD_SAVED_TOKEN}\"}")" || answer=$'\n000'
+  status="${answer##*$'\n'}"
   if [[ "${status}" == "200" ]]; then
-    cleanup_tempfiles "${response_path}"
-    NOMAD_QUALIFY_TOKEN="${secret}"
+    NOMAD_QUALIFY_TOKEN="${NOMAD_SAVED_TOKEN}"
     echo "nomad acl: bootstrapped; management token in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only)"
     return 0
   fi
-  if [[ "${status}" == "400" ]] && grep -qi 'bootstrap already done' "${response_path}"; then
-    cleanup_tempfiles "${response_path}"
-    if (( created == 1 )); then
-      sudo rm -f "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}"
+  if [[ "${status}" == "400" && "${answer,,}" == *'bootstrap already done'* ]]; then
+    # A second run at the same time can have bootstrapped with the same saved
+    # secret since the question above.
+    if nomad_takes_saved_token; then
+      NOMAD_QUALIFY_TOKEN="${NOMAD_SAVED_TOKEN}"
+      echo "nomad acl: enforced; management token in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only)"
+      return 0
+    fi
+    # Only an answer about the saved token shows that Nomad does not know it. A
+    # second run at the same time can have restarted Nomad just now.
+    if [[ "${status}" != "200" && "${status}" != "403" ]]; then
+      echo "nomad acl: ACLs were bootstrapped before, but Nomad did not say whether it knows the token in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (HTTP ${status}); rerun this script" >&2
+      return 1
     fi
     echo "nomad acl: ACLs were bootstrapped before and ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} does not hold that management token; put it there (root, 0600) or follow Nomad's ACL bootstrap reset procedure, then rerun" >&2
     return 1
   fi
-  echo "nomad acl: bootstrap returned HTTP ${status}: $(head -c 200 "${response_path}")" >&2
-  cleanup_tempfiles "${response_path}"
+  echo "nomad acl: bootstrap returned HTTP ${status}: $(printf '%.200s' "${answer%$'\n'*}")" >&2
   return 1
+}
+
+# finish_nomad_first_start: Nomad's ACLs are bootstrapped, so it restarts with
+# the nomad.hcl that every later run writes, and answers any local client that
+# has a token. The restart is recorded first: a run cut off here leaves either
+# the old nomad.hcl or the record, and the next run restarts Nomad.
+finish_nomad_first_start() {
+  local config
+  [[ "${NOMAD_FIRST_START}" == "1" ]] || return 0
+  echo "==> Restarting Nomad after its first start"
+  if ! config="$(sudo cat -- "${NOMAD_CONFIG_PATH}")" || ! nomad_needs_restart; then
+    echo "nomad: could not finish Nomad's first start, so it still answers only root; fix the error above, then rerun" >&2
+    return 1
+  fi
+  nomad_config_write "${NOMAD_CONFIG_PATH}" <<<"${config/"${NOMAD_FIRST_START_ONLY}"/"${NOMAD_OPEN_TO_CLIENTS}"}" || return 1
+  restart_nomad || return 1
+  NOMAD_FIRST_START=0
+  wait_for_nomad_leader
 }
 # END nomad_acl_bootstrap
 
@@ -1244,6 +1360,8 @@ qualify_supported_substrate() {
   local agent_path
   local nodes_path
 
+  save_nomad_management_token || return 1
+
   echo "==> Enabling and starting Nomad"
   if ! sudo systemctl enable --now nomad; then
     echo "nomad: failed to enable/start the root-managed nomad.service" >&2
@@ -1258,18 +1376,21 @@ qualify_supported_substrate() {
     return 1
   fi
 
-  if ! sudo systemctl is-active --quiet docker; then
-    echo "docker: systemd unit is not active" >&2
-    return 1
-  fi
-  docker_ready_for_operator || return 1
-
   if ! sudo systemctl is-active --quiet nomad; then
     echo "nomad: systemd unit is not active after enable/start" >&2
     sudo systemctl status nomad --no-pager --full || true
     return 1
   fi
+  # Before Docker's checks: the run that adds the operator to the docker group
+  # ends there.
   bootstrap_nomad_acl || return 1
+  finish_nomad_first_start || return 1
+
+  if ! sudo systemctl is-active --quiet docker; then
+    echo "docker: systemd unit is not active" >&2
+    return 1
+  fi
+  docker_ready_for_operator || return 1
 
   leader_path="$(mktemp)"
   agent_path="$(mktemp)"
@@ -1760,7 +1881,11 @@ echo "- This script assumes an apt-based Linux VM."
 echo "- The supported Linux profile is Docker healthy plus a root-managed non-dev nomad.service with positive natural cpu.totalcompute and no override."
 echo "- Nomad takes the node's host network from loopback (network_interface = \"lo\"), so the setup works on Wi-Fi or a cable and assumes neither."
 echo "- This script writes /etc/nomad.d/nomad.hcl for the single-node loopback Nomad service used by the current one-host workload-zone profile."
-echo "- That Nomad config enables ACLs; the bootstrap management token is in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only). Keep it out of ES and operator scripts."
+if [[ "${SUPPORTED_SUBSTRATE_READY}" == "1" ]]; then
+  echo "- That Nomad config enables ACLs; the bootstrap management token is in ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only). Keep it out of ES and operator scripts."
+else
+  echo "- That Nomad config enables ACLs, but this run did not qualify Nomad, so it makes no claim that ${NOMAD_ACL_MANAGEMENT_TOKEN_FILE} (root only) holds Nomad's management token."
+fi
 echo "- That Nomad config disables Docker image cleanup so local runtime-profile images survive completed allocations for repeated supported-local client runs."
 echo "- That Nomad config enables only the Docker driver, refuses privileged containers and allows only the capabilities ES's runtime helper uses; it and Nomad's data directory are root-owned."
 echo "- That Nomad config serves its API and RPC over TLS 1.3 only, with a certificate this script issued in ${NOMAD_TLS_DIR} (key root-only; the CA's key was destroyed after signing). A rerun keeps it until fewer than ${NOMAD_TLS_RENEW_DAYS} days remain, then issues a new one: update nomad.server_spki_sha256 and restart ES after that."
@@ -1774,6 +1899,9 @@ echo "- If nomad.service could not start or remain healthy, fix that with root-m
 echo "- Some proof VMs may still need manual root investigation or bounded fallback when Nomad fingerprinting leaves cpu.totalcompute at 0."
 echo "- A host that still reports cpu.totalcompute=0 under the root-managed non-dev service and exposes no usable CPU-frequency data via cpufreq sysfs, /proc/cpuinfo, or SMBIOS Current Speed is currently unsupported for the supported Linux profile."
 echo "- The workload-visible Vault address must be reachable from bridge-networked containers."
+if [[ "${NOMAD_FIRST_START}" == "1" ]]; then
+  echo "- This run did not finish Nomad's first start, so Nomad may answer only root: fix the error above, then rerun."
+fi
 if [[ "${NOMAD_TLS_ISSUED}" == "1" ]]; then
   echo "- This run issued a new Nomad certificate: its key pin is ${NOMAD_SERVER_SPKI_SHA256}. Put it in nomad.server_spki_sha256 and restart ES."
 fi

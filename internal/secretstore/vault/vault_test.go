@@ -696,10 +696,15 @@ func fullListener(t *testing.T) string {
 		t.Fatal(err)
 	}
 	address := fmt.Sprintf("127.0.0.1:%d", name.(*syscall.SockaddrInet4).Port)
+	refused := 0
 	for range 100 {
 		connection, err := net.DialTimeout("tcp", address, 300*time.Millisecond)
 		if err != nil {
-			return address
+			// The first time it can be the machine that is slow.
+			if refused++; refused == 2 {
+				return address
+			}
+			continue
 		}
 		t.Cleanup(func() { _ = connection.Close() })
 	}

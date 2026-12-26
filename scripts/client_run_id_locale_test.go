@@ -20,6 +20,7 @@ import (
 // or through LANG. The same class as check 03 of PR #119 for --artifact-digest
 // (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale).
 func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
+	t.Parallel()
 	const locale = "en_US.UTF-8"
 	// The rows mean something only if bash really runs in a multibyte locale
 	// here. On Linux, whose C library is glibc, its ranges there must also
@@ -44,7 +45,9 @@ func TestClientHelpersRefuseANonASCIIRunIDCharacterInAUTF8Locale(t *testing.T) {
 	for _, variable := range []string{"LC_ALL", "LANG"} {
 		for _, ch := range clientRunIDNonASCIICharacters {
 			for _, runID := range []string{"run-" + ch + "123456789abcdef", "run-0123456789abcde" + ch} {
+				variable, runID := variable, runID
 				t.Run(variable+"_"+runID, func(t *testing.T) {
+					t.Parallel()
 					for _, helper := range []struct {
 						script string
 						args   []string
@@ -88,6 +91,7 @@ var clientRunIDNonASCIICharacters = []string{"á", "ä", "٣", "０", "²"}
 // executionlocator.go runIDPattern), in the C locale, so the client refuses
 // exactly what ES refuses in both the answer and RUN_ID of the user.
 func TestClientRunIDCheckUsesESAdmissionsPattern(t *testing.T) {
+	t.Parallel()
 	read := func(rel string) string {
 		body, err := os.ReadFile(repoPath(rel))
 		if err != nil {
