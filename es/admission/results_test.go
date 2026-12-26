@@ -29,9 +29,12 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 	const privateMarker = "private-result-path-uid-9123-env-secret"
 	missingResultsRoot := filepath.Join(physicalTestTempDir(t), privateMarker, "missing")
 	newService := func() *Service {
+		stagingRoot := physicalTestTempDir(t)
+		custody, _ := claimTestStagingCustody(t, stagingRoot, runID)
+		stageSupervisor(t, custody)
 		return &Service{
 			cfg: esconfig.Config{Execution: esconfig.ExecutionConfig{
-				StagingRootDir:     physicalTestTempDir(t),
+				StagingRootDir:     stagingRoot,
 				ResultsRootDir:     missingResultsRoot,
 				RetainedResultAuth: esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/synthetic/retained-result-key"},
 			}},
@@ -68,7 +71,7 @@ func TestGovernedResultRetentionLogsContainOnlyValidatedRunID(t *testing.T) {
 	if _, publicErr := newService().Result(testCallerContext(), runID); publicErr == nil || publicErr.Code != codeResultUnavailable {
 		t.Fatalf("result did not preserve unavailable mapping: %+v", publicErr)
 	}
-	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter, &nomadAllocationDetail{ClientStatus: "complete"})
+	newService().maybeRetainTerminalResult(newExecutionLocatorFromRunID(runID), testRunSubmitter)
 
 	wantLine := "es result retention failed run_id=" + runID
 	lines := strings.Split(strings.TrimSpace(captured.String()), "\n")
@@ -556,7 +559,7 @@ func TestResultPublicationConflictRetainsStageRoot(t *testing.T) {
 	}
 	writeRetainedResultBundleBytes(t, service, locator, []byte("invalid final"))
 
-	service.maybeRetainTerminalResult(locator, testRunSubmitter, terminalSuccessAllocation())
+	service.maybeRetainTerminalResult(locator, testRunSubmitter)
 
 	if _, err := os.Stat(layout.stageRootDir); err != nil {
 		t.Fatal("invalid existing final changed retained staging")
@@ -1091,10 +1094,11 @@ func retainedResultReviewInventory(t *testing.T, path string) map[string]retaine
 
 func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("first"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
+	writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
 	if err := custody.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1103,9 +1107,7 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 		case "/v1/job/exec-run-0123456789abcdef":
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 		case "/v1/client/fs/logs/alloc-1":
 			_, _ = w.Write([]byte("synthetic logs\n"))
 		default:
@@ -1136,7 +1138,8 @@ func TestRetainedResultReviewRepeatedTerminalObservationsReuseAuthenticatedPair(
 			}
 		}
 		for observation := 0; observation < 2; observation++ {
-			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || !status.Terminal {
+			// Without the run's folder ES does not know that the run ended well.
+			if status, err := service.Status(testCallerContext(), locator.RunID); err != nil || status.Terminal != (phase == 0) {
 				t.Fatalf("repeat status: status=%+v err=%+v", status, err)
 			}
 			if logs, err := service.Logs(testCallerContext(), locator.RunID); err != nil || string(logs.Payload) != "synthetic logs\n" {
@@ -1863,14 +1866,14 @@ func TestResultRuntimeUnavailableErrorResponseExcludesCredentialSecurityFields(t
 
 func TestResultReturnsNotFoundForTerminalExecutionWithoutOutput(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
+	_, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/job/exec-run-0123456789abcdef":
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":0}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -1889,9 +1892,7 @@ func TestResultReturnsConflictBeforeTerminalExecution(t *testing.T) {
 		case "/v1/job/exec-run-0123456789abcdef":
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/exec-run-0123456789abcdef/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":1,"TaskStates":{"task":{"State":"running"}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
@@ -1903,22 +1904,19 @@ func TestResultReturnsConflictBeforeTerminalExecution(t *testing.T) {
 	}
 }
 
+// The run's folder shows neither a start nor an end, so Result goes by what
+// Nomad says about the job and the allocations.
 func TestResultAnswersMatchJobAndAllocationState(t *testing.T) {
 	const jobPath = "/v1/job/exec-run-0123456789abcdef"
-	allocationList := func(w http.ResponseWriter) {
-		_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
+	answer := func(allocations string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { _, _ = w.Write([]byte(allocations)) }
 	}
-	finishedAllocation := func(w http.ResponseWriter) {
-		_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead"}}}`))
-	}
-	runningAllocation := func(w http.ResponseWriter) {
-		_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
-	}
+	finishedAllocation := answer(`[{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead"}}}]`)
+	runningAllocation := answer(`[{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}]`)
 	for _, test := range []struct {
 		name        string
 		jobStatus   string
 		allocations func(http.ResponseWriter)
-		allocation  func(http.ResponseWriter)
 		wantBundle  bool
 		wantStatus  int
 		wantCode    string
@@ -1927,48 +1925,54 @@ func TestResultAnswersMatchJobAndAllocationState(t *testing.T) {
 		{
 			name:        "dead job without allocation",
 			jobStatus:   "dead",
-			allocations: func(w http.ResponseWriter) { _, _ = w.Write([]byte(`[]`)) },
+			allocations: answer(`[]`),
+			wantBundle:  true,
+		},
+		{
+			name:        "dead job with finished allocation",
+			jobStatus:   "dead",
+			allocations: finishedAllocation,
 			wantBundle:  true,
 		},
 		{
 			name:        "dead job with running allocation",
 			jobStatus:   "dead",
-			allocations: allocationList,
-			allocation:  runningAllocation,
-			wantBundle:  true,
+			allocations: runningAllocation,
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeResultUnavailable,
+			wantMessage: "execution is not terminal",
 		},
 		{
 			name:        "running job with finished allocation",
 			jobStatus:   "running",
-			allocations: allocationList,
-			allocation:  finishedAllocation,
-			wantBundle:  true,
+			allocations: finishedAllocation,
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeResultUnavailable,
+			wantMessage: "execution is not terminal",
 		},
 		{
 			name:        "running job with running allocation",
 			jobStatus:   "running",
-			allocations: allocationList,
-			allocation:  runningAllocation,
+			allocations: runningAllocation,
+			wantStatus:  http.StatusConflict,
+			wantCode:    codeResultUnavailable,
+			wantMessage: "execution is not terminal",
+		},
+		{
+			name:        "running job without allocation",
+			jobStatus:   "running",
+			allocations: answer(`[]`),
 			wantStatus:  http.StatusConflict,
 			wantCode:    codeResultUnavailable,
 			wantMessage: "execution is not terminal",
 		},
 		{
 			name:        "allocation list fails",
-			jobStatus:   "running",
+			jobStatus:   "dead",
 			allocations: func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) },
 			wantStatus:  http.StatusServiceUnavailable,
 			wantCode:    codeExecutionRuntimeUnavailable,
 			wantMessage: "execution runtime returned status 502",
-		},
-		{
-			name:        "allocation is gone",
-			jobStatus:   "running",
-			allocations: allocationList,
-			allocation:  func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
-			wantStatus:  http.StatusConflict,
-			wantCode:    codeResultUnavailable,
-			wantMessage: "execution is not terminal",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1981,11 +1985,6 @@ func TestResultAnswersMatchJobAndAllocationState(t *testing.T) {
 					_, _ = w.Write([]byte(job))
 				case jobPath + "/allocations":
 					test.allocations(w)
-				case "/v1/allocation/alloc-1":
-					if test.allocation == nil {
-						t.Fatalf("unexpected allocation detail request")
-					}
-					test.allocation(w)
 				default:
 					t.Fatalf("unexpected Nomad path %q", r.URL.Path)
 				}
@@ -2209,16 +2208,19 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 		wantCalls  int
 	}{
 		{"terminal_status_without_allocation", false, "status", 2},
-		{"terminal_allocation_status", true, "status", 3},
-		{"terminal_allocation_logs", true, "logs", 4},
+		{"terminal_allocation_status", true, "status", 2},
+		{"terminal_allocation_logs", true, "logs", 3},
 		{"terminal_result_attempt", false, "result", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			missingResultsRoot := filepath.Join(physicalTestTempDir(t), privateCause, "missing")
 			calls := []string{}
+			stagingRoot := physicalTestTempDir(t)
+			custody, _ := claimTestStagingCustody(t, stagingRoot, runID)
+			stageSupervisor(t, custody)
 			service := &Service{
 				cfg: esconfig.Config{Execution: esconfig.ExecutionConfig{
-					StagingRootDir:     physicalTestTempDir(t),
+					StagingRootDir:     stagingRoot,
 					ResultsRootDir:     missingResultsRoot,
 					RetainedResultAuth: esconfig.RetainedResultAuthConfig{StoreID: "test_store", KeyID: "test_key", KeyFile: "/synthetic/retained-result-key"},
 				}},
@@ -2230,12 +2232,10 @@ func TestIntegratedAuthenticatedRetentionPrivacyAndNoRepair(t *testing.T) {
 						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":1,` + testSubmitterJobMeta + `}`))
 					case "/v1/job/exec-" + runID + "/allocations":
 						if tc.allocation {
-							_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":2}]`))
+							_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{"task":{"State":"dead"}}}]`))
 						} else {
 							_, _ = w.Write([]byte(`[]`))
 						}
-					case "/v1/allocation/alloc-1":
-						_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{"task":{"State":"dead"}}}`))
 					case "/v1/client/fs/logs/alloc-1":
 						_, _ = w.Write([]byte("synthetic-log-body"))
 					default:
@@ -2283,16 +2283,17 @@ func TestResultReportsNomadFailureAndUsesTerminalAllocationObservation(t *testin
 		name        string
 		job         string
 		allocations string
-		allocation  string
 		wantStatus  int
 		wantCode    string
 	}{
-		{"job lookup failure", "", "", "", http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable},
-		{"terminal allocation", `{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`, `[{"ID":"alloc-1","ModifyIndex":1}]`, `{"ID":"alloc-1","ClientStatus":"complete","TaskStates":{"task":{"State":"dead"}}}`, http.StatusNotFound, codeResultNotFound},
-		{"padded terminal status", `{"ID":"exec-run-0123456789abcdef","Status":" dead ",` + testSubmitterJobMeta + `}`, `[]`, "", http.StatusNotFound, codeResultNotFound},
+		{"job lookup failure", "", "", http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable},
+		{"terminal allocation", `{"ID":"exec-run-0123456789abcdef","Status":"dead",` + testSubmitterJobMeta + `}`, `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":1,"TaskStates":{"task":{"State":"dead"}}}]`, http.StatusNotFound, codeResultNotFound},
+		{"padded terminal status", `{"ID":"exec-run-0123456789abcdef","Status":" dead ",` + testSubmitterJobMeta + `}`, `[]`, http.StatusNotFound, codeResultNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
+			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			stageSupervisor(t, custody)
 			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case test.job == "":
@@ -2301,8 +2302,6 @@ func TestResultReportsNomadFailureAndUsesTerminalAllocationObservation(t *testin
 					_, _ = w.Write([]byte(test.job))
 				case r.URL.Path == jobPath+"/allocations":
 					_, _ = w.Write([]byte(test.allocations))
-				case test.allocation != "" && r.URL.Path == "/v1/allocation/alloc-1":
-					_, _ = w.Write([]byte(test.allocation))
 				default:
 					t.Errorf("unexpected Nomad path %q", r.URL.Path)
 				}
@@ -2478,15 +2477,10 @@ func TestRetainedResultDirectoryFileRulesRejectEachUnsafeFile(t *testing.T) {
 	}
 }
 
-func TestAllocationTerminalTreatsNilAllocationAsNonTerminal(t *testing.T) {
-	if allocationTerminal(nil) {
-		t.Fatal("nil allocation was reported terminal")
-	}
-}
-
 func newRetainedResultStage(t *testing.T, service *Service, locator executionLocator) executionPackageLayout {
 	t.Helper()
 	custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	stageSupervisor(t, custody)
 	if err := custody.writeFile("run/result/summary.txt", []byte("ok\n"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}

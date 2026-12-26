@@ -147,7 +147,7 @@ elif path == "/v1/executions:submit":
     else:
         status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
 elif path.endswith("/status"):
-    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
+    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": int(os.environ.get("STUB_EXIT_CODE", "0"))}
     if os.environ.get("STUB_RUNNING_LOGS"):
         status, answer = 200, {"status": "running", "terminal": False}
     if os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
