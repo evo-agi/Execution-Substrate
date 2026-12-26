@@ -253,10 +253,12 @@ Modes:
               empty installed file counts as not installed), whether the
               sshd drop-in matches the settings and sshd -T agrees, the unit
               state, a pending rollback, whether every bridge is still a
-              container interface and no container interface has IPv6, the
-              source Vault sees for the box and the counters. Exit 0 only
-              when both tables are loaded, the installed rules are not empty
-              and unchanged, and both host checks pass.
+              container interface and no container interface has IPv6, whether
+              only root can change what systemd reads for the firewall and
+              enabling it does nothing else, the source Vault sees for the
+              box and the counters. Exit 0 only when both tables are loaded,
+              the installed rules are not empty and unchanged, and these
+              three host checks pass.
   --probe     Start two short-lived containers from PROBE_IMAGE and check
               from inside one of them that Vault, DNS and the internet work
               and that the box's LAN services (at PROBE_LAN_ADDRESS, by
@@ -385,6 +387,25 @@ remote_alpha_host_firewall_live_listing() {
 # or missing timer is not pending.
 remote_alpha_host_firewall_rollback_pending() {
   [[ "$(systemctl show -p SubState --value "${remote_alpha_host_firewall_rollback_unit}.timer" 2>/dev/null)" == "waiting" ]]
+}
+
+# Prints what is wrong with the files that systemd reads for the firewall's
+# unit and the rollback timer, and fails then: another account than root could
+# change what systemd runs as root, or enabling the firewall's unit would do
+# more than start it with a target. $1 is the unit file that the caller
+# replaces, if it does.
+remote_alpha_host_firewall_unit_files() {
+  local own_file=${1:-} enable="enable" unit searched shown
+  for unit in "${remote_alpha_host_firewall_unit}" "${remote_alpha_host_firewall_rollback_unit}.service" "${remote_alpha_host_firewall_rollback_unit}.timer"; do
+    if ! shown=$(systemctl show "${unit}" -p Names -p FragmentPath -p DropInPaths) \
+      || ! searched=$(systemctl show -p UnitPath --value); then
+      printf '  cannot ask systemd for the files of %s\n' "${unit}"
+      return 1
+    fi
+    remote_alpha_host_firewall_py unit-file "${unit}" "${shown}" "${searched}" "${own_file}" "${enable}" || return 1
+    # Only the firewall's unit, the first one, is ever enabled.
+    enable=""
+  done
 }
 
 # --apply writes this marker before it arms the timer; --confirm, rollback.sh
@@ -594,6 +615,15 @@ remote_alpha_host_firewall_checks() {
     failed=1
   fi
   rm -f "${candidate}.ipv6"
+
+  if remote_alpha_host_firewall_unit_files "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" >"${candidate}.unit-files"; then
+    printf 'the files that systemd reads for the firewall: pass\n'
+  else
+    printf 'the files that systemd reads for the firewall: FAIL\n'
+    cat "${candidate}.unit-files"
+    failed=1
+  fi
+  rm -f "${candidate}.unit-files"
 
   printf 'inbound SSH connections:\n'
   if remote_alpha_host_firewall_ssh_connections | remote_alpha_host_firewall_py ssh-peers; then
@@ -852,6 +882,11 @@ remote_alpha_host_firewall_confirm() {
     remote_alpha_host_firewall_die "confirm needs an SSH connection opened after --apply, to prove SSH still works; nothing was changed"
     return 1
   fi
+  if ! remote_alpha_host_firewall_unit_files "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" >&2; then
+    rm -rf "${work}"
+    remote_alpha_host_firewall_die "the files that systemd reads for the firewall are not in order; nothing was installed, and the rollback timer goes on"
+    return 1
+  fi
 
   # Stop the timer first, so it cannot fire half way through the install.
   # From here on a failure restores the previous rules itself.
@@ -889,6 +924,7 @@ remote_alpha_host_firewall_confirm() {
       && remote_alpha_host_firewall_py render-unit "${ruleset_path}" "${nft_path}" >"${work}/unit" \
       && remote_alpha_host_firewall_install_file "${work}/unit" "${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH}" \
       && systemctl daemon-reload \
+      && remote_alpha_host_firewall_unit_files >&2 \
       && systemctl enable --quiet "${remote_alpha_host_firewall_unit}" \
       && systemctl restart "${remote_alpha_host_firewall_unit}" \
       && remote_alpha_host_firewall_live_listing | cmp -s - "${applied}" \
@@ -1000,9 +1036,10 @@ remote_alpha_host_firewall_status() {
     && grep -Eq '^[[:space:]]*flush[[:space:]]+ruleset' "${REMOTE_ALPHA_HOST_FIREWALL_NFTABLES_CONF}" 2>/dev/null; then
     printf 'warning: nftables.service is enabled and flushes the whole ruleset when restarted\n'
   fi
-  # Two checks of --apply that a later change on the host can break: a
+  # Three checks of --apply that a later change on the host can break: a
   # bridge that is not a container interface loses every frame between its
-  # ports, and a container network given IPv6 reaches the LAN's IPv6 hosts.
+  # ports, a container network given IPv6 reaches the LAN's IPv6 hosts, and
+  # the unit's files decide what root runs at the next boot.
   work=$(mktemp)
   if ip -o link show type bridge 2>/dev/null | remote_alpha_host_firewall_py bridges >"${work}"; then
     printf 'every bridge is a container interface: pass\n'
@@ -1015,6 +1052,13 @@ remote_alpha_host_firewall_status() {
     printf 'no container interface has IPv6: pass\n'
   else
     printf 'no container interface has IPv6: FAIL\n'
+    cat "${work}"
+    [[ "${status}" -eq 0 ]] && status=1
+  fi
+  if remote_alpha_host_firewall_unit_files >"${work}"; then
+    printf 'the files that systemd reads for the firewall: pass\n'
+  else
+    printf 'the files that systemd reads for the firewall: FAIL\n'
     cat "${work}"
     [[ "${status}" -eq 0 ]] && status=1
   fi

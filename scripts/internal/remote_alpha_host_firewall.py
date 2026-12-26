@@ -17,6 +17,7 @@ import ipaddress
 import json
 import os
 import re
+import runpy
 import socket
 import struct
 import sys
@@ -1126,6 +1127,22 @@ def cmd_container_ipv6(_args):
     return 0
 
 
+def cmd_unit_file(args):
+    """Print what is wrong with the files that systemd reads for a unit, and
+    exit 12 then. The rule is unit_file_problem in
+    remote_alpha_service_unit_files.py next to this file. The arguments are the
+    unit, what systemctl shows of it, systemd's UnitPath, the unit file that
+    the caller replaces, if it does, and "enable" for a unit that this tool
+    enables."""
+    unit, shown, searched, own_file, enable = args
+    rule = runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote_alpha_service_unit_files.py"))
+    problem = rule["unit_file_problem"](unit, shown, searched, own_file=own_file, enables=enable == "enable")
+    if problem:
+        print(f"  {problem}")
+        return 12
+    return 0
+
+
 COMMANDS = {
     "bridge-check": cmd_bridge_check,
     "bridges": cmd_bridges,
@@ -1142,6 +1159,7 @@ COMMANDS = {
     "new-ssh-peer": cmd_new_ssh_peer,
     "probe": cmd_probe,
     "host-vault-source": cmd_host_vault_source,
+    "unit-file": cmd_unit_file,
 }
 
 

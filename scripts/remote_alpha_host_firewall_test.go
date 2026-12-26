@@ -1477,7 +1477,8 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 		"whether both tables are loaded at all",
 		"(an\n              empty installed file counts as not installed)",
 		"every bridge is still a\n              container interface and no container interface has IPv6",
-		"when both tables are loaded, the installed rules are not empty\n              and unchanged, and both host checks pass",
+		"Exit 0 only when both tables are loaded,\n              the installed rules are not empty and unchanged, and these\n              three host checks pass",
+		"whether\n              only root can change what systemd reads for the firewall and\n              enabling it does nothing else, the source Vault sees",
 		"records of an earlier --apply in\n              RUN_DIR",
 		"(/var/lib/es-host-firewall\n  by default",
 		"Not egress lanes",
@@ -1509,7 +1510,10 @@ func TestRemoteAlphaHostFirewallArgumentsAndRoot(t *testing.T) {
 // FAKE_NFT_LOAD_FAIL makes nft refuse to load a ruleset of this script,
 // FAKE_SYSTEMD_RUN_FAIL makes systemd-run fail, and FAKE_SYSTEMD_RUN_NO_TIMER
 // makes it succeed without a waiting timer. FAKE_SYSTEMCTL_RESTART_DRIFT
-// changes the loaded rules after a successful unit restart.
+// changes the loaded rules after a successful unit restart. The one folder for
+// units is that of the unit file, and FAKE_UNIT_FOLDER another one.
+// FAKE_SYSTEMCTL_SHOW_FAIL makes each systemctl show with these words fail, and
+// FAKE_AT_RELOAD is what someone does when systemd reloads.
 func hostFirewallFakes(t *testing.T, ssEstablished string) (string, string) {
 	t.Helper()
 	fakeBin := t.TempDir()
@@ -1553,8 +1557,16 @@ echo waiting >%q/timer
 	writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/bash
 state=%q
 echo "systemctl $*" >>%q
+units=${REMOTE_ALPHA_HOST_FIREWALL_UNIT_PATH%%/*}
 case "$1" in
-  show) cat "$state/timer" 2>/dev/null || echo dead ;;
+  show)
+    [[ -n "${FAKE_SYSTEMCTL_SHOW_FAIL:-}" && "$*" == *"$FAKE_SYSTEMCTL_SHOW_FAIL"* ]] && exit 1
+    case "$*" in
+      "show -p UnitPath --value") echo "$units ${FAKE_UNIT_FOLDER:-}" ;;
+      *" -p DropInPaths") printf 'Names=%%s\nFragmentPath=%%s\nDropInPaths=%%s\n' "$2" "$(ls "$units/$2" 2>/dev/null)" "${FAKE_UNIT_DROPINS:-}$(ls "${FAKE_UNIT_FOLDER:-/none}/$2".d/*.conf 2>/dev/null | xargs)" ;;
+      *) cat "$state/timer" 2>/dev/null || echo dead ;;
+    esac ;;
+  daemon-reload) eval "${FAKE_AT_RELOAD:-}" ;;
   stop) [[ -n "${FAKE_SYSTEMCTL_STOP_FAIL:-}" ]] && exit 1; echo dead >"$state/timer" ;;
   is-enabled) if [[ "$*" == *nftables.service* ]]; then [[ -n "${FAKE_SYSTEMCTL_NFTABLES_ENABLED:-}" ]]; else [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]]; fi ;;
   enable) touch "$state/enabled" ;;
@@ -3322,8 +3334,14 @@ echo waiting >%q/timer
 `, state, state))
 	writeExecutable(t, fakeBin, "systemctl", fmt.Sprintf(`#!/bin/bash
 state=%[1]q
+units=$(dirname %[2]q)
 case "$1" in
-  show) cat "$state/timer" 2>/dev/null || echo dead ;;
+  show)
+    case "$*" in
+      "show -p UnitPath --value") echo "$units" ;;
+      *" -p DropInPaths") printf 'Names=%%s\nFragmentPath=%%s\nDropInPaths=\n' "$2" "$(ls "$units/$2" 2>/dev/null)" ;;
+      *) cat "$state/timer" 2>/dev/null || echo dead ;;
+    esac ;;
   stop) echo dead >"$state/timer" ;;
   is-enabled) [[ "$*" == *es-host-firewall.service* && -f "$state/enabled" ]] ;;
   enable) touch "$state/enabled" ;;
@@ -3528,7 +3546,10 @@ func TestRemoteAlphaHostFirewallDocsContract(t *testing.T) {
 		"which loads the installed ruleset at boot and then fails unless both tables exist (`nft -f` succeeds on an empty file and loads nothing)",
 		"is written to a temporary file, flushed to disk, renamed into place, and its directory flushed, so a crash or power cut leaves the old file or the new one, never an empty one.",
 		"whether both tables are loaded at all (an empty installed ruleset or listing counts as not installed)",
-		"Exit 0 only when both tables are loaded, the installed ruleset is not empty and is unchanged, and both host checks pass",
+		"Exit 0 only when both tables are loaded, the installed ruleset is not empty and is unchanged, and these three host checks pass",
+		"every newly blocked listener is accepted, only root can change what systemd runs for the firewall's unit and the rollback timer ([the look](#how-root-writes-a-services-config-and-tls-files)), the sshd checks,",
+		"looks once more at who can change what systemd runs, installs the ruleset and unit, keeps the drop-in and cancels the timer. After systemd has read the new unit it looks again before it starts it, and restores the state from before `--apply` when the look finds something.",
+		"whether only root can change what systemd runs for the firewall, the source Vault sees for the box and the counters.",
 		"whether every bridge is still a container interface and no container interface has a global or unique-local IPv6 address (so a bridge or an IPv6 network added after `--apply` shows up here, not only at the next `--apply`)",
 		"a bridge created after `--apply` that is not a container interface (for example a libvirt bridge) loses every frame between its ports",
 		"the Vault address is on a container interface, every bridge is a container interface",

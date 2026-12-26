@@ -83,6 +83,7 @@ func TestHostUpdatesRefusesWhatOthersCanChange(t *testing.T) {
 		"/opt", "/opt/nomad", "/opt/nomad/data", "/opt/nomad/data/server", "/opt/nomad/data/server/raft", "/opt/nomad/data/client", "/opt/nomad/data/alloc", "/opt/cni", "/opt/cni/bin",
 		"/etc/needrestart", "/etc/needrestart/conf.d", "/etc/apt", "/etc/apt/apt.conf.d", "/etc/systemd/system/apt-daily-upgrade.service.d", windowUnit + ".service.d", windowUnit + ".timer.d",
 		"/etc/systemd/system/execution-.service.d", "/run/systemd/system/execution-substrate-.service.d", "/usr/lib/systemd/system/execution-substrate-update-.timer.d", "/usr/lib/systemd/system/timer.d",
+		nomadUnit + ".wants", "/run/systemd/system/service.requires", "/usr/lib/systemd/system/window-too.timer.upholds", "/etc/systemd/system/execution-.service.wants",
 		"/run/systemd/system", "/usr/lib/systemd/system", "/usr/local/lib", "/var/lib", filepath.Dir(windowRecord),
 		"/var", "/var/backups", nomadBackups, backup, backup + "/files", backup + "/state/server"}
 	files := []string{nomadProgram, nomadUnit, "/etc/nomad.d/nomad.hcl", "/etc/nomad.d/nomad.env", "/etc/nomad.d/tls/server-key.pem", "/etc/nomad.d/notes", "/opt/nomad/data/server/raft/raft.db",
@@ -307,6 +308,15 @@ func TestHostUpdatesRefusesAnotherLayout(t *testing.T) {
 			h.link("/etc/systemd/system/a-cluster.service", "nomad.service")
 			h.link("/usr/local/lib/systemd/system/b.service", "/etc/systemd/system/a-cluster.service")
 			return settings + "/etc/systemd/system/a-.service.d /usr/local/lib/systemd/system/b.service.d"
+		},
+		"settings for a name that a link with a slash gives the unit": func(h *host) string {
+			h.link("/etc/systemd/system/other.service", "nomad.service/")
+			return unread("/run/systemd/system/other.service.d")(h)
+		},
+		"settings that say how the window's timer is enabled": func(h *host) string {
+			h.write("/etc/systemd/system/execution-.timer.d/time.conf", "[Timer]\n#Install\nOnCalendar=Sun\n", 0o644)
+			h.write("/run/systemd/system/execution-substrate-update-window.timer.d/more.conf", "[Timer]\nOnCalendar=Sun\n[Install]\nWantedBy=a.target\n", 0o644)
+			return "/run/systemd/system/execution-substrate-update-window.timer.d/more.conf has the section [Install], and only execution-substrate-update-window.timer itself may say how it is enabled; take that section out"
 		},
 		"settings for names that lead to each other": func(h *host) string {
 			want := unread("/run/systemd/system/other.service.d")(h)

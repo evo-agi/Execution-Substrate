@@ -89,7 +89,13 @@ sudo() {
     "${args[@]}"
   fi
 }
-systemctl() { echo "systemctl $*" >>"$ROOT/log"; }
+systemctl() {
+  case "$*" in
+    "show nomad.service -p Names -p FragmentPath -p DropInPaths") printf 'Names=nomad.service\nFragmentPath=%s\nDropInPaths=%s\n' "$NOMAD_UNIT_PATH" "$(cat "$ROOT/dropins" 2>/dev/null)" ;;
+    "show -p UnitPath --value") echo "${NOMAD_UNIT_PATH%/*} $ROOT/more" ;;
+    *) echo "systemctl $*" >>"$ROOT/log"; [[ $* != daemon-reload ]] || eval "${AT_RELOAD:-}" ;;
+  esac
+}
 uname() { [[ $* == -m ]] || return 1; echo "$MACHINE"; }
 curl() {
   echo "curl $*" >>"$ROOT/log"
@@ -236,7 +242,7 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 					testutil.WriteExecutable(t, filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\n[[ $* == version ]] && echo 'Nomad v"+version+"' && echo more\n"), 0o755)
 				}
 			}
-			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") +
+			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_unit_files_are_roots") +
 				linuxSetupFunction(t, "nomad_binary_is_roots") + "NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n"
 			output, err := setupHarness(t, root, functions, "umask 027\ninstall_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+test.digest, "ARCHIVE_VERSION=2.1.1")
 			unit, _ := os.ReadFile(filepath.Join(root, "nomad.service"))
@@ -326,6 +332,92 @@ func TestLinuxSetupInstallsNomadOnlyWhereOnlyRootCanChangeIt(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(root, left)); err == nil {
 					t.Fatalf("the setup went on before it refused: %s", left)
 				}
+			}
+		})
+	}
+}
+
+// systemd runs as root what Nomad's unit file and drop-ins say, so the setup
+// goes on only where nobody else can change them. The rule has its own tests.
+func TestLinuxSetupInstallsNomadsUnitOnlyWhereOnlyRootCanChangeIt(t *testing.T) {
+	const (
+		loose   = " belongs to another account than root, or can be written by others, and systemd "
+		dropIns = " is a link, belongs to another account than root, or can be written by others, and systemd runs what the files in it say as root; "
+		changed = "mkdir -p -m 755 more; mkdir more/nomad.service.d; chmod 775 more/nomad.service.d"
+		named   = "mkdir -p -m 755 more/nomad.service.d; printf '[Install]\\nWantedBy=a.target\\n\\tAlias = x.service\\n' >'more/nomad.service.d/a b.conf'; echo \"\\\"$ROOT/more/nomad.service.d/a b.conf\\\" /nonexistent/50.conf\" >dropins"
+		alias   = " says 'Alias = x.service' below [Install], and this tool enables nomad.service only when nothing but WantedBy= with targets is there; take that line out, "
+		linked  = " is a link that does not keep the name nomad.service on the way to its file, so systemctl enable can enable another unit instead, "
+	)
+	for name, test := range map[string]struct{ setup, atReload, before, path, says string }{
+		"files of root's":                                  {setup: "mkdir -p more/nomad.service.d; echo >more/nomad.service.d/50.conf"},
+		"a unit file that a group can change":              {setup: "echo >units/nomad.service; chmod 664 units/nomad.service"},
+		"a link for the unit file":                         {setup: "mkdir there; echo >there/nomad.service; chmod 777 there; ln -s ../there/nomad.service units/nomad.service"},
+		"a link for the unit file to another unit":         {setup: "mkdir there; echo >there/x.service; chmod 777 there; ln -s ../there/x.service units/nomad.service", path: "units/nomad.service", says: linked},
+		"a link for the unit file to itself":               {setup: "ln -s nomad.service units/nomad.service", before: "cannot look at ", path: "units/nomad.service", says: ": Too many levels of symbolic links"},
+		"a unit file that starts with another unit":        {setup: "printf '[Install]\\nRequiredBy=x.service\\n' >units/nomad.service"},
+		"a folder for units that a group can change":       {setup: "chmod 775 units", path: "units", says: loose + "looks there for what nomad.service runs; "},
+		"another unit file that everyone can change":       {setup: "mkdir more; echo >more/nomad.service; chmod 666 more/nomad.service", path: "more/nomad.service", says: loose + "runs what it says as root; "},
+		"a folder for drop-ins that a group can change":    {setup: changed, path: "more/nomad.service.d", says: dropIns},
+		"another name in a comment":                        {setup: strings.ReplaceAll(named, "Alias", "#Alias")},
+		"another name once it is enabled":                  {setup: named, path: "more/nomad.service.d/a b.conf", says: alias},
+		"another name that comes with the reload":          {setup: ":", atReload: named, path: "more/nomad.service.d/a b.conf", says: alias},
+		"a folder for drop-ins that comes with the reload": {setup: ":", atReload: changed, path: "more/nomad.service.d", says: dropIns},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_unit_files_are_roots") + linuxSetupFunction(t, "nomad_binary_is_roots") +
+				"NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/units/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n" +
+				"umask 022\nmkdir local units\nprintf '#!/bin/bash\\necho Nomad v2.1.1\\n' >local/nomad\nchmod 755 local local/nomad\n"
+			output, err := setupHarness(t, root, functions, test.setup+"\ninstall_nomad_release\necho went on\n", "MACHINE=x86_64", "DIGEST="+nomadAMD64Digest, "ARCHIVE_VERSION=2.1.1", "AT_RELOAD="+test.atReload)
+			if left, _ := os.ReadDir(filepath.Join(root, "tmp")); len(left) != 0 {
+				t.Fatalf("the unit stayed in the temporary folder: %v", left)
+			}
+			log, _ := os.ReadFile(filepath.Join(root, "log"))
+			if test.path == "" || test.atReload != "" {
+				info, err := os.Lstat(filepath.Join(root, "units", "nomad.service"))
+				if err != nil || info.Mode() != 0o644 || !strings.HasPrefix(mustRead(t, filepath.Join(root, "units", "nomad.service")), "# Managed by Execution Substrate") || string(log) != "systemctl daemon-reload\n" {
+					t.Fatalf("the unit file is %v (%v), and the setup did %q", info, err, log)
+				}
+			} else if len(log) != 0 {
+				t.Fatalf("the setup went on before it refused: %s", log)
+			}
+			if test.path == "" {
+				if err != nil || output != "went on\n" {
+					t.Fatalf("%v\n%s", err, output)
+				}
+				return
+			}
+			if err == nil || !strings.HasPrefix(output, "nomad: "+test.before+unitFileWord(filepath.Join(root, test.path))+test.says) || strings.Contains(output, "went on") {
+				t.Fatalf("%v\n%s", err, output)
+			}
+		})
+	}
+}
+
+// Each step of installing Nomad's unit looks at how it ended by itself. The
+// test calls the function where bash does not stop at a step that fails.
+func TestLinuxSetupInstallsNomadsUnitWholeOrStops(t *testing.T) {
+	for name, test := range map[string]struct{ setup, atReload, log string }{
+		"no temporary folder":     {setup: "mktemp() { return 1; }"},
+		"no text for the unit":    {setup: "cat() { return 1; }"},
+		"no unit file":            {setup: "install() { return 1; }"},
+		"systemd does not reload": {setup: ":", atReload: "return 1", log: "systemctl daemon-reload\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") + linuxSetupFunction(t, "nomad_unit_files_are_roots") + linuxSetupFunction(t, "nomad_binary_is_roots") +
+				"NOMAD_BINARY=\"$ROOT/local/nomad\"\nNOMAD_UNIT_PATH=\"$ROOT/units/nomad.service\"\nPATH=\"$ROOT/local:$PATH\"\n" +
+				"umask 022\nmkdir local units\nprintf '#!/bin/bash\\necho Nomad v2.1.1\\n' >local/nomad\nchmod 755 local local/nomad\n"
+			output, err := setupHarness(t, root, functions, test.setup+"\ninstall_nomad_release || echo stopped\n", "MACHINE=x86_64", "DIGEST="+nomadAMD64Digest, "ARCHIVE_VERSION=2.1.1", "AT_RELOAD="+test.atReload)
+			log, _ := os.ReadFile(filepath.Join(root, "log"))
+			if err != nil || output != "stopped\n" || string(log) != test.log {
+				t.Fatalf("%v\n%s\nand the setup did %q", err, output, log)
+			}
+			if _, err := os.Lstat(filepath.Join(root, "units", "nomad.service")); (err == nil) != (test.log != "") {
+				t.Errorf("the unit file: %v", err)
+			}
+			if left, _ := os.ReadDir(filepath.Join(root, "tmp")); len(left) != 0 {
+				t.Errorf("the unit stayed in the temporary folder: %v", left)
 			}
 		})
 	}

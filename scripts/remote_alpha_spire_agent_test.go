@@ -479,6 +479,9 @@ if len(args) == 3 and args[0] in ("enable", "disable") and args[1] == "--now":
     elif os.path.exists(marker):
         os.unlink(marker)
     sys.exit(0)
+if args == ["show", "--property=UnitPath", "--value"]:
+    print(*sorted({os.path.dirname(cfg[u]["unit_file"]) for u in cfg if cfg[u].get("unit_file")}))
+    sys.exit(0)
 cmd, unit = args[0], args[1]
 if unit not in cfg:
     sys.exit(5)
@@ -487,7 +490,7 @@ if cmd == "show":
     pid = pid_of(unit)
     enabled = os.path.exists(os.path.join(STATE, unit + ".enabled"))
     active = enabled if cfg[unit].get("timer") else bool(pid)
-    values = {"ActiveState": "active" if active else "inactive", "SubState": "running" if pid else "dead",
+    values = {"Names": unit, "ActiveState": "active" if active else "inactive", "SubState": "running" if pid else "dead",
               "MainPID": str(pid), "NRestarts": "0", "RuntimeDirectory": cfg[unit].get("runtime_directory", ""),
               "LoadState": "loaded" if loaded(unit) else "not-found",
               "UnitFileState": "enabled" if enabled else ("disabled" if loaded(unit) else ""),

@@ -1034,7 +1034,8 @@ def shell_word(path):
 def foreign_on_the_way(path):
     """The first folder, link or file from / to path that another account than
     root can change, or "", and the last link before it, or "". Nothing at path
-    is right too."""
+    is right too. A folder counts as its name shows it, and as its entry "."
+    does: somebody who goes in can come into a file system that is mounted then."""
     names = [name for name in path.split("/") if name]
     at, sticky, link, links = "/", "", "", 0
     while True:
@@ -1043,12 +1044,13 @@ def foreign_on_the_way(path):
         except (FileNotFoundError, NotADirectoryError):
             return sticky, link
         kind = statmod.S_IFMT(info.st_mode)
+        looks = [info, os.stat(os.path.join(at, "."))] if kind == statmod.S_IFDIR else [info]
         # A link has no mode of its own, and /dev/null stands for no file.
-        writable = info.st_mode & 0o022 and kind not in (statmod.S_IFLNK, statmod.S_IFCHR)
+        writable = [look for look in looks if look.st_mode & 0o022 and kind not in (statmod.S_IFLNK, statmod.S_IFCHR)]
         # What root has in a sticky folder is safe there, a new name is not.
-        sticky = at if writable and info.st_mode & statmod.S_ISVTX and names else ""
+        sticky = at if writable and all(look.st_mode & statmod.S_ISVTX for look in writable) and names else ""
         # Root in production; the test user in tests.
-        if info.st_uid not in (0, os.geteuid()) or writable and not sticky:
+        if any(look.st_uid not in (0, os.geteuid()) for look in looks) or writable and not sticky:
             return at, link
         if kind == statmod.S_IFLNK:
             link = at
@@ -1073,15 +1075,19 @@ def foreign_dropin(folder):
         return statmod.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
 
     try:
-        if foreign(folder):
+        found = foreign(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    try:
+        if found or foreign(os.path.join(folder, ".")):
             return folder
         entries = sorted(os.listdir(folder))
-    except (FileNotFoundError, NotADirectoryError):
+    except NotADirectoryError:  # a file, which systemd leaves out
         return ""
     return next((path for path in (os.path.join(folder, name) for name in entries) if foreign(path)), "")
 
 
-def unit_names(names, searched):
+def unit_names(names, searched, kind):
     """The names of the unit, with those that it gets at systemd's next reload,
     and a@.service for a@b.service, whose files it takes too. A link from one
     unit's name to another gives both names to one unit."""
@@ -1096,11 +1102,11 @@ def unit_names(names, searched):
             if os.path.islink(path):
                 links.add((entry, os.path.basename(os.path.normpath(os.readlink(path)))))
     names = list(names)
-    instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
+    instances = {f".{kind}", *(name.partition("@")[2] for name in names if "@" in name)}
     for name in names:
         start, sign, _ = name.partition("@")
         others = {f"{start}@{instance}" for instance in instances if sign}.union(*(pair for pair in links if name in pair))
-        names += sorted(other for other in others.difference(names) if other.endswith(".service"))
+        names += sorted(other for other in others.difference(names) if other.endswith(f".{kind}"))
     return names
 
 
@@ -1108,7 +1114,7 @@ def link_over_another_name(unit, searched):
     """The unit's file when it is a link that does not keep the unit's name on
     the way to its end, or "". An instance can have the template's file."""
     start, sign, _ = unit.partition("@")
-    own = (unit, f"{start}@.service") if sign else (unit,)
+    own = (unit, f"{start}@.{unit.rpartition('.')[2]}") if sign else (unit,)
     first = path = next((path for name in own for path in (f"{folder}/{name}" for folder in searched) if os.path.lexists(path)), "")
     for _ in range(41):
         if not os.path.islink(path):
@@ -1145,7 +1151,7 @@ def more_than_wanted_by(path):
     return ""
 
 
-def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
+def foreign_unit_file(unit, shown, searched, own_folder, own_file, or_remove_it, enables):
     says = dict(line.split("=", 1) for line in shown.split("\n") if "=" in line)
     # systemctl shows a list as words of a shell.
     names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
@@ -1160,23 +1166,25 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
             f"unit instead, and can have done so before; read the file that it leads to, run systemctl disable {unit} while the link is "
             "there, then put the file itself in its place, and run this tool again"
         )
-    names = unit_names(names, searched)
+    kind = unit.rpartition(".")[2]
+    names = unit_names(names, searched, kind)
     # systemd loads a file that is new there with its next reload.
     files = [says["FragmentPath"], *(f"{folder}/{name}" for folder in searched for name in names)]
     # A drop-in for a-.service is one for a-b.service too, and one in service.d
     # for every service; a-b@c.service also has those for a-@c.service.
+    # Timers have the same.
     for name in list(names):
         start, sign, instance = name.partition("@")
         beginnings = [start[: at + 1] for at, letter in enumerate(start) if letter == "-"]
-        names += [f"{beginning}.service" for beginning in beginnings]
+        names += [f"{beginning}.{kind}" for beginning in beginnings]
         names += [f"{beginning}@{instance}" for beginning in beginnings if sign]
-    names.append("service")
+    names.append(kind)
     folders = [own_folder, *map(os.path.dirname, dropins), *(f"{folder}/{name}.d" for folder in searched for name in names)]
     # Each entry in these is another unit, which systemd starts with this one.
-    starts = [f"{folder}/{name}.{kind}" for folder in searched for name in names for kind in ("wants", "requires", "upholds")]
+    starts = [f"{folder}/{name}.{how}" for folder in searched for name in names for how in ("wants", "requires", "upholds")]
     for path in dict.fromkeys((*files, *map(os.path.dirname, folders), *starts)):
         found, link = foreign_on_the_way(path)
-        if not found:
+        if not found or path == own_file:
             continue
         why = f"{shell_word(found)} belongs to another account than root, or can be written by others, and systemd "
         if statmod.S_ISREG(os.lstat(found).st_mode):
@@ -1204,7 +1212,7 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     if enables:
         entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
         for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
-            line = more_than_wanted_by(path)
+            line = "" if path == own_file else more_than_wanted_by(path)
             if line:
                 return (
                     f"{shell_word(path)} says {shell_word(line)} below [Install], and this tool enables {unit} only when nothing but "
@@ -1213,7 +1221,7 @@ def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
     return ""
 
 
-def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enables=False):
+def unit_file_problem(unit, shown, searched, own_folder="", own_file="", or_remove_it="", enables=False):
     """What is wrong with the files that make up the unit, or "".
 
     systemd runs as root what the unit file and the drop-ins say, and looks for
@@ -1222,7 +1230,8 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enable
 
     shown is what systemctl show prints for Names, FragmentPath and DropInPaths
     of the unit, and searched for the UnitPath of systemd itself. own_folder is
-    where the tool writes its drop-in.
+    where the tool writes its drop-in, and own_file the unit file that it
+    replaces with a new one, so that this one may be anyone's and say anything.
 
     enables says that the tool enables the unit. systemctl enable does what the
     unit's files say below [Install]. Alias= gives the unit another name there,
@@ -1231,7 +1240,7 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enable
     When a link leads to the unit file over another name, systemctl enable can
     enable the unit of that name instead."""
     try:
-        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables)
+        return foreign_unit_file(unit, shown, searched, own_folder, own_file, or_remove_it, enables)
     except OSError as exc:
         return f"cannot look at {shell_word(exc.filename)}: {exc.strerror}"
     except ValueError as exc:
@@ -1348,20 +1357,30 @@ remote_alpha_ars_hardening_refuse_restarting_units() {
     echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
     return 1
   fi
-  # The first line is ARS itself.
-  while read -r name; do
-    if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
-      echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
-      return 1
-    fi
-    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
-      continue
-    fi
-    # Less than a second.
-    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
-    quick="${quick} ${name} (RestartSec=${delay#*=})"
-    command="${command} $(printf '%q' "${name}")"
-  done < <(tail -n +2 <<<"${needing}")
+  # Bash compares here by itself: a program that fails would look like a unit
+  # that is no trouble. The first line is ARS itself.
+  {
+    read -r name
+    while read -r name; do
+      if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
+        echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
+        return 1
+      fi
+      case $'\n'"${shown}"$'\n' in
+        *$'\nActiveState=inactive\n'* | *$'\nActiveState=failed\n'* | *$'\nRestart=no\n'*) continue ;;
+      esac
+      delay="${shown##*RestartUSec=}"
+      delay="${delay%%$'\n'*}"
+      # Less than a second: nothing, or milliseconds or microseconds alone.
+      case "${delay}" in
+        *" "*) continue ;;
+        0 | *[0-9][mu]s) ;;
+        *) continue ;;
+      esac
+      quick="${quick} ${name} (RestartSec=${delay})"
+      command="${command} $(printf '%q' "${name}")"
+    done
+  } <<<"${needing}"
   [[ -n "${quick}" ]] || return 0
   echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
   return 1

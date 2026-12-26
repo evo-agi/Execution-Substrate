@@ -5732,9 +5732,11 @@ stops; the plan of the Vault migration has it as the blocker `unit_files`. They
 do not look at what else systemd reads: the files of other units, also of those
 that it starts with the service, and its own settings and generators. The tools
 follow a link of root's to where it leads, through every folder on the way.
-Only a folder of drop-ins and the entries in it may not be links. A sticky
-folder that everyone can write passes when it is only above the others, because
-nobody else can replace what root has there.
+Only a folder of drop-ins and the entries in it may not be links. A folder has
+to pass by its name and from inside, because a file system can be mounted there
+when somebody goes in, and a tool that cannot go in stops. A sticky folder that
+everyone can write passes when it is only above the others, because nobody else
+can replace what root has there.
 
 The three helpers then enable the service, which the Vault migration does not.
 `systemctl enable` does what the service's files say below `[Install]`: with
@@ -5773,8 +5775,9 @@ unit yourself, run `systemctl daemon-reload`. The helpers compare the paths as
 `ExecStart=` writes them, so they do not see a unit that names the program or
 the config file through a link or a variable. They also do not see what a
 program starts by itself, what `udev` starts for a device, what a socket with
-`Accept=yes` starts for a connection, or what a unit asks for with `Upholds=`
-where systemd does not tell it (249).
+`Accept=yes` starts for a connection, what only another target starts that the
+kernel command line names (`systemd.unit=`), or what a unit asks for with
+`Upholds=` where systemd does not tell it (249).
 
 Read a file that the tool names, and then replace it with a new file of root's.
 A drop-in can also go. A new owner and mode for the old file are not enough,
@@ -5786,19 +5789,33 @@ one that names the Vault user, the migration knows a Vault that ran as that
 user before. The folder of the tool's own drop-in gets mode `0755`, whether it
 is new or not and whatever the caller's umask is.
 
-A wide umask of the caller's does not let a group or others write to what these
-four tools make. They leave the right to read to the caller's umask, because
-the summary folder that they create must stay readable for the accounts that
-read it. Each of the four removes the summary of an earlier run when it starts,
-so a run that stops early leaves none that says it passed. It knows such a
-summary by its `schema_version`. When `--summary-path` names any other file,
-such as a config, that file stays, and the tool stops before it changes
-anything. Give another path then, or move that file away. At its end each tool
-saves its summary only where nothing is. A file that the run itself has made
-there, such as the drop-in, stays, and the tool fails and says that it has no
-summary: run it again with another path. An apply of the Vault migration needs
-two different files for `--summary-path` and `--preflight-path`, because it
-writes its plan before its summary.
+Four more tools take the same look at the units that they start or change: the
+[service upgrade](#remote-service-upgrade) at the service's, the [SPIRE agent
+tool](#remote-spire-agent-bootstrap-trust-and-recovery-helper) at its refresh
+timer's two units, the [host firewall](#remote-alpha-host-firewall) at its own
+unit and those of its rollback timer, and `scripts/70_linux_setup.sh` at
+`nomad.service`. They look before they change anything of the unit, and again
+after each reload of systemd before they start it. All but the service upgrade
+also enable a unit, on the same two conditions as the three helpers: its files
+have nothing below `[Install]` but `WantedBy=` with targets, and no link on the
+way to the unit file ends in another name. Where a tool writes the unit file
+anew, the old one may be anyone's and say anything, but not be such a link. For
+a timer, the look has `.timer` where it has `.service` for a service. None of
+the four looks for a second unit.
+
+A wide umask of the caller's does not let a group or others write to what the
+hardening helpers and the Vault migration make. These four leave the right to
+read to the caller's umask, because the summary folder that they create must
+stay readable for the accounts that read it. Each of them removes the summary of
+an earlier run when it starts, so a run that stops early leaves none that says
+it passed. It knows such a summary by its `schema_version`. When
+`--summary-path` names any other file, such as a config, that file stays, and
+the tool stops before it changes anything. Give another path then, or move that
+file away. At its end each tool saves its summary only where nothing is. A file
+that the run itself has made there, such as the drop-in, stays, and the tool
+fails and says that it has no summary: run it again with another path. An apply
+of the Vault migration needs two different files for `--summary-path` and
+`--preflight-path`, because it writes its plan before its summary.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it
@@ -8096,7 +8113,8 @@ in `/etc/systemd/system`, with no drop-in and nothing changed on disk since
 it last loaded them, as `systemctl show` reports `LoadState`,
 `FragmentPath`, `DropInPaths` and `NeedDaemonReload`, so a masked unit or
 one that systemd refuses for a bad setting is attention; systemd 255 shows
-a drop-in added since its last `daemon-reload` only after the next one; the
+a drop-in added since its last `daemon-reload` only after the next one; no
+other account than root able to change what systemd runs for the two units; the
 timer enabled and active; for any of these `status` runs `pin`'s own
 checks in step 5 below: where they would refuse, it names that refusal as a
 fix by hand before `pin --apply`; where `pin` would change nothing for the
@@ -8165,9 +8183,12 @@ valid SVID and an unbanned server record. In this order it:
    `execution-substrate-spire-bundle-refresh.timer` in `/etc/systemd/system`
    (`root:root 0644`), each starting with a marker line; a file of that name
    without the marker, a drop-in for either unit, or a unit of that name
-   that systemd loads from another directory is refused for a hand check. It
-   then runs `systemctl daemon-reload` and `systemctl enable --now
-   execution-substrate-spire-bundle-refresh.timer`, and requires both units
+   that systemd loads from another directory is refused for a hand check, and so
+   is a host where another account than root could change what systemd runs for
+   the two units ([the look](#how-root-writes-a-services-config-and-tls-files)).
+   It then runs `systemctl daemon-reload`, looks at that again, runs `systemctl
+   enable --now execution-substrate-spire-bundle-refresh.timer`, and requires
+   both units
    loaded from their files with no drop-in and the timer enabled and active.
    The service is a oneshot that runs `/usr/bin/python3 -I -B -S
    /usr/local/libexec/execution-substrate/remote_alpha_spire_agent.py
@@ -8500,16 +8521,20 @@ Modes:
   current SSH peers stay allowed, the Vault address is on a container
   interface, every bridge is a container interface, no
   container interface has a global or unique-local IPv6 address, every
-  newly blocked listener is accepted, the sshd checks, no earlier apply
-  awaiting confirm or left unconfirmed), then it arms the rollback
-  timer (`ROLLBACK_SECONDS`, default 180), loads the ruleset, installs and
-  checks the drop-in and reloads sshd. Existing sessions stay
+  newly blocked listener is accepted, only root can change what systemd runs
+  for the firewall's unit and the rollback timer
+  ([the look](#how-root-writes-a-services-config-and-tls-files)), the sshd
+  checks, no earlier apply awaiting confirm or left unconfirmed), then it arms
+  the rollback timer (`ROLLBACK_SECONDS`, default 180), loads the ruleset,
+  installs and checks the drop-in and reloads sshd. Existing sessions stay
 - `--confirm`: only from an SSH connection opened after `--apply` and with
-  the same settings; installs the ruleset and unit, keeps the drop-in and
-  cancels the timer. Every file it installs (and the drop-in `--apply`
-  installs) is written to a temporary file, flushed to disk, renamed into
-  place, and its directory flushed, so a crash or power cut leaves the old
-  file or the new one, never an empty one. The new connection must come from an address inside
+  the same settings; looks once more at who can change what systemd runs,
+  installs the ruleset and unit, keeps the drop-in and cancels the timer. After
+  systemd has read the new unit it looks again before it starts it, and restores
+  the state from before `--apply` when the look finds something. Every file it
+  installs (and the drop-in `--apply` installs) is written to a temporary file,
+  flushed to disk, renamed into place, and its directory flushed, so a crash or
+  power cut leaves the old file or the new one, never an empty one. The new connection must come from an address inside
   `SSH_SOURCES` and not from loopback (IPv4-mapped addresses are compared as
   IPv4); a loopback connection proves nothing about the operator's path. At
   the box's console, where no SSH connection can prove anything,
@@ -8521,9 +8546,10 @@ Modes:
   the unit, a pending rollback, whether every bridge is still a container
   interface and no container interface has a global or unique-local IPv6
   address (so a bridge or an IPv6 network added after `--apply` shows up
-  here, not only at the next `--apply`), the source Vault sees for the box
+  here, not only at the next `--apply`), whether only root can change what
+  systemd runs for the firewall, the source Vault sees for the box
   and the counters. Exit 0 only when both tables are loaded, the installed
-  ruleset is not empty and is unchanged, and both host checks pass
+  ruleset is not empty and is unchanged, and these three host checks pass
 - `--probe`: two short-lived containers from `PROBE_IMAGE` (never pulled);
   Vault, DNS and the internet must work, and the box's LAN services (at
   `PROBE_LAN_ADDRESS`, default `auto`: the source address of the default
@@ -9653,6 +9679,13 @@ the key order is kept. A config that needs no change is not written at all.
 - the unit does not have exactly one `ExecStart`, whose program (systemd's
   `path=`) is the binary and whose arguments are the binary and
   `-config /etc/execution-substrate/<service>.json`;
+- another account than root could change what systemd runs for the service: its
+  unit file, a drop-in, or a folder where systemd looks for them
+  ([the look](#how-root-writes-a-services-config-and-tls-files)). `rollback`
+  refuses such a host too. After it has systemd read the drop-in, or the drop-ins
+  without it, the ARS upgrade looks again before it starts ARS. When that look
+  finds something while the old files go back, ARS stays stopped, and the report
+  says so;
 - the service's main process does not see, at the binary's path and at the
   config's, the very file the host has there, compared as the rotation
   compares them, or the service has no main process;
@@ -10251,8 +10284,9 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
   where systemd looks for units (`systemctl show -p UnitPath`): under its name,
   another name of it, or for services in general (`service.d`), whether systemd
   has read them yet or not. No unit file of its name, or of the window's, is in
-  a folder that comes before `/etc/systemd/system`. HashiCorp's apt package
-  `nomad` is not installed;
+  a folder that comes before `/etc/systemd/system`. No settings of the window's
+  units have the section `[Install]`. HashiCorp's apt package `nomad` is not
+  installed;
 - in `/etc/nomad.d`, `nomad.hcl` is the only entry whose name ends in `.hcl` or
   `.json`. Other files, such as `nomad.env`, `tls/` and older copies of
   `nomad.hcl`, may be there;
@@ -10267,11 +10301,12 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
   writes, whatever else is in `/usr/local/libexec/execution-substrate`,
   settings that an operator gave the window's units, the window's note and
   record in `/var/lib/execution-substrate-update-window`, the folders where
-  systemd looks for units, and each folder that leads to one of them, from `/`
-  on, are real files and folders, not links or special files. Each belongs to
-  root, gives group and others no write, and has no ACL. None is immutable,
-  append-only or, for a folder, read-only, and nothing is mounted on one,
-  except on a folder that leads to them.
+  systemd looks for units, the folders there that name units which start with
+  Nomad or the window (`.wants`, `.requires`, `.upholds`), and each folder that
+  leads to one of them, from `/` on, are real files and folders, not links or
+  special files. Each belongs to root, gives group and others no write, and has
+  no ACL. None is immutable, append-only or, for a folder, read-only, and
+  nothing is mounted on one, except on a folder that leads to them.
 
 What a host lacks is no difference: Nomad may not be installed yet, and a
 rollback makes a file or a state folder that is gone.

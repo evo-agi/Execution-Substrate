@@ -1686,8 +1686,12 @@ if args[0] == "show":
         if n == int(open(fail_at).read()):
             sys.stderr.write("Failed to connect to bus: No such file or directory\n")
             sys.exit(1)
+    if args[1:] == ["--property=UnitPath", "--value"]:
+        root = os.path.dirname(STATE)
+        print(os.path.join(root, "etc/systemd/system"), os.path.join(root, "run/systemd/system"))
+        sys.exit(0)
     props = args[2].split("=", 1)[1].split(",")
-    u = units.get(args[1], {})
+    u = {"Names": args[1], **units.get(args[1], {})}
     for p in props:
         print(p + "=" + str(u.get(p, "")))
     sys.exit(0)
@@ -2474,13 +2478,13 @@ func TestRemoteAlphaSPIREAgentTimerAndRefreshGuards(t *testing.T) {
 			}
 		})
 	}
-	// A systemctl failure while status reads the timer, in its own read or in
-	// the hint's read of pin's checks, makes the row fail with systemctl's
+	// A systemctl failure while status reads the timer, in its own read, in its
+	// look at the unit files or in the hint's read of pin's checks, makes the row fail with systemctl's
 	// error; the check returns, so status goes on to its other rows.
 	for _, c := range []struct {
 		name   string
 		failAt int
-	}{{"status_read", 1}, {"hint_read", 3}} {
+	}{{"status_read", 1}, {"look_at_the_unit_files", 3}, {"hint_read", 6}} {
 		t.Run("systemctl_failure_in_the_"+c.name+"_fails_the_timer_row", func(t *testing.T) {
 			t.Parallel()
 			a := newSPIREAgentGuardRoot(t, python, openssl)
