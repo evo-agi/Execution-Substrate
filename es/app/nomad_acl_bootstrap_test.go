@@ -22,12 +22,13 @@ import (
 // for a named leader or can be rerun to finish such a bootstrap, and that
 // neither reuses a saved secret on a Nomad someone else bootstrapped.
 
-// runSetupNomadACLBootstrap runs the setup script's bootstrap_nomad_acl on its
-// own, with sudo running its command as the test user, whose uid the test
-// Nomads run as. aclDir must exist.
+// runSetupNomadACLBootstrap runs the setup script's save_nomad_management_token
+// and bootstrap_nomad_acl on their own, with sudo running its command as the
+// test user, whose uid the test Nomads run as. aclDir must exist.
 func runSetupNomadACLBootstrap(t *testing.T, addr string, caFile string, aclDir string, leaderWaitSeconds int) (string, error) {
 	t.Helper()
-	return runSetupNomadACLSnippet(t, addr, caFile, aclDir, leaderWaitSeconds, os.Geteuid(), `bootstrap_nomad_acl
+	return runSetupNomadACLSnippet(t, addr, caFile, aclDir, leaderWaitSeconds, os.Geteuid(), `save_nomad_management_token
+bootstrap_nomad_acl
 if [[ "${NOMAD_QUALIFY_TOKEN}" == "$(cat "${NOMAD_ACL_MANAGEMENT_TOKEN_FILE}")" ]]; then
   echo "qualify token is the saved management token"
 fi`)
@@ -36,7 +37,7 @@ fi`)
 // runSetupNomadACLSnippet runs a snippet with the setup script's
 // nomad_acl_bootstrap functions and its CPU visibility diagnostics defined,
 // expecting Nomad's listener to belong to nomadUID and its certificate to
-// come from caFile's CA.
+// come from caFile's CA. aclDir's parent stands for Nomad's data directory.
 func runSetupNomadACLSnippet(t *testing.T, addr string, caFile string, aclDir string, leaderWaitSeconds int, nomadUID int, call string) (string, error) {
 	t.Helper()
 	setup := filepath.Join(executionPlatformRepoRootPath(), "scripts", "70_linux_setup.sh")
@@ -55,6 +56,8 @@ eval "$(sed -n '/^# BEGIN nomad_cpu_visibility_diagnostics/,/^# END nomad_cpu_vi
 		"NOMAD_ACL_MANAGEMENT_TOKEN_FILE=" + filepath.Join(aclDir, "management-token"),
 		"NOMAD_LEADER_WAIT_SECONDS=" + strconv.Itoa(leaderWaitSeconds),
 		"NOMAD_SERVICE_UID=" + strconv.Itoa(nomadUID),
+		"NOMAD_FIRST_START=0",
+		"NOMAD_DATA_DIR=" + filepath.Dir(aclDir),
 	}
 	output, err := command.CombinedOutput()
 	return string(output), err
@@ -143,7 +146,7 @@ func TestLinuxSetupBootstrapsNomadACLOnlyOnceNomadNamesALeader(t *testing.T) {
 	// happens.
 	aclDir := newNomadACLDir(t)
 	output, err := runSetupNomadACLBootstrap(t, server.URL, material.caFile, aclDir, 2)
-	if err == nil || !strings.Contains(output, "nomad: no leader within 2s, so ACLs cannot be bootstrapped") {
+	if err == nil || !strings.Contains(output, "nomad: no leader within 2s, so this run stops here") {
 		t.Fatalf("bootstrap went on without a named leader: %v output=%s", err, output)
 	}
 	for _, entry := range snapshot() {
@@ -151,12 +154,10 @@ func TestLinuxSetupBootstrapsNomadACLOnlyOnceNomadNamesALeader(t *testing.T) {
 			t.Fatalf("bootstrap sent more than leader requests to a Nomad without a leader: %v", snapshot())
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(aclDir, "management-token")); !os.IsNotExist(err) {
-		t.Fatalf("bootstrap saved a management token without a leader: %v", err)
-	}
+	unused := readNomadTokenFile(t, filepath.Join(aclDir, "management-token"))
 
 	// Nomad names a leader on the third answer: bootstrap waits for it, then
-	// bootstraps with the secret it saved.
+	// bootstraps with the secret that the run without a leader saved.
 	mu.Lock()
 	log, leaderAnswers, namedAfter = nil, 0, 2
 	mu.Unlock()
@@ -168,7 +169,7 @@ func TestLinuxSetupBootstrapsNomadACLOnlyOnceNomadNamesALeader(t *testing.T) {
 		t.Fatalf("bootstrap requests were %q, want %q", got, want)
 	}
 	saved, err := os.ReadFile(filepath.Join(aclDir, "management-token"))
-	if err != nil || strings.TrimSpace(string(saved)) != bootstrapSecret {
+	if err != nil || strings.TrimSpace(string(saved)) != bootstrapSecret || bootstrapSecret != unused {
 		t.Fatalf("bootstrap did not send the secret it saved: %v", err)
 	}
 }
@@ -255,13 +256,15 @@ func TestNomadACLToolRetriesABootstrapThatNeverTookEffect(t *testing.T) {
 // recordingNomadStandIn is a TLS 1.3 stand-in on loopback with a certificate
 // from fresh Nomad TLS material, run by the test's own user. answer handles
 // each request after it is logged; the log keeps every request's path, token
-// header and body. hellos counts the TLS handshakes clients began.
+// header and body. hellos counts the TLS handshakes clients began. tlsConfig,
+// if set, chooses the TLS settings for each of them.
 type recordingNomadStandIn struct {
 	*httptest.Server
-	material nomadTLSMaterial
-	mu       sync.Mutex
-	log      []string
-	hellos   atomic.Int32
+	material  nomadTLSMaterial
+	mu        sync.Mutex
+	log       []string
+	hellos    atomic.Int32
+	tlsConfig atomic.Pointer[func() (*tls.Config, error)]
 }
 
 func startRecordingNomadStandIn(t *testing.T, answer func(w http.ResponseWriter, r *http.Request, seen int)) *recordingNomadStandIn {
@@ -289,6 +292,9 @@ func startRecordingNomadStandIn(t *testing.T, answer func(w http.ResponseWriter,
 		Certificates: []tls.Certificate{certificate},
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 			standIn.hellos.Add(1)
+			if choose := standIn.tlsConfig.Load(); choose != nil {
+				return (*choose)()
+			}
 			return nil, nil
 		},
 	}
@@ -410,7 +416,7 @@ func TestLinuxSetupBootstrapSendsNoSecretToAPortHolder(t *testing.T) {
 	})
 	notNomads := os.Geteuid() + 1
 	aclDir := newNomadACLDir(t)
-	output, err := runSetupNomadACLSnippet(t, standIn.URL, standIn.material.caFile, aclDir, 5, notNomads, "bootstrap_nomad_acl")
+	output, err := runSetupNomadACLSnippet(t, standIn.URL, standIn.material.caFile, aclDir, 5, notNomads, "save_nomad_management_token\nbootstrap_nomad_acl")
 	if err == nil || !strings.Contains(output, "not owned by Nomad's user (uid "+strconv.Itoa(notNomads)+")") {
 		t.Fatalf("bootstrap did not refuse a listener another user owns: %v output=%s", err, output)
 	}
@@ -418,9 +424,6 @@ func TestLinuxSetupBootstrapSendsNoSecretToAPortHolder(t *testing.T) {
 		if !strings.HasPrefix(request, "GET /v1/status/leader token= ") {
 			t.Fatalf("the port holder received more than leader questions: %q", standIn.requests())
 		}
-	}
-	if _, err := os.Lstat(filepath.Join(aclDir, "management-token")); !os.IsNotExist(err) {
-		t.Fatalf("bootstrap saved a secret for a listener that is not Nomad's: %v", err)
 	}
 
 	// The qualification requests send the management token through
