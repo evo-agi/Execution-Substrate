@@ -350,7 +350,10 @@ func buildResetVaultRulesShellFunctions(env []string) string {
 	functions := `find() {
     return 0
 }
-# The time passes only on the helper's clock.
+# The helper's clock: only sleep moves it. An unset SECONDS is an ordinary
+# variable.
+unset SECONDS
+SECONDS=0
 sleep() {
     printf 'sleep %s\n' "$*" >> "${RESET_RULES_CALLS:-/dev/null}"
     SECONDS=$((SECONDS + $1))
@@ -1614,14 +1617,12 @@ func TestResetVaultRulesWaitForVaultStatusLimits(t *testing.T) {
 		t.Fatalf("wait refusal missing CA message %q: %q", noAnswer, stderr)
 	}
 	log := readResetVaultRulesCalls(t, calls)
-	// One minute: a look, and 30 more with 2 seconds before each. On a slow
-	// machine the looks take time too, so there are fewer.
-	looks := strings.Count(log, "vault status -format=json\n")
-	if looks < 20 || looks > 31 {
-		t.Fatalf("wait made %d status calls, want 31, or a few less:\n%s", looks, log)
+	// One minute: a look, and 30 more with 2 seconds before each.
+	if got := strings.Count(log, "vault status -format=json\n"); got != 31 {
+		t.Fatalf("wait made %d status calls, want 31:\n%s", got, log)
 	}
-	if got := strings.Count(log, "sleep 2\n"); got != looks-1 {
-		t.Fatalf("wait slept %d times with 2, want %d:\n%s", got, looks-1, log)
+	if got := strings.Count(log, "sleep 2\n"); got != 30 {
+		t.Fatalf("wait slept %d times with 2, want 30:\n%s", got, log)
 	}
 	calls2 := filepath.Join(base, "calls-success")
 	env2 := buildResetVaultRulesEnv(t, setupResetVaultRulesFakeBin(t),
@@ -2353,8 +2354,8 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 		if strings.Contains(log, "vault operator") {
 			t.Fatalf("vault unreachable ran operator:\n%s", log)
 		}
-		if got := strings.Count(log, "sleep 2\n"); got < 19 || got > 30 {
-			t.Fatalf("vault unreachable slept %d times, want 30, or a few less on a slow machine:\n%s", got, log)
+		if got := strings.Count(log, "sleep 2\n"); got != 30 {
+			t.Fatalf("vault unreachable slept %d times, want 30:\n%s", got, log)
 		}
 		backup := f.raft + ".remote-alpha-reset-backup-20260102T030405Z"
 		if got := mustRead(t, filepath.Join(backup, "raft.db")); got != "old raft bytes\n" {
