@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 func TestRemoteAlphaStageESBinariesLocalUploadTreeStopsAtTheFirstFailedStep(t *testing.T) {
@@ -98,6 +100,7 @@ if remote_alpha_deploy_es_binaries_stage_make_local_payload_tree %q; then echo "
 // clone itself was made under the test's umask, with group and others'
 // write taken off, as the build requires of a clone's .git.
 func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		prepare func(t *testing.T, r *agsBuildRepo)
@@ -129,7 +132,9 @@ func TestRemoteAlphaStageESBinariesPayloadIsBuiltFromTheCommitOfHEAD(t *testing.
 		}, says: "remote alpha ES binary deployment build refused: the checkout changes files of commit <commit>, which is what the build builds: " +
 			deployBuildPython + " differs from the commit; commit or stash the changes; nothing was built"},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r, _ := newDeployScriptsRepo(t)
 			r.fakeGo("go1.26.12", r.commit, "false")
 			tc.prepare(t, r)
@@ -247,9 +252,7 @@ func newDeployScriptsRepo(t *testing.T) (*agsBuildRepo, map[string][]byte) {
 	} {
 		data := []byte(mustRead(t, repoPath(name)))
 		path := filepath.Join(r.repo, filepath.FromSlash(name))
-		if err := os.WriteFile(path, data, mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, path, data, mode)
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -274,6 +277,7 @@ func newDeployScriptsRepo(t *testing.T) (*agsBuildRepo, map[string][]byte) {
 // builds is a go that rewrites the worktree's scripts, after the build's
 // comparison of the checkout.
 func TestRemoteAlphaStageESBinariesUploadTreeTakesTheScriptsFromTheBuildsClone(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		prepare func(t *testing.T, r *agsBuildRepo, scripts map[string][]byte, bin string)
@@ -306,7 +310,9 @@ func TestRemoteAlphaStageESBinariesUploadTreeTakesTheScriptsFromTheBuildsClone(t
 			writeExecutable(t, bin, "go", fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = build ]; then\n%sfi\nexec %q \"$@\"\n", swap, filepath.Join(r.state, "go")))
 		}},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r, scripts := newDeployScriptsRepo(t)
 			r.fakeGo("go1.26.12", r.commit, "false")
 			bin := filepath.Join(t.TempDir(), "bin")
@@ -375,6 +381,7 @@ if remote_alpha_deploy_es_binaries_stage_make_local_upload_tree %q; then echo "t
 // refuses one that is already there, as it refuses an existing payload
 // folder, and builds nothing.
 func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testing.T) {
+	t.Parallel()
 	r, _ := newDeployScriptsRepo(t)
 	r.fakeGo("go1.26.12", r.commit, "false")
 	upload := filepath.Join(t.TempDir(), "upload")
@@ -407,6 +414,7 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesAnExistingScriptsFolder(t *testi
 // scripts folder, on the way to all three judged files, is named once (N8-2
 // and N95-6 of checks 08 and 09: it was named once for each).
 func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *testing.T) {
+	t.Parallel()
 	r, _ := newDeployScriptsRepo(t)
 	r.fakeGo("go1.26.12", r.commit, "false")
 	folder := filepath.Join(r.repo, "scripts")
@@ -453,6 +461,7 @@ func TestRemoteAlphaDeployESBinariesBuildRefusesStageScriptsOthersCanWrite(t *te
 // builds, and the host refuses sudo, so the stage stops after the build
 // and writes its record.
 func TestRemoteAlphaESBinaryDeploymentStageRecordsTheCommitItBuilt(t *testing.T) {
+	t.Parallel()
 	r, _ := newDeployScriptsRepo(t)
 	r.fakeGo("go1.26.12", r.commit, "false")
 	built := r.commit
@@ -506,6 +515,7 @@ remote_alpha_deploy_es_binaries_stage_main --ssh-target fake-target --run-id hea
 // and the stage runs on the fake host through the check: no batch carries
 // the worktree's text, and the record's SHA-256s are the commit's.
 func TestRemoteAlphaESBinaryDeploymentStageSendsRootOnlyTheCommitsText(t *testing.T) {
+	t.Parallel()
 	r, scripts := newDeployScriptsRepo(t)
 	r.fakeGo("go1.26.12", r.commit, "false")
 	tmpDir := t.TempDir()

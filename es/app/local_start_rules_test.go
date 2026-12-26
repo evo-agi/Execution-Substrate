@@ -956,7 +956,7 @@ finally:
     module.open = real_open
 if [entry.id for entry in mounts] != [36, 39, 40, 41]:
     raise AssertionError(f"mount_table kept {[entry.id for entry in mounts]!r}")
-if opened_paths != [(module.MOUNT_TABLE, {"encoding": "utf-8", "errors": "surrogateescape"})]:
+if opened_paths != [(module.MOUNT_TABLE, {"encoding": "utf-8", "errors": "surrogateescape", "newline": "\n"})]:
     raise AssertionError(f"mount_table opened {opened_paths!r}")
 
 class FakeMountIdOS:

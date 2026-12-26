@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // linuxSetupFunction returns one function of the Linux setup.
@@ -33,6 +35,7 @@ func nomadReleaseBlock(t *testing.T) string {
 // The setup installs the Nomad release that CI runs ES against, from the
 // same archive, and nothing else installs Nomad.
 func TestLinuxSetupInstallsTheNomadThatCITests(t *testing.T) {
+	t.Parallel()
 	block := nomadReleaseBlock(t)
 	workflow := mustRead(t, repoPath(".github/workflows/go.yml"))
 	pins := regexp.MustCompile(`fetch https://releases\.hashicorp\.com/nomad/([0-9.]+)/nomad_([0-9.]+)_linux_amd64\.zip nomad\.zip ([0-9a-f]{64})\n`).FindAllStringSubmatch(workflow, -1)
@@ -124,6 +127,7 @@ const (
 )
 
 func TestLinuxSetupFetchesOnlyThePinnedNomad(t *testing.T) {
+	t.Parallel()
 	block := nomadReleaseBlock(t)
 	for _, test := range []struct {
 		name, machine, digest, arch, refusal string
@@ -138,7 +142,9 @@ func TestLinuxSetupFetchesOnlyThePinnedNomad(t *testing.T) {
 		{"another machine", "riscv64", nomadAMD64Digest, "", "nomad: no release of Nomad 2.1.1 is pinned for riscv64"},
 		{"no network", "x86_64", nomadAMD64Digest, "amd64", "curl: no route"},
 	} {
+		test := test
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			if test.name == "no network" {
 				if err := os.WriteFile(filepath.Join(root, "offline"), nil, 0o600); err != nil {
@@ -168,6 +174,7 @@ if nomad_release_fetch "$ROOT/out"; then echo fetched; else echo refused; fi
 }
 
 func TestLinuxSetupNomadServiceUnit(t *testing.T) {
+	t.Parallel()
 	output, err := setupHarness(t, t.TempDir(), nomadReleaseBlock(t), "nomad_service_unit\n")
 	want := `# Managed by Execution Substrate scripts/70_linux_setup.sh.
 [Unit]
@@ -201,6 +208,7 @@ WantedBy=multi-user.target
 }
 
 func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		// installed and other are the versions at the pinned place and at
@@ -216,16 +224,16 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 		{"the same version elsewhere", "", "2.1.1", nomadAMD64Digest, "elsewhere"},
 		{"an archive with another digest", "", "", nomadARM64Digest, "an archive"},
 	} {
+		test := test
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			for folder, version := range map[string]string{"local": test.installed, "bin": test.other} {
 				if err := os.MkdirAll(filepath.Join(root, folder), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				if version != "" {
-					if err := os.WriteFile(filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\n[[ $* == version ]] && echo 'Nomad v"+version+"' && echo more\n"), 0o755); err != nil {
-						t.Fatal(err)
-					}
+					testutil.WriteExecutable(t, filepath.Join(root, folder, "nomad"), []byte("#!/bin/bash\n[[ $* == version ]] && echo 'Nomad v"+version+"' && echo more\n"), 0o755)
 				}
 			}
 			functions := nomadReleaseBlock(t) + linuxSetupFunction(t, "install_nomad_release") +
@@ -277,6 +285,7 @@ func TestLinuxSetupInstallsNomadOnlyWhereThereIsNone(t *testing.T) {
 // Root runs the pinned program, so the setup neither keeps nor writes one that
 // someone else could change.
 func TestLinuxSetupInstallsNomadOnlyWhereOnlyRootCanChangeIt(t *testing.T) {
+	t.Parallel()
 	const (
 		file   = "Remove it (sudo rm PATH)"
 		folder = "Put a folder there that only root can change (sudo chown root:root PATH && sudo chmod go-w PATH)"
@@ -296,7 +305,9 @@ func TestLinuxSetupInstallsNomadOnlyWhereOnlyRootCanChangeIt(t *testing.T) {
 		"a link to nowhere for the program":    {"ln -sf /nowhere local/nomad", "local/nomad", "", file},
 		"a folder for the program":             {"rm local/nomad; mkdir local/nomad", "local/nomad", "", file},
 	} {
+		test := test
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			binary := "$ROOT/local/nomad"
 			if test.path == "usr" {
@@ -321,6 +332,7 @@ func TestLinuxSetupInstallsNomadOnlyWhereOnlyRootCanChangeIt(t *testing.T) {
 }
 
 func TestLinuxSetupInstallsTheUpdateWindowFromACopyOnlyRootCanChange(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	scripts := filepath.Join(root, "clone", "scripts")
 	if err := os.MkdirAll(filepath.Join(scripts, "internal"), 0o777); err != nil {

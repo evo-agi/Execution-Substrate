@@ -20,6 +20,7 @@ import (
 // test holds it to that, real go builds, so that a go that starts to record
 // them, or a check that starts to see them, shows up here.
 func TestBuildSettingsCheckSeesOnlyWhatTheBuildInfoRecords(t *testing.T) {
+	t.Parallel()
 	// Each copy of the block says what the check does not see, and names
 	// this test.
 	for _, carrier := range sharedBuildBlockCarriers {
