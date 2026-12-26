@@ -262,7 +262,7 @@ scripts/01_bringup.sh up
 
 What this does:
 
-- makes `BRINGUP_DIR`, where it keeps its own state, for you only: mode 0700 and no access control list, also when the folder exists. A folder that you name there must hold nothing else and be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), "Paths a service trusts"); the refusal begins with `Bring-up start refused:`. The default is `.tmp/bringup` in this repository
+- makes `BRINGUP_DIR`, where it keeps its own state, for you only: mode 0700 and no access control list, also when the folder exists. It refuses a folder of another user, also when you are root. A folder that you name there must hold nothing else and be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), "Paths a service trusts"); the refusal begins with `Bring-up start refused:`. The default is `.tmp/bringup` in this repository
 - verifies Docker readiness (`docker info`)
 - regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path; that image currently bundles `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs` even though the minimal operator path starts only ARS, EGS, AGS, and ES
 - proves that Docker host networking can actually reach host loopback from a container before continuing; on a user-namespace-remapped Docker daemon, Docker refuses host networking (`cannot share the host's network namespace when user namespaces are enabled`), so bring-up stops here before starting any service. Rootless Docker is untested and unsupported for bring-up

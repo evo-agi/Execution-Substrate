@@ -25,9 +25,9 @@ Usage:
 
 Environment:
   BRINGUP_PROFILE=full|prepare-only   default: full
-  BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root; up refuses one that
-                                      someone other than root and you can write or replace,
-                                      and makes it yours only (mode 0700)
+  BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root; up refuses one of
+                                      another user, or that someone other than root and you can
+                                      write or replace, and makes it yours only (mode 0700)
   READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency; ARS's starts
                                       once its launcher's storage check has passed
 
@@ -231,8 +231,7 @@ start_managed_service() {
     echo "${service} is already running under ${pid_file}" >&2
     return 1
   fi
-  rm -f "${pid_file}" "${log_file}"
-  (umask 077 && : >"${pid_file}" && : >"${log_file}")
+  new_private_file "${pid_file}" && new_private_file "${log_file}" || return 1
 
   echo "==> starting ${service}"
   echo "logs: ${log_file}"

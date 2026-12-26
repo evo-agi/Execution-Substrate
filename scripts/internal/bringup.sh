@@ -688,7 +688,8 @@ bringup_nomad_acl_dir() {
 
 # private_folder <folder>: make the folder, or take one that exists, for its
 # owner only: mode 0700 and no access control list. What is made in a folder
-# inherits its list, and then the umask does not count. A link is not followed.
+# inherits its list, and then the umask does not count. A link is not followed,
+# and a folder of another user is refused, also when root asks.
 private_folder() {
   (umask g-w,o-w && mkdir -p -m 0700 -- "$1") && python3 -I -X utf8 - "$1" <<'PY'
 import errno
@@ -699,6 +700,8 @@ import sys
 folder = sys.argv[1]
 try:
     opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if os.fstat(opened).st_uid != os.geteuid():
+        raise PermissionError(errno.EPERM, "it belongs to another user")
     os.fchmod(opened, 0o700)
 except OSError as err:
     sys.exit(f"bring-up: cannot keep {folder} for its owner only ({err.strerror}): it must be a folder of yours and no link")
@@ -712,6 +715,12 @@ for name in ("system.posix_acl_default", "system.posix_acl_access"):
         if err.errno not in (errno.ENODATA, errno.EOPNOTSUPP):
             raise
 PY
+}
+
+# new_private_file <path>: an empty file for its owner only, in place of what
+# has that name. noclobber makes a new file and follows no link.
+new_private_file() {
+  rm -f -- "$1" && (umask 077 && set -o noclobber && : >"$1")
 }
 
 # make_bringup_dir makes BRINGUP_DIR, where bring-up keeps its Nomad's config

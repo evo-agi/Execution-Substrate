@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -65,5 +66,81 @@ func TestPrivateFolderIsItsOwnersOnly(t *testing.T) {
 			t.Errorf("exists=%v: the folder has mode %04o, a list: %v, and a file made in it has a list: %v; want 0700 and no list",
 				exists, info.Mode().Perm(), testacl.Has(t, folder), testacl.Has(t, filepath.Join(folder, "file")))
 		}
+	}
+}
+
+// TestPrivateFolderRefusesAnotherUsersFolder: also when root asks, who could
+// change its mode.
+func TestPrivateFolderRefusesAnotherUsersFolder(t *testing.T) {
+	folder := filepath.Join(remoteAlphaOutputDirTempDir(t), "a folder")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	remoteAlphaOutputDirGive(t, folder, remoteAlphaOutputDirOtherAccount, "0755")
+	ask := []string{"/bin/bash", "-c", `source scripts/internal/bringup.sh && private_folder "$1"`, "bash", folder}
+	for name, args := range map[string][]string{"the user": ask, "root": append([]string{"sudo", "-n"}, ask...)} {
+		if os.Geteuid() == 0 {
+			args = ask
+		}
+		command := exec.Command(args[0], args[1:]...)
+		command.Dir = executionSubstrateRepoRoot
+		output, err := command.CombinedOutput()
+		if want := "bring-up: cannot keep " + folder + " for its owner only (it belongs to another user): it must be a folder of yours and no link\n"; err == nil || string(output) != want {
+			t.Errorf("%s: %v %s, want %q", name, err, output, want)
+		}
+		if info, err := os.Stat(folder); err != nil || info.Mode().Perm() != 0o755 {
+			t.Errorf("%s: the folder was changed: %v %v", name, info, err)
+		}
+	}
+}
+
+// TestPrivateFolderKnowsWhenAListIsGone: on Linux a folder without a list and a
+// file system that knows none are fine, and any other error is a refusal.
+func TestPrivateFolderKnowsWhenAListIsGone(t *testing.T) {
+	for answer, fine := range map[string]bool{"ENODATA": true, "EOPNOTSUPP": true, "EIO": runtime.GOOS != "linux"} {
+		command := exec.Command("/bin/bash", "-c", `source scripts/internal/bringup.sh
+python3() { { printf 'import errno, os\ndef answer(*_): raise OSError(errno.%s, "")\nos.removexattr = answer\n' "${ANSWER}"; cat; } | command python3 "$@"; }
+private_folder "$1"`, "bash", filepath.Join(t.TempDir(), "a folder"))
+		command.Dir, command.Env = executionSubstrateRepoRoot, append(os.Environ(), "ANSWER="+answer)
+		if output, err := command.CombinedOutput(); (err == nil) != fine {
+			t.Errorf("%s: %v %s, want it to be fine: %v", answer, err, output, fine)
+		}
+	}
+}
+
+// TestNewPrivateFileIsANewFile: new_private_file puts an empty file for its
+// owner only in place of a link, which it does not follow, or of another file.
+func TestNewPrivateFileIsANewFile(t *testing.T) {
+	dir := t.TempDir()
+	other, link, missing := filepath.Join(dir, "other"), filepath.Join(dir, "a link"), filepath.Join(dir, "a link to nothing")
+	if err := os.WriteFile(other, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for path, to := range map[string]string{link: other, missing: filepath.Join(dir, "nothing")} {
+		if err := os.Symlink(to, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(path string) ([]byte, error) {
+		command := exec.Command("/bin/bash", "-c", `umask 000; source scripts/internal/bringup.sh && new_private_file "$1"`, "bash", path)
+		command.Dir = executionSubstrateRepoRoot
+		return command.CombinedOutput()
+	}
+	for _, path := range []string{link, missing, filepath.Join(dir, "a new one"), other} {
+		if path == other {
+			if content, err := os.ReadFile(other); err != nil || string(content) != "precious" {
+				t.Errorf("the file that the link names was changed: %q %v", content, err)
+			}
+		}
+		output, err := run(path)
+		if err != nil || len(output) != 0 {
+			t.Errorf("%s: %v %s", path, err, output)
+		}
+		if info, err := os.Lstat(path); err != nil || info.Mode() != 0o600 || info.Size() != 0 {
+			t.Errorf("%s is no empty file for its owner only: %v %v", path, info, err)
+		}
+	}
+	if output, err := run(dir); err == nil {
+		t.Errorf("a folder: %s, want a refusal", output)
 	}
 }

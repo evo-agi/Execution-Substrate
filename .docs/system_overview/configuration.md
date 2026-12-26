@@ -140,7 +140,12 @@ can write.
   makes in it, for its owner only: mode 0700 and no access control list. It
   does so at every start and removes a list that it finds, one for new files
   included, so name a folder that holds nothing else, and run `check`, `down`
-  and `scripts/70_diagnostics.sh` as the same user.
+  and `scripts/70_diagnostics.sh` as the same user. A link or a folder of
+  another user in place of `BRINGUP_DIR` or of `pids`, `logs` or `nomad-acl` in
+  it is refused, also when root runs `up`. The files that `up` writes there are
+  new ones each time, except for the tokens in `nomad-acl`. It leaves other
+  files as they are, so when another user could write the folder until now,
+  start with a new one.
 - Where a service runs as root, as ES does in supported-local, and the
   launcher does not, the launcher runs that check as root through `sudo -n`
   when sudo asks for no password, because the retained-result key may lie in

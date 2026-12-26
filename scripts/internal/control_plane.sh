@@ -142,6 +142,7 @@ ensure_control_plane_image() {
   fi
 
   mkdir -p "$(dirname "${log_file}")"
+  new_private_file "${log_file}" || return 1
   if ! docker build --build-arg "TARGETARCH=${target_arch}" -t "${image}" -f "${dockerfile}" "${repo_root}" >"${log_file}" 2>&1; then
     echo "control-plane image build failed; see ${log_file}" >&2
     return 1
@@ -1055,6 +1056,7 @@ PY
 
   proof_path="${BRINGUP_DIR}/staging-invariant.json"
   mkdir -p "$(dirname "${proof_path}")"
+  new_private_file "${proof_path}" || return 1
   python3 -I -X utf8 - <<'PY' "${proof_path}" "${staging_root}" "${results_root}" "${roots_profile}"
 import json
 import pathlib
