@@ -40,6 +40,7 @@ func eventTexts(t *testing.T, report map[string]any) []string {
 // systemctl which can't say what every service does is a failed read: the
 // restored host doesn't count as healthy, and the report says why.
 func TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, actions, why string
 		services           map[string]any
@@ -52,6 +53,7 @@ func TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy(t *testing.T) {
 		{"no answer and no message", `exit 4`,
 			"services: systemctl is-active answered for 0 of 9 services: exit code 4 and no message", map[string]any{}},
 	} {
+		tc := tc
 		wantState := func(t *testing.T, label string, raw any, health any) {
 			t.Helper()
 			want := map[string]any{"services": tc.services, "health": health, "error": tc.why}
@@ -60,6 +62,7 @@ func TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy(t *testing.T) {
 			}
 		}
 		t.Run("rollback, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			if _, stderr, code := h.apply(); code != 0 {
 				t.Fatalf("apply exited %d: %s", code, stderr)
@@ -74,6 +77,7 @@ func TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy(t *testing.T) {
 			wantState(t, "rollback after", rollbackJSON(t, stdout)["after"], wantHostState("active", "active")["health"])
 		})
 		t.Run("apply with a whole restore, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			wrapSystemctlForPartialAnswer(t, h, tc.actions)
 			h.mark("acl-check-fails", "")
@@ -86,6 +90,7 @@ func TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy(t *testing.T) {
 			wantState(t, "after_rollback", summary["after_rollback"], wantHostState("active", "active")["health"])
 		})
 		t.Run("apply with a failed restore, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			wrapSystemctlForPartialAnswer(t, h, tc.actions)
 			h.mark("acl-check-fails", "")
@@ -102,12 +107,15 @@ echo keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 // TestRemoteAlphaUpgradeESRestoreNeedsReadyAnswers holds the plain case: every
 // file is back and the state can be read, but a service isn't ready.
 func TestRemoteAlphaUpgradeESRestoreNeedsReadyAnswers(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, marker, content string }{
 		{"ES is not ready", "es-health-body", `{"status":"unhealthy","ready":false}`},
 		{"AGS is not ready", "ags-health-body", `{"status":"unhealthy","ready":false}`},
 		{"neither answers", "unhealthy", ""},
 	} {
+		tc := tc
 		t.Run("rollback, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			if _, stderr, code := h.apply(); code != 0 {
 				t.Fatalf("apply exited %d: %s", code, stderr)
@@ -123,6 +131,7 @@ func TestRemoteAlphaUpgradeESRestoreNeedsReadyAnswers(t *testing.T) {
 			}
 		})
 		t.Run("apply, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			h.mark("acl-check-fails", "")
 			h.mark("body-for-later", tc.content)
@@ -142,6 +151,7 @@ func TestRemoteAlphaUpgradeESRestoreNeedsReadyAnswers(t *testing.T) {
 // TestRemoteAlphaUpgradeESRestoreNeedsNomadToStart: when Nomad doesn't start
 // again, ES isn't started either, and the restore has failed.
 func TestRemoteAlphaUpgradeESRestoreNeedsNomadToStart(t *testing.T) {
+	t.Parallel()
 	h := esRulesHost(t)
 	if _, stderr, code := h.apply(); code != 0 {
 		t.Fatalf("apply exited %d: %s", code, stderr)
@@ -164,6 +174,7 @@ func TestRemoteAlphaUpgradeESRestoreNeedsNomadToStart(t *testing.T) {
 // TestRemoteAlphaUpgradeESRestoreNamesFilesAbsentAtBackup: a file that the
 // backup holds as absent is named in the result of the whole restore.
 func TestRemoteAlphaUpgradeESRestoreNamesFilesAbsentAtBackup(t *testing.T) {
+	t.Parallel()
 	got := esRulesProbe[struct {
 		Result map[string]any `json:"result"`
 	}](t, `
@@ -185,8 +196,10 @@ print(json.dumps({"result": m.restore_host("/backup", lambda message: None)}))
 // TestRemoteAlphaUpgradeESFailedRestoreNeverSaysRestored: no line of the
 // output and no event says that the files are back when one of them isn't.
 func TestRemoteAlphaUpgradeESFailedRestoreNeverSaysRestored(t *testing.T) {
+	t.Parallel()
 	const incomplete = " is incomplete: 1 path(s) not back; es and nomad stay stopped"
 	t.Run("apply", func(t *testing.T) {
+		t.Parallel()
 		h := esRulesHost(t)
 		h.mark("acl-check-fails", "")
 		wrapACLSetupCheck(t, h, `rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
@@ -205,6 +218,7 @@ echo keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 		}
 	})
 	t.Run("rollback", func(t *testing.T) {
+		t.Parallel()
 		h := esRulesHost(t)
 		if _, stderr, code := h.apply(); code != 0 {
 			t.Fatalf("apply exited %d: %s", code, stderr)
@@ -225,6 +239,7 @@ echo keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`)
 // summary from being written, for example a disk that turned read-only, must
 // not keep the report from being printed.
 func TestRemoteAlphaUpgradeESReportSurvivesAnUnwritableSummary(t *testing.T) {
+	t.Parallel()
 	const blockSummary = `for dir in "$FAKE_HOST_ROOT"/var/backups/execution-substrate-es-upgrade/*/; do mkdir "${dir}summary.json"; done`
 	for _, tc := range []struct{ name, actions, result, line string }{
 		{"the upgrade is applied", "", "applied", "apply finished with result applied; "},
@@ -234,7 +249,9 @@ rm -rf "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
 mkdir "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support"
 echo keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`, "rollback_failed", "apply failed; result rollback_failed; "},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			wrapACLSetupCheck(t, h, blockSummary+"\n"+tc.actions)
 			stdout, stderr, code := h.apply()
@@ -256,6 +273,7 @@ echo keep > "$FAKE_HOST_ROOT/usr/local/bin/es-runtime-support/keep"`, "rollback_
 // places that say whether the output was lost: the printed report says that it
 // was not, and the summary says so when the report itself could not be printed.
 func TestRemoteAlphaUpgradeESSummaryKnowsWhetherTheReportWasSeen(t *testing.T) {
+	t.Parallel()
 	got := esRulesProbe[struct {
 		Printed struct {
 			OutputLost *bool `json:"output_lost"`
@@ -294,6 +312,7 @@ os.write(keep, json.dumps(answer).encode())
 // down there, or an answer that isn't good there, is never a good end, also
 // when everything was ready a moment before.
 func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
+	t.Parallel()
 	// Each row's actions run at the first question about all services after the
 	// marker is set, which is the one for the report. The state before it is good.
 	const answer = "rm -f \"$FAKE_STATE/services-cut-short\"\n"
@@ -319,6 +338,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 		{"systemd answers ten times", "printf 'active\\n%.0s' 1 2 3 4 5 6 7 8 9 10; exit 0",
 			"the host's state could not be read in full (services: systemctl is-active answered for 10 of 9 services: exit code 0 and no message)"},
 	} {
+		tc := tc
 		check := func(t *testing.T, state map[string]any, nomad, stdout, stderr, line string) {
 			t.Helper()
 			if !strings.HasSuffix(strings.TrimSpace(stderr), line) {
@@ -336,6 +356,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 			}
 		}
 		t.Run("rollback, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			if _, stderr, code := h.apply(); code != 0 {
 				t.Fatalf("apply exited %d: %s", code, stderr)
@@ -351,6 +372,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 				"remote alpha ES upgrade refused: "+tc.problem+", after the rollback")
 		})
 		t.Run("apply with a whole restore, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			wrapSystemctlForPartialAnswer(t, h, tc.actions+"\nexec \"$0\" \"$@\"")
 			h.mark("acl-check-fails", "")
@@ -367,6 +389,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 			}
 		})
 		t.Run("good apply, "+tc.name, func(t *testing.T) {
+			t.Parallel()
 			h := esRulesHost(t)
 			wrapSystemctlForPartialAnswer(t, h, tc.actions+"\nexec \"$0\" \"$@\"")
 			wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
@@ -394,6 +417,7 @@ func TestRemoteAlphaUpgradeESLastLookDecides(t *testing.T) {
 // only in the look that the report shows, and active in every later one, is
 // still not a good end, and each of the nine services counts.
 func TestRemoteAlphaUpgradeESTheReportedLookIsTheOneJudged(t *testing.T) {
+	t.Parallel()
 	services := []string{"ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker"}
 	for _, down := range services {
 		var words []string
@@ -464,6 +488,7 @@ func TestRemoteAlphaUpgradeESTheReportedLookIsTheOneJudged(t *testing.T) {
 // good apply when the health answers can't even be asked for: a report, a
 // summary and one line, no traceback.
 func TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState(t *testing.T) {
+	t.Parallel()
 	h := esRulesHost(t)
 	wrapSystemctlForPartialAnswer(t, h, `rm "$FAKE_STATE/services-cut-short" "$FAKE_HOST_ROOT/etc/execution-substrate/healthcheck.env"; exec "$0" "$@"`)
 	wrapACLSetupCheck(t, h, `touch "$FAKE_STATE/services-cut-short"`)
@@ -485,6 +510,7 @@ func TestRemoteAlphaUpgradeESGoodApplyReportsAnUnreadableState(t *testing.T) {
 // TestRemoteAlphaUpgradeESRestoreAsksAgain holds the two waits of a restore:
 // Nomad may name its leader, and ES may answer as ready, only after a while.
 func TestRemoteAlphaUpgradeESRestoreAsksAgain(t *testing.T) {
+	// Not parallel: it counts the asks within a one-second restore wait.
 	for _, tc := range []struct {
 		name, url, marker, content string
 		// The wait asks twice in the second that the tests give it. ES is asked

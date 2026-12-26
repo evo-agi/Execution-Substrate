@@ -7465,6 +7465,13 @@ material must remain root-only on the remote host. It must not be copied into:
 If init or unseal material cannot be handled that way, the slice must stop
 instead of widening evidence or secret persistence.
 
+This posture, the reset helper below and the workload-auth bootstrap are for
+the Vault that workloads log in to. The Vault that keeps the services' own
+secrets is another one, with a setup, an unseal key and rules of its own:
+`scripts/vault_setup.sh`, in the contract [secret store](secret_store.md),
+section 7. A host runs one Vault at a time, so setting that one up stops this
+one. The reset helper and the workload-auth bootstrap must not be used on it.
+
 ### Disposable Vault reset/rebootstrap helper
 
 When the Remote Alpha Vault contents are disposable and the Shamir unseal key
@@ -7496,9 +7503,29 @@ Required behavior for this helper:
   it
 - recreate the raft path for the Vault service user and group with restrictive
   permissions
+- run the Vault CLI only against an `https://` address and with a CA file that
+  the operator can read, so that Vault's certificate is always checked before
+  the CLI sends anything. The CA file is the one named by `--vault-cacert`,
+  else by `VAULT_CACERT`, else by `tls_client_ca_file` or `tls_ca_file` in
+  Vault's config. Without such an address or file, `--execute-reset` and
+  `--unseal-only` refuse before they change anything, and `--dry-run` says so
+  and does not ask Vault for its status
+- give the Vault CLI only `PATH`, `TERM`, that address, that CA file and the
+  operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
+  that does not exist. No other setting of the operator reaches the CLI: no
+  other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
+  saved HCP session
+- when Vault runs, ask it for its status before the confirmation of
+  `--execute-reset`, and refuse when no answer comes with that address and CA
+  file. When another Vault still answers there once the service has stopped,
+  move nothing and leave the service stopped
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
-  the output
+  the output. Ask the operator to be ready for the new key and token before the
+  stop, and wait for nobody between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it
+- stop the new Vault again when the reset ends before that init has succeeded:
+  no answer, a failed start or init, Ctrl-C
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7537,6 +7564,55 @@ the repo-supported workload-auth checker after unseal, and print the Mac-side
 Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
+
+After a lost connection, do not count on that stop. The helper can end before
+it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
+stop it at all: after a lost connection `sudo` asks for the password again,
+even when it was given shortly before. The helper also cannot stop it when it
+is killed outright (`kill -9`). A new Vault that was stopped starts again with
+the host when its service is enabled. In all of these cases, run
+`--execute-reset` again without delay, or keep Vault stopped with
+`sudo systemctl disable --now vault`.
+
+The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
+helper refuses there, the operator runs it on the host with the option that
+its message names:
+
+1. Copy the helper from the checkout to the operator's home on the host, and
+   log in there:
+
+   ```bash
+   scp scripts/remote_alpha_reset_disposable_vault.sh <ssh-target>:
+   ssh <ssh-target>
+   ```
+
+2. If only Vault's account can read Vault's CA file, make a copy that the
+   operator can read. A CA certificate is not secret, but keep the copy in the
+   operator's own home, where nobody else can replace it:
+
+   ```bash
+   sudo install -m 0600 -o "$(id -un)" <vault-ca-file> "$HOME/vault-ca.pem"
+   ```
+
+3. Look first: when Vault runs, the dry run must show its status. Then reset:
+
+   ```bash
+   bash remote_alpha_reset_disposable_vault.sh --dry-run --vault-cacert "$HOME/vault-ca.pem"
+   bash remote_alpha_reset_disposable_vault.sh --execute-reset --vault-cacert "$HOME/vault-ca.pem"
+   ```
+
+4. Remove both files:
+
+   ```bash
+   rm remote_alpha_reset_disposable_vault.sh "$HOME/vault-ca.pem"
+   ```
+
+To unseal only, neither the helper nor a copy is needed. Root can read the CA
+file:
+
+```bash
+sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>
+```
 
 After a manual reset/rebootstrap, operators must refresh Infrastructure
 Manager evidence from the Mac side before treating runtime-identity readiness
@@ -8724,6 +8800,15 @@ included, and a result the older ES retained is never served through ES
 (`result_unavailable` while Nomad holds a job that names the caller as its
 submitter, `execution_not_found` otherwise); the operator can still read
 both on the host.
+
+A rollback to an ES that gives its runs a login for Vault (`es.json` has
+`workload_vault_auth`) brings back that login's settings and not the Vault it
+was for. Where `scripts/vault_setup.sh` has set up the services' own Vault
+since ([secret store](secret_store.md), section 7), a run of that ES that reads
+a secret from Vault fails, while the ES answers as ready. The runbook
+[Secret Store Setup](../../.runbooks/system/Governed%20Execution%20ES%20Secret%20Store%20Setup.md),
+"Rolling ES back", says how to find out before a rollback and what the ways out
+are.
 
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go`,

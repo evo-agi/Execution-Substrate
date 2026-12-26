@@ -22,6 +22,7 @@ import (
 // the path judge refuses a folder on it, while the same image attached with
 // -owners on and a folder on the system's own volume pass.
 func TestScriptsBuildsReadMacOSVolumeOwnership(t *testing.T) {
+	t.Parallel()
 	work := t.TempDir()
 	image := filepath.Join(work, "volume.dmg")
 	hdiutil := func(args ...string) {
