@@ -32,8 +32,9 @@ import (
 // core on a host-shaped folder: the box's ags.json (the example config with
 // that one entry and a key of its own), an installed AGS binary that only
 // carries Go build info, the rotation's fake systemctl, a fake curl, and a
-// payload whose agsconfigcheck is the real one, built from this checkout,
-// so that the verdicts on the config are AGS's own config.Load.
+// payload whose agsconfigcheck answers like an older build's checker, which
+// calls only AGS's own config.Load; the tests of the folder rule use the real
+// checker built from this checkout.
 
 const (
 	upgradeServicePython  = "scripts/internal/remote_alpha_upgrade_service.py"
@@ -677,7 +678,7 @@ func runChecker(t *testing.T, checker, path string) (bool, string) {
 func TestAGSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 	t.Parallel()
 
-	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 	before := h.tree()
 	report := h.requireCheck("ready")
 	requireSameTree(t, "check", before, h.tree())
@@ -733,7 +734,7 @@ func TestAGSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 func TestAGSUpgradeRunsTheCheckerOutsideRun(t *testing.T) {
 	t.Parallel()
 
-	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 	marker := filepath.Join(h.state, "paused")
 	h.env = append(h.env, "SERVICE_UPGRADE_TEST_PAUSE_AT=config-check-written", "SERVICE_UPGRADE_TEST_PAUSE_MARKER="+marker)
 	cmd := h.command("check", "--payload", h.payload, "--commit", agsUpgradeCommit)
@@ -947,7 +948,7 @@ func TestAGSUpgradeRefusesAnAGSAccountThatIsRoot(t *testing.T) {
 func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
 	oldConfig := h.read(agsUpgradeConfig)
 	report := h.upgrade()
@@ -1017,7 +1018,7 @@ func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 
 	t.Run("a config already moved keeps its bytes", func(t *testing.T) {
 		t.Parallel()
@@ -1162,7 +1163,7 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 func TestAGSUpgradeRollback(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 
 	t.Run("puts both files back once", func(t *testing.T) {
 		t.Parallel()
@@ -1296,7 +1297,7 @@ func TestAGSUpgradeRollback(t *testing.T) {
 func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	for _, tc := range []struct {
 		name    string
 		prepare func(h *agsHost)
@@ -1373,7 +1374,7 @@ func TestAGSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	applyArgs := func(h *agsHost) []string {
 		return []string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}
 	}
@@ -1489,7 +1490,7 @@ sys.stdin.read()`, path)
 func TestAGSUpgradeTakesTheBackupRootLock(t *testing.T) {
 	t.Parallel()
 
-	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	// The old binary back by hand: apply has a change to make again, and the
@@ -1534,7 +1535,7 @@ func TestAGSUpgradeTakesTheBackupRootLock(t *testing.T) {
 func TestAGSUpgradeRollbackFailuresAreReported(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 
 	t.Run("a restart that fails in apply and again in its rollback", func(t *testing.T) {
 		t.Parallel()
@@ -1582,7 +1583,7 @@ func TestAGSUpgradeRollbackFailuresAreReported(t *testing.T) {
 func TestAGSUpgradeAfterAKill(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	for _, tc := range []struct {
 		point   string
 		problem string // what check names
@@ -1656,7 +1657,7 @@ func TestAGSUpgradeAfterAKill(t *testing.T) {
 func TestAGSUpgradeCheckRefuses(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	checkerBytes, err := os.ReadFile(checker)
 	if err != nil {
 		t.Fatal(err)
@@ -2029,7 +2030,7 @@ sys.stdin.read()`, path, fmt.Sprint(how))
 func TestAGSUpgradeTakesTheUserIdentityLock(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	busy := "another apply or rollback of this upgrade, a run of the user identity helper " +
 		"(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), " +
 		"of the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), of the host updates " +
@@ -2192,7 +2193,7 @@ print(json.dumps(tool.ALLOWLIST_MOVES))`, repoPath(upgradeServicePython))
 func TestAGSUpgradeReadsGoBuildInfoLikeGo(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	driver := `import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
@@ -2248,7 +2249,7 @@ func isELF(t *testing.T, path string) bool {
 func TestAGSUpgradeRefusesABuildInfoVersionThatIsNotUTF8(t *testing.T) {
 	t.Parallel()
 
-	h := newAGSHost(t, buildConfigCheck(t, "agsconfigcheck"))
+	h := newAGSHost(t, buildConfigCheckBeforePathRule(t, "agsconfigcheck"))
 	badVersion := string([]byte("go1.26.12\xff"))
 	modinfo := "path\texecution-substrate/cmd/ags\nmod\texecution-substrate\t(devel)\t\n" + agsPayloadSettings
 	h.payloadFile("ags", goBinaryWithBuildInfo(badVersion, modinfo))
@@ -2261,5 +2262,204 @@ func TestAGSUpgradeRefusesABuildInfoVersionThatIsNotUTF8(t *testing.T) {
 		}
 		requireProblem(t, report, "the payload file ags: the Go build info is not readable")
 		requireSameTree(t, command+" with a build info version that is not UTF-8", before, h.tree())
+	}
+}
+
+// localConfigWithWritableKeyFolder replaces the host's config paths with
+// files and folders of the test, so that a config check that knows the
+// parent-folder rule can look at them, and makes the folder above
+// tls.key_file writable by its group. It returns that folder.
+func localConfigWithWritableKeyFolder(t *testing.T, h *agsHost) string {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(h.read(h.config()), &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc = withLocalPaths(t, doc)
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(h.config(), append(data, '\n'), 0o640)
+	tls, ok := doc["tls"].(map[string]any)
+	if !ok {
+		t.Fatal("the config has no tls object")
+	}
+	key, ok := tls["key_file"].(string)
+	if !ok || key == "" {
+		t.Fatal("the config has no tls.key_file")
+	}
+	folder := filepath.Dir(key)
+	if err := os.Chmod(folder, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	return folder
+}
+
+// TestServiceUpgradeRefusesAFolderItsGroupCanWriteBeforeAnyChange gives each
+// service a config whose tls.key_file lies under a folder its group can
+// write. The payload's config check, built from this tree, refuses it with
+// the service's words, so check and apply refuse before stopping the
+// service or changing any file.
+func TestServiceUpgradeRefusesAFolderItsGroupCanWriteBeforeAnyChange(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "ags", "egs"} {
+		service := service
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			helper := buildConfigCheck(t, service+"configcheck")
+			h := newHostOf(t, service, helper)
+			folder := localConfigWithWritableKeyFolder(t, h)
+			want := strings.ToUpper(service) + " at the payload's commit would refuse the " + service +
+				".json apply would write: " + service + " config refused: " + folder +
+				", above tls.key_file, has mode 0775: its group and others must not write it"
+			before := h.tree()
+			report, stderr, code := h.check()
+			if code != 1 || report["result"] != nil {
+				t.Fatalf("check: exit %d result %v problems %v\n%s", code, report["result"], problemsOf(report), stderr)
+			}
+			requireProblem(t, report, want)
+			requireSameTree(t, "check", before, h.tree())
+			if calls := h.serviceCalls(); len(calls) != 0 {
+				t.Fatalf("check touched the service: %v", calls)
+			}
+			stdout, stderr, code := h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+			if code != 1 || !strings.Contains(stdout+stderr, want) {
+				t.Fatalf("apply: exit %d, want the refusal %q\nstdout %s\nstderr %s", code, want, stdout, stderr)
+			}
+			requireSameTree(t, "apply", before, h.tree())
+			if calls := h.serviceCalls(); len(calls) != 0 {
+				t.Fatalf("apply stopped or started the service: %v", calls)
+			}
+		})
+	}
+}
+
+// createServiceConfigHostPaths puts a file or folder under the test host root
+// at every absolute path of the service's config, so the real config check,
+// which sees the test host's paths under that root, can judge it, and the
+// upgrade and the fake systemd can use the host paths as on the box.
+func createServiceConfigHostPaths(t *testing.T, h *agsHost) {
+	t.Helper()
+	var doc any
+	if err := json.Unmarshal(h.read(h.config()), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var walk func(prefix string, value any)
+	walk = func(prefix string, value any) {
+		switch value := value.(type) {
+		case map[string]any:
+			for key, child := range value {
+				walk(strings.TrimPrefix(prefix+"."+key, "."), child)
+			}
+		case []any:
+			for i, child := range value {
+				walk(fmt.Sprintf("%s.%d", prefix, i), child)
+			}
+		case string:
+			if !strings.HasPrefix(value, "/") {
+				return
+			}
+			path := h.path(strings.TrimPrefix(value, "/"))
+			if _, err := os.Lstat(path); err == nil {
+				return
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(prefix, "_dir") || strings.HasSuffix(prefix, ".dir") {
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	walk("", doc)
+}
+
+// TestServiceUpgradeAppliesWithTheRealConfigCheck runs a full apply with the
+// real config check program built from this tree, as the neighbour of the
+// stand-in tests does with an older build's checker: ARS without
+// storage.runtime_dir (whose drop-in makes the folder at its restart), and
+// AGS. The fake systemctl still stands in for systemd, and the test's files
+// under its host root stand in for the box's.
+func TestServiceUpgradeAppliesWithTheRealConfigCheck(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "ags"} {
+		service := service
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			helper := buildConfigCheck(t, service+"configcheck")
+			var h *agsHost
+			if service == "ars" {
+				h = newARSHost(t, helper)
+			} else {
+				h = newAGSHost(t, helper)
+			}
+			createServiceConfigHostPaths(t, h)
+			oldConfig := h.read(h.config())
+			report := h.upgrade()
+			if report["result"] != "upgraded" {
+				t.Fatalf("apply result %v, problems %v", report["result"], problemsOf(report))
+			}
+			verdicts := report[service+"configcheck"].(map[string]any)
+			candidate := verdicts["candidate"].(map[string]any)
+			if candidate["accepted"] != true || candidate["output"] != service+" config accepted" {
+				t.Fatalf("candidate verdict %v", candidate)
+			}
+			if service == "ars" {
+				want := agsConfigDoc(t, oldConfig)
+				want["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"service/execution", "service/artifact-governance", "operator/local"}}
+				want["storage"].(map[string]any)["runtime_dir"] = "/run/ars"
+				if got := agsConfigDoc(t, h.read(h.config())); !reflect.DeepEqual(got, want) {
+					t.Fatalf("ars.json after apply:\n%v\nwant\n%v", got, want)
+				}
+			}
+			if service == "ags" {
+				h.requireCheck("nothing to do")
+			}
+			for _, parent := range []string{"run", "usr/local/lib/execution-substrate"} {
+				folders, err := filepath.Glob(h.path(parent + "/execution-substrate-" + service + "-upgrade-check.*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(folders) != 0 {
+					t.Fatalf("apply left config check folders %v", folders)
+				}
+			}
+		})
+	}
+}
+
+// TestServiceUpgradeUsesAnOlderCheckerThatKnowsOnlyConfigLoad runs check,
+// apply and a rollback with a stand-in config check that calls only the
+// service's config.Load, as an older build's does, on a config whose
+// tls.key_file lies under a folder its group can write. The tool accepts the
+// older checker's answer and changes the host as before.
+func TestServiceUpgradeUsesAnOlderCheckerThatKnowsOnlyConfigLoad(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ars", "ags", "egs"} {
+		service := service
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			helper := buildConfigCheckBeforePathRule(t, service+"configcheck")
+			h := newHostOf(t, service, helper)
+			localConfigWithWritableKeyFolder(t, h)
+			before := h.tree()
+			h.requireCheck("ready")
+			requireSameTree(t, "check with the older checker", before, h.tree())
+			h.upgrade()
+			dir := h.onlyBackup()
+			result, stderr, code := h.rollback(dir)
+			if code != 0 || result["result"] != "rolled_back" {
+				t.Fatalf("rollback with the older checker: exit %d result %v\n%s", code, result["result"], stderr)
+			}
+		})
 	}
 }

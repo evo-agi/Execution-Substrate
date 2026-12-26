@@ -60,6 +60,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -165,8 +166,9 @@ def migrate_config(doc, spki_sha256, expected_source_paths=None):
     certificate's public key. When expected_source_paths is given, the
     input's key paths must equal it exactly, so an es.json with any key this
     upgrade was not written for is refused. A document that already carries
-    exactly these values is returned unchanged with no changes; one that
-    carries other values is refused."""
+    exactly these Nomad values is left as add_workload_grants finds it: it
+    gains today's workload grants if they are missing and is refused if its
+    admission_policy differs; one that carries other values is refused."""
     if not isinstance(doc, dict):
         raise Refusal("es.json is not a JSON object")
     if not valid_spki(spki_sha256):
@@ -400,6 +402,11 @@ def read_regular_file(path):
         return b"".join(chunks), st
     finally:
         os.close(fd)
+
+
+def open_dir(path):
+    """A descriptor of a directory, following no link."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
 
 
 def atomic_replace(path, data, uid, gid, mode):
@@ -822,7 +829,10 @@ def cmd_migrate_config(args):
             expected = [line.strip() for line in handle if line.strip()]
     new_doc, changes = migrate_config(doc, args.spki_sha256, expected)
     if args.output:
-        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            raise Refusal(f"the output file {args.output} already exists; this tool does not replace it") from None
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(render_json(new_doc))
     print(json.dumps({"changes": changes}))
@@ -848,6 +858,15 @@ ES_CONFIG_MODE = 0o640  # root:es
 AGS_CONFIG = "/etc/execution-substrate/ags.json"
 ES_BINARY = "/usr/local/lib/execution-substrate/bin/es"
 RUNTIME_SUPPORT = "/usr/local/bin/es-runtime-support"
+# Where the config checker and the config it judges go: both in new
+# root:es 0750 folders, removed at once. The config keeps es.json out of a
+# world-readable temporary folder; the checker runs from the file system ES
+# itself runs from, since /run may not allow running programs (Ubuntu mounts
+# it noexec).
+CHECK_PARENT = "/run"
+CHECKER_PARENT = os.path.dirname(os.path.dirname(ES_BINARY))
+CHECK_PREFIX = "execution-substrate-es-upgrade-check."
+CONFIG_CHECK_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
 BINARY_MODE = 0o755  # root:root
 ES_EXEC_START = f"argv[]={ES_BINARY} -config {ES_CONFIG} ;"
 HEALTHCHECK_ENV = "/etc/execution-substrate/healthcheck.env"
@@ -872,6 +891,8 @@ STORE_ID = "remote-alpha"
 KEY_ID = "k1"
 BACKUP_ROOT = "/var/backups/execution-substrate-es-upgrade"
 ES_USER = "es"
+ES_GROUP = "es"
+ES_UMASK = "0027"
 SERVICES = ("ars", "ags", "egs", "es", "vault", "spire-server", "spire-agent", "nomad", "docker")
 PAYLOAD_FILES = ("es", "es-runtime-support", "esconfigcheck")
 PAYLOAD_PACKAGES = {"es": "./cmd/es", "es-runtime-support": "./cmd/es-runtime-support",
@@ -999,11 +1020,34 @@ def user_ids(name):
 
 def group_id(name):
     if test_mode():
-        return os.getgid()
+        value = os.environ.get("ES_UPGRADE_TEST_GID_" + name.upper())
+        if value == "missing":
+            raise Refusal(f"group {name} does not exist")
+        return int(value) if value else os.getgid()
     try:
         return grp.getgrnam(name).gr_gid
     except KeyError:
         raise Refusal(f"group {name} does not exist")
+
+
+def checker_account():
+    """(uid, gid) of ES's account, which its config checker runs as with no
+    other groups, or None under a test host root that names no uid for it."""
+    if test_mode():
+        value = os.environ.get("ES_UPGRADE_TEST_UID_ES")
+        if value == "missing":
+            raise Refusal("the account es does not exist")
+        if not value:
+            return None
+        uid = int(value)
+    else:
+        try:
+            uid = pwd.getpwnam(ES_USER).pw_uid
+        except KeyError:
+            raise Refusal("the account es does not exist") from None
+    if uid == 0:
+        raise Refusal("the account es is root")
+    return uid, group_id(ES_USER)
 
 
 def group_alive(pgid):
@@ -1040,12 +1084,14 @@ class Completed:
         self.args, self.returncode, self.stdout, self.stderr = args, returncode, stdout, stderr
 
 
-def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1):
+def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1, account=None):
     """Run a command in a process group of its own. When it times out, or a
     signal arrives before or while it starts, interrupts the wait, or arrives
     while descendants left after a normal exit are ended, the whole group is
     ended and drained before the exception goes on, so no descendant keeps
-    changing the host during a rollback. umask: the child's, when not -1."""
+    changing the host during a rollback. umask: the child's, when not -1.
+    account: (uid, gid) to run it as, with no other groups."""
+    as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
     proc = None
     drained = False
     try:
@@ -1053,7 +1099,7 @@ def run(args, env=None, timeout=120, check=False, cwd=None, umask=-1):
             with hold_interrupts():
                 proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True, env=env, cwd=cwd,
-                                        start_new_session=True, umask=umask)
+                                        start_new_session=True, umask=umask, **as_account)
             stdout, stderr = proc.communicate(timeout=timeout)
             if group_alive(proc.pid):
                 stop_process_group(proc)
@@ -1186,11 +1232,15 @@ def services_active():
 
 
 def es_unit_problems():
-    proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])
+    proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "Group", "-p", "UMask", "-p", "ExecStart"])
     props = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
     problems = []
     if props.get("User") != ES_USER:
         problems.append(f"es.service runs as {props.get('User')!r}, not {ES_USER}")
+    if props.get("Group") != ES_GROUP:
+        problems.append(f"es.service runs in group {props.get('Group')!r}, not {ES_GROUP}")
+    if props.get("UMask") != ES_UMASK:
+        problems.append(f"es.service has UMask {props.get('UMask')!r}, not {ES_UMASK}")
     if ES_EXEC_START not in props.get("ExecStart", ""):
         problems.append(f"es.service does not start {ES_BINARY} with {ES_CONFIG}")
     return problems
@@ -1201,6 +1251,30 @@ def wait_seconds(seconds):
     if test_mode() and os.environ.get("ES_UPGRADE_TEST_WAIT_SECONDS"):
         return int(os.environ["ES_UPGRADE_TEST_WAIT_SECONDS"])
     return seconds
+
+
+def test_point(name):
+    """Under a test host root, end the process at a named point
+    (ES_UPGRADE_TEST_KILL_AT), fail there as a full disk would
+    (ES_UPGRADE_TEST_FAIL_AT), or wait there, the first time, while the file
+    ES_UPGRADE_TEST_PAUSE_MARKER, which it makes, exists
+    (ES_UPGRADE_TEST_PAUSE_AT), so a test can change the host as someone
+    else would while the upgrade runs. Outside the tests it does nothing."""
+    if not test_mode():
+        return
+    if os.environ.get("ES_UPGRADE_TEST_KILL_AT") == name:
+        os.kill(os.getpid(), signal.SIGKILL)
+    if os.environ.get("ES_UPGRADE_TEST_FAIL_AT") == name:
+        raise OSError(errno.ENOSPC, "No space left on device")
+    if os.environ.get("ES_UPGRADE_TEST_PAUSE_AT") == name:
+        marker = os.environ.get("ES_UPGRADE_TEST_PAUSE_MARKER")
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+        deadline = time.monotonic() + 120
+        while os.path.lexists(marker):
+            if time.monotonic() > deadline:
+                raise OSError(errno.ETIMEDOUT, f"the test did not remove {marker}")
+            time.sleep(0.02)
+        del os.environ["ES_UPGRADE_TEST_PAUSE_AT"]
 
 
 def wait_for(predicate, seconds, step=2):
@@ -1320,16 +1394,161 @@ def stage_payload(payload_dir, prov, stage_dir):
     return stage_dir
 
 
-def esconfigcheck(helper, doc):
-    tmpdir = tempfile.mkdtemp(prefix="es-upgrade-config-")
+@contextlib.contextmanager
+def config_check_interrupts():
+    """Signals during a config check end it cleanly, so its folders go."""
+    previous = {signum: signal.getsignal(signum) for signum in CONFIG_CHECK_SIGNALS}
+    stopped = False
+
+    def handler(signum, _frame):
+        global HELD_INTERRUPTS
+        if HELD_INTERRUPTS is not None:
+            if HELD_INTERRUPTS == 0:
+                HELD_INTERRUPTS = signum
+            return
+        for one in CONFIG_CHECK_SIGNALS:
+            signal.signal(one, signal.SIG_IGN)
+        raise Interrupted(f"{signal.Signals(signum).name} received")
+
+    for signum in CONFIG_CHECK_SIGNALS:
+        signal.signal(signum, handler)
     try:
-        path = os.path.join(tmpdir, "es.json")
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(render_json(doc))
-        proc = run([helper, path], timeout=30)
-        return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+        yield
+    except Interrupted:
+        stopped = True
+        for one in CONFIG_CHECK_SIGNALS:
+            signal.signal(one, signal.SIG_IGN)
+        raise
     finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        if not stopped:
+            for signum, previous_handler in previous.items():
+                signal.signal(signum, previous_handler)
+
+
+def new_check_folder(parent, gid, folders):
+    """Make a new root:es 0750 folder under parent for one part of a config
+    check, noting it in folders before anything else can fail."""
+    folder = os.path.join(host(parent), CHECK_PREFIX + secrets.token_hex(8))
+    os.mkdir(folder, 0o700)
+    folders[folder] = None
+    dir_fd = folders[folder] = open_dir(folder)
+    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+    if os.geteuid() == 0:
+        os.fchown(dir_fd, root_ids()[0], gid)
+    os.fchmod(dir_fd, 0o750)
+    return folder
+
+
+def write_check_file(path, data, mode, gid):
+    """Write data to a new root:es file with mode, refusing anything there."""
+    if isinstance(data, str):
+        data = data.encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        if os.geteuid() == 0:
+            os.fchown(fd, root_ids()[0], gid)
+        os.fchmod(fd, mode)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def left_check_folder_problems():
+    """The folders of config checks that were not removed: their run was
+    stopped, or could not remove them. One holds a copy of es.json."""
+    problems = []
+    for parent in (CHECK_PARENT, CHECKER_PARENT):
+        try:
+            names = sorted(os.listdir(host(parent)))
+        except FileNotFoundError:
+            continue
+        for name in names:
+            if not name.startswith(CHECK_PREFIX):
+                continue
+            path = os.path.join(parent, name)
+            try:
+                dir_fd = open_dir(host(path))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                dir_fd = None
+            if dir_fd is not None:
+                try:
+                    fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                finally:
+                    os.close(dir_fd)
+            problems.append(f"{path} was left by a config check of this upgrade and may hold a copy of "
+                            f"es.json: remove it with `rm -r {path}`")
+    return problems
+
+
+def config_under_host_root(value):
+    """A copy of value with each absolute path string under HOST_ROOT, for
+    the config checker, which runs as another process under a test host
+    root; on the host it is value itself. A path already under the test host
+    root, or a file of its own on this machine, is left as it is."""
+    if isinstance(value, dict):
+        return {key: config_under_host_root(child) for key, child in value.items()}
+    if isinstance(value, list):
+        return [config_under_host_root(child) for child in value]
+    if isinstance(value, str) and value.startswith("/"):
+        root = HOST_ROOT.rstrip("/")
+        if value == root or value.startswith(root + "/") or os.path.lexists(value):
+            return value
+        return host(value)
+    return value
+
+
+def esconfigcheck(helper, doc, expected_sha256=None, made_at_start=()):
+    """(accepted, text) of the payload's config checker esconfigcheck on doc,
+    run as ES's account from a new root:es 0750 folder under
+    /usr/local/lib/execution-substrate, with es.json in a new root:es 0750
+    folder under /run. Both folders are removed at once. made_at_start names
+    the trusted paths apply itself will make before the checker runs."""
+    blob, _ = read_regular_file(helper)
+    if expected_sha256 is not None and sha256_bytes(blob) != expected_sha256:
+        raise Refusal("the payload file esconfigcheck changed after it was read")
+    account = checker_account()
+    gid = group_id(ES_USER)
+    folders = {}
+    try:
+        with config_check_interrupts():
+            checker = os.path.join(new_check_folder(CHECKER_PARENT, gid, folders), "esconfigcheck")
+            write_check_file(checker, blob, 0o750, gid)
+            config = os.path.join(new_check_folder(CHECK_PARENT, gid, folders), "es.json")
+            written = config_under_host_root(doc) if test_mode() else doc
+            write_check_file(config, render_json(written), 0o640, gid)
+            test_point("config-check-written")
+            if len(made_at_start) > 1:
+                raise Refusal("a config check leaves out one path apply creates at most")
+            env = dict(os.environ)
+            env.pop("ES_CONFIG_CHECK_MADE_AT_START", None)
+            if made_at_start:
+                env["ES_CONFIG_CHECK_MADE_AT_START"] = made_at_start[0]
+            try:
+                proc = run([checker, config], timeout=30, account=account, env=env)
+            except OSError as exc:
+                raise Refusal(
+                    f"the config check esconfigcheck could not run: {exc.strerror or exc}; make "
+                    f"{CHECKER_PARENT} a folder root owns that allows programs to run, then run again") from None
+        text = (proc.stdout + proc.stderr).strip()
+        for folder in folders:
+            text = text.replace(folder, "<check folder>")
+        return proc.returncode == 0, text
+    finally:
+        for folder, dir_fd in folders.items():
+            try:
+                test_point("config-check-cleanup")
+                shutil.rmtree(folder, ignore_errors=True)
+            except OSError:
+                pass
+            if dir_fd is not None:
+                os.close(dir_fd)
 
 
 def retained_result_auth():
@@ -1570,6 +1789,11 @@ def inspect_host(payload_dir, commit):
         inspect_start(report, block, payload_dir, prov)
     elif shape == "https":
         inspect_migrated(report, block)
+    try:
+        for problem in left_check_folder_problems():
+            block("es_config", problem)
+    except OSError as exc:
+        block("es_config", f"cannot look for folders a config check left: {exc}")
     report["blockers"] = blockers
     return report, blockers
 
@@ -1590,8 +1814,12 @@ def inspect_start(report, block, payload_dir, prov):
         migrated, changes = migrate_config(json.loads(data), PLACEHOLDER_PIN, START_ES_PATHS)
         report.setdefault("es_config", {})["changes"] = changes
         if prov is not None:
-            ok, out = esconfigcheck(os.path.join(payload_dir, "esconfigcheck"), migrated)
+            ok, out = esconfigcheck(os.path.join(payload_dir, "esconfigcheck"), migrated,
+                                    expected_sha256=prov["sha256"]["esconfigcheck"],
+                                    made_at_start=("nomad.root_ca_file",))
             report["es_config"]["new_es_accepts_migrated_config"] = ok
+            report["es_config"]["new_es_accepts_migrated_config_left_out"] = (
+                f"nomad.root_ca_file {NOMAD_CA_FILE}, which apply creates")
             if not ok:
                 block("es_config", f"the new ES refuses the migrated config: {out[:300]}")
     except (Refusal, OSError, ValueError) as exc:
@@ -1809,14 +2037,15 @@ def apply_nomad_tls(log):
     return pin
 
 
-def install_es(stage_dir, migrated, log):
+def install_es(stage_dir, migrated, log, prov=None):
     uid, gid = user_ids(ES_USER)
     if provision_key(host(KEY_FILE), uid, gid, create_parent=False, dry_run=True) != "exists":
         raise Refusal("the retained-result key ES PR #54's upgrade made is missing")
     _, tst = read_regular_file(host(ES_TOKEN_FILE))
     if tst.st_uid != uid or stat.S_IMODE(tst.st_mode) not in (0o400, 0o600):
         raise Refusal("the ES Nomad token file is not ES's own 0400/0600 file")
-    ok, out = esconfigcheck(os.path.join(stage_dir, "esconfigcheck"), migrated)
+    expected = None if prov is None else prov["sha256"]["esconfigcheck"]
+    ok, out = esconfigcheck(os.path.join(stage_dir, "esconfigcheck"), migrated, expected_sha256=expected)
     if not ok:
         raise Refusal(f"the new ES refuses the migrated config: {out[:300]}")
     ruid, rgid = root_ids()
@@ -2106,39 +2335,65 @@ def cmd_apply(args):
         say(json.dumps(report, indent=2, sort_keys=True))
         return
     prov = load_payload(args.payload, args.commit)
-    backup_dir = os.path.join(backup_root_ready(),
-                              time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + args.commit[:12])
-    backup_host(backup_dir)
-    report["backup_dir"] = backup_dir
-    summary_path = os.path.join(backup_dir, "summary.json")
-    log("backup written to " + backup_dir)
-    stage_dir = stage_payload(args.payload, prov, os.path.join(backup_dir, "payload"))
-    data, _ = read_regular_file(host(ES_CONFIG))
-    config = json.loads(data)
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, raise_interrupted)
+    backup_dir = None
+    summary_path = None
+    backed_up = False
+    forward_started = False
+    failure = None
 
-    # From here on, any failure or interruption puts the backup back. The
+    def unchanged_refusal(exc):
+        report["result"] = "unchanged"
+        report["failure"] = repr(exc)
+        partial = ""
+        if backup_dir is not None and not backed_up:
+            report["backup_partial"] = True
+            partial = f"; the backup folder {backup_dir} is partial"
+        if summary_path is not None:
+            where, recorded = report_and_record(report, summary_path)
+        else:
+            say(json.dumps(report, indent=2, sort_keys=True))
+            where, recorded = "summary.json could not be written (no backup folder)", False
+        unchanged = "" if recorded else "; nothing on the host was changed"
+        return Refusal(f"apply failed: {exc!r}; result {report['result']}{partial}; {where}{unchanged}")
+
+    # From here on, any failure or interruption puts the backup back. Making
+    # the backup is before that: its failure leaves the host unchanged. The
     # handler raises once at most (it sets every signal aside first), and the
     # outer try catches the one case the inner except cannot: that first
     # signal landing while another failure is being caught.
-    failure = None
-    for signum in INTERRUPT_SIGNALS:
-        signal.signal(signum, raise_interrupted)
     try:
         try:
+            backup_dir = os.path.join(backup_root_ready(),
+                                      time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + args.commit[:12])
+            report["backup_dir"] = backup_dir
+            summary_path = os.path.join(backup_dir, "summary.json")
+            backup_host(backup_dir)
+            backed_up = True
+            log("backup written to " + backup_dir)
+            stage_dir = stage_payload(args.payload, prov, os.path.join(backup_dir, "payload"))
+            data, _ = read_regular_file(host(ES_CONFIG))
+            config = json.loads(data)
+            forward_started = True
             stop_service("es")
             log("es stopped")
             pin = apply_nomad_tls(log)
             migrated, _ = migrate_config(config, pin, START_ES_PATHS)
-            install_es(stage_dir, migrated, log)
+            install_es(stage_dir, migrated, log, prov)
             run(["systemctl", "start", "es"], timeout=120, check=True)
             log("es started")
             verify_after(log)
             report["result"] = "applied"
             ignore_interrupts()
         except BaseException as exc:  # noqa: BLE001 - every failure after the backup rolls back
-            failure = exc
             ignore_interrupts()
+            if not forward_started:
+                raise unchanged_refusal(exc) from None
+            failure = exc
     except Interrupted as exc:
+        if not forward_started:
+            raise unchanged_refusal(exc) from None
         failure = failure if failure is not None else exc
     if failure is not None:
         log(f"apply failed: {failure!r}; rolling back")
@@ -3225,6 +3480,9 @@ def main(argv):
     HOST_ROOT = args.host_root
     try:
         args.func(args)
+    except Interrupted as exc:
+        say(f"remote alpha ES upgrade refused: {exc} before any change; nothing was changed", sys.stderr)
+        return 1
     except Refusal as exc:
         say(f"remote alpha ES upgrade refused: {exc}", sys.stderr)
         return 1

@@ -459,6 +459,38 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 	)
 }
 
+// CheckTrustedPaths holds the paths of c that ES trusts to the
+// parent-folder rule, in their order, before ES opens any of them
+// (internal/pathtrust). It only looks: it makes no folder or file, takes no
+// lock, opens no database and contacts nothing. The config checker calls it
+// too, so both apply the same rule to the same paths.
+func (c Config) CheckTrustedPaths() error {
+	return pathtrust.Service("ES").Check(c.TrustedPaths()...)
+}
+
+// CheckTrustedPathsWithMadeAtStart holds the paths of c to the same rule as
+// CheckTrustedPaths, except that each named trusted path may be missing when
+// the service tool that checks a config it is about to write makes it first;
+// the folders above that path are still held to the rule. A name that is not
+// a trusted path of c is refused. ES's own start never calls this.
+func (c Config) CheckTrustedPathsWithMadeAtStart(names ...string) error {
+	paths := c.TrustedPaths()
+	for _, name := range names {
+		found := false
+		for i := range paths {
+			if paths[i].Name == name {
+				paths[i].MadeAtStart = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%q is not a trusted path of this config", name)
+		}
+	}
+	return pathtrust.Service("ES").Check(paths...)
+}
+
 // cleanRoot is an execution root as ES opens it (es/admission,
 // planExecutionRoot).
 func cleanRoot(root string) string {

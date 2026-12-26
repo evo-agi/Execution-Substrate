@@ -85,7 +85,7 @@ var healthRecords = func() []struct{ name, code, body, record string } {
 func TestRemoteAlphaUpgradeESCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	t.Parallel()
 
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	const url = "https://127.0.0.1:8445/health"
 
 	h := newUpgradeHost(t, helper)
@@ -196,7 +196,7 @@ const esContractURL = "https://127.0.0.1:8445/v1/executions:contract"
 func TestRemoteAlphaUpgradeESCheckRequiresTheContractToAnswer200(t *testing.T) {
 	t.Parallel()
 
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	for _, answer := range contractCodes {
 		answer := answer
 		t.Run(answer, func(t *testing.T) {
@@ -245,7 +245,7 @@ func TestSigningKeyRotationCheckRequiresTheContractToAnswer200(t *testing.T) {
 func TestAGSUpgradeCheckRequiresAReadyHealthAnswer(t *testing.T) {
 	t.Parallel()
 
-	checker := buildConfigCheck(t, "agsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "agsconfigcheck")
 	h := newAGSHost(t, checker)
 	h.mark("health-body", indentedJSON(t, `{"additional_properties":{"dependencies":{"artifact_registry":"healthy"},"readiness":{"server_started":"started","signer":"initialized"}},"ready":true,"service":"artifact-governance","status":"healthy"}`))
 	report, stderr, code := h.check()

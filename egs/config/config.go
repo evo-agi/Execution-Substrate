@@ -179,6 +179,15 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 	}
 }
 
+// CheckTrustedPaths holds the paths of c that EGS trusts to the
+// parent-folder rule, in their order, before EGS opens any of them
+// (internal/pathtrust). It only looks: it makes no folder or file, takes no
+// lock, opens no database and contacts nothing. The config checker calls it
+// too, so both apply the same rule to the same paths.
+func (c Config) CheckTrustedPaths() error {
+	return pathtrust.Service("EGS").Check(c.TrustedPaths()...)
+}
+
 func (c Config) ReadTimeout() time.Duration {
 	return time.Duration(c.HTTP.ReadTimeoutSeconds) * time.Second
 }

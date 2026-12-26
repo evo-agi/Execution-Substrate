@@ -1,13 +1,16 @@
 package scripts_test
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -101,7 +104,7 @@ func TestServiceUpgradeReadsTheMarkersOfAFailedSync(t *testing.T) {
 		for place, marker := range map[string]string{"the storage root": arsBlobMarker, "the index's folder": arsIndexMarker} {
 			t.Run(service+" and a marker in "+place, func(t *testing.T) {
 				t.Parallel()
-				h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+				h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 				if service != "ars" {
 					h.write("etc/execution-substrate/ars.json", arsBoxConfig(t), 0o640)
 				}
@@ -123,7 +126,7 @@ func TestServiceUpgradeReadsTheMarkersOfAFailedSync(t *testing.T) {
 // step after ARS restarted with a failed sync: only the reboot lets the rollback go on.
 func TestARSUpgradeRollbackAfterALostRecordNeedsTheReboot(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	oldConfig := h.read(h.config())
 	h.put(hostBootID, thisBoot+"\n")
 	h.upgrade()
@@ -160,7 +163,7 @@ func TestARSUpgradeRollbackAfterALostRecordNeedsTheReboot(t *testing.T) {
 // the rollback. The record is blank then, as after a sync that ended well.
 func TestARSUpgradeRollbackSeesAMarkerThatAppearsWhileItRuns(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.put(hostBootID, thisBoot+"\n")
 	h.upgrade()
 	dir := h.onlyBackup()
@@ -193,7 +196,7 @@ func TestARSUpgradeRollbackSeesAMarkerThatAppearsWhileItRuns(t *testing.T) {
 // boot, and not the same one.
 func TestServiceUpgradeWhichMarkersCount(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	marker := func(data string) func(h *agsHost) { return func(h *agsHost) { h.put(arsIndexMarker, data) } }
 	link := func(h *agsHost, target, path string) {
 		h.t.Helper()
@@ -348,7 +351,7 @@ func TestServiceUpgradeReadsTheRunMarkOfAnARSThatWasKilled(t *testing.T) {
 		} {
 			t.Run(service+" and "+name, func(t *testing.T) {
 				t.Parallel()
-				h := newHostOf(t, service, buildConfigCheck(t, service+"configcheck"))
+				h := newHostOf(t, service, buildConfigCheckBeforePathRule(t, service+"configcheck"))
 				if service != "ars" {
 					h.write("etc/execution-substrate/ars.json", arsBoxConfig(t), 0o640)
 				}
@@ -372,7 +375,7 @@ func TestServiceUpgradeReadsTheRunMarkOfAnARSThatWasKilled(t *testing.T) {
 // only when ARS ended in order.
 func TestARSUpgradeRollbackAfterAKilledARSAndAKilledRollback(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	for _, killed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ARS killed %v", killed), func(t *testing.T) {
 			t.Parallel()
@@ -417,7 +420,7 @@ func TestARSUpgradeRollbackAfterAKilledARSAndAKilledRollback(t *testing.T) {
 // take that for a record that is gone.
 func TestServiceUpgradeLetsAnARSStartWhileItLooks(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	for _, point := range []string{"run-mark-read", "record-read"} {
 		t.Run(point, func(t *testing.T) {
 			t.Parallel()
@@ -439,7 +442,7 @@ func TestServiceUpgradeLetsAnARSStartWhileItLooks(t *testing.T) {
 // other while ARS's record is there: its run mark names no boot then.
 func TestARSUpgradeOnAHostThatNamesNoBoot(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	if err := os.Remove(h.path(hostBootID)); err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +462,7 @@ func TestARSUpgradeOnAHostThatNamesNoBoot(t *testing.T) {
 // one that ARS may not have written, always.
 func TestServiceUpgradeWhichRunMarksCount(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "egsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
 	blank := strings.Repeat(" ", 4096)
 	const record, other = "/" + arsRuntimeRecord, "/run/other/ars-sync-state"
 	for _, tc := range []struct {
@@ -515,6 +518,364 @@ func TestServiceUpgradeWhichRunMarksCount(t *testing.T) {
 	}
 }
 
+const serviceUpgradeRunMarkStatWrapper = `
+import importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+with open(sys.argv[2], encoding="utf-8") as handle:
+    changes = json.load(handle)
+targets = {os.path.abspath(path): change for path, change in changes.items()}
+orig_stat, orig_lstat, orig_fstat, orig_open = os.stat, os.lstat, os.fstat, os.open
+fd_paths = {}
+
+def target(path):
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return None
+    try:
+        return os.path.abspath(os.fspath(path))
+    except Exception:
+        return None
+
+def fix(st, change):
+    if st is None or not change:
+        return st
+    values = list(st)
+    if "uid" in change:
+        values[4] = change["uid"]
+    if "gid" in change:
+        values[5] = change["gid"]
+    if "mode" in change:
+        values[0] = (st.st_mode & ~0o7777) | change["mode"]
+    return os.stat_result(tuple(values))
+
+def stat(path, *args, **kwargs):
+    st = orig_stat(path, *args, **kwargs)
+    change = targets.get(target(path))
+    return fix(st, change) if change else st
+
+def lstat(path, *args, **kwargs):
+    st = orig_lstat(path, *args, **kwargs)
+    change = targets.get(target(path))
+    return fix(st, change) if change else st
+
+def fstat(fd):
+    st = orig_fstat(fd)
+    change = targets.get(fd_paths.get(fd))
+    return fix(st, change) if change else st
+
+def open_(path, *args, **kwargs):
+    fd = orig_open(path, *args, **kwargs)
+    fd_paths.pop(fd, None)
+    key = target(path)
+    if key in targets:
+        fd_paths[fd] = key
+    return fd
+
+os.stat, os.lstat, os.fstat, os.open = stat, lstat, fstat, open_
+sys.exit(upgrade.main(sys.argv[3:]))
+`
+
+// runMarkStats maps an absolute host path to the uid, gid or mode to present
+// for it to the upgrade.
+type runMarkStats = map[string]map[string]int
+
+// runUpgradeRunMarkWithStats runs the upgrade with the stat changes.
+func runUpgradeRunMarkWithStats(t *testing.T, h *agsHost, changes runMarkStats, args ...string) (string, string, int) {
+	t.Helper()
+	spec := filepath.Join(t.TempDir(), "stats.json")
+	data, err := json.Marshal(changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(spec, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := h.command(args...)
+	cmdArgs := []string{"-I", "-B", "-c", serviceUpgradeRunMarkStatWrapper, repoPath(upgradeServicePython), spec}
+	cmdArgs = append(cmdArgs, base.Args[4:]...)
+	cmd := exec.Command(base.Args[0], cmdArgs...)
+	cmd.Dir = base.Dir
+	cmd.Env = base.Env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
+	code := 0
+	if err != nil {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("run upgrade with stats: %v", err)
+		}
+		code = exitErr.ExitCode()
+	}
+	if len(args) > 0 {
+		h.noKey("output of wrapped "+args[0], stdout.String()+stderr.String())
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+// requireRunMarkRefusedWithStats requires check, apply and rollback to refuse
+// for one problem with the stat changes, and to change nothing.
+func requireRunMarkRefusedWithStats(t *testing.T, h *agsHost, dir string, changes runMarkStats, problem string) {
+	t.Helper()
+	h.mark("calls.log", "")
+	before := h.tree()
+	stdout, stderr, code := runUpgradeRunMarkWithStats(t, h, changes, "check", "--payload", h.payload, "--commit", agsUpgradeCommit)
+	if code != 1 {
+		t.Fatalf("check: exit %d\n%s", code, stderr)
+	}
+	requireStrings(t, "problems", problemsOf(h.report(stdout, stderr, code)), []string{problem})
+	_, stderr, code = runUpgradeRunMarkWithStats(t, h, changes, "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+	if code != 1 || !strings.HasSuffix(stderr, " upgrade refused: 1 problem(s); nothing was changed\n") {
+		t.Fatalf("apply: exit %d\n%s", code, stderr)
+	}
+	_, stderr, code = runUpgradeRunMarkWithStats(t, h, changes, "rollback", "--backup-dir", dir)
+	if code != 1 || !strings.HasSuffix(stderr, " upgrade refused: "+problem+"; nothing was changed\n") {
+		t.Fatalf("rollback: exit %d\n%s", code, stderr)
+	}
+	h.requireCalls()
+	requireSameTree(t, "check, apply and rollback", before, h.tree())
+}
+
+func fileGID(t *testing.T, path string) int {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(info.Sys().(*syscall.Stat_t).Gid)
+}
+
+func undatedRunMarkProblemFor(reason string) string {
+	return "ARS may not have ended in order, and " + arsRunMark + ", which it leaves then, does not tell in which boot of the " +
+		"host that was or where its record of its syncs is, because " + reason + ", so a sync may have failed unseen, and ARS must " +
+		"not write again before the host reboots and that file is removed after it"
+}
+
+const (
+	unreadableRunMarkReason = "ARS's user may not read it"
+	notTextRunMarkReason    = "its boot_id is not text"
+)
+
+// The upgrade reads the run mark as ARS does: a boot_id that is not text is
+// not a run mark ARS wrote, and a mark that ARS's user may not read by its
+// owner, group, mode or the folders above it stops it, even when the record
+// is there.
+func TestServiceUpgradeRunMarkReadRules(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheckBeforePathRule(t, "egsconfigcheck")
+	blank := strings.Repeat(" ", 4096)
+	const (
+		record     = "/" + arsRuntimeRecord
+		unreadable = unreadableRunMarkReason
+		notText    = notTextRunMarkReason
+	)
+	blobs := "var/lib/execution-substrate/ars/blobs"
+	markText := func(bootField string) string {
+		return `{"boot_id":` + bootField + `,"runtime_record":"` + record + `"}`
+	}
+	arsEnv := func(uid, gid int) []string {
+		return []string{fmt.Sprintf("SERVICE_UPGRADE_TEST_UID_ARS=%d", uid), fmt.Sprintf("SERVICE_UPGRADE_TEST_GID_ARS=%d", gid)}
+	}
+	for _, tc := range []struct {
+		name    string
+		mark    string
+		mode    os.FileMode
+		prepare func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats)
+		want    string
+	}{
+		{"boot_id is a number", markText("1"), 0o600, nil, undatedRunMarkProblemFor(notText)},
+		{"boot_id is true", markText("true"), 0o600, nil, undatedRunMarkProblemFor(notText)},
+		{"boot_id is a list", markText("[1]"), 0o600, nil, undatedRunMarkProblemFor(notText)},
+		{"boot_id is missing", `{"runtime_record":"` + record + `"}`, 0o600, nil, ""},
+		{"ARS user, 0600", runMark(thisBoot, record), 0o600, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, 4101), runMarkStats{markPath: {"uid": 4101, "gid": 4101, "mode": 0o600}}
+		}, ""},
+		{"ARS user, 0000", runMark(thisBoot, record), 0o600, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, 4101), runMarkStats{markPath: {"uid": 4101, "gid": 4101, "mode": 0o000}}
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"ARS user, 0000, empty mark", "", 0o600, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, 4101), runMarkStats{markPath: {"uid": 4101, "gid": 4101, "mode": 0o000}}
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"root, 0600", runMark(thisBoot, record), 0o600, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)+1), nil
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"root, 0640, ARS group", runMark(thisBoot, record), 0o640, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)), nil
+		}, ""},
+		{"root, 0640, another group", runMark(thisBoot, record), 0o640, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)+1), nil
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"root, 0644", runMark(thisBoot, record), 0o644, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)+1), nil
+		}, ""},
+		{"another user, 0600", runMark(thisBoot, record), 0o600, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, 4101), runMarkStats{markPath: {"uid": 4242, "gid": 4242, "mode": 0o600}}
+		}, undatedRunMarkProblem},
+		{"folder only root can enter", runMark(thisBoot, record), 0o644, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)+1), runMarkStats{h.path(blobs): {"mode": 0o700}}
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"folder with the ARS group", runMark(thisBoot, record), 0o644, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)), runMarkStats{h.path(blobs): {"mode": 0o750}}
+		}, ""},
+		{"folder with another group", runMark(thisBoot, record), 0o644, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)+1), runMarkStats{h.path(blobs): {"mode": 0o750}}
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"folder owned by ARS user", runMark(thisBoot, record), 0o644, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, 4101), runMarkStats{h.path(blobs): {"uid": 4101, "gid": 4101, "mode": 0o700}}
+		}, ""},
+		{"folder higher up only root can enter", runMark(thisBoot, record), 0o644, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			return arsEnv(4101, fileGID(t, markPath)+1), runMarkStats{h.path("var/lib"): {"mode": 0o700}}
+		}, undatedRunMarkProblemFor(unreadable)},
+		{"folder above is a symbolic link", runMark(thisBoot, record), 0o600, func(t *testing.T, h *agsHost, markPath string) ([]string, runMarkStats) {
+			if err := os.Rename(h.path("var/lib"), h.path("var/lib.real")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("lib.real", h.path("var/lib")); err != nil {
+				t.Fatal(err)
+			}
+			return nil, nil
+		}, undatedRunMarkProblemFor(unreadable)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHostOf(t, "egs", checker)
+			h.write("etc/execution-substrate/ars.json", arsBoxConfig(t), 0o640)
+			h.put(hostBootID, thisBoot+"\n")
+			h.upgrade()
+			dir := h.onlyBackup()
+			h.put(arsRunMark, tc.mark)
+			if tc.mode != 0 {
+				if err := os.Chmod(h.path(arsRunMark), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.put(arsRuntimeRecord, blank)
+			var env []string
+			var changes runMarkStats
+			if tc.prepare != nil {
+				env, changes = tc.prepare(t, h, h.path(arsRunMark))
+			}
+			h.env = append(h.env, env...)
+			if tc.want != "" {
+				if len(changes) == 0 {
+					h.requireRefused(dir, tc.want+": reboot the host first")
+				} else {
+					requireRunMarkRefusedWithStats(t, h, dir, changes, tc.want+": reboot the host first")
+				}
+				return
+			}
+			var stdout, stderr string
+			var code int
+			if len(changes) == 0 {
+				stdout, stderr, code = h.run("rollback", "--backup-dir", dir)
+			} else {
+				stdout, stderr, code = runUpgradeRunMarkWithStats(t, h, changes, "rollback", "--backup-dir", dir)
+			}
+			if code != 0 || h.report(stdout, stderr, code)["result"] != "rolled_back" {
+				t.Fatalf("rollback: exit %d\n%s", code, stderr)
+			}
+		})
+	}
+}
+
+const serviceUpgradeRunMarkACLScript = `
+import importlib.util, json, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+upgrade = importlib.util.module_from_spec(spec)
+sys.modules["upgrade"] = upgrade
+spec.loader.exec_module(upgrade)
+upgrade.choose_service("ars")
+upgrade.set_host_root(sys.argv[2])
+root = sys.argv[2]
+etc = os.path.join(root, "etc", "execution-substrate")
+os.makedirs(etc, exist_ok=True)
+with open(os.path.join(etc, "ars.json"), "w", encoding="utf-8") as handle:
+    handle.write('{"storage":{"root_dir":"/storage","index_file":"/index/index.json"}}\n')
+boot = os.path.join(root, "proc", "sys", "kernel", "random", "boot_id")
+os.makedirs(os.path.dirname(boot), exist_ok=True)
+with open(boot, "w", encoding="ascii") as handle:
+    handle.write("0b1c2d3e-4f50-4a61-8b72-9c83ad94be05\n")
+storage = os.path.join(root, "storage")
+os.makedirs(storage, exist_ok=True)
+mark = os.path.join(storage, ".ars-running")
+with open(mark, "w", encoding="utf-8") as handle:
+    handle.write('{"boot_id":"0b1c2d3e-4f50-4a61-8b72-9c83ad94be05","runtime_record":"/run/ars/ars-sync-state"}')
+os.chmod(mark, 0o600)
+runtime = os.path.join(root, "run", "ars")
+os.makedirs(runtime, exist_ok=True)
+with open(os.path.join(runtime, "ars-sync-state"), "wb") as handle:
+    handle.write(b" " * 4096)
+os.chmod(os.path.join(runtime, "ars-sync-state"), 0o600)
+scenario = sys.argv[3]
+real = upgrade.build_acl_problem
+seen = []
+
+def acl(path, st, uid, any_list=False):
+    target = mark if scenario == "acl-mark" else storage
+    if os.path.abspath(path) == os.path.abspath(target):
+        seen.append(any_list)
+        return "access list" if any_list else None
+    return real(path, st, uid, any_list)
+
+if scenario in ("acl-mark", "acl-folder"):
+    upgrade.build_acl_problem = acl
+elif scenario == "missing-group":
+    def missing_group(name):
+        raise upgrade.Refusal("no such group")
+    upgrade.group_id = missing_group
+elif scenario == "unknown-platform":
+    upgrade.sys.platform = "plan9"
+elif scenario == "folder-lstat-error":
+    real_lstat = os.lstat
+    def failing_lstat(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == os.path.abspath(storage):
+            raise PermissionError(13, "Permission denied", path)
+        return real_lstat(path, *args, **kwargs)
+    upgrade.os.lstat = failing_lstat
+else:
+    raise ValueError(scenario)
+print(json.dumps({"failed": upgrade.failed_sync_problems(), "seen": seen}))
+`
+
+// What the script cannot prove ARS's user may read, an access control list it
+// sees or cannot see, a missing group, another system or a failed look at a
+// folder, counts as unreadable, so the run mark is refused.
+func TestServiceUpgradeRunMarkReadUnknownsAreUnreadable(t *testing.T) {
+	t.Parallel()
+	const want = "ARS may not have ended in order, and /storage/.ars-running, which it leaves then, does not tell in which boot of the " +
+		"host that was or where its record of its syncs is, because ARS's user may not read it, so a sync may have failed unseen, and " +
+		"ARS must not write again before the host reboots and that file is removed after it: reboot the host first"
+	for _, scenario := range []string{"acl-mark", "acl-folder", "missing-group", "unknown-platform", "folder-lstat-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command("python3", "-I", "-B", "-c", serviceUpgradeRunMarkACLScript,
+				repoPath(upgradeServicePython), t.TempDir(), scenario)
+			cmd.Dir = t.TempDir()
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("failed_sync_problems: %v\n%s", err, out)
+			}
+			var got struct {
+				Failed []string
+				Seen   []bool
+			}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("failed_sync_problems output %q: %v", out, err)
+			}
+			requireStrings(t, "failed_sync_problems", got.Failed, []string{want})
+			if scenario == "acl-mark" || scenario == "acl-folder" {
+				if len(got.Seen) == 0 || !got.Seen[0] {
+					t.Fatalf("failed_sync_problems looked for any access control list: %v", got.Seen)
+				}
+			}
+		})
+	}
+}
+
 // Since ES PR #221 ARS does not go by a file in its storage that another
 // account owns. Only root can make one.
 func TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot(t *testing.T) {
@@ -530,25 +891,42 @@ func TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot(t *testing.T) {
 	for _, tc := range []struct {
 		path, data string
 		owner      int
+		group      int
+		mode       os.FileMode
+		arsGID     string
 		want       string
 	}{
-		{arsBlobMarker, syncMarker(earlierBoot), 4242, undatedMarkerProblem(arsBlobMarker)},
-		{arsBlobMarker, syncMarker(earlierBoot), 4101, ""},
-		{arsBlobMarker, syncMarker(earlierBoot), 0, ""},
-		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 4242, undatedRunMarkProblem},
-		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 4101, ""},
+		{arsBlobMarker, syncMarker(earlierBoot), 4242, -1, 0, "", undatedMarkerProblem(arsBlobMarker)},
+		{arsBlobMarker, syncMarker(earlierBoot), 4101, -1, 0, "", ""},
+		{arsBlobMarker, syncMarker(earlierBoot), 0, -1, 0, "", ""},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 4242, -1, 0, "", undatedRunMarkProblem},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 4101, 4101, 0o600, "4101", ""},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 0, 4101, 0o600, "4101", undatedRunMarkProblemFor(unreadableRunMarkReason)},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 0, 4101, 0o640, "4101", ""},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 0, 4102, 0o640, "4101", undatedRunMarkProblemFor(unreadableRunMarkReason)},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 0, 4102, 0o644, "4101", ""},
+		{arsRunMark, runMark(earlierBoot, "/"+arsRuntimeRecord), 4101, 4101, 0o000, "4101", undatedRunMarkProblemFor(unreadableRunMarkReason)},
 	} {
-		t.Run(fmt.Sprintf("%s of user %d", filepath.Base(tc.path), tc.owner), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s of user %d group %d mode %04o", filepath.Base(tc.path), tc.owner, tc.group, tc.mode), func(t *testing.T) {
 			t.Parallel()
 			h := newHostOf(t, "egs", checker)
 			h.env = append(h.env, "SERVICE_UPGRADE_TEST_UID_ARS=4101")
+			if tc.arsGID != "" {
+				h.env = append(h.env, "SERVICE_UPGRADE_TEST_GID_ARS="+tc.arsGID)
+			}
 			h.write("etc/execution-substrate/ars.json", arsBoxConfig(t), 0o640)
 			h.put(hostBootID, thisBoot+"\n")
 			h.upgrade()
 			dir := h.onlyBackup()
 			h.put(tc.path, tc.data)
-			if err := os.Chown(h.path(tc.path), tc.owner, -1); err != nil {
+			if err := os.Chown(h.path(tc.path), tc.owner, tc.group); err != nil {
 				t.Fatal(err)
+			}
+			// The rows that name ARS's group set the mode too, also mode 0.
+			if tc.arsGID != "" {
+				if err := os.Chmod(h.path(tc.path), tc.mode); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.want != "" {
 				h.requireRefused(dir, tc.want+": reboot the host first")

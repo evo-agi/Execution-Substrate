@@ -2464,3 +2464,81 @@ func TestConfiguredLiteralDenyEntryIDRangeBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// CheckTrustedPathsWithMadeAtStart accepts a trusted path that apply itself
+// makes, when missing, while still holding every folder above it to the
+// rule; CheckTrustedPaths does not accept it, and an unknown path name is
+// refused.
+func TestCheckTrustedPathsWithMadeAtStart(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"tls", "nomad"} {
+		if err := os.Mkdir(filepath.Join(base, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := func(name string) string {
+		path := filepath.Join(base, name)
+		if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cfg := validSubmitTestConfig()
+	cfg.SystemCABundleFile = ""
+	cfg.TLS = TLSConfig{CertFile: file("tls/es.pem"), KeyFile: file("tls/es-key.pem"), ClientCAFile: file("tls/runtime-ca.pem")}
+	cfg.Dependencies.ArtifactRegistry.ClientCertFile = file("tls/ars-client.pem")
+	cfg.Dependencies.ArtifactRegistry.ClientKeyFile = file("tls/ars-client-key.pem")
+	cfg.Dependencies.ArtifactRegistry.RootCAFile = file("tls/runtime-ca.pem")
+	cfg.Dependencies.ExecutionGovernance.ClientCertFile = file("tls/egs-client.pem")
+	cfg.Dependencies.ExecutionGovernance.ClientKeyFile = file("tls/egs-client-key.pem")
+	cfg.Dependencies.ExecutionGovernance.RootCAFile = file("tls/runtime-ca.pem")
+	cfg.Nomad.RootCAFile = filepath.Join(base, "nomad/tls/ca.pem")
+	cfg.Nomad.TokenFile = file("nomad/token")
+	cfg.Execution.RetainedResultAuth.KeyFile = file("retained-key")
+	cfg.Execution.RuntimeSupportBinary = file("runtime-support")
+	cfg.Execution.StagingRootDir = filepath.Join(base, "staging")
+	cfg.Execution.ResultsRootDir = filepath.Join(base, "results")
+	for _, name := range []string{"staging", "results"} {
+		if err := os.Mkdir(filepath.Join(base, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cfg.CheckTrustedPaths(); err == nil || !strings.Contains(err.Error(), cfg.Nomad.RootCAFile) {
+		t.Fatalf("CheckTrustedPaths with the Nomad CA file missing = %v, want a refusal naming it", err)
+	}
+	if err := cfg.CheckTrustedPathsWithMadeAtStart("nomad.root_ca_file"); err != nil {
+		t.Fatalf("CheckTrustedPathsWithMadeAtStart with the Nomad CA file missing = %v, want nil", err)
+	}
+	if err := cfg.CheckTrustedPathsWithMadeAtStart("no.such_path"); err == nil || !strings.Contains(err.Error(), "is not a trusted path") {
+		t.Fatalf("CheckTrustedPathsWithMadeAtStart with an unknown path = %v, want a refusal naming it", err)
+	}
+	nomad := filepath.Join(base, "nomad")
+	if err := os.Chmod(nomad, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.CheckTrustedPathsWithMadeAtStart("nomad.root_ca_file"); err == nil || !strings.Contains(err.Error(), nomad) ||
+		!strings.Contains(err.Error(), "has mode 0775") {
+		t.Fatalf("CheckTrustedPathsWithMadeAtStart below a group-writable folder = %v, want a refusal naming %s", err, nomad)
+	}
+	if err := os.Chmod(nomad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "nomad/tls"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Nomad.RootCAFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.CheckTrustedPaths(); err != nil {
+		t.Fatalf("CheckTrustedPaths with the Nomad CA file present = %v, want nil", err)
+	}
+	if err := cfg.CheckTrustedPathsWithMadeAtStart("nomad.root_ca_file"); err != nil {
+		t.Fatalf("CheckTrustedPathsWithMadeAtStart with the Nomad CA file present = %v, want nil", err)
+	}
+}

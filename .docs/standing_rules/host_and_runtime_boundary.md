@@ -30,6 +30,23 @@ heading, never by line number.
 ## Paths the services trust
 
 - `SERVICE-PARENT-FOLDER-01` is a **Bounded slice rule** for what ARS, EGS, AGS and ES trust on the host. None of them starts when someone other than root and its own user could replace its config file, a secret, a trust anchor, its state or a program it runs, through the path itself or a folder above it: every folder above the path is a folder and no symbolic link, belongs to root or to the service's user, and cannot be written by its group or by others unless it has the sticky bit. The path itself belongs to root or to the service's user too, and only its owner can write it; for ES that runs as root, the launcher judges who owns a file. On Linux the folders above the source of a bind mount on the way to the path are held to the same rule, and a FUSE file system there, or one that hides such a source, must be run by root or the service's user. Two files that ES reads for every run, its CA file and the support binary, are judged again at each read, and ARS judges the folders of its blobs, each blob and each record of a failed sync by the rule for a path itself. The rule has one implementation, `internal/pathtrust`; each service's `config` package lists its paths in `TrustedPaths`, tests fail for a path of a config that is neither listed there nor named with a reason and for a new read of the environment, and a new path of a service joins that list. A service in a container cannot see the host's folders and mounts, so the launchers `scripts/02_start_ars.sh` to `scripts/05_start_es.sh` hold the same paths to the same rule on the host before every start, with `scripts/internal/service_paths_host_check.py`, which tests hold against the services' own lists and verdicts. Nothing repairs an owner or a mode: a refusal names the folder and the operator changes it. Scripts that make a folder for a service's path make it so that its group and others cannot write it, whatever the caller's umask. The paths, the launchers' differences and what the rule leaves out are in `.docs/system_overview/configuration.md`, "Paths a service trusts".
+- The upgrade tools that install a new build run each service's config
+  check program as the account the service runs as, with no other groups,
+  and refuse when that account is missing, root or cannot be used. The
+  program calls the same `Config.CheckTrustedPaths` as the service at its
+  start (for ARS's config that the service upgrade would write, with
+  `storage.runtime_dir` marked made-at-start by the drop-in; the live config
+  and ARS's own start still require the folder), so a folder above a trusted
+  path that another account can change stops the tool before a service is
+  stopped or a file changes. Each tool copies the check program, and the
+  service and ES upgrades also the config it judges, into new root:<service>
+  `0750` folders under `/usr/local/lib/execution-substrate` and `/run` and
+  removes them at once, also when a check fails, times out or a signal stops
+  the tool; the program only looks and makes no folder or file. The ES
+  upgrade's first check leaves out only the Nomad CA file `apply` creates,
+  keeping the folders above it to the rule, and its check after the files are
+  there judges the whole config. A build whose check program calls only
+  `config.Load` still works.
 
 ## Remote Alpha Hardening History and Current Retirement
 
@@ -51,7 +68,8 @@ unrelated current EGS hardening v2 schema remains current.
   service posture and its existing host-local summary/evidence shape.
 - ES config/TLS prep is applied and productized for the live host.
 - A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
-  The ES upgrade refuses a host where the service runs as another user.
+  The ES upgrade checks all three and refuses a host where the service's user,
+  group or `UMask` differs.
   Archived v1 files may record that an earlier host had prepared ES writable
   roots and passed bounded checks. Those records are no proof that a given
   host is ready and give no permission to change a host. The retired routes
@@ -106,7 +124,8 @@ unrelated current EGS hardening v2 schema remains current.
 boundary closeout`.
 
 A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`.
-The ES upgrade refuses a host where the service runs as another user.
+The ES upgrade checks all three and refuses a host where the service's user,
+group or `UMask` differs.
 Archived v1 records cover the prior long-lived `es.service` service-user
 change to `User=es`, `Group=es`, `UMask=0027`. They are no proof that a given
 host is ready. They give no permission to change a host, and the retired

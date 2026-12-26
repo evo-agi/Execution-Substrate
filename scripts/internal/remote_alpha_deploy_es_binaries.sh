@@ -313,6 +313,13 @@ remote_alpha_deploy_es_binaries_parse_host_args() {
         REMOTE_ALPHA_SUMMARY_DIR="$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")"
         shift 2
         ;;
+      --helper-started-permit)
+        if [[ -z "${2:-}" ]]; then
+          echo "--helper-started-permit needs a path" >&2
+          return 2
+        fi
+        shift 2
+        ;;
       --help|-h)
         REMOTE_ALPHA_DEPLOY_ES_BINARIES_SHOW_HELP="true"
         remote_alpha_deploy_es_binaries_usage
@@ -342,11 +349,17 @@ remote_alpha_deploy_es_binaries_python() {
     "${REPO_ROOT}" \
     "$((10#${remote_alpha_deploy_es_binaries_health_wait_seconds}))" \
     "${remote_alpha_deploy_es_binaries_proc_root}" <<'PY'
+import contextlib
+import fcntl
+import grp
 import hashlib
 import json
 import os
 import pathlib
+import pwd
+import secrets
 import shutil
+import signal
 import stat as statmod
 import subprocess
 import sys
@@ -376,6 +389,30 @@ HEALTH_RETRY_SECONDS = 1
 PROBE_TIMEOUT_SECONDS = 10
 PROC_ROOT = sys.argv[13]
 CURRENT_SUPPORTED_SERVICE_IDENTITY = ("es", "es")
+# The pinned slice inputs, so that a test that gives the host's paths a
+# folder of its own is not mistaken for an account that cannot be used. On
+# the box these are the values the host-local helper always uses.
+PINNED_SLICE_PATHS = {
+    "SERVICE_NAME": "es",
+    "BINARY_PATH": "/usr/local/lib/execution-substrate/bin/es",
+    "RUNTIME_SUPPORT_PATH": "/usr/local/bin/es-runtime-support",
+    "CONFIG_PATH": "/etc/execution-substrate/es.json",
+    "HEALTHCHECK_ENV_PATH": "/etc/execution-substrate/healthcheck.env",
+    "SERVICE_UNIT_PATH": "/etc/systemd/system/es.service",
+    "PROC_ROOT": "/proc",
+}
+TEST_MODE = any(
+    value != PINNED_SLICE_PATHS[name]
+    for name, value in (
+        ("SERVICE_NAME", SERVICE_NAME),
+        ("BINARY_PATH", BINARY_PATH),
+        ("RUNTIME_SUPPORT_PATH", RUNTIME_SUPPORT_PATH),
+        ("CONFIG_PATH", CONFIG_PATH),
+        ("HEALTHCHECK_ENV_PATH", HEALTHCHECK_ENV_PATH),
+        ("SERVICE_UNIT_PATH", SERVICE_UNIT_PATH),
+        ("PROC_ROOT", PROC_ROOT),
+    )
+)
 # The config checks the payload carries, built from the same tree as the
 # binaries, and the config each one judges. The new ES refuses an es.json
 # that the running one accepted, such as one that still verifies with the
@@ -387,6 +424,180 @@ CONFIG_CHECKS = (
     ("ags", "agsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "ags.json")),
     ("egs", "egsconfigcheck", os.path.join(os.path.dirname(CONFIG_PATH), "egs.json")),
 )
+
+
+class AccountRefusal(Exception):
+    """The config check cannot run as the account its service runs as."""
+
+
+def test_env(name):
+    if not TEST_MODE:
+        return None
+    return os.environ.get("ES_DEPLOY_TEST_" + name) or None
+
+
+def user_id(name):
+    """The uid of a service's account, or None under a test host that names
+    none for it, where the user running the tests stands in for every
+    account."""
+    if TEST_MODE:
+        value = test_env("UID_" + name.upper())
+        if value == "missing":
+            raise AccountRefusal(f"the account {name} does not exist")
+        return int(value) if value else None
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        raise AccountRefusal(f"the account {name} does not exist") from None
+
+
+def group_id(name):
+    """The gid of a service's group, or the test user's group under a test
+    host that names none for it."""
+    if TEST_MODE:
+        value = test_env("GID_" + name.upper())
+        if value == "missing":
+            raise AccountRefusal(f"the group {name} does not exist")
+        return int(value) if value else os.getgid()
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        raise AccountRefusal(f"the group {name} does not exist") from None
+
+
+def checker_account(service):
+    """(uid, gid) of the account the service runs as, which its config check
+    runs as with no other groups, or None under a test host that names no
+    uid for it."""
+    uid = user_id(service)
+    if uid is None:
+        return None
+    if uid == 0:
+        raise AccountRefusal(f"the account {service} is root")
+    return uid, group_id(service)
+
+
+def checker_parent():
+    """The folder the config checks run from: /usr/local/lib/execution-substrate
+    on the host, on the file system ES runs from, since /run may not allow
+    running programs (Ubuntu mounts it noexec). A test gives it a folder of
+    its own."""
+    if TEST_MODE:
+        override = test_env("CHECKER_PARENT")
+        if override:
+            return override
+    return os.path.dirname(os.path.dirname(BINARY_PATH))
+
+
+def check_prefix(service):
+    return f"execution-substrate-{service}-deployment-check."
+
+
+def root_uid():
+    if TEST_MODE:
+        value = test_env("ROOT_UID")
+        return int(value) if value else os.getuid()
+    return 0
+
+
+def open_dir(path):
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def new_check_folder(parent, gid, folders, prefix):
+    """Make a new root:<service> 0750 folder under parent for one config
+    check, noting it in folders before anything else can fail."""
+    folder = os.path.join(parent, prefix + secrets.token_hex(8))
+    os.mkdir(folder, 0o700)
+    try:
+        dir_fd = open_dir(folder)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    folders[folder] = dir_fd
+    fcntl.flock(dir_fd, fcntl.LOCK_EX)
+    if os.geteuid() == 0:
+        os.fchown(dir_fd, root_uid(), gid)
+    os.fchmod(dir_fd, 0o750)
+    return folder
+
+
+def write_checker_file(path, data, gid):
+    """Write the verified checker bytes into path as root:<service> 0750."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        if os.geteuid() == 0:
+            os.fchown(fd, root_uid(), gid)
+        os.fchmod(fd, 0o750)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def left_check_folder_problems():
+    """The folders of config checks that were not removed: their run was
+    stopped, or could not remove them."""
+    parent = checker_parent()
+    prefixes = {check_prefix(service): service for service, _checker, _config in CONFIG_CHECKS}
+    try:
+        names = sorted(os.listdir(parent))
+    except FileNotFoundError:
+        return []
+    problems = []
+    for name in names:
+        service = next((s for prefix, s in prefixes.items() if name.startswith(prefix)), None)
+        if service is None:
+            continue
+        path = os.path.join(parent, name)
+        try:
+            dir_fd = open_dir(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            finally:
+                os.close(dir_fd)
+        problems.append(f"{path} was left by a config check of this deployment and may hold a copy of "
+                        f"{service}configcheck: remove it with `rm -r {path}`")
+    return problems
+
+
+class Interrupted(Exception):
+    pass
+
+
+INTERRUPT_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)
+
+
+@contextlib.contextmanager
+def config_check_interrupts():
+    previous = {signum: signal.getsignal(signum) for signum in INTERRUPT_SIGNALS}
+    stopped = False
+
+    def handler(signum, _frame):
+        for one in INTERRUPT_SIGNALS:
+            signal.signal(one, signal.SIG_IGN)
+        raise Interrupted(f"signal {signal.Signals(signum).name}")
+
+    for signum in INTERRUPT_SIGNALS:
+        signal.signal(signum, handler)
+    try:
+        yield
+    except Interrupted:
+        stopped = True
+        raise
+    finally:
+        if not stopped:
+            for signum, previous_handler in previous.items():
+                signal.signal(signum, previous_handler)
 
 
 def utc_now():
@@ -741,7 +952,23 @@ def wait_for_health(url, env_values):
         time.sleep(min(HEALTH_RETRY_SECONDS, max(deadline - time.monotonic(), 0)))
 
 
-def file_payload_status(path, expected_mode):
+def expected_installed_owner():
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except Exception:  # noqa: BLE001
+        return str(os.geteuid())
+
+
+def expected_installed_group():
+    try:
+        import grp
+        return grp.getgrgid(os.getegid()).gr_name
+    except Exception:  # noqa: BLE001
+        return str(os.getegid())
+
+
+def file_payload_status(path, expected_mode, expected_owner=None, expected_group=None):
     meta = stat_path(path)
     payload = {
         "path": os.fspath(path),
@@ -757,8 +984,15 @@ def file_payload_status(path, expected_mode):
     if meta["file_type"] != "regular file":
         return make_status("blocker", f"path is not a regular file: {path}", **payload)
     payload["sha256"] = sha256_file(path)
+    differences = []
+    if expected_owner is not None and meta["owner"] != expected_owner:
+        differences.append(f"owner differs from expected {expected_owner} (found {meta['owner']})")
+    if expected_group is not None and meta["group"] != expected_group:
+        differences.append(f"group differs from expected {expected_group} (found {meta['group']})")
     if meta["mode"] != expected_mode:
-        return make_status("warning", f"path mode differs from expected {expected_mode}: {path}", **payload)
+        differences.append(f"mode differs from expected {expected_mode}")
+    if differences:
+        return make_status("warning", f"path {'; '.join(differences)}: {path}", **payload)
     return make_status("pass", f"file metadata captured for {path}", **payload)
 
 
@@ -771,8 +1005,7 @@ def load_staged_payload(repo_root):
         return None, make_status("blocker", "staged payload binaries are missing from the sealed helper payload directory; "
                                  "root on the box builds nothing: build the payload with the stage step, which builds "
                                  "it unprivileged, from a new clone of the commit in a build root of its own")
-    config_checks = {checker: payload_dir / checker for _service, checker, _config in CONFIG_CHECKS}
-    missing = [name for name, path in config_checks.items() if not path.exists()]
+    missing = [checker for _service, checker, _config in CONFIG_CHECKS if not (payload_dir / checker).exists()]
     if missing:
         return None, make_status("blocker", "staged payload config checks are missing from the sealed helper payload directory: " + ", ".join(missing))
     provenance = {}
@@ -781,6 +1014,19 @@ def load_staged_payload(repo_root):
             provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001
             return None, make_status("blocker", f"staged build provenance is malformed: {exc}")
+    sums = provenance.get("sha256") if isinstance(provenance, dict) else None
+    if not isinstance(sums, dict):
+        return None, make_status(
+            "blocker", "staged build provenance has no SHA-256 record for the payload's config checks")
+    config_checks = {}
+    for _service, checker, _config in CONFIG_CHECKS:
+        try:
+            blob = (payload_dir / checker).read_bytes()
+        except OSError as exc:
+            return None, make_status("blocker", f"staged payload config check {checker} could not be read: {exc}")
+        if sums.get(checker) != hashlib.sha256(blob).hexdigest():
+            return None, make_status("blocker", f"the payload file {checker} does not match its build-provenance.json SHA-256")
+        config_checks[checker] = blob
     return {
         "es_path": es_path,
         "runtime_path": runtime_path,
@@ -797,51 +1043,102 @@ def discover_payload():
 
 
 def run_config_checks(payload):
-    """Run each config check of the payload on the config it judges, with an
-    environment of its own. A config the new binary would refuse, and a
-    check that cannot run, are blockers."""
+    """Run each config check of the payload on the config it judges, as the
+    service's account with no other groups, with an environment of its own.
+    Each program is written into a new root:<service> 0750 folder under
+    checker_parent() and started there, and the folder is removed at once,
+    also when the check fails, times out or a signal stops this tool. A
+    config the new binary would refuse, a check that cannot run, and an
+    account that is missing, root or cannot be used are blockers."""
     results = {}
-    for service, checker, config_path in CONFIG_CHECKS:
-        fields = {"config_path": config_path, "checker": checker}
-        if payload is None:
-            results[service] = make_status("not_observed", "no payload, so the config check did not run", **fields)
-            continue
-        try:
-            proc = subprocess.run([os.fspath(payload["config_checks"][checker]), config_path], capture_output=True, text=True,
-                                  env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
-            continue
-        if proc.returncode == 0:
-            results[service] = make_status("pass", f"the new {service} accepts {config_path}", **fields)
-            continue
-        if proc.returncode < 0:
-            # A check that a signal ended gave no verdict on the config.
+    with config_check_interrupts():
+        for service, checker, config_path in CONFIG_CHECKS:
+            fields = {"config_path": config_path, "checker": checker}
+            if payload is None:
+                results[service] = make_status("not_observed", "no payload, so the config check did not run", **fields)
+                continue
+            try:
+                account = checker_account(service)
+                gid = group_id(service)
+            except AccountRefusal as exc:
+                results[service] = make_status("blocker", f"the config check {checker} could not run: {exc}", **fields)
+                continue
+            as_account = {} if account is None else {"user": account[0], "group": account[1], "extra_groups": []}
+            folders = {}
+            try:
+                blob = payload["config_checks"][checker]
+                if not isinstance(blob, (bytes, bytearray)):
+                    blob = pathlib.Path(blob).read_bytes()
+                folder = new_check_folder(checker_parent(), gid, folders, check_prefix(service))
+                checker_path = os.path.join(folder, checker)
+                write_checker_file(checker_path, bytes(blob), gid)
+                proc = subprocess.run([checker_path, config_path], capture_output=True, text=True,
+                                      env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, timeout=60, check=False, **as_account)
+            except subprocess.TimeoutExpired:
+                results[service] = make_status(
+                    "blocker",
+                    f"the config check {checker} did not finish within 60 s; check that {config_path} is readable "
+                    "and that the check finishes, then run again",
+                    **fields,
+                )
+                continue
+            except (OSError, subprocess.SubprocessError) as exc:
+                results[service] = make_status(
+                    "blocker",
+                    f"the config check {checker} could not run: {exc}; check that {checker_parent()} is a root-owned "
+                    "folder that allows programs to run (not mounted noexec), then run again",
+                    **fields,
+                )
+                continue
+            finally:
+                for one, dir_fd in folders.items():
+                    try:
+                        shutil.rmtree(one, ignore_errors=True)
+                    except OSError:
+                        pass
+                    if dir_fd is not None:
+                        try:
+                            os.close(dir_fd)
+                        except OSError:
+                            pass
+            if proc.returncode == 0:
+                results[service] = make_status("pass", f"the new {service} accepts {config_path}", **fields)
+                continue
+            if proc.returncode < 0:
+                # A check that a signal ended gave no verdict on the config.
+                results[service] = make_status(
+                    "blocker",
+                    f"the config check {checker} was ended by signal {-proc.returncode}, so nothing is installed",
+                    exit_status=proc.returncode,
+                    **fields,
+                )
+                continue
+            reason = (proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}")[:600]
+            for one in folders:
+                reason = reason.replace(one, "<check folder>")
             results[service] = make_status(
                 "blocker",
-                f"the config check {checker} was ended by signal {-proc.returncode}, so nothing is installed",
+                f"the new {service} would refuse {config_path}, so nothing is installed: {reason}",
                 exit_status=proc.returncode,
                 **fields,
             )
-            continue
-        reason = (proc.stderr.strip() or proc.stdout.strip() or f"exit status {proc.returncode}")[:600]
-        results[service] = make_status(
-            "blocker",
-            f"the new {service} would refuse {config_path}, so nothing is installed: {reason}",
-            exit_status=proc.returncode,
-            **fields,
-        )
     return results
 
 
 def compute_check_summary():
     payload, payload_status = discover_payload()
     config_check_status = run_config_checks(payload)
+    try:
+        left_check_folders = left_check_folder_problems()
+    except OSError as exc:
+        left_check_folders = [f"cannot look for folders a config check left: {exc}"]
     service_status = parse_systemctl_show()
     runtime_config_status = load_runtime_config()
     health_env_status = load_healthcheck_env()
-    binary_status = file_payload_status(BINARY_PATH, "0755")
-    runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755")
+    expected_owner = expected_installed_owner()
+    expected_group = expected_installed_group()
+    binary_status = file_payload_status(BINARY_PATH, "0755", expected_owner, expected_group)
+    runtime_status = file_payload_status(RUNTIME_SUPPORT_PATH, "0755", expected_owner, expected_group)
     local_binary_status = None
     local_runtime_status = None
     deployment_needed = False
@@ -871,19 +1168,32 @@ def compute_check_summary():
     ] + [(f"{service}_config_check", config_check_status[service]) for service, _checker, _config in CONFIG_CHECKS]:
         if status["classification"] == "blocker":
             blockers.append({"scope": scope, "summary": status["summary"]})
+    for problem in left_check_folders:
+        blockers.append({"scope": "config_check_folders", "summary": problem})
 
     if payload is not None and binary_status["classification"] != "blocker" and runtime_status["classification"] != "blocker":
-        deployment_needed = (
+        hash_mismatch = (
             local_binary_status.get("sha256") != binary_status.get("sha256")
             or local_runtime_status.get("sha256") != runtime_status.get("sha256")
         )
+        metadata_differences = []
+        for label, status in [("es", binary_status), ("es-runtime-support", runtime_status)]:
+            if status["classification"] == "warning":
+                metadata_differences.append(
+                    f"{label}: {status['summary']} (owner {status['owner']}, group {status['group']}, mode {status['mode']})"
+                )
+        deployment_needed = hash_mismatch or bool(metadata_differences)
         if deployment_needed:
-            warnings.append(
-                {
-                    "scope": "deployment_needed",
-                    "summary": "live ES/runtime-helper hashes differ from the current repo-owned linux/amd64 payload and binary deployment is needed",
-                }
-            )
+            if metadata_differences:
+                detail = "; ".join(metadata_differences)
+                summary = (
+                    "live ES/runtime-helper does not match the expected installed binary state "
+                    f"(repo-owned linux/amd64 payload, owner {expected_owner}, group {expected_group}, mode 0755) "
+                    f"and binary deployment is needed: {detail}"
+                )
+            else:
+                summary = "live ES/runtime-helper hashes differ from the current repo-owned linux/amd64 payload and binary deployment is needed"
+            warnings.append({"scope": "deployment_needed", "summary": summary})
 
     dirty_worktree = bool(build_provenance.get("dirty_worktree"))
     if dirty_worktree:
@@ -897,7 +1207,7 @@ def compute_check_summary():
     plan = {
         "deployment_needed": deployment_needed,
         "apply_ready": not blockers,
-        "restart_required_in_apply_mode": True,
+        "restart_required_in_apply_mode": deployment_needed,
         "service_identity_matches_current_supported_posture": service_status.get("effective_user") == "es"
         and service_status.get("effective_group") == "es",
         "target_paths": [BINARY_PATH, RUNTIME_SUPPORT_PATH],
@@ -1132,34 +1442,64 @@ def run_apply():
 
 
 def main():
-    if MODE == "check_only":
-        summary, _payload = compute_check_summary()
-        print(json.dumps(summary, indent=2, sort_keys=True))
-        raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
-    summary = run_apply()
-    pathlib.Path(SUMMARY_PATH).parent.mkdir(parents=True, exist_ok=True)
     try:
-        write_json(SUMMARY_PATH, summary)
-    except OSError as exc:
-        # The summary is the one record of the backup, so its path goes to
-        # the operator here instead.
-        backup = (summary.get("backup") or {}).get("path") or "none"
+        if MODE == "check_only":
+            summary, _payload = compute_check_summary()
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
+        summary = run_apply()
+        pathlib.Path(SUMMARY_PATH).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            write_json(SUMMARY_PATH, summary)
+        except OSError as exc:
+            # The summary is the one record of the backup, so its path goes to
+            # the operator here instead.
+            backup = (summary.get("backup") or {}).get("path") or "none"
+            sys.stderr.write(
+                f"remote alpha ES binary deployment: could not write the apply summary {SUMMARY_PATH} ({exc.strerror}); "
+                f"apply ended as {summary['overall_classification']} and its backup is {backup}\n"
+            )
+            raise SystemExit(1)
+        # Last on stdout, and only now: the wrapper takes the file at this path
+        # for this run's summary when apply names it.
+        print(SUMMARY_PATH)
+        raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
+    except Interrupted as exc:
         sys.stderr.write(
-            f"remote alpha ES binary deployment: could not write the apply summary {SUMMARY_PATH} ({exc.strerror}); "
-            f"apply ended as {summary['overall_classification']} and its backup is {backup}\n"
-        )
+            f"remote alpha ES binary deployment refused: {exc} before any change; nothing was changed\n")
         raise SystemExit(1)
-    # Last on stdout, and only now: the wrapper takes the file at this path
-    # for this run's summary when apply names it.
-    print(SUMMARY_PATH)
-    raise SystemExit(1 if summary["overall_classification"] == "blocker" else 0)
 
 
 main()
 PY
 }
 
+remote_alpha_deploy_es_binaries_take_start_permit() {
+  local permit_path=""
+  local have_permit="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --helper-started-permit)
+        if [[ -z "${2:-}" ]]; then
+          echo "--helper-started-permit needs a path" >&2
+          return 2
+        fi
+        permit_path="$2"
+        have_permit="true"
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  if [[ "${have_permit}" == "true" ]]; then
+    rmdir -- "${permit_path}" || return 1
+  fi
+}
+
 remote_alpha_deploy_es_binaries_host_main() {
+  remote_alpha_deploy_es_binaries_take_start_permit "$@" || return $?
   remote_alpha_deploy_es_binaries_require_pinned_slice_inputs || return 1
   remote_alpha_deploy_es_binaries_defaults
   remote_alpha_deploy_es_binaries_parse_host_args "$@" || return $?
@@ -1520,15 +1860,15 @@ mkdir -p -- "${upload_root}/scripts/internal" "${upload_root}/payload"' \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}"
 }
 
-# The artifact folder of an interactive run also gets one permit for each run
-# of the helper (stage_helper_start_state).
+# The artifact folder gets one permit for each run of the helper. A batch
+# passes the permit to the helper, which takes it away as it starts; when a
+# batch fails (stage_helper_start_state) a permit still there shows that the
+# helper did not start, and the wrapper takes it away so a late batch cannot
+# start it later.
 remote_alpha_deploy_es_binaries_stage_remote_prepare_artifact_root() {
-  set -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}"
-  if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-    set -- "$@" \
-      "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}" \
-      "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
-  fi
+  set -- "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch \
     'set -euo pipefail
 rm -rf -- "$1"
@@ -1602,13 +1942,13 @@ exit 4' \
   esac
 }
 
-# Whether an interactive batch that ended with BATCH_STATUS started root's
-# helper: started, not_started, or unknown (the host does not show it). The
-# batch removes the empty folder PERMIT_PATH right before it starts the
-# helper, and stops if it cannot. After a failed batch this removes it too.
-# Only one of the two can, so once this says not_started, a batch that still
-# runs on the host after its connection broke cannot start the helper any
-# more, and neither can it once the cleanup has removed the artifact folder.
+# Whether a batch that ended with BATCH_STATUS started root's helper:
+# started, not_started, or unknown (the host does not show it). The helper
+# removes the empty folder PERMIT_PATH as it starts (an interactive batch
+# removes it right before it starts the helper). After a failed batch this
+# removes it too. Only one can, so once this says not_started, a batch that
+# still runs on the host after its connection broke cannot start the helper
+# any more, and neither can it once the cleanup has removed the artifact folder.
 remote_alpha_deploy_es_binaries_stage_helper_start_state() {
   local batch_status=$1
   local permit_path=$2
@@ -1900,12 +2240,6 @@ EOF
 )"
   script="$(remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check "${body}")" || return 1
 
-  if [[ "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE}" == "interactive" ]]; then
-    remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty "${script}" \
-      "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
-      "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}"
-    return 0
-  fi
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT}" \
     "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT}"
@@ -2129,11 +2463,16 @@ remote_alpha_deploy_es_binaries_stage_run_remote_check_only() {
   script="$(cat <<EOF
 set -euo pipefail
 staged_wrapper=\$1
-sudo -n "\${staged_wrapper}" --check-only
+permit_path=\$2
+sudo -n true || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+status=0
+sudo -n "\${staged_wrapper}" --check-only --helper-started-permit "\${permit_path}" || status=\$?
+exit "\${status}"
 EOF
 )"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" >"${output_path}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}" >"${output_path}"
 }
 
 remote_alpha_deploy_es_binaries_stage_validate_check_report() {
@@ -2206,13 +2545,21 @@ set -euo pipefail
 staged_wrapper=\$1
 summary_path=\$2
 apply_stdout=\$3
-sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" >"\${apply_stdout}"
+permit_path=\$4
+sudo -n true || exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+status=0
+sudo -n "\${staged_wrapper}" --apply --summary-path "\${summary_path}" --helper-started-permit "\${permit_path}" >"\${apply_stdout}" || status=\$?
+if [[ "\${status}" == "1" && -e "\${permit_path}" && ! -s "\${apply_stdout}" ]]; then
+  exit ${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}
+fi
+exit "\${status}"
 EOF
 )"
   remote_alpha_deploy_es_binaries_stage_run_remote_batch "${script}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH}" \
     "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH}" \
-    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}"
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}" \
+    "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
 }
 
 remote_alpha_deploy_es_binaries_stage_run_interactive_apply_sequence() {
@@ -2718,6 +3065,28 @@ done' \
     remote_alpha_deploy_es_binaries_stage_run_remote_check_only "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}"
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=$?
     set -e
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}" != "0" ]]; then
+      local check_start_state="started"
+      if [[ ! -s "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}" ]]; then
+        check_start_state="$(
+          remote_alpha_deploy_es_binaries_stage_helper_start_state \
+            "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}" \
+            "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH}"
+        )"
+      fi
+      if [[ "${check_start_state}" == "not_started" ]]; then
+        local check_batch_status="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE}"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_EXIT_CODE=""
+        if [[ "${check_batch_status}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ||
+          "${check_batch_status}" == "1" ]]; then
+          remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused for root-owned staged ES binary deployment execution"
+        else
+          remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error \
+            "the check-only batch ended with exit status ${check_batch_status} before the check-only helper started"
+        fi
+        return 1
+      fi
+    fi
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_CHECKER_RAN="true"
   fi
 
@@ -2741,6 +3110,8 @@ done' \
     return 1
   fi
   if [[ "${overall}" == "blocker" ]]; then
+    printf 'remote alpha ES binary deployment: check-only result is %s; report: %s\n' \
+      "${overall}" "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_CHECK_OUTPUT_PATH}" >&2
     return 1
   fi
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" != "apply" ]]; then
@@ -2780,6 +3151,38 @@ done' \
     remote_alpha_deploy_es_binaries_stage_run_remote_apply
     REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=$?
     set -e
+    if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" != "0" ]]; then
+      local apply_start_state
+      apply_start_state="$(
+        remote_alpha_deploy_es_binaries_stage_helper_start_state \
+          "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" \
+          "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH}"
+      )"
+      local apply_stdout_state="absent"
+      if [[ "${apply_start_state}" == "not_started" ]]; then
+        apply_stdout_state="$(
+          remote_alpha_deploy_es_binaries_stage_remote_file_state \
+            "${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH}"
+        )"
+      fi
+      if [[ "${apply_start_state}" == "not_started" && "${apply_stdout_state}" == "present" ]]; then
+        apply_start_state="started"
+      fi
+      if [[ "${apply_start_state}" == "not_started" ]]; then
+        local apply_batch_status="${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE=""
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_RAN="false"
+        REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
+        if [[ "${apply_batch_status}" == "${remote_alpha_deploy_es_binaries_stage_sudo_refused_status}" ]]; then
+          remote_alpha_deploy_es_binaries_stage_note_sudo_unavailable "noninteractive sudo was refused before ES binary deployment apply started"
+        else
+          remote_alpha_deploy_es_binaries_stage_note_wrapper_tooling_error \
+            "the apply batch ended with exit status ${apply_batch_status} before ES binary deployment apply started"
+        fi
+        echo "remote alpha ES binary deployment: the apply batch ended with exit status ${apply_batch_status} before apply started; nothing was deployed" >&2
+        return 1
+      fi
+    fi
   fi
 
   remote_alpha_deploy_es_binaries_stage_fetch_apply_summary "${tmpdir}/apply-stdout.txt" || {
@@ -2787,10 +3190,25 @@ done' \
     return 1
   }
   REMOTE_ALPHA_DEPLOY_ES_BINARIES_KEEP_REMOTE_ARTIFACT_ROOT="false"
-  remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1
   if [[ "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" != "0" ]]; then
+    local apply_result apply_summary_path="${REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_APPLY_SUMMARY_OUTPUT_PATH}"
+    apply_result="$(
+      remote_alpha_deploy_es_binaries_json_field "${apply_summary_path}" "overall_classification" 2>/dev/null || true
+    )"
+    if [[ -z "${apply_result}" ]]; then
+      apply_result="$(
+        remote_alpha_deploy_es_binaries_json_field "${apply_summary_path}" "result.status" 2>/dev/null || true
+      )"
+    fi
+    if [[ -z "${apply_result}" && "${REMOTE_ALPHA_DEPLOY_ES_BINARIES_APPLY_EXIT_CODE}" == "1" ]]; then
+      apply_result="blocker"
+    fi
+    printf 'remote alpha ES binary deployment: apply result is %s; report: %s\n' \
+      "${apply_result:-unknown}" "${apply_summary_path}" >&2
+    remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || true
     return 1
   fi
+  remote_alpha_deploy_es_binaries_stage_visible_cleanup_if_needed || return 1
 }
 
 remote_alpha_deploy_es_binaries_main() {

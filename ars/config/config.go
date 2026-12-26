@@ -151,6 +151,52 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 	}
 }
 
+// CheckTrustedPaths holds the paths of c that ARS trusts to the
+// parent-folder rule, in their order, before ARS opens any of them
+// (internal/pathtrust). It only looks: it makes no folder or file, takes no
+// lock, opens no database and contacts nothing. The config checker calls it
+// too, so both apply the same rule to the same paths.
+func (c Config) CheckTrustedPaths() error {
+	return c.checkTrustedPaths(c.TrustedPaths())
+}
+
+// CheckTrustedPathsWithRuntimeDirMadeAtStart holds the paths of c to the
+// same rule as CheckTrustedPaths, except that a missing storage.runtime_dir
+// is accepted when the folder above it passes the rule: systemd makes that
+// folder for ARS at its start through the drop-in the service upgrade
+// writes. ARS itself starts only with the folder there, and the live
+// config's check still calls CheckTrustedPaths.
+func (c Config) CheckTrustedPathsWithRuntimeDirMadeAtStart() error {
+	paths := c.TrustedPaths()
+	for i := range paths {
+		if paths[i].Name == RuntimeDirPath {
+			paths[i].MadeAtStart = true
+		}
+	}
+	return c.checkTrustedPaths(paths)
+}
+
+func (c Config) checkTrustedPaths(paths []pathtrust.Path) error {
+	for _, path := range paths {
+		err := pathtrust.Service("ARS").Check(path)
+		if err != nil && path.Name == RuntimeDirPath {
+			err = runtimeDirRefused(err)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runtimeDirRefused adds the same advice to err, the refusal of the runtime
+// directory by the check of the paths ARS trusts. That check comes before
+// OpenSyncFailureRecords, also when the directory is missing, and its text
+// says how to repair a path, not that a record is lost with this one.
+func runtimeDirRefused(err error) error {
+	return fmt.Errorf("%w; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one", err)
+}
+
 func (c Config) ReadTimeout() time.Duration {
 	return time.Duration(c.HTTP.ReadTimeoutSeconds) * time.Second
 }

@@ -21,6 +21,7 @@ type esBinaryDeploymentFixture struct {
 	HealthEnvPath    string
 	ServiceUnitPath  string
 	MutationLogPath  string
+	FakeBin          string
 	// ProcRoot stands in for /proc. ProcExePath is the exe link of the fake
 	// es.service's main process there; it leads to LiveESBinaryPath, as for
 	// an ES that runs whatever that file holds.
@@ -29,6 +30,10 @@ type esBinaryDeploymentFixture struct {
 	// ConfigCheckLog holds one line per run of a payload config check:
 	// its name and the config it judged.
 	ConfigCheckLog string
+	// CheckerParent is where the deployment writes each config check's
+	// program before it starts it. It lies outside tmpDir and is 0755, so a
+	// test may make tmpDir a 0750 folder of another group.
+	CheckerParent string
 }
 
 // esBinaryDeploymentConfigChecks are the payload's config checks and the
@@ -83,13 +88,14 @@ const esBinaryStageFakeScripts = `  if [ "${2:-}" = "--scripts" ]; then
 func esBinaryDeploymentExpectedSliceShell(f esBinaryDeploymentFixture) string {
 	return fmt.Sprintf(`
 export REPO_ROOT=%q
+export ES_DEPLOY_TEST_CHECKER_PARENT=%q
 remote_alpha_deploy_es_binaries_expected_binary_path=%q
 remote_alpha_deploy_es_binaries_expected_runtime_support_path=%q
 remote_alpha_deploy_es_binaries_expected_config_path=%q
 remote_alpha_deploy_es_binaries_expected_healthcheck_env_path=%q
 remote_alpha_deploy_es_binaries_expected_service_unit_path=%q
 remote_alpha_deploy_es_binaries_proc_root=%q
-`, f.RepoRoot, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
+`, f.RepoRoot, f.CheckerParent, f.LiveESBinaryPath, f.LiveRuntimePath, f.ConfigPath, f.HealthEnvPath, f.ServiceUnitPath, f.ProcRoot)
 }
 
 func setupESBinaryDeploymentFixture(t *testing.T, tmpDir string) esBinaryDeploymentFixture {
@@ -155,6 +161,18 @@ echo "%s config accepted"
 	if err := os.WriteFile(filepath.Join(payloadDir, "build-provenance.json"), append(buildProvenanceBytes, '\n'), 0o644); err != nil {
 		t.Fatalf("write build provenance: %v", err)
 	}
+	checkerParent, err := os.MkdirTemp("/tmp", "es-binary-deployment-checkers-")
+	if err != nil {
+		t.Fatalf("mkdir checker parent: %v", err)
+	}
+	if err := os.Chmod(checkerParent, 0o755); err != nil {
+		t.Fatalf("chmod checker parent: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(checkerParent); err != nil {
+			t.Errorf("remove the checker parent %s: %v", checkerParent, err)
+		}
+	})
 
 	if err := os.WriteFile(liveES, []byte("old es live binary\n"), 0o755); err != nil {
 		t.Fatalf("write live es: %v", err)
@@ -187,7 +205,7 @@ echo "%s config accepted"
 		t.Fatalf("write service unit: %v", err)
 	}
 
-	return esBinaryDeploymentFixture{
+	fixture := esBinaryDeploymentFixture{
 		RepoRoot:         repoRoot,
 		PayloadDir:       payloadDir,
 		LiveESBinaryPath: liveES,
@@ -196,9 +214,44 @@ echo "%s config accepted"
 		HealthEnvPath:    healthEnvPath,
 		ServiceUnitPath:  serviceUnitPath,
 		MutationLogPath:  mutationLogPath,
+		FakeBin:          filepath.Join(tmpDir, "bin"),
 		ProcRoot:         procRoot,
 		ProcExePath:      procExePath,
 		ConfigCheckLog:   configCheckLog,
+		CheckerParent:    checkerParent,
+	}
+	rewriteESBinaryDeploymentProvenance(t, fixture)
+	return fixture
+}
+
+// rewriteESBinaryDeploymentProvenance records the SHA-256 of every payload
+// file in build-provenance.json, as the build does after it writes them.
+func rewriteESBinaryDeploymentProvenance(t *testing.T, fixture esBinaryDeploymentFixture) {
+	t.Helper()
+	path := filepath.Join(fixture.PayloadDir, "build-provenance.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prov map[string]any
+	if err := json.Unmarshal(data, &prov); err != nil {
+		t.Fatal(err)
+	}
+	sums := map[string]string{}
+	for _, name := range []string{"es", "es-runtime-support", "esconfigcheck", "agsconfigcheck", "egsconfigcheck"} {
+		blob, err := os.ReadFile(filepath.Join(fixture.PayloadDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sums[name] = sha256Hex(blob)
+	}
+	prov["sha256"] = sums
+	out, err := json.MarshalIndent(prov, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -395,6 +448,89 @@ func parseESBinaryDeploymentOutput(t *testing.T, output []byte) map[string]any {
 	return payload
 }
 
+const esBinaryDeploymentStatWrapper = `import os
+import sys
+
+target = os.environ.get("ES_DEPLOY_TEST_STAT_PATH", "")
+field = os.environ.get("ES_DEPLOY_TEST_STAT_FIELD", "")
+value = int(os.environ.get("ES_DEPLOY_TEST_STAT_VALUE", "0"))
+
+def changed(st):
+    values = list(st)
+    if field == "uid":
+        values[4] = value
+    elif field == "gid":
+        values[5] = value
+    elif field == "mode":
+        values[0] = (st.st_mode & ~0o7777) | value
+    return os.stat_result(tuple(values))
+
+real_lstat = os.lstat
+real_stat = os.stat
+
+def lstat(path, *args, **kwargs):
+    st = real_lstat(path, *args, **kwargs)
+    if target and os.fsdecode(path) == target:
+        return changed(st)
+    return st
+
+def stat(path, *args, **kwargs):
+    st = real_stat(path, *args, **kwargs)
+    if target and os.fsdecode(path) == target:
+        return changed(st)
+    return st
+
+os.lstat = lstat
+os.stat = stat
+if os.environ.get("ES_DEPLOY_TEST_HIDE_IDENTITY_NAMES") == "true":
+    import grp
+    import pwd
+    current_uid = os.geteuid()
+    current_gid = os.getegid()
+    real_getpwuid = pwd.getpwuid
+    real_getgrgid = grp.getgrgid
+    def getpwuid(uid, *args, **kwargs):
+        if uid == current_uid:
+            raise KeyError(uid)
+        return real_getpwuid(uid, *args, **kwargs)
+    def getgrgid(gid, *args, **kwargs):
+        if gid == current_gid:
+            raise KeyError(gid)
+        return real_getgrgid(gid, *args, **kwargs)
+    pwd.getpwuid = getpwuid
+    grp.getgrgid = getgrgid
+sys.argv = ["-"] + sys.argv[1:]
+exec(compile(sys.stdin.read(), "<es-binary-deployment>", "exec"), {"__name__": "__main__"})
+`
+
+func addESBinaryDeploymentPythonStatWrapper(t *testing.T, fakeBin string) {
+	t.Helper()
+	realPython, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(t.TempDir(), "stat-wrapper.py")
+	if err := os.WriteFile(wrapper, []byte(esBinaryDeploymentStatWrapper), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "-I" ] && [ "$2" = "-" ] && [ "$3" = "execution-substrate.remote-alpha.es-binary-deployment-summary.v1" ]; then
+  shift 2
+  exec %q -I %q "$@"
+fi
+exec %q "$@"
+`, realPython, wrapper, realPython)
+	writeExecutable(t, fakeBin, "python3", script)
+}
+
+func esBinaryDeploymentStatOverride(path, field string, value int) []string {
+	return []string{
+		"ES_DEPLOY_TEST_STAT_PATH=" + path,
+		"ES_DEPLOY_TEST_STAT_FIELD=" + field,
+		"ES_DEPLOY_TEST_STAT_VALUE=" + fmt.Sprint(value),
+	}
+}
+
 func TestRemoteAlphaESBinaryDeploymentStageSudoUnavailableIsStructured(t *testing.T) {
 	t.Parallel()
 
@@ -525,6 +661,326 @@ remote_alpha_deploy_es_binaries_main --summary-path %q
 			t.Fatalf("config check of %s: %v", service, nestedMap(t, checks, service))
 		}
 	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentCountsWrongInstalledMetadataAsDeploymentNeeded(t *testing.T) {
+	t.Parallel()
+
+	const (
+		wrongUID = 2147483000
+		wrongGID = 2147483000
+	)
+	for _, tc := range []struct {
+		name      string
+		targetKey string
+		field     string
+		wantFound string
+		oldBytes  bool
+	}{
+		{name: "wrong owner of es", targetKey: "es", field: "owner", wantFound: fmt.Sprint(wrongUID)},
+		{name: "wrong group of es", targetKey: "es", field: "group", wantFound: fmt.Sprint(wrongGID)},
+		{name: "wrong mode of es", targetKey: "es", field: "mode", wantFound: "0644"},
+		{name: "wrong mode of es and old bytes", targetKey: "es", field: "mode", wantFound: "0644", oldBytes: true},
+		{name: "wrong owner of es-runtime-support", targetKey: "runtime_support", field: "owner", wantFound: fmt.Sprint(wrongUID)},
+		{name: "wrong group of es-runtime-support", targetKey: "runtime_support", field: "group", wantFound: fmt.Sprint(wrongGID)},
+		{name: "wrong mode of es-runtime-support", targetKey: "runtime_support", field: "mode", wantFound: "0644"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var targetPath string
+			payload := runESBinaryDeploymentCheckOnlyWith(t, func(f esBinaryDeploymentFixture) []string {
+				if !tc.oldBytes {
+					putESBinaryDeploymentPayloadInPlace(t, f)
+				}
+				if err := os.Chmod(f.LiveESBinaryPath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(f.LiveRuntimePath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				targetPath = f.LiveESBinaryPath
+				if tc.targetKey == "runtime_support" {
+					targetPath = f.LiveRuntimePath
+				}
+				switch tc.field {
+				case "mode":
+					if err := os.Chmod(targetPath, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return nil
+				case "owner":
+					addESBinaryDeploymentPythonStatWrapper(t, f.FakeBin)
+					return esBinaryDeploymentStatOverride(targetPath, "uid", wrongUID)
+				case "group":
+					addESBinaryDeploymentPythonStatWrapper(t, f.FakeBin)
+					return esBinaryDeploymentStatOverride(targetPath, "gid", wrongGID)
+				}
+				t.Fatalf("unexpected metadata field %q", tc.field)
+				return nil
+			})
+
+			plan := nestedMap(t, payload, "plan")
+			if plan["deployment_needed"] != true {
+				t.Fatalf("expected deployment_needed=true for %s, got %v", tc.name, plan["deployment_needed"])
+			}
+			if plan["restart_required_in_apply_mode"] != true {
+				t.Fatalf("expected restart_required_in_apply_mode=true for %s, got %v", tc.name, plan["restart_required_in_apply_mode"])
+			}
+
+			liveTargets := nestedMap(t, payload, "live_targets")
+			live := nestedMap(t, liveTargets, tc.targetKey)
+			if live["classification"] != "warning" {
+				t.Fatalf("%s live target is not a warning: %v", tc.targetKey, live)
+			}
+			liveSummary := fmt.Sprint(live["summary"])
+			wantLiveFound := tc.wantFound
+			if tc.field == "mode" {
+				wantLiveFound = "0755"
+			}
+			for _, part := range []string{targetPath, tc.field, wantLiveFound} {
+				if !strings.Contains(liveSummary, part) {
+					t.Fatalf("%s live target summary %q does not name %q", tc.targetKey, liveSummary, part)
+				}
+			}
+			otherKey := "es"
+			if tc.targetKey == "es" {
+				otherKey = "runtime_support"
+			}
+			if other := nestedMap(t, liveTargets, otherKey); other["classification"] != "pass" {
+				t.Fatalf("%s live target should still pass, got %v", otherKey, other)
+			}
+
+			foundWarning := false
+			for _, raw := range payload["warnings"].([]any) {
+				warning := raw.(map[string]any)
+				if warning["scope"] != "deployment_needed" {
+					continue
+				}
+				text := fmt.Sprint(warning["summary"])
+				if strings.Contains(text, targetPath) && strings.Contains(text, tc.field) && strings.Contains(text, tc.wantFound) {
+					foundWarning = true
+				}
+			}
+			if !foundWarning {
+				t.Fatalf("no deployment_needed warning names %s %s %s in %v", tc.targetKey, tc.field, tc.wantFound, payload["warnings"])
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentApplyInstallsBothBinariesForWrongInstalledMetadata(t *testing.T) {
+	t.Parallel()
+
+	const (
+		wrongUID = 2147483000
+		wrongGID = 2147483000
+	)
+	for _, tc := range []struct {
+		name      string
+		targetKey string
+		field     string
+	}{
+		{name: "wrong mode of es", targetKey: "es", field: "mode"},
+		{name: "wrong owner of es-runtime-support", targetKey: "runtime_support", field: "owner"},
+		{name: "wrong group of es", targetKey: "es", field: "group"},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var beforeES, beforeRuntime os.FileInfo
+			run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{
+				waitSeconds: "5",
+				prepare: func(f esBinaryDeploymentFixture) []string {
+					putESBinaryDeploymentPayloadInPlace(t, f)
+					if err := os.Chmod(f.LiveESBinaryPath, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(f.LiveRuntimePath, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					beforeES, err = os.Stat(f.LiveESBinaryPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					beforeRuntime, err = os.Stat(f.LiveRuntimePath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					targetPath := f.LiveESBinaryPath
+					if tc.targetKey == "runtime_support" {
+						targetPath = f.LiveRuntimePath
+					}
+					switch tc.field {
+					case "mode":
+						if err := os.Chmod(targetPath, 0o644); err != nil {
+							t.Fatal(err)
+						}
+						return nil
+					case "owner":
+						addESBinaryDeploymentPythonStatWrapper(t, f.FakeBin)
+						return esBinaryDeploymentStatOverride(targetPath, "uid", wrongUID)
+					case "group":
+						addESBinaryDeploymentPythonStatWrapper(t, f.FakeBin)
+						return esBinaryDeploymentStatOverride(targetPath, "gid", wrongGID)
+					}
+					t.Fatalf("unexpected metadata field %q", tc.field)
+					return nil
+				},
+			})
+			if run.err != nil || run.summary["overall_classification"] != "pass" {
+				t.Fatalf("apply failed for %s: %v\n%s\nsummary=%v", tc.name, run.err, run.output, run.summary)
+			}
+
+			plan := nestedMap(t, run.summary, "plan")
+			if plan["deployment_needed"] != true || plan["restart_required_in_apply_mode"] != true {
+				t.Fatalf("apply plan for %s does not record the deployment and restart: %v", tc.name, plan)
+			}
+			if backup := nestedMap(t, run.summary, "backup"); backup["status"] != "created" {
+				t.Fatalf("apply made no backup for %s: %v", tc.name, backup)
+			}
+			if changed, ok := run.summary["changed_paths"].([]any); !ok || len(changed) != 2 {
+				t.Fatalf("apply changed_paths for %s = %v, want both binaries", tc.name, run.summary["changed_paths"])
+			}
+			if nestedMap(t, run.summary, "proof")["host_mutation_performed"] != true {
+				t.Fatalf("apply proof for %s does not record the mutation", tc.name)
+			}
+			if nestedMap(t, run.summary, "result")["non_mutating"] != false {
+				t.Fatalf("apply result for %s is recorded as non-mutating", tc.name)
+			}
+			if got := strings.Count(readIfExists(run.fixture.MutationLogPath), "systemctl restart"); got != 1 {
+				t.Fatalf("apply for %s restarted ES %d times, want once", tc.name, got)
+			}
+			afterES, err := os.Stat(run.fixture.LiveESBinaryPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			afterRuntime, err := os.Stat(run.fixture.LiveRuntimePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if os.SameFile(beforeES, afterES) || os.SameFile(beforeRuntime, afterRuntime) {
+				t.Fatalf("apply for %s did not install both binaries again", tc.name)
+			}
+			for _, path := range []string{run.fixture.LiveESBinaryPath, run.fixture.LiveRuntimePath} {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != 0o755 {
+					t.Fatalf("apply left %s mode %04o, want 0755", path, info.Mode().Perm())
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaESBinaryDeploymentWithNothingToDoDoesNotRequireRestart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("check-only", func(t *testing.T) {
+		payload := runESBinaryDeploymentCheckOnlyWith(t, func(f esBinaryDeploymentFixture) []string {
+			putESBinaryDeploymentPayloadInPlace(t, f)
+			if err := os.Chmod(f.LiveESBinaryPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(f.LiveRuntimePath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		})
+		plan := nestedMap(t, payload, "plan")
+		if plan["deployment_needed"] != false {
+			t.Fatalf("expected deployment_needed=false, got %v", plan["deployment_needed"])
+		}
+		if plan["restart_required_in_apply_mode"] != false {
+			t.Fatalf("expected restart_required_in_apply_mode=false, got %v", plan["restart_required_in_apply_mode"])
+		}
+		liveTargets := nestedMap(t, payload, "live_targets")
+		for _, key := range []string{"es", "runtime_support"} {
+			if status := nestedMap(t, liveTargets, key); status["classification"] != "pass" {
+				t.Fatalf("%s live target should pass with nothing to do: %v", key, status)
+			}
+		}
+		localArtifacts := nestedMap(t, payload, "local_artifacts")
+		for _, key := range []string{"es", "runtime_support"} {
+			if status := nestedMap(t, localArtifacts, key); status["classification"] != "pass" {
+				t.Fatalf("%s local artifact should pass with nothing to do: %v", key, status)
+			}
+		}
+		for _, raw := range payload["warnings"].([]any) {
+			if raw.(map[string]any)["scope"] == "deployment_needed" {
+				t.Fatalf("nothing to deploy, but warnings hold %v", raw)
+			}
+		}
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		run := runESBinaryDeploymentApplyWith(t, esBinaryDeploymentApplyOptions{
+			waitSeconds: "5",
+			prepare: func(f esBinaryDeploymentFixture) []string {
+				putESBinaryDeploymentPayloadInPlace(t, f)
+				if err := os.Chmod(f.LiveESBinaryPath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(f.LiveRuntimePath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return nil
+			},
+		})
+		if run.err != nil || run.summary["overall_classification"] != "pass" {
+			t.Fatalf("in-place apply failed: %v\n%s\nsummary=%v", run.err, run.output, run.summary)
+		}
+		plan := nestedMap(t, run.summary, "plan")
+		if plan["deployment_needed"] != false || plan["restart_required_in_apply_mode"] != false {
+			t.Fatalf("in-place apply plan records a deployment or restart: %v", plan)
+		}
+		if backup := nestedMap(t, run.summary, "backup"); backup["status"] != "not_created" {
+			t.Fatalf("in-place apply made a backup: %v", backup)
+		}
+		if changed, ok := run.summary["changed_paths"].([]any); !ok || len(changed) != 0 {
+			t.Fatalf("in-place apply changed_paths = %v, want none", run.summary["changed_paths"])
+		}
+		if nestedMap(t, run.summary, "proof")["host_mutation_performed"] != false {
+			t.Fatalf("in-place apply proof claims a mutation")
+		}
+		if nestedMap(t, run.summary, "result")["non_mutating"] != true {
+			t.Fatalf("in-place apply result is not non-mutating")
+		}
+		if slices.Contains(run.calls, "systemctl restart") {
+			t.Fatalf("in-place apply restarted ES: %q", run.calls)
+		}
+		if got := readIfExists(run.fixture.MutationLogPath); got != "<missing>" {
+			t.Fatalf("in-place apply recorded a mutation: %q", got)
+		}
+	})
+
+	t.Run("check-only with missing account names", func(t *testing.T) {
+		payload := runESBinaryDeploymentCheckOnlyWith(t, func(f esBinaryDeploymentFixture) []string {
+			putESBinaryDeploymentPayloadInPlace(t, f)
+			if err := os.Chmod(f.LiveESBinaryPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(f.LiveRuntimePath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			addESBinaryDeploymentPythonStatWrapper(t, f.FakeBin)
+			return []string{"ES_DEPLOY_TEST_HIDE_IDENTITY_NAMES=true"}
+		})
+		plan := nestedMap(t, payload, "plan")
+		if plan["deployment_needed"] != false || plan["restart_required_in_apply_mode"] != false {
+			t.Fatalf("plan with numeric account names records a deployment or restart: %v", plan)
+		}
+		liveTargets := nestedMap(t, payload, "live_targets")
+		wantOwner := fmt.Sprint(os.Geteuid())
+		wantGroup := fmt.Sprint(os.Getegid())
+		for _, key := range []string{"es", "runtime_support"} {
+			status := nestedMap(t, liveTargets, key)
+			if status["classification"] != "pass" || status["owner"] != wantOwner || status["group"] != wantGroup {
+				t.Fatalf("%s live target with numeric account names is %v, want pass owner %s group %s", key, status, wantOwner, wantGroup)
+			}
+		}
+	})
 }
 
 func TestRemoteAlphaESBinaryDeploymentRejectsSliceOverrideEnv(t *testing.T) {
@@ -1559,19 +2015,24 @@ func runESBinaryDeploymentCheckOnlyWith(t *testing.T, prepare func(f esBinaryDep
 	return parseESBinaryDeploymentOutput(t, output)
 }
 
-// A staged config check that is there but cannot run is a blocker, not a
+// A staged config check that is there but cannot start is a blocker, not a
 // pass (Sonnet shadow audit D08; a check missing from the payload is
-// another branch, tested above).
+// another branch, tested above), and the blocker says what to do next.
 func TestRemoteAlphaESBinaryDeploymentConfigCheckThatCannotRunIsABlocker(t *testing.T) {
 	t.Parallel()
 	payload := runESBinaryDeploymentCheckOnly(t, func(t *testing.T, f esBinaryDeploymentFixture) {
-		if err := os.Chmod(filepath.Join(f.PayloadDir, "agsconfigcheck"), 0o644); err != nil {
+		script := []byte("not a program the kernel can start\n")
+		if err := os.WriteFile(filepath.Join(f.PayloadDir, "agsconfigcheck"), script, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rewriteESBinaryDeploymentProvenance(t, f)
 	})
 	ags := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "ags")
-	if ags["classification"] != "blocker" || !strings.Contains(fmt.Sprint(ags["summary"]), "the config check agsconfigcheck could not run") {
-		t.Fatalf("a config check that cannot run is not a blocker: %v", ags)
+	summary := fmt.Sprint(ags["summary"])
+	if ags["classification"] != "blocker" ||
+		!strings.Contains(summary, "the config check agsconfigcheck could not run") ||
+		!strings.Contains(summary, "then run again") {
+		t.Fatalf("a config check that cannot start is not a blocker that says what to do next: %v", ags)
 	}
 }
 
@@ -1585,6 +2046,7 @@ func TestRemoteAlphaESBinaryDeploymentConfigChecksDoNotSeeTheCallersEnvironment(
 		if err := os.WriteFile(filepath.Join(f.PayloadDir, "esconfigcheck"), []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rewriteESBinaryDeploymentProvenance(t, f)
 	}, "DEPLOYMENT_TEST_CALLER_VARIABLE=1")
 	es := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "es")
 	if es["classification"] != "pass" {
@@ -1601,6 +2063,7 @@ func TestRemoteAlphaESBinaryDeploymentConfigCheckEndedByASignalIsABlocker(t *tes
 		if err := os.WriteFile(filepath.Join(f.PayloadDir, "egsconfigcheck"), []byte("#!/bin/sh\nkill -9 $$\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		rewriteESBinaryDeploymentProvenance(t, f)
 	})
 	egs := nestedMap(t, nestedMap(t, nestedMap(t, payload, "validation"), "config_checks"), "egs")
 	if egs["classification"] != "blocker" || !strings.Contains(fmt.Sprint(egs["summary"]), "the config check egsconfigcheck was ended by signal 9, so nothing is installed") {

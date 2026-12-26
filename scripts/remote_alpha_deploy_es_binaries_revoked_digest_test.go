@@ -23,9 +23,9 @@ import (
 // rollback, so ES would stay down until someone put the old binaries back.
 //
 // What stops this before anything is installed is the deployment's
-// egsconfigcheck. It is EGS's own config.Load, built from the same tree as
-// the ES it installs, and the deployment runs it on egs.json. EGS refuses
-// that spelling for the same reason ES does. This test runs the deployment
+// egsconfigcheck. It is EGS's own config.Load and CheckTrustedPaths,
+// built from the same tree as the ES it installs, and the deployment runs it
+// on egs.json. EGS refuses that spelling for the same reason ES does. This test runs the deployment
 // with the real check, built from this tree, in check-only and in apply
 // mode. It fails if:
 //   - the deployment stopped running the check;
@@ -46,7 +46,7 @@ func TestRemoteAlphaESBinaryDeploymentStopsOnARevokedDigestTheNewESRefuses(t *te
 	if err := json.Unmarshal([]byte(testutil.Read(t, ".examples/config/egs.json")), &example); err != nil {
 		t.Fatal(err)
 	}
-	example, err = jsonRoundTrip(testutil.WithFreshSigningKeys(t, example))
+	example, err = jsonRoundTrip(withLocalPaths(t, testutil.WithFreshSigningKeys(t, example)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +120,7 @@ func TestRemoteAlphaESBinaryDeploymentStopsOnARevokedDigestTheNewESRefuses(t *te
 					if err := os.WriteFile(checkPath, egsConfigCheck, 0o755); err != nil {
 						t.Fatal(err)
 					}
+					rewriteESBinaryDeploymentProvenance(t, fixture)
 				}
 				egsPath := filepath.Join(filepath.Dir(fixture.ConfigPath), "egs.json")
 				if err := os.WriteFile(egsPath, egsJSON(t, tc.revoked), 0o600); err != nil {

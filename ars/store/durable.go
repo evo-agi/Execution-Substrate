@@ -320,14 +320,6 @@ const (
 	newRuntimeDirAdvice = rebootFirstAdvice + "give ARS's identity a directory there that only a reboot clears"
 )
 
-// RuntimeDirRefused adds the same advice to err, the refusal of the runtime
-// directory by the check of the paths ARS trusts. That check comes before
-// OpenSyncFailureRecords, also when the directory is missing, and its text
-// says how to repair a path, not that a record is lost with this one.
-func RuntimeDirRefused(err error) error {
-	return fmt.Errorf("%w; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one", err)
-}
-
 // syncFailureMarkerName is the marker file a failed sync leaves in each
 // directory ARS syncs up to, the storage root and the index directory.
 const syncFailureMarkerName = ".ars-sync-failed"

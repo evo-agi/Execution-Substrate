@@ -720,7 +720,24 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesCheckOnlyReportsInputProblems
 			t.Fatalf("deployment_needed is true with unreadable live targets: %v", run.payload["plan"])
 		}
 	})
-	t.Run("live mode warning and identical payloads", func(t *testing.T) {
+	t.Run("identical payloads need no deployment", func(t *testing.T) {
+		t.Parallel()
+		run := DeployESRulesRunCheckOnly(t, func(t *testing.T, _ string, f esBinaryDeploymentFixture) {
+			if err := os.WriteFile(filepath.Join(f.PayloadDir, "es"), []byte("old es live binary\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.PayloadDir, "es-runtime-support"), []byte("old runtime live binary\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if run.err != nil {
+			t.Fatalf("check-only with identical payloads failed: %v\n%s", run.err, run.output)
+		}
+		if nestedMap(t, run.payload, "plan")["deployment_needed"] != false {
+			t.Fatalf("identical payloads still need deployment: %v", run.payload["plan"])
+		}
+	})
+	t.Run("a live mode warning asks for a deployment of identical payloads", func(t *testing.T) {
 		t.Parallel()
 		run := DeployESRulesRunCheckOnly(t, func(t *testing.T, _ string, f esBinaryDeploymentFixture) {
 			if err := os.WriteFile(filepath.Join(f.PayloadDir, "es"), []byte("old es live binary\n"), 0o755); err != nil {
@@ -741,8 +758,8 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesCheckOnlyReportsInputProblems
 		if live["classification"] != "warning" || live["mode"] != "0644" || local["classification"] != "pass" {
 			t.Fatalf("live %v local %v, want a 0644 warning on live only", live, local)
 		}
-		if nestedMap(t, run.payload, "plan")["deployment_needed"] != false {
-			t.Fatalf("identical payloads still need deployment: %v", run.payload["plan"])
+		if nestedMap(t, run.payload, "plan")["deployment_needed"] != true {
+			t.Fatalf("a live binary with mode 0644 needs no deployment: %v", run.payload["plan"])
 		}
 		if run.payload["overall_classification"] != "warning" {
 			t.Fatalf("dirty worktree check-only is %v, want warning", run.payload["overall_classification"])
@@ -826,6 +843,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesCheckOnlyReportsInputProblems
 			if err := os.WriteFile(filepath.Join(f.PayloadDir, "egsconfigcheck"), []byte(egsScript), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			rewriteESBinaryDeploymentProvenance(t, f)
 		})
 		health := nestedMap(t, nestedMap(t, run.payload, "validation"), "healthcheck_env")
 		if health["classification"] != "pass" {
@@ -2274,7 +2292,9 @@ REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE=noninteractive
 REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT=%s
-REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=%s
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=%[2]s
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH=%[2]s/check-permit
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_PERMIT_PATH=%[2]s/apply-permit
 remote_alpha_deploy_es_binaries_stage_remote_prepare_upload_root
 remote_alpha_deploy_es_binaries_stage_remote_prepare_artifact_root
 `, uploadRoot, artifactRoot)
@@ -2302,8 +2322,18 @@ remote_alpha_deploy_es_binaries_stage_remote_prepare_artifact_root
 			t.Fatalf("upload root lacks folder %s: %v %v", sub, info, err)
 		}
 	}
-	if entries, err := os.ReadDir(fakeRemotePath(h.remoteRoot, artifactRoot)); err != nil || len(entries) != 0 {
-		t.Fatalf("artifact root is not fresh: %v %v", entries, err)
+	entries, err := os.ReadDir(fakeRemotePath(h.remoteRoot, artifactRoot))
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("artifact root holds more than its two permits: %v %v", entries, err)
+	}
+	for i, permit := range []string{"apply-permit", "check-permit"} {
+		info, err := entries[i].Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entries[i].Name() != permit || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("artifact root holds %s %v, want a 0700 folder %s", entries[i].Name(), info.Mode(), permit)
+		}
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/format"
 	"go/parser"
@@ -29,7 +30,17 @@ const esConfigCheckMainBody = `{
 		fmt.Fprintln(os.Stderr, "usage: esconfigcheck <absolute path to es.json>")
 		os.Exit(2)
 	}
-	if _, err := config.Load(os.Args[1]); err != nil {
+	cfg, err := config.Load(os.Args[1])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "es config refused: %v\n", err)
+		os.Exit(1)
+	}
+	if made := os.Getenv("ES_CONFIG_CHECK_MADE_AT_START"); made != "" {
+		if err := cfg.CheckTrustedPathsWithMadeAtStart(made); err != nil {
+			fmt.Fprintf(os.Stderr, "es config refused: %v\n", err)
+			os.Exit(1)
+		}
+	} else if err := cfg.CheckTrustedPaths(); err != nil {
 		fmt.Fprintf(os.Stderr, "es config refused: %v\n", err)
 		os.Exit(1)
 	}
@@ -37,21 +48,23 @@ const esConfigCheckMainBody = `{
 }`
 
 // TestESConfigCheckOnlyCallsConfigLoad keeps the upgrade's config check a
-// thin wrapper around the product's config.Load. If the helper grew checks
-// of its own, the upgrade could accept a config ES refuses, or refuse one ES
-// accepts. The helper may import only fmt, os and es/config, declare only
-// main, and call only config.Load (once), len, and the fmt and os functions
-// it needs to report the result; and main must be exactly
-// esConfigCheckMainBody.
+// thin wrapper around the product's config.Load and the config's startup
+// check of its trusted paths. If the helper grew checks of its own, the
+// upgrade could accept a config ES refuses, or refuse one ES accepts. The
+// helper may import only fmt, os and es/config, declare only main, and call
+// only config.Load (once), one of its CheckTrustedPaths methods (once),
+// append, len, and the fmt and os functions it needs to report the result;
+// and main must be exactly esConfigCheckMainBody.
 func TestESConfigCheckOnlyCallsConfigLoad(t *testing.T) {
 	requireThinConfigCheck(t, "esconfigcheck", esConfigCheckSource, "execution-substrate/es/config", esConfigCheckMainBody)
 }
 
 // requireThinConfigCheck holds the config check of one service, in the one
 // file source, to these rules: it imports only fmt, os and the service's
-// config package (configImport), declares only main, calls only
-// config.Load (once), len, and the fmt and os functions it needs to report
-// the result, and its main is exactly mainBody.
+// config package (configImport), declares only main, calls only config.Load
+// (once), one of its CheckTrustedPaths methods (once), append, len, and the
+// fmt and os functions it needs to report the result, and its main is
+// exactly mainBody.
 func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody string) {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -104,10 +117,13 @@ func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody s
 	}
 
 	allowed := map[string]bool{
-		"config.Load": true, "len": true,
+		"config.Load": true, "cfg.CheckTrustedPaths": true,
+		"cfg.CheckTrustedPathsWithMadeAtStart": true, "cfg.CheckTrustedPathsWithRuntimeDirMadeAtStart": true,
+		"append": true, "len": true, "os.Getenv": true,
 		"fmt.Fprintln": true, "fmt.Fprintf": true, "fmt.Println": true, "os.Exit": true,
 	}
 	loads := 0
+	checks := map[string]int{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.FuncLit:
@@ -128,11 +144,22 @@ func requireThinConfigCheck(t *testing.T, name, source, configImport, mainBody s
 			if called == "config.Load" {
 				loads++
 			}
+			if strings.HasPrefix(called, "cfg.CheckTrustedPaths") {
+				checks[called]++
+			}
 		}
 		return true
 	})
 	if loads != 1 {
 		t.Fatalf("%s calls config.Load %d times, want once", name, loads)
+	}
+	if len(checks) == 0 {
+		t.Fatalf("%s calls no CheckTrustedPaths method", name)
+	}
+	for method, count := range checks {
+		if count != 1 {
+			t.Fatalf("%s calls %s %d times, want once", name, method, count)
+		}
 	}
 }
 
@@ -145,13 +172,14 @@ func TestESConfigCheckAgreesWithConfigLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("SSL_CERT_FILE", "")
 	// The example verifies with known keys, which ES refuses (contracts.md
 	// section 3B); the cases start from it with fresh keys.
 	var fresh map[string]any
 	if err := json.Unmarshal(published, &fresh); err != nil {
 		t.Fatal(err)
 	}
-	example, err := json.MarshalIndent(testutil.WithFreshSigningKeys(t, fresh), "", "  ")
+	example, err := json.MarshalIndent(withLocalPaths(t, testutil.WithFreshSigningKeys(t, fresh)), "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,6 +271,60 @@ func buildConfigCheck(t *testing.T, name string) string {
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build %s: %v\n%s", name, err, output)
+	}
+	return out
+}
+
+// buildConfigCheckBeforePathRule builds a stand-in for the config check
+// program of an older build, which called only the service's config.Load and
+// looked at no folder. Tests that model such a build, or whose host fixture
+// names illustrative paths that are not on the test machine, use it; the
+// product's own config check programs are built with buildConfigCheck.
+func buildConfigCheckBeforePathRule(t *testing.T, name string) string {
+	t.Helper()
+	service := strings.TrimSuffix(name, "configcheck")
+	dir := t.TempDir()
+	source := filepath.Join(dir, "main.go")
+	program := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+
+	"execution-substrate/%s/config"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: %s <absolute path to %s.json>")
+		os.Exit(2)
+	}
+	if _, err := config.Load(os.Args[1]); err != nil {
+		fmt.Fprintf(os.Stderr, "%s config refused: %%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("%s config accepted")
+}
+`, service, name, service, service, service)
+	if err := os.WriteFile(source, []byte(program), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overlayData, err := json.Marshal(map[string]any{
+		"Replace": map[string]string{repoPath("scripts/internal/" + name + "/main.go"): source},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlay, overlayData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, name)
+	cmd := exec.Command("go", "build", "-overlay", overlay, "-o", out, "execution-substrate/scripts/internal/"+name)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build the stand-in %s: %v\n%s", name, err, output)
 	}
 	return out
 }

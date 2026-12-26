@@ -36,7 +36,9 @@ and unit only where that build would not start without it:
             files written, and that every service that asks it and was ready
             before is ready again (one that systemd left down is started,
             once); on any failure or interrupting signal, put the backup back
-            as rollback does
+            as rollback does, keeping a copy in the backup folder of any file
+            something else changed since apply wrote it and naming any it
+            cannot copy
   rollback  (root) put back what a backup's apply changed, and nothing else,
             and restart the service, or remove the folder an apply stopped
             before it changed anything. Each copy is written next to its file
@@ -64,11 +66,14 @@ The payload is read once, verified (root:root, not writable by group or
 others, every SHA-256 as provenance.json says, the service binary's own Go
 build info naming a clean build of the commit), and installed from those
 bytes. The config apply would write is checked by the payload's config
-checker, which calls the service's own config.Load; it runs as the service's
+checker, which calls the service's own config.Load and Config.CheckTrustedPaths,
+the same startup check of its trusted paths; it runs as the service's
 account, so no code of the payload runs as root, from a new root:<service>
 0750 folder under /run (a memory file system on the box) that is removed at
 once: ags.json and egs.json hold a private signing key, so no copy of a
-config is written to disk but the backup.
+config is written to disk but the backup. The check refuses a folder above a
+trusted path that another account can change, with the service's words,
+before anything is stopped or changed.
 
 Everything refuses what it does not recognise rather than guess.
 """
@@ -357,8 +362,14 @@ def set_host_root(value):
 
 
 def host(path):
-    """A host path, under --host-root when the tests set one."""
+    """A host path, under --host-root when the tests set one. A path already
+    under the test host root is returned as it is, so a test config may name
+    files there that its config checker, which runs outside this process,
+    reads at the same path."""
     if HOST_ROOT == "/":
+        return path
+    root = HOST_ROOT.rstrip("/")
+    if path == root or path.startswith(root + "/"):
         return path
     return os.path.join(HOST_ROOT, path.lstrip("/"))
 
@@ -1231,21 +1242,32 @@ def unasked_problems(seen):
     ready. One that is not is not required after the restart, so apply could
     leave a ready one down and not say so."""
     found = [(name, cannot_be_asked(name, state)) for name, state in seen.items()]
-    return [f"{problem}, so this upgrade could leave it down without saying so: mend that, or stop it first with "
-            f"`systemctl stop {name}`" for name, problem in found if problem]
+    return [f"{problem}, so this upgrade could leave it down without saying so: mend that, or, if it has only just "
+            f"started, run this again in a minute, or stop it first with `systemctl stop {name}`"
+            for name, problem in found if problem]
 
 
 def ready_dependents(seen):
     return [name for name, state in seen.items() if state["ready"]]
 
 
-def say_what_was_down(seen):
+def say_what_was_down(seen, before):
     """After a run that succeeded: name each dependent that is not ready, or
-    of which that cannot be read. The run did not require it."""
+    of which that cannot be read. The run did not require it. One whose unit
+    ran before and is not active now is named so, with its state."""
+    ran = running_dependents(before.get("dependents", {}))
     for name, state in seen.get("dependents", {}).items():
-        if not state["ready"]:
-            say(cannot_be_asked(name, state) or f"{LABELS[name]} is not ready. It was not ready before either, so this "
-                "run did not wait for it", sys.stderr)
+        if state["ready"]:
+            continue
+        problem = cannot_be_asked(name, state)
+        if problem:
+            say(problem, sys.stderr)
+            continue
+        if name in ran and state["unit"] != "active":
+            say(f"{LABELS[name]} ran before and does not run now ({state['unit']})", sys.stderr)
+        else:
+            say(f"{LABELS[name]} is not ready. It was not ready before either, so this run did not wait for it",
+                sys.stderr)
 
 
 def start_dependent(name):
@@ -1564,6 +1586,35 @@ def left_check_folder_problems():
     return problems
 
 
+def checker_config(candidate):
+    """The config bytes the checker judges. Under a test host root, an
+    absolute path that names no file of its own on this machine is a path of
+    the test host, so the checker sees it under HOST_ROOT as the upgrade
+    does; on the host the bytes are unchanged."""
+    if not test_mode():
+        return candidate
+    try:
+        doc = json.loads(candidate)
+    except ValueError:
+        return candidate
+    changed = [False]
+
+    def mapped(value):
+        if isinstance(value, dict):
+            return {key: mapped(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [mapped(child) for child in value]
+        if isinstance(value, str) and value.startswith("/"):
+            root = HOST_ROOT.rstrip("/")
+            if value != root and not value.startswith(root + "/") and not os.path.lexists(value):
+                changed[0] = True
+                return host(value)
+        return value
+
+    result = mapped(doc)
+    return json.dumps(result, indent=2, ensure_ascii=False).encode() + b"\n" if changed[0] else candidate
+
+
 def config_checks(checker_blob, candidate, live_path):
     """The payload's config checker's verdicts on the config apply would
     write and on the live one: {"candidate": (accepted, text), "live":
@@ -1582,11 +1633,18 @@ def config_checks(checker_blob, candidate, live_path):
         checker = os.path.join(new_check_folder(CHECKER_PARENT, gid, folders), SERVICE.checker)
         write_new_file(checker, checker_blob, 0o750, gid)
         config = os.path.join(new_check_folder(CHECK_PARENT, gid, folders), SERVICE.config_name)
-        write_new_file(config, candidate, 0o640, gid)
+        write_new_file(config, checker_config(candidate), 0o640, gid)
         test_point("config-check-written")
         verdicts = {}
         for key, path in (("candidate", config), ("live", host(live_path))):
-            proc = run([checker, path], timeout=30, account=account)
+            env = None
+            if key == "candidate" and SERVICE.runtime_dir:
+                # systemd makes the runtime folder through this upgrade's
+                # drop-in, so the config apply would write may name it before
+                # it is there; the live config is judged as ARS starts. An
+                # older checker ignores this and calls only config.Load.
+                env = dict(CHILD_ENV, ARS_CONFIG_CHECK_RUNTIME_DIR_MADE="1")
+            proc = run([checker, path], timeout=30, account=account, env=env)
             text = (proc.stdout + proc.stderr).decode(errors="replace").strip()
             for folder in folders:
                 text = text.replace(folder, "<check folder>")
@@ -1706,12 +1764,60 @@ def read_marker_folders():
     return list(dict.fromkeys((os.path.normpath(root), os.path.normpath(os.path.dirname(index)))))
 
 
+def ars_read_problem(path, st):
+    """Why ARS's user may not read path (its stat is st), by the owner, group
+    and mode of the file and the search permission of the folders from /
+    down to its folder, or None. An access control list that the script sees
+    or cannot read there counts as not readable, so the check never errs
+    towards letting the mark count."""
+    try:
+        uid, gid = account_uid(ARS), group_id(ARS.name)
+    except Refusal:
+        return "ARS's user may not read it"
+    if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+        return "ARS's user may not read it"
+
+    def allows(info, owner, group, other):
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid == uid:
+            return bool(mode & owner)
+        if info.st_gid == gid:
+            return bool(mode & group)
+        return bool(mode & other)
+
+    if not allows(st, 0o400, 0o040, 0o004):
+        return "ARS's user may not read it"
+    judged = [(host(path), st)]
+    parts = [part for part in path.strip("/").split("/") if part]
+    for i in range(len(parts)):
+        shown = "/" + "/".join(parts[:i])
+        try:
+            folder = os.lstat(host(shown))
+        except OSError:
+            return "ARS's user may not read it"
+        if not stat.S_ISDIR(folder.st_mode) or not allows(folder, 0o100, 0o010, 0o001):
+            return "ARS's user may not read it"
+        judged.append((host(shown), folder))
+    for actual, info in judged:
+        if build_acl_problem(actual, info, uid, any_list=True):
+            return "ARS's user may not read it"
+    return None
+
+
 def left_behind(path, empty="unknown"):
     """(when, content) of a file that ARS leaves in its storage and names the
     host's boot in. when is "none" without the file, "earlier boot", "this
     boot", or "unknown", and empty for a file without a byte. As in ARS, a file
     counts as unknown when it or the host names no boot, and when an account
     other than root and ARS's own could have written it."""
+    return left_behind_reason(path, empty)[:2]
+
+
+def left_behind_reason(path, empty="unknown", as_ars=False):
+    """(when, content, why) of left_behind. As ARS reads it when as_ars is
+    set, a file that ARS's user may not read is unknown, with why saying so,
+    and a boot_id that is there and not text is unknown, with why saying that
+    it is not text; otherwise why is ""."""
     try:
         with open(host(BOOT_ID_PATH), encoding="ascii") as handle:
             boot = handle.read().strip()
@@ -1719,20 +1825,32 @@ def left_behind(path, empty="unknown"):
         boot = ""
     try:
         os.lstat(host(path))
-        data, st = read_regular_file(host(path), shown=path)
+        try:
+            data, st = read_regular_file(host(path), shown=path)
+        except Refusal:
+            # ARS may remove the file after the look above; one gone at open
+            # is none, like one lstat does not find.
+            os.lstat(host(path))
+            raise
         if st.st_uid not in (root_uid(), account_uid(ARS)) or stat.S_IMODE(st.st_mode) & 0o022:
-            return "unknown", {}
+            return "unknown", {}, ""
+        if as_ars:
+            problem = ars_read_problem(path, st)
+            if problem:
+                return "unknown", {}, problem
         if not data:
-            return empty, {}
+            return empty, {}, ""
         content = parse_strict(data, path)
     except (FileNotFoundError, NotADirectoryError):
-        return "none", {}
+        return "none", {}, ""
     except (OSError, Refusal):
-        return "unknown", {}
+        return "unknown", {}, ""
     left_in = content.get("boot_id")
+    if as_ars and left_in is not None and not isinstance(left_in, str):
+        return "unknown", {}, "its boot_id is not text"
     if not (BOOT_ID.fullmatch(boot) and isinstance(left_in, str) and BOOT_ID.fullmatch(left_in)):
-        return "unknown", content
-    return "this boot" if left_in == boot else "earlier boot", content
+        return "unknown", content, ""
+    return ("this boot" if left_in == boot else "earlier boot"), content, ""
 
 
 def left_marker():
@@ -1756,7 +1874,9 @@ def left_marker():
 
 
 def run_mark():
-    """(path, when, content) of ARS's run mark, or None without an ars.json.
+    """(path, when, content, why) of ARS's run mark, or None without an
+    ars.json. As ARS reads the mark, a mark that ARS's user may not read is
+    unknown, with why saying so.
 
     ARS renames a mark into place whole, so only a power cut leaves an empty
     one, and the host has booted since: as in ARS, it counts as none."""
@@ -1764,7 +1884,7 @@ def run_mark():
     if not folders:
         return None
     path = os.path.join(folders[0], RUN_MARK)
-    return (path, *left_behind(path, empty="none"))
+    return (path, *left_behind_reason(path, empty="none", as_ars=True))
 
 
 def lost_record(mark, state):
@@ -1779,7 +1899,10 @@ def lost_record(mark, state):
 
     As in ARS, a mark that names no record, or that ARS may not have written,
     counts whatever the record holds."""
-    path, when, content = mark or (None, "none", {})
+    if mark is None:
+        path, when, content, why = None, "none", {}, ""
+    else:
+        path, when, content, why = mark
     record = f"{ARS.runtime_dir}/{RUNTIME_RECORD}"
     named = content.get(RUN_MARK_RECORD)
     if not isinstance(named, str):
@@ -1787,9 +1910,11 @@ def lost_record(mark, state):
     if when == "none" or named and (when == "earlier boot" or state != "none" and named == record):
         return None
     if when == "unknown" or not named:
+        because = f", because {why}" if why else ""
         return (f"{ARS.label} may not have ended in order, and {path}, which it leaves then, does not tell in which "
-                f"boot of the host that was or where its record of its syncs is, so a sync may have failed unseen, and "
-                f"{ARS.label} must not write again before the host reboots and that file is removed after it")
+                f"boot of the host that was or where its record of its syncs is{because}, so a sync may have failed "
+                f"unseen, and {ARS.label} must not write again before the host reboots and that file is removed after "
+                "it")
     if named != record:
         return (f"{path} says that {ARS.label} keeps its record of its syncs in {named}, not in {record}, so a sync may "
                 f"have failed unseen, and {ARS.label} must not write again before storage.runtime_dir in {ARS.config} "
@@ -2297,13 +2422,14 @@ def changed_entries(entries):
     return [(entry, copy) for entry, copy in entries if entry["sha256"] != entry["new_sha256"]]
 
 
-def stale_problems(entries):
-    """Files that changed since the apply that made the backup: a rollback
-    restores a backup only over the files that apply wrote, or over its own
-    copies. So no rollback puts back a config that another tool changed
-    since: the user identity helper's allow, for one, which a rollback would
-    otherwise undo while the user CA it installed stays trusted. A file apply
-    left alone may change, but not a config the older build may then refuse."""
+def stale_entries(entries):
+    """[(entry, why)] for the files that changed since the apply that made
+    the backup: a rollback restores a backup only over the files that apply
+    wrote, or over its own copies. So no rollback puts back a config that
+    another tool changed since: the user identity helper's allow, for one,
+    which a rollback would otherwise undo while the user CA it installed
+    stays trusted. A file apply left alone may change, but not a config the
+    older build may then refuse."""
     judged = [entry for entry, _ in changed_entries(entries)]
     if SERVICE.older_can_refuse_config:
         judged = [entry for entry, _ in entries if entry in judged or entry["path"] == SERVICE.config]
@@ -2312,11 +2438,50 @@ def stale_problems(entries):
         try:
             now = digest_of(host_bytes(entry["path"]))
         except Refusal as exc:
-            problems.append(str(exc))
+            problems.append((entry, str(exc)))
             continue
         if now not in (entry["sha256"], entry["new_sha256"]):
-            problems.append(f"{entry['path']} is neither what this backup's apply wrote nor what it replaced")
+            problems.append((entry, f"{entry['path']} is neither what this backup's apply wrote nor what it replaced"))
     return problems
+
+
+def stale_problems(entries):
+    return [problem for _, problem in stale_entries(entries)]
+
+
+def later_changed_backup(name, paths, current_path=None):
+    """The latest finished backup later than name whose apply changed one of
+    paths, or None."""
+    wanted = set(paths)
+    current = backup_order(name, current_path)
+    later = None
+    for other_name, other_path in backup_entries():
+        order = backup_order(other_name, other_path)
+        if order <= current:
+            continue
+        shown = os.path.join(SERVICE.backup_root, other_name)
+        try:
+            result, unfinished = last_outcome(other_path, shown)
+            if result is None or unfinished or result in ("rolled_back", "rolled_back_unhealthy", "rolled_back_reboot"):
+                continue
+            other_entries, _ = read_backup(other_path)
+        except (Refusal, OSError):
+            continue
+        changed = {entry["path"] for entry, _ in changed_entries(other_entries)}
+        if not (changed & wanted):
+            continue
+        if later is None or order > later[0]:
+            later = (order, other_name, other_path)
+    return None if later is None else (later[1], later[2])
+
+
+def later_backup_guidance(name, paths, current_path=None):
+    later = later_changed_backup(name, paths, current_path)
+    if later is None:
+        return None
+    shown = os.path.join(SERVICE.backup_root, later[0])
+    return (f"a later backup of this service recorded one of these files as changed, so roll it back first: "
+            f"{shown}; `rollback --service {SERVICE.name} --backup-dir {shown}`")
 
 
 def backup_entries():
@@ -2350,11 +2515,37 @@ def last_outcome(path, shown):
     return (latest or {}).get("result"), unfinished
 
 
-def unfinished_problems():
+def backup_order(name, path=None):
+    """The name a backup folder sorts by: its UTC time and commit, without
+    the .incomplete- prefix of a backup still being made. A later backup
+    made in the same second is ordered by when its manifest or folder was
+    written."""
+    base = name.removeprefix(INCOMPLETE_PREFIX)
+    stamp = base.partition("-")[0]
+    if path is None:
+        path = host(os.path.join(SERVICE.backup_root, name))
+    try:
+        modified = os.lstat(os.path.join(path, BACKUP_MANIFEST)).st_mtime_ns
+    except OSError:
+        try:
+            modified = os.lstat(path).st_mtime_ns
+        except OSError:
+            modified = 0
+    return stamp, modified, base
+
+
+def unfinished_problems(skip=None, later_than=None):
     """An apply or rollback that a SIGKILL, a crash or a lost record left
-    without an end, or a rollback that could not put everything back."""
+    without an end, or a rollback that could not put everything back. skip
+    names the backup folder a rollback was given, which it may finish;
+    later_than names it too, so only backups later than that one are
+    named: a rollback puts newer files back before older ones."""
     problems = []
     for name, path in backup_entries():
+        if name == skip:
+            continue
+        if later_than is not None and backup_order(name, path) <= backup_order(later_than):
+            continue
         shown = os.path.join(SERVICE.backup_root, name)
         if name.startswith(INCOMPLETE_PREFIX):
             problems.append(f"{shown} is the backup of an apply that stopped before it changed anything; "
@@ -2378,6 +2569,15 @@ def unfinished_problems():
     return problems
 
 
+def refuse_unfinished_others(name):
+    """Refuse a rollback of backup folder name while a later backup folder
+    of this service is unfinished: that one is rolled back first."""
+    others = unfinished_problems(name, later_than=name)
+    if others:
+        raise Refusal("another backup of this service is unfinished, so roll it back first: " + "; ".join(others) +
+                      "; nothing was changed")
+
+
 def by_hand(shown):
     """What to do about a file that apply changed and something else since."""
     return (f"note what changed in each such file since, put the backup's copy (in {shown}) back by hand, or remove "
@@ -2391,12 +2591,16 @@ def rollback_advice(path, shown, does, or_settle=False):
     offer a rollback that refuses that backup."""
     settle = f"once the host is settled by hand, move {shown} out of {SERVICE.backup_root}"
     try:
-        stale = stale_problems(read_backup(path)[0])
+        stale = stale_entries(read_backup(path)[0])
     except Refusal as exc:
         return f"a rollback cannot read that backup ({exc}); {settle}"
     rollback = f"`rollback --service {SERVICE.name} --backup-dir {shown}` {does}" + (f", or, {settle}" if or_settle else "")
     if stale:
-        return f"{'; '.join(stale)}, so a rollback refuses it: {by_hand(shown)}; {rollback}"
+        guidance = later_backup_guidance(os.path.basename(os.path.normpath(path)),
+                                         [entry["path"] for entry, _ in stale], path)
+        if guidance:
+            return f"{'; '.join(problem for _, problem in stale)}, so a rollback refuses it: {guidance}; {rollback}"
+        return f"{'; '.join(problem for _, problem in stale)}, so a rollback refuses it: {by_hand(shown)}; {rollback}"
     return rollback
 
 
@@ -2645,6 +2849,54 @@ def remove_copies(new):
             os.close(dir_fd)
 
 
+def replaced_copy_name(path):
+    """The name in the backup folder of a copy of path, kept before apply's
+    rollback puts the file back over something else that changed it."""
+    stem, extension = os.path.splitext(os.path.basename(path))
+    return f"{stem}.replaced-apply{extension}"
+
+
+def keep_changed_file(report, entry, expected, backed_up, backup_dir, note):
+    """Before apply's own rollback puts back the file entry names, keep in
+    backup_dir a copy of what the path holds now when it differs from what
+    apply wrote and from what the backup holds (None where it had no file),
+    or name in report and note a file that is gone or cannot be read.
+    Returns whether a copy was kept."""
+    path = entry["path"]
+
+    def unkept(problem):
+        report.setdefault("replaced_files_kept", []).append(
+            {"path": path, "copy": None, "problem": problem})
+        note(f"{path} changed after apply wrote it and could not be copied ({problem}); "
+             "the rollback replaces it")
+
+    try:
+        try:
+            os.lstat(host(path))
+        except FileNotFoundError:
+            if backed_up is None:
+                return False
+            report.setdefault("replaced_files_kept", []).append(
+                {"path": path, "copy": None, "problem": "it was gone"})
+            note(f"{path} was gone when the rollback put it back")
+            return False
+        data, _ = read_regular_file(host(path), limit_of(path), shown=path)
+    except (Refusal, OSError) as exc:
+        unkept(str(exc))
+        return False
+    if data == expected or data == backed_up:
+        return False
+    kept = os.path.join(backup_dir, replaced_copy_name(path))
+    try:
+        write_new_file(kept, data)
+        sync_dir(backup_dir)
+    except OSError as exc:
+        raise Failed(f"cannot keep the changed {path} in {kept}: {exc.strerror or exc}") from None
+    report.setdefault("replaced_files_kept", []).append({"path": path, "copy": kept})
+    note(f"{path} changed after apply wrote it; kept its copy as {kept}")
+    return True
+
+
 def restore_file(entry, copy, tmp):
     """Put a file back: rename tmp, the file write_copies made, over it. Without
     one the file holds its copy already, and its folder is synced, since the
@@ -2709,7 +2961,7 @@ def hold_after_failed_sync(report, steps, kept=None):
                                                     hold_until_reboot, True)
 
 
-def restore_files(report, steps, entries):
+def restore_files(report, steps, entries, keep_changed=None):
     """Put the files (entries with their copies) back in their order: (whether
     each step worked, whether the service can be restarted). All copies are
     written, and ARS is stopped, before the first file changes. A file that
@@ -2722,7 +2974,10 @@ def restore_files(report, steps, entries):
     back, and a sync of that newer build can fail. So ARS is stopped and its
     record read again right then. From there on the record is final: the newer
     build is gone, and an older one that does not read the record does not
-    start either while the newer build's config is there."""
+    start either while the newer build's config is there. keep_changed, when
+    given, is called with each entry before its file goes back (apply's own
+    rollback uses it to keep or name what something else changed since apply
+    wrote)."""
     new = {}
 
     def write():
@@ -2736,8 +2991,12 @@ def restore_files(report, steps, entries):
         if SERVICE.runtime_dir and not stop_and_read_record(report, steps, f"stop {SERVICE.name}"):
             return False, False
         for entry, copy in entries:
+            def put_back(e=entry, c=copy):
+                if keep_changed is not None:
+                    keep_changed(e)
+                restore_file(e, c, new.get(e["path"]))
             worked &= take_step(steps, f"{'remove' if copy is None else 'restore'} {entry['path']}",
-                                lambda e=entry, c=copy: restore_file(e, c, new.get(e["path"])), True)
+                                put_back, True)
             if not holds_copy(entry, copy):
                 break
             if (SERVICE.runtime_dir and entry["path"] == SERVICE.binary and "failed_sync" not in report
@@ -2748,7 +3007,7 @@ def restore_files(report, steps, entries):
     return worked, all(holds_copy(entry, copy) for entry, copy in entries if entry["path"] != SERVICE.drop_in)
 
 
-def restore(report, doc, entries, leftovers, needed):
+def restore(report, doc, entries, leftovers, needed, keep_changed=None):
     """Put the files (entries with their copies) back, restart the service, and wait
     for it, for each dependent in needed, and for one that ran before to run
     again: ARS's stop here stops ES too. The result says what state the host
@@ -2762,7 +3021,10 @@ def restore(report, doc, entries, leftovers, needed):
     if leftovers:
         worked &= take_step(steps, "remove the temporary files a stopped upgrade left",
                             lambda: remove_leftovers(report, leftovers), True)
-    files_back, restart = restore_files(report, steps, entries)
+    if keep_changed is None:
+        files_back, restart = restore_files(report, steps, entries)
+    else:
+        files_back, restart = restore_files(report, steps, entries, keep_changed)
     worked &= files_back
     if restart:
         if any(entry["path"] == SERVICE.drop_in for entry, _ in entries):
@@ -2969,11 +3231,15 @@ def cmd_apply(args):
     if failure is not None:
         log(f"apply failed: {failure}; rolling back")
         report["failure"] = str(failure)
+
+        def keep_changed(entry):
+            keep_changed_file(report, entry, new_data[entry["path"]], state["data"][entry["path"]], backup_dir, log)
+
         try:
             entries = [(dict(state["files"][path], new_sha256=sha256_hex(new_data[path])), state["data"][path])
                        for path, _, _, _ in host_files() if path in written]
             restore(report, parse_strict(state["data"][SERVICE.config], SERVICE.config), entries, find_leftovers(),
-                    needed)
+                    needed, keep_changed)
         except Exception as exc:  # noqa: BLE001 - recorded in the result
             report["result"] = "rollback_failed"
             report["rollback_failure"] = str(exc)
@@ -2984,7 +3250,7 @@ def cmd_apply(args):
     if problem:
         raise Failed(problem)
     log("summary written to " + os.path.join(backup_dir, SUMMARY))
-    say_what_was_down(report["after"])
+    say_what_was_down(report["after"], report.get("before", {}))
 
 
 def cmd_rollback(args):
@@ -3002,6 +3268,7 @@ def cmd_rollback(args):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != root_uid():
             raise Refusal(f"{SERVICE.backup_root} must be a folder root owns")
         take_lock(root)
+        refuse_unfinished_others(name)
 
     if name.startswith(INCOMPLETE_PREFIX):
         st = os.lstat(backup_dir)
@@ -3015,9 +3282,13 @@ def cmd_rollback(args):
         return
     lock_root()
     entries, ready = read_backup(backup_dir)
-    problems = stale_problems(entries)
+    stale = stale_entries(entries)
+    problems = [problem for _, problem in stale]
     entries = changed_entries(entries)
     if problems:
+        guidance = later_backup_guidance(name, [entry["path"] for entry, _ in stale], backup_dir)
+        if guidance:
+            raise Refusal("; ".join(problems) + "; " + guidance)
         result, unfinished = last_outcome(backup_dir, backup_dir)
         if not os.path.lexists(os.path.join(backup_dir, SUMMARY)) and \
                 not os.path.lexists(os.path.join(backup_dir, ROLLBACK_RECORD)):
@@ -3032,7 +3303,7 @@ def cmd_rollback(args):
         raise Refusal("; ".join(problems) + "; a rollback puts a backup back only over the files its apply "
                       "replaced or wrote, so this one is not put back: it is not the latest upgrade's backup, or "
                       "a file was changed after that upgrade (the user identity helper's allow, the signing key "
-                      "rotation or a hand edit)")
+                      "rotation or a hand edit); " + by_hand(backup_dir))
     result, unfinished = last_outcome(backup_dir, backup_dir)
     if result in ("rolled_back", "rolled_back_unhealthy", "rolled_back_reboot") and not unfinished:
         hint = ""
@@ -3079,7 +3350,7 @@ def cmd_rollback(args):
         raise Failed(f"rollback {outcome_text(report, backup_dir, ready)}" + (f"; {problem}" if problem else ""))
     if problem:
         raise Failed(problem)
-    say_what_was_down(report["after_rollback"])
+    say_what_was_down(report["after_rollback"], report.get("before", {}))
 
 
 # The build.

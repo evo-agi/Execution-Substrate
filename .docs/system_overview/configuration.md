@@ -136,6 +136,25 @@ can write.
   when sudo asks for no password, because the retained-result key may lie in
   a folder that only root can enter. Without that, the launcher refuses a path
   it cannot see.
+- The tools that install a new build (`scripts/remote_alpha_upgrade_service.sh`
+  for ARS, AGS and EGS, `scripts/remote_alpha_upgrade_es.sh` for ES, and
+  `scripts/remote_alpha_deploy_es_binaries.sh` for ES's binary deployment)
+  ask the new build's config check program first, which calls the same
+  `Config.CheckTrustedPaths` as the service at its start. For ARS's config
+  that the upgrade would write, it calls
+  `CheckTrustedPathsWithRuntimeDirMadeAtStart`, which accepts a missing
+  `storage.runtime_dir` when the upgrade's drop-in is what makes the folder,
+  and still holds the folders above it to the rule; the live config and ARS's
+  own start still require the folder. The ES upgrade's first check leaves out
+  only the Nomad CA file `apply` creates, and its check after the files are
+  there judges the whole config. The check program refuses a folder above a
+  trusted path that another account can change, with the service's words,
+  before the tool stops a service or changes a file. The program only looks:
+  it makes no folder or file, takes no lock, opens no database and contacts
+  nothing. Each tool copies the program, and the upgrade tools also the
+  config it judges, into new root:<service> `0750` folders under
+  `/usr/local/lib/execution-substrate` and `/run` and removes them at once. A
+  build whose check program calls only `config.Load` still works.
 
 What the rule does not cover:
 
@@ -2203,6 +2222,8 @@ This slice must:
 - compare those local artifact hashes and sizes to the live host binaries
 - treat a live hash mismatch as `deployment_needed`, not as a host failure by
   itself
+- treat a wrong owner, group or mode of `es` or `es-runtime-support` as
+  `deployment_needed` too, naming the wrong value in the summary
 - preserve the accepted live `es.service` identity for the current host slice
   through the binary refresh
 - preserve the current AGS, ARS, and EGS service postures
@@ -2293,7 +2314,12 @@ probes `/health` until ES answers it as ready (HTTP 200 with
 in time, or one it can no longer probe, is a blocker. So is an `es.service`
 whose main process does not run the payload's `es`. When both binaries are
 already the payload's, apply installs nothing, makes no backup and restarts
-nothing, but makes the same checks. Historical earlier apply evidence may
+nothing, but makes the same checks. The live binaries are already the
+payload's only when their bytes match the payload and their owner and group
+are `root:root` and mode is `0755`; a wrong owner, group or mode makes apply
+install both files again. Check-only and apply summaries expose
+`plan.restart_required_in_apply_mode`, whose value is
+`plan.deployment_needed`. Historical earlier apply evidence may
 still show `root(default)` because that slice ran before
 service-user migration; current post-migration apply evidence must preserve
 `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift. This is

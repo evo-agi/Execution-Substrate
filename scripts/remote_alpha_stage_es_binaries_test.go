@@ -424,6 +424,7 @@ fi
 
 if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
   summary_path=""
+  started_permit=""
   check_only=false
   args=("$@")
   for ((i=0; i<${#args[@]}; i++)); do
@@ -436,8 +437,20 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
           summary_path="${args[$((i + 1))]}"
         fi
         ;;
+      --helper-started-permit)
+        if (( i + 1 < ${#args[@]} )); then
+          started_permit="${args[$((i + 1))]}"
+        fi
+        ;;
       esac
   done
+  if [[ -n "${FAKE_REMOTE_SUDO_START_WARNING:-}" &&
+    ( -z "${FAKE_REMOTE_SUDO_START_WARNING_ON:-}" || "$*" == *"${FAKE_REMOTE_SUDO_START_WARNING_ON}"* ) ]]; then
+    printf '%%s\n' "${FAKE_REMOTE_SUDO_START_WARNING}" >&2
+  fi
+  if [[ -n "${started_permit}" && -z "${FAKE_REMOTE_SUDO_KEEP_START_PERMIT:-}" ]]; then
+    rmdir -- "${started_permit}" || exit 1
+  fi
   if [[ -n "${FAKE_REMOTE_WRAPPER_REMOVES_DIR:-}" && "$*" == *"${FAKE_REMOTE_WRAPPER_REMOVES_DIR_ON:-}"* ]]; then
     rm -rf -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_WRAPPER_REMOVES_DIR}"
     if [[ -n "${FAKE_REMOTE_WRAPPER_MAKES_FILE:-}" ]]; then
@@ -448,6 +461,7 @@ if [[ "${1:-}" == */scripts/remote_alpha_deploy_es_binaries.sh ]]; then
 
   if [[ "$check_only" == "true" ]]; then
     printf 'check_only\t%%s\n' "$(unmap_path "${summary_path}")" >> %q
+    printf '%%s' "${FAKE_REMOTE_CHECK_STDERR:-}" >&2
     cat %q
     if [[ -n "${FAKE_REMOTE_CHECK_REMOVES:-}" ]]; then
       rm -f -- "${FAKE_REMOTE_ROOT}${FAKE_REMOTE_CHECK_REMOVES}"
@@ -1816,5 +1830,757 @@ remote_alpha_deploy_es_binaries_main --ssh-target ds@m75q-test --apply --output-
 				t.Fatalf("the output folder was made for %s: %v", tc.name, err)
 			}
 		})
+	}
+}
+
+// A check that stops on a blocker, or an apply that fails, leaves one line
+// with the result and the path of its report.
+func TestRemoteAlphaESBinaryDeploymentStageFailedRunNamesTheResultAndReport(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, operation, modeFlag, wantLine string
+		summaryOverall, summaryStatus       string
+		applyFails                          bool
+	}{
+		{
+			name:      "check blocker without a password",
+			operation: " --check-only",
+			wantLine:  "remote alpha ES binary deployment: check-only result is blocker; report: ",
+		},
+		{
+			name:      "check blocker with a password",
+			operation: " --check-only",
+			modeFlag:  " --interactive-sudo",
+			wantLine:  "remote alpha ES binary deployment: check-only result is blocker; report: ",
+		},
+		{
+			name:           "apply fails without a password",
+			operation:      " --apply",
+			wantLine:       "remote alpha ES binary deployment: apply result is blocker; report: ",
+			summaryOverall: "blocker",
+			applyFails:     true,
+		},
+		{
+			name:           "apply fails with a password",
+			operation:      " --apply",
+			modeFlag:       " --interactive-sudo",
+			wantLine:       "remote alpha ES binary deployment: apply result is blocker; report: ",
+			summaryOverall: "blocker",
+			applyFails:     true,
+		},
+		{
+			name:           "apply fails with the summary's overall classification",
+			operation:      " --apply",
+			wantLine:       "remote alpha ES binary deployment: apply result is warning; report: ",
+			summaryOverall: "warning",
+			applyFails:     true,
+		},
+		{
+			name:          "apply fails with the summary's result status",
+			operation:     " --apply",
+			wantLine:      "remote alpha ES binary deployment: apply result is warning; report: ",
+			summaryStatus: "warning",
+			applyFails:    true,
+		},
+		{
+			name:       "apply fails without a classification",
+			operation:  " --apply",
+			wantLine:   "remote alpha ES binary deployment: apply result is blocker; report: ",
+			applyFails: true,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			checkOnlyReport := goodESBinaryDeploymentStageCheckOnlyReport()
+			if !tc.applyFails {
+				checkOnlyReport["overall_classification"] = "blocker"
+				checkOnlyReport["result"] = map[string]any{"status": "blocker", "ok": false}
+			}
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, checkOnlyReport)
+			if tc.summaryOverall != "" || tc.summaryStatus != "" {
+				summary := map[string]any{
+					"schema_version": "execution-substrate.remote-alpha.es-binary-deployment-summary.v1",
+					"result":         map[string]any{"ok": tc.summaryOverall == "blocker"},
+				}
+				if tc.summaryOverall != "" {
+					summary["overall_classification"] = tc.summaryOverall
+				}
+				if tc.summaryStatus != "" {
+					nestedMap(t, summary, "result")["status"] = tc.summaryStatus
+				}
+				writeJSONFile(t, applySummaryPath, summary)
+			} else {
+				writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			}
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			env := h.env("FAKE_REMOTE_CHECK_ONLY_EXIT=1")
+			if tc.applyFails {
+				env = h.env("FAKE_REMOTE_APPLY_EXIT=1")
+			}
+			shellBody := cleanupRecordStageShellBody("", tc.operation, "result-line", tc.modeFlag, outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			reportName := remoteAlphaESBinaryDeploymentStageCheckOnlyArtifactName
+			if tc.applyFails {
+				reportName = remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName
+			}
+			wantStderr := tc.wantLine + filepath.Join(outputDir, reportName) + "\n"
+			if string(stderr) != wantStderr {
+				t.Fatalf("stderr is %q, want one line %q", stderr, wantStderr)
+			}
+		})
+	}
+}
+
+// A failed interactive apply prints its result and report line before the
+// visible clean-up on the host: a clean-up whose connection drops is still
+// said, and the run keeps exit status 1 without losing the result line.
+func TestRemoteAlphaESBinaryDeploymentStageApplyFailureKeepsResultLineWhenCleanupFails(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	env := h.env(
+		"FAKE_REMOTE_APPLY_EXIT=1",
+		"FAKE_SSH_FAIL_ON_SCRIPT=The interactive batch removes the root-owned staging folder itself",
+	)
+	shellBody := cleanupRecordStageShellBody("", " --apply", "result-before-cleanup", " --interactive-sudo", outputDir)
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	resultLine := "remote alpha ES binary deployment: apply result is blocker; report: " +
+		filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
+	stderrText := string(stderr)
+	resultAt := strings.Index(stderrText, resultLine)
+	cleanupAt := strings.Index(stderrText, "simulated ssh failure: connection closed")
+	if resultAt < 0 || cleanupAt < 0 || resultAt > cleanupAt {
+		t.Fatalf("stderr does not print the result before the failed cleanup:\n%s", stderrText)
+	}
+	if !strings.Contains(stderrText, cleanupRecordCouldNotRunPrefix+"ds@m75q-test: ") {
+		t.Fatalf("the failed cleanup was not said:\n%s", stderrText)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["wrapper_tooling_error"] != true {
+		t.Fatalf("the failed cleanup did not set wrapper_tooling_error: %v", record)
+	}
+}
+
+// A noninteractive run that sudo refuses to start records the refused sudo
+// as a refused password, not a helper that ran, and says the refusal once.
+func TestRemoteAlphaESBinaryDeploymentStageNoninteractiveSudoRefusalIsRecorded(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, operation, runID, envValue, wantBlocker, wantStderrTail string
+		envName, wantHelper                                           string
+		staged, check                                                 any
+		checkExit                                                     any
+	}{
+		{
+			name:        "check refused by the batch",
+			operation:   " --check-only",
+			runID:       "refused-check-batch",
+			envName:     "FAKE_SSH_REFUSE_SUDO_ON_SCRIPT",
+			envValue:    "--check-only",
+			staged:      true,
+			check:       false,
+			wantHelper:  "<missing>",
+			wantBlocker: "noninteractive sudo was refused for root-owned staged ES binary deployment execution",
+		},
+		{
+			name:        "check refused by the helper's sudo",
+			operation:   " --check-only",
+			runID:       "refused-check-helper",
+			envName:     "FAKE_REMOTE_SUDO_REFUSE_ON",
+			envValue:    "--check-only",
+			staged:      true,
+			check:       false,
+			wantHelper:  "<missing>",
+			wantBlocker: "noninteractive sudo was refused for root-owned staged ES binary deployment execution",
+		},
+		{
+			name:           "apply refused by the batch",
+			operation:      " --apply",
+			runID:          "refused-apply-batch",
+			envName:        "FAKE_SSH_REFUSE_SUDO_ON_SCRIPT",
+			envValue:       "--apply --summary-path",
+			staged:         true,
+			check:          true,
+			checkExit:      0.0,
+			wantHelper:     "check_only\t\n",
+			wantBlocker:    "noninteractive sudo was refused before ES binary deployment apply started",
+			wantStderrTail: "remote alpha ES binary deployment: the apply batch ended with exit status 77 before apply started; nothing was deployed\n",
+		},
+		{
+			name:           "apply refused by the helper's sudo",
+			operation:      " --apply",
+			runID:          "refused-apply-helper",
+			envName:        "FAKE_REMOTE_SUDO_REFUSE_ON",
+			envValue:       "--apply --summary-path",
+			staged:         true,
+			check:          true,
+			checkExit:      0.0,
+			wantHelper:     "check_only\t\n",
+			wantBlocker:    "noninteractive sudo was refused before ES binary deployment apply started",
+			wantStderrTail: "remote alpha ES binary deployment: the apply batch ended with exit status 77 before apply started; nothing was deployed\n",
+		},
+		{
+			name:        "check refused by its sudo check",
+			operation:   " --check-only",
+			runID:       "refused-check-sudo",
+			envName:     "FAKE_SSH_REFUSE_SUDO_ON_SCRIPT",
+			envValue:    "--helper-started-permit",
+			staged:      true,
+			check:       false,
+			wantHelper:  "<missing>",
+			wantBlocker: "noninteractive sudo was refused for root-owned staged ES binary deployment execution",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			shellBody := cleanupRecordStageShellBody("", tc.operation, tc.runID, "", outputDir)
+			env := h.env(tc.envName + "=" + tc.envValue)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			if got := strings.Count(string(stderr), "sudo: a password is required"); got != 1 {
+				t.Fatalf("the refusal was printed %d times, want once:\n%s", got, stderr)
+			}
+			wantStderr := "sudo: a password is required\n" + tc.wantStderrTail
+			if string(stderr) != wantStderr {
+				t.Fatalf("stderr is %q, want %q", stderr, wantStderr)
+			}
+			if got := readIfExists(h.helperLogPath); got != tc.wantHelper {
+				t.Fatalf("root's helper ran %q, want %q\nstderr=%s", got, tc.wantHelper, stderr)
+			}
+			if count := runRecordCallCount(h.scpLogPath); count == 0 {
+				t.Fatalf("the run did not get past the sudo preflight and upload\nstderr=%s", stderr)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			want := map[string]any{
+				"staging_occurred":          tc.staged,
+				"checker_ran":               tc.check,
+				"checker_exit_code":         tc.checkExit,
+				"apply_ran":                 false,
+				"apply_exit_code":           nil,
+				"sudo_unavailable":          true,
+				"wrapper_tooling_error":     false,
+				"failure_classification":    "sudo_unavailable",
+				"sudo_or_preflight_blocker": tc.wantBlocker,
+				"remote_cleanup_completed":  true,
+				"transient_staging_removed": true,
+			}
+			for field, value := range want {
+				if got, ok := record[field]; !ok || got != value {
+					t.Errorf("the staging record says %s=%v, want %v", field, got, value)
+				}
+			}
+			artifactRoot := "/tmp/execution-substrate-es-binary-deployment-artifacts-" + tc.runID
+			if _, statErr := os.Stat(fakeRemotePath(h.remoteRoot, artifactRoot)); !os.IsNotExist(statErr) {
+				t.Fatalf("the artifact folder is still on the host after the refusal: %v", statErr)
+			}
+		})
+	}
+}
+
+// The noninteractive apply batch asks sudo before it starts the helper.
+func TestRemoteAlphaESBinaryDeploymentStageApplyBatchAsksSudoFirst(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t,
+		filepath.Join(tmpDir, "unused-check.json"),
+		filepath.Join(tmpDir, "unused-summary.json"),
+	)
+	output, err := runSourcedESBinaryDeploymentHelper(t, h.env("FAKE_REMOTE_SUDO_REFUSE_ON=-n true"), `
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=/tmp/artifact-root
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH=/var/tmp/staging/scripts/remote_alpha_deploy_es_binaries.sh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_SUMMARY_PATH=/tmp/artifact-root/es-binary-deployment-summary.json
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_APPLY_STDOUT_ARTIFACT_PATH=/tmp/artifact-root/es-binary-deployment-apply-stdout.txt
+status=0
+remote_alpha_deploy_es_binaries_stage_run_remote_apply || status=$?
+printf 'status=%s\n' "${status}"
+`)
+	if err != nil {
+		t.Fatalf("the apply batch failed: %v\n%s", err, output)
+	}
+	if want := "sudo: a password is required\nstatus=77\n"; string(output) != want {
+		t.Fatalf("the apply batch printed %q, want %q", output, want)
+	}
+	if got := readIfExists(h.helperLogPath); got != "<missing>" {
+		t.Fatalf("root's helper ran %q, want nothing", got)
+	}
+}
+
+// A sudo warning or a helper's own line beginning with "sudo:" does not hide
+// that the helper ran: its exit status, report and summary are kept.
+func TestRemoteAlphaESBinaryDeploymentStageSudoTextDoesNotLookRefused(t *testing.T) {
+	t.Parallel()
+	const sudoWarning = "sudo: unable to resolve host m75q: Name or service not known\n"
+	for _, tc := range []struct {
+		name, operation, helperStderr string
+		apply, keepPermit             bool
+	}{
+		{
+			name:         "check sudo warning",
+			operation:    " --check-only",
+			helperStderr: sudoWarning,
+		},
+		{
+			name:         "apply sudo warning",
+			operation:    " --apply",
+			helperStderr: sudoWarning,
+			apply:        true,
+		},
+		{
+			name:         "check helper sudo line",
+			operation:    " --check-only",
+			helperStderr: "sudo: from the helper\n",
+			keepPermit:   true,
+		},
+		{
+			name:         "apply helper sudo line",
+			operation:    " --apply",
+			helperStderr: "sudo: from the helper\n",
+			apply:        true,
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			checkOnlyReport := goodESBinaryDeploymentStageCheckOnlyReport()
+			if !tc.apply {
+				checkOnlyReport["overall_classification"] = "blocker"
+				checkOnlyReport["result"] = map[string]any{"status": "blocker", "ok": false}
+			}
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, checkOnlyReport)
+			summary := map[string]any{
+				"schema_version":         "execution-substrate.remote-alpha.es-binary-deployment-summary.v1",
+				"overall_classification": "blocker",
+				"result":                 map[string]any{"status": "blocker", "ok": false},
+			}
+			writeJSONFile(t, applySummaryPath, summary)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			runID := "sudo-text-" + strings.ReplaceAll(tc.name, " ", "-")
+			var env []string
+			if tc.apply {
+				env = h.env("FAKE_REMOTE_APPLY_EXIT=1")
+				if strings.HasSuffix(tc.name, "sudo warning") {
+					env = append(env,
+						"FAKE_REMOTE_SUDO_START_WARNING="+strings.TrimSuffix(tc.helperStderr, "\n"),
+						"FAKE_REMOTE_SUDO_START_WARNING_ON=--apply")
+				} else {
+					env = append(env, "FAKE_REMOTE_APPLY_STDERR="+tc.helperStderr)
+				}
+			} else {
+				env = h.env("FAKE_REMOTE_CHECK_ONLY_EXIT=1")
+				if strings.HasSuffix(tc.name, "sudo warning") {
+					env = append(env,
+						"FAKE_REMOTE_SUDO_START_WARNING="+strings.TrimSuffix(tc.helperStderr, "\n"),
+						"FAKE_REMOTE_SUDO_START_WARNING_ON=--check-only")
+				} else {
+					env = append(env, "FAKE_REMOTE_CHECK_STDERR="+tc.helperStderr)
+				}
+			}
+			if tc.keepPermit {
+				env = append(env, "FAKE_REMOTE_SUDO_KEEP_START_PERMIT=1")
+			}
+			shellBody := cleanupRecordStageShellBody("", tc.operation, runID, "", outputDir)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			reportName := remoteAlphaESBinaryDeploymentStageCheckOnlyArtifactName
+			result := "check-only result is blocker"
+			if tc.apply {
+				reportName = remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName
+				result = "apply result is blocker"
+			}
+			reportPath := filepath.Join(outputDir, reportName)
+			wantStderr := tc.helperStderr +
+				"remote alpha ES binary deployment: " + result + "; report: " + reportPath + "\n"
+			if string(stderr) != wantStderr {
+				t.Fatalf("stderr is %q, want %q", stderr, wantStderr)
+			}
+			if strings.Contains(string(stderr), "nothing was deployed") {
+				t.Fatalf("the run said nothing was deployed although the helper ran:\n%s", stderr)
+			}
+			if tc.apply {
+				if got, want := readIfExists(reportPath), mustRead(t, applySummaryPath); got != want {
+					t.Fatalf("the fetched summary is %q, want %q", got, want)
+				}
+			} else {
+				if got, want := readIfExists(reportPath), mustRead(t, checkOnlyReportPath); got != want {
+					t.Fatalf("the check report is %q, want %q", got, want)
+				}
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			want := map[string]any{
+				"staging_occurred":       true,
+				"checker_ran":            true,
+				"checker_exit_code":      map[bool]any{true: 0.0, false: 1.0}[tc.apply],
+				"apply_ran":              tc.apply,
+				"apply_exit_code":        map[bool]any{true: 1.0, false: nil}[tc.apply],
+				"sudo_unavailable":       false,
+				"wrapper_tooling_error":  false,
+				"failure_classification": nil,
+			}
+			for field, value := range want {
+				if got, ok := record[field]; !ok || got != value {
+					t.Errorf("the staging record says %s=%v, want %v", field, got, value)
+				}
+			}
+		})
+	}
+}
+
+// The noninteractive check batch asks sudo before it starts the helper.
+func TestRemoteAlphaESBinaryDeploymentStageCheckBatchAsksSudoFirst(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t,
+		filepath.Join(tmpDir, "unused-check.json"),
+		filepath.Join(tmpDir, "unused-summary.json"),
+	)
+	permitHostPath := fakeRemotePath(h.remoteRoot, "/tmp/artifact-root/check-permit")
+	if err := os.MkdirAll(permitHostPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkOutput := filepath.Join(tmpDir, "check-output.json")
+	output, err := runSourcedESBinaryDeploymentHelper(t, h.env("FAKE_REMOTE_SUDO_REFUSE_ON=-n true"), fmt.Sprintf(`
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_BIN=ssh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SSH_TARGET=ds@m75q-test
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_ARTIFACT_ROOT=/tmp/artifact-root
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_STAGED_WRAPPER_PATH=/var/tmp/staging/scripts/remote_alpha_deploy_es_binaries.sh
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_CHECK_PERMIT_PATH=/tmp/artifact-root/check-permit
+status=0
+remote_alpha_deploy_es_binaries_stage_run_remote_check_only %q || status=$?
+printf 'status=%%s\n' "${status}"
+`, checkOutput))
+	if err != nil {
+		t.Fatalf("the check batch failed: %v\n%s", err, output)
+	}
+	if want := "sudo: a password is required\nstatus=77\n"; string(output) != want {
+		t.Fatalf("the check batch printed %q, want %q", output, want)
+	}
+	if got := readIfExists(h.helperLogPath); got != "<missing>" {
+		t.Fatalf("root's helper ran %q, want nothing", got)
+	}
+}
+
+// When a helper starts but leaves no report, the run cannot show it did not
+// start: it counts as run with its exit status, as before.
+func TestRemoteAlphaESBinaryDeploymentStageStartedHelperWithoutReportCountsAsRun(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	if err := os.Truncate(checkOnlyReportPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	shellBody := cleanupRecordStageShellBody("", " --check-only", "empty-report", "", outputDir)
+	env := h.env("FAKE_REMOTE_CHECK_ONLY_EXIT=1")
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	want := map[string]any{
+		"staging_occurred":       true,
+		"checker_ran":            true,
+		"checker_exit_code":      1.0,
+		"apply_ran":              false,
+		"sudo_unavailable":       false,
+		"wrapper_tooling_error":  true,
+		"failure_classification": "wrapper_tooling_error",
+	}
+	for field, value := range want {
+		if got, ok := record[field]; !ok || got != value {
+			t.Errorf("the staging record says %s=%v, want %v", field, got, value)
+		}
+	}
+	wantBlocker := "staged ES binary deployment helper did not produce local check-only JSON output"
+	if record["sudo_or_preflight_blocker"] != wantBlocker {
+		t.Fatalf("the staging record says blocker %q, want %q", record["sudo_or_preflight_blocker"], wantBlocker)
+	}
+}
+
+// When an apply helper starts but leaves no summary, the run keeps the old
+// tooling error and counts the apply as run with its exit status.
+func TestRemoteAlphaESBinaryDeploymentStageStartedHelperWithoutSummaryCountsAsRun(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "missing-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	shellBody := cleanupRecordStageShellBody("", " --apply", "started-no-summary", "", outputDir)
+	env := h.env("FAKE_REMOTE_APPLY_EXIT=1")
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	remoteSummary := "/tmp/execution-substrate-es-binary-deployment-artifacts-started-no-summary/es-binary-deployment-summary.json"
+	wantStderr := "remote alpha ES binary deployment: apply wrote no summary at " + remoteSummary +
+		"; read apply's error output above\n"
+	if string(stderr) != wantStderr {
+		t.Fatalf("stderr is %q, want %q", stderr, wantStderr)
+	}
+	if got := readIfExists(filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)); got != "<missing>" {
+		t.Fatalf("an apply summary was saved although apply wrote none: %q", got)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	want := map[string]any{
+		"staging_occurred":          true,
+		"checker_ran":               true,
+		"checker_exit_code":         0.0,
+		"apply_ran":                 true,
+		"apply_exit_code":           1.0,
+		"sudo_unavailable":          false,
+		"wrapper_tooling_error":     true,
+		"failure_classification":    "wrapper_tooling_error",
+		"sudo_or_preflight_blocker": "remote ES binary deployment apply wrote no summary at " + remoteSummary,
+	}
+	for field, value := range want {
+		if got, ok := record[field]; !ok || got != value {
+			t.Errorf("the staging record says %s=%v, want %v", field, got, value)
+		}
+	}
+}
+
+// A NOPASSWD rule for commands only can refuse sudo -v while the run's
+// preflight and helper sudo -n true are allowed; the batches use sudo -n true.
+func TestRemoteAlphaESBinaryDeploymentStageSudoQuestionDoesNotUseValidate(t *testing.T) {
+	t.Parallel()
+	for _, apply := range []bool{false, true} {
+		apply := apply
+		t.Run(fmt.Sprintf("apply %v", apply), func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			operation := " --check-only"
+			if apply {
+				operation = " --apply"
+			}
+			shellBody := cleanupRecordStageShellBody("", operation, "sudo-true", "", outputDir)
+			env := h.env("FAKE_REMOTE_SUDO_REFUSE_ON=-n -v")
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if err != nil {
+				t.Fatalf("the run failed: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+			}
+			if record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName)); record["checker_ran"] != true {
+				t.Fatalf("the check did not run: %v", record)
+			}
+		})
+	}
+}
+
+// A helper that leaves its summary output shows it started even if its start
+// permit is still there.
+func TestRemoteAlphaESBinaryDeploymentStageHelperOutputShowsStartedWhenPermitRemains(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+	applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+	writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+	writeJSONFile(t, applySummaryPath, map[string]any{
+		"schema_version":         "execution-substrate.remote-alpha.es-binary-deployment-summary.v1",
+		"overall_classification": "blocker",
+		"result":                 map[string]any{"status": "blocker", "ok": false},
+	})
+	h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+	outputDir := filepath.Join(tmpDir, "output")
+	shellBody := cleanupRecordStageShellBody("", " --apply", "permit-remains", "", outputDir)
+	env := h.env("FAKE_REMOTE_APPLY_EXIT=1", "FAKE_REMOTE_SUDO_KEEP_START_PERMIT=1")
+	stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+	if got := cleanupRecordExitCode(t, err); got != 1 {
+		t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+	}
+	reportPath := filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageApplySummaryArtifactName)
+	wantStderr := "remote alpha ES binary deployment: apply result is blocker; report: " + reportPath + "\n"
+	if string(stderr) != wantStderr {
+		t.Fatalf("stderr is %q, want %q", stderr, wantStderr)
+	}
+	if got, want := readIfExists(reportPath), mustRead(t, applySummaryPath); got != want {
+		t.Fatalf("the fetched summary is %q, want %q", got, want)
+	}
+	record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+	if record["apply_ran"] != true || record["apply_exit_code"] != 1.0 ||
+		record["sudo_unavailable"] != false || record["wrapper_tooling_error"] != false {
+		t.Fatalf("the staging record does not say the helper ran: %v", record)
+	}
+}
+
+// The host helper takes its start permit away as its first action, and stops
+// if the permit is already gone.
+func TestRemoteAlphaESBinaryDeploymentHostHelperTakesItsStartPermit(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	permit := filepath.Join(tmpDir, "check-permit")
+	if err := os.Mkdir(permit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shellBody := fmt.Sprintf(`
+remote_alpha_deploy_es_binaries_require_root() { return 0; }
+remote_alpha_deploy_es_binaries_require_health_wait() { return 0; }
+remote_alpha_deploy_es_binaries_require_command() { return 0; }
+remote_alpha_prepare_output_dir() { return 0; }
+remote_alpha_deploy_es_binaries_python() { return 0; }
+remote_alpha_deploy_es_binaries_host_main --check-only --helper-started-permit %q
+`, permit)
+	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), shellBody)
+	if err != nil {
+		t.Fatalf("the host helper failed: %v\n%s", err, output)
+	}
+	if _, statErr := os.Stat(permit); !os.IsNotExist(statErr) {
+		t.Fatalf("the host helper did not take its start permit: %v", statErr)
+	}
+	output, err = runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), shellBody)
+	if err == nil {
+		t.Fatalf("the host helper ran with its start permit already gone:\n%s", output)
+	}
+	output, err = runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), `
+remote_alpha_deploy_es_binaries_defaults
+remote_alpha_deploy_es_binaries_parse_host_args --helper-started-permit
+`)
+	if err == nil {
+		t.Fatalf("the host helper accepted a missing start permit path:\n%s", output)
+	}
+	if !strings.Contains(string(output), "--helper-started-permit needs a path") {
+		t.Fatalf("the host helper did not name the missing start permit path:\n%s", output)
+	}
+	refusedPermit := filepath.Join(tmpDir, "refused-permit")
+	if err := os.Mkdir(refusedPermit, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	output, err = runSourcedESBinaryDeploymentHelper(t,
+		envWithPath(t.TempDir(), "REMOTE_ALPHA_SERVICE_NAME=other"),
+		fmt.Sprintf("remote_alpha_deploy_es_binaries_host_main --check-only --helper-started-permit %q\n", refusedPermit))
+	if err == nil {
+		t.Fatalf("the host helper accepted a pinned override:\n%s", output)
+	}
+	if _, statErr := os.Stat(refusedPermit); !os.IsNotExist(statErr) {
+		t.Fatalf("the host helper refused before taking its start permit: %v", statErr)
+	}
+}
+
+// A batch that fails before the helper starts is not called a refused sudo
+// when its status is not the refusal status.
+func TestRemoteAlphaESBinaryDeploymentStageBatchFailingBeforeHelperIsNotRefused(t *testing.T) {
+	t.Parallel()
+	for _, apply := range []bool{false, true} {
+		apply := apply
+		t.Run(fmt.Sprintf("apply %v", apply), func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			checkOnlyReportPath := filepath.Join(tmpDir, "check-only-report.json")
+			applySummaryPath := filepath.Join(tmpDir, "apply-summary-template.json")
+			writeESBinaryDeploymentStageCheckOnlyReport(t, checkOnlyReportPath, goodESBinaryDeploymentStageCheckOnlyReport())
+			writeESBinaryDeploymentStageApplySummary(t, applySummaryPath)
+			h := setupFakeRemoteESBinaryDeploymentStageHarness(t, checkOnlyReportPath, applySummaryPath)
+			outputDir := filepath.Join(tmpDir, "output")
+			operation := " --check-only"
+			failingScript := "--check-only"
+			wantBlocker := "the check-only batch ended with exit status 255 before the check-only helper started"
+			wantHelper := "<missing>"
+			wantStderrTail := ""
+			if apply {
+				operation = " --apply"
+				failingScript = "--apply --summary-path"
+				wantBlocker = "the apply batch ended with exit status 255 before ES binary deployment apply started"
+				wantHelper = "check_only\t\n"
+				wantStderrTail = "remote alpha ES binary deployment: the apply batch ended with exit status 255 before apply started; nothing was deployed\n"
+			}
+			shellBody := cleanupRecordStageShellBody("", operation, "break-before-helper", "", outputDir)
+			env := h.env("FAKE_SSH_FAIL_ON_SCRIPT=" + failingScript)
+			stdout, stderr, err := runSourcedESBinaryDeploymentHelperStreams(t, env, shellBody)
+			if got := cleanupRecordExitCode(t, err); got != 1 {
+				t.Fatalf("exit status is %d, want 1\nstdout=%s\nstderr=%s", got, stdout, stderr)
+			}
+			wantStderr := "simulated ssh failure: connection closed\n" + wantStderrTail
+			if string(stderr) != wantStderr {
+				t.Fatalf("stderr is %q, want %q", stderr, wantStderr)
+			}
+			if got := readIfExists(h.helperLogPath); got != wantHelper {
+				t.Fatalf("root's helper ran %q, want %q", got, wantHelper)
+			}
+			record := readJSONFile(t, filepath.Join(outputDir, remoteAlphaESBinaryDeploymentStageHelperStagingRecordName))
+			want := map[string]any{
+				"staging_occurred":          true,
+				"checker_ran":               apply,
+				"checker_exit_code":         map[bool]any{true: 0.0, false: nil}[apply],
+				"apply_ran":                 false,
+				"apply_exit_code":           nil,
+				"sudo_unavailable":          false,
+				"wrapper_tooling_error":     true,
+				"failure_classification":    "wrapper_tooling_error",
+				"sudo_or_preflight_blocker": wantBlocker,
+				"remote_cleanup_completed":  true,
+				"transient_staging_removed": true,
+			}
+			for field, value := range want {
+				if got, ok := record[field]; !ok || got != value {
+					t.Errorf("the staging record says %s=%v, want %v", field, got, value)
+				}
+			}
+		})
+	}
+}
+
+// The interactive branch of the noninteractive install helper was never
+// reached and hid the remote install's exit status.
+func TestRemoteAlphaESBinaryDeploymentStageRemoteInstallReturnsTheBatchStatus(t *testing.T) {
+	t.Parallel()
+	output, err := runSourcedESBinaryDeploymentHelper(t, envWithPath(t.TempDir()), `
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_SUDO_MODE=interactive
+REMOTE_ALPHA_STAGE_ES_BINARY_DEPLOY_REMOTE_UPLOAD_ROOT=/tmp/upload
+REMOTE_ALPHA_DEPLOY_ES_BINARIES_STAGE_REMOTE_STAGING_ROOT=/var/tmp/staging
+remote_alpha_deploy_es_binaries_stage_remote_batch_with_output_dir_check() { printf 'script\n'; }
+remote_alpha_deploy_es_binaries_stage_run_remote_batch() { return 9; }
+remote_alpha_deploy_es_binaries_stage_run_remote_batch_with_tty() { return 0; }
+status=0
+remote_alpha_deploy_es_binaries_stage_remote_install_staged_tree || status=$?
+printf 'status=%s\n' "${status}"
+`)
+	if err != nil {
+		t.Fatalf("the install function failed: %v\n%s", err, output)
+	}
+	if want := "status=9\n"; string(output) != want {
+		t.Fatalf("the install function returned %q, want %q", output, want)
 	}
 }

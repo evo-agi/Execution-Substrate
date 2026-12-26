@@ -88,7 +88,7 @@ var services = []service{
 }
 
 // runtimeDirAdvice ends a refusal of ARS's runtime directory, by ARS and by
-// the host check (ars/store, RuntimeDirRefused).
+// the host check (ars/config, Config.CheckTrustedPaths).
 const runtimeDirAdvice = "; if an ARS ran since the host started, reboot the host before you make a new runtime directory or name another one"
 
 // upper is the service's name as its refusals write it.

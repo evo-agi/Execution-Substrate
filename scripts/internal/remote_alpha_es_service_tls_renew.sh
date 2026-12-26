@@ -1023,6 +1023,91 @@ PY
   fi
 }
 
+remote_alpha_es_service_tls_renew_openssl() {
+  env -u OPENSSL_CONF -u OPENSSL_CONF_INCLUDE -u OPENSSL_MODULES \
+    -u OPENSSL_ENGINES -u RANDFILE -u HOME openssl "$@"
+}
+
+remote_alpha_es_service_tls_renew_write_ca_config() {
+  local config_path=$1
+
+  cat >"${config_path}" <<'EOF'
+[req]
+distinguished_name = distinguished_name
+x509_extensions = v3_ca
+prompt = yes
+[distinguished_name]
+CN = Remote Alpha Internal Root CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+EOF
+}
+
+remote_alpha_es_service_tls_renew_check_ca_certificate() {
+  local label=$1
+  local cert_path=$2
+  local text message
+
+  if ! text="$(remote_alpha_es_service_tls_renew_openssl x509 -in "${cert_path}" -noout -text 2>/dev/null)"; then
+    remote_alpha_es_service_tls_renew_generation_error="new CA certificate ${label} (${cert_path}): cannot read the certificate"
+    return 1
+  fi
+  if message="$(printf '%s\n' "${text}" | python3 -I -c '
+import sys
+
+label, path = sys.argv[1], sys.argv[2]
+lines = [line.strip() for line in sys.stdin.read().splitlines()]
+problems = []
+
+def lookup(heading):
+    prefix = heading + ":"
+    for index, line in enumerate(lines):
+        if line.startswith(prefix):
+            return line[len(prefix):].strip().lower(), index
+    return None, -1
+
+def value_after(index):
+    for line in lines[index + 1:]:
+        if line:
+            if line.startswith("X509v3 "):
+                return ""
+            return line
+    return ""
+
+flags, index = lookup("X509v3 Basic Constraints")
+if flags is None:
+    problems.append("basic constraints are missing")
+else:
+    value = value_after(index)
+    if flags != "critical":
+        problems.append("basic constraints are not marked critical")
+    elif value != "CA:TRUE":
+        problems.append("basic constraints are not CA:TRUE")
+
+flags, index = lookup("X509v3 Key Usage")
+if flags is None:
+    problems.append("key usage is missing")
+else:
+    value = value_after(index)
+    if flags != "critical":
+        problems.append("key usage is not marked critical")
+    elif sorted(part.strip() for part in value.split(",")) != ["CRL Sign", "Certificate Sign"]:
+        problems.append("key usage is not exactly keyCertSign, cRLSign")
+
+if problems:
+    print(f"new CA certificate {label} ({path}): " + "; ".join(problems))
+    raise SystemExit(1)
+' "${label}" "${cert_path}" 2>/dev/null)"; then
+    return 0
+  fi
+  if [[ -z "${message}" ]]; then
+    message="new CA certificate ${label} (${cert_path}): cannot read the certificate"
+  fi
+  remote_alpha_es_service_tls_renew_generation_error="${message}"
+  return 1
+}
+
 remote_alpha_es_service_tls_renew_generate_leaf() {
   local work_dir=$1
   local ca_cert=$2
@@ -1040,11 +1125,11 @@ keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=${eku}
 subjectAltName=${san}
 EOF
-  openssl req -newkey rsa:2048 -nodes \
+  remote_alpha_es_service_tls_renew_openssl req -newkey rsa:2048 -nodes \
     -keyout "${work_dir}/${name}-key.pem" \
     -out "${csr_path}" \
     -subj "/CN=${subject}" >/dev/null 2>&1 || return 1
-  openssl x509 -req \
+  remote_alpha_es_service_tls_renew_openssl x509 -req \
     -in "${csr_path}" \
     -CA "${ca_cert}" \
     -CAkey "${ca_key}" \
@@ -1057,12 +1142,16 @@ EOF
 
 remote_alpha_es_service_tls_renew_generate_material() {
   local work_dir=$1
-  openssl req -x509 -newkey rsa:2048 -nodes \
+  remote_alpha_es_service_tls_renew_write_ca_config "${work_dir}/ca.cnf" || return 1
+  remote_alpha_es_service_tls_renew_openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "${work_dir}/runtime-ca-key.pem" \
     -out "${work_dir}/runtime-ca.pem" \
     -subj "/CN=Remote Alpha Internal Runtime Root CA" \
     -days "${REMOTE_ALPHA_CERT_DAYS}" \
-    -sha256 >/dev/null 2>&1 || return 1
+    -sha256 \
+    -config "${work_dir}/ca.cnf" >/dev/null 2>&1 || return 1
+  remote_alpha_es_service_tls_renew_check_ca_certificate \
+    "Remote Alpha Internal Runtime Root CA" "${work_dir}/runtime-ca.pem" || return 1
 
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
@@ -1094,12 +1183,16 @@ remote_alpha_es_service_tls_renew_generate_material() {
 
 remote_alpha_es_governance_tls_renew_generate_material() {
   local work_dir=$1
-  openssl req -x509 -newkey rsa:2048 -nodes \
+  remote_alpha_es_service_tls_renew_write_ca_config "${work_dir}/ca.cnf" || return 1
+  remote_alpha_es_service_tls_renew_openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout "${work_dir}/runtime-ca-key.pem" \
     -out "${work_dir}/runtime-ca.pem" \
     -subj "/CN=Remote Alpha Internal EGS Runtime Root CA" \
     -days "${REMOTE_ALPHA_CERT_DAYS}" \
-    -sha256 >/dev/null 2>&1 || return 1
+    -sha256 \
+    -config "${work_dir}/ca.cnf" >/dev/null 2>&1 || return 1
+  remote_alpha_es_service_tls_renew_check_ca_certificate \
+    "Remote Alpha Internal EGS Runtime Root CA" "${work_dir}/runtime-ca.pem" || return 1
 
   remote_alpha_es_service_tls_renew_generate_leaf \
     "${work_dir}" \
@@ -1368,6 +1461,7 @@ remote_alpha_es_service_tls_renew_build_topology() {
 
 remote_alpha_es_service_tls_renew_main() {
   local tmpdir topology_path backup_meta_path restart_meta_path curl_meta_path work_dir status=0
+  local remote_alpha_es_service_tls_renew_generation_error=""
 
   remote_alpha_es_service_tls_renew_defaults
   remote_alpha_es_service_tls_renew_parse_args "$@" || return $?
@@ -1449,7 +1543,11 @@ remote_alpha_es_service_tls_renew_main() {
     execution-governance) remote_alpha_es_governance_tls_renew_generate_material "${work_dir}" || status=1 ;;
   esac
   if [[ "${status}" -ne 0 ]]; then
-    echo "cannot make the new keys and certificates; no TLS file was changed" >&2
+    if [[ -n "${remote_alpha_es_service_tls_renew_generation_error}" ]]; then
+      echo "${remote_alpha_es_service_tls_renew_generation_error}; no TLS file was changed" >&2
+    else
+      echo "cannot make the new keys and certificates; no TLS file was changed" >&2
+    fi
     return 1
   fi
   case "${REMOTE_ALPHA_TLS_SCOPE}" in

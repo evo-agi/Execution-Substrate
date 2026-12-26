@@ -84,7 +84,7 @@ const upgradeTestPin = "4f3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a392
 func TestRemoteAlphaUpgradeESMigratedConfigIsAcceptedByES(t *testing.T) {
 	t.Parallel()
 
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	dir := t.TempDir()
 	oldPath, newPath := filepath.Join(dir, "old.json"), filepath.Join(dir, "new.json")
 	writeJSONFile(t, oldPath, preHTTPSExample(t))
@@ -559,7 +559,7 @@ func TestRemoteAlphaUpgradeESBackupAndRestore(t *testing.T) {
 func TestRemoteAlphaUpgradeESRefusesABuildInfoVersionThatIsNotUTF8(t *testing.T) {
 	t.Parallel()
 
-	h := newUpgradeHost(t, buildESConfigCheck(t))
+	h := newUpgradeHost(t, buildConfigCheck(t, "esconfigcheck"))
 	bad := bytes.Replace(newESBuild, []byte("go1.26.12"), []byte("go1.26.1\xff"), 1)
 	if bytes.Equal(bad, newESBuild) {
 		t.Fatal("the fixture binary carries no Go version to change")

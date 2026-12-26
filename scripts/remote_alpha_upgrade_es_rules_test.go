@@ -221,7 +221,7 @@ m.es_unit_problems = lambda: []
 m.service_health = lambda: {u: ("ready" if u.endswith("/health") else "200") for u in m.health_urls()}
 m.nomad_leader_named = lambda addr: True
 m.run = lambda args, **kw: m.Completed(args, 0, "", "")
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.setup_tls_functions = lambda: ""
 
 def inspect():
@@ -1661,7 +1661,7 @@ os.lstat = wrapped` + printBlockers,
 		{
 			name: "the new ES refuses the migrated config",
 			body: `
-m.esconfigcheck = lambda helper, doc: (False, "refused")` + printBlockers,
+m.esconfigcheck = lambda *args, **kwargs: (False, "refused")` + printBlockers,
 			scope: "es_config",
 			says:  "the new ES refuses the migrated config",
 		},
@@ -1716,18 +1716,81 @@ print(json.dumps({"blockers": blockers, "changes": report["changes"]}))
 		if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "run"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "usr/local/lib/execution-substrate"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		got := esRulesProbe[struct {
 			OK  bool   `json:"ok"`
 			Out string `json:"out"`
 		}](t, `
+m.HOST_ROOT = sys.argv[3]
+m.test_mode = lambda: True
 ok, out = m.esconfigcheck(sys.argv[2], {})
 print(json.dumps({"ok": ok, "out": out}))
-`, helper)
+`, helper, root)
 		if got.OK || got.Out != "helper refused" {
 			t.Fatalf("esconfigcheck on a failing helper: ok %v, out %q", got.OK, got.Out)
 		}
 		t.Logf("refusal: %s", got.Out)
 	})
+	t.Run("esconfigcheck refuses a checker changed after it was read", func(t *testing.T) {
+		helper := filepath.Join(t.TempDir(), "esconfigcheck")
+		if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		got := esRulesProbe[struct {
+			Error string `json:"error"`
+		}](t, `
+m.HOST_ROOT = sys.argv[3]
+m.test_mode = lambda: True
+try:
+    m.esconfigcheck(sys.argv[2], {}, expected_sha256="0" * 64)
+    answer = ""
+except m.Refusal as exc:
+    answer = str(exc)
+print(json.dumps({"error": answer}))
+`, helper, root)
+		if got.Error != "the payload file esconfigcheck changed after it was read" {
+			t.Fatalf("esconfigcheck with another record hash: %q", got.Error)
+		}
+	})
+}
+
+func TestRemoteAlphaUpgradeESRulesNamesALeftConfigCheckFolder(t *testing.T) {
+	h := esRulesHost(t)
+	left := []string{
+		"run/execution-substrate-es-upgrade-check.abcd",
+		"usr/local/lib/execution-substrate/execution-substrate-es-upgrade-check.efgh",
+	}
+	for _, rel := range left {
+		if err := os.MkdirAll(h.path(rel), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := esRulesInspect(t, h, `
+report, blockers = inspect()
+print(json.dumps({"blockers": blockers}))
+`)
+	blockers := got["blockers"].([]any)
+	for _, rel := range left {
+		path := "/" + rel
+		want := path + " was left by a config check of this upgrade and may hold a copy of es.json: remove it with `rm -r " + path + "`"
+		found := false
+		for _, raw := range blockers {
+			blocker := raw.(map[string]any)
+			if blocker["scope"] == "es_config" && blocker["summary"] == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("no es_config blocker names %q in %v", want, blockers)
+		}
+	}
 }
 
 func TestRemoteAlphaUpgradeESRulesInstallESOwnsModesAndChecksConfig(t *testing.T) {
@@ -1743,7 +1806,7 @@ m.user_ids = lambda name: (501, 20)
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.read_regular_file = lambda path: (b"", FakeStat())
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 m.install_es("/stage", {"a": 1}, lambda msg: None)
@@ -1782,7 +1845,7 @@ m.user_ids = lambda name: (501, 20)
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (False, "refused")
+m.esconfigcheck = lambda *args, **kwargs: (False, "refused")
 m.read_regular_file = lambda path: (b"", FakeStat())
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 error = ""
@@ -1831,7 +1894,7 @@ m.user_ids = lambda name: (501, 20)
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.read_regular_file = lambda path: (b"", FakeStat())
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 error = ""
@@ -2139,6 +2202,29 @@ func TestRemoteAlphaUpgradeESRulesBuildAndMigrateDoNotOverwrite(t *testing.T) {
 			t.Fatalf("migrate-config exited %d: %s", code, stderr)
 		}
 	})
+
+	t.Run("migrate-config names an existing output file and keeps it", func(t *testing.T) {
+		dir := t.TempDir()
+		in := filepath.Join(dir, "es.json")
+		out := filepath.Join(dir, "migrated.json")
+		writeJSONFile(t, in, preHTTPSExample(t))
+		if err := os.WriteFile(out, []byte("keep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runUpgradeESPython(
+			t,
+			"migrate-config",
+			"--input", in,
+			"--output", out,
+			"--spki-sha256", upgradeTestPin,
+		)
+		t.Logf("refusal: %s", strings.TrimSpace(stderr))
+		want := "remote alpha ES upgrade refused: the output file " + out + " already exists; " +
+			"this tool does not replace it\n"
+		if code != 1 || stdout != "" || stderr != want || mustRead(t, out) != "keep\n" {
+			t.Fatalf("migrate-config exited %d\nstdout %q\nstderr %q\nwant stderr %q", code, stdout, stderr, want)
+		}
+	})
 }
 
 func TestRemoteAlphaUpgradeESRulesProvisionKeyAcceptsValidKeyAndRootParent(t *testing.T) {
@@ -2338,7 +2424,7 @@ calls = []
 m.root_ids = lambda: (0, 0)
 m.group_id = lambda name: 4242
 m.provision_key = lambda *a, **k: "exists"
-m.esconfigcheck = lambda helper, doc: (True, "ok")
+m.esconfigcheck = lambda *args, **kwargs: (True, "ok")
 m.atomic_replace = lambda path, data, uid, gid, mode: calls.append((path, uid, gid, mode))
 error = ""
 try:
@@ -3061,6 +3147,8 @@ then
 elif [[ "$1" == "show" ]]
 then
     printf 'User=es\n'
+    printf 'Group=es\n'
+    printf 'UMask=0027\n'
     printf 'ExecStart=argv[]=/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json ;\n'
 elif [[ "$1" == "stop" ]]
 then
@@ -3222,4 +3310,128 @@ with open(sys.argv[5], "w") as handle:
 		t.Fatal(err)
 	}
 	esRulesWaitForProcessGone(t, pid)
+}
+
+const esConfigCheckAccountScript = `
+import json, os, subprocess, sys, types
+root = sys.argv[2]
+m.HOST_ROOT = root
+starts = []
+
+class FakeProc:
+    pid = 424242
+    returncode = 0
+
+    def __init__(self, args, **kwargs):
+        self.args = args
+        starts.append({
+            "args": [str(a) for a in args],
+            "user": kwargs.get("user"),
+            "group": kwargs.get("group"),
+            "extra_groups": kwargs.get("extra_groups"),
+            "has_extra_groups": "extra_groups" in kwargs,
+        })
+
+    def communicate(self, timeout=None):
+        return ("es config accepted\n", "")
+
+    def poll(self):
+        return 0
+
+m.subprocess = types.SimpleNamespace(Popen=FakeProc, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+                                     TimeoutExpired=subprocess.TimeoutExpired)
+m.group_alive = lambda pid: False
+helper = os.path.join(root, "esconfigcheck")
+results = {}
+
+def run_case(name, uid):
+    if uid is None:
+        os.environ.pop("ES_UPGRADE_TEST_UID_ES", None)
+    else:
+        os.environ["ES_UPGRADE_TEST_UID_ES"] = uid
+    starts.clear()
+    entry = {"ok": False, "text": "", "error": "", "error_type": ""}
+    try:
+        ok, text = m.esconfigcheck(helper, {})
+        entry["ok"] = ok
+        entry["text"] = text
+    except Exception as exc:
+        entry["error"] = str(exc)
+        entry["error_type"] = type(exc).__name__
+    entry["starts"] = list(starts)
+    results[name] = entry
+
+run_case("ok", os.environ.get("ES_UPGRADE_TEST_UID_ES"))
+run_case("missing_account", "missing")
+run_case("root_account", "0")
+print(json.dumps(results, sort_keys=True))
+`
+
+func TestRemoteAlphaUpgradeESConfigCheckRunsAsTheESAccount(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for _, dir := range []string{"run", "usr/local/lib/execution-substrate"} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	helper := filepath.Join(root, "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uid := os.Getuid() + 1111
+	gid := os.Getgid() + 2222
+	type checkStart struct {
+		Args           []string `json:"args"`
+		User           *int     `json:"user"`
+		Group          *int     `json:"group"`
+		ExtraGroups    []any    `json:"extra_groups"`
+		HasExtraGroups bool     `json:"has_extra_groups"`
+	}
+	type checkCase struct {
+		OK        bool         `json:"ok"`
+		Text      string       `json:"text"`
+		Error     string       `json:"error"`
+		ErrorType string       `json:"error_type"`
+		Starts    []checkStart `json:"starts"`
+	}
+	var got map[string]checkCase
+	env := []string{
+		"ES_UPGRADE_TEST_UID_ES=" + fmt.Sprint(uid),
+		"ES_UPGRADE_TEST_GID_ES=" + fmt.Sprint(gid),
+	}
+	upgradeProbe(t, upgradeESPython, esConfigCheckAccountScript, &got, env, root)
+	ok := got["ok"]
+	if !ok.OK || ok.Text != "es config accepted" || ok.Error != "" || len(ok.Starts) != 1 {
+		t.Fatalf("the ES config check with ES's account: %+v", ok)
+	}
+	first := ok.Starts[0]
+	if first.User == nil || *first.User != uid {
+		t.Fatalf("the ES config check started as user %v, want %d", first.User, uid)
+	}
+	if first.Group == nil || *first.Group != gid {
+		t.Fatalf("the ES config check started in group %v, want %d", first.Group, gid)
+	}
+	if !first.HasExtraGroups || first.ExtraGroups == nil || len(first.ExtraGroups) != 0 {
+		t.Fatalf("the ES config check started with extra_groups %v (present %v), want []",
+			first.ExtraGroups, first.HasExtraGroups)
+	}
+	if filepath.Base(first.Args[0]) != "esconfigcheck" ||
+		!strings.Contains(first.Args[0], "execution-substrate-es-upgrade-check.") ||
+		filepath.Base(first.Args[1]) != "es.json" {
+		t.Fatalf("the ES config check arguments: %v", first.Args)
+	}
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"missing_account", "the account es does not exist"},
+		{"root_account", "the account es is root"},
+	} {
+		entry := got[tc.name]
+		if entry.Error != tc.want || entry.ErrorType != "Refusal" || len(entry.Starts) != 0 {
+			t.Fatalf("%s: %+v, want refusal %q and no start", tc.name, entry, tc.want)
+		}
+		t.Logf("%s refusal: %s", tc.name, entry.Error)
+	}
 }

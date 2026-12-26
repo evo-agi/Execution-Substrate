@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -179,9 +180,18 @@ case "$1" in
       elif [[ -e "$s/inactive-$u" ]]; then echo inactive; else echo active; fi
     done ;;
   show)
-    printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)"
-    printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
-      "$(cat "$s/es-argv" 2>/dev/null || echo '/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json')" ;;
+    shift 2
+    while [[ $# -ge 2 ]]; do
+      case "$2" in
+        User) printf 'User=%s\n' "$(cat "$s/es-user" 2>/dev/null || echo es)" ;;
+        Group) printf 'Group=%s\n' "$(cat "$s/es-group" 2>/dev/null || echo es)" ;;
+        UMask) printf 'UMask=%s\n' "$(cat "$s/es-umask" 2>/dev/null || echo 0027)" ;;
+        ExecStart)
+          printf 'ExecStart={ path=/usr/local/lib/execution-substrate/bin/es ; argv[]=%s ; ignore_errors=no }\n' \
+            "$(cat "$s/es-argv" 2>/dev/null || echo '/usr/local/lib/execution-substrate/bin/es -config /etc/execution-substrate/es.json')" ;;
+      esac
+      shift 2
+    done ;;
   stop)
     # fail-stop-<unit> holds how many stops still succeed; after those, the
     # stop fails and the unit keeps running.
@@ -912,7 +922,7 @@ func TestRemoteAlphaUpgradeESReadsGoBuildInfoLikeGoVersion(t *testing.T) {
 	if err := os.WriteFile(fixture, newESBuild, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, binary := range []string{buildESConfigCheck(t), fixture} {
+	for _, binary := range []string{buildConfigCheck(t, "esconfigcheck"), fixture} {
 		goVersion := exec.Command("go", "version", "-m", binary)
 		goVersion.Dir = dir
 		out, err := goVersion.Output()
@@ -1018,7 +1028,7 @@ print(json.dumps({"prelock": m.NOMAD_HCL_PRELOCK_SHA256, "locked": m.NOMAD_HCL_L
 }
 
 func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
-	h := newUpgradeHost(t, buildESConfigCheck(t))
+	h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 	before := h.snapshot()
 	report, stderr, code := h.check()
 	if code != 0 {
@@ -1067,7 +1077,7 @@ func TestRemoteAlphaUpgradeESCheckChangesNothing(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	writeESConfig := func(h *upgradeHost, edit func(doc map[string]any)) {
 		var doc map[string]any
 		_ = json.Unmarshal(boxStartESConfig(h.t, "http://127.0.0.1:4646"), &doc)
@@ -1194,6 +1204,10 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 		// Services and Nomad.
 		{"a service is down", func(h *upgradeHost) { h.mark("inactive-vault", "") }, "services", "not every service is active"},
 		{"es.service runs ES as root", func(h *upgradeHost) { h.mark("es-user", "root") }, "es_unit", "runs as 'root'"},
+		{"es.service runs ES in another group", func(h *upgradeHost) { h.mark("es-group", "root") }, "es_unit", "runs in group 'root'"},
+		{"es.service names no group", func(h *upgradeHost) { h.mark("es-group", "") }, "es_unit", "runs in group ''"},
+		{"es.service uses another UMask", func(h *upgradeHost) { h.mark("es-umask", "0077") }, "es_unit", "has UMask '0077'"},
+		{"es.service names no UMask", func(h *upgradeHost) { h.mark("es-umask", "") }, "es_unit", "has UMask ''"},
 		{"es.service starts another binary", func(h *upgradeHost) {
 			h.mark("es-argv", "/opt/es -config /etc/execution-substrate/es.json")
 		}, "es_unit", "does not start"},
@@ -1264,15 +1278,18 @@ func TestRemoteAlphaUpgradeESCheckRefusesWhatItWasNotWrittenFor(t *testing.T) {
 				t.Fatalf("check exited %d: %s", code, stderr)
 			}
 			found := false
+			matched := ""
 			for _, b := range report["blockers"].([]any) {
 				blocker := b.(map[string]any)
 				if blocker["scope"] == tc.scope && strings.Contains(blocker["summary"].(string), tc.says) {
 					found = true
+					matched = blocker["summary"].(string)
 				}
 			}
 			if !found {
 				t.Fatalf("no %s blocker saying %q in %v", tc.scope, tc.says, report["blockers"])
 			}
+			t.Logf("%s blocker: %s", tc.scope, matched)
 			assertRestored(t, before, h.snapshot())
 			onlyReads(t, h, "a refused check")
 
@@ -1345,7 +1362,7 @@ func foreignOwnedDir(t *testing.T) string {
 }
 
 func TestRemoteAlphaUpgradeESApply(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	h := newUpgradeHost(t, helper)
 	before := h.snapshot()
 	stdout, stderr, code := h.apply()
@@ -1619,8 +1636,254 @@ func TestRemoteAlphaUpgradeESApply(t *testing.T) {
 	}
 }
 
+// esConfigCheckFolders lists the config check folders a test's upgrade left
+// under the host root's /run and /usr/local/lib/execution-substrate.
+func esConfigCheckFolders(t *testing.T, h *upgradeHost) []string {
+	t.Helper()
+	var out []string
+	for _, parent := range []string{"run", "usr/local/lib/execution-substrate"} {
+		found, err := filepath.Glob(h.path(parent + "/execution-substrate-es-upgrade-check.*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, found...)
+	}
+	return out
+}
+
+// TestRemoteAlphaUpgradeESConfigCheckFoldersAndKilledRun pauses the real
+// check program's setup at config-check-written: the checker and the config
+// it judges are in new root:es 0750 folders under
+// /usr/local/lib/execution-substrate and /run, the program is the payload's
+// bytes, a signal removes both folders, and a killed run leaves them named
+// by the next check.
+func TestRemoteAlphaUpgradeESConfigCheckFoldersAndKilledRun(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	script := "#!/bin/sh\necho es config accepted\n"
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newUpgradeHost(t, helper)
+	marker := filepath.Join(h.state, "paused")
+	h.env["ES_UPGRADE_TEST_PAUSE_AT"] = "config-check-written"
+	h.env["ES_UPGRADE_TEST_PAUSE_MARKER"] = marker
+	cmd := h.command("check", "--payload", h.payload, "--commit", h.commit)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if _, err := os.Lstat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("check did not reach config-check-written:\n%s", out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	paused := esConfigCheckFolders(t, h)
+	if len(paused) != 2 {
+		t.Fatalf("the config check made folders %v, want two", paused)
+	}
+	var checkerPath, configPath string
+	for _, folder := range paused {
+		if mode := modeOf(t, folder).Perm(); mode != 0o750 {
+			t.Fatalf("%s has mode %04o, want 0750", folder, mode)
+		}
+		if mode := modeOf(t, folder).Perm(); mode == 0o750 {
+			// the folder itself is 0750; the one file it holds carries its own
+		}
+		checker := filepath.Join(folder, "esconfigcheck")
+		config := filepath.Join(folder, "es.json")
+		if _, err := os.Lstat(checker); err == nil {
+			if mode := modeOf(t, checker).Perm(); mode != 0o750 {
+				t.Fatalf("%s has mode %04o, want 0750", checker, mode)
+			}
+			checkerPath = checker
+		} else if _, err := os.Lstat(config); err == nil {
+			if mode := modeOf(t, config).Perm(); mode != 0o640 {
+				t.Fatalf("%s has mode %04o, want 0640", config, mode)
+			}
+			configPath = config
+		} else {
+			t.Fatalf("%s holds neither esconfigcheck nor es.json", folder)
+		}
+	}
+	if checkerPath == "" || configPath == "" {
+		t.Fatalf("the check folders %v lack the checker or config", paused)
+	}
+	if got := mustRead(t, checkerPath); got != script {
+		t.Fatalf("started checker holds %q, want the payload's %q", got, script)
+	}
+	if !strings.Contains(mustRead(t, configPath), `"nomad"`) {
+		t.Fatalf("the config it judges is not the migrated one: %s", mustRead(t, configPath))
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 || !strings.Contains(out.String(), "SIGTERM") {
+		t.Fatalf("check after SIGTERM: %v\n%s", err, out.String())
+	}
+	if left := esConfigCheckFolders(t, h); len(left) != 0 {
+		t.Fatalf("a signal left config check folders %v", left)
+	}
+
+	killed := newUpgradeHost(t, helper)
+	killed.env["ES_UPGRADE_TEST_KILL_AT"] = "config-check-written"
+	if _, stderr, code := killed.run("check", "--payload", killed.payload, "--commit", killed.commit); code == 0 {
+		t.Fatalf("a check killed at config-check-written passed: %s", stderr)
+	}
+	stayed := esConfigCheckFolders(t, killed)
+	if len(stayed) != 2 {
+		t.Fatalf("a killed check left %v, want two folders", stayed)
+	}
+	delete(killed.env, "ES_UPGRADE_TEST_KILL_AT")
+	report, _, code := killed.check()
+	if code != 1 {
+		t.Fatalf("check with a folder left exited %d", code)
+	}
+	for _, folder := range stayed {
+		shown := strings.TrimPrefix(folder, killed.root)
+		want := shown + " was left by a config check of this upgrade and may hold a copy of es.json: remove it with `rm -r " + shown + "`"
+		found := false
+		for _, raw := range report["blockers"].([]any) {
+			blocker := raw.(map[string]any)
+			if blocker["scope"] == "es_config" && blocker["summary"] == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("check did not name the left folder %q: %v", want, report["blockers"])
+		}
+	}
+}
+
+// TestRemoteAlphaUpgradeESSecondConfigCheckRefusesAndRollsBack makes the
+// first check accept the config (with the created Nomad CA file left out) and
+// the second, after /etc/nomad.d/tls is there, refuse the whole config. The
+// rollback stays as it is: the host is put back and the result is
+// rolled_back.
+func TestRemoteAlphaUpgradeESSecondConfigCheckRefusesAndRollsBack(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	script := `#!/bin/sh
+if [ -n "${ES_CONFIG_CHECK_MADE_AT_START:-}" ]; then
+  exit 0
+fi
+echo "the whole config is refused" >&2
+exit 1
+`
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := newUpgradeHost(t, helper)
+	before := h.snapshot()
+	stdout, stderr, code := h.apply()
+	if code != 1 || !strings.Contains(stderr, "result rolled_back") {
+		t.Fatalf("apply exited %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	assertRestored(t, before, h.snapshot())
+	_, summary := readSummary(t, h)
+	if summary["result"] != "rolled_back" || !strings.Contains(fmt.Sprint(summary["failure"]), "the whole config is refused") {
+		t.Fatalf("summary result %v, failure %v", summary["result"], summary["failure"])
+	}
+	if folders := esConfigCheckFolders(t, h); len(folders) != 0 {
+		t.Fatalf("apply left config check folders %v", folders)
+	}
+}
+
+// createESConfigHostPaths puts files and folders under the test host root at
+// every absolute path of the box's es.json, so the real config checker,
+// which runs as a process of its own and reads the host root's paths in test
+// mode, can judge the config apply writes. /etc/nomad.d/tls is left out:
+// apply makes it.
+func createESConfigHostPaths(t *testing.T, h *upgradeHost) {
+	t.Helper()
+	var doc any
+	if err := json.Unmarshal([]byte(mustRead(t, h.path("etc/execution-substrate/es.json"))), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var walk func(prefix string, value any)
+	walk = func(prefix string, value any) {
+		switch value := value.(type) {
+		case map[string]any:
+			for key, child := range value {
+				walk(strings.TrimPrefix(prefix+"."+key, "."), child)
+			}
+		case []any:
+			for i, child := range value {
+				walk(fmt.Sprintf("%s.%d", prefix, i), child)
+			}
+		case string:
+			if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "/etc/nomad.d/tls") {
+				return
+			}
+			path := h.path(strings.TrimPrefix(value, "/"))
+			if _, err := os.Lstat(path); err == nil {
+				return
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(prefix, "_dir") || strings.HasSuffix(prefix, ".dir") {
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	walk("", doc)
+}
+
+// TestRemoteAlphaUpgradeESAppliesFromLockedHTTPWithTheRealConfigCheck runs a
+// full apply from locked-http with the real esconfigcheck built from this
+// tree. The first check leaves out only /etc/nomad.d/tls/ca.pem, which apply
+// creates, and says so in the report; the second judges the whole config
+// once the files are there. Nomad, systemctl, docker and the ACL setup are
+// the tests' stand-ins; openssl and the setup's nomad_tls functions are real.
+func TestRemoteAlphaUpgradeESAppliesFromLockedHTTPWithTheRealConfigCheck(t *testing.T) {
+	helper := buildConfigCheck(t, "esconfigcheck")
+	h := newUpgradeHost(t, helper)
+	createESConfigHostPaths(t, h)
+	report, stderr, code := h.check()
+	if code != 0 || report["shape"] != "locked-http" || report["result"] != "ready" {
+		t.Fatalf("check: exit %d shape %v result %v blockers %v\n%s", code, report["shape"], report["result"], report["blockers"], stderr)
+	}
+	esConfig := report["es_config"].(map[string]any)
+	if esConfig["new_es_accepts_migrated_config"] != true ||
+		!strings.Contains(fmt.Sprint(esConfig["new_es_accepts_migrated_config_left_out"]), "nomad.root_ca_file") ||
+		!strings.Contains(fmt.Sprint(esConfig["new_es_accepts_migrated_config_left_out"]), "/etc/nomad.d/tls/ca.pem") {
+		t.Fatalf("es_config report %v", esConfig)
+	}
+	if folders := esConfigCheckFolders(t, h); len(folders) != 0 {
+		t.Fatalf("check left config check folders %v", folders)
+	}
+	stdout, stderr, code := h.apply()
+	if code != 0 || !strings.Contains(stdout, `"result": "applied"`) {
+		t.Fatalf("apply: exit %d\nstdout %s\nstderr %s", code, stdout, stderr)
+	}
+	_, summary := readSummary(t, h)
+	if summary["result"] != "applied" || summary["shape"] != "locked-http" {
+		t.Fatalf("summary result %v shape %v", summary["result"], summary["shape"])
+	}
+	if folders := esConfigCheckFolders(t, h); len(folders) != 0 {
+		t.Fatalf("apply left config check folders %v", folders)
+	}
+}
+
 func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	cases := []struct {
 		name    string
 		marker  string
@@ -1669,10 +1932,347 @@ func TestRemoteAlphaUpgradeESApplyRollsBackOnFailure(t *testing.T) {
 	}
 }
 
+func TestRemoteAlphaUpgradeESApplyFailureBeforeStopWritesUnchangedSummary(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		patch   string
+		failure string
+	}{
+		{
+			name: "stage_payload refuses a payload changed after the backup",
+			patch: `
+args = sys.argv[2:]
+payload = args[args.index("--payload") + 1]
+real_backup = m.backup_host
+def backup_then_change(backup_dir):
+    real_backup(backup_dir)
+    with open(os.path.join(payload, "es"), "wb") as handle:
+        handle.write(b"changed after the backup")
+m.backup_host = backup_then_change
+`,
+			failure: "the payload file es changed while it was copied",
+		},
+		{
+			name: "reading es.json fails after the backup",
+			patch: `
+real_stage = m.stage_payload
+real_read = m.read_regular_file
+staged = False
+def stage_then_mark(payload_dir, prov, stage_dir):
+    global staged
+    result = real_stage(payload_dir, prov, stage_dir)
+    staged = True
+    return result
+m.stage_payload = stage_then_mark
+def fail_read(path, *args, **kwargs):
+    if staged and os.fsdecode(path) == m.host(m.ES_CONFIG):
+        raise OSError(5, "Input/output error")
+    return real_read(path, *args, **kwargs)
+m.read_regular_file = fail_read
+`,
+			failure: "Input/output error",
+		},
+		{
+			name: "malformed es.json fails after the backup",
+			patch: `
+real_stage = m.stage_payload
+real_read = m.read_regular_file
+staged = False
+def stage_then_mark(payload_dir, prov, stage_dir):
+    global staged
+    result = real_stage(payload_dir, prov, stage_dir)
+    staged = True
+    return result
+m.stage_payload = stage_then_mark
+def bad_read(path, *args, **kwargs):
+    if staged and os.fsdecode(path) == m.host(m.ES_CONFIG):
+        return b"{not json", None
+    return real_read(path, *args, **kwargs)
+m.read_regular_file = bad_read
+`,
+			failure: "JSONDecodeError",
+		},
+	}
+	const prelude = `import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+`
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			before := h.snapshot()
+			driver := prelude + tc.patch + "\nsys.exit(m.main(sys.argv[2:]))\n"
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", driver, repoPath(upgradeESPython),
+				"--host-root", h.root, "apply", "--payload", h.payload, "--commit", h.commit)
+			cmd.Dir = h.state
+			cmd.Env = h.environ()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("apply driver: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			if exitErr.ExitCode() != 1 {
+				t.Fatalf("apply exited %d\nstdout %s\nstderr %s", exitErr.ExitCode(), stdout.String(), stderr.String())
+			}
+			t.Logf("refusal: %s", strings.TrimSpace(stderr.String()))
+			dirs := backupDirs(t, h)
+			if len(dirs) != 1 {
+				t.Fatalf("want one backup directory, found %v", dirs)
+			}
+			wantPrefix := "remote alpha ES upgrade refused: apply failed: "
+			wantSuffix := "; result unchanged; summary " + filepath.Join(dirs[0], "summary.json") + "\n"
+			if !strings.HasPrefix(stderr.String(), wantPrefix) || !strings.HasSuffix(stderr.String(), wantSuffix) ||
+				!strings.Contains(stderr.String(), tc.failure) || strings.Count(stderr.String(), "\n") != 1 {
+				t.Fatalf("stderr %q, want one line between %q and %q naming %q", stderr.String(), wantPrefix, wantSuffix, tc.failure)
+			}
+			_, summary := readSummary(t, h)
+			if summary["result"] != "unchanged" || !strings.Contains(fmt.Sprint(summary["failure"]), tc.failure) {
+				t.Fatalf("summary result %v, failure %v", summary["result"], summary["failure"])
+			}
+			assertRestored(t, before, h.snapshot())
+			if calls := h.calls("systemctl st"); len(calls) != 0 {
+				t.Fatalf("apply started or stopped a service before it failed: %v", calls)
+			}
+		})
+	}
+}
+
+const upgradeEarlyDriverPrelude = `import importlib.util, json, os, signal, sys, time
+spec = importlib.util.spec_from_file_location("upgrade", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+`
+
+// A backup that fails while it copies a file, or a signal that arrives while
+// it is made, leaves the host unchanged: one refusal line names the reason and
+// the partial backup folder, and summary.json records the result "unchanged".
+// When the summary cannot be written either, the line says that nothing on the
+// host was changed.
+func TestRemoteAlphaUpgradeESBackupFailureWritesUnchangedSummary(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{
+		"/etc/execution-substrate/es.json",
+		"/usr/local/lib/execution-substrate/bin/es",
+		"/usr/local/bin/es-runtime-support",
+		"/etc/nomad.d/nomad.hcl",
+	}
+	largest := 0
+	largestBytes := int64(0)
+	probe := newUpgradeHost(t, helper)
+	for index, rel := range paths {
+		st, err := os.Stat(probe.path(strings.TrimPrefix(rel, "/")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 || st.Size() > largestBytes {
+			largest = index
+			largestBytes = st.Size()
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		index        int
+		summaryFails bool
+		wantSummary  bool
+	}{
+		{"the first file", 0, false, true},
+		{"the largest file", largest, false, true},
+		{"the summary cannot be written", 0, true, false},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			before := h.snapshot()
+			copyName := fmt.Sprintf("%02d-%s", tc.index, filepath.Base(paths[tc.index]))
+			target := "/files/" + copyName
+			patch := fmt.Sprintf(`
+real_open = m.os.open
+in_backup = [False]
+real_backup = m.backup_host
+def mark_backup(backup_dir):
+    in_backup[0] = True
+    try:
+        return real_backup(backup_dir)
+    finally:
+        in_backup[0] = False
+m.backup_host = mark_backup
+def fail_open(path, *args, **kwargs):
+    if in_backup[0] and os.fsdecode(path).endswith(%q):
+        raise OSError(28, "No space left on device")
+    return real_open(path, *args, **kwargs)
+m.os.open = fail_open
+`, target)
+			if tc.summaryFails {
+				patch += `
+def fail_summary(path, report):
+    raise OSError(28, "No space left on device")
+m.write_summary = fail_summary
+`
+			}
+			driver := upgradeEarlyDriverPrelude + patch + "\nsys.exit(m.main(sys.argv[2:]))\n"
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", driver, repoPath(upgradeESPython),
+				"--host-root", h.root, "apply", "--payload", h.payload, "--commit", h.commit)
+			cmd.Dir = h.state
+			cmd.Env = h.environ()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("apply driver: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			dirs := backupDirs(t, h)
+			if len(dirs) != 1 {
+				t.Fatalf("want one backup directory, found %v", dirs)
+			}
+			partial := dirs[0]
+			line := stderr.String()
+			wantPrefix := "remote alpha ES upgrade refused: apply failed: "
+			wantMiddle := "; result unchanged; the backup folder " + partial + " is partial; "
+			if !strings.HasPrefix(line, wantPrefix) || !strings.Contains(line, "No space left on device") ||
+				!strings.Contains(line, wantMiddle) || strings.Count(line, "\n") != 1 {
+				t.Fatalf("stderr %q, want one line naming the reason and partial folder %s", line, partial)
+			}
+			if _, err := os.Stat(filepath.Join(partial, "files")); err != nil {
+				t.Fatalf("the partial backup folder holds no files folder: %v", err)
+			}
+			report := printedReport(t, "apply output", stdout.String())
+			if report["result"] != "unchanged" || report["backup_partial"] != true ||
+				!strings.Contains(fmt.Sprint(report["failure"]), "No space left on device") {
+				t.Fatalf("printed report %v", report)
+			}
+			if tc.wantSummary {
+				wantSuffix := "; summary " + filepath.Join(partial, "summary.json") + "\n"
+				if !strings.HasSuffix(line, wantSuffix) {
+					t.Fatalf("stderr %q, want suffix %q", line, wantSuffix)
+				}
+				_, summary := readSummary(t, h)
+				if summary["result"] != "unchanged" || summary["backup_partial"] != true ||
+					!strings.Contains(fmt.Sprint(summary["failure"]), "No space left on device") {
+					t.Fatalf("summary %v", summary)
+				}
+			} else {
+				if !strings.Contains(line, "summary.json could not be written") ||
+					!strings.HasSuffix(line, "; nothing on the host was changed\n") {
+					t.Fatalf("stderr %q, want the summary failure and that nothing was changed", line)
+				}
+				if _, err := os.Stat(filepath.Join(partial, "summary.json")); !os.IsNotExist(err) {
+					t.Fatalf("summary.json exists (%v), want none", err)
+				}
+			}
+			assertRestored(t, before, h.snapshot())
+			if calls := h.calls("systemctl st"); len(calls) != 0 {
+				t.Fatalf("apply started or stopped a service before it failed: %v", calls)
+			}
+		})
+	}
+}
+
+func TestRemoteAlphaUpgradeESSignalDuringBackupWritesUnchangedSummary(t *testing.T) {
+	helper := filepath.Join(t.TempDir(), "esconfigcheck")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+	}{
+		{"SIGTERM", syscall.SIGTERM},
+		{"SIGHUP", syscall.SIGHUP},
+		{"SIGINT", syscall.SIGINT},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			h := newUpgradeHost(t, helper)
+			before := h.snapshot()
+			marker := filepath.Join(h.state, "backup-started")
+			driver := upgradeEarlyDriverPrelude + fmt.Sprintf(`
+marker = %q
+real_open = m.os.open
+in_backup = [False]
+real_backup = m.backup_host
+def mark_backup(backup_dir):
+    in_backup[0] = True
+    try:
+        return real_backup(backup_dir)
+    finally:
+        in_backup[0] = False
+m.backup_host = mark_backup
+def wait_open(path, *args, **kwargs):
+    if in_backup[0] and os.fsdecode(path).endswith("/files/00-es.json"):
+        fd = real_open(path, *args, **kwargs)
+        with open(marker, "w") as handle:
+            handle.write("ready\n")
+        while True:
+            time.sleep(1)
+        return fd
+    return real_open(path, *args, **kwargs)
+m.os.open = wait_open
+`, marker) + "\nsys.exit(m.main(sys.argv[2:]))\n"
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-c", driver, repoPath(upgradeESPython),
+				"--host-root", h.root, "apply", "--payload", h.payload, "--commit", h.commit)
+			cmd.Dir = h.state
+			cmd.Env = h.environ()
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			esRulesWaitForFile(t, cmd, marker, &stdout, &stderr)
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			err := cmd.Wait()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("apply driver: %v\nstdout %s\nstderr %s", err, stdout.String(), stderr.String())
+			}
+			dirs := backupDirs(t, h)
+			if len(dirs) != 1 {
+				t.Fatalf("want one backup directory, found %v", dirs)
+			}
+			partial := dirs[0]
+			line := stderr.String()
+			reason := fmt.Sprintf("Interrupted('signal %d')", int(tc.sig))
+			wantPrefix := "remote alpha ES upgrade refused: apply failed: " + reason +
+				"; result unchanged; the backup folder " + partial + " is partial; summary " +
+				filepath.Join(partial, "summary.json") + "\n"
+			if line != wantPrefix {
+				t.Fatalf("stderr %q, want %q", line, wantPrefix)
+			}
+			_, summary := readSummary(t, h)
+			if summary["result"] != "unchanged" || summary["backup_partial"] != true ||
+				!strings.Contains(fmt.Sprint(summary["failure"]), reason) {
+				t.Fatalf("summary %v", summary)
+			}
+			assertRestored(t, before, h.snapshot())
+			if calls := h.calls("systemctl st"); len(calls) != 0 {
+				t.Fatalf("apply started or stopped a service before it failed: %v", calls)
+			}
+		})
+	}
+}
+
 // An interruption while a command runs ends that command's whole process
 // group, grandchildren included, before the rollback starts.
 func TestRemoteAlphaUpgradeESApplyRollsBackWhenInterrupted(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	cases := []struct {
 		name, slow, reached string
 	}{
@@ -1729,7 +2329,7 @@ func TestRemoteAlphaUpgradeESApplyRollsBackWhenInterrupted(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESRollbackFailuresAreReported(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 
 	t.Run("nothing is restored under an ES that will not stop", func(t *testing.T) {
 		h := newUpgradeHost(t, helper)
@@ -1913,7 +2513,7 @@ func TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("curl lookup failed: %v", err)
 	}
-	h := newUpgradeHost(t, buildESConfigCheck(t))
+	h := newUpgradeHost(t, buildConfigCheckBeforePathRule(t, "esconfigcheck"))
 	ports := freeLoopbackPorts(t, 3)
 	port := strconv.Itoa(ports[0])
 	plainAddr, httpsAddr := "http://127.0.0.1:"+port, "https://127.0.0.1:"+port
@@ -2420,7 +3020,7 @@ print(json.dumps({"reached": reached, "exit": os.waitstatus_to_exitcode(status)}
 `
 
 func TestRemoteAlphaUpgradeESApplySurvivesALostSession(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	driver := filepath.Join(t.TempDir(), "session.py")
 	if err := os.WriteFile(driver, []byte(ptyDriver), 0o644); err != nil {
 		t.Fatal(err)
@@ -2531,7 +3131,7 @@ with open(out, "w") as handle:
 `
 
 func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
-	helper := buildESConfigCheck(t)
+	helper := buildConfigCheckBeforePathRule(t, "esconfigcheck")
 	userCA, _, userCAPEM := userIdentityTestCA(t, "Execution Substrate Remote Alpha User CA")
 	runtimeCA, _, runtimeCAPEM := userIdentityTestCA(t, "Remote Alpha Runtime CA")
 	userSHA, runtimeSHA := sha256Hex(userCA.Raw), sha256Hex(runtimeCA.Raw)

@@ -530,7 +530,7 @@ func dependentReady(t *testing.T, seen any, name string) bool {
 
 func TestARSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	before := h.tree()
 	report := h.requireCheck("ready")
 	requireSameTree(t, "check", before, h.tree())
@@ -562,7 +562,7 @@ func TestARSUpgradeCheckReportsEveryChangeAndChangesNothing(t *testing.T) {
 
 func TestARSUpgradeApplyAndRollback(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	h := newARSHost(t, checker)
 	oldConfig := h.read(h.config())
 	report := h.upgrade()
@@ -660,7 +660,7 @@ func TestARSUpgradeApplyAndRollback(t *testing.T) {
 // nothing again. Its rollback puts the drop-in's own copy back.
 func TestARSUpgradeOfALaterBuildChangesOnlyTheBinary(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	later := stampedBinary("ars", "go1.26.12", arsLaterCommit, "false")
 	h.write(h.binary(), later, 0o755)
@@ -686,7 +686,7 @@ func TestARSUpgradeOfALaterBuildChangesOnlyTheBinary(t *testing.T) {
 
 func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	failAt := func(point string) func(h *agsHost) {
 		return func(h *agsHost) { h.env = append(h.env, "SERVICE_UPGRADE_TEST_FAIL_AT="+point) }
 	}
@@ -765,7 +765,7 @@ func TestARSUpgradeApplyRollsBackOnFailure(t *testing.T) {
 // refuse: apply could leave it down and not say so.
 func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	const (
 		agsJSON   = "/etc/execution-substrate/ags.json"
 		esJSON    = "/etc/execution-substrate/es.json"
@@ -838,11 +838,13 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 			}
 			before := h.tree()
 			want := label + " runs, but whether it is ready cannot be read (" + tc.url + ": " + strings.TrimPrefix(tc.health, "error: ")
+			advice := "), so this upgrade could leave it down without saying so: mend that, or, if it has only just started, "
+			advice += "run this again in a minute, or stop it first with `systemctl stop " + tc.service + "`"
 			for _, run := range []func() (map[string]any, string, int){func() (map[string]any, string, int) { return h.check() }, h.apply} {
-				report, _, code := run()
+				report, stderr, code := run()
 				if problems := problemsOf(report); code != 1 || len(problems) != 1 || !strings.HasPrefix(problems[0], want) ||
-					!strings.HasSuffix(problems[0], "or stop it first with `systemctl stop "+tc.service+"`") {
-					t.Fatalf("exit %d problems %q, want one with %q", code, problems, want)
+					!strings.HasSuffix(problems[0], advice) {
+					t.Fatalf("exit %d problems %q stderr %q, want one with %q and %q", code, problems, stderr, want, advice)
 				}
 			}
 			requireSameTree(t, "a refused upgrade", before, h.tree())
@@ -864,12 +866,87 @@ func TestARSUpgradeRequiresOnlyTheDependentsThatWereReady(t *testing.T) {
 	})
 }
 
+// An ES that was not ready before and still is not is named after a run that
+// succeeded. When its unit ran before the run and does not run now, the line
+// says so; in the other three combinations of the unit state before and after
+// it says it was not ready before either.
+func TestARSUpgradeSaysWhenADependentThatRanBeforeDoesNotRunNow(t *testing.T) {
+	t.Parallel()
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
+	const (
+		notReady = "ES is not ready. It was not ready before either, so this run did not wait for it\n"
+		wasDown  = "ES ran before and does not run now (failed)\n"
+	)
+	for _, tc := range []struct {
+		name    string
+		prepare func(h *agsHost)
+		change  func(h *agsHost)
+		before  bool // whether ES runs before apply
+		after   bool // whether ES runs after apply
+		want    string
+	}{
+		{"ran before and runs now, not ready",
+			func(h *agsHost) { h.mark("unhealthy-es", "") }, nil, true, true, notReady},
+		{"ran before and does not run now",
+			func(h *agsHost) {
+				h.mark("unhealthy-es", "")
+				h.mark("down-es-at-restart-1", "failed")
+			}, nil, true, false, wasDown},
+		{"ran before and is still activating",
+			func(h *agsHost) {
+				h.mark("unhealthy-es", "")
+				h.mark("down-es-at-restart-1", "activating")
+			}, nil, true, false, "ES ran before and does not run now (activating)\n"},
+		{"did not run before and runs now, not ready",
+			func(h *agsHost) { h.mark("inactive-es", "") },
+			func(h *agsHost) {
+				if err := os.Remove(filepath.Join(h.state, "inactive-es")); err != nil {
+					h.t.Fatal(err)
+				}
+				h.mark("unhealthy-es", "")
+			}, false, true, notReady},
+		{"did not run before and does not run now",
+			func(h *agsHost) { h.mark("inactive-es", "") }, nil, false, false, notReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newARSHost(t, checker)
+			tc.prepare(h)
+			if h.runs("es") != tc.before {
+				t.Fatalf("ES runs before apply: %v, want %v", h.runs("es"), tc.before)
+			}
+			var out string
+			var report map[string]any
+			var code int
+			if tc.change == nil {
+				report, out, code = h.apply()
+			} else {
+				resume := h.pausedRun("inspected", "apply", "--payload", h.payload, "--commit", agsUpgradeCommit)
+				tc.change(h)
+				out, code = resume()
+			}
+			if code != 0 {
+				t.Fatalf("apply: exit %d\n%s", code, out)
+			}
+			if h.runs("es") != tc.after {
+				t.Fatalf("ES runs after apply: %v, want %v", h.runs("es"), tc.after)
+			}
+			if !strings.HasSuffix(out, tc.want) {
+				t.Fatalf("apply did not end with %q:\n%s", tc.want, out)
+			}
+			if report != nil && report["result"] != "upgraded" {
+				t.Fatalf("apply result %v", report["result"])
+			}
+		})
+	}
+}
+
 // A service that was ready and that systemd left down, as it leaves an ES that
 // ended too often while ARS was away, is started once when ARS is ready; one
 // that was not ready is left as it is.
 func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	started := func(seen any) []string { return stringsOf(seen.(map[string]any)["started"]) }
 	for _, state := range []string{"failed", "inactive"} {
 		t.Run("apply and rollback, "+state, func(t *testing.T) {
@@ -959,7 +1036,7 @@ func TestARSUpgradeStartsADependentThatSystemdLeftDown(t *testing.T) {
 // rolled_back_unhealthy, whether apply made it or the operator.
 func TestARSUpgradeRollbackNamesADependentThatIsNotReadyAgain(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	const want = "ES was ready before and is not now"
 	const arsStartAdvice = "run `systemctl reset-failed ars ags es`, then `systemctl restart ars`, then `systemctl start ags es`; " +
 		"if one stays down, `journalctl -u <its name>` says why"
@@ -1083,7 +1160,7 @@ func TestARSUpgradeRollbackNamesADependentThatIsNotReadyAgain(t *testing.T) {
 
 func TestARSUpgradeAfterAKill(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	killed := func(t *testing.T, h *agsHost, point string, args ...string) {
 		t.Helper()
 		h.env = append(h.env, "SERVICE_UPGRADE_TEST_KILL_AT="+point)
@@ -1167,7 +1244,7 @@ func TestARSUpgradeAfterAKill(t *testing.T) {
 
 func TestARSUpgradeCheckRefuses(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	editConfig := func(h *agsHost, change func(doc map[string]any)) {
 		doc := agsConfigDoc(t, h.read(h.config()))
 		change(doc)
@@ -1340,7 +1417,7 @@ func TestARSUpgradeCheckRefuses(t *testing.T) {
 // root, so another ID given to ARS makes what this user made another's.
 func TestARSUpgradeCheckRefusesAnotherOwner(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	newHost := func(t *testing.T) (*agsHost, *syscall.Stat_t) {
 		h := newARSHost(t, checker)
 		h.dropIn("20-runtime-directory.conf", arsDropInData)
@@ -1381,7 +1458,7 @@ func TestARSUpgradeCheckRefusesAnotherOwner(t *testing.T) {
 // rollback puts the files back and leaves ARS stopped until then.
 func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	failed := `{"boot_id":"x"}` + strings.Repeat(" ", 4081)
 	const refusal = "ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots: reboot the host first"
 	t.Run("rollback", func(t *testing.T) {
@@ -1528,7 +1605,7 @@ func TestARSUpgradeRollbackAfterAFailedSync(t *testing.T) {
 // changed.
 func TestARSUpgradeLooksAgainAtTheDropIn(t *testing.T) {
 	t.Parallel()
-	checker := buildConfigCheck(t, "arsconfigcheck")
+	checker := buildConfigCheckBeforePathRule(t, "arsconfigcheck")
 	byHand := []byte("[Service]\nRuntimeDirectory=by-hand\n")
 	for point, want := range map[string]string{
 		"backup-copied":  "/" + arsUpgradeDropIn + " changed while apply ran; nothing was changed",
@@ -1620,7 +1697,7 @@ func TestARSUpgradeLooksAgainAtTheDropIn(t *testing.T) {
 // without a copy, a SHA-256 and a size.
 func TestARSUpgradeRollbackRefusesABrokenManifest(t *testing.T) {
 	t.Parallel()
-	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	h := newARSHost(t, buildConfigCheckBeforePathRule(t, "arsconfigcheck"))
 	h.upgrade()
 	dir := h.onlyBackup()
 	path := filepath.Join(dir, "manifest.json")
@@ -1701,4 +1778,44 @@ func TestARSUpgradeWritesTheDropInTheContractShows(t *testing.T) {
 			t.Fatalf("remote_supported_host_alpha.md, section \"Remote Service Upgrade\", must show this drop-in once, as the upgrade writes it:\n%s", shown)
 		}
 	}
+}
+
+// TestServiceUpgradeConfigCheckReportForALiveARSConfigMissingItsRuntimeFolder
+// edits the box's ars.json to name /run/ars as its runtime folder without
+// making the folder, and runs check with the real checker. The candidate
+// check accepts the folder apply's drop-in makes; the live verdict refuses
+// the missing folder, as ARS itself would.
+func TestServiceUpgradeConfigCheckReportForALiveARSConfigMissingItsRuntimeFolder(t *testing.T) {
+	t.Parallel()
+	h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+	doc := agsConfigDoc(t, h.read(h.config()))
+	doc["authorization"] = map[string]any{
+		"allowed_spiffe_path_prefixes": []any{"service/execution", "service/artifact-governance", "operator/local"},
+	}
+	storage := doc["storage"].(map[string]any)
+	storage["runtime_dir"] = "/run/ars"
+	doc = localPathsIn(t, doc, h.root)
+	storage = doc["storage"].(map[string]any)
+	storage["runtime_dir"] = "/run/ars"
+	if err := os.RemoveAll(filepath.Join(h.root, "storage.runtime_dir")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(h.config(), append(data, '\n'), 0o640)
+	report := h.requireCheck("ready")
+	verdicts := report["arsconfigcheck"].(map[string]any)
+	candidate := verdicts["candidate"].(map[string]any)
+	if candidate["accepted"] != true || candidate["output"] != "ars config accepted" {
+		t.Fatalf("candidate config check verdict %v, want accepted", candidate)
+	}
+	live := verdicts["live"].(map[string]any)
+	output := fmt.Sprint(live["output"])
+	if live["accepted"] != false || !strings.Contains(output, "storage.runtime_dir") ||
+		!strings.Contains(output, "no such file or directory") {
+		t.Fatalf("live config check verdict %v, want refusal naming the missing storage.runtime_dir", live)
+	}
+	t.Logf("live verdict: %s", output)
 }
