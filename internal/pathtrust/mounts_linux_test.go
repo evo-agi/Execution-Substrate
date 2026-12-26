@@ -1148,6 +1148,13 @@ func TestCheckNeedsTheKernelToNameTheMounts(t *testing.T) {
 	if got, want := verdict(Service("ARS").Check(folder(state))), "check storage.root_dir: this kernel does not say which mount holds /: Linux 5.8 or later does"; got != want {
 		t.Errorf("no mount ID: got %s, want %s", got, want)
 	}
+	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
+		defer unix.Close(at)
+		return unix.Statx(at, path, flags, mask, stat)
+	}
+	if got, want := verdict(Service("ARS").Check(folder(state))), "check storage.root_dir: look at /: stat /: bad file descriptor"; got != want {
+		t.Errorf("no owner and mode: got %s, want %s", got, want)
+	}
 	// A file system's server may answer what it likes, so only the kernel is
 	// asked.
 	statx = func(at int, path string, flags int, mask int, stat *unix.Statx_t) error {
