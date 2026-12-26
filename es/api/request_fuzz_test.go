@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -132,7 +133,7 @@ func requestFuzzSeeds() []requestFuzzSeed {
 	validBody := []byte(`{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:` +
 		strings.Repeat("a", 64) + `","derivation_spec_digest":"sha256:` + strings.Repeat("b", 64) +
 		`","output_id":"runtime","argv":["/bin/true"],"env":{"K":"V"},"mounts":[{"source":{"artifact_digest":"sha256:` +
-		strings.Repeat("c", 64) + `"},"target_path":"/execution/mounts/data","read_only":true}],"annotations":{"a":"b"}},"mode":"async","timeout_seconds":30}`)
+		strings.Repeat("c", 64) + `"},"target_path":"/execution/mounts/data","read_only":true}],"annotations":{"a":"b"}},"mode":"async","timeout_seconds":30,"resources":{"cpu":100,"memory_mb":128}}`)
 	emptyContainers := []byte(`{"schema_version":"v1","invocation":{"schema_version":"v1","argv":[],"env":{},"mounts":[],"annotations":{}}}`)
 	longBody := append([]byte(`{"schema_version":"v1","invocation":{"schema_version":"v1"},`),
 		bytes.Repeat([]byte{' '}, int(admission.MaxRunRequestBytes))...)
@@ -155,6 +156,26 @@ func requestFuzzSeeds() []requestFuzzSeed {
 		{body: []byte(` {"schema_version":"v1","invocation":{"schema_version":"v1"}} `), path: "/other/run/status"},
 		{body: []byte(`{"schema_version":"v1","invocation":{"schema_version":"v1","annotations":{}}}`), path: "/v1/executions/run-1/status/credentials"},
 	}
+}
+
+// requestFuzzWithoutEmptyContainers makes two decoded requests comparable by
+// their values. Their JSON can't be compared: a writer that loses a field
+// loses it on both sides. An empty list or map becomes a missing one, because
+// the writer leaves both out.
+func requestFuzzWithoutEmptyContainers(request admission.PrepareRequest) admission.PrepareRequest {
+	if len(request.Invocation.Argv) == 0 {
+		request.Invocation.Argv = nil
+	}
+	if len(request.Invocation.Env) == 0 {
+		request.Invocation.Env = nil
+	}
+	if len(request.Invocation.Mounts) == 0 {
+		request.Invocation.Mounts = nil
+	}
+	if len(request.Invocation.Annotations) == 0 {
+		request.Invocation.Annotations = nil
+	}
+	return request
 }
 
 // FuzzExecutionRequestReader checks the execution request body reader and the
@@ -272,17 +293,10 @@ func FuzzExecutionRequestReader(f *testing.F) {
 				t.Fatalf("written body %q for accepted body %q answered %d %q with %d prepare calls",
 					encoded, body, baseRecorder.Code, baseRecorder.Body.String(), prepareCalls)
 			}
-			firstJSON, err := json.Marshal(firstRequest)
-			if err != nil {
-				t.Fatalf("accepted request %q could not be compared as JSON: %v", body, err)
-			}
-			secondJSON, err := json.Marshal(captured)
-			if err != nil {
-				t.Fatalf("second request of accepted body %q could not be compared as JSON: %v", body, err)
-			}
-			if !bytes.Equal(firstJSON, secondJSON) {
-				t.Fatalf("written body %q for accepted body %q decoded to %q, want the first request %q",
-					encoded, body, secondJSON, firstJSON)
+			first, second := requestFuzzWithoutEmptyContainers(firstRequest), requestFuzzWithoutEmptyContainers(captured)
+			if !reflect.DeepEqual(second, first) {
+				t.Fatalf("written body %q for accepted body %q decoded to %+v, want the first request %+v",
+					encoded, body, second, first)
 			}
 			expectRefusedBody(requestFuzzUnknownBody(encoded))
 			if nested, ok := requestFuzzNestedUnknownBody(encoded); ok {
