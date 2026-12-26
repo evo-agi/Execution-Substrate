@@ -645,13 +645,13 @@ check_nomad_ready_once() {
   return "${status}"
 }
 
-# wait_for_nomad_leader <seconds> [curl option...]: wait until Nomad names a
-# leader, asking with the given curl options.
+# wait_for_nomad_leader [seconds [curl option...]]: wait until Nomad names a
+# leader, 30 seconds when nothing is said, asking with the given curl options.
 wait_for_nomad_leader() {
-  local timeout_seconds=$1
+  local timeout_seconds=${1:-30}
   local deadline=$((SECONDS + timeout_seconds))
   local leader=""
-  shift
+  (($# == 0)) || shift
 
   while ((SECONDS < deadline)); do
     if leader="$(nomad_curl "$@" --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
