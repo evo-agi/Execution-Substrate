@@ -94,6 +94,53 @@ check["open"] = said
 	}
 }
 
+// The same without a real automount, and so without root: to go into a folder
+// leads to another one, which its group can write.
+func TestCheckJudgesTheFolderThatItWentInto(t *testing.T) {
+	l := newLayout(t)
+	inside := l.folder + "/inside"
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chmod(t, inside, 0o775)
+	real := openFile
+	defer func() { openFile = real }()
+	for _, test := range []struct{ name, auto, want, host string }{
+		{"above the path", l.folder,
+			", above storage.root_dir, has mode 0775: its group and others must not write it",
+			", above storage.root_dir {path} on this host, has mode 0775: remove its group and other write permission, or move storage.root_dir"},
+		{"the path itself", l.state,
+			" has mode 0775: remove its group and other write permission (chmod go-w)",
+			" on this host has mode 0775: remove its group and other write permission (chmod go-w)"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			called := test.auto
+			if called == l.state {
+				called = "storage.root_dir " + called
+			}
+			openFile = func(name string, flags int) (*os.File, error) {
+				if name == test.auto && flags&unix.O_DIRECTORY != 0 {
+					name = inside
+				}
+				return real(name, flags)
+			}
+			if got, want := verdict(Service("ARS").Check(folder(l.state))), called+test.want; got != want {
+				t.Errorf("the service: got  %s\nwant %s", got, want)
+			}
+			setup := fmt.Sprintf(`
+import os
+auto, inside, real = %q, %q, os.open
+def go_in(name, flags, *given, **named):
+    return real(inside if name == auto and flags & os.O_DIRECTORY else name, flags, *given, **named)
+os.open = go_in
+`, test.auto, inside)
+			if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), called+strings.ReplaceAll(test.host, "{path}", l.state); got != want {
+				t.Errorf("the host check: got  %s\nwant %s", got, want)
+			}
+		})
+	}
+}
+
 // A mount that comes after the look at its mount point shows a root folder
 // there that the check has not seen. Here that folder breaks the rule.
 func TestCheckRefusesAMountThatComesDuringTheCheck(t *testing.T) {
@@ -156,6 +203,19 @@ os.open = come
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// The same without a real mount, and so without root: the table has the mount
+// on the folder above the one where the check first saw it.
+func TestCheckNeedsToSeeAMountWhereItBegins(t *testing.T) {
+	l := newLayout(t)
+	setup := withSaidMounts(t, saidMount{holds: l.state, point: l.folder, facts: "ext4 disk rw"})
+	if got, want := verdict(Service("ARS").Check(folder(l.state))), l.folder+", on the way to storage.root_dir, was mounted during the check: start ARS again"; got != want {
+		t.Errorf("the service: got  %s\nwant %s", got, want)
+	}
+	if got, want := hostVerdict(t, setup, l.state, os.Geteuid()), l.folder+", on the way to storage.root_dir "+l.state+" on this host, was mounted during the check: start the service again"; got != want {
+		t.Errorf("the host check: got  %s\nwant %s", got, want)
 	}
 }
 

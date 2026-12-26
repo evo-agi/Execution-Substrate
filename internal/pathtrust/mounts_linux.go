@@ -21,8 +21,7 @@ import (
 // name, its source, are held to the rule as well: whoever can write one of
 // them can put something else there for the next mount to take. And a FUSE
 // file system shows the owners and modes that the user who runs it chooses,
-// so that user must be root or the service's user. That goes for a FUSE file
-// system that hides a source too.
+// so that user must be root or the service's user.
 //
 // The table of mounts does not always show the source: a container sees the
 // folders bound into it and not the host's. The launchers' check looks at
@@ -65,10 +64,8 @@ func (s Service) checkMounts(name, called, path string, seen []sight, followed m
 			}
 			continue
 		}
-		for _, place := range missing {
-			if err := s.checkHidden(name, place, table); err != nil {
-				return err
-			}
+		if len(missing) > 0 {
+			return s.checkHidden(name, missing[0], table)
 		}
 	}
 	return nil
@@ -89,48 +86,33 @@ func (s Service) checkSource(name, source string, shown fs.FileInfo, followed ma
 	return s.checkAbove(name, called, source, seen, followed)
 }
 
-// checkHidden accepts the source of a mount that is not where the table has it
-// when another mount hides it there. It goes from the root folder down to the
-// source. As long as the mounts that lead there hold what it finds, each
-// folder must follow the rule: below one that does not, a missing source
-// proves nothing. The first thing that another mount holds hides the rest.
+// checkHidden refuses the source of a mount that is not where the table has it.
+// When another mount hides it there, the next mount from that name takes what
+// the name then leads to. Nothing in the table says what that will be: it
+// depends on every mount on that way, on those that are made again before it,
+// and on who has put something there.
 func (s Service) checkHidden(name string, source place, table []mountinfo.Record) error {
 	called := source.path + ", which " + name + " is mounted from"
-	var above sight
 	for _, step := range wayTo(source.path) {
-		info, id, err := look(step)
+		_, holds, err := look(step)
 		if notThere(err) {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		at := sight{step, info, id}
-		if above.info != nil {
-			if err := checkPoint(name, called, above, at); err != nil {
-				return err
-			}
-		}
-		above = at
 		shows, err := source.mountOf(step, table)
 		if err != nil {
 			return err
 		}
-		holds, among := []mountinfo.Record{shows}, table
-		if id != shows.ID {
-			if holds, among, err = recordsOf([]uint64{id}, source.path); err != nil {
-				return err
-			}
+		if holds == shows.ID {
+			continue
 		}
-		if err := s.checkMount(name, called, holds[0], among); err != nil || id != shows.ID {
-			return err
+		by := withID(table, holds)
+		if by < 0 || !isAt(table[by].MountPoint, step) {
+			return noRecord(source.path)
 		}
-		if step == source.path {
-			break
-		}
-		if err := s.checkFolder(name, called, step, info); err != nil {
-			return err
-		}
+		return refuse("%s, is hidden by the mount on %s: unmount that one, or bind the source under its own name", called, table[by].MountPoint)
 	}
 	return refuse("%s, is not there, and no other mount hides it: start %s again when nobody moves it", called, s)
 }
@@ -144,7 +126,7 @@ func (s Service) checkMount(name, called string, mount mountinfo.Record, table [
 		return err
 	}
 	for range table {
-		on := slices.IndexFunc(table, func(other mountinfo.Record) bool { return other.ID == mount.ParentID })
+		on := withID(table, mount.ParentID)
 		switch {
 		case on < 0 && mount.MountPoint != "/": // what holds the root folder can be out of sight
 			return noRecord(mount.MountPoint)
@@ -205,6 +187,11 @@ func recordsOf(ids []uint64, path string) (mounts, table []mountinfo.Record, err
 		}
 	}
 	return nil, nil, noRecord(path)
+}
+
+// withID is the index of the mount id in table, or -1.
+func withID(table []mountinfo.Record, id uint64) int {
+	return slices.IndexFunc(table, func(record mountinfo.Record) bool { return record.ID == id })
 }
 
 // isAt says that path is folder or lies below it.
@@ -317,7 +304,7 @@ func (p place) mountOf(step string, table []mountinfo.Record) (mountinfo.Record,
 		if isAt(mount.MountPoint, step) {
 			return mount, nil
 		}
-		parent := slices.IndexFunc(table, func(other mountinfo.Record) bool { return other.ID == mount.ParentID })
+		parent := withID(table, mount.ParentID)
 		if parent < 0 {
 			break
 		}

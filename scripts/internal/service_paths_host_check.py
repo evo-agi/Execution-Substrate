@@ -29,10 +29,10 @@ the operator, who starts that container and so controls it anyway. ES does
 not judge the owner of a file there, so this check is the one that does.
 
 On Linux a bind mount is followed to its source, whose folders are held to
-the same rule, and a FUSE file system on the way, or one that hides such a
-source, must be run by root or the service's user. A mount on the way must
-also be sure to stay where it is (internal/pathtrust, mounts_linux.go). The
-container does not see the host's mounts, so this check is the one that does.
+the same rule and which no other mount may hide. A FUSE file system there
+must be run by root or the service's user, and a mount there must be sure to
+stay where it is (internal/pathtrust, mounts_linux.go). The container does
+not see the host's mounts, so this check is the one that does.
 It learns the owner, mode and mount of a file or folder in one look, and goes
 from the root folder down.
 
@@ -257,11 +257,15 @@ def check_above(path: TrustedPath, called: str, value: str, seen: list[Sight], f
     """Hold the folders above value to the rule, and the mounts on the way to it.
 
     value is the path itself or the source of a mount on the way to it, called
-    is what a refusal calls it, and seen is what look_along found.
+    is what a refusal calls it, and seen is what look_along found, without
+    value when nothing stands there.
     """
-    for folder, at in reversed(list(zip(seen, seen[1:]))):
+    for index, folder in reversed(list(enumerate(seen))):
+        if folder.place == value:
+            continue
         check_folder(path, called, folder.place, folder.info)
-        check_point(path, called, folder, at)
+        for at in seen[index + 1:index + 2]:
+            check_point(path, called, folder, at)
     if sys.platform == "linux":
         check_mounts(path, called, value, seen, followed)
 
@@ -446,7 +450,8 @@ def check_mounts(path: TrustedPath, called: str, value: str, seen: list[Sight], 
         if source:
             check_source(path, f"{source}, {mounted_from}", source, shown, followed)
             continue
-        for place, shown_by in missing:
+        if missing:
+            place, shown_by = missing[0]
             check_hidden(path, f"{place}, {mounted_from}", place, shown_by, table)
 
 
@@ -466,30 +471,25 @@ def check_source(path: TrustedPath, called: str, source: str, shown: os.stat_res
 
 
 def check_hidden(path: TrustedPath, called: str, source: str, shown_by: Mount, table: list[Mount]) -> None:
-    """Accept the source of a mount that is not where the table has it when another mount hides it there.
+    """Refuse the source of a mount that is not where the table has it.
 
-    The check goes from the root folder down to source. As long as the mounts
-    that lead there hold what it finds, each folder must follow the rule:
-    below one that does not, a missing source proves nothing. The first thing
-    that another mount holds hides the rest.
+    When another mount hides it there, the next mount from that name takes
+    what the name then leads to. Nothing in the table says what that will be:
+    it depends on every mount on that way, on those that are made again before
+    it, and on who has put something there.
     """
-    above = None
+    by_id = {mount.id: mount for mount in table}
     for step in way_to(source):
         try:
-            at = Sight(step, *look(step))
+            _, holds = look(step)
         except (FileNotFoundError, NotADirectoryError):
             break
-        if above:
-            check_point(path, called, above, at)
-        above = at
-        shows = mount_of(step, source, shown_by, table)
-        if at.mount != shows.id:
-            (hides,), among = records_of([at.mount], source)
-            check_mount(path, called, hides, among)
-            return
-        check_mount(path, called, shows, table)
-        if step != source:
-            check_folder(path, called, step, at.info)
+        if holds == mount_of(step, source, shown_by, table).id:
+            continue
+        by = by_id.get(holds)
+        if by is None or not is_at(by.point, step):
+            raise no_record(source)
+        path.refuse(f"{called}, is hidden by the mount on {by.point}: unmount that one, or bind the source under its own name")
     path.refuse(f"{called}, is not there, and no other mount hides it: start the service again when nobody moves it")
 
 
