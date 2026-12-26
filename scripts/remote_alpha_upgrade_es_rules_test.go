@@ -2479,6 +2479,12 @@ print(json.dumps({"shape": shape, "state": state, "uid": uid, "gid": gid}))
 			says:   "the payload directory must be a directory that root owns (root:root) and group and others cannot write",
 		},
 		{
+			name:   "payload folder user, from inside",
+			change: "stat",
+			target: "",
+			says:   "the payload directory must be a directory that root owns (root:root) and group and others cannot write",
+		},
+		{
 			name:   "provenance user",
 			change: "fstat",
 			target: "provenance.json",
@@ -2500,6 +2506,11 @@ print(json.dumps({"shape": shape, "state": state, "uid": uid, "gid": gid}))
 			wrapper := `
 es_rules_changed_lstat(payload_dir, st_uid=os.getuid() + 4242)
 `
+			if tc.change == "stat" {
+				wrapper = `
+es_rules_changed_stat_name(os.path.join(payload_dir, "."), st_uid=os.getuid() + 4242)
+`
+			}
 			if tc.change == "fstat" {
 				wrapper = `
 es_rules_changed_fstat(os.path.join(payload_dir, "` + tc.target + `"), st_uid=os.getuid() + 4242)
