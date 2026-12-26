@@ -403,10 +403,16 @@ def above(path):
 def entry_problem(path, *kinds, mounts=()):
     """What is wrong with a path that the setup makes as one of these kinds,
     file or folder, for root alone, or None. Nothing there is right too: a
-    service that misses it does not run, and a rollback makes it again."""
+    service that misses it does not run, and a rollback makes it again. A
+    folder is judged from inside, by its entry ".", as its user finds it."""
     name = shown(path)
     try:
         st = os.lstat(host(path))
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                st = os.stat(os.path.join(host(path), "."))
+            except FileNotFoundError:  # The folder is there, so this is not "nothing there".
+                return f"{name} cannot be entered; repair or end what mounts a file system there"
         kind = "folder" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "special file"
         if kind not in kinds:
             return f"{name} is a {kind}; put the {' or '.join(kinds)} itself there"

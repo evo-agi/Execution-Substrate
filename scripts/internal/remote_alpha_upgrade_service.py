@@ -687,13 +687,17 @@ def write_record(folder, name, doc):
 def folder_chain_problems(path):
     """Why someone other than root could replace a folder from the host
     root down to path, or anything in it: each must be a folder, not a
-    link, that root owns and that neither its group nor others can write."""
+    link, that root owns and that neither its group nor others can write.
+    A folder is judged from inside, by its entry ".", as its user finds
+    it."""
     problems = []
     parts = [p for p in path.strip("/").split("/") if p]
     for i in range(len(parts) + 1):
         shown = "/" + "/".join(parts[:i])
         try:
             st = os.lstat(host(shown))
+            if stat.S_ISDIR(st.st_mode):
+                st = os.stat(os.path.join(host(shown), "."))
         except OSError as exc:
             problems.append(f"{shown}: {exc.strerror}")
             break
@@ -3551,7 +3555,8 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     up from the folder reached so far, which after a link is where the link
     led. Every folder and link reached is judged, so a link in the middle of
     a path, and the folder that holds it, are judged too, however many links
-    the path passes through (RT95-1 of the red-team of PR 95). On macOS a
+    the path passes through (RT95-1 of the red-team of PR 95). A folder is
+    judged from inside, by its entry ".", as the build finds it. On macOS a
     folder or file on a volume that ignores ownership is refused
     (build_volume_problem, RT95-4)."""
     if not isinstance(path, str) or not os.path.isabs(path):
@@ -3612,7 +3617,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     real = "/"
                 names = [part for part in target.split("/") if part] + names
             elif stat.S_ISDIR(st.st_mode):
-                judge(shown, st, True)
+                judge(shown, os.stat(os.path.join(shown, ".")), True)
                 real = shown
             elif names:
                 return found() + [f"{shown} is not a folder"]
@@ -3621,11 +3626,13 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         if names:
             if kind == "file":
                 return found() + [f"{path} does not exist"]
-            mode = stat.S_IMODE(os.lstat(real).st_mode)
+            mode = stat.S_IMODE(os.stat(os.path.join(real, ".")).st_mode)
             if mode & 0o022 and mode & stat.S_ISVTX:
                 problems.append(f"{path} does not exist, and another account could make it first in {real}")
             return found()
         st = os.lstat(real)
+        if stat.S_ISDIR(st.st_mode):
+            st = os.stat(os.path.join(real, "."))
     except OSError as exc:
         return found() + [f"{exc.filename or path}: {exc.strerror}"]
     # Where the path leads, judged as the path itself.
@@ -3646,6 +3653,8 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                 entry = os.path.join(top, name)
                 try:
                     st = os.lstat(entry)
+                    if stat.S_ISDIR(st.st_mode):
+                        st = os.stat(os.path.join(entry, "."))
                 except OSError as exc:
                     problems.append(f"{entry}: {exc.strerror}")
                     continue

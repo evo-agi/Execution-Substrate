@@ -1277,10 +1277,14 @@ def load_payload(payload_dir, commit):
     The directory and its files must be root:root and not writable by group
     or others, so no other account can change them after the check. Every
     file's SHA-256 must match provenance.json, which must name the commit,
-    and each installed binary must name it in its own Go build info."""
+    and each installed binary must name it in its own Go build info. The
+    directory is judged from inside, by its entry ".", as build_path_problems
+    judges a folder."""
     if not valid_commit(commit):
         raise Refusal("the commit must be a full lower-case 40-character SHA-1")
     st = os.lstat(payload_dir)
+    if stat.S_ISDIR(st.st_mode):
+        st = os.stat(os.path.join(payload_dir, "."))
     if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022 or not owned_by_root(st):
         raise Refusal("the payload directory must be a directory that root owns (root:root) and group and others cannot write")
     data, pst = read_regular_file(os.path.join(payload_dir, "provenance.json"))
@@ -2670,7 +2674,8 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
     up from the folder reached so far, which after a link is where the link
     led. Every folder and link reached is judged, so a link in the middle of
     a path, and the folder that holds it, are judged too, however many links
-    the path passes through (RT95-1 of the red-team of PR 95). On macOS a
+    the path passes through (RT95-1 of the red-team of PR 95). A folder is
+    judged from inside, by its entry ".", as the build finds it. On macOS a
     folder or file on a volume that ignores ownership is refused
     (build_volume_problem, RT95-4)."""
     if not isinstance(path, str) or not os.path.isabs(path):
@@ -2731,7 +2736,7 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                     real = "/"
                 names = [part for part in target.split("/") if part] + names
             elif stat.S_ISDIR(st.st_mode):
-                judge(shown, st, True)
+                judge(shown, os.stat(os.path.join(shown, ".")), True)
                 real = shown
             elif names:
                 return found() + [f"{shown} is not a folder"]
@@ -2740,11 +2745,13 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
         if names:
             if kind == "file":
                 return found() + [f"{path} does not exist"]
-            mode = stat.S_IMODE(os.lstat(real).st_mode)
+            mode = stat.S_IMODE(os.stat(os.path.join(real, ".")).st_mode)
             if mode & 0o022 and mode & stat.S_ISVTX:
                 problems.append(f"{path} does not exist, and another account could make it first in {real}")
             return found()
         st = os.lstat(real)
+        if stat.S_ISDIR(st.st_mode):
+            st = os.stat(os.path.join(real, "."))
     except OSError as exc:
         return found() + [f"{exc.filename or path}: {exc.strerror}"]
     # Where the path leads, judged as the path itself.
@@ -2765,6 +2772,8 @@ def build_path_problems(path, builder, kind="folder", walk=False, sticky_ok=Fals
                 entry = os.path.join(top, name)
                 try:
                     st = os.lstat(entry)
+                    if stat.S_ISDIR(st.st_mode):
+                        st = os.stat(os.path.join(entry, "."))
                 except OSError as exc:
                     problems.append(f"{entry}: {exc.strerror}")
                     continue

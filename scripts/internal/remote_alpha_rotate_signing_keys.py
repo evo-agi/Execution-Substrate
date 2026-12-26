@@ -489,13 +489,17 @@ def render_json(doc):
 def folder_chain_problems(path):
     """Why someone other than root could replace a folder from the host
     root down to path, or anything in it: each must be a folder, not a
-    link, that root owns and that neither its group nor others can write."""
+    link, that root owns and that neither its group nor others can write.
+    A folder is judged from inside, by its entry ".", as its user finds
+    it."""
     problems = []
     parts = [p for p in path.strip("/").split("/") if p]
     for i in range(len(parts) + 1):
         shown = "/" + "/".join(parts[:i])
         try:
             st = os.lstat(host(shown))
+            if stat.S_ISDIR(st.st_mode):
+                st = os.stat(os.path.join(host(shown), "."))
         except OSError as exc:
             problems.append(f"{shown}: {exc.strerror}")
             break

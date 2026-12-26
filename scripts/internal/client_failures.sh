@@ -1045,9 +1045,12 @@ if os.environ.get("SUDO_UID", "").isdigit():
     trusted.add(int(os.environ["SUDO_UID"]))
 # From / down: in a folder that passed, no other account can replace a folder
 # that passes next, so each one stays where it was looked at. The path has no
-# link in it, so a link here was put in since then and is refused.
+# link in it, so a link here was put in since then and is refused. A folder is
+# judged from inside, by its entry ".", as its user finds it.
 for path in [*reversed(base.parents), base]:
     info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        info = os.stat(os.path.join(path, "."))
     problem = ""
     if not stat.S_ISDIR(info.st_mode):
         problem = "is not a folder"

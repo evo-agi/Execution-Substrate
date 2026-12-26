@@ -2454,7 +2454,7 @@ print(json.dumps({"shape": shape, "state": state, "uid": uid, "gid": gid}))
 	}{
 		{
 			name:   "payload folder user",
-			change: "lstat",
+			change: "stat",
 			target: "",
 			says:   "the payload directory must be a directory that root owns (root:root) and group and others cannot write",
 		},
@@ -2478,7 +2478,7 @@ print(json.dumps({"shape": shape, "state": state, "uid": uid, "gid": gid}))
 				t.Fatalf("fixture commit %v", prov["commit"])
 			}
 			wrapper := `
-es_rules_changed_lstat(payload_dir, st_uid=os.getuid() + 4242)
+es_rules_changed_stat_name(os.path.join(payload_dir, "."), st_uid=os.getuid() + 4242)
 `
 			if tc.change == "fstat" {
 				wrapper = `
