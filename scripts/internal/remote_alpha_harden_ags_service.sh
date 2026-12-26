@@ -1160,11 +1160,12 @@ else:
         faults.append(f"systemd refuses the unit files of {name}, so its next start fails; read why with: systemctl status {name}")
     if f"{user}:{group}" != account:
         faults.append(f"systemd gives {name} the account {user}:{group} instead of {account}; {says}")
-    # Only ExecStartEx shows "+" and "!". The program of the tool's own service
-    # has its own check.
+    # Only ExecStartEx shows "+" and "!". A unit with two programs has it twice,
+    # and an argument can have a line break, so this searches all that systemd
+    # shows. The program of the tool's own service has its own check.
     if not own and "ExecStartEx" not in unit:
         faults.append(f"cannot read from systemd how {name} starts its program")
-    elif not own and re.search("flags=[^;]*(privileged|no-setuid)", unit["ExecStartEx"]):
+    elif not own and re.search("flags=[^;]*(privileged|no-setuid)", shown):
         faults.append(f"{name} starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit")
     if umask and unit.get("UMask") != umask:
         faults.append(f"systemd gives {name} the umask {unit.get('UMask')} instead of {umask}; {says}")

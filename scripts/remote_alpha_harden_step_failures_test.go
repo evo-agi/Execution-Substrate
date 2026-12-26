@@ -1427,6 +1427,16 @@ var hardeningUnitFaults = []struct {
 		stops: "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
 	},
 	{
+		name: "two programs, the first with +", change: `s/^\(ExecStartEx=.*flags=\)\(.*\)/\1privileged\2\` + "\n" + `\1\2/`,
+		next:  "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
+		stops: "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
+	},
+	{
+		name: "a program with + and a line break in its arguments", change: `s/^\(ExecStartEx=.*\) ; flags=/\1\` + "\n" + `more ; flags=privileged/`,
+		next:  "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
+		stops: "%[1]s.service starts its program as root, whatever User= says, because ExecStart= has + or ! before it; remove that sign from the unit\n",
+	},
+	{
 		name: "a setting that systemd refuses", change: "s/^LoadState=.*/LoadState=bad-setting/",
 		next: "systemd refuses the unit files of %[1]s.service, so its next start fails; read why with: systemctl status %[1]s.service\n",
 	},
