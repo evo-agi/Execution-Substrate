@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 
+	"execution-substrate/es/internal/runlog"
 	"execution-substrate/es/internal/runstart"
 )
 
@@ -224,7 +225,20 @@ func (j nomadJobSummary) task(name string) (nomadJobTask, bool) {
 	return nomadJobTask{}, false
 }
 
+// Logs returns a run's log. That of a run that has ended is refused unless it
+// is complete, so a caller that knows nothing of incomplete logs never takes one
+// for the whole log.
 func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, *Error) {
+	return s.logs(ctx, runID, false)
+}
+
+// LogsAllowingIncomplete returns what there is of a run's log, up to
+// runlog.MaximumBytes. The result says whether it is complete.
+func (s *Service) LogsAllowingIncomplete(ctx context.Context, runID string) (ExecutionLogsResult, *Error) {
+	return s.logs(ctx, runID, true)
+}
+
+func (s *Service) logs(ctx context.Context, runID string, allowIncomplete bool) (ExecutionLogsResult, *Error) {
 	locator, err := resolveExecutionLocator(runID)
 	if err != nil {
 		return ExecutionLogsResult{}, err
@@ -276,13 +290,27 @@ func (s *Service) Logs(ctx context.Context, runID string) (ExecutionLogsResult, 
 	if run.over {
 		s.maybeRetainTerminalResult(locator, submitter)
 	}
-	logs, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
+	fetched, err := s.nomadClient.fetchTaskLogs(ctx, allocation.ID, nomadTaskName)
 	if err != nil {
 		return ExecutionLogsResult{}, err
 	}
+
+	// The log of a run that goes on is not complete, and needs no refusal for
+	// that: its caller knows that more can come.
+	complete := false
+	var refusal *Error
+	if run.over {
+		complete, refusal = s.compareWithStdoutRecord(locator.RunID, allocation.ID, fetched)
+	} else if fetched.tooLong {
+		refusal = logsTooLargeError()
+	}
+	if refusal != nil && !allowIncomplete {
+		return ExecutionLogsResult{}, refusal
+	}
 	return ExecutionLogsResult{
 		OutcomeEvidence: logsOutcomeEvidence(run.over),
-		Payload:         logs,
+		Complete:        complete,
+		Payload:         fetched.payload,
 	}, nil
 }
 
@@ -479,7 +507,14 @@ func lifecycleProjectionFromNomad(indices ...uint64) LifecycleProjection {
 	}
 }
 
-func (c *nomadClient) fetchTaskLogs(ctx context.Context, allocationID string, taskName string) ([]byte, *Error) {
+// taskLog is what Nomad holds of a task's stdout, or its first
+// runlog.MaximumBytes when tooLong says that there is more.
+type taskLog struct {
+	payload []byte
+	tooLong bool
+}
+
+func (c *nomadClient) fetchTaskLogs(ctx context.Context, allocationID string, taskName string) (taskLog, *Error) {
 	query := url.Values{}
 	query.Set("task", taskName)
 	query.Set("follow", "false")
@@ -490,25 +525,28 @@ func (c *nomadClient) fetchTaskLogs(ctx context.Context, allocationID string, ta
 
 	response, err := c.get(ctx, "/v1/client/fs/logs/"+allocationID, query)
 	if err != nil {
-		return nil, nomadUnavailableError("execution runtime is unavailable")
+		return taskLog{}, nomadUnavailableError("execution runtime is unavailable")
 	}
 	defer response.Body.Close()
 
 	switch response.StatusCode {
 	case http.StatusOK:
-		payload, readErr := io.ReadAll(response.Body)
+		payload, readErr := io.ReadAll(io.LimitReader(response.Body, runlog.MaximumBytes+1))
 		if readErr != nil {
-			return nil, nomadUnavailableError("execution logs read failed")
+			return taskLog{}, nomadUnavailableError("execution logs read failed")
 		}
-		return payload, nil
+		if len(payload) > runlog.MaximumBytes {
+			return taskLog{payload: payload[:runlog.MaximumBytes], tooLong: true}, nil
+		}
+		return taskLog{payload: payload}, nil
 	case http.StatusNotFound:
-		return nil, &Error{
+		return taskLog{}, &Error{
 			Status:  http.StatusConflict,
 			Code:    codeLogsUnavailable,
 			Message: "execution logs are not available",
 		}
 	default:
-		return nil, nomadUnavailableError(fmt.Sprintf("execution logs returned status %d", response.StatusCode))
+		return taskLog{}, nomadUnavailableError(fmt.Sprintf("execution logs returned status %d", response.StatusCode))
 	}
 }
 
