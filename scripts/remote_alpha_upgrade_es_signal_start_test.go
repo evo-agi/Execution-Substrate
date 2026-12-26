@@ -295,6 +295,7 @@ func signalStartCheckInterrupted(t *testing.T, result signalStartResult, target 
 }
 
 func TestRemoteAlphaUpgradeESSignalEndsCommandAtEveryMoment(t *testing.T) {
+	t.Parallel()
 	command := signalStartCommandFile(t)
 	moments := []struct {
 		name string
@@ -307,7 +308,9 @@ func TestRemoteAlphaUpgradeESSignalEndsCommandAtEveryMoment(t *testing.T) {
 		{"while the command is left after a normal exit", signalStartHookNormalExitStop, "leave"},
 	}
 	for _, moment := range moments {
+		moment := moment
 		t.Run(moment.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			pidfile := filepath.Join(dir, "command.pid")
 			childfile := filepath.Join(dir, "child.pid")
@@ -331,6 +334,7 @@ func TestRemoteAlphaUpgradeESSignalEndsCommandAtEveryMoment(t *testing.T) {
 		})
 	}
 	t.Run("while a timed-out command is ended", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -352,6 +356,7 @@ func TestRemoteAlphaUpgradeESSignalEndsCommandAtEveryMoment(t *testing.T) {
 		signalStartCheckInterrupted(t, result, target)
 	})
 	t.Run("while the command is waited for", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -382,8 +387,10 @@ func TestRemoteAlphaUpgradeESSignalEndsCommandAtEveryMoment(t *testing.T) {
 }
 
 func TestRemoteAlphaUpgradeESSignalEndsCommandWithSecondSignal(t *testing.T) {
+	t.Parallel()
 	command := signalStartCommandFile(t)
 	t.Run("at the start", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -405,6 +412,7 @@ func TestRemoteAlphaUpgradeESSignalEndsCommandWithSecondSignal(t *testing.T) {
 		signalStartCheckInterrupted(t, result, target)
 	})
 	t.Run("while the first is still held at the start", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -426,6 +434,7 @@ func TestRemoteAlphaUpgradeESSignalEndsCommandWithSecondSignal(t *testing.T) {
 		signalStartCheckInterrupted(t, result, target)
 	})
 	t.Run("during the wait", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -487,6 +496,7 @@ print(json.dumps({"blocked": sorted(blocked), "ignored": sorted(ignored),
 `
 
 func TestRemoteAlphaUpgradeESCommandSignalSettingsMatchBaseline(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	settings := filepath.Join(dir, "settings.py")
 	if err := os.WriteFile(settings, []byte(signalStartSettingsScript), 0o600); err != nil {
@@ -560,6 +570,7 @@ print(json.dumps({"baseline": json.loads(baseline.stdout), "through_run": json.l
 }
 
 func TestRemoteAlphaUpgradeESApplySignalDuringCommandStartRollsBack(t *testing.T) {
+	t.Parallel()
 	helper := filepath.Join(t.TempDir(), "esconfigcheck")
 	if err := os.WriteFile(helper, []byte(esRulesShellConfigCheck), 0o755); err != nil {
 		t.Fatal(err)
@@ -667,7 +678,9 @@ raise SystemExit(m.main(sys.argv[2:]))
 }
 
 func TestRemoteAlphaUpgradeESRunUnstartableAndOutsideApply(t *testing.T) {
+	t.Parallel()
 	t.Run("a missing command fails as before", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		missing := filepath.Join(dir, "missing-command")
 		driver := upgradeProbePrelude + `
@@ -711,6 +724,7 @@ print(json.dumps({"direct": direct, "run": run}))
 		}
 	})
 	t.Run("a signal while a missing command fails is not lost", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		missing := filepath.Join(dir, "missing-command")
 		driver := upgradeProbePrelude + `
@@ -767,6 +781,7 @@ print(json.dumps({"outcome": outcome, "message": message, "error_type": error_ty
 	})
 	command := signalStartCommandFile(t)
 	t.Run("Ctrl-C outside apply", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -846,6 +861,7 @@ with open(resultfile, "w", encoding="utf-8") as handle:
 		}
 	})
 	t.Run("a time limit outside apply", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
@@ -873,6 +889,7 @@ with open(resultfile, "w", encoding="utf-8") as handle:
 		}
 	})
 	t.Run("children left after a normal exit outside apply", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		pidfile := filepath.Join(dir, "command.pid")
 		childfile := filepath.Join(dir, "child.pid")
