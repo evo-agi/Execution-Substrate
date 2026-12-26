@@ -856,9 +856,11 @@ print("host check ownership scenarios ok")
 // host's own mount table: record parsing and escapes, which records are kept,
 // the one look at a place for its owner, mode and mount, the retry and error of
 // records_of, source_of's device, prefix, preference and missing places,
-// check_fuse's type and user_id boundaries, check_mounts' followed set and
-// source or hidden calls, how check_hidden goes down to a hidden source, and
-// that the platform guard calls check_mounts only on Linux.
+// check_fuse's type and user_id boundaries, what check_mount says of two
+// mounts at one place, check_mounts' followed set and source or hidden calls,
+// a source that was moved, how check_hidden goes down to a hidden source, that
+// check_above refuses a mount in a folder that others can write, and that it
+// calls check_mounts only on Linux.
 func TestLocalStartRulesHostCheckMountRules(t *testing.T) {
 	t.Parallel()
 	repo := executionPlatformRepoRoot(t)
@@ -1047,11 +1049,11 @@ class FakePathFS:
         return first == second
 
 token = object()
-fake_os = FakeOS({"/mnt": token, "/src/dir": token})
+fake_os = FakeOS({"/src/dir": token})
 fake_os.path = FakePathFS
 module.os = fake_os
 try:
-    source, missing = module.source_of(Mount(1, "0:1", "/", "/mnt"), [])
+    source, missing = module.source_of(Mount(1, "0:1", "/", "/mnt"), token, [])
     if (source, missing, fake_os.calls) != ("", [], []):
         raise AssertionError(f"root mount source_of gave {source!r}, {missing!r}, calls {fake_os.calls!r}")
     table = [
@@ -1060,10 +1062,10 @@ try:
         Mount(4, "0:1", "/sub/dir", "/same"),
         Mount(5, "0:1", "/sub", "/src"),
     ]
-    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), table)
+    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), token, table)
     if got != ("/src/dir", []):
         raise AssertionError(f"source_of gave {got!r}")
-    fake_os = FakeOS({"/mnt": token, "/src/dir": token, "/whole/sub/dir": token})
+    fake_os = FakeOS({"/src/dir": token, "/whole/sub/dir": token})
     fake_os.path = FakePathFS
     module.os = fake_os
     table_with_root = [
@@ -1071,11 +1073,10 @@ try:
         Mount(6, "0:1", "/", "/whole"),
         Mount(7, "0:1", "/", "/again"),
     ]
-    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), table_with_root)
+    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), token, table_with_root)
     if got != ("/whole/sub/dir", []):
         raise AssertionError(f"source_of preference gave {got!r}")
     fake_os = FakeOS({
-        "/mnt": token,
         "/gone/dir": FileNotFoundError(2, "No such file or directory"),
         "/nodir/dir": NotADirectoryError(20, "Not a directory"),
     })
@@ -1085,15 +1086,15 @@ try:
         Mount(8, "0:1", "/sub", "/gone"),
         Mount(9, "0:1", "/sub", "/nodir"),
     ]
-    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), table_hidden)
+    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), token, table_hidden)
     if got != ("", [("/gone/dir", table_hidden[0]), ("/nodir/dir", table_hidden[1])]):
         raise AssertionError(f"source_of missing gave {got!r}")
     other_token = object()
-    fake_os = FakeOS({"/mnt": token, "/other/dir": other_token})
+    fake_os = FakeOS({"/other/dir": other_token})
     fake_os.path = FakePathFS
     module.os = fake_os
     other_mount = Mount(10, "0:1", "/sub", "/other")
-    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), [other_mount])
+    got = module.source_of(Mount(1, "0:1", "/sub/dir", "/mnt"), token, [other_mount])
     if got != ("", [("/other/dir", other_mount)]):
         raise AssertionError(f"source_of different candidate gave {got!r}")
 finally:
@@ -1150,111 +1151,119 @@ for options in ("rw,group_id=0,max_user_id=0", "rw,max_user_id=200", "rw,user_id
     expect_os_error(f"fuse missing user {options}", lambda options=options: module.check_fuse(path, "CALLED", Mount(1, "0:1", "/", "/m", "fuse", options)),
                     f"{table_path} does not say which user runs the file system on /m")
 
+# Mount 4 lies on 3 at the same place, and 3 on 2, and that one shows a folder.
+stacked = [
+    Mount(1, "0:1", "/", "/", parent=1),
+    Mount(2, "0:1", "/theirs", "/m", parent=1),
+    Mount(3, "0:2", "/", "/m", parent=2),
+    Mount(4, "0:3", "/", "/m", parent=3),
+]
+two_mounts = "/m, on the way to CALLED, holds two mounts, one over the other, and the lower one shows /theirs of its file system: unmount one of them" + guide
+for mount in stacked[2:]:
+    expect_refusal(f"check_mount {mount.id}", lambda: module.check_mount(path, "CALLED", mount, stacked), two_mounts)
+for mount in stacked[:2]:
+    module.check_mount(path, "CALLED", mount, stacked)
+module.check_mount(path, "CALLED", Mount(5, "0:4", "/", "/m/below", parent=4), stacked)
+module.check_mount(path, "CALLED", Mount(1, "0:1", "/x", "/", parent=1), [Mount(1, "0:1", "/x", "/", parent=1)])
+module.check_mount(path, "CALLED", Mount(1, "0:1", "/x", "/", parent=99), stacked)
+expect_os_error("check_mount without what it was mounted on", lambda: module.check_mount(path, "CALLED", Mount(5, "0:4", "/", "/m", parent=99), stacked),
+                f"{table_path} has no complete record of the mounts on the way to /m")
+expect_refusal("check_mount over a file system of another user",
+               lambda: module.check_mount(path, "CALLED", Mount(5, "0:4", "/", "/m", parent=6), [Mount(6, "0:5", "/", "/m", "fuse", "user_id=999", parent=1)]),
+               "/m, on the way to CALLED, is a FUSE file system that user 999 runs: that user decides what it shows, so name storage.root_dir on another file system" + guide)
+
+Sight = module.Sight
 events = []
-followed = {2}
 m1 = Mount(1, "0:1", "/", "/m1", "ext4")
 m2 = Mount(2, "0:1", "/", "/m2", "ext4")
 m3 = Mount(3, "0:1", "/", "/m3", "ext4")
-replaced = ("records_of", "check_fuse", "check_folders_above", "check_hidden", "source_of", "look")
+replaced = ("records_of", "check_mount", "check_above", "check_hidden", "source_of", "look_along")
 saved = {name: getattr(module, name) for name in replaced}
-def fake_records_of(held_by, value):
-    events.append(("records_of", held_by, value))
+def fake_records_of(ids, value):
+    events.append(("records_of", ids, value))
     return [m1, m2, m3], [m1]
-def fake_check_fuse(given_path, called, mount):
-    events.append(("fuse", called, mount.id))
-def fake_check_folders(given_path, called, value, held_by, followed_set):
-    events.append(("folders", called, value, held_by, sorted(followed_set), given_path is path))
+def fake_check_mount(given_path, called, mount, table):
+    events.append(("mount", called, mount.id, table == [m1], given_path is path))
+def fake_check_above(given_path, called, value, seen, followed_set):
+    events.append(("above", called, value, seen, sorted(followed_set), given_path is path))
 def fake_check_hidden(given_path, called, source, shown_by, table):
     events.append(("hidden", called, source, shown_by.id, table == [m1], given_path is path))
-def fake_source(mount, table):
-    events.append(("source", mount.id, table == [m1]))
+def fake_source(mount, here, table):
+    events.append(("source", mount.id, here is shown[mount.id], table == [m1]))
     if mount.id == 1:
         return "/src", [("/ignored", m2)]
     return "", [("/hide1", m1), ("/hide2", m2)]
-def fake_look(place):
+def fake_look_along(place):
     events.append(("look", place))
-    if isinstance(looked, Exception):
-        raise looked
-    return "what is there", looked
+    if isinstance(found, Exception):
+        raise found
+    return found
 module.records_of = fake_records_of
-module.check_fuse = fake_check_fuse
-module.check_folders_above = fake_check_folders
+module.check_mount = fake_check_mount
+module.check_above = fake_check_above
 module.check_hidden = fake_check_hidden
 module.source_of = fake_source
-module.look = fake_look
+module.look_along = fake_look_along
 mounted_from = "which storage.root_dir /x is mounted from on this host"
+folder_here, folder_there = REAL_OS.stat("/"), REAL_OS.stat(WORKSPACE)
+# Mount 1 holds / and /x, and what it shows is what stands at the first.
+shown = {1: folder_here, 3: folder_there}
+seen = [Sight("/", folder_here, 1), Sight("/x", folder_there, 1), Sight("/x/y", folder_there, 3)]
+first = [("records_of", [3, 1, 1], "/x"), ("mount", "CALLED", 1, True, True), ("source", 1, True, True), ("look", "/src")]
 try:
-    for looked, source_mounts in ((9, [9]), (FileNotFoundError(2, "gone"), []), (NotADirectoryError(20, "gone"), [])):
+    found = [Sight("/", folder_there, 1), Sight("/src", folder_here, 1)]
+    followed = {2}
+    module.check_mounts(path, "CALLED", "/x", seen, followed)
+    want_events = first + [
+        ("above", f"/src, {mounted_from}", "/src", found, [1, 2], True),
+        ("mount", "CALLED", 3, True, True),
+        ("source", 3, True, True),
+        ("hidden", f"/hide1, {mounted_from}", "/hide1", 1, True, True),
+        ("hidden", f"/hide2, {mounted_from}", "/hide2", 2, True, True),
+    ]
+    if events != want_events or sorted(followed) != [1, 2, 3]:
+        raise AssertionError(f"check_mounts events = {events!r}, want {want_events!r}; followed {sorted(followed)!r}")
+    for found in ([Sight("/src", folder_there, 1)], FileNotFoundError(2, "gone"), NotADirectoryError(20, "gone")):
         events.clear()
-        followed = {2}
-        module.check_mounts(path, "CALLED", "/x", [5, 6], followed)
-        want_events = [
-            ("records_of", [5, 6], "/x"),
-            ("fuse", "CALLED", 1),
-            ("source", 1, True),
-            ("look", "/src"),
-            ("folders", f"/src, {mounted_from}", "/src", source_mounts, [1, 2], True),
-            ("fuse", "CALLED", 3),
-            ("source", 3, True),
-            ("hidden", f"/hide1, {mounted_from}", "/hide1", 1, True, True),
-            ("hidden", f"/hide2, {mounted_from}", "/hide2", 2, True, True),
-        ]
-        if events != want_events or sorted(followed) != [1, 2, 3]:
-            raise AssertionError(f"check_mounts events = {events!r}, want {want_events!r}; followed {sorted(followed)!r}")
+        expect_refusal(f"check_mounts, source {found!r}", lambda: module.check_mounts(path, "CALLED", "/x", seen, {2}),
+                       f"/src, {mounted_from}, was moved during the check: start the service again when nobody moves it" + guide)
+        if events != first:
+            raise AssertionError(f"check_mounts after its source was moved: {events!r}, want {first!r}")
 finally:
     for name, value in saved.items():
         setattr(module, name, value)
 
-class RootDirsOS:
-    def __getattr__(self, name):
-        return getattr(REAL_OS, name)
-    def lstat(self, path):
-        return REAL_OS.stat("/")
-module.os = RootDirsOS()
-saved_check_mounts = module.check_mounts
-saved_look = module.look
 mount_events = []
-def fake_check_mounts(given_path, called, value, held_by, followed_set):
-    mount_events.append((called, value, held_by))
+def fake_check_mounts(given_path, called, value, seen, followed_set):
+    mount_events.append((called, value, seen))
+def seen_with(mode, mount):
+    info = StatView(REAL_OS.stat("/"), {"st_mode": stat.S_IFDIR | mode, "st_uid": 0})
+    # What stands at the value itself is not judged here.
+    return [Sight("/", StatView(info, {"st_mode": stat.S_IFDIR | 0o755, "st_uid": 0}), 7), Sight("/x", info, 7), Sight("/x/y", None, mount)]
+saved_check_mounts, saved_platform = module.check_mounts, sys.platform
 module.check_mounts = fake_check_mounts
-module.look = lambda place: (REAL_OS.stat("/"), {"/x": 8, "/": 9}[place])
-saved_platform = sys.platform
 try:
-    sys.platform = "linux"
-    module.check_folders_above(path, "CALLED", "/x/y", [7], followed)
-    if mount_events != [("CALLED", "/x/y", [7, 8, 9])]:
-        raise AssertionError(f"Linux check_folders_above mounted events = {mount_events!r}")
-    mount_events.clear()
-    module.look = saved_look
-    sys.platform = "darwin"
-    module.check_folders_above(path, "CALLED", "/x/y", [0], followed)
-    if mount_events != []:
-        raise AssertionError(f"darwin check_folders_above called mounts: {mount_events!r}")
+    for sys.platform, mode, mount, want in (
+        ("linux", 0o755, 8, ""),
+        ("linux", 0o1755, 8, ""),
+        ("linux", 0o1777, 7, ""),
+        ("darwin", 0o755, 7, ""),
+        ("linux", 0o1777, 8, "/x, above CALLED, is a folder that other users can write, and its sticky bit does not protect /x/y, which is mounted in it: mount that elsewhere"),
+        ("linux", 0o1775, 8, "/x, above CALLED, is a folder that other users can write, and its sticky bit does not protect /x/y, which is mounted in it: mount that elsewhere"),
+        ("linux", 0o777, 8, "/x, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir"),
+        ("darwin", 0o777, 7, "/x, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir"),
+    ):
+        mount_events.clear()
+        seen = seen_with(mode, mount)
+        if want:
+            expect_refusal(f"check_above, mode {mode:o}", lambda: module.check_above(path, "CALLED", "/x/y", seen, set()), want + guide)
+        else:
+            module.check_above(path, "CALLED", "/x/y", seen, set())
+        if mount_events != ([("CALLED", "/x/y", seen)] if sys.platform == "linux" and not want else []):
+            raise AssertionError(f"check_above, mode {mode:o} on {sys.platform}: mounts {mount_events!r}")
 finally:
     sys.platform = saved_platform
-    module.os = REAL_OS
-    module.look = saved_look
     module.check_mounts = saved_check_mounts
-class SourceDirsOS:
-    def __getattr__(self, name):
-        return getattr(REAL_OS, name)
-    def lstat(self, path):
-        info = REAL_OS.stat("/")
-        if path == "/source":
-            return StatView(info, {"st_mode": stat.S_IFDIR | 0o777})
-        return info
-saved_platform = sys.platform
-saved_check_mounts = module.check_mounts
-module.check_mounts = fake_check_mounts
-module.os = SourceDirsOS()
-sys.platform = "darwin"
-try:
-    source_want = "/source, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir" + guide
-    expect_refusal("check_folders_above source value", lambda: module.check_folders_above(path, "CALLED", "/source/a", [0], set()), source_want)
-finally:
-    module.os = REAL_OS
-    module.check_mounts = saved_check_mounts
-    sys.platform = saved_platform
 
 class Seen:
     st_uid = 0
@@ -1267,7 +1276,10 @@ root = Mount(1, "0:1", "/", "/", parent=1)
 disk = Mount(2, "0:2", "/", "/disk", parent=1)
 cover = Mount(3, "0:3", "/", "/disk/a", parent=2)
 theirs = Mount(4, "0:4", "/", "/disk", "fuse", "user_id=999", parent=2)
-source_mounts = [root, disk, cover, theirs]
+# Mount 5 lies on mount 6 at the same place, and that one shows a folder.
+over = Mount(5, "0:5", "/", "/disk/a", parent=6)
+under = Mount(6, "0:6", "/theirs", "/disk/a", parent=2)
+source_mounts = [root, disk, cover, theirs, over, under]
 def hidden_with(places, mounts=source_mounts, shown_by=disk):
     looked = []
     def seen(place):
@@ -1301,6 +1313,10 @@ for name, change, want, steps in (
      "/disk/a, above CALLED, belongs to user 999: give it to root or to user 100, the user ARS runs as or to user 200, who starts it" + guide, 3),
     ("a folder above the mount that shows it is one that others can write", {"/": (Seen(stat.S_IFDIR | 0o777), 1)},
      "/, above CALLED, has mode 0777: remove its group and other write permission, or move storage.root_dir" + guide, 1),
+    ("another mount hides a folder above it, in a folder that others can write", {"/disk": (Seen(stat.S_IFDIR | 0o1777), 2), "/disk/a": (Seen(PLAIN), 3)},
+     "/disk, above CALLED, is a folder that other users can write, and its sticky bit does not protect /disk/a, which is mounted in it: mount that elsewhere" + guide, 3),
+    ("another mount hides a folder above it, over one that shows a folder", {"/disk/a": (Seen(PLAIN), 5)},
+     "/disk/a, on the way to CALLED, holds two mounts, one over the other, and the lower one shows /theirs of its file system: unmount one of them" + guide, 3),
     ("a mount that the table does not have", {"/disk/a": (Seen(PLAIN), 99)},
      f"{table_path} has no complete record of the mounts on the way to /disk/a/kept", 3),
 ):

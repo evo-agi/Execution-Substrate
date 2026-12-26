@@ -8,7 +8,7 @@ import (
 )
 
 // checkMounts accepts every path: macOS has no bind mounts.
-func (s Service) checkMounts(string, string, string, []uint64, map[uint64]bool) error { return nil }
+func (s Service) checkMounts(string, string, string, []sight, map[uint64]bool) error { return nil }
 
 // look returns what stands at path, not following a link.
 func look(path string) (fs.FileInfo, uint64, error) {
