@@ -1195,7 +1195,7 @@ Current successful response shapes:
   collector, operator deletion authority, or reclamation policy is selected. One
   exception is accepted and not implemented: the
   [run record](../execution_lifecycle/run_record.md), section 9, deletes a
-  finished run's own result files there once the time that the owner set for them
+  finished run's own output there once the time that the owner set for it
   is over, or when the owner trims the record.
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state

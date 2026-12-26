@@ -74,16 +74,24 @@ var runRecordText = []string{
 	"- ES stores one final report and never changes it.",
 	"- When the runtime says that it does not hold the run, an end record alone is enough for the final report, because the supervisor writes it only once the run has ended, and the workload of a run starts at most once. The report then holds the exit code, and nothing that only the runtime could say.",
 	"- When the runtime says that it does not hold the run and there is no end record, ES goes on asking for as long as that runtime keeps a finished run. For a keyed submit that time does not begin while its claim can still send the run. Then ES closes the record without a report. ES then does not know how the run ended, and never says that it succeeded, failed or did not exist.",
-	"- A runtime that does not answer changes nothing in the record. Neither does an end record that is there and that ES cannot read.",
+	"- A runtime that does not answer changes nothing in the record. Neither does an end record that is there and that ES cannot read, for as long as the runtime holds the run. After that, ES treats it as no end record, and the notice says why.",
+	"### What the run leaves for ES",
+	"- ES's supervisor runs inside the run's container, next to the workload, and the run's standard output passes through it. In the folder where it writes the end record, it also leaves a copy of the log, saved while the run prints it and up to the size limit, and a list of the result files, each with its length and SHA-256.",
+	"- So a run's output does not depend on the runtime, and not on whether ES was there when the run ended.",
+	"- That folder is a handover and not a store. The supervisor has no access to ES's database or to kept output, because it runs next to code that ES does not trust.",
 	"### The kept output",
-	"- ES copies output only of a run whose final report it stored while the runtime still held the run. Without a final report ES cannot know that the output is complete. When the runtime no longer held the run, nobody could tell ES that the run's container was gone, or, after the database was restored from a copy, that ES had not deleted some of the output before.",
-	"- ES keeps an output whole or not at all. How large a log and a result may be, and how ES knows that a log is complete, is in [the lifecycle contracts](contracts.md), sections 8 and 9. An output over its limit, a log that ES does not know to be complete, an output that the runtime removed before ES could copy it, or one that the rule above kept ES from copying is recorded as not kept, with that reason.",
-	"- ES writes the file and has the disk hold it before the record names it. ES serves a kept log only when the record names it and its bytes match.",
+	"- ES collects the output of a run once it has stored the final report, also when the runtime no longer holds the run.",
+	"- ES keeps an output whole or not at all. A log is whole when ES knows it to be complete, and a result when its files are exactly those of the supervisor's list. How large both may be, and when a log is complete, is in [the lifecycle contracts](contracts.md), sections 8 and 9.",
+	"- An output that is not whole, is over its limit, or that ES cannot find is recorded as not kept, with that reason. When the disk is full or a store does not answer, ES tries again on its next pass.",
+	"- ES puts the output into the store for content (section 9) and has that confirm it before the record names it. ES serves a kept output only when the record names it and its bytes match.",
 	"- A kept result stays the retained bundle with its own authenticated record ([the lifecycle contracts](contracts.md), section 9). The run record names the same bytes by their digest. When the two differ, ES serves no result.",
 	"- ES keeps the log that `logs` serves, today the standard output of the run's task, and no other.",
 	"A record is closed when the run was never taken, or when it has a final report or was closed without one, and both outputs are settled. A write that fails after the handoff refuses nothing: ES logs it and tries again on its next pass.",
+	"### The notice",
+	"- ES tells the owner when it closed a record without a report, or could not keep an output. The notice names the run, the reason and, when ES is to delete what is left, the day. It also tells the owner while a full disk or a store that does not answer keeps ES from collecting.",
+	"- The owner finds the notices in one place that nobody else can read. ES itself sends no message to a phone or a mailbox. The submitter learns the same from the answers about the run (section 7).",
 	"## 6. How ES sees the end of a run",
-	"- ES looks after its open records itself, without a caller asking: once at startup, then on a timer of at most a minute, one pass at a time. For each open record it asks the runtime about that one run, looks for the run's end record, stores the final report and copies the output.",
+	"- ES looks after its open records itself, without a caller asking: once at startup, then on a timer of at most a minute, one pass at a time. For each open record it asks the runtime about that one run, looks for the run's end record, stores the final report and collects the output.",
 	"- A `status`, `logs` or `result` request that sees the end first does the same through the same code.",
 	"- The pass reads. It starts, sends, stops, retries and deletes nothing at the runtime. It asks only about runs that have an open record, so it finds no run that ES did not submit.",
 	"- It is the same pass as the reconciler of keyed claims ([submit and recovery](submit_idempotency_correlation_and_recovery.md), section 18), not a second loop.",
@@ -100,29 +108,31 @@ var runRecordText = []string{
 	"The interface between ES and a runtime is a separate decision. For the run record, whatever connects ES to a runtime must be able to do this:",
 	"- say whether the runtime holds a given run, and tell \"it does not\" apart from \"it did not answer\";",
 	"- say whether a run is over for good, as section 5 needs it, and not only that it was told to stop;",
-	"- hand over the log and the result within ES's size limits;",
-	"- state how long the runtime keeps a finished run, so that ES's timer is well inside that time.",
-	"ES cannot use a runtime that cannot do the first two. Where one cannot do the others, ES records the output that it could not copy as not kept. What a runtime does not report, such as the times, is left out of the record.",
-	"ES can say that a run ended well only where the runtime runs ES's supervisor inside the container and ES can read the end record that it leaves (section 5).",
+	"- run ES's supervisor inside the run's container, and bring ES what it leaves (section 5). On ES's own host that is a folder. On another host, a part of ES there sends it;",
+	"- state how long the runtime keeps a finished run, so that ES knows how long to go on asking.",
+	"ES cannot use a runtime that cannot do the first two. Where one cannot do the others, ES records the output that it could not collect as not kept, and without the supervisor's end record it never says that a run ended well. What a runtime does not report, such as the times, is left out of the record.",
 	"For Nomad this means:",
 	"- ES chooses the reference, the job `exec-<run_id>`, so the opening holds it.",
-	"- Nomad keeps the job for the time that [the configuration page](../system_overview/configuration.md) sets. It promises no time for the log, which it can remove much sooner when many runs have finished or the disk fills up. A log that ES did not copy before that is not kept.",
+	"- Nomad keeps the job for the time that [the configuration page](../system_overview/configuration.md) sets. It promises no time for the log, which it can remove much sooner when many runs have finished or the disk fills up, and its copy can miss parts. ES therefore keeps the log that the supervisor saved, not Nomad's.",
 	"- [The lifecycle contracts](contracts.md), sections 12 and 12A, own the rules for when a run is over, which of its allocations counts, and which exit code. They hold for the answers of `status`, `logs` and `result`, and the run record uses the same rules through the same code. It has none of its own.",
 	"- A run that is over by those rules gets its final report. While they say that it is `running`, its record stays open. When they answer `execution_not_found`, Nomad does not hold the run, also when it still shows the job.",
 	"- A run whose workload started can end without an end record, for example because the host lost power. When Nomad reports no other exit code than `0` for it either, it gets no final report: its record stays open while Nomad holds the run and is then closed without one, as section 5 says.",
 	"- The report says that the workload never started only when Nomad shows no start of it and the supervisor recorded none.",
 	"- A record can be trimmed (section 9) only once Nomad no longer has the job itself.",
 	"## 9. Where it is kept, and for how long",
-	"- The record is part of ES's installation database ([configuration](../system_overview/configuration.md), ES, \"state\"), not a second store. Kept output is stored as files under `execution.results_root_dir`, which only root and the user ES runs as can read.",
+	"- The record is part of ES's installation database ([configuration](../system_overview/configuration.md), ES, \"state\"), not of a second one. It holds facts, and no output.",
+	"- Kept output is in a store for content, today files under `execution.results_root_dir`, which only root and the user ES runs as can read. Each entry belongs to one run, so deleting the output of one run never touches that of another.",
+	"- ES reaches both only through interfaces that name no path, no host and no SQL. So a database and an object store that several hosts share can take their place later, without a change to what a run leaves or to this record. None is chosen.",
 	"- ES deletes no record itself. The owner trims closed records with ES stopped. An open record cannot be trimmed. Trimming a record first deletes the output of its run under the conditions below, without waiting for the time to be over. It tells the owner which files it had to leave, because no record names them after that. A record can be trimmed only once the runtime says that it no longer holds the run. Before that, a request could bring back output that the trim had deleted, because ES treats a run without a record as today (section 7).",
-	"- ES keeps the result and the log of a run for 30 days after it stored the final report, by its own clock, and then deletes both. The owner can set another time. The record stays, and goes on saying what was kept and when it was deleted. It says so only once the file is gone.",
-	"- Deleting a result includes the run's result files in the staging folder, also when ES did not keep the result, for example because it was too large. Today ES keeps every run's staging folder ([lifecycle design](design.md), section 6), so the result would otherwise stay on the disk. This is the one exception to that rule. The right to delete comes from the owner, who set the time or trims the record, not from the end of the run or from its result.",
-	"- The run chose the names of those files and can have made links among them. ES therefore deletes there only when the run has a final report, and only what is inside that run's own `run/result` folder. ES goes there from the staging folder one folder at a time and follows no link on the way or inside. It removes a link itself, never what the link points to. Everything else in the staging folder stays.",
+	"- ES keeps the result and the log of a run for 30 days after it closed the record, by its own clock, and then deletes both. So what ES could not keep is still there for 30 days after the notice. The owner can set another time. The record stays, and goes on saying what was kept and when it was deleted. It says so only once the file is gone.",
+	"- Deleting them includes the run's result files in the staging folder, and the log and the list that the supervisor left there, also when ES did not keep the result or the log, for example because it was too large. Today ES keeps every run's staging folder ([lifecycle design](design.md), section 6), so they would otherwise stay on the disk. This is the one exception to that rule. The right to delete comes from the owner, who set the time or trims the record, not from the end of the run or from its result.",
+	"- The run chose the names of its result files and can have made links among them. ES therefore deletes them only when the run has a final report, and only what is inside that run's own `run/result` folder. ES goes there from the staging folder one folder at a time and follows no link on the way or inside. It removes a link itself, never what the link points to. Everything else in the staging folder stays.",
 	"- When ES cannot show all of this, or cannot remove a file, it leaves what is there. It deletes its own copy all the same, and the record says that files stayed in the staging folder.",
 	"- A run without a final report keeps its files in the staging folder, because ES cannot know that nothing writes there any more. How those files, and the rest of a staging folder, are ever cleared stays open ([admission and custody](../standing_rules/execution_admission_and_custody.md)).",
 	"- ES deletes no output of an open record, and none that has no record, such as a result that an older ES kept.",
 	"- After the database is restored from a copy, records that were open in the copy are open again, and ES asks the runtime about them. A result that ES had already kept and not deleted is still there with its own authenticated record, and the run record names it again. If the runtime no longer has the run and the run left no end record, there is no final report, and the time to keep that result counts from when ES closed the record. Runs that the copy does not know are runs without a record (section 7).",
-	"- When ES was stopped for longer than the runtime keeps a finished run, the report of a run that ended in between comes from its end record alone, and its output is not kept. Without an end record, its record is closed without a report.",
+	"- When ES was stopped for longer than the runtime keeps a finished run, the report of a run that ended in between comes from its end record alone, and its output from what the supervisor left. Without an end record, its record is closed without a report, and the owner gets the notice.",
+	"- What is only on a disk that fails is lost, until a store on another host has it.",
 	"## 10. What it does not bring",
 	"- No list of runs, no search and no route that serves the record. A later change may add a list of a caller's own runs on top of it.",
 	"- No access for anyone but the submitter. Whether the owner may read every run through ES is open (section 12).",
@@ -134,14 +144,15 @@ var runRecordText = []string{
 	"Each step is one change with its own tests:",
 	"1. The record of admission decisions, which this record names.",
 	"2. The opening and the handoff. Access is decided by the record.",
-	"3. The pass, the final report and the kept result. `status` answers from a final report.",
-	"4. The kept log, and deleting output after its time. They come together, so that ES never keeps a log without an end.",
-	"5. A second runtime, on the interface between ES and a runtime.",
+	"3. The supervisor's list of the result files.",
+	"4. The pass, the final report, the interface of the store for content, the kept result and the notice. `status` answers from a final report.",
+	"5. The log that the supervisor saves, the kept log, and deleting output after its time. They come together, so that ES never keeps a log without an end.",
+	"6. A second runtime, on the interface between ES and a runtime.",
 	"The schema of the installation database goes up by one format in step 2, and `run_record_docs_contract_test.go` fails when a table that it does not know joins that schema, so the code cannot land while this page still says that nothing is implemented.",
 	"## 12. Open questions for the owner",
 	"- Whether the owner may read every run through ES, and not only the runs that they submitted. A page that shows all runs needs it.",
 	"- Whether ES is ever to make a statement about a run that is signed or shown to others. Section 10 says what holds for one.",
-	"- The names that callers and the owner will see: \"run record\" itself, the fields and values of the record and of the answers in section 7, the setting for how long output is kept, and the commands that read and trim the record. This page describes them in words and fixes none. They are agreed before the code is written ([naming rules](../system_overview/naming.md), section 1).",
+	"- The names that callers and the owner will see: \"run record\" itself, the fields and values of the record and of the answers in section 7, the setting for how long output is kept, the place of the notices, and the commands that read and trim the record. This page describes them in words and fixes none. They are agreed before the code is written ([naming rules](../system_overview/naming.md), section 1).",
 }
 
 // runRecordPointers holds what other pages say about the run record: those that
@@ -161,7 +172,7 @@ var runRecordPointers = []struct {
 	},
 	{
 		submitRecoveryDoc,
-		"it is neither a lifecycle store nor a capability probe, and status, logs and results stay projected from Nomad. The [run record](run_record.md), which is not implemented either, uses the same pass (its section 6) and changes where they come from once a run has ended or Nomad no longer holds it (its section 7). It stays open while the claim can still send the run (its section 5).",
+		"it is neither a lifecycle store nor a capability probe, and status, logs and results stay projected from Nomad. The [run record](run_record.md), which is not implemented either, uses the same pass (its section 6) and changes where they come from once a run has ended or Nomad no longer holds it (its section 7). It stays open while the claim can still send the run and the run has no end record (its section 5).",
 	},
 	{
 		".docs/system_overview/architecture.md",
@@ -177,11 +188,11 @@ var runRecordPointers = []struct {
 	},
 	{
 		".docs/standing_rules/execution_admission_and_custody.md",
-		"One narrow exception is accepted and not implemented, to this rule and to every page that repeats it: once the time that the owner set for a finished run's result is over, or when the owner trims the record of that run, ES deletes the run's own result files in the staging folder, under the conditions of the [run record](../execution_lifecycle/run_record.md), section 9. The right to delete comes from the owner, who set the time or trims the record, not from the end of the run or from its result. Everything else of a run root stays retained.",
+		"One narrow exception is accepted and not implemented, to this rule and to every page that repeats it: once the time that the owner set for a finished run's output is over, or when the owner trims the record of that run, ES deletes the run's own output in the staging folder: its result files, and the log and the list of those files that ES's supervisor left. The conditions are those of the [run record](../execution_lifecycle/run_record.md), section 9. The right to delete comes from the owner, who set the time or trims the record, not from the end of the run or from its output. Everything else of a run root stays retained.",
 	},
 	{
 		".docs/standing_rules/execution_admission_and_custody.md",
-		"future reclamation requires a separately governed ES-owned design and cannot be inferred from lifecycle or retained-result facts. The one accepted exception, not implemented, is a finished run's own result files ([run record](../execution_lifecycle/run_record.md), section 9).",
+		"future reclamation requires a separately governed ES-owned design and cannot be inferred from lifecycle or retained-result facts. The one accepted exception, not implemented, is a finished run's own output ([run record](../execution_lifecycle/run_record.md), section 9).",
 	},
 	{
 		".docs/standing_rules/execution_admission_and_custody.md",
@@ -189,23 +200,23 @@ var runRecordPointers = []struct {
 	},
 	{
 		".docs/execution_lifecycle/implementation.md",
-		"result behavior never authorizes staging deletion. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own result files there once the time that the owner set for them is over, or when the owner trims the record.",
+		"result behavior never authorizes staging deletion. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own output there once the time that the owner set for it is over, or when the owner trims the record.",
 	},
 	{
 		".docs/execution_lifecycle/design.md",
-		"the current slice attempts no whole-run-root cleanup. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own result files there once the time that the owner set for them is over, or when the owner trims the record.",
+		"the current slice attempts no whole-run-root cleanup. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own output there once the time that the owner set for it is over, or when the owner trims the record.",
 	},
 	{
 		".docs/execution_lifecycle/es_execution_admission_model.md",
-		"without inferring deletion authority from lifecycle or result facts. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own result files there once the time that the owner set for them is over, or when the owner trims the record.",
+		"without inferring deletion authority from lifecycle or result facts. One exception is accepted and not implemented: the [run record](run_record.md), section 9, deletes a finished run's own output there once the time that the owner set for it is over, or when the owner trims the record.",
 	},
 	{
 		".docs/system_overview/contracts.md",
-		"or reclamation policy is selected. One exception is accepted and not implemented: the [run record](../execution_lifecycle/run_record.md), section 9, deletes a finished run's own result files there once the time that the owner set for them is over, or when the owner trims the record.",
+		"or reclamation policy is selected. One exception is accepted and not implemented: the [run record](../execution_lifecycle/run_record.md), section 9, deletes a finished run's own output there once the time that the owner set for it is over, or when the owner trims the record.",
 	},
 	{
 		".docs/system_overview/remote_alpha_beta_es_runtime_ownership_normalization.md",
-		"without deriving deletion authority from lifecycle or result facts. One exception is accepted and not implemented: the [run record](../execution_lifecycle/run_record.md), section 9, deletes a finished run's own result files there once the time that the owner set for them is over, or when the owner trims the record.",
+		"without deriving deletion authority from lifecycle or result facts. One exception is accepted and not implemented: the [run record](../execution_lifecycle/run_record.md), section 9, deletes a finished run's own output there once the time that the owner set for it is over, or when the owner trims the record.",
 	},
 }
 
@@ -213,7 +224,8 @@ const runRecordDecision = "- Run record (accepted direction, not implemented): E
 	"- It narrows the ban on a broad ES lifecycle store and does not lift it. The record never says that a run is waiting or running, holds no history of states and no list of attempts, and starts, retries, moves and stops nothing. The runtime stays the authority on whether a run that it holds goes on. " +
 	"- ES reads it to answer about a run, to decide who may ask, and to tell whether a `cancel` still has anything to stop, never to admit or refuse a request or to answer a resent submit. " +
 	"- It is separate from the record of admission decisions (Workstream D decision record): that one says what ES decided about a request, this one where a run went and how it ended. " +
-	"- ES keeps a finished run's result and log for 30 days, a time that the owner can change, and then deletes them, with the run's own result files in the staging folder and nothing else there. The record stays until the owner trims it, which deletes that output sooner. " +
+	"- ES keeps a finished run's result and log for 30 days, a time that the owner can change, and then deletes them, with the run's own output in the staging folder and nothing else there. The record stays until the owner trims it, which deletes that output sooner. " +
+	"- ES's supervisor leaves the log and a list of the result files in the run's own folder, and ES collects them whenever it is there. The facts go into ES's database, and logs and results into a store for content. Both are behind interfaces that name no host, so that neither ties ES to one host. " +
 	"- Whether the owner may read every run through ES, and the names in the record and in the answers, are open, and the owner decides them."
 
 var nestedListItem = regexp.MustCompile(`(?m)^[ \t]+(?:[-*+]|[0-9]+[.)])[ \t].*$`)

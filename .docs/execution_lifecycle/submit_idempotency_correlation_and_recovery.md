@@ -1506,7 +1506,8 @@ execution existed, and a key is never reused.
   results stay projected from Nomad. The [run record](run_record.md), which is
   not implemented either, uses the same pass (its section 6) and changes where
   they come from once a run has ended or Nomad no longer holds it (its section
-  7). It stays open while the claim can still send the run (its section 5).
+  7). It stays open while the claim can still send the run and the run has no
+  end record (its section 5).
 - Where ES proves that no request byte reached Nomad, because no connection
   was ever obtained, it records that durably and may dispatch again under a
   new first marker with the same `run_id` and job ID. Nomad's register-if-new

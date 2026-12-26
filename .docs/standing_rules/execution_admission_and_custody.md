@@ -648,11 +648,12 @@ content. One Nomad registration per unkeyed Submit does not deduplicate retries.
 
 One narrow exception is accepted and not implemented, to this rule and to every
 page that repeats it: once the time that the owner set for a finished run's
-result is over, or when the owner trims the record of that run, ES deletes the
-run's own result files in the staging folder, under the conditions of the
+output is over, or when the owner trims the record of that run, ES deletes the
+run's own output in the staging folder: its result files, and the log and the
+list of those files that ES's supervisor left. The conditions are those of the
 [run record](../execution_lifecycle/run_record.md), section 9. The right to
 delete comes from the owner, who set the time or trims the record, not from the
-end of the run or from its result. Everything else of a run root stays retained.
+end of the run or from its output. Everything else of a run root stays retained.
 
 **Acceptance boundaries selected on 2026-11-13:** the development-qualified
 source foundation above is an evidence disposition for the exact authenticated
@@ -911,7 +912,7 @@ following bounded slice rules without beginning the later semantic-plan repair:
   pressure, and operator burden. Automatic whole-run-root reclamation is not
   implemented; future reclamation requires a separately governed ES-owned
   design and cannot be inferred from lifecycle or retained-result facts. The one
-  accepted exception, not implemented, is a finished run's own result files
+  accepted exception, not implemented, is a finished run's own output
   ([run record](../execution_lifecycle/run_record.md), section 9).
 - Retained-result publication constructs, validates, normalizes, and syncs a
   complete temporary bundle, then publishes it with the existing platform

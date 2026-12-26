@@ -28,7 +28,7 @@ capacity pressure, sensitive-material residence, and operator burden without
 deriving deletion authority from lifecycle or result facts. One exception is
 accepted and not implemented: the
 [run record](../execution_lifecycle/run_record.md), section 9, deletes a finished
-run's own result files there once the time that the owner set for them is over, or
+run's own output there once the time that the owner set for it is over, or
 when the owner trims the record.
 
 ## Historical v1 treatment
