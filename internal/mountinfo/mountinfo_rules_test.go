@@ -12,7 +12,10 @@ func SharedTrustRulesEscapePath(path string) string {
 
 func SharedTrustRulesFormatRecord(record Record) string {
 	root := record.Root
-	if !record.IsNamespace() {
+	switch {
+	case root == "":
+		root = "//deleted" // no path: any root of that kind reads back the same
+	case !record.IsNamespace():
 		root = SharedTrustRulesEscapePath(root)
 	}
 	mountPoint := SharedTrustRulesEscapePath(record.MountPoint)
@@ -77,6 +80,26 @@ func TestSharedTrustRulesParseRecordAcceptsKernelForm(t *testing.T) {
 			"41 36 0:52 / /srv/remote rw,nosuid,nodev shared:9 master:2 - fuse.sshfs host: rw,user_id=1000",
 			Record{ID: 41, ParentID: 36, Major: 0, Minor: 52, Root: "/", MountPoint: "/srv/remote",
 				Type: "fuse.sshfs", Options: "rw,user_id=1000"},
+		},
+		{
+			"removed source",
+			"43 36 98:7 /a//deleted /mnt/a rw - ext3 /dev/root rw",
+			Record{ID: 43, ParentID: 36, Major: 98, Minor: 7, MountPoint: "/mnt/a", Type: "ext3", Options: "rw"},
+		},
+		{
+			"root with doubled slash",
+			"1 1 8:1 /a//b / rw - ext4 /dev/root rw",
+			Record{ID: 1, ParentID: 1, Major: 8, Minor: 1, MountPoint: "/", Type: "ext4", Options: "rw"},
+		},
+		{
+			"root with dot",
+			"1 1 8:1 /a/./b / rw - ext4 /dev/root rw",
+			Record{ID: 1, ParentID: 1, Major: 8, Minor: 1, MountPoint: "/", Type: "ext4", Options: "rw"},
+		},
+		{
+			"root with dotdot",
+			"1 1 8:1 /a/../b / rw - ext4 /dev/root rw",
+			Record{ID: 1, ParentID: 1, Major: 8, Minor: 1, MountPoint: "/", Type: "ext4", Options: "rw"},
 		},
 	}
 	for _, test := range cases {
@@ -173,10 +196,6 @@ func TestSharedTrustRulesParseRecordRefusesMalformedLines(t *testing.T) {
 		{"relative mount point", "1 1 8:1 / relative rw - ext4 /dev/root rw", badPath},
 		{"relative root", "1 1 8:1 relative / rw - ext4 /dev/root rw", badPath},
 		{"mount point with trailing slash", "1 1 8:1 / /mnt/ rw - ext4 /dev/root rw", badPath},
-		{"root with doubled slash", "1 1 8:1 /a//b / rw - ext4 /dev/root rw", badPath},
-		{"root with dot", "1 1 8:1 /a/./b / rw - ext4 /dev/root rw", badPath},
-		{"root with dotdot", "1 1 8:1 /a/../b / rw - ext4 /dev/root rw", badPath},
-		{"removed source", "43 36 98:7 /a//deleted /mnt/a rw - ext3 /dev/root rw", badPath},
 		{"non-nsfs label root", "1 1 8:1 mnt:[1] / rw - ext4 /dev/root rw", badPath},
 		{"unsupported escape", `1 1 8:1 /a\041b / rw - ext4 /dev/root rw`, unsupported},
 		{"truncated escape one digit", `1 1 8:1 /a\0 / rw - ext4 /dev/root rw`, truncated},
@@ -220,6 +239,7 @@ func FuzzSharedTrustRulesParseRecordRoundTrip(f *testing.F) {
 		"2 1 0:4 mnt:[01] /run/ns rw - nsfs nsfs rw",
 		"1 1 8 / / rw - ext4 /dev/root rw",
 		"36 35 98:7 / / rw - ext3 /dev/root rw - ext4 x y",
+		"43 36 98:7 /a//deleted /mnt/a rw - ext3 /dev/root rw",
 	}
 	for _, seed := range seeds {
 		f.Add(seed)
