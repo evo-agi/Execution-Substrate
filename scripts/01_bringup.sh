@@ -89,7 +89,20 @@ managed_pid() {
 
 pid_is_running() {
   local pid=$1
-  [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null
+  local kill_error
+
+  PID_IS_RUNNING_DENIED=""
+  [[ -n "${pid}" ]] || return 1
+  if kill_error="$(LC_ALL=C kill -0 "${pid}" 2>&1)"; then
+    return 0
+  fi
+  case "${kill_error}" in
+    *"not permitted"*)
+      PID_IS_RUNNING_DENIED="1"
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 require_bringup_common_env() {
@@ -243,6 +256,16 @@ wait_for_ars_storage_check() {
   echo "ARS launcher storage check passed"
 }
 
+remove_managed_pid_file() {
+  local service=$1
+  local pid_file=$2
+
+  if ! rm -f "${pid_file}" 2>/dev/null; then
+    echo "cannot remove the pid file ${pid_file} for ${service}; check ${PIDS_DIR} and run scripts/01_bringup.sh down again" >&2
+    return 1
+  fi
+}
+
 stop_managed_service() {
   local service=$1
   local pid_file
@@ -251,14 +274,24 @@ stop_managed_service() {
   local wait_seconds=10
   local container_name=""
 
-  pid_file="$(pid_file_for "${service}")"
-  pid="$(managed_pid "${service}")"
+  if ! pid_file="$(pid_file_for "${service}" 2>/dev/null)"; then
+    echo "cannot find the pid file for ${service}; check BRINGUP_DIR and run scripts/01_bringup.sh down again" >&2
+    return 1
+  fi
+  if ! pid="$(managed_pid "${service}" 2>/dev/null)"; then
+    echo "cannot read the pid file ${pid_file} for ${service}; check its permissions and run scripts/01_bringup.sh down again" >&2
+    return 1
+  fi
   if managed_service_uses_container "${service}" && declare -f control_plane_container_name >/dev/null 2>&1; then
-    container_name="$(control_plane_container_name "${service}")"
+    if ! container_name="$(control_plane_container_name "${service}" 2>/dev/null)" || [[ -z "${container_name}" ]]; then
+      echo "cannot determine the container name for ${service}; check that python3 -I works and run scripts/01_bringup.sh down again" >&2
+      return 1
+    fi
   fi
   if [[ "${service}" == "ars" ]]; then
     wait_seconds=60
   fi
+  PID_IS_RUNNING_DENIED=""
   if ! pid_is_running "${pid}"; then
     if [[ -n "${container_name}" ]]; then
       # The launcher is gone but its container may still run. docker stop lets
@@ -276,11 +309,15 @@ stop_managed_service() {
       fi
       docker rm -f "${container_name}" >/dev/null 2>&1 || true
     fi
-    rm -f "${pid_file}"
+    remove_managed_pid_file "${service}" "${pid_file}" || return 1
     if [[ -n "${container_name}" ]]; then
       wait_for_container_gone "${container_name}" || return 1
     fi
     return 0
+  fi
+  if [[ "${PID_IS_RUNNING_DENIED:-}" == "1" ]]; then
+    echo "cannot stop ${service}: pid ${pid} exists and this user may not signal it; run scripts/01_bringup.sh down as the user who started it" >&2
+    return 1
   fi
 
   echo "==> stopping ${service} (pid ${pid})"
@@ -301,7 +338,7 @@ stop_managed_service() {
   if [[ -n "${container_name}" ]]; then
     docker rm -f "${container_name}" >/dev/null 2>&1 || true
   fi
-  rm -f "${pid_file}"
+  remove_managed_pid_file "${service}" "${pid_file}" || return 1
   if [[ -n "${container_name}" ]]; then
     wait_for_container_gone "${container_name}" || return 1
   fi
@@ -309,9 +346,13 @@ stop_managed_service() {
 
 stop_started_services_on_failure() {
   local index
+  local status=0
   for ((index=${#STARTED_SERVICES[@]} - 1; index >= 0; index--)); do
-    stop_managed_service "${STARTED_SERVICES[index]}"
+    if ! stop_managed_service "${STARTED_SERVICES[index]}"; then
+      status=1
+    fi
   done
+  return "${status}"
 }
 
 handle_failure() {
@@ -408,7 +449,11 @@ cmd_down() {
       status=1
     fi
   done
-  echo "bring-up processes stopped"
+  if (( status == 0 )); then
+    echo "bring-up processes stopped"
+  else
+    echo "not all bring-up processes stopped" >&2
+  fi
   return "${status}"
 }
 

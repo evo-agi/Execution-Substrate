@@ -169,7 +169,7 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 			l, output, events, err := runESLauncherOverStateDir(t, test.arrange, test.fakeUID)
 			replace := strings.NewReplacer("{parent}", l.parent, "{host}", l.host, "{state}", l.state, "{proof}", filepath.Join(l.workspace, "proof")).Replace
 			if test.refusal == "" {
-				if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker run\n" {
+				if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker container\ndocker run\n" {
 					t.Fatalf("the launcher did not start ES: err=%v events=%q output=%q", err, events, output)
 				}
 				mount := "{state}:{state}:rw"
@@ -242,7 +242,7 @@ func TestESLauncherReadsStateDirInUTF8UnderALatin1Locale(t *testing.T) {
 		}
 		return stateDir
 	}, "", locale...)
-	if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker run\n" {
+	if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker container\ndocker run\n" {
 		t.Fatalf("the launcher did not start ES under %q: err=%v events=%q output=%q", locale, err, events, output)
 	}
 	assertESLauncherMounted(t, l, stateDir+":"+stateDir+":rw")
@@ -311,7 +311,7 @@ func TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot(t *testing.T) {
 		chownStateFixture(t, l.parent, 4242)
 		return l.state
 	}, "4242")
-	if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker run\n" {
+	if err != nil || events != "docker image\ndocker rm\ndocker container\ndocker container\ndocker run\n" {
 		t.Fatalf("the launcher did not start ES over a parent of its user 4242: err=%v events=%q output=%q", err, events, output)
 	}
 }
@@ -411,6 +411,7 @@ printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"rm -f"|"run --rm") exit 0 ;;
   "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
 esac
 exit 97
 `,

@@ -465,7 +465,7 @@ Stop all managed processes with:
 scripts/01_bringup.sh down
 ```
 
-Expect `bring-up processes stopped`.
+Expect `bring-up processes stopped`. If any process could not be stopped, `down` says on standard error that not all bring-up processes stopped and exits 1.
 
 This stops, in order:
 

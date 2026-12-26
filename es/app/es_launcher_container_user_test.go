@@ -45,11 +45,11 @@ func TestESLauncherContainerUser(t *testing.T) {
 			sudo = ""
 		}
 		return "docker image\nroot-check check\n" + sudo + "paths-check 0" + launcher +
-			"\ndocker rm\ndocker container\ndocker run\n"
+			"\ndocker rm\ndocker container\ndocker container\ndocker run\n"
 	}
 	genericEvents := func(uid string) string {
 		return idCalls + "docker image\npaths-check " + uid + launcher +
-			"\ndocker rm\ndocker container\ndocker run\n"
+			"\ndocker rm\ndocker container\ndocker container\ndocker run\n"
 	}
 
 	for _, test := range []struct {
@@ -137,6 +137,7 @@ printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"rm -f") exit 0 ;;
   "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
   "run --rm")
     for arg in "$@"; do printf '%s\n' "$arg"; done > "$LAUNCHER_RUN_ARGS"
     exit 0 ;;

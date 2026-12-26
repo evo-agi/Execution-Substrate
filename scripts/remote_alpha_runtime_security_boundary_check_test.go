@@ -1219,7 +1219,10 @@ python3)
   modprobe_dirs="\"$d/etc/modprobe.d\", \"$d/lib/modprobe.d\", \"$d/usr/lib/modprobe.d\""
   sed -e "s|\"/etc/modprobe.d\", \"/lib/modprobe.d\", \"/usr/lib/modprobe.d\"|${modprobe_dirs}|" \
     -e "s|https://127.0.0.1:4646|https://127.0.0.1:${FAKE_NOMAD_PORT:-1}|" \
-    -e "s|HTTP_TIMEOUT_SECONDS = 3|HTTP_TIMEOUT_SECONDS = ${FAKE_NOMAD_TIMEOUT_SECONDS:-3}|" | exec __REAL_PYTHON__ "$@";;
+    -e "s|HTTP_TIMEOUT_SECONDS = 3|HTTP_TIMEOUT_SECONDS = ${FAKE_NOMAD_TIMEOUT_SECONDS:-3}|" \
+    -e "s|        super().connect()|        super().connect(); time.sleep(float(os.environ.get('FAKE_NOMAD_CONNECT_DELAY_SECONDS', '0'))); \
+os.environ['FAKE_NOMAD_CONNECT_DELAY_SECONDS'] = '0'|" \
+    | exec __REAL_PYTHON__ "$@";;
 dnf|yum) [ "$1" = updateinfo ] && [ "$2" = info ] && [ -f "$d/$n/$4" ] && { cat "$d/$n/$4"; exit "$(cat "$d/$n-rc" 2>/dev/null || echo 0)"; }; exit 1;;
 lsmod) if [ -f "$d/lsmod" ]; then cat "$d/lsmod"; else echo Header; fi; exit 0;;
 modinfo) [ -f "$d/modinfo" ] && { cat "$d/modinfo"; exit 0; }; exit 1;;

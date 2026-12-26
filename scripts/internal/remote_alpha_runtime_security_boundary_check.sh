@@ -242,16 +242,16 @@ MAX_ANSWER_BYTES = 16 * 1024 * 1024
 
 
 class _DeadlineRaw(io.RawIOBase):
-    def __init__(self, sock, deadline, release):
+    def __init__(self, sock: socket.socket, deadline: float, release) -> None:
         self._sock = sock
         self._deadline = deadline
         self._release = release
         self._released = False
 
-    def readable(self):
+    def readable(self) -> bool:
         return True
 
-    def readinto(self, buffer):
+    def readinto(self, buffer) -> int:
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("timed out")
@@ -261,7 +261,7 @@ class _DeadlineRaw(io.RawIOBase):
         except (TimeoutError, socket.timeout):
             raise TimeoutError("timed out") from None
 
-    def close(self):
+    def close(self) -> None:
         if not self._released:
             self._released = True
             self._sock.close()
@@ -270,13 +270,20 @@ class _DeadlineRaw(io.RawIOBase):
 
 
 class _DeadlineSocket:
-    def __init__(self, sock, deadline):
+    def __init__(self, sock, deadline: float) -> None:
         self._sock = sock
         self._deadline = deadline
         self._open_files = 0
 
-    def sendall(self, data):
-        self._sock.sendall(data)
+    def sendall(self, data) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+        try:
+            self._sock.sendall(data)
+        except (TimeoutError, socket.timeout):
+            raise TimeoutError("timed out") from None
 
     def makefile(self, mode="r", buffering=None, *args, **kwargs):
         if "r" in mode and "b" in mode:
@@ -284,18 +291,18 @@ class _DeadlineSocket:
             return io.BufferedReader(_DeadlineRaw(self._sock, self._deadline, self._release_file))
         return self._sock.makefile(mode, buffering, *args, **kwargs)
 
-    def _release_file(self):
+    def _release_file(self) -> None:
         self._open_files -= 1
 
-    def close(self):
+    def close(self) -> None:
         if self._open_files == 0:
             self._sock.close()
 
 
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     def connect(self):
-        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
         super().connect()
+        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
         self.sock = _DeadlineSocket(self.sock, deadline)
 
 

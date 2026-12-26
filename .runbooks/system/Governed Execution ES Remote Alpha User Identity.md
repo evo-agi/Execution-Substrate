@@ -227,7 +227,7 @@ What a `check` outcome means:
 | `not_authenticated` (401) | TLS passed, but the certificate is not an acceptable caller identity | compare the certificate with `install`'s checks; issue a new one |
 | `not_allowed` (403) | authenticated, but `user/$NAME` is not on that service's allowlist | run `allow`; after `revoke` this is the expected outcome |
 | `server_not_trusted` | this machine does not trust the server certificate | pass the right `--server-ca` |
-| `unreachable` | no TCP connection | check `BOX_ADDR`, the port and the network path |
+| `unreachable` | no connection, no whole answer in time, or an answer over 64 KiB | check `BOX_ADDR`, the port, the network path and that the service answers |
 
 ## Notes
 

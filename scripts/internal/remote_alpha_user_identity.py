@@ -144,7 +144,9 @@ class Layout:
     # After a restart, wait this long, read the unit, wait again and require
     # the same main process.
     settle_seconds: float = 3.0
-    # One deadline for each check request, from connection to the last byte.
+    # One deadline for each check request, from the end of the TLS handshake
+    # to the last answer byte, covering sending the request and the whole
+    # answer. Connecting and the handshake keep the limits they had before.
     request_timeout_seconds: float = 15.0
     cert_attention_days: int = 14
     ca_attention_days: int = 30
@@ -3242,7 +3244,7 @@ MAX_RESPONSE_BYTES = 64 * 1024
 
 
 class _DeadlineRaw(io.RawIOBase):
-    def __init__(self, sock, deadline: float, release) -> None:
+    def __init__(self, sock: socket.socket, deadline: float, release) -> None:
         self._sock = sock
         self._deadline = deadline
         self._release = release
@@ -3276,7 +3278,14 @@ class _DeadlineSocket:
         self._open_files = 0
 
     def sendall(self, data) -> None:
-        self._sock.sendall(data)
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+        try:
+            self._sock.sendall(data)
+        except (TimeoutError, socket.timeout):
+            raise TimeoutError("timed out") from None
 
     def makefile(self, mode="r", buffering=None, *args, **kwargs):
         if "r" in mode and "b" in mode:
@@ -3302,7 +3311,6 @@ def call_service(L: Layout, host: str, port: int, service: str, cert_path: str, 
     ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
     method, path = ES_CHECK if service == "es" else AGS_CHECK
     conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=L.request_timeout_seconds)
-    deadline = time.monotonic() + L.request_timeout_seconds
     try:
         try:
             conn.connect()
@@ -3314,6 +3322,7 @@ def call_service(L: Layout, host: str, port: int, service: str, cert_path: str, 
                     "detail": f"TLS handshake refused ({exc.reason or exc}); the server does not trust this certificate's CA, or the certificate is invalid"}
         except OSError as exc:
             return {"outcome": "unreachable", "status": 0, "detail": f"cannot connect to {host}:{port}: {exc.strerror or exc}"}
+        deadline = time.monotonic() + L.request_timeout_seconds
         conn.sock = _DeadlineSocket(conn.sock, deadline)
         try:
             headers = {"Accept": "application/json"}
@@ -3328,9 +3337,11 @@ def call_service(L: Layout, host: str, port: int, service: str, cert_path: str, 
             if len(body) > MAX_RESPONSE_BYTES:
                 limit_kib = MAX_RESPONSE_BYTES // 1024
                 return {"outcome": "unreachable", "status": 0,
-                        "detail": f"cannot connect to {host}:{port}: answer is larger than {limit_kib} KiB"}
+                        "detail": f"the answer from {host}:{port} is larger than {limit_kib} KiB"}
         except (TimeoutError, socket.timeout):
-            return {"outcome": "unreachable", "status": 0, "detail": f"cannot connect to {host}:{port}: timed out"}
+            seconds = f"{float(L.request_timeout_seconds):g}"
+            return {"outcome": "unreachable", "status": 0,
+                    "detail": f"no whole answer from {host}:{port} within {seconds} seconds"}
         except (ssl.SSLError, ConnectionError, http.client.HTTPException) as exc:
             return {"outcome": "client_certificate_refused", "status": 0,
                     "detail": f"the server closed the connection after the handshake ({exc.__class__.__name__}); with TLS 1.3 this is how a refused client certificate shows"}

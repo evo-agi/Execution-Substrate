@@ -94,6 +94,7 @@ printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"rm -f"|"run --rm") exit 0 ;;
   "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
 esac
 exit 97
 `), 0o700); err != nil {

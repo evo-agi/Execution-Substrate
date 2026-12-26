@@ -98,19 +98,45 @@ PY
 }
 
 # wait_for_container_gone waits until Docker no longer has a container with
-# this name. A container started with --rm stays in the way while Docker
-# removes it: docker stop returns when its program has ended, docker rm -f
-# fails while that removal is under way already, and docker run --name fails
-# with "the container name is already in use" until the container is gone.
-# Docker's own failure to answer is not proof that the container is gone; the
-# failure is ignored here as the stop and rm failures are, and the script
-# goes on as it did before.
+# this name, for at most 30 seconds of elapsed time: slow docker calls count,
+# not only the pauses between them. A container started with --rm stays in
+# the way while Docker removes it: docker stop returns when its program has
+# ended, docker rm -f fails while that removal is under way already, and
+# docker run --name fails with "the container name is already in use" until
+# the container is gone. When docker container inspect fails, Docker is asked
+# once whether the exact name is still there: an answer without the container
+# means it is gone, and no answer prints one line on standard error and
+# returns 2. A container still there after the wait prints one line and
+# returns 1. Without a docker command it returns 0, as before.
 wait_for_container_gone() {
   local container_name=$1
   local waited=0
+  local started="${SECONDS}"
+  local listing
+  local name
+  local listed
 
-  while docker container inspect "${container_name}" >/dev/null 2>&1; do
-    if ((waited >= 120)); then
+  if ! command -v docker >/dev/null 2>&1; then
+    return 0
+  fi
+  while true; do
+    if ! docker container inspect "${container_name}" >/dev/null 2>&1; then
+      if ! listing="$(docker container ls -a --filter "name=^/${container_name}$" --format '{{.Names}}' 2>/dev/null)"; then
+        echo "Docker did not answer, so it is not known whether the container ${container_name} is gone;" \
+          "check that Docker is reachable and run the command again" >&2
+        return 2
+      fi
+      listed=0
+      while IFS= read -r name; do
+        if [[ "${name}" == "${container_name}" ]]; then
+          listed=1
+        fi
+      done <<<"${listing}"
+      if (( listed == 0 )); then
+        return 0
+      fi
+    fi
+    if (( waited >= 120 || SECONDS - started >= 30 )); then
       echo "container ${container_name} still exists after waiting for it to be removed; remove it with: docker rm -f ${container_name}" >&2
       return 1
     fi

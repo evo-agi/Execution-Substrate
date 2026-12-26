@@ -222,7 +222,14 @@ class _DeadlineSocket:
         self._open_files = 0
 
     def sendall(self, data) -> None:
-        self._sock.sendall(data)
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(remaining)
+        try:
+            self._sock.sendall(data)
+        except (TimeoutError, socket.timeout):
+            raise TimeoutError("timed out") from None
 
     def makefile(self, mode="r", buffering=None, *args, **kwargs):
         if "r" in mode and "b" in mode:
@@ -249,13 +256,16 @@ class _NomadsConnection(http.client.HTTPSConnection):
         self._tls = tls
 
     def connect(self) -> None:
-        deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
         # The TCP connection only (there is never a proxy tunnel: the opener
-        # has no proxies), then the owner check, then TLS.
+        # has no proxies), then the owner check, then TLS. The request
+        # deadline starts after the handshake and covers the request and the
+        # whole answer; connecting and the handshake keep the socket timeout
+        # they had before.
         http.client.HTTPConnection.connect(self)
         try:
             require_nomads_socket(self.sock, self._nomad_uid, self._base)
             self.sock = self._tls.wrap_socket(self.sock, server_hostname=self.host)
+            deadline = time.monotonic() + HTTP_TIMEOUT_SECONDS
             self.sock = _DeadlineSocket(self.sock, deadline)
         except BaseException:
             self.close()

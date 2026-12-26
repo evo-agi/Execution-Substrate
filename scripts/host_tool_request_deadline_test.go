@@ -35,11 +35,35 @@ mod.require_nomads_socket = lambda sock, nomad_uid, base: None
 sys.exit(mod.main(sys.argv[3:]))
 `
 
-const userIdentityCallServiceDriver = `import importlib.util, json, sys
+const nomadACLSlowConnectDriver = `import http.client, importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("nomad_acl", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+mod.HTTP_TIMEOUT_SECONDS = float(sys.argv[2])
+mod.require_nomads_socket = lambda sock, nomad_uid, base: None
+real_connect = http.client.HTTPConnection.connect
+def slow_connect(self):
+    time.sleep(float(os.environ["NOMAD_ACL_CONNECT_DELAY_SECONDS"]))
+    real_connect(self)
+http.client.HTTPConnection.connect = slow_connect
+nomad = mod.Nomad(sys.argv[3], sys.argv[4], 0)
+status, payload = nomad.request("GET", sys.argv[5])
+print(f"{status} {payload.decode()}")
+`
+
+const userIdentityCallServiceDriver = `import importlib.util, json, os, sys, time
 spec = importlib.util.spec_from_file_location("ra_user_identity", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
+delay = float(os.environ.get("USER_IDENTITY_CONNECT_DELAY_SECONDS", "0"))
+if delay > 0:
+    real_connect = mod.http.client.HTTPSConnection.connect
+    def slow_connect(self):
+        time.sleep(delay)
+        real_connect(self)
+    mod.http.client.HTTPSConnection.connect = slow_connect
 with open(sys.argv[2], encoding="utf-8") as layout_file:
     layout = mod.Layout(**json.load(layout_file))
 result = mod.call_service(
@@ -513,6 +537,23 @@ type hostToolDeadlineUserIdentityResult struct {
 	Detail  string `json:"detail"`
 }
 
+func startHostToolDeadlineAnswerServer(t *testing.T, material NomadCheckTimeLimitTLSMaterial, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusOK)
+		_, _ = writer.Write([]byte(body))
+	}))
+	server.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{material.Certificate},
+	}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return server
+}
+
 func runUserIdentityCallService(
 	t *testing.T,
 	layoutPath string,
@@ -522,6 +563,7 @@ func runUserIdentityCallService(
 	certFile string,
 	keyFile string,
 	serverCA string,
+	extraEnv ...string,
 ) hostToolDeadlineUserIdentityResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -542,7 +584,7 @@ func runUserIdentityCallService(
 		serverCA,
 	)
 	command.Dir = executionSubstrateRepoRoot
-	command.Env = []string{"PATH=" + os.Getenv("PATH")}
+	command.Env = append([]string{"PATH=" + os.Getenv("PATH")}, extraEnv...)
 	command.WaitDelay = 5 * time.Second
 	output, err := command.CombinedOutput()
 	if ctx.Err() != nil {
@@ -600,7 +642,8 @@ func TestUserIdentityServiceCallDeadline(t *testing.T) {
 				t, layoutPath, host, port, "es", certFile, keyFile, material.CAFile,
 			)
 			elapsed := time.Since(start)
-			wantDetail := fmt.Sprintf("cannot connect to %s:%s: timed out", host, port)
+			limitSeconds := strconv.FormatFloat(row.limit.Seconds(), 'f', -1, 64)
+			wantDetail := fmt.Sprintf("no whole answer from %s:%s within %s seconds", host, port, limitSeconds)
 			if result.Outcome != "unreachable" || result.Status != 0 || result.Detail != wantDetail {
 				t.Fatalf(
 					"%s: result=%+v, want outcome unreachable, status 0, detail %q",
@@ -649,13 +692,178 @@ func TestUserIdentityServiceCallRefusesOversizedAnswer(t *testing.T) {
 	result := runUserIdentityCallService(
 		t, layoutPath, host, port, "es", certFile, keyFile, material.CAFile,
 	)
-	wantDetail := fmt.Sprintf("cannot connect to %s:%s: answer is larger than 64 KiB", host, port)
+	wantDetail := fmt.Sprintf("the answer from %s:%s is larger than 64 KiB", host, port)
 	if result.Outcome != "unreachable" || result.Status != 0 || result.Detail != wantDetail {
 		t.Fatalf(
 			"oversized answer: result=%+v, want outcome unreachable, status 0, detail %q",
 			result,
 			wantDetail,
 		)
+	}
+}
+
+func TestNomadACLRequestDeadlineStartsAfterHandshake(t *testing.T) {
+	const limit = 2 * time.Second
+	const delay = 3 * time.Second
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	server := startHostToolDeadlineAnswerServer(t, material, `{"ok":true}`)
+	host, port := hostToolDeadlineHostPort(t, server.URL)
+	address := "https://" + host + ":" + port
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(
+		ctx,
+		"python3",
+		"-I",
+		"-c",
+		nomadACLSlowConnectDriver,
+		repoPath("scripts/internal/nomad_acl.py"),
+		strconv.FormatFloat(limit.Seconds(), 'f', -1, 64),
+		address,
+		material.CAFile,
+		"/v1/agent/self",
+	)
+	command.Dir = executionSubstrateRepoRoot
+	command.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"NOMAD_ACL_CONNECT_DELAY_SECONDS=" + strconv.FormatFloat(delay.Seconds(), 'f', -1, 64),
+	}
+	command.WaitDelay = 5 * time.Second
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("python timed out: %v\n%s", ctx.Err(), output)
+	}
+	if err != nil || strings.TrimSpace(string(output)) != `200 {"ok":true}` {
+		t.Fatalf("slow connect then an immediate answer: err=%v output=%q, want HTTP 200 with the answer", err, output)
+	}
+}
+
+func TestRuntimeSecurityBoundaryNomadConnectDeadlineStartsAfterHandshake(t *testing.T) {
+	const limit = 2 * time.Second
+	const delay = 3 * time.Second
+	host := newRuntimeSecurityBoundaryFakeHost(t)
+	dataDir := newRuntimeSecurityBoundaryFakeData(t)
+	configPath, workloadPath, _ := writeRuntimeSecurityBoundaryStandardConfig(t, host)
+	args := []string{"--config-path", configPath, "--workload-zone-config-path", workloadPath}
+	standIn := &runtimeSecurityBoundaryNomadStandIn{}
+	caPath, port := startRuntimeSecurityBoundaryNomadServer(t, http.HandlerFunc(standIn.handler), "tls13")
+	extraEnv := []string{
+		"NOMAD_CACERT=" + caPath,
+		"FAKE_NOMAD_PORT=" + port,
+		"FAKE_NOMAD_TIMEOUT_SECONDS=" + strconv.FormatFloat(limit.Seconds(), 'f', -1, 64),
+		"FAKE_NOMAD_CONNECT_DELAY_SECONDS=" + strconv.FormatFloat(delay.Seconds(), 'f', -1, 64),
+	}
+	stdout, stderr, code := runRuntimeSecurityBoundaryFakeHostWithin(
+		t, host, dataDir, 60*time.Second, extraEnv, args...,
+	)
+	if code != 1 {
+		t.Fatalf("code=%d stderr=%q, want exit 1", code, stderr)
+	}
+	parsed := parseRuntimeSecurityBoundaryOutput(t, []byte(stdout))
+	nomad := mustJSONMapField(t, mustJSONMapField(t, parsed, "runtime_chain"), "nomad")
+	apiError := fmt.Sprint(nomad["api_error"])
+	if apiError != "" || nomad["agent_api_observed"] != true || nomad["node_api_observed"] != true {
+		t.Fatalf("slow connect then immediate answers: api_error=%q agent_observed=%v node_observed=%v",
+			apiError, nomad["agent_api_observed"], nomad["node_api_observed"])
+	}
+	if got := standIn.take(); len(got) != 3 {
+		t.Fatalf("requests = %q, want three answered requests", got)
+	}
+}
+
+func TestUserIdentityServiceCallDeadlineStartsAfterHandshake(t *testing.T) {
+	const limit = 2 * time.Second
+	const delay = 3 * time.Second
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	certFile, keyFile := hostToolDeadlineClientPair(t, material)
+	server := startHostToolDeadlineAnswerServer(t, material, `{}`)
+	host, port := hostToolDeadlineHostPort(t, server.URL)
+	layoutPath := hostToolDeadlineLayout(t, limit)
+	result := runUserIdentityCallService(
+		t,
+		layoutPath,
+		host,
+		port,
+		"es",
+		certFile,
+		keyFile,
+		material.CAFile,
+		"USER_IDENTITY_CONNECT_DELAY_SECONDS="+strconv.FormatFloat(delay.Seconds(), 'f', -1, 64),
+	)
+	if result.Outcome != "authorized" || result.Status != 200 ||
+		result.Detail != "ES accepted the caller and returned its contract" {
+		t.Fatalf("slow connect then an immediate answer: result=%+v, want authorized with HTTP 200", result)
+	}
+}
+
+const hostToolDeadlineSocketDriver = `import io, socket, sys, time
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8").read()
+    start = text.index("class _DeadlineRaw")
+    rest = text[start:]
+    end = len(rest)
+    for marker in ("\nclass _NomadsConnection", "\nclass _DeadlineHTTPSConnection", "\ndef call_service"):
+        index = rest.find(marker)
+        if index >= 0:
+            end = min(end, index)
+    namespace = {"io": io, "socket": socket, "time": time}
+    exec(rest[:end], namespace)
+    deadline_socket = namespace["_DeadlineSocket"]
+    class FakeSocket:
+        def __init__(self, failure=None):
+            self.timeouts = []
+            self.sent = []
+            self.failure = failure
+        def settimeout(self, value):
+            self.timeouts.append(value)
+        def sendall(self, data):
+            self.sent.append(data)
+            if self.failure is not None:
+                raise self.failure
+    expired = FakeSocket()
+    try:
+        deadline_socket(expired, time.monotonic() - 1).sendall(b"request")
+    except TimeoutError as error:
+        assert str(error) == "timed out", (path, error)
+    else:
+        raise AssertionError(f"{path}: expired sendall did not time out")
+    assert expired.sent == [], (path, expired.sent)
+    alive = FakeSocket()
+    deadline_socket(alive, time.monotonic() + 5).sendall(b"request")
+    assert alive.sent == [b"request"], (path, alive.sent)
+    assert len(alive.timeouts) == 1 and 0 < alive.timeouts[0] <= 5, (path, alive.timeouts)
+    timed_out = FakeSocket(failure=socket.timeout("synthetic send timeout"))
+    try:
+        deadline_socket(timed_out, time.monotonic() + 5).sendall(b"request")
+    except TimeoutError as error:
+        assert str(error) == "timed out", (path, error)
+    else:
+        raise AssertionError(f"{path}: socket timeout was not mapped to TimeoutError")
+print("ok")
+`
+
+func TestHostToolRequestDeadlineSocketsBoundSending(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	command := exec.CommandContext(
+		ctx,
+		"python3",
+		"-I",
+		"-c",
+		hostToolDeadlineSocketDriver,
+		repoPath("scripts/internal/remote_alpha_user_identity.py"),
+		repoPath("scripts/internal/nomad_acl.py"),
+		repoPath("scripts/internal/remote_alpha_runtime_security_boundary_check.sh"),
+	)
+	command.Dir = executionSubstrateRepoRoot
+	command.Env = []string{"PATH=" + os.Getenv("PATH")}
+	command.WaitDelay = 5 * time.Second
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("python timed out: %v\n%s", ctx.Err(), output)
+	}
+	if err != nil || strings.TrimSpace(string(output)) != "ok" {
+		t.Fatalf("deadline sockets: err=%v output=%q", err, output)
 	}
 }
 

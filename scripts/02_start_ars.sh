@@ -39,7 +39,11 @@ ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/contr
 # storage leaves the next one with its writes stopped until the host reboots.
 docker stop -t 60 "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-wait_for_container_gone "${CONTAINER_NAME}" || exit 1
+wait_status=0
+wait_for_container_gone "${CONTAINER_NAME}" || wait_status=$?
+if (( wait_status == 1 )); then
+  exit 1
+fi
 # scripts/01_bringup.sh stops this launcher with SIGTERM to its child processes
 # and to the launcher, waits for the launcher to end, and then removes ARS's
 # container by name. During the check, that container is the check's own, so
