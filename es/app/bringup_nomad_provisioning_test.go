@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testacl"
 )
 
 // bringupNomad is a workspace in which the functions of scripts/01_bringup.sh
@@ -277,7 +279,8 @@ esac
 // TestBringupProvisionsNomadBeforeItStartsItForItsClients: the order of the
 // steps, what each gets, and what is left when one of them fails.
 func TestBringupProvisionsNomadBeforeItStartsItForItsClients(t *testing.T) {
-	const cmdUp = `for step in require_bringup_common_env check_docker_ready ensure_control_plane_image probe_control_plane_host_loopback verify_es_staging_invariant verify_ars_storage_for_operator wait_for_ars_storage_check wait_for_service_ready check_workload_zone_vault_blob resolve_value; do
+	const cmdUp = `umask 000
+for step in require_bringup_common_env check_docker_ready ensure_control_plane_image probe_control_plane_host_loopback verify_es_staging_invariant verify_ars_storage_for_operator wait_for_ars_storage_check wait_for_service_ready check_workload_zone_vault_blob resolve_value; do
   eval "${step}() { :; }"
 done
 control_plane_operator_user() { echo 1:1; }
@@ -386,6 +389,8 @@ cmd_up`
 				env = append(env, test.env, "WAIT=1")
 			}
 			bringup := newBringupNomad(t, workspace, bin, env...)
+			// Neither the umask nor what a folder inherits opens what bring-up writes.
+			testacl.ShareNewFiles(t, workspace)
 			// What an earlier run left in the folder goes away.
 			left := filepath.Join(bringup.dir, "nomad-provisioning", "left")
 			if err := os.MkdirAll(filepath.Dir(left), 0o755); err != nil {
@@ -393,6 +398,22 @@ cmd_up`
 			}
 			if err := os.WriteFile(left, nil, 0o600); err != nil {
 				t.Fatal(err)
+			}
+			// Whoever still has one of its files open does not write into the new one.
+			override, log := filepath.Join(bringup.dir, "nomad-client-overrides.hcl"), filepath.Join(bringup.dir, "logs", "nomad.log")
+			for _, folder := range []string{filepath.Dir(log), filepath.Join(bringup.dir, "nomad-acl")} {
+				if err := os.Mkdir(folder, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var earlier []*os.File
+			for _, path := range []string{override, log} {
+				file, err := os.Create(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				earlier = append(earlier, file)
 			}
 			output, err := bringup.run(t, cmdUp)
 			t.Cleanup(func() {
@@ -429,6 +450,30 @@ cmd_up`
 			}
 			if _, err := os.Lstat(filepath.Dir(left)); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("the folder for provisioning is still there: %v", err)
+			}
+			for _, folder := range []string{"", "pids", "logs", "nomad-acl", "../es"} {
+				path := filepath.Join(bringup.dir, folder)
+				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o700 || testacl.Has(t, path) {
+					t.Errorf("%s is not its owner's only: %v %v", path, info, err)
+				}
+			}
+			files := []string{log, filepath.Join(bringup.dir, "pids", "nomad.pid")}
+			if strings.HasPrefix(test.env, "NOMAD_CLIENT_CPU") {
+				files = append(files, override)
+			}
+			for _, file := range earlier {
+				if _, err := file.WriteString("written later"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, path := range files {
+				content, err := os.ReadFile(path)
+				if err != nil || strings.Contains(string(content), "written later") {
+					t.Errorf("%s holds what was written into an earlier one: %q %v", path, content, err)
+				}
+				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+					t.Errorf("%s is not its owner's only: %v %v", path, info, err)
+				}
 			}
 			seen, err := os.ReadFile(filepath.Join(bringup.dir, "seen"))
 			if err != nil {

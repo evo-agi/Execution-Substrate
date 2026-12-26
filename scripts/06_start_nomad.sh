@@ -26,7 +26,8 @@ if [[ -n "${NOMAD_CLIENT_CPU_TOTAL_COMPUTE:-}" ]]; then
   override_dir="${BRINGUP_DIR:-$(pwd)/.tmp/bringup}"
   override_path="${override_dir}/nomad-client-overrides.hcl"
   mkdir -p "${override_dir}"
-  cat >"${override_path}" <<EOF
+  rm -f "${override_path}"
+  (umask 077 && cat >"${override_path}") <<EOF
 client {
   cpu_total_compute = ${NOMAD_CLIENT_CPU_TOTAL_COMPUTE}
 }

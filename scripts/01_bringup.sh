@@ -26,7 +26,8 @@ Usage:
 Environment:
   BRINGUP_PROFILE=full|prepare-only   default: full
   BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root; up refuses one that
-                                      someone other than root and you can write or replace
+                                      someone other than root and you can write or replace,
+                                      and makes it yours only (mode 0700)
   READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency; ARS's starts
                                       once its launcher's storage check has passed
 
@@ -166,12 +167,9 @@ provision_bringup_nomad_acl() {
   else
     es_owner="$(control_plane_operator_user ES)" || return 1
   fi
-  # The mode set below is the last folder's alone. ES refuses a folder above
-  # its token that its group or others can write.
-  (umask g-w,o-w && mkdir -p "${acl_dir}") || return 1
-  chmod 0700 "${acl_dir}"
+  private_folder "${acl_dir}" || return 1
   if [[ ! -d "$(dirname "${es_token_file}")" ]]; then
-    (umask g-w,o-w && mkdir -p -m 0700 "$(dirname "${es_token_file}")") || return 1
+    private_folder "$(dirname "${es_token_file}")" || return 1
   fi
   # A later config file cannot turn this setting off again, and with it Nomad
   # also takes RPC without TLS. Nomad reads its name in any letter case, and with
@@ -233,7 +231,8 @@ start_managed_service() {
     echo "${service} is already running under ${pid_file}" >&2
     return 1
   fi
-  rm -f "${pid_file}"
+  rm -f "${pid_file}" "${log_file}"
+  (umask 077 && : >"${pid_file}" && : >"${log_file}")
 
   echo "==> starting ${service}"
   echo "logs: ${log_file}"
@@ -348,7 +347,6 @@ cmd_up() {
   ars_container_user="$(control_plane_operator_user ARS)"
 
   make_bringup_dir
-  mkdir -p "${PIDS_DIR}" "${LOGS_DIR}"
   check_docker_ready
   ensure_control_plane_image "${LOGS_DIR}/control-plane-image-build.log"
   probe_control_plane_host_loopback

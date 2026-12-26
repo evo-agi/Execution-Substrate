@@ -6,15 +6,19 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testacl"
 )
 
 const bringupDirAdvice = ` (.docs/system_overview/configuration.md, "Paths a service trusts"); if another user could write it until now, name a new folder instead` + "\n"
 
 // TestBringupHoldsItsFolderToTheRuleForTrustedPaths: up holds a BRINGUP_DIR
 // that its caller names to the rule of configuration.md, "Paths a service
-// trusts", before it writes there. It takes the default one as it is.
+// trusts", before it writes there. Then it makes the folder and those in it for
+// their owner only, whatever the umask, an earlier start or an access control
+// list on the folder above it says.
 func TestBringupHoldsItsFolderToTheRuleForTrustedPaths(t *testing.T) {
-	const upToDocker = `umask 002
+	const upToDocker = `umask 000
 require_bringup_common_env() { :; }
 control_plane_operator_user() { echo 1:1; }
 check_docker_ready() { echo "went on"; exit 0; }
@@ -27,10 +31,14 @@ cmd_up`
 		modes  map[string]uint32 // folders made before
 		link   string            // a link to the folder "real"
 		clone  bool              // the workspace is the repository
+		acl    bool              // new files in the folder "above" inherit an access control list
 		refuse string            // with WS for the workspace
 	}{
 		{name: "a new folder", dir: "new/state"},
 		{name: "a folder of the caller", dir: "state", modes: map[string]uint32{"state": 0o755}},
+		{name: "a folder that an earlier start left open", dir: "state", modes: map[string]uint32{"state": 0o755, "state/pids": 0o777, "state/logs": 0o777}},
+		{name: "a new folder that inherits a list", dir: "above/state", modes: map[string]uint32{"above": 0o755}, acl: true},
+		{name: "a folder with a list", dir: "above/state", modes: map[string]uint32{"above": 0o755, "above/state": 0o755, "above/state/pids": 0o755}, acl: true},
 		{name: "its group can write it", dir: "state", modes: map[string]uint32{"state": 0o775},
 			refuse: "BRINGUP_DIR WS/state on this host has mode 0775: remove its group and other write permission (chmod go-w)"},
 		{name: "others can write it", dir: "state", modes: map[string]uint32{"state": 0o757},
@@ -51,13 +59,16 @@ cmd_up`
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"above", "real", "state", ".tmp", ".tmp/bringup", ".tmp/other"} {
+			for _, name := range []string{"above", "above/state", "above/state/pids", "real", "state", "state/pids", "state/logs", ".tmp", ".tmp/bringup", ".tmp/other"} {
 				if mode, ok := test.modes[name]; ok {
 					if err := os.Mkdir(filepath.Join(workspace, name), 0o700); err != nil {
 						t.Fatal(err)
 					}
 					if err := os.Chmod(filepath.Join(workspace, name), os.FileMode(mode)); err != nil {
 						t.Fatal(err)
+					}
+					if name == "above" && test.acl {
+						testacl.ShareNewFiles(t, filepath.Join(workspace, name))
 					}
 				}
 			}
@@ -83,20 +94,25 @@ cmd_up`
 				if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
 					t.Errorf("bring-up wrote into the folder that it refused: %v %v", left, err)
 				}
+				if info, err := os.Stat(dir); err != nil || (test.link == "" && test.modes[test.dir] != 0 && info.Mode().Perm() != os.FileMode(test.modes[test.dir]).Perm()) {
+					t.Errorf("bring-up changed the folder that it refused: %v %v", info, err)
+				}
 				return
 			}
 			if err != nil || output != "went on\n" {
 				t.Fatalf("err=%v output=%q, want bring-up to go on", err, output)
 			}
-			if _, made := test.modes[test.dir]; !made {
-				for folder := dir; folder != workspace; folder = filepath.Dir(folder) {
-					info, err := os.Stat(folder)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if info.Mode().Perm() != 0o755 {
-						t.Errorf("bring-up made %s with mode %04o, want 0755", folder, info.Mode().Perm())
-					}
+			want := map[string]os.FileMode{dir: 0o700, filepath.Join(dir, "pids"): 0o700, filepath.Join(dir, "logs"): 0o700}
+			for folder := filepath.Dir(dir); folder != workspace; folder = filepath.Dir(folder) {
+				want[folder] = 0o755
+			}
+			for folder, mode := range want {
+				info, err := os.Stat(folder)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != mode || (mode == 0o700 && testacl.Has(t, folder)) {
+					t.Errorf("bring-up leaves %s with mode %04o and an access control list: %v, want %04o and none", folder, info.Mode().Perm(), testacl.Has(t, folder), mode)
 				}
 			}
 		})

@@ -135,7 +135,12 @@ can write.
   same rule, for root and that caller, before it writes there: it keeps its
   Nomad's config and tokens, the services' process IDs and their logs in that
   folder. The default one, `.tmp/bringup`, lies in the repository beside the
-  scripts that use it, and is not looked at.
+  scripts that use it, so `up` only takes the write permission for `.tmp` from
+  its group and others. Then `up` makes the folder, and each folder that it
+  makes in it, for its owner only: mode 0700 and no access control list. It
+  does so at every start and removes a list that it finds, one for new files
+  included, so name a folder that holds nothing else, and run `check`, `down`
+  and `scripts/70_diagnostics.sh` as the same user.
 - Where a service runs as root, as ES does in supported-local, and the
   launcher does not, the launcher runs that check as root through `sudo -n`
   when sudo asks for no password, because the retained-result key may lie in

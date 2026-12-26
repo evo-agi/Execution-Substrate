@@ -316,7 +316,7 @@ func TestBringUpDocsSayWhenItsNomadAnswers(t *testing.T) {
 	)
 	assertContainsAll(t, "the full profile's Nomad", compactText(mustRead(t, bringUpRunbookPath)),
 		"In the first start Nomad answers only bring-up, which provisions its access control and so writes the token file ES reads (`nomad.token_file`); then bring-up stops it and starts it for its clients.",
-		"- makes `BRINGUP_DIR`, where it keeps its own state. A folder that you name there must be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), \"Paths a service trusts\"); the refusal begins with `Bring-up start refused:`. The default, `.tmp/bringup` in this repository, is taken as it is",
+		"- makes `BRINGUP_DIR`, where it keeps its own state, for you only: mode 0700 and no access control list, also when the folder exists. A folder that you name there must hold nothing else and be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), \"Paths a service trusts\"); the refusal begins with `Bring-up start refused:`. The default is `.tmp/bringup` in this repository",
 	)
 }
 
