@@ -1905,7 +1905,9 @@ func runLinuxSetupQualifyDisplayCheck(
 systemctl() { return 0; }
 restart_nomad() { return 0; }
 docker_ready_for_operator() { return 0; }
+save_nomad_management_token() { return 0; }
 bootstrap_nomad_acl() { return 0; }
+finish_nomad_first_start() { return 0; }
 require_nomad_listener() { return 0; }
 cleanup_tempfiles() { rm -f "$@"; }
 nomad_curl() {

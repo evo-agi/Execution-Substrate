@@ -319,13 +319,13 @@ func TestClientFailuresRulesAfterAcceptAdviceKeepsLeadSuffixAndCause(t *testing.
 	if !strings.HasPrefix(next, acceptedLead+"Check request JSON") {
 		t.Errorf("accepted HTTP advice got wrong lead or category advice: %s", next)
 	}
-	for _, want := range []string{"For artifact_fact_conflict, retrying unchanged is refused again", "scripts/70_diagnostics.sh --category input"} {
-		if !strings.Contains(next, want) {
-			t.Errorf("accepted HTTP advice lacks %q: %s", want, next)
-		}
+	if want := "scripts/70_diagnostics.sh --category input"; !strings.Contains(next, want) {
+		t.Errorf("accepted HTTP advice lacks %q: %s", want, next)
 	}
-	if strings.Contains(next, "before retrying") {
-		t.Errorf("accepted HTTP advice asks to retry after accept: %s", next)
+	for _, retry := range []string{"before retrying", "For artifact_fact_conflict"} {
+		if strings.Contains(next, retry) {
+			t.Errorf("accepted HTTP advice asks to retry after accept, with %q: %s", retry, next)
+		}
 	}
 }
 
