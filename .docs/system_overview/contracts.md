@@ -1192,7 +1192,11 @@ Current successful response shapes:
   result-publication failure. Closing held descriptors does not delete it.
 - Authenticated result capture is separate from retained staging. Retention
   increases disk use and sensitive-material residence; no TTL, garbage
-  collector, operator deletion authority, or reclamation policy is selected.
+  collector, operator deletion authority, or reclamation policy is selected. One
+  exception is accepted and not implemented: the
+  [run record](../execution_lifecycle/run_record.md), section 9, deletes a
+  finished run's own result files there once the time that the owner set for them
+  is over, or when the owner trims the record.
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad

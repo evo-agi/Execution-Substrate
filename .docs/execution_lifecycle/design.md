@@ -291,7 +291,10 @@ This is intentionally not a general output platform. It does not create callback
   success, failure, cancellation, loss, ambiguity, unknown provider evidence,
   and result-publication success, absence, conflict, or failure grant no
   staging deletion authority, and the current slice attempts no whole-run-root
-  cleanup.
+  cleanup. One exception is accepted and not implemented: the
+  [run record](run_record.md), section 9, deletes a finished run's own result
+  files there once the time that the owner set for them is over, or when the
+  owner trims the record.
 - Retained result bundles are ES-owned opaque output artifacts, not durable lifecycle records or orchestration state.
 
 ## 7. Bounded slice rules
@@ -334,6 +337,11 @@ These rules are active today, but they should be treated as scoped slice design 
 - No ES-owned checkpoint, review, or terminal-finalization model
 
 These absences are part of the current design shape, not missing implementation work.
+
+One exception is accepted and not implemented: the [run record](run_record.md).
+ES keeps one record for each run that it admits, and looks after the open ones
+in one read-only pass. It is no lifecycle-state store, and the pass repairs,
+retries and schedules nothing.
 
 Selected for the reliable keyed path, not implemented yet
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
