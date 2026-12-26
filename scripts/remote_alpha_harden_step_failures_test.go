@@ -334,6 +334,18 @@ hardening_test_start() {
   printf 'Umask:\t%s\n' "${umask}" >"${process}/status"
   sed -n 's/^ExecStart=.* argv\[\]=\([^;]*\) ;.*/\1/p' <<<"${shown}" | tr ' ' '\0' >"${process}/cmdline"
 }
+# systemctl show prints only what it is asked for. Without --all it leaves out
+# the targets that are not active; here these are all but the first.
+hardening_test_targets() {
+  local targets="${HARDENING_TEST_TARGETS:-}" line
+  [[ -n "${targets}" ]] || targets="$(command systemctl "$@")"
+  [[ "$*" == "show default.target *.target --all "* ]] || targets=${targets%%$'\n\n'*}
+  while IFS= read -r line; do
+    if [[ -z "${line}" || " $* " == *" -p ${line%%=*} "* ]]; then
+      printf '%s\n' "${line}"
+    fi
+  done <<<"${targets}"
+}
 systemctl() {
   local step="main: systemctl $*"
   if [[ "$1" == "daemon-reload" && -n "${hardening_test_restarted:-}" ]]; then
@@ -361,6 +373,11 @@ systemctl() {
   fi
   if [[ "$1 ${2:-}" == "is-enabled ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" && -n "${HARDENING_TEST_ENABLED:-}" ]]; then
     printf '%s\n' "${HARDENING_TEST_ENABLED}"
+    return
+  fi
+  if [[ "$1 ${2:-}" == "show default.target" ]]; then
+    hardening_test_targets "$@"
+    [[ -z "${HARDENING_TEST_TARGETS_UNREADABLE:-}" ]]
     return
   fi
   if [[ "$1 ${2:-}" == "show ${HARDENING_TEST_UNIT:-${REMOTE_ALPHA_SERVICE_NAME}}.service" ]]; then
@@ -1511,6 +1528,84 @@ func TestRemoteAlphaHardeningServiceStartsWithTheHost(t *testing.T) {
 				}
 				if got := nestedMap(t, readJSONFile(t, host.summary), "service"); got["enabled"] != false {
 					t.Errorf("the summary's service is %v, want it not enabled", got)
+				}
+			})
+		}
+	}
+}
+
+// hardeningHostTargets is what systemctl show says of the targets of a host that
+// starts the service.
+func hardeningHostTargets(service string) string {
+	return `Names=graphical.target default.target
+Requires=multi-user.target
+Wants=display-manager.service
+BindsTo=
+Upholds=
+LoadState=loaded
+
+Names=multi-user.target
+Requires=basic.target
+Wants=ssh.service ` + service + `.service
+BindsTo=
+Upholds=
+LoadState=loaded
+
+Names=basic.target
+Requires=sysinit.target
+Wants=sockets.target
+BindsTo=
+Upholds=
+LoadState=loaded`
+}
+
+// systemd calls a service enabled for any target, also for one that is masked
+// or that does not start with the host. So the tool follows the targets from
+// default.target. An answer that systemctl did not finish counts as none.
+func TestRemoteAlphaHardeningHostStartsTheService(t *testing.T) {
+	t.Parallel()
+	for _, service := range []string{"ags", "ars", "egs"} {
+		host := hardeningHostTargets(service)
+		for _, state := range []struct {
+			name, env string
+			passes    bool
+		}{
+			{name: "another service has a similar name", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, " "+service+".service", " old-"+service+".service "+service+".service.d", 1)},
+			{name: "nothing wants the target", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "Requires=multi-user.target", "Requires=muti-user.target", 1)},
+			{name: "the target is masked", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, "LoadState=loaded\n\nNames=basic", "LoadState=masked\n\nNames=basic", 1)},
+			{name: "only basic.target pulls in the target", env: "HARDENING_TEST_TARGETS=" + strings.Replace(host, " "+service+".service", "", 1) + `
+
+Names=sockets.target
+Wants=` + service + `.service
+LoadState=loaded`},
+			{name: "the targets cannot be read whole", env: "HARDENING_TEST_TARGETS_UNREADABLE=yes"},
+			{name: "each way to pull in a target", passes: true, env: "HARDENING_TEST_TARGETS=" + `Names=c.target
+BindsTo=default.target
+Upholds=` + service + `.service
+LoadState=loaded
+
+Names=b.target
+BindsTo=c.target
+LoadState=loaded
+
+Names=a.target default.target
+Wants=b.target
+LoadState=loaded`},
+		} {
+			t.Run(service+"/"+state.name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, state.env)
+				if state.passes {
+					if err != nil {
+						t.Errorf("the tool ended with %v, want it to pass; it printed:\n%s", err, output)
+					}
+					return
+				}
+				host.requireFailedChecks(t, output, err)
+				want := fmt.Sprintf("cannot find a target that starts with the host and wants %[1]s.service, so the host may start without the service; read its WantedBy= line with: systemctl cat %[1]s.service\n", service)
+				if !strings.HasPrefix(output, want) {
+					t.Errorf("the tool printed:\n%s\nwant it to begin with:\n%s", output, want)
 				}
 			})
 		}

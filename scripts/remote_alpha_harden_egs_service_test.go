@@ -85,6 +85,11 @@ exit 2
       printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
+      default.target)
+        cat <<'EOF'
+`+hardeningHostTargets("egs")+`
+EOF
+        ;;
       egs.service)
         cat <<'EOF'
 User=egs

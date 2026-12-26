@@ -1413,7 +1413,7 @@ remote_alpha_egs_hardening_service_meta() {
   local service=$1
   local unit="${service}.service"
   local binary_path="" config_path="" umask=""
-  local shown="" enabled="" pid="" process_account="" process=""
+  local shown="" enabled="" targets="" pid="" process_account="" process=""
 
   if [[ "${service}" == "${REMOTE_ALPHA_SERVICE_NAME}" ]]; then
     binary_path="${REMOTE_ALPHA_BINARY_PATH}"
@@ -1425,6 +1425,7 @@ remote_alpha_egs_hardening_service_meta() {
   # runs as root by default.
   shown="$(systemctl show "${unit}" -p User -p Group -p UMask -p ExecStart -p FragmentPath -p LoadState -p ActiveState -p SubState -p MainPID 2>/dev/null)" || shown=""
   enabled="$(systemctl is-enabled "${unit}" 2>/dev/null)" || true
+  targets="$(systemctl show default.target '*.target' --all -p Names -p LoadState -p Requires -p Wants -p BindsTo -p Upholds 2>/dev/null)" || targets=""
   pid="$(sed -n 's/^MainPID=//p' <<<"${shown}")"
   if [[ "${pid:-0}" != "0" ]]; then
     process_account="$(stat -c '%U:%G' "/proc/${pid}" 2>/dev/null)" || true
@@ -1432,17 +1433,32 @@ remote_alpha_egs_hardening_service_meta() {
   fi
 
   python3 -I - "${service}" "${umask}" "${binary_path}" "${config_path}" \
-    "${shown}" "${enabled}" "${process_account}" "${process}" <<'PY'
+    "${shown}" "${enabled}" "${targets}" "${process_account}" "${process}" <<'PY'
 import json
 import sys
 
-service, umask, binary_path, config_path, shown, enabled, process_account, process = sys.argv[1:]
+service, umask, binary_path, config_path, shown, enabled, targets, process_account, process = sys.argv[1:]
 name = f"{service}.service"
 account = f"{service}:{service}"
 own = bool(binary_path)
 unit = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
 user, group = (unit[key] or "root(default)" if key in unit else "" for key in ("User", "Group"))
 active = unit.get("ActiveState") == "active"
+loaded = {}
+for block in targets.split("\n\n"):
+    target = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+    if target.get("LoadState") == "loaded":
+        loaded.update(dict.fromkeys(target.get("Names", "").split(), target))
+# What starts with the host: default.target, and what a target of these pulls in.
+# A masked target pulls in nothing. What basic.target pulls in does not count:
+# services start after it, and systemd can leave out one that is wanted there.
+started, found = {"basic.target"}, ["default.target"]
+while found:
+    word = found.pop()
+    if word not in started:
+        started.add(word)
+        for key in ("Requires", "Wants", "BindsTo", "Upholds"):
+            found += loaded.get(word, {}).get(key, "").split()
 process_umask = next((line[6:].strip() for line in process.splitlines() if line.startswith("Umask:")), "")
 
 faults = []
@@ -1460,6 +1476,8 @@ else:
         faults.append(f"{name} is not active; read why with: systemctl status {name}")
     if own and enabled != "enabled":
         faults.append(f"systemctl is-enabled {name} says {enabled or 'nothing'} instead of enabled, so the service does not start with the host; read its unit with: systemctl cat {name}")
+    elif own and name not in started:
+        faults.append(f"cannot find a target that starts with the host and wants {name}, so the host may start without the service; read its WantedBy= line with: systemctl cat {name}")
 
     again = f"read its unit with: systemctl cat {name}, then run this tool again"
     if not own:

@@ -187,6 +187,7 @@ case "$*" in
     # The other services are stopped.
     printf 'User=%%s\nGroup=%%s\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n' "${2%%.service}" "${2%%.service}"
     ;;
+  "show default.target "*) echo '%[8]s' ;;
   "show "*) show_other "$@" ;;
   "is-enabled "*) echo enabled ;;
   "list-dependencies --reverse --all --plain --full %[4]s.service") list_needing %[4]s.service ;;
@@ -201,7 +202,7 @@ if [ "$1" = daemon-reload ]; then
   { echo UMask=0022; cat %[1]q; echo "$SERVICE_DROPIN_TEST_OTHER_FILE"; } >%[3]q
 fi
 [ "$1" != "$SERVICE_DROPIN_TEST_FAIL" ] && [ "$*" != "$SERVICE_DROPIN_TEST_FAIL" ]
-`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, serviceUnit, root))
+`, h.dropin, h.log, filepath.Join(root, "loaded"), helper.service, serviceDropinPID, serviceUnit, root, hardeningHostTargets(helper.service)))
 	writeExecutable(t, h.bin, "stat", fmt.Sprintf(`#!/bin/sh
 case "$*" in
   '-c %%U:%%G /proc/%s') [ ! -e %q ] || { echo "${SERVICE_DROPIN_TEST_PROCESS-%[3]s:%[3]s}"; exit 0; } ;;

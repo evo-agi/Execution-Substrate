@@ -5911,7 +5911,11 @@ the files themselves:
   umask `0027`. A `+` or `!` before the program in `ExecStart=` is a failed check
   too, because systemd then starts it as root whatever `User=` says. The service
   must be active, and `systemctl is-enabled` must say `enabled`, so that it
-  starts with the host.
+  starts with the host. A target that starts with the host must also want it,
+  because systemd says `enabled` even when the target in the unit's `WantedBy=`
+  line is masked or does not start with the host. The targets that
+  `basic.target` pulls in, such as `sockets.target`, do not count: a service
+  starts after them, so systemd can leave it out when one of them wants it.
 - The three helpers check the account of the other services among AGS, ARS, EGS
   and ES in the same way. One of them that is stopped has no process, and its
   next start decides. `validation.<service>_service_posture` has the result as
