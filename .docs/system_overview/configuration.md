@@ -115,8 +115,8 @@ can write.
 - On Linux the rule also follows the mounts on the way to a path, by the table
   that the kernel shows the service (`/proc/self/mountinfo`; the check needs
   Linux 5.8 or later). A bind mount shows a file or folder under a second name,
-  so the folders above its source are held to the rule too. When another mount
-  hides the source and no other name shows it, the service does not start: the
+  so the folders above its source are held to the rule too. When the check
+  finds that another mount hides the source, the service does not start: the
   next bind mount takes what has the source's name then, and nothing shows what
   that will be. Unmount the one that hides it, or bind the source under its own
   name. In a systemd unit that hides a folder with `TemporaryFileSystem=` or
