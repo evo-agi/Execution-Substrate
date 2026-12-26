@@ -2452,26 +2452,31 @@ func TestBringupChecksRulesRuntimeProfileGCDurability(t *testing.T) {
 			BringupChecksRulesRequireEmptyDir(t, run.temp)
 		}
 	})
+	const (
+		notFalse = "missing nomad docker plugin setting gc.image = false for enabled runtime profile image(s): image:tag"
+		answer   = "nomad agent self answer config.Plugins[0]"
+	)
 	for _, tc := range []struct {
 		name    string
 		plugins string
+		refusal string
 	}{
-		{"gc image true", `[{"Name":"docker","Config":{"gc":{"image":true}}}]`},
-		{"gc image missing", `[{"Name":"docker","Config":{"gc":{}}}]`},
-		{"gc image zero", `[{"Name":"docker","Config":{"gc":{"image":0}}}]`},
-		{"two gc blocks", `[{"Name":"docker","Config":{"gc":[{"image":false},{"image":true}]}}]`},
-		{"empty gc list", `[{"Name":"docker","Config":{"gc":[]}}]`},
-		{"two docker plugins", `[{"Name":"docker","Config":{"gc":{"image":false}}},{"Name":"docker","Config":{"gc":{"image":true}}}]`},
-		{"non-dict plugin", `["docker"]`},
+		{"gc image true", `[{"Name":"docker","Config":{"gc":{"image":true}}}]`, notFalse},
+		{"gc image missing", `[{"Name":"docker","Config":{"gc":{}}}]`, notFalse},
+		{"gc image zero", `[{"Name":"docker","Config":{"gc":{"image":0}}}]`, notFalse},
+		{"two gc blocks", `[{"Name":"docker","Config":{"gc":[{"image":false},{"image":true}]}}]`,
+			answer + ".Config.gc must be an object or a one-element list"},
+		{"empty gc list", `[{"Name":"docker","Config":{"gc":[]}}]`,
+			answer + ".Config.gc must be an object or a one-element list"},
+		{"two docker plugins", `[{"Name":"docker","Config":{"gc":{"image":false}}},{"Name":"docker","Config":{"gc":{"image":true}}}]`, notFalse},
+		{"non-dict plugin", `["docker"]`, answer + " must be an object"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := BringupChecksRulesWriteAgentSelf(t, agent(tc.plugins))
 			logFile := filepath.Join(t.TempDir(), "curl.log")
 			env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
 			run := BringupChecksRulesRunGCPolicy(t, profilePath, env)
-			refusal := "runtime profile image durability: missing nomad docker plugin setting " +
-				"gc.image = false for enabled runtime profile image(s): image:tag"
-			BringupChecksRulesRequireRefusal(t, run, refusal)
+			BringupChecksRulesRequireRefusal(t, run, "runtime profile image durability: "+tc.refusal)
 			if strings.Contains(run.stderr, "Traceback") {
 				t.Fatalf("gc refusal printed a traceback:\n%s", run.stderr)
 			}
@@ -2537,18 +2542,17 @@ func TestBringupChecksRulesWorkloadEgressLine(t *testing.T) {
 			BringupChecksRulesRequireRefusal(t, run, name+" is not JSON; ES refuses such a file")
 		}
 	})
-	t.Run("non-object policy blocks yield no unrestricted rule", func(t *testing.T) {
-		want := "workload_egress_unrestricted=false (no workload grant rule gives the egress lane unrestricted)\n"
-		for _, config := range []string{
-			`{"admission_policy":"text"}`,
-			`{"admission_policy":{"workload_grants":"text"}}`,
-			`{"admission_policy":{"workload_grants":{"rules":["unrestricted"]}}}`,
+	t.Run("policy blocks of the wrong type are refused", func(t *testing.T) {
+		for config, field := range map[string]string{
+			`{"admission_policy":"text"}`:                                         "admission_policy",
+			`{"admission_policy":{"workload_grants":"text"}}`:                     "admission_policy.workload_grants",
+			`{"admission_policy":{"workload_grants":{"rules":["unrestricted"]}}}`: "admission_policy.workload_grants.rules[0]",
 		} {
 			path := write("wrong-type-"+fmt.Sprint(len(config))+".json", config)
 			run := BringupChecksRulesCall(t, "workload_egress_line", []string{path}, nil, nil)
-			BringupChecksRulesRequireSuccess(t, run)
-			if run.stdout != want || run.stderr != "" {
-				t.Fatalf("config %s printed %q / %q, want %q", config, run.stdout, run.stderr, want)
+			BringupChecksRulesRequireRefusal(t, run, "es config: "+field+" must be an object in "+path)
+			if run.stdout != "" {
+				t.Fatalf("config %s was refused and printed %q", config, run.stdout)
 			}
 		}
 	})
@@ -3232,16 +3236,20 @@ func TestBringupChecksRulesWorkloadZoneVaultBlobSummary(t *testing.T) {
 		BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob answer is not valid JSON")
 		for _, body := range []string{"[]", "null", `"x"`} {
 			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob is missing vault_config")
+			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob answer is not a JSON object")
 			if strings.Contains(run.stderr, "Traceback") {
 				t.Fatalf("top-level %s printed a traceback:\n%s", body, run.stderr)
 			}
 		}
 	})
-	t.Run("missing vault_config", func(t *testing.T) {
-		for _, body := range []string{`{}`, `{"vault_config":[]}`, `{"vault_config":null}`} {
+	t.Run("missing or wrong vault_config", func(t *testing.T) {
+		for body, refusal := range map[string]string{
+			`{}`:                    "is missing vault_config",
+			`{"vault_config":null}`: "is missing vault_config",
+			`{"vault_config":[]}`:   "has invalid vault_config",
+		} {
 			run := BringupChecksRulesRunVaultSummary(t, []byte(body), "digest-42")
-			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob is missing vault_config")
+			BringupChecksRulesRequireRefusal(t, run, "workload-zone vault blob "+refusal+"\n")
 		}
 	})
 	t.Run("vault address must be https with a host", func(t *testing.T) {

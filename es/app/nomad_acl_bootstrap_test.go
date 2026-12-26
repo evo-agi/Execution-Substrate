@@ -376,7 +376,7 @@ func TestNomadACLToolSendsNothingToAPortHolder(t *testing.T) {
 	// (Nomad runs as root) while another account holds the port. Here the
 	// holder is the test's user and root comes from passwordless sudo.
 	if os.Geteuid() != 0 && exec.Command("sudo", "-n", "true").Run() == nil {
-		output, err := exec.Command("sudo", "-n", "python3", "-I", nomadACLToolPath(), "provision",
+		output, err := exec.Command("sudo", "-n", "python3", "-I", "-B", nomadACLToolPath(), "provision",
 			"--addr", standIn.URL, "--ca-file", standIn.material.caFile, "--leader-wait-seconds", "1",
 			"--management-token-file", filepath.Join(aclDir, "root-management-token"),
 			"--es-token-file", filepath.Join(aclDir, "root-es-token"), "--es-token-owner", "0:0").CombinedOutput()

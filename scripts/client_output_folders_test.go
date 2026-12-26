@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -59,6 +60,104 @@ var clientOutputFolders = []clientOutputFolder{
 			"A bundle is a new directory that only the caller can open.",
 		},
 	},
+}
+
+const (
+	clientOutputFolderOtherAccount    = 4242
+	clientOutputFolderOldNextStep     = "Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry."
+	clientOutputFolderSandboxNextStep = "The script cannot tell accounts apart in this sandbox, so run it outside the sandbox and retry."
+)
+
+// clientOutputFolderOwnerPython is a stand-in for python3 that can report one
+// folder as another account and choose what the overflow user file says. It
+// runs the helper's own code from stdin like the real interpreter does.
+const clientOutputFolderOwnerPython = `#!/bin/sh
+PATH=${PATH#*:}
+shift 2
+exec python3 -I -c '
+import builtins
+import io
+import os
+import sys
+
+code = sys.stdin.read()
+overflow_text = os.environ.get("OVERFLOWUID_TEXT")
+owner_path = os.environ.get("OWNER_PATH", "")
+owner_uid = int(os.environ.get("OWNER_UID", "-1"))
+look = os.lstat
+real_open = builtins.open
+
+def fake_open(file, *args, **kwargs):
+    if os.fspath(file) == "/proc/sys/kernel/overflowuid":
+        if overflow_text == "missing":
+            raise FileNotFoundError(2, "No such file or directory", file)
+        if overflow_text == "unreadable":
+            raise PermissionError(13, "Permission denied", file)
+        if overflow_text == "directory":
+            raise IsADirectoryError(21, "Is a directory", file)
+        if overflow_text == "empty":
+            return io.StringIO("")
+        if overflow_text == "malformed":
+            return io.StringIO("not-a-number\n")
+        if overflow_text is not None:
+            return io.StringIO(overflow_text)
+    return real_open(file, *args, **kwargs)
+
+def altered_look(path, *args, **kwargs):
+    info = look(path, *args, **kwargs)
+    if owner_path and os.fspath(path) == owner_path:
+        values = list(info)
+        values[4] = owner_uid
+        return os.stat_result(values)
+    return info
+
+builtins.open = fake_open
+os.lstat = altered_look
+exec(compile(code, "check", "exec"))
+' "$@"
+`
+
+func installClientOutputFolderOwnerPython(t *testing.T, bin string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte(clientOutputFolderOwnerPython), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func clientOutputFolderEnv(extra ...string) []string {
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "SUDO_UID=") {
+			env = append(env, entry)
+		}
+	}
+	return append(env, extra...)
+}
+
+func requireClientOutputFolderRefusal(t *testing.T, output string, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("wanted a refusal, got success:\n%s", output)
+	}
+	if output != want {
+		t.Errorf("refusal (exit error %v) does not match:\ngot:\n%s\nwant:\n%s", err, output, want)
+	}
+}
+
+func clientOutputFolderOverflowUID(t *testing.T) (int, bool) {
+	t.Helper()
+	text, err := os.ReadFile("/proc/sys/kernel/overflowuid")
+	if os.IsNotExist(err) {
+		return 0, false
+	}
+	if err != nil {
+		t.Fatalf("read /proc/sys/kernel/overflowuid: %v", err)
+	}
+	uid, err := strconv.Atoi(strings.TrimSpace(string(text)))
+	if err != nil {
+		t.Fatalf("parse /proc/sys/kernel/overflowuid %q: %v", text, err)
+	}
+	return uid, true
 }
 
 // clientPrivateTempDir is the real path of a new temporary folder that a helper
@@ -200,7 +299,8 @@ func TestDiagnosticsOutputDirOptionNamesTheBundlesParent(t *testing.T) {
 // A helper sends requests from its folder, so it makes none where another
 // account could put a different folder in its place.
 func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
-	const everyone, group, other = "can be changed by every account", "can be changed by its group", "belongs to another account (uid 65534)"
+	const everyone, group = "can be changed by every account", "can be changed by its group"
+	other := fmt.Sprintf("belongs to another account (uid %d)", clientOutputFolderOtherAccount)
 	for _, tool := range clientOutputFolders {
 		t.Run(filepath.Base(tool.script), func(t *testing.T) {
 			for _, tc := range []struct {
@@ -232,8 +332,8 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 				{name: "one of root's that its group can write", mode: 0o775, ofRoot: true, base: "shared/mine", problem: group},
 				{name: "one that its group can write and that is sticky", mode: 0o1770, base: "shared"},
 				{name: "one that its group and others can only read", mode: 0o755, base: "shared"},
-				{name: "one of another account", mode: 0o755, owner: remoteAlphaOutputDirOtherAccount, base: "shared/mine", problem: other},
-				{name: "a sticky one of another account", mode: 0o1777, owner: remoteAlphaOutputDirOtherAccount, base: "shared", problem: other},
+				{name: "one of another account", mode: 0o755, owner: clientOutputFolderOtherAccount, base: "shared/mine", problem: other},
+				{name: "a sticky one of another account", mode: 0o1777, owner: clientOutputFolderOtherAccount, base: "shared", problem: other},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					ws := newClientStubWorkspace(t)
@@ -263,7 +363,8 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					if tc.base == "link" {
 						base = mine
 					}
-					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base + " is refused: " + shared + " " + tc.problem + "\nnext: Run chmod go-w on the folder named last if it is yours, or name another output folder, then retry.\n"
+					want := tool.phase + ": failed\nfailure category: invalid input\nmessage: the output folder " + base +
+						" is refused: " + shared + " " + tc.problem + "\nnext: " + clientOutputFolderOldNextStep + "\n"
 					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
 						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s", run.exitCode, stubCallPaths(run.calls), want, run.output)
 					}
@@ -273,6 +374,145 @@ func TestClientHelpersRefuseAnOutputFolderThatOthersCanChange(t *testing.T) {
 					requireEmptyDir(t, mine)
 					if entries, err := os.ReadDir(shared); err != nil || len(entries) != 1 {
 						t.Errorf("%s holds %v (%v), want nothing new", shared, entries, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+// When a folder below / belongs to the overflow user, or / itself is refused,
+// the helper cannot tell accounts apart in a sandbox and says to run there
+// instead of naming a chmod. A folder of another account keeps the old step,
+// and a machine without /proc/sys/kernel/overflowuid treats every owner as
+// another account.
+func TestClientOutputFolderRefusalNamesASandboxWhenAccountsCannotBeToldApart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rootFolder bool
+		ownerUID   string
+		overflow   string
+		next       string
+	}{
+		{
+			name:     "an overflow owner below the root",
+			ownerUID: "4242",
+			overflow: "4242\n",
+			next:     clientOutputFolderSandboxNextStep,
+		},
+		{
+			name:       "the root folder with another overflow user configured",
+			rootFolder: true,
+			ownerUID:   "4242",
+			overflow:   "65534\n",
+			next:       clientOutputFolderSandboxNextStep,
+		},
+		{
+			name:       "the root folder without an overflow user file",
+			rootFolder: true,
+			ownerUID:   "65534",
+			overflow:   "missing",
+			next:       clientOutputFolderSandboxNextStep,
+		},
+		{
+			name:     "another account below the root",
+			ownerUID: "4242",
+			overflow: "65534\n",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "another account below the root without an overflow user file",
+			ownerUID: "65534",
+			overflow: "missing",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "an overflow user file that cannot be read",
+			ownerUID: "65534",
+			overflow: "unreadable",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "an empty overflow user file",
+			ownerUID: "65534",
+			overflow: "empty",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "a malformed overflow user file",
+			ownerUID: "65534",
+			overflow: "malformed",
+			next:     clientOutputFolderOldNextStep,
+		},
+		{
+			name:     "an overflow user file that is a directory",
+			ownerUID: "65534",
+			overflow: "directory",
+			next:     clientOutputFolderOldNextStep,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := clientPrivateTempDir(t)
+			bin := filepath.Join(dir, "bin")
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			installClientOutputFolderOwnerPython(t, bin)
+			shared := filepath.Join(dir, "shared")
+			if err := os.Mkdir(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ownerPath := shared
+			if tc.rootFolder {
+				ownerPath = "/"
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("SUDO_UID", "")
+			t.Setenv("OWNER_PATH", ownerPath)
+			t.Setenv("OWNER_UID", tc.ownerUID)
+			t.Setenv("OVERFLOWUID_TEXT", tc.overflow)
+			output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", shared, "run")
+			want := "test: failed\nfailure category: invalid input\nmessage: the output folder " + shared +
+				" is refused: " + ownerPath + " belongs to another account (uid " + tc.ownerUID + ")\nnext: " + tc.next
+			requireClientOutputFolderRefusal(t, output, err, want)
+			requireEmptyDir(t, shared)
+		})
+	}
+}
+
+// Both client helpers refuse their default and named output folders with the
+// sandbox next step when the root folder belongs to another account, and send
+// no request first.
+func TestClientHelpersRefuseAnOutputFolderInASandbox(t *testing.T) {
+	for _, tool := range clientOutputFolders {
+		t.Run(filepath.Base(tool.script), func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				base bool
+			}{
+				{name: "the default output folder"},
+				{name: "a named output folder", base: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ws := newClientStubWorkspace(t)
+					installClientOutputFolderOwnerPython(t, ws.bin)
+					parent := ws.dir
+					extra := map[string]string{
+						"OWNER_PATH":       "/",
+						"OWNER_UID":        "4242",
+						"OVERFLOWUID_TEXT": "65534\n",
+					}
+					if tc.base {
+						parent = filepath.Join(ws.dir, "named")
+						extra[tool.base] = parent
+					}
+					run := ws.run(t, "bash", tool.script, tool.args(t), extra)
+					want := tool.phase + ": failed\nfailure category: invalid input\n" +
+						"message: the output folder " + parent + " is refused: / belongs to another account (uid 4242)\n" +
+						"next: " + clientOutputFolderSandboxNextStep + "\n"
+					if run.exitCode != 1 || run.output != want || len(run.calls) != 0 {
+						t.Errorf("exit code %d after requests %v, want no request and this refusal:\n%s\ngot:\n%s",
+							run.exitCode, stubCallPaths(run.calls), want, run.output)
 					}
 				})
 			}

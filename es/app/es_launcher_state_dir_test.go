@@ -218,7 +218,7 @@ func TestESLauncherRefusesAConfigThatIsNotUTF8(t *testing.T) {
 	if offset < 0 {
 		t.Fatalf("es.json holds no byte 0xff: %q", data)
 	}
-	check := exec.Command("python3", "-I", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "service_paths_host_check.py"), "es", config, strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getuid()))
+	check := exec.Command("python3", "-I", "-B", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "service_paths_host_check.py"), "es", config, strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getuid()))
 	out, err := check.CombinedOutput()
 	want := fmt.Sprintf("ES start refused: the ES config %s is not valid UTF-8 (byte %d: invalid start byte): write it in UTF-8 (.docs/system_overview/configuration.md, \"state\")\n", config, offset)
 	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != want {

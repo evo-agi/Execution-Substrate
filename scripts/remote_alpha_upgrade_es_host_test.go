@@ -688,7 +688,7 @@ func (h *upgradeHost) environ() []string {
 }
 
 func (h *upgradeHost) command(args ...string) *exec.Cmd {
-	cmd := exec.Command("python3", append([]string{"-I", repoPath(upgradeESPython), "--host-root", h.root}, args...)...)
+	cmd := exec.Command("python3", append([]string{"-I", "-B", repoPath(upgradeESPython), "--host-root", h.root}, args...)...)
 	cmd.Dir = h.state
 	cmd.Env = h.environ()
 	return cmd
@@ -937,7 +937,7 @@ spec.loader.exec_module(m)
 with open(sys.argv[2], "rb") as handle:
     version, _, settings = m.go_build_info(handle.read())
 print(json.dumps({"version": version, "build": [f"{key}={value}" for key, value in settings.items()]}))`
-		read := exec.Command("python3", "-I", "-c", code, repoPath(upgradeESPython), binary)
+		read := exec.Command("python3", "-I", "-B", "-c", code, repoPath(upgradeESPython), binary)
 		read.Dir = dir
 		got, err := read.Output()
 		if err != nil {
@@ -972,7 +972,7 @@ fixtures = json.load(sys.stdin)
 print(json.dumps({"prelock": m.NOMAD_HCL_PRELOCK_SHA256, "locked": m.NOMAD_HCL_LOCKED_SHA256, "block": m.NOMAD_TLS_BLOCK,
                   "tls_dir": m.NOMAD_TLS_DIR, "server_name": m.NOMAD_SERVER_NAME,
                   "shapes": [m.nomad_hcl_shape(text.encode())[0] for text in fixtures]}))`
-	cmd := exec.Command("python3", "-I", "-c", code, repoPath(upgradeESPython))
+	cmd := exec.Command("python3", "-I", "-B", "-c", code, repoPath(upgradeESPython))
 	cmd.Dir = t.TempDir()
 	fixtures, _ := json.Marshal([]string{boxNomadHCL, boxNomadHCLLocked, boxNomadHCLHTTPS, unknown})
 	cmd.Stdin = bytes.NewReader(fixtures)
@@ -1876,7 +1876,7 @@ spec = importlib.util.spec_from_file_location("nomad_acl", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 print(json.dumps([m.ES_POLICY_RULES, m.OBSERVER_POLICY_RULES]))`
-	cmd := exec.Command("python3", "-I", "-c", code, repoPath("scripts/internal/nomad_acl.py"))
+	cmd := exec.Command("python3", "-I", "-B", "-c", code, repoPath("scripts/internal/nomad_acl.py"))
 	cmd.Dir = t.TempDir()
 	out, err := cmd.Output()
 	if err != nil {
@@ -3277,7 +3277,7 @@ func TestRemoteAlphaUpgradeESRollbackKeepsANamespaceBinding(t *testing.T) {
 			span := func(t *testing.T, h *upgradeHost, want []string, args ...string) {
 				t.Helper()
 				out := filepath.Join(t.TempDir(), "span.json")
-				cmd := exec.Command("python3", append([]string{"-I", "-c", lockSpanDriver, repoPath(upgradeESPython),
+				cmd := exec.Command("python3", append([]string{"-I", "-B", "-c", lockSpanDriver, repoPath(upgradeESPython),
 					h.path(strings.TrimPrefix(helperLock[1], "/")), out, "--host-root", h.root}, args...)...)
 				cmd.Dir, cmd.Env = h.state, h.environ()
 				if output, err := cmd.CombinedOutput(); err != nil {

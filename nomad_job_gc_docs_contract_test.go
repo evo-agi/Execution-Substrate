@@ -345,11 +345,12 @@ func nomadJobGCRepositoryInputs(t *testing.T) nomadJobGCInputs {
 	return in
 }
 
-// nomadJobGCMentions walks fsys, .git aside, and returns every file that
-// names a garbage-collection threshold, test files included (the check
-// allows only nomadJobGCFiles and nomadJobGCTestFiles), the Go files that
-// name retention_days, *_test.go aside (the trigger is for the code that
-// reads the configuration, and Go builds no _test.go file into a
+// nomadJobGCMentions walks fsys, .git aside and a top-level .out aside (the
+// generated artifacts folder is not part of the repository), and returns
+// every file that names a garbage-collection threshold, test files included
+// (the check allows only nomadJobGCFiles and nomadJobGCTestFiles), the Go
+// files that name retention_days, *_test.go aside (the trigger is for the
+// code that reads the configuration, and Go builds no _test.go file into a
 // program), and how many files it read.
 func nomadJobGCMentions(fsys fs.FS) (mentions, retentionDaysCode []string, scanned int, err error) {
 	err = fs.WalkDir(fsys, ".", func(path string, entry fs.DirEntry, err error) error {
@@ -357,7 +358,7 @@ func nomadJobGCMentions(fsys fs.FS) (mentions, retentionDaysCode []string, scann
 			return err
 		}
 		if entry.IsDir() {
-			if entry.Name() == ".git" {
+			if entry.Name() == ".git" || path == ".out" {
 				return fs.SkipDir
 			}
 			return nil
@@ -390,10 +391,11 @@ func TestNomadJobGCThresholdIsTheRetentionFloorEverywhere(t *testing.T) {
 
 // TestNomadJobGCMentionsFindEveryThresholdName runs the walk on a small
 // tree: any garbage-collection threshold's name counts, in any letter
-// case, in any file but under .git, test files and files named like them
-// included, and so are files in the folders Go's tools skip (testdata and
-// names starting with _), since a script can still copy one into Nomad's
-// configuration; retention_days counts only in Go files that are not
+// case, in any file but under .git or the top-level .out, test files and
+// files named like them included, and so are files in the folders Go's
+// tools skip (testdata and names starting with _), since a script can
+// still copy one into Nomad's configuration; a nested .out is read like
+// any other folder; retention_days counts only in Go files that are not
 // tests.
 func TestNomadJobGCMentionsFindEveryThresholdName(t *testing.T) {
 	fsys := fstest.MapFS{
@@ -406,6 +408,8 @@ func TestNomadJobGCMentionsFindEveryThresholdName(t *testing.T) {
 		"docs/d.md":                  {Data: []byte("a garbage-collection threshold\n")},
 		"x_test.go":                  {Data: []byte("job_gc_threshold retention_days\n")},
 		".git/config":                {Data: []byte("job_gc_threshold\n")},
+		".out/generated.hcl":         {Data: []byte("job_gc_threshold\n")},
+		"sub/.out/nested.hcl":        {Data: []byte("job_gc_threshold\n")},
 		".github/x.yml":              {Data: []byte("job_gc_threshold\n")},
 		"es/config/config.go":        {Data: []byte("retention_days\n")},
 		"es/config/x_test_data.go":   {Data: []byte("retention_days\n")},
@@ -415,14 +419,14 @@ func TestNomadJobGCMentionsFindEveryThresholdName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{".github/x.yml", "_build/x.hcl", "docs/c.md", "scripts/a.sh", "scripts/b.sh", "scripts/testdata/x_test.go", "scripts/x_test.sh", "x_test.go"}; !slices.Equal(mentions, want) {
+	if want := []string{".github/x.yml", "_build/x.hcl", "docs/c.md", "scripts/a.sh", "scripts/b.sh", "scripts/testdata/x_test.go", "scripts/x_test.sh", "sub/.out/nested.hcl", "x_test.go"}; !slices.Equal(mentions, want) {
 		t.Errorf("mentions %v, want %v", mentions, want)
 	}
 	if want := []string{"es/config/config.go", "es/config/x_test_data.go"}; !slices.Equal(code, want) {
 		t.Errorf("retention_days code %v, want %v", code, want)
 	}
-	if scanned != 12 {
-		t.Errorf("scanned %d files, want 12", scanned)
+	if scanned != 13 {
+		t.Errorf("scanned %d files, want 13", scanned)
 	}
 }
 

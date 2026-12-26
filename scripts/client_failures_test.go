@@ -903,6 +903,85 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	}
 }
 
+func TestLifecycleAdviceUsesTheWordsOfAnAcceptedRun(t *testing.T) {
+	requests := []struct {
+		name      string
+		env       map[string]string
+		statusEnv string
+		bodyEnv   string
+	}{
+		{"status", map[string]string{}, "STUB_STATUS_STATUS", "STUB_STATUS_BODY"},
+		{"logs", map[string]string{}, "STUB_LOGS_STATUS", "STUB_LOGS_BODY"},
+		{"cancel", map[string]string{"DO_CANCEL": "1"}, "STUB_CANCEL_STATUS", "STUB_CANCEL_BODY"},
+	}
+	answers := []struct {
+		name   string
+		status string
+		body   string
+	}{
+		{"400", "400", `{"success":false,"error":"invalid request","code":"invalid_request"}`},
+		{"401", "401", `{"success":false,"error":"caller not authorized","code":"caller_unauthenticated"}`},
+		{"403", "403", `{"success":false,"error":"network access is not granted","code":"network_access_not_granted"}`},
+		{"404", "404", `{"success":false,"error":"execution was not found","code":"execution_not_found"}`},
+		{"409", "409", `{"success":false,"error":"conflict with another code","code":"other_code"}`},
+		{"409 non-JSON", "409", "not json"},
+		{"503", "503", `{"success":false,"error":"execution runtime is unavailable","code":"execution_runtime_unavailable"}`},
+	}
+	for _, request := range requests {
+		request := request
+		for _, answer := range answers {
+			answer := answer
+			t.Run(request.name+"_"+answer.name, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{"RUN_ID": "run-0123456789abcdef"}
+				for name, value := range request.env {
+					env[name] = value
+				}
+				env[request.statusEnv] = answer.status
+				env[request.bodyEnv] = answer.body
+				run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, env)
+				if run.exitCode != 22 {
+					t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+				}
+				statusPath := "GET /v1/executions/run-0123456789abcdef/status"
+				logsPath := "GET /v1/executions/run-0123456789abcdef/logs"
+				cancelPath := "POST /v1/executions/run-0123456789abcdef:cancel"
+				wantCalls := statusPath
+				if request.name == "logs" || request.name == "cancel" {
+					wantCalls += "\n" + logsPath
+				}
+				if request.name == "cancel" {
+					wantCalls += "\n" + cancelPath
+				}
+				if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+					t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, wantCalls, run.output)
+				}
+				if !strings.Contains(run.output, "http status: "+answer.status+"\n") {
+					t.Errorf("output does not name HTTP status %s:\n%s", answer.status, run.output)
+				}
+				if got := strings.Count(run.output, "failure category: "); got != 1 {
+					t.Errorf("output holds %d failure reports, want 1:\n%s", got, run.output)
+				}
+				next := clientFailureNextStep(t, run.output)
+				lower := strings.ToLower(run.output)
+				for _, wrong := range acceptedRunAdviceForbiddenWords {
+					if strings.Contains(lower, wrong) {
+						t.Errorf("50_lifecycle advice tells reader %q:\n%s", wrong, run.output)
+					}
+				}
+				if !strings.Contains(next, "scripts/70_diagnostics.sh --category ") {
+					t.Errorf("lifecycle advice lacks its diagnostics command: %s", next)
+				}
+				if answer.status == "403" {
+					if !strings.Contains(next, "Only the operator can manage workload grants, so ask the operator.") {
+						t.Errorf("policy advice does not name the operator and workload grants: %s", next)
+					}
+				}
+			})
+		}
+	}
+}
+
 // While a run goes on, only logs that are not there yet are worth asking for
 // again. 50_lifecycle.sh reports every other refusal of ES and exits 22, and
 // still sends a cancel that was asked for: a run could otherwise keep itself
@@ -966,6 +1045,27 @@ func TestLifecycleScriptReportsRefusedLogsOfARunThatGoesOn(t *testing.T) {
 	}
 }
 
+func TestLifecycleValidationAdviceDoesNotAskToPublish(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "not-a-run-id"})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+	}
+	if len(run.calls) != 0 {
+		t.Fatalf("made requests %v without a valid run ID:\n%s", stubCallPaths(run.calls), run.output)
+	}
+	next := clientFailureNextStep(t, run.output)
+	lower := strings.ToLower(run.output)
+	for _, wrong := range acceptedRunAdviceForbiddenWords {
+		if strings.Contains(lower, wrong) {
+			t.Errorf("50_lifecycle validation advice tells reader %q:\n%s", wrong, run.output)
+		}
+	}
+	if !strings.Contains(next, "Check request JSON") {
+		t.Errorf("validation advice does not name the input to check: %s", next)
+	}
+}
+
 // Two exit codes come from the runtime supervisor and not from the workload:
 // 123 for a run that came too late to start and 125 for a second start that it
 // refused (es/runtimehelper). The run's log does not explain them, so the
@@ -979,6 +1079,12 @@ func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
 	adviceEnd := " Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
 	for exitCode, advice := range map[string]string{"123": late, "125": again, "7": otherwise, "12": otherwise} {
 		t.Run(exitCode, func(t *testing.T) {
+			// The loop names its run first. Where the advice itself says when to
+			// submit the run anew, "Do not submit it again" is left out.
+			lead := endedRunOutcomeNextStep("run-0123456789abcdef") + " "
+			if advice != otherwise {
+				lead = strings.Replace(lead, " Do not submit it again.", "", 1)
+			}
 			ws := newClientStubWorkspace(t)
 			lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "STUB_EXIT_CODE": exitCode})
 			loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
@@ -986,15 +1092,16 @@ func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
 			for _, run := range []struct {
 				clientScriptRun
 				message string
+				lead    string
 			}{
-				{lifecycle, "message: execution run-0123456789abcdef reached terminal state with exit_code=" + exitCode + "\n"},
-				{loop, "message: terminal exit code is " + exitCode + "\n"},
+				{lifecycle, "message: execution run-0123456789abcdef reached terminal state with exit_code=" + exitCode + "\n", ""},
+				{loop, "message: terminal exit code is " + exitCode + "\n", lead},
 			} {
 				if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
 					t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
 				}
-				if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, advice+adviceEnd) {
-					t.Errorf("next step %q, want %q", next, advice+adviceEnd)
+				if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, run.lead+advice+adviceEnd) {
+					t.Errorf("next step %q, want %q", next, run.lead+advice+adviceEnd)
 				}
 			}
 		})
@@ -1070,15 +1177,16 @@ func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
 	for _, run := range []struct {
 		clientScriptRun
 		message string
+		lead    string
 	}{
-		{lifecycle, "message: timed out waiting for execution run-0123456789abcdef to become terminal within 0s\n"},
-		{loop, "message: execution status polling timed out\n"},
+		{lifecycle, "message: timed out waiting for execution run-0123456789abcdef to become terminal within 0s\n", ""},
+		{loop, "message: execution status polling timed out\n", acceptedRunOutcomeNextStep("run-0123456789abcdef") + " "},
 	} {
 		if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
 			t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
 		}
-		if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, advice) {
-			t.Errorf("next step %q, want %q", next, advice)
+		if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, run.lead+advice) {
+			t.Errorf("next step %q, want %q", next, run.lead+advice)
 		}
 	}
 	if !strings.Contains(loop.output, "execution_timeout") {
@@ -1660,6 +1768,14 @@ const interruptedSubmitMessage = "interrupted before an answer to submit arrived
 
 const stoppedAfterAcceptedMessage = "the execution loop stopped before it saw how the run ended"
 
+func stoppedBeforeSubmitMessage(phase string) string {
+	return "the execution loop was stopped during " + phase + "; nothing was submitted"
+}
+
+func stoppedBeforeSubmitNextStep() string {
+	return "Because nothing was submitted, no run exists; the execution loop can be started again." + clientFailureAdviceEnd("readiness")
+}
+
 func stoppedAfterAcceptedNextStep(runID string) string {
 	return "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
 }
@@ -1684,6 +1800,25 @@ func wantInterruptedSubmitOutput(t *testing.T, run clientScriptRun) {
 	for _, wrong := range []string{"failure category: " + inputCategory, "Check request JSON"} {
 		if strings.Contains(run.output, wrong) {
 			t.Errorf("output contains %q:\n%s", wrong, run.output)
+		}
+	}
+}
+
+func wantAcceptedRunFollowUp(t *testing.T, output string, runID string) {
+	t.Helper()
+	wantLine := "submit: " + acceptedRunOutcomeNextStep(runID)
+	if got := strings.Count(output, wantLine+"\n"); got != 1 {
+		t.Errorf("output holds the accepted follow-up %d times, want 1:\n%s", got, output)
+	}
+	for _, wrong := range []string{
+		"submit: failed\n",
+		interruptedSubmitMessage,
+		unhandledSubmitAnswerMessage,
+		"may have started this run",
+		"Do not submit again yet",
+	} {
+		if strings.Contains(output, wrong) {
+			t.Errorf("output contains %q after acceptance:\n%s", wrong, output)
 		}
 	}
 }
@@ -1753,12 +1888,19 @@ func installWaitingMktemp(t *testing.T, ws clientStubWorkspace) {
 		"        trap 'exit 143' TERM\n" +
 		"        trap 'trap - HUP; kill -HUP 0; exit 129' HUP\n" +
 		"        printf '%s\\n' \"${out}\" > \"${STUB_MKTEMP_WAIT_MARKER}\"\n" +
+		"        deadline=$(( $(date +%s) + 110 ))\n" +
 		"        if [ -n \"${STUB_MKTEMP_RELEASE:-}\" ]; then\n" +
-		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"          while [ ! -e \"${STUB_MKTEMP_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
+		"          if [ ! -e \"${STUB_MKTEMP_RELEASE}\" ]; then\n" +
+		"            printf 'stand-in mktemp timed out waiting for its release file\\n' >&2\n" +
+		"            exit 1\n" +
+		"          fi\n" +
 		"          printf '%s\\n' \"${out}\"\n" +
 		"          exit 0\n" +
 		"        fi\n" +
-		"        while :; do sleep 1; done\n" +
+		"        while [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 1; done\n" +
+		"        printf 'stand-in mktemp timed out\\n' >&2\n" +
+		"        exit 1\n" +
 		"      fi\n" +
 		"      ;;\n" +
 		"  esac\n" +
@@ -1782,7 +1924,12 @@ func installWaitingRm(t *testing.T, ws clientStubWorkspace) {
 	script := "#!/bin/sh\n" +
 		"if [ -n \"${STUB_RM_ARMED:-}\" ] && [ -e \"${STUB_RM_ARMED}\" ] && [ -n \"${STUB_RM_WAIT_MARKER:-}\" ] && [ ! -e \"${STUB_RM_WAIT_MARKER}\" ]; then\n" +
 		"  : > \"${STUB_RM_WAIT_MARKER}\"\n" +
-		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ]; do sleep 0.05; done\n" +
+		"  deadline=$(( $(date +%s) + 110 ))\n" +
+		"  while [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ] && [ \"$(date +%s)\" -lt \"${deadline}\" ]; do sleep 0.05; done\n" +
+		"  if [ -n \"${STUB_RM_RELEASE:-}\" ] && [ ! -e \"${STUB_RM_RELEASE}\" ]; then\n" +
+		"    printf 'stand-in rm timed out waiting for its release file\\n' >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
 		"fi\n" +
 		"exec \"" + real + "\" \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(ws.bin, "rm"), []byte(script), 0o700); err != nil {
@@ -1797,6 +1944,19 @@ func writePreTakenStatusFolderWrapper(t *testing.T, ws clientStubWorkspace) stri
 	t.Helper()
 	path := filepath.Join(ws.dir, "pre-taken-status-folder.sh")
 	script := "#!/bin/sh\nmkdir \"${TMPDIR}/client-run-request-status.$$.taken\"\nexec bash \"$@\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// writePreTakenStatusFileWrapper writes a sh wrapper that creates a regular
+// status file for its PID and then execs bash with the original arguments,
+// keeping the same PID.
+func writePreTakenStatusFileWrapper(t *testing.T, ws clientStubWorkspace) string {
+	t.Helper()
+	path := filepath.Join(ws.dir, "pre-taken-status-file.sh")
+	script := "#!/bin/sh\n: > \"${TMPDIR}/client-run-request-status.$$.leftover\"\nexec bash \"$@\"\n"
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -2007,6 +2167,125 @@ func TestSubmitRemovesStatusTempFileBeforeRequest(t *testing.T) {
 		t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestClientHelpersRemoveOnlyOwnRequestStatusFiles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		env      map[string]string
+		wantExit int
+	}{
+		{"successful request", map[string]string{}, 0},
+		{"failed request", map[string]string{"STUB_SUBMIT_CURL_EXIT": "28", "STUB_SUBMIT_STDERR": "curl: (28) Operation timed out\n"}, 28},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			wrapper := writePreTakenStatusFileWrapper(t, ws)
+			const foreignName = "client-run-request-status.999999.foreign"
+			foreignPath := filepath.Join(ws.dir, foreignName)
+			if err := os.WriteFile(foreignPath, []byte("another run\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			extra := map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			for name, value := range tc.env {
+				extra[name] = value
+			}
+			run := ws.run(t, wrapper, "scripts/40_submit.sh", nil, extra)
+			if run.exitCode != tc.wantExit {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, tc.wantExit, run.output)
+			}
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+				t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit", got)
+			}
+			entries, err := os.ReadDir(ws.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), "tmp.") {
+					t.Errorf("left temporary file %s", entry.Name())
+				}
+				if strings.HasPrefix(entry.Name(), "client-run-request-status.") && entry.Name() != foreignName {
+					t.Errorf("left the script's own status file %s", entry.Name())
+				}
+			}
+			content, err := os.ReadFile(foreignPath)
+			if err != nil {
+				t.Fatalf("another process's status file is gone: %v", err)
+			}
+			if string(content) != "another run\n" {
+				t.Fatalf("another process's status file holds %q, want %q", content, "another run\n")
+			}
+		})
+	}
+}
+
+func TestClientHelpersRemoveOwnTemporaryFilesWhenOutputReaderLeaves(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		script    string
+		args      func(*testing.T, clientStubWorkspace) []string
+		extra     func(*testing.T, clientStubWorkspace) map[string]string
+		wantCalls string
+	}{
+		{
+			name:   "20_publish",
+			script: "scripts/20_publish.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+			wantCalls: "POST /v1/artifacts:publish",
+		},
+		{
+			name:   "30_prepare",
+			script: "scripts/30_prepare.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+			wantCalls: "POST /v1/executions:prepare",
+		},
+		{
+			name:   "50_lifecycle",
+			script: "scripts/50_lifecycle.sh",
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"RUN_ID": "run-0123456789abcdef"}
+			},
+			wantCalls: "GET /v1/executions/run-0123456789abcdef/status",
+		},
+		{
+			name:   "70_diagnostics",
+			script: "scripts/70_diagnostics.sh",
+			args: func(t *testing.T, ws clientStubWorkspace) []string {
+				return []string{"--run-id", "run-0123456789abcdef", "--output-dir", filepath.Join(ws.dir, "bundles")}
+			},
+			extra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{}
+			},
+			wantCalls: "GET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			wrapper := writePreTakenStatusFileWrapper(t, ws)
+			var args []string
+			if tc.args != nil {
+				args = tc.args(t, ws)
+			}
+			run := ws.runAfterClosingOutputPipeAfterFirstLine(t, wrapper, tc.script, args, tc.extra(t, ws))
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != tc.wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, tc.wantCalls)
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
 }
 
 func TestClientRunRequestEndsByHUPWhenStatusMktempSucceeds(t *testing.T) {
@@ -2628,7 +2907,12 @@ func pauseBeforeScriptCommand(t *testing.T, ws clientStubWorkspace, prefix strin
 pause_before_command() {
   if [[ "$1" == "${STUB_PAUSE_BEFORE}"* && ! -e %[1]q ]]; then
     : > %[1]q
-    while [ ! -e %[2]q ]; do sleep 0.05; done
+    start=$SECONDS
+    while [ ! -e %[2]q ] && (( SECONDS - start < 110 )); do sleep 0.05; done
+    if [ ! -e %[2]q ]; then
+      printf 'stand-in bash pause timed out waiting for its release file\n' >&2
+      exit 1
+    fi
   fi
   return 0
 }
@@ -3085,7 +3369,7 @@ func TestExecuteLoopReportsOutputFailureWhenSubmitIsAccepted(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	isolateMktemp(t, ws)
 	spec := executeLoopSpec(t, t.TempDir(), false)
-	run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+	run := ws.runAfterClosingOutputPipeDuringRequest(t, "/bin/bash", "scripts/60_execute_loop.sh",
 		[]string{"--artifact-digest", stubRunDigest, spec},
 		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
 		"STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
@@ -3105,15 +3389,9 @@ func TestExecuteLoopReportsOutputFailureWhenSubmitIsAccepted(t *testing.T) {
 	if summary.RunID != "run-0123456789abcdef" {
 		t.Fatalf("summary run_id %q, want run-0123456789abcdef", summary.RunID)
 	}
-	for _, want := range []string{"run goes on", "scripts/50_lifecycle.sh", "RUN_ID=" + summary.RunID} {
-		if !strings.Contains(summary.NextStep, want) {
-			t.Errorf("next step lacks %q: %s", want, summary.NextStep)
-		}
-	}
-	for _, wrong := range []string{"may have started", "Do not submit again yet"} {
-		if strings.Contains(summary.NextStep, wrong) {
-			t.Errorf("next step for an accepted submit contains %q: %s", wrong, summary.NextStep)
-		}
+	wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+	if summary.NextStep != wantNext {
+		t.Errorf("next step %q, want %q", summary.NextStep, wantNext)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
 }
@@ -3235,11 +3513,28 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 		}
 		summary := readExecuteLoopSummary(t, run)
 		if summary.OK ||
-			summary.FailedPhase == "execution" ||
-			summary.FailedPhase != "internal" ||
-			summary.Message == stoppedAfterAcceptedMessage ||
+			summary.FailedPhase != "prepare" ||
+			summary.FailureCategory != readinessCategory ||
+			summary.Message != stoppedBeforeSubmitMessage("prepare") ||
+			summary.NextStep != stoppedBeforeSubmitNextStep() ||
+			summary.RunID != "" ||
+			summary.ErrorCode != "" ||
+			summary.HTTPStatus != nil ||
 			strings.Contains(summary.NextStep, "ES accepted the submit") {
-			t.Fatalf("summary %+v before the run ID is known claims an accepted run", summary)
+			t.Fatalf("summary %+v before the run ID is known does not match a stop during prepare", summary)
+		}
+		wantReport := "prepare: failed\nfailure category: " + readinessCategory + "\n" +
+			"message: " + stoppedBeforeSubmitMessage("prepare") + "\nnext: " + stoppedBeforeSubmitNextStep() + "\n"
+		if got := strings.Count(run.output, "prepare: failed\n"); got != 1 {
+			t.Errorf("%d stopped-during-prepare reports, want 1:\n%s", got, run.output)
+		}
+		if !strings.Contains(run.output, wantReport) {
+			t.Errorf("output lacks the stopped-during-prepare report\n%s\ngot:\n%s", wantReport, run.output)
+		}
+		for _, wrong := range []string{"execution loop failed", "Check request JSON", "Publish under a new intent digest", "the operator"} {
+			if strings.Contains(run.output, wrong) {
+				t.Errorf("stopped-during-prepare output contains %q:\n%s", wrong, run.output)
+			}
 		}
 	})
 	t.Run("40_submit_submit", func(t *testing.T) {
@@ -3251,8 +3546,47 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
 			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
 		}
-		wantInterruptedSubmitOutput(t, run)
+		wantAcceptedRunFollowUp(t, run.output, "run-0123456789abcdef")
 		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("60_execute_loop_submit", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			"STUB_SUBMIT_DELAY_MARKER", syscall.SIGINT, true, false)
+		wantRequests := "POST /v1/executions:prepare\nPOST /v1/executions:submit"
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantRequests {
+			t.Fatalf("requests\n  %s\nwant\n  %s\n%s", got, wantRequests, run.output)
+		}
+		const runID = "run-0123456789abcdef"
+		summary := readExecuteLoopSummary(t, run)
+		wantNext := stoppedAfterAcceptedNextStep(runID)
+		if summary.OK ||
+			summary.FailedPhase != "execution" ||
+			summary.FailureCategory != endedRunExecutionFailureCategory ||
+			summary.Message != stoppedAfterAcceptedMessage ||
+			summary.NextStep != wantNext ||
+			summary.RunID != runID {
+			t.Fatalf("summary %+v, want a loop stopped after acceptance with next %q:\n%s", summary, wantNext, run.output)
+		}
+		if summary.HTTPStatus != nil || summary.ErrorCode != "" {
+			t.Errorf("summary %+v, want no HTTP status or error code from the interrupted submit", summary)
+		}
+		wantReport := "execution loop: stopped\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
+			"message: " + stoppedAfterAcceptedMessage + "\nnext: " + wantNext + "\n"
+		if got := strings.Count(run.output, "execution loop: stopped\n"); got != 1 {
+			t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
+		}
+		if !strings.Contains(run.output, wantReport) {
+			t.Errorf("output lacks the stopped-after-acceptance report\n%s\ngot:\n%s", wantReport, run.output)
+		}
+		for _, wrong := range []string{"submit: failed", interruptedSubmitMessage, "may have started this run", "Do not submit again yet"} {
+			if strings.Contains(run.output, wrong) {
+				t.Errorf("output contains %q after acceptance:\n%s", wrong, run.output)
+			}
+		}
 	})
 }
 
@@ -3299,6 +3633,315 @@ func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
 			t.Fatalf("output does not take the may-have-started path:\n%s", run.output)
 		}
 	})
+}
+
+func TestSubmitFailureBeforeAnAnswerKeepsAnOlderSavedAnswer(t *testing.T) {
+	const olderAnswer = `{"run_id":"run-fedcba9876543210"}`
+	t.Run("failed request", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "submit-response.json")
+		if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE":       responsePath,
+			"STUB_SUBMIT_CURL_EXIT": "52",
+			"STUB_SUBMIT_STDERR":    "curl: (52) Empty reply from server\n",
+		})
+		if run.exitCode != 52 {
+			t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+		}
+		if got := mustRead(t, responsePath); got != olderAnswer {
+			t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
+		}
+		unchanged := responsePath + " was not changed; it holds the answer to an earlier call"
+		if got := strings.Count(run.output, unchanged+"\n"); got != 1 {
+			t.Errorf("output has the unchanged-answer line %d times, want 1:\n%s", got, run.output)
+		}
+		if strings.Index(run.output, unchanged) < strings.Index(run.output, "next: ") {
+			t.Errorf("unchanged-answer line is not after the failure report:\n%s", run.output)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("failed request without an older answer", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "submit-response.json")
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE":       responsePath,
+			"STUB_SUBMIT_CURL_EXIT": "52",
+			"STUB_SUBMIT_STDERR":    "curl: (52) Empty reply from server\n",
+		})
+		if run.exitCode != 52 {
+			t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+		}
+		if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("empty answer created %s (error %v)", responsePath, err)
+		}
+		if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+			t.Errorf("output names an unchanged older answer when there was none:\n%s", run.output)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("failed request with missing response folder", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "missing-folder", "submit-response.json")
+		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE":       responsePath,
+			"STUB_SUBMIT_CURL_EXIT": "52",
+			"STUB_SUBMIT_STDERR":    "curl: (52) Empty reply from server\n",
+		})
+		if run.exitCode != 52 {
+			t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+		}
+		complaint := "submit: could not save the response to " + responsePath
+		if !strings.Contains(run.output, complaint) {
+			t.Errorf("output lacks the save complaint %q:\n%s", complaint, run.output)
+		}
+		if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("empty answer created %s (error %v)", responsePath, err)
+		}
+		if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+			t.Errorf("output names an unchanged older answer when there was none:\n%s", run.output)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+	t.Run("exit handler", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		isolateMktemp(t, ws)
+		responsePath := filepath.Join(ws.dir, "submit-response.json")
+		if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := ws.runUntilRequestAndInterrupt(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
+			"SUBMIT_JSON":     writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`),
+			"SUBMIT_RESPONSE": responsePath,
+		}, "STUB_SUBMIT_HANG_MARKER", syscall.SIGTERM, false, false)
+		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
+			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
+		}
+		wantInterruptedSubmitOutput(t, run)
+		if got := mustRead(t, responsePath); got != olderAnswer {
+			t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
+		}
+		unchanged := responsePath + " was not changed; it holds the answer to an earlier call"
+		if got := strings.Count(run.output, unchanged+"\n"); got != 1 {
+			t.Errorf("output has the unchanged-answer line %d times, want 1:\n%s", got, run.output)
+		}
+		if strings.Index(run.output, unchanged) < strings.Index(run.output, "next: ") {
+			t.Errorf("unchanged-answer line is not after the failure report:\n%s", run.output)
+		}
+		wantNoLeftoverTempFiles(t, ws.dir)
+	})
+}
+
+func TestFailedRequestSavedAnswerRulesForPublishPrepareSubmit(t *testing.T) {
+	const olderAnswer = `{"artifact_digest":"older"}`
+	const partialAnswer = `{"part":"answer"}`
+	targets := []struct {
+		name        string
+		script      string
+		phase       string
+		responseEnv string
+		baseExtra   func(t *testing.T, ws clientStubWorkspace) map[string]string
+		curlExitEnv string
+		bodyEnv     string
+		stderrEnv   string
+	}{
+		{
+			name:        "20_publish",
+			script:      "scripts/20_publish.sh",
+			phase:       "publish",
+			responseEnv: "PUBLISH_RESPONSE",
+			baseExtra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PUBLISH_JSON": writeClientRequest(t, ws, "publish.json", `{"artifact_type":"static-script"}`)}
+			},
+			curlExitEnv: "STUB_PUBLISH_CURL_EXIT",
+			bodyEnv:     "STUB_PUBLISH_FAILURE_BODY",
+			stderrEnv:   "STUB_PUBLISH_STDERR",
+		},
+		{
+			name:        "30_prepare",
+			script:      "scripts/30_prepare.sh",
+			phase:       "prepare",
+			responseEnv: "PREPARE_RESPONSE",
+			baseExtra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"PREPARE_JSON": writeClientRequest(t, ws, "prepare.json", `{"invocation":{}}`)}
+			},
+			curlExitEnv: "STUB_PREPARE_CURL_EXIT",
+			bodyEnv:     "STUB_PREPARE_FAILURE_BODY",
+			stderrEnv:   "STUB_PREPARE_STDERR",
+		},
+		{
+			name:        "40_submit",
+			script:      "scripts/40_submit.sh",
+			phase:       "submit",
+			responseEnv: "SUBMIT_RESPONSE",
+			baseExtra: func(t *testing.T, ws clientStubWorkspace) map[string]string {
+				return map[string]string{"SUBMIT_JSON": writeClientRequest(t, ws, "submit.json", `{"invocation":{}}`)}
+			},
+			curlExitEnv: "STUB_SUBMIT_CURL_EXIT",
+			bodyEnv:     "STUB_SUBMIT_FAILURE_BODY",
+			stderrEnv:   "STUB_SUBMIT_STDERR",
+		},
+	}
+	for _, target := range targets {
+		target := target
+		t.Run(target.name, func(t *testing.T) {
+			t.Run("empty answer keeps older answer and names it", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response.json")
+				if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				if got := mustRead(t, responsePath); got != olderAnswer {
+					t.Errorf("saved answer is %q, want the older answer %q", got, olderAnswer)
+				}
+				unchanged := responsePath + " was not changed; it holds the answer to an earlier call"
+				if got := strings.Count(run.output, unchanged+"\n"); got != 1 {
+					t.Errorf("output has the unchanged-answer line %d times, want 1:\n%s", got, run.output)
+				}
+				if strings.Index(run.output, unchanged) < strings.Index(run.output, "next: ") {
+					t.Errorf("unchanged-answer line is not after the failure report:\n%s", run.output)
+				}
+				if strings.Contains(run.output, target.phase+": could not save the response to ") {
+					t.Errorf("output has a save failure for a kept answer:\n%s", run.output)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("empty answer without older answer creates no file", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response.json")
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("empty answer created %s (error %v)", responsePath, err)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer when there was no file:\n%s", run.output)
+				}
+				if strings.Contains(run.output, target.phase+": could not save the response to ") {
+					t.Errorf("output has a save failure for an absent file with a parent folder:\n%s", run.output)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("missing response folder reports one save failure", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "missing-folder", "response.json")
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				complaint := target.phase + ": could not save the response to " + responsePath
+				if got := strings.Count(run.output, complaint+"\n"); got != 1 {
+					t.Errorf("output has the save complaint %d times, want 1:\n%s", got, run.output)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer when there was no file:\n%s", run.output)
+				}
+				if _, err := os.Stat(responsePath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("save failure created %s (error %v)", responsePath, err)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("folder in place of response file reports one save failure", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response-folder")
+				if err := os.Mkdir(responsePath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "52"
+				extra[target.stderrEnv] = "curl: (52) Empty reply from server\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 52 {
+					t.Fatalf("exit code %d, want 52:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				complaint := target.phase + ": could not save the response to " + responsePath
+				if got := strings.Count(run.output, complaint+"\n"); got != 1 {
+					t.Errorf("output has the save complaint %d times, want 1:\n%s", got, run.output)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer for a folder:\n%s", run.output)
+				}
+				entries, err := os.ReadDir(responsePath)
+				if err != nil || len(entries) != 0 {
+					t.Errorf("save failure changed the folder: %v (%v)", entries, err)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+			t.Run("part of an answer is saved over the older answer", func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				isolateMktemp(t, ws)
+				responsePath := filepath.Join(ws.dir, "response.json")
+				if err := os.WriteFile(responsePath, []byte(olderAnswer), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				extra := target.baseExtra(t, ws)
+				extra[target.responseEnv] = responsePath
+				extra[target.curlExitEnv] = "18"
+				extra[target.bodyEnv] = partialAnswer
+				extra[target.stderrEnv] = "curl: (18) transfer closed with outstanding read data remaining\n"
+				run := ws.run(t, "bash", target.script, nil, extra)
+				if run.exitCode != 18 {
+					t.Fatalf("exit code %d, want 18:\n%s", run.exitCode, run.output)
+				}
+				if got := strings.Count(run.output, target.phase+": failed\n"); got != 1 {
+					t.Errorf("output has the %s failure report %d times, want 1:\n%s", target.phase, got, run.output)
+				}
+				if got := mustRead(t, responsePath); got != partialAnswer {
+					t.Errorf("saved answer is %q, want the partial answer %q", got, partialAnswer)
+				}
+				if strings.Contains(run.output, "was not changed; it holds the answer to an earlier call") {
+					t.Errorf("output names an unchanged answer after a partial answer was saved:\n%s", run.output)
+				}
+				if strings.Contains(run.output, target.phase+": could not save the response to ") {
+					t.Errorf("output has a save failure for a saved partial answer:\n%s", run.output)
+				}
+				wantNoLeftoverTempFiles(t, ws.dir)
+			})
+		})
+	}
 }
 
 func TestMissingTemporaryFolderFailsBeforeSubmit(t *testing.T) {
@@ -3420,34 +4063,56 @@ func TestExecuteLoopInterruptAfterRunIDIsNotASubmitInterrupt(t *testing.T) {
 }
 
 func TestExecuteLoopRecordsExecutionFailureWhenStatusIsNotJSONObject(t *testing.T) {
-	ws := newClientStubWorkspace(t)
-	spec := executeLoopSpec(t, t.TempDir(), false)
-	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
-		[]string{"--artifact-digest", stubRunDigest, spec},
-		map[string]string{
-			"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
-			"AGS_URL":            "",
-			"STUB_STATUS_STATUS": "200",
-			"STUB_STATUS_BODY":   "[]",
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"JSON array", "[]"},
+		{"malformed JSON", "not json"},
+		{"empty body", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec},
+				map[string]string{
+					"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":            "",
+					"STUB_STATUS_STATUS": "200",
+					"STUB_STATUS_BODY":   tc.body,
+				})
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if strings.Contains(run.output, "Traceback") {
+				t.Fatalf("output holds a Python traceback:\n%s", run.output)
+			}
+			wantCalls := "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"
+			if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+				t.Fatalf("requests\n  %s\nwant\n  %s", got, wantCalls)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+			if summary.OK ||
+				summary.FailedPhase != "execution" ||
+				summary.FailureCategory != endedRunExecutionFailureCategory ||
+				summary.Message != stoppedAfterAcceptedMessage ||
+				summary.NextStep != wantNext {
+				t.Fatalf("summary %+v, want execution failure with next step %q", summary, wantNext)
+			}
+			wantReport := "execution loop: stopped\nfailure category: " + endedRunExecutionFailureCategory + "\n" +
+				"http status: 200\nmessage: " + stoppedAfterAcceptedMessage + "\nnext: " + wantNext + "\n"
+			if got := strings.Count(run.output, "execution loop: stopped\n"); got != 1 {
+				t.Errorf("%d execution failure reports, want 1:\n%s", got, run.output)
+			}
+			if !strings.Contains(run.output, wantReport) {
+				t.Errorf("output lacks the unreadable-status report\n%s\ngot:\n%s", wantReport, run.output)
+			}
+			if strings.Contains(summary.NextStep, "Check request JSON") || strings.Contains(run.output, "Check request JSON") {
+				t.Fatalf("summary or output offers a request retry:\n%s", run.output)
+			}
 		})
-	if run.exitCode != 1 {
-		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
-	}
-	wantCalls := "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"
-	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
-		t.Fatalf("requests\n  %s\nwant\n  %s", got, wantCalls)
-	}
-	summary := readExecuteLoopSummary(t, run)
-	wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
-	if summary.OK ||
-		summary.FailedPhase != "execution" ||
-		summary.FailureCategory != endedRunExecutionFailureCategory ||
-		summary.Message != stoppedAfterAcceptedMessage ||
-		summary.NextStep != wantNext {
-		t.Fatalf("summary %+v, want execution failure with next step %q", summary, wantNext)
-	}
-	if strings.Contains(summary.NextStep, "Check request JSON") || strings.Contains(run.output, "Check request JSON") {
-		t.Fatalf("summary or output offers a request retry:\n%s", run.output)
 	}
 }
 
@@ -3616,5 +4281,177 @@ func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) 
 	const wantRow = "and ES submit config before retrying. If the helper says that ES may have started the run, do not submit again yet: the two paragraphs above this table say what to do first."
 	if row := bringupMatrixRow(t, substrateCategory); !strings.Contains(row, wantRow) {
 		t.Errorf("Bring-Up matrix row %q lacks %q", substrateCategory, wantRow)
+	}
+}
+
+func TestClientSubshellPrepareTrapsSignalsInASubshell(t *testing.T) {
+	script := `source "$1"
+value="$(client_subshell_prepare; trap -p HUP TERM INT)"
+printf '%s\n' "${value}"
+`
+	cmd := exec.Command("bash", "-c", script, "client-subshell-test", repoPath("scripts/internal/client_failures.sh"))
+	cmd.Dir = executionSubstrateRepoRoot
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("subshell guard: %v\n%s", err, output)
+	}
+	for _, want := range []string{
+		"trap -- 'exit 129' SIGHUP",
+		"trap -- 'exit 143' SIGTERM",
+		"trap -- 'exit 130' SIGINT",
+	} {
+		if !strings.Contains(string(output), want) {
+			t.Errorf("subshell traps lack %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestClientRunRequestStatusNameValidationPreparesItsSubshell(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	trapLog := filepath.Join(ws.dir, "status-name-traps.txt")
+	script := "set -euo pipefail\n" +
+		"source scripts/internal/client_failures.sh\n" +
+		"status_name_value=\"untouched\"\n" +
+		"declare() {\n" +
+		"  if [[ \"$1\" == \"-p\" ]]; then\n" +
+		"    trap -p HUP TERM INT >> \"${STATUS_NAME_TRAP_LOG}\"\n" +
+		"  fi\n" +
+		"  builtin declare \"$@\"\n" +
+		"}\n" +
+		"client_run_request_status_name_is_valid status_name_value\n"
+	run := runClientFailuresScript(t, ws, script, map[string]string{"STATUS_NAME_TRAP_LOG": trapLog})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	body, err := os.ReadFile(trapLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"trap -- 'exit 129' SIGHUP",
+		"trap -- 'exit 143' SIGTERM",
+		"trap -- 'exit 130' SIGINT",
+	} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("status name check subshell lacks %q:\n%s", want, body)
+		}
+	}
+}
+
+func TestClientRunRequestStatusNameChecksAndCallerLocal(t *testing.T) {
+	t.Run("refusals", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			setup  string
+			target string
+			want   string
+		}{
+			{
+				name:   "empty",
+				target: "",
+				want:   "client_run_request: status variable name is invalid: <empty>",
+			},
+			{
+				name:   "invalid",
+				target: "status-name",
+				want:   "client_run_request: status variable name is invalid: status-name",
+			},
+			{
+				name:   "read-only",
+				setup:  "readonly status_name_ro=\"held\"\n",
+				target: "status_name_ro",
+				want:   "client_run_request: status variable name is read-only: status_name_ro",
+			},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				script := "set -euo pipefail\n" +
+					"source scripts/internal/client_failures.sh\n" +
+					tc.setup +
+					fmt.Sprintf("if client_run_request_status_name_is_valid %q; then\n", tc.target) +
+					"  rc=0\n" +
+					"else\n" +
+					"  rc=$?\n" +
+					"fi\n" +
+					"printf 'rc=%s\\n' \"${rc}\"\n"
+				run := runClientFailuresScript(t, ws, script, nil)
+				if run.exitCode != 0 {
+					t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+				}
+				if !strings.Contains(run.output, "rc=1\n") {
+					t.Errorf("output lacks rc=1:\n%s", run.output)
+				}
+				var refusals []string
+				for _, line := range strings.Split(run.output, "\n") {
+					if strings.HasPrefix(line, "client_run_request:") {
+						refusals = append(refusals, line)
+					}
+				}
+				if len(refusals) != 1 || refusals[0] != tc.want {
+					t.Fatalf("refusals %q, want one line %q\noutput:\n%s", refusals, tc.want, run.output)
+				}
+			})
+		}
+	})
+
+	t.Run("fills a local variable of the caller", func(t *testing.T) {
+		ws := newClientStubWorkspace(t)
+		script := "set -euo pipefail\n" +
+			"source scripts/internal/client_failures.sh\n" +
+			"fetch_status() {\n" +
+			"  local status_name_value=\"untouched\"\n" +
+			"  client_run_request GET \"${ES_URL}/v1/executions/run-0123456789abcdef/status\" \"\" " +
+			"\"${TMPDIR}/status-response.json\" \"\" \"${CALLER_CERT}\" \"${CALLER_KEY}\" " +
+			"\"${TMPDIR}/status-stderr\" status_name_value\n" +
+			"  printf 'value=%s\\n' \"${status_name_value}\"\n" +
+			"}\n" +
+			"fetch_status\n"
+		run := runClientFailuresScript(t, ws, script, nil)
+		if run.exitCode != 0 {
+			t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+		}
+		if got := strings.TrimSpace(run.output); got != "value=200" {
+			t.Errorf("output %q, want value=200", got)
+		}
+		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "GET /v1/executions/run-0123456789abcdef/status"; got != want {
+			t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+		}
+	})
+}
+
+func TestClientScriptsGuardEveryCommandSubstitution(t *testing.T) {
+	for _, rel := range []string{
+		"scripts/40_submit.sh",
+		"scripts/60_execute_loop.sh",
+		"scripts/internal/client_failures.sh",
+	} {
+		body, err := os.ReadFile(repoPath(rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rel != "scripts/internal/client_failures.sh" &&
+			!strings.Contains(string(body), `[[ "${BASH_SUBSHELL:-0}" != "0" ]]`) {
+			t.Errorf("%s lacks the exit-handler subshell guard", rel)
+		}
+		for number, line := range strings.Split(string(body), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if strings.HasPrefix(strings.TrimSpace(line), `SCRIPT_DIR="$(cd `) {
+				continue
+			}
+			for index := 0; index < len(line); index++ {
+				if !strings.HasPrefix(line[index:], "$(") {
+					continue
+				}
+				rest := line[index+2:]
+				if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "client_subshell_prepare") {
+					continue
+				}
+				t.Errorf("%s:%d has an unguarded command substitution: %s", rel, number+1, line)
+				break
+			}
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2814,7 +2815,13 @@ func newHostFirewallLab(t *testing.T) *hostFirewallLab {
 // hostFirewallLabServer is a python helper that listens on TCP (keeping
 // connections open until the peer closes) and answers DNS A queries on UDP.
 const hostFirewallLabServer = `
-import socket, sys, threading
+import os, signal, socket, sys, threading, time
+def timed_out(_signum, _frame):
+    sys.stderr.write("host firewall lab server timed out\n")
+    os._exit(1)
+signal.signal(signal.SIGALRM, timed_out)
+signal.alarm(110)
+deadline = time.monotonic() + 110
 def hold(conn):
     try:
         while conn.recv(1024):
@@ -2832,7 +2839,7 @@ for spec in sys.argv[1:]:
         s.bind((host, int(port)))
         s.listen(16)
         def accept(s=s):
-            while True:
+            while time.monotonic() < deadline:
                 conn, _ = s.accept()
                 threading.Thread(target=hold, args=(conn,), daemon=True).start()
         threading.Thread(target=accept, daemon=True).start()
@@ -2840,7 +2847,7 @@ for spec in sys.argv[1:]:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind((host, int(port)))
         def answer(s=s):
-            while True:
+            while time.monotonic() < deadline:
                 data, peer = s.recvfrom(4096)
                 end = 12
                 while data[end] != 0:
@@ -2866,12 +2873,13 @@ func (l *hostFirewallLab) serve(name string, specs ...string) {
 		l.t.Fatal(err)
 	}
 	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		l.t.Fatal(err)
 	}
 	l.t.Cleanup(func() {
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 	})
 	line, err := bufio.NewReader(stdout).ReadString('\n')
@@ -3404,14 +3412,19 @@ esac
 		t.Fatalf("confirm without a new SSH connection: %d %s", code, stderr)
 	}
 	holder := exec.Command("ip", "netns", "exec", l.ns("lan"), "python3", "-I", "-c",
-		"import socket,sys\ns=socket.create_connection(('10.0.0.10',22),source_address=('10.0.0.30',0))\nprint('up',flush=True)\nsys.stdin.read()")
+		"import os,signal,socket,sys\ndef timed_out(_signum,_frame):\n    sys.stderr.write('firewall holder timed out\\n');os._exit(1)\nsignal.signal(signal.SIGALRM,timed_out);signal.alarm(110)\ns=socket.create_connection(('10.0.0.10',22),source_address=('10.0.0.30',0))\nprint('up',flush=True)\nsys.stdin.read()")
 	holder.Dir = executionSubstrateRepoRoot
+	holder.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	holderIn, _ := holder.StdinPipe()
 	holderOut, _ := holder.StdoutPipe()
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = holderIn.Close(); _ = holder.Wait() }()
+	defer func() {
+		_ = holderIn.Close()
+		_ = syscall.Kill(-holder.Process.Pid, syscall.SIGKILL)
+		_ = holder.Wait()
+	}()
 	if line, _ := bufio.NewReader(holderOut).ReadString('\n'); strings.TrimSpace(line) != "up" {
 		t.Fatalf("SSH-like connection from the Mac failed after apply: %q", line)
 	}
