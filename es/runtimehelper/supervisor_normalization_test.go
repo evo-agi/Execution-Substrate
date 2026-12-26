@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runstart"
 )
 
 func TestPostWorkloadNormalizationPhaseEmitsMarkerAfterSuccessfulNormalization(t *testing.T) {
@@ -180,13 +181,26 @@ func TestCombineWorkloadAndNormalizationErrorMarksSuccessfulWorkloadAsFailed(t *
 	}
 }
 
+// A workload can end with a code that the supervisor also uses. The record of the
+// end tells the two apart, so the code stays the workload's.
+func TestAWorkloadThatFailsKeepsItsExitCode(t *testing.T) {
+	for _, code := range []int{7, runStartedLateExit, runstart.StartedAgainExit} {
+		for _, normalizationErr := range []error{nil, errors.New("marker validation failed")} {
+			err := combineWorkloadAndNormalizationError(newExitError(code, errors.New("the workload exited")), normalizationErr)
+			if got := exitCodeOf(err); got != code {
+				t.Errorf("the workload ended with %d and the supervisor ends with %d (normalization: %v)", code, got, normalizationErr)
+			}
+		}
+	}
+}
+
 func TestPrepareActiveWorkloadVisibilityMakesRunRootTraversableAndTrustFilesReadable(t *testing.T) {
 	runID := "run-1111222233334444"
 	cfg, platformDir := newPostWorkloadNormalizationFixture(t, runID)
 	t.Setenv("VAULT_CACERT", filepath.Join(platformDir, "workload-vault-ca.pem"))
 	t.Setenv("SSL_CERT_FILE", filepath.Join(platformDir, "workload-ca-bundle.pem"))
 
-	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true); err != nil {
 		t.Fatalf("prepare active workload visibility: %v", err)
 	}
 
@@ -228,7 +242,7 @@ func TestPrepareActiveWorkloadVisibilityFailsWhenTrustPathEscapesPlatformDir(t *
 	cfg, platformDir := newPostWorkloadNormalizationFixture(t, runID)
 	t.Setenv("VAULT_CACERT", filepath.Join(filepath.Dir(platformDir), "not-under-platform.pem"))
 
-	err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir)
+	err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true)
 	if err == nil || !strings.Contains(err.Error(), "VAULT_CACERT must remain under") {
 		t.Fatalf("expected trust path escape to fail closed, got %v", err)
 	}
@@ -242,14 +256,14 @@ func TestPrepareActiveWorkloadVisibilityRejectsSymlinkAndNonRegularTrustFiles(t 
 	}
 	t.Setenv("VAULT_CACERT", linkPath)
 	t.Setenv("SSL_CERT_FILE", "")
-	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir), "symlinks are unsupported")
+	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true), "symlinks are unsupported")
 
 	dirPath := filepath.Join(platformDir, "trust-dir")
 	if err := os.Mkdir(dirPath, 0o755); err != nil {
 		t.Fatalf("create trust directory: %v", err)
 	}
 	t.Setenv("VAULT_CACERT", dirPath)
-	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir), "not a regular file")
+	requireErrorContaining(t, prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true), "not a regular file")
 }
 
 func TestWorkloadVisibleTrustPathsChoosesDistinctSortedPlatformChildren(t *testing.T) {
@@ -298,7 +312,7 @@ func TestPrepareActiveWorkloadVisibilityWithoutTrustFilesAndTrustFileModes(t *te
 	if err := os.Chmod(trustFile, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true); err != nil {
 		t.Fatalf("prepare active workload visibility without trust files: %v", err)
 	}
 	requireMode(t, filepath.Dir(cfg.workDir), 0o711)
@@ -312,7 +326,7 @@ func TestPrepareActiveWorkloadVisibilityWithoutTrustFilesAndTrustFileModes(t *te
 	if err := os.Chmod(trustFile, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir); err != nil {
+	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, true); err != nil {
 		t.Fatalf("prepare active workload visibility with trust files: %v", err)
 	}
 	requireMode(t, trustFile, 0o644)

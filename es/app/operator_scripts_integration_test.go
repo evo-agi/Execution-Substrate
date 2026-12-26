@@ -822,6 +822,78 @@ func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *t
 	}
 }
 
+// The agent profile's image is checked like the Control Plane profile's, and
+// each message names the image it is about by its own setting.
+func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const shellImage = "execution-substrate/control-plane-normal-shell:supported-local"
+
+	check := func(t *testing.T, function string, agent map[string]any, presentImage string) (string, error) {
+		t.Helper()
+		rootDir := t.TempDir()
+		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
+			"execution": map[string]any{"runtime_profiles": map[string]any{
+				"control_plane_normal_shell": map[string]any{"enabled": true, "image": shellImage},
+				"agent":                      agent,
+			}},
+		})
+		fakeBinDir := filepath.Join(rootDir, "bin")
+		if err := os.Mkdir(fakeBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"docker": "#!/bin/sh\n[ \"$1 $2\" = \"image inspect\" ] || exit 64\n[ \"$3\" = \"" + presentImage + "\" ] || [ \"$3\" = \"" + shellImage + "\" ]\n",
+			"curl":   "#!/bin/sh\nprintf '%s\\n' '{\"config\":{\"Plugins\":[{\"Name\":\"docker\",\"Config\":{\"gc\":{\"image\":true}}}]}}'\n",
+		} {
+			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; "$CHECK" "$ES_CONFIG"`)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"CHECK="+function,
+			"ES_CONFIG="+esConfigPath,
+			"NOMAD_ADDR=https://127.0.0.1:4646",
+			"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+			"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+		)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
+	}
+
+	enabled := map[string]any{"enabled": true, "image": agentImage}
+	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage)
+	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") || !strings.Contains(output, "runtime profile image: "+shellImage+" present") {
+		t.Fatalf("both images present: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", enabled, "none")
+	if err == nil || !strings.Contains(output, "missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
+		t.Fatalf("agent image missing: %v %s", err, output)
+	}
+	if strings.Contains(output, "execution.runtime_profiles.control_plane_normal_shell.image") {
+		t.Fatalf("the message names the other profile's setting: %s", output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage)
+	if err == nil || !strings.Contains(output, "missing execution.runtime_profiles.agent.image") {
+		t.Fatalf("agent profile without an image: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": false, "image": agentImage}, "none")
+	if err != nil || strings.Contains(output, agentImage) {
+		t.Fatalf("agent profile switched off: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage)
+	if err == nil || !strings.Contains(output, agentImage) || !strings.Contains(output, shellImage) || strings.Contains(output, "agent "+agentImage) {
+		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
+	}
+}
+
 func TestWorkloadZoneVaultBlobReadinessReportsCABundleState(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	rootDir := t.TempDir()

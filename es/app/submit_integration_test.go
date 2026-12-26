@@ -1482,10 +1482,19 @@ type submitStackOptions struct {
 	// stack's default artifact. Unset, that artifact declares none and ES
 	// admits no caller mount against it.
 	mountTargets []string
+	// agentProfile, when it is enabled, is ES's agent runtime profile, and
+	// the stack's callers may use it.
+	agentProfile esconfig.AgentRuntimeProfileConfig
+	// nomadKeepsState starts the stack's real Nomad with its state on disk
+	// (nomadHarnessOptions.keepsState).
+	nomadKeepsState bool
+	// nomadDockerHost is where the stack's real Nomad finds Docker
+	// (nomadHarnessOptions.dockerHost).
+	nomadDockerHost string
 }
 
 func (opts submitStackOptions) nomadHarnessOptions() nomadHarnessOptions {
-	return nomadHarnessOptions{dockerTaskNameLabel: opts.mountedSourceDockerTaskNameLabel, aclDisabled: opts.nomadACLDisabled}
+	return nomadHarnessOptions{dockerTaskNameLabel: opts.mountedSourceDockerTaskNameLabel, aclDisabled: opts.nomadACLDisabled, keepsState: opts.nomadKeepsState, dockerHost: opts.nomadDockerHost}
 }
 
 func startSubmitStack(t *testing.T) *submitStack {
@@ -1930,6 +1939,7 @@ func startSubmitStackWithOptions(t *testing.T, opts submitStackOptions) *submitS
 			RuntimeIdentityTmpfsSize:   opts.runtimeIdentityTmpfsSize,
 			RuntimeSupportBinary:       runtimeSupportBinary,
 			SPIREWorkloadAPISocketPath: mockSPIRE.socketPath,
+			RuntimeProfiles:            esconfig.RuntimeProfilesConfig{Agent: opts.agentProfile},
 		},
 	}
 	if opts.nomadESConfig != nil {
@@ -2721,6 +2731,8 @@ type nomadHarness struct {
 	observerTokenFile string
 	// serfAddr is where the harness Nomad listens for gossip.
 	serfAddr string
+	// readyTimeout is how long waitReady waits for a schedulable node.
+	readyTimeout time.Duration
 	// transport is the one connection pool of every client the harness
 	// builds (sharedTransport). A transport per client left one idle
 	// connection open per read, and Nomad refuses a client address's
@@ -2770,6 +2782,8 @@ type nomadTaskEvent struct {
 	ExitCode       int    `json:"ExitCode"`
 	DisplayMessage string `json:"DisplayMessage"`
 	Message        string `json:"Message"`
+
+	Details map[string]string `json:"Details"`
 }
 
 func (s nomadTaskState) exitCode() int {
@@ -2792,6 +2806,13 @@ type nomadHarnessOptions struct {
 	// leaderOnly skips the wait for a schedulable Docker client node, for
 	// tests that only register, plan or read jobs.
 	leaderOnly bool
+	// keepsState starts Nomad without -dev, so that it keeps its jobs and
+	// its client's tasks on disk, as the supported nomad.service does, and
+	// still knows them when a test starts it again.
+	keepsState bool
+	// dockerHost, when set, is Nomad's DOCKER_HOST, for a test that puts
+	// something between Nomad and Docker.
+	dockerHost string
 	// config, when set, builds the whole configuration Nomad starts with,
 	// in place of the harness's own, from the values a host and the harness
 	// must differ in: such as the supported setup's own configuration with
@@ -2926,7 +2947,18 @@ advertise {
 		return nil, fmt.Sprintf("create nomad log file: %v", err)
 	}
 
-	cmd := exec.Command("nomad", "agent", "-dev", "-config="+configPath)
+	arguments := []string{"agent", "-dev", "-config=" + configPath}
+	readyTimeout := 15 * time.Second
+	if opts.keepsState {
+		arguments = []string{"agent", "-config=" + configPath}
+		// Without -dev, a client that finds no leader yet tries again only
+		// after 15 to 30 seconds.
+		readyTimeout = 60 * time.Second
+	}
+	cmd := exec.Command("nomad", arguments...)
+	if opts.dockerHost != "" {
+		cmd.Env = append(os.Environ(), "DOCKER_HOST="+opts.dockerHost)
+	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := launch(cmd); err != nil {
@@ -2939,13 +2971,14 @@ advertise {
 	}
 
 	harness := &nomadHarness{
-		addr:       fmt.Sprintf("https://127.0.0.1:%d", httpPort),
-		tls:        tlsMaterial,
-		configPath: configPath,
-		cmd:        cmd,
-		outputPath: outputPath,
-		aclEnabled: !opts.aclDisabled,
-		serfAddr:   fmt.Sprintf("127.0.0.1:%d", serfPort),
+		addr:         fmt.Sprintf("https://127.0.0.1:%d", httpPort),
+		tls:          tlsMaterial,
+		configPath:   configPath,
+		cmd:          cmd,
+		outputPath:   outputPath,
+		aclEnabled:   !opts.aclDisabled,
+		serfAddr:     fmt.Sprintf("127.0.0.1:%d", serfPort),
+		readyTimeout: readyTimeout,
 	}
 	if reason := harness.waitLeaderResult(15 * time.Second); reason != "" {
 		harness.stop()
@@ -2967,7 +3000,7 @@ advertise {
 	if opts.leaderOnly {
 		return harness, ""
 	}
-	if reason := harness.waitReadyResult(15 * time.Second); reason != "" {
+	if reason := harness.waitReadyResult(harness.readyTimeout); reason != "" {
 		harness.stop()
 		return nil, reason
 	}
@@ -2981,7 +3014,7 @@ func (n *nomadHarness) baseURL() string {
 func (n *nomadHarness) waitReady(t *testing.T) {
 	t.Helper()
 
-	if reason := n.waitReadyResult(15 * time.Second); reason != "" {
+	if reason := n.waitReadyResult(n.readyTimeout); reason != "" {
 		t.Fatalf("%s", reason)
 	}
 }

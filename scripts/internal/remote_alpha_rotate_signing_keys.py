@@ -524,24 +524,30 @@ def render_json(doc):
 def folder_chain_problems(path):
     """Why someone other than root could replace a folder from the host
     root down to path, or anything in it: each must be a folder, not a
-    link, that root owns and that neither its group nor others can write."""
+    link, that root owns and that neither its group nor others can write.
+    A folder is judged by its name first, so that no other account can put
+    something else there, and then from inside, by its entry ".", as its
+    user finds it."""
     problems = []
     parts = [p for p in path.strip("/").split("/") if p]
     for i in range(len(parts) + 1):
         shown = "/" + "/".join(parts[:i])
         try:
-            st = os.lstat(host(shown))
+            st = inside = os.lstat(host(shown))
+            if stat.S_ISDIR(st.st_mode):
+                inside = os.stat(os.path.join(host(shown), "."))
         except OSError as exc:
             problems.append(f"{shown}: {exc.strerror}")
             break
         if not stat.S_ISDIR(st.st_mode):
             problems.append(f"{shown} is not a folder")
             break
-        if st.st_uid != root_uid():
-            problems.append(f"the folder {shown} does not belong to root")
-        if stat.S_IMODE(st.st_mode) & 0o022:
-            problems.append(f"the folder {shown} is writable by its group or others ({mode_text(st)})")
-    return problems
+        for look in (st, inside):
+            if look.st_uid != root_uid():
+                problems.append(f"the folder {shown} does not belong to root")
+            if stat.S_IMODE(look.st_mode) & 0o022:
+                problems.append(f"the folder {shown} is writable by its group or others ({mode_text(look)})")
+    return list(dict.fromkeys(problems))
 
 
 def leftover_temp_files(dir_fd, folder):

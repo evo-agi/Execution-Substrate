@@ -85,6 +85,7 @@ func readAnswerLoopSummary(t *testing.T, run answerRun) executeLoopSummary {
 }
 
 func TestExecuteLoopRefusesUnusableArtifactDigestInPublishAnswer(t *testing.T) {
+	t.Parallel()
 	goodHex := strings.Repeat("a", 64)
 	longValue := "sha256:" + strings.Repeat("a", 93) + "TAILMARKER"
 	controlValue := "sha256:" + strings.Repeat("a", 20) + "\t\x1b\x00"
@@ -112,7 +113,9 @@ func TestExecuteLoopRefusesUnusableArtifactDigestInPublishAnswer(t *testing.T) {
 		{"long value", longValue, "", "sha256:" + strings.Repeat("a", 93)},
 		{"control characters", controlValue, "", "sha256:" + strings.Repeat("a", 20) + `\t\x1b\x00`},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			body := tc.rawBody
 			if body == "" {
 				body = answerFieldBody(t, "artifact_digest", tc.value)
@@ -163,6 +166,7 @@ func TestExecuteLoopRefusesUnusableArtifactDigestInPublishAnswer(t *testing.T) {
 }
 
 func TestExecuteLoopRefusesUnreadablePublishAnswer(t *testing.T) {
+	t.Parallel()
 	const wantMessage = "AGS answer to publish is not usable because it is not a JSON object"
 	for _, tc := range []struct {
 		name string
@@ -175,7 +179,9 @@ func TestExecuteLoopRefusesUnreadablePublishAnswer(t *testing.T) {
 		{"JSON string", `"not an object"`},
 		{"JSON number", "7"},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			server := startPublishAnswerServer(t, tc.body)
 			ws := newAnswerWorkspace(t)
 			extra := map[string]string{
@@ -217,6 +223,7 @@ func TestExecuteLoopRefusesUnreadablePublishAnswer(t *testing.T) {
 }
 
 func TestExecuteLoopReportsPythonFailureWhileReadingPublishAnswer(t *testing.T) {
+	t.Parallel()
 	const wantMessage = "AGS answer to publish could not be read because the JSON reader failed"
 	digest := "sha256:" + strings.Repeat("0123456789abcdef", 4)
 	body := `{"artifact_digest":"` + digest + `"}`
@@ -272,6 +279,7 @@ func TestExecuteLoopReportsPythonFailureWhileReadingPublishAnswer(t *testing.T) 
 }
 
 func TestExecuteLoopAcceptsUsableArtifactDigestInPublishAnswer(t *testing.T) {
+	t.Parallel()
 	digest := "sha256:" + strings.Repeat("0123456789abcdef", 4)
 	body := `{"artifact_digest":"` + digest + `"}`
 	server := startPublishAnswerServer(t, body)
@@ -310,6 +318,7 @@ func TestExecuteLoopAcceptsUsableArtifactDigestInPublishAnswer(t *testing.T) {
 }
 
 func TestExecuteLoopReportsMissingArtifactDigestInPublishAnswer(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		body string
@@ -318,7 +327,9 @@ func TestExecuteLoopReportsMissingArtifactDigestInPublishAnswer(t *testing.T) {
 		{"empty string", `{"artifact_digest":""}`},
 		{"null field", `{"artifact_digest":null}`},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			server := startPublishAnswerServer(t, tc.body)
 			ws := newAnswerWorkspace(t)
 			extra := map[string]string{
@@ -398,6 +409,7 @@ func requireUnusableRunIDAnswerRefused(t *testing.T, runs map[string]answerRun, 
 }
 
 func TestSubmitScriptsTreatUnusableRunIDInAnswerLikeMissing(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		value      any
@@ -418,7 +430,9 @@ func TestSubmitScriptsTreatUnusableRunIDInAnswerLikeMissing(t *testing.T) {
 		{"JSON array", nil, "[]", true},
 		{"run_id with lone surrogate", nil, `{"run_id":"run-0123456789abcdef\ud800","status":"submitted"}`, true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			body := tc.rawBody
 			if !tc.useRawBody {
 				body = answerFieldBody(t, "run_id", tc.value)
@@ -433,6 +447,7 @@ func TestSubmitScriptsTreatUnusableRunIDInAnswerLikeMissing(t *testing.T) {
 }
 
 func TestSubmitScriptsRefuseNonASCIIRunIDInAnswerInAUTF8Locale(t *testing.T) {
+	t.Parallel()
 	const locale = "en_US.UTF-8"
 	nonASCII := []string{"٣", "０", "²"}
 	for _, ch := range nonASCII {
@@ -453,7 +468,9 @@ func TestSubmitScriptsRefuseNonASCIIRunIDInAnswerInAUTF8Locale(t *testing.T) {
 	for _, variable := range []string{"LC_ALL", "LANG"} {
 		for _, ch := range nonASCII {
 			for _, runID := range []string{"run-" + ch + "123456789abcdef", "run-0123456789abcde" + ch} {
+				variable, runID := variable, runID
 				t.Run(variable+"/"+runID, func(t *testing.T) {
+					t.Parallel()
 					body := answerFieldBody(t, "run_id", runID)
 					server := startSubmitAnswerServer(t, func(conn net.Conn) {
 						writeAnswer(conn, http.StatusAccepted, body)
@@ -470,9 +487,12 @@ func TestSubmitScriptsRefuseNonASCIIRunIDInAnswerInAUTF8Locale(t *testing.T) {
 }
 
 func TestCurlCallerCertificateAdviceForExits52_55_56(t *testing.T) {
+	t.Parallel()
 	suffix := " " + callerCertificateAdvice
 	for _, curlExit := range []string{"52", "55", "56"} {
+		curlExit := curlExit
 		t.Run("submit_"+curlExit, func(t *testing.T) {
+			t.Parallel()
 			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: ("+curlExit+") connection failed\n")
 			url := "https://es.stub.test:8445/v1/executions:submit"
 			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "submit", curlExit, stderrPath, url)
@@ -491,6 +511,7 @@ func TestCurlCallerCertificateAdviceForExits52_55_56(t *testing.T) {
 			}
 		})
 		t.Run("prepare_"+curlExit, func(t *testing.T) {
+			t.Parallel()
 			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: ("+curlExit+") connection failed\n")
 			url := "https://es.stub.test:8445/v1/executions:prepare"
 			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "prepare", curlExit, stderrPath, url)
@@ -513,7 +534,9 @@ func TestCurlCallerCertificateAdviceForExits52_55_56(t *testing.T) {
 		})
 	}
 	for _, curlExit := range []string{"28", "51", "60", "77"} {
+		curlExit := curlExit
 		t.Run("no_advice_"+curlExit, func(t *testing.T) {
+			t.Parallel()
 			stderrPath := writeClientFailureTextFile(t, "curl.stderr", "curl: ("+curlExit+") failed\n")
 			url := "https://es.stub.test:8445/v1/executions:prepare"
 			output, err := runClientFailuresFunction(t, "client_report_transport_failure", "prepare", curlExit, stderrPath, url)
@@ -526,7 +549,9 @@ func TestCurlCallerCertificateAdviceForExits52_55_56(t *testing.T) {
 		})
 	}
 	for _, curlExit := range []string{"52", "55", "56"} {
+		curlExit := curlExit
 		t.Run("40_submit_"+curlExit, func(t *testing.T) {
+			t.Parallel()
 			ws := newClientStubWorkspace(t)
 			run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
 				"SUBMIT_JSON":           writeClientRequest(t, ws, "submit.json", submitAnswerRequestBody),

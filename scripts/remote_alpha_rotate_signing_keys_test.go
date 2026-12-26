@@ -26,6 +26,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/testports"
+	"execution-substrate/internal/testutil"
 )
 
 const (
@@ -343,9 +344,7 @@ func newRotationHost(t *testing.T) *rotationHost {
 		"curl":           fmt.Sprintf(rotationFakeCurl, h.state),
 		"vault_setup.sh": fmt.Sprintf(rotationFakeVaultSetup, h.state),
 	} {
-		if err := os.WriteFile(filepath.Join(h.bin, name), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, filepath.Join(h.bin, name), []byte(script), 0o755)
 	}
 	for role, rel := range rotationStorePaths {
 		doc := h.doc(role)
@@ -492,9 +491,7 @@ func (h *rotationHost) path(rel string) string { return filepath.Join(h.root, re
 func (h *rotationHost) write(rel string, data []byte, mode os.FileMode) {
 	h.t.Helper()
 	path := h.path(rel)
-	if err := os.WriteFile(path, data, mode); err != nil {
-		h.t.Fatal(err)
-	}
+	testutil.WriteExecutable(h.t, path, data, mode)
 	if err := os.Chmod(path, mode); err != nil {
 		h.t.Fatal(err)
 	}
@@ -2430,9 +2427,7 @@ func TestSigningKeyRotationRefusesACheckoutOthersCanChange(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, data, 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testutil.WriteExecutable(t, path, data, 0o755)
 			for p := path; p != filepath.Dir(filepath.Dir(root)); p = filepath.Dir(p) {
 				if err := os.Chmod(p, 0o755); err != nil {
 					t.Fatal(err)
