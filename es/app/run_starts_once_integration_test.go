@@ -446,7 +446,7 @@ while ! test -e /execution/run/result/end; do :; done
 		wantStderr string
 	}{
 		{"at the run's time limit", 1, nil, 124, "workload timed out after 1 seconds\n"},
-		{"while the workload runs", 0, func(string) bool { return true }, 143, "received terminated\n"},
+		{"while the workload runs", 0, func(string) bool { return true }, 143, "told to stop\n"},
 		{"after the workload ended", 0, func(runDir string) bool {
 			info, err := os.Lstat(filepath.Join(runDir, "result"))
 			if err != nil {

@@ -189,7 +189,7 @@ func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
 		t.Fatalf("a half written marker is in place: %v", err)
 	}
 
-	// The next start of the run begins with this.
+	// Every start of a run begins with this.
 	if err := removeEarlierMarker(platformDir); err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestTheMarkerIsANewFileWhateverHasItsName(t *testing.T) {
 			unchanged()
 			requireMarkerFile(t, platformDir)
 		})
-		t.Run(kind+" from an earlier start", func(t *testing.T) {
+		t.Run(kind+" from before the start", func(t *testing.T) {
 			_, platformDir, unchanged := takenMarkerFixture(t, put, ownershipnorm.MarkerPath)
 			if err := removeEarlierMarker(platformDir); err != nil {
 				t.Fatal(err)

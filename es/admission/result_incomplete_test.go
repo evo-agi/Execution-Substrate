@@ -153,7 +153,13 @@ func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
 	service.nomadClient = runNomad(t, "dead", "running")
 	requireNoResult(Error{Status: http.StatusConflict, Code: "result_unavailable", Message: "execution is not terminal"})
 	service.nomadClient = runNomad(t, "dead", "complete")
-	requireNoResult(Error{Status: http.StatusConflict, Code: "result_lost", Message: "the run ended without handing its files back, so its result can never come: if you still need the result, submit the run again"})
+	lost := Error{Status: http.StatusConflict, Code: "result_lost", Message: "the run ended without handing its files back, so its result can never come: if you still need the result, submit the run again"}
+	requireNoResult(lost)
+	// Without the folder of the start and the marker, Nomad still shows a start.
+	if err := os.RemoveAll(layout.platformStageDir); err != nil {
+		t.Fatal(err)
+	}
+	requireNoResult(lost)
 
 	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
 	if bundle, err := service.Result(testCallerContext(), locator.RunID); err != nil || bundle.WorkloadEnd != "exited" {
