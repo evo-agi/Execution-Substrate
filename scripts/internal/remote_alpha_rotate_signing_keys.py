@@ -12,8 +12,9 @@ a key the rotation retires:
   check     (root, read-only) read the configs, ARS's index, the units and
             the backups; check that the configs agree with each other, that
             each unit starts with its config, that ARS, EGS, AGS and ES run
-            and answer, and that no earlier rotation was left half done; and
-            print every change apply would make
+            and answer, that the secret store signs with the new keys, and
+            that no earlier rotation was left half done; and print every
+            change apply would make
   apply     (root) check; back the three configs up; write AGS's and EGS's
             new signers, each the newest key the secret store has for it,
             EGS's allow list (the new AGS key ID instead of the old one, the
@@ -49,7 +50,14 @@ refuses when that is the key in use. The key ID that ES and EGS know a key by
 is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the
 public key. The old key stays in the store, so a rollback can sign with it.
 AGS and EGS listen only once the store has signed with the key their config
-names, so both answering after the restart shows that the new keys work.
+names, so both answering after the restart shows that the new keys work. A
+store that is sealed or does not take their login would show only then, with
+the services stopped. So check and apply have `scripts/vault_setup.sh check
+--newest-signing-keys` try both keys first, as the users that the units name.
+The keys that it tried are those that apply writes: both read the same files,
+and the rotation refuses when they changed meanwhile. When the services do not
+come back after a rollback, the store is asked about its newest keys again, and
+the message says what it says.
 
 After `scripts/vault_setup.sh init` has made a new store, AGS and EGS name keys
 that it does not have. They cannot sign any more, and after a restart they,
@@ -145,6 +153,7 @@ BINARY_DIR = "/usr/local/lib/execution-substrate/bin"
 HEALTH_WAIT_SECONDS = 60
 LISTEN_WAIT_SECONDS = 60
 SYSTEMCTL = "/usr/bin/systemctl"
+STORE_TRY_SECONDS = 180
 # Where the kernel shows each process's own root folder and mounts.
 PROC = "/proc"
 CURL = "/usr/bin/curl"
@@ -626,6 +635,33 @@ def systemctl(*args, check=True):
     return proc.stdout.decode(errors="replace")
 
 
+def unit_user(unit):
+    """The user that unit's service runs as."""
+    lines = systemctl("show", f"{unit}.service", "-p", "User").splitlines()
+    return next((line[len("User="):] for line in lines if line.startswith("User=")), "") or "root"
+
+
+STORE_NOT_ASKED = "could not ask the secret store whether AGS and EGS can sign with their newest keys: "
+
+
+def store_fault():
+    """Why AGS or EGS could not sign with the newest key of each, in the words
+    of vault_setup.sh, or ''. A Refusal says why nobody knows."""
+    script = program("VAULT_SETUP", None if test_mode() else os.path.join(SCRIPTS_DIR, "vault_setup.sh"))
+    if script is None:
+        raise Refusal("a test has to name what stands in for scripts/vault_setup.sh")
+    accounts = [word for role, _ in STORE_SETTINGS for word in ("--account", f"{role}={unit_user(role)}")]
+    proc = run([script, "check", "--newest-signing-keys", *accounts], timeout=STORE_TRY_SECONDS)
+    if proc.returncode == 0:
+        return ""
+    said = (proc.stdout + proc.stderr).decode(errors="replace").splitlines()
+    failed = [line.removeprefix("[fail] ") for line in said if line.startswith("[fail] ")]
+    if failed:
+        return "; ".join(failed)[:1000]
+    ended = [line for line in said if line.startswith("vault setup: ")]
+    raise Refusal(("; ".join(ended) or f"scripts/vault_setup.sh ended with status {proc.returncode}")[:1000])
+
+
 def units_active():
     out = systemctl("is-active", *UNITS, check=False).split()
     return dict(zip(UNITS, out + ["unknown"] * (len(UNITS) - len(out))))
@@ -925,9 +961,9 @@ def new_signer(role, path, doc, new_store):
         names = [key["name"] for key in keys if key["public_key_hex"] == signer["public_key_hex"]]
         if not names:
             if not new_store:
-                raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}. When "
-                              "`scripts/vault_setup.sh init` has made a new store since that key was made, run this again "
-                              "with --new-store")
+                raise Refusal(f"{role}.json signs with {signer['key_name']}, which is not among the keys in {path}. None "
+                              f"there has its public key {signer['public_key_hex']}. When `scripts/vault_setup.sh init` has "
+                              "made a new store since that key was made, run this again with --new-store")
             elsewhere = True
         elif doc.get("secret_store") != settings["secret_store"]:
             raise Refusal(f"{role}.json secret_store is not the one in {path}, so the keys there may be another store's")
@@ -939,6 +975,20 @@ def new_signer(role, path, doc, new_store):
     public = keys[-1]["public_key_hex"]
     return {"algorithm": "ed25519", "key_id": key_id(role, bytes.fromhex(public)), "key_name": keys[-1]["name"],
             "public_key_hex": public}, settings["secret_store"], elsewhere
+
+
+def new_signers(docs, new_store):
+    """What new_signer says for AGS and EGS: the signers and the ways to the
+    store by role, the roles whose key in use is of another store, and the
+    problems."""
+    new, stores, elsewhere, problems = {}, {}, [], []
+    for role, path in STORE_SETTINGS:
+        try:
+            new[role], stores[role], other = new_signer(role, path, docs[role], new_store)
+            elsewhere += [role] if other else []
+        except Refusal as exc:
+            problems.append(str(exc))
+    return new, stores, elsewhere, problems
 
 
 def public_part(signer):
@@ -1287,6 +1337,34 @@ def backup_entries():
     return [(name, os.path.join(root, name)) for name in names]
 
 
+def given_up_problems(new):
+    """Keys that a service would get and that an earlier rotation took from
+    it: each backup holds the configs, and so the keys, from before its
+    rotation. That is so after a way back to an earlier store. EGS keeps no
+    list of the EGS keys that are given up, and its list of AGS keys has IDs,
+    which can have been given by hand."""
+    problems = []
+    for role, signer in new.items():
+        for name, path in backup_entries():
+            shown = os.path.join(BACKUP_ROOT, name)
+            try:
+                config = recorded(path, f"{role}.json", shown)
+                if config is None:
+                    continue  # deleted, as the page allows for a copy with a private key
+                before = config["signer"]["public_key_hex"]
+            except (Refusal, KeyError, TypeError) as exc:
+                problems.append(f"cannot tell which key the rotation with the backup {shown} took from {role.upper()}: "
+                                + (str(exc) if isinstance(exc, Refusal) else f"{shown}/{role}.json names no signing key")
+                                + f"; put that file right, or move {shown} out of {BACKUP_ROOT}")
+                continue
+            if before == signer["public_key_hex"]:
+                problems.append(f"{role}.json would get {signer['key_name']} again, the key that the rotation with the "
+                                f"backup {shown} replaced: make another with "
+                                f"`scripts/vault_setup.sh configure --new-signing-key {role}`")
+                break
+    return problems
+
+
 def recorded(path, name, shown):
     """The record name in the backup folder path, or None."""
     if not os.path.lexists(os.path.join(path, name)):
@@ -1419,13 +1497,24 @@ def inspect(mode, new_store):
         problems += consistency
         if not consistency:
             report["current"] = {role: key_shown(docs[role]["signer"]) for role in ("ags", "egs")}
-            for role, path in STORE_SETTINGS:
+            found = new_signers(docs, new_store)
+            new, stores, elsewhere, more = found
+            problems += more
+            report["new"] = new
+            if not more:
                 try:
-                    new[role], stores[role], other = new_signer(role, path, docs[role], new_store)
-                    elsewhere += [role] if other else []
+                    problems += given_up_problems(new)
                 except Refusal as exc:
                     problems.append(str(exc))
-            report["new"] = new
+                try:
+                    fault = store_fault()
+                    if fault:
+                        problems.append(f"AGS and EGS could not sign with their new keys, so they would not start: {fault}")
+                except Refusal as exc:
+                    problems.append(STORE_NOT_ASKED + str(exc))
+                if new_signers(docs, new_store) != found:
+                    problems.append("what vault_setup.sh wrote about the secret store changed while the keys were "
+                                    "tried, so it may have signed with other keys than these: run this again")
             if new_store and not elsewhere:
                 problems.append("neither AGS nor EGS signs with a key of another secret store: leave out --new-store")
             if "ags" in new and new["ags"]["key_id"] in docs["egs"]["runtime_trust"]["signer_policy"].get("revoked_signers", []):
@@ -1966,6 +2055,19 @@ def restore(report, docs, configs, index, leftovers, keep):
         report["rollback_failure"] = "; ".join(problems)
         return
     report["result"] = "rolled_back" if ok and services_ok else "rolled_back_unhealthy"
+    if report["result"] == "rolled_back_unhealthy":
+        # AGS and EGS do not start while the store is sealed, whichever keys
+        # their configs name.
+        try:
+            fault = store_fault()
+            report["store_fault"] = fault and f"the secret store does not sign with the newest keys of AGS and EGS: {fault}"
+        except Exception as exc:  # noqa: BLE001 - recorded in the result
+            report["store_fault"] = STORE_NOT_ASKED + str(exc)
+
+
+def result_text(report):
+    fault = report.get("store_fault")
+    return f"result {report['result']}" + (f"; {fault}" if fault else "")
 
 
 def restore_config(entry, copy):
@@ -2192,7 +2294,7 @@ def cmd_apply(args):
             report["rollback_failure"] = str(exc)
         problem = finish(report, backup_dir, SUMMARY)
         tail = f"; {problem}" if problem else f"; summary {os.path.join(backup_dir, SUMMARY)}"
-        raise Failed(f"apply failed: {failure}; result {report['result']}{tail}")
+        raise Failed(f"apply failed: {failure}; {result_text(report)}{tail}")
     problem = finish(report, backup_dir, SUMMARY)
     if problem:
         raise Failed(problem)
@@ -2296,7 +2398,7 @@ def cmd_rollback(args):
         report["rollback_failure"] = str(exc)
     problem = finish(report, backup_dir, ROLLBACK_RECORD)
     if report["result"] != "rolled_back":
-        raise Failed(f"rollback result {report['result']}" + (f"; {problem}" if problem else ""))
+        raise Failed(f"rollback {result_text(report)}" + (f"; {problem}" if problem else ""))
     if problem:
         raise Failed(problem)
 

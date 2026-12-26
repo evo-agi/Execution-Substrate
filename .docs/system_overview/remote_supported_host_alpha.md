@@ -8965,12 +8965,19 @@ sudo scripts/vault_setup.sh configure --new-signing-key ags --new-signing-key eg
 A host set up before the secret store has its keys in `ags.json` and
 `egs.json` themselves (`signer.private_key_hex`). The rotation moves such a
 host to the store: it takes the keys that `configure` made there, and adds
-`secret_store` to both configs. AGS, EGS and ES that sign and verify this way
-refuse the old configs, and older ones refuse the new configs. So the new
+`secret_store` to both configs. AGS and EGS that sign this way refuse the old
+configs, and older ones refuse the new configs. ES takes the configs as
+before, but a new ES accepts nothing that AGS and EGS sign the old way
+(`.docs/system_overview/contracts.md`, section 3), and an older ES nothing
+that they sign the new way. So the new
 binaries of the three services have to be in place, without a restart, before
 `apply`, which restarts all of them. When that `apply` rolls back, it ends
 `rolled_back_unhealthy`, because the new binaries refuse the configs that it
-puts back: put the old binaries back and restart the services.
+puts back: put the old binaries back and restart the services. The same helps
+when one of the three was restarted on its new binary before `apply`: AGS and
+EGS do not start with the old configs, nor ES with a trust model signed the
+old way, and `check` refuses a host where one of them does not run. Then put
+the new binaries in place again, without a restart.
 
 After a lost or stolen unseal key, `scripts/vault_setup.sh init` makes a new
 store with new keys. AGS and EGS then name keys that it does not have. They
@@ -9009,7 +9016,8 @@ does it run the helper by that physical path. The helper checks the whole
 These checks are the ES upgrade wrapper's word for word (ES PR #63), and a
 test holds the two together once that wrapper carries them:
 
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only. It
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only,
+  and has the store sign a fixed text with each new key. It
   prints a JSON report (schema
   `execution-substrate.remote-alpha.signing-key-rotation.v1`) with each
   config's SHA-256, owner and mode, the current AGS and EGS keys and the
@@ -9069,6 +9077,18 @@ not do.
   `configure` writes the way to the store and the service's signing keys, is
   not such a file of root's that nobody else can write, or names a key that is
   not finished;
+- the store does not sign with both keys that AGS and EGS would get, when the
+  user that each service's unit names logs in and asks for it: for example
+  because the store is sealed, or nobody can tell, because the question itself
+  fails. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so
+  `apply` finds it before it stops a service;
+- that file changed while the store tried the keys, so the store may have signed
+  with other keys than the rotation would write;
+- AGS or EGS would get a key that an earlier rotation replaced, as the configs
+  in the backups show. That is so after a way back to an earlier store, and
+  `check` names the command that makes another key;
+- a backup's copy of `ags.json` or `egs.json` is there but does not say which
+  key the service had, for example because it is damaged;
 - AGS or EGS signs with a key that is not in that file, and `--new-store` is
   not given;
 - AGS or EGS signs with a key that is in that file, and the file has another
@@ -9186,7 +9206,11 @@ back, a restarted unit sees another file or a config no longer holds its
 copy, or the index lacks records of the copy after the restarts; for the
 index the failure names the copy and the index it replaced, which is kept), with
 the failure and each step's outcome; `apply` exits 1 on any but
-the first. The report is printed before `summary.json` is written, so a
+the first. While the store is sealed, AGS and EGS that sign through it start
+with neither the new nor the old configs. So after `rolled_back_unhealthy` the
+store is asked once more, about its newest keys and not about those of the
+configs that are back. If it does not sign, or could not be asked, the message
+says so and why. The report is printed before `summary.json` is written, so a
 summary that cannot be written is said on its own line without hiding the
 result; `check` then names that backup as unfinished until the printed
 report is saved there.
@@ -9289,9 +9313,9 @@ A backup of the rotation that moved the host to the store, and every older
 one, holds private keys: its `ags.json` and `egs.json` have them. Once the
 rotated host has run its smoke test, delete those two files, and treat any
 copy of `/etc/execution-substrate` from that time as secret. Once they are
-deleted, the folder can no longer be rolled back, and `check` and `apply` read
-only a finished rotation's records (`summary.json`, `rollback-started.json`,
-`rollback.json`), not its copies.
+deleted, the folder can no longer be rolled back. `check` and `apply` go on:
+of a finished rotation they need only the records (`summary.json`,
+`rollback-started.json`, `rollback.json`), and the store never had these keys.
 
 Keep the rest of the folder, of every rotation: the Revoke runbook's step 7
 reads its `ars-index.json` and its

@@ -60,6 +60,7 @@ func TestSigningKeyRotationMovesAHostToANewStore(t *testing.T) {
 			}
 			h.markWith("stopped-state-egs", "failed")
 			h.markWith("stopped-state-ags", "activating")
+			h.mark("start-limit-ars")
 			h.mark("start-limit-egs")
 			h.mark("start-limit-ags")
 			h.mark("start-limit-es")
@@ -72,9 +73,11 @@ func TestSigningKeyRotationMovesAHostToANewStore(t *testing.T) {
 			services(t, h)
 			before := h.snapshot()
 			for _, role := range []string{"ags", "egs"} {
+				inUse := h.doc(role)["signer"].(map[string]any)["public_key_hex"].(string)
 				for _, command := range []string{"check", "apply"} {
 					h.refuses(role+".json signs with "+role+"-signing-1, which is not among the keys in /etc/execution-substrate/secret-store/"+role+
-						".json. When `scripts/vault_setup.sh init` has made a new store since that key was made, run this again with --new-store", command)
+						".json. None there has its public key "+inUse+
+						". When `scripts/vault_setup.sh init` has made a new store since that key was made, run this again with --new-store", command)
 				}
 			}
 
