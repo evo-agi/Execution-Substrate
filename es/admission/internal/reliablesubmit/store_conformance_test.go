@@ -3,6 +3,7 @@ package reliablesubmit
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -1143,6 +1144,18 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		if err != nil {
 			t.Fatalf("next progress record: %v", err)
 		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		canceledReply, canceledErr := handle.store.compareAndSwapProgress(canceled, established.record, next, keys)
+		t.Logf("canceled progress CAS error: %v", canceledErr)
+		if !errors.Is(canceledErr, errClaimStoreUnavailable) || canceledReply.applied || canceledReply.occupied ||
+			canceledReply.unknown || canceledReply.recoverable || canceledReply.record.claim.Valid() {
+			t.Fatalf("canceled progress CAS: reply=%+v error=%v", canceledReply, canceledErr)
+		}
+		unchanged, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: f.claim})
+		if err != nil || !unchanged.equal(established.record) {
+			t.Fatalf("canceled progress CAS changed stored claim: err=%v equal=%t", err, unchanged.equal(established.record))
+		}
 		applied, err := handle.store.compareAndSwapProgress(ctx, established.record, next, keys)
 		if err != nil || !applied.applied || !applied.record.equal(next) {
 			t.Fatalf("progress CAS: err=%v applied=%t", err, applied.applied)
@@ -1173,6 +1186,80 @@ func runClaimStoreConformance(t *testing.T, factory claimStoreConformanceFactory
 		loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: f.claim})
 		if err != nil || !loaded.equal(nextIntent) {
 			t.Fatalf("progress reload after unknown commit: err=%v equal=%t revision=%d", err, loaded.equal(nextIntent), loaded.revision)
+		}
+	})
+
+	t.Run(factory.name+"/progress-claim-missing-or-another-original", func(t *testing.T) {
+		if factory.openCurrent == nil {
+			t.Fatal("conformance factory has no current-schema handle")
+		}
+		handle := factory.openCurrent(t)
+		defer handle.close(t)
+		ctx := context.Background()
+		keys := fixtureReplayKeys(t, 161)
+		if _, err := handle.store.reserveReplaySealUse(ctx, keys, [32]byte{0x65}, false); err != nil {
+			t.Fatalf("reserve progress keys: %v", err)
+		}
+		progressNext := func(t *testing.T, before durableClaimRecord) durableClaimRecord {
+			t.Helper()
+			pre, err := NewPendingBeforeAssignment(before.claim, before.plan)
+			if err != nil {
+				t.Fatalf("pending before assignment: %v", err)
+			}
+			run := mustPrivateRunRef(t, bytes.Repeat([]byte{0x74}, 32))
+			assigned, err := AssignRun(pre, run)
+			if err != nil {
+				t.Fatalf("assign run: %v", err)
+			}
+			op, err := deriveDurableOperationDescriptor(NewFixtureMutationRef([32]byte{0x75}).value,
+				durableOperationAssignRun, before.revision, operationPartRunRef(run))
+			if err != nil {
+				t.Fatalf("assign operation: %v", err)
+			}
+			at := someClaimTime(before.createdAt)
+			next, err := before.withPhaseAndOperation(assigned, op, before.createdAt, at, before.effects, before.retention)
+			if err != nil {
+				t.Fatalf("next progress record: %v", err)
+			}
+			return next
+		}
+		missingFixture := newConformanceOperationalFixture(t, 33)
+		missingDescriptor := conformanceProgressDescriptor(t, keys, 34)
+		missingBefore, err := newProgressInitialClaim(
+			missingFixture.claim, missingFixture.plan, durablePhasePendingBeforeAssignment, missingDescriptor, missingFixture.now)
+		if err != nil {
+			t.Fatalf("missing progress initial: %v", err)
+		}
+		missingBefore.progressRowID = 1
+		missingNext := progressNext(t, missingBefore)
+		reply, err := handle.store.compareAndSwapProgress(ctx, missingBefore, missingNext, keys)
+		if !errors.Is(err, errClaimStoreUnavailable) || reply.applied || reply.occupied || reply.unknown {
+			t.Fatalf("missing progress claim: reply=%+v error=%v", reply, err)
+		}
+		if _, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: missingBefore.claim}); !errors.Is(err, errClaimStoreNotFound) {
+			t.Fatalf("missing progress claim was written: %v", err)
+		}
+		storedFixture := newConformanceOperationalFixture(t, 35)
+		storedDescriptor := conformanceProgressDescriptor(t, keys, 36)
+		storedInitial, err := newProgressInitialClaim(
+			storedFixture.claim, storedFixture.plan, durablePhasePendingBeforeAssignment, storedDescriptor, storedFixture.now)
+		if err != nil {
+			t.Fatalf("stored progress initial: %v", err)
+		}
+		stored, err := handle.store.establishProgressRow(ctx, storedInitial)
+		if err != nil || !stored.applied {
+			t.Fatalf("establish stored progress: applied=%t error=%v", stored.applied, err)
+		}
+		otherBefore := stored.record.clone()
+		otherBefore.replay.intentMAC[0] ^= 0xff
+		otherNext := progressNext(t, otherBefore)
+		reply, err = handle.store.compareAndSwapProgress(ctx, otherBefore, otherNext, keys)
+		if !errors.Is(err, errClaimStoreUnavailable) || reply.applied || reply.occupied || reply.unknown {
+			t.Fatalf("another progress original: reply=%+v error=%v", reply, err)
+		}
+		loaded, err := handle.store.loadClaim(ctx, loadClaimQuery{claim: stored.record.claim})
+		if err != nil || !loaded.equal(stored.record) {
+			t.Fatalf("another progress original changed stored claim: equal=%t error=%v", loaded.equal(stored.record), err)
 		}
 	})
 
@@ -1534,10 +1621,12 @@ type claimStoreModelKey struct {
 }
 
 type claimStoreModelPermit struct {
-	keys   int
-	digest [32]byte
-	issuer uint64
-	burned bool
+	keys       int
+	envelopeID string
+	envelopeFP [32]byte
+	digest     [32]byte
+	issuer     uint64
+	burned     bool
 }
 
 type claimStoreModelAdmission struct {
@@ -1725,8 +1814,65 @@ func (m *claimStoreModel) transitionReplayKeyState(keyID string, target int) err
 // bound to this store value."
 func (m *claimStoreModel) reserveReplaySealUse(pair int, keys PrivateReplayKeys, digest [32]byte,
 	isolated bool) (int, error) {
+	if err := m.checkReplaySealGrant(keys, isolated); err != nil {
+		return -1, err
+	}
+	m.applyReplaySealGrant(keys)
+	return m.issueReplaySealPermit(pair, keys, digest), nil
+}
+
+// reserveReplaySealUseWithScope follows store.go:
+// "reserveReplaySealUseWithScope performs the reservation of reserveReplaySealUse
+// in one writer transaction. When operational is nil it registers missing keys
+// active exactly as reserveReplaySealUse does. When operational is non-nil,
+// isolatedLifetimeProfile must be false, the frozen original must be an
+// operational original whose digest equals frozenDigest, and a free operational
+// claim slot and active registered keys are required before the grant commits;
+// in this operational case a missing key is refused with
+// errClaimStoreUnavailable and never registered. The same permit, rollback,
+// discard and commit-unknown guarantees hold."
+func (m *claimStoreModel) reserveReplaySealUseWithScope(pair int, keys PrivateReplayKeys,
+	digest [32]byte, isolated bool, operational *PrivateReplayFrozen) (int, error) {
 	if !keys.valid {
 		return -1, errClaimStoreUnsupported
+	}
+	if operational == nil {
+		return m.reserveReplaySealUse(pair, keys, digest, isolated)
+	}
+	if isolated || operational.format != operationalReplayFormat || !operational.claim.Valid() ||
+		operational.digest != digest {
+		return -1, errClaimStoreUnsupported
+	}
+	if err := m.requireNewOperationalSlot(operational.claim); err != nil {
+		return -1, err
+	}
+	if err := m.requireOperationalKeys(keys, true); err != nil {
+		return -1, err
+	}
+	return m.grantReplaySealUse(pair, keys, digest, isolated)
+}
+
+// grantReplaySealUse holds the grant decision shared by both reservations. It
+// follows store.go: "reserveReplaySealUse atomically ensures the binding and
+// envelope keys in keys are registered and active, enforces the per-key and
+// aggregate seal-use reservation bounds and commits one increment of the
+// envelope key's grant count." and "Only a known successful commit returns a
+// one-use permit bound to this store value."
+func (m *claimStoreModel) grantReplaySealUse(pair int, keys PrivateReplayKeys, digest [32]byte,
+	isolated bool) (int, error) {
+	if err := m.checkReplaySealGrant(keys, isolated); err != nil {
+		return -1, err
+	}
+	m.applyReplaySealGrant(keys)
+	return m.issueReplaySealPermit(pair, keys, digest), nil
+}
+
+// checkReplaySealGrant follows store.go: "an existing key must match its
+// purpose and fingerprint and must be active" and "enforces the per-key and
+// aggregate seal-use reservation bounds".
+func (m *claimStoreModel) checkReplaySealGrant(keys PrivateReplayKeys, isolated bool) error {
+	if !keys.valid {
+		return errClaimStoreUnsupported
 	}
 	for _, key := range []struct {
 		id      string
@@ -1738,15 +1884,19 @@ func (m *claimStoreModel) reserveReplaySealUse(pair int, keys PrivateReplayKeys,
 	} {
 		if known, ok := m.keys[key.id]; ok &&
 			(known.purpose != key.purpose || known.fingerprint != key.fp || known.state != replayKeyStateActive) {
-			return -1, errClaimStoreUnavailable
+			return errClaimStoreUnavailable
 		}
 	}
 	if m.grants[keys.envelopeID] >= replayMaxKeyGrants {
-		return -1, errClaimStoreUnsupported
+		return errClaimStoreUnsupported
 	}
 	if !isolated && m.aggregate >= replayFixtureGrantLimit {
-		return -1, errClaimStoreUnsupported
+		return errClaimStoreUnsupported
 	}
+	return nil
+}
+
+func (m *claimStoreModel) applyReplaySealGrant(keys PrivateReplayKeys) {
 	if _, ok := m.keys[keys.bindingID]; !ok {
 		m.keys[keys.bindingID] = claimStoreModelKey{purpose: replayKeyPurposeBinding, fingerprint: keys.bindingFP, state: replayKeyStateActive}
 	}
@@ -1755,10 +1905,46 @@ func (m *claimStoreModel) reserveReplaySealUse(pair int, keys PrivateReplayKeys,
 	}
 	m.grants[keys.envelopeID]++
 	m.aggregate++
+}
+
+func (m *claimStoreModel) issueReplaySealPermit(pair int, keys PrivateReplayKeys, digest [32]byte) int {
 	id := m.nextPermit
 	m.nextPermit++
-	m.permits[id] = claimStoreModelPermit{keys: pair, digest: digest, issuer: m.generation}
-	return id, nil
+	m.permits[id] = claimStoreModelPermit{
+		keys: pair, envelopeID: keys.envelopeID, envelopeFP: keys.envelopeFP,
+		digest: digest, issuer: m.generation,
+	}
+	return id
+}
+
+// reserveReplaySealUseDiscarded follows store.go: "Each failure returns no
+// permit; a failed pre-commit cleanup reports errClaimStoreCommitUnknown after
+// a confirmed discard and errClaimStoreUnavailable otherwise, and a commit
+// error reports the commit error (errClaimStoreCommitUnknown for an unknown
+// outcome) after a confirmed discard or errClaimStoreUnavailable when the
+// uncertain transaction could not be discarded." A discarded transaction
+// commits no key or grant and returns no permit.
+func (m *claimStoreModel) reserveReplaySealUseDiscarded(keys PrivateReplayKeys, isolated bool) error {
+	if err := m.checkReplaySealGrant(keys, isolated); err != nil {
+		return err
+	}
+	return errClaimStoreCommitUnknown
+}
+
+// reserveReplaySealUseUnknownCommitted follows store.go: "reserveReplaySealUse
+// atomically ensures the binding and envelope keys in keys are registered and
+// active, enforces the per-key and aggregate seal-use reservation bounds and
+// commits one increment of the envelope key's grant count." and "Only a known
+// successful commit returns a one-use permit bound to this store value." An
+// unknown COMMIT that actually committed keeps its inserted keys and grant
+// increment, but returns no permit.
+func (m *claimStoreModel) reserveReplaySealUseUnknownCommitted(keys PrivateReplayKeys,
+	isolated bool) error {
+	if err := m.checkReplaySealGrant(keys, isolated); err != nil {
+		return err
+	}
+	m.applyReplaySealGrant(keys)
+	return errClaimStoreCommitUnknown
 }
 
 // consumeReplaySealPermit follows store.go:
@@ -1767,7 +1953,7 @@ func (m *claimStoreModel) reserveReplaySealUse(pair int, keys PrivateReplayKeys,
 // failed key check never restores it. A permit issued by a different store
 // value is refused and remains burned. A refused key state or failed check
 // reports errClaimStoreUnavailable and never authorizes publication."
-func (m *claimStoreModel) consumeReplaySealPermit(permitID int, pair int, keys PrivateReplayKeys,
+func (m *claimStoreModel) consumeReplaySealPermit(permitID int, keys PrivateReplayKeys,
 	digest [32]byte) error {
 	if permitID < 0 {
 		return errClaimStoreUnavailable
@@ -1779,13 +1965,33 @@ func (m *claimStoreModel) consumeReplaySealPermit(permitID int, pair int, keys P
 	wasBurned := permit.burned
 	permit.burned = true
 	m.permits[permitID] = permit
-	if wasBurned || permit.issuer != m.generation || permit.keys != pair || permit.digest != digest {
+	if wasBurned || permit.issuer != m.generation || permit.envelopeID != keys.envelopeID ||
+		permit.envelopeFP != keys.envelopeFP || permit.digest != digest {
 		return errClaimStoreUnavailable
 	}
 	if m.checkOriginalReplayKeys(keys, true) != nil {
 		return errClaimStoreUnavailable
 	}
 	return nil
+}
+
+// consumeReplaySealPermitCanceled follows store.go: "consumeReplaySealPermit
+// burns the process-local permit before checking the active original keys, so
+// a foreign-store permit, a mismatched permit or a failed key check never
+// restores it." and "A refused key state or failed check reports
+// errClaimStoreUnavailable and never authorizes publication." A canceled check
+// is a failed key check.
+func (m *claimStoreModel) consumeReplaySealPermitCanceled(permitID int) error {
+	if permitID < 0 {
+		return errClaimStoreUnavailable
+	}
+	permit, ok := m.permits[permitID]
+	if !ok {
+		return errClaimStoreUnavailable
+	}
+	permit.burned = true
+	m.permits[permitID] = permit
+	return errClaimStoreUnavailable
 }
 
 func (m *claimStoreModel) admissionEnabledToken() OperationalAdmissionToken {
@@ -2143,9 +2349,11 @@ type claimStoreModelFixture struct {
 	claims      [3][4]ClaimID
 	plans       [3][4]BoundPlan
 	keys        [3]PrivateReplayKeys
+	allKeys     map[string]PrivateReplayKeys
 	clock       int64
 	mutations   int64
 	descriptors int64
+	keySerial   int
 }
 
 type claimStoreModelStartState struct {
@@ -2193,7 +2401,77 @@ func newClaimStoreModelFixture(t *testing.T) *claimStoreModelFixture {
 	for i := 0; i < 3; i++ {
 		f.keys[i] = fixtureReplayKeys(t, byte(21+i*20))
 	}
+	f.allKeys = map[string]PrivateReplayKeys{}
+	for i := 0; i < 3; i++ {
+		keys := f.keys[i]
+		f.allKeys[keys.bindingID+"/"+keys.envelopeID] = keys
+	}
 	return f
+}
+
+// freshKeys returns a valid key pair that no fixture operation has registered.
+// Its identifiers and material depend only on the fixture serial, so the model
+// and the store receive the same values on every run.
+func (f *claimStoreModelFixture) freshKeys(t *testing.T, tag string) PrivateReplayKeys {
+	t.Helper()
+	f.keySerial++
+	n := f.keySerial
+	bindingID := fmt.Sprintf("Model-%s-Binding-%d", tag, n)
+	envelopeID := fmt.Sprintf("Model-%s-Envelope-%d", tag, n)
+	binding := bytes.Repeat([]byte{'b'}, 32)
+	envelope := bytes.Repeat([]byte{'e'}, 32)
+	copy(binding, fmt.Sprintf("model-binding-%d", n))
+	copy(envelope, fmt.Sprintf("model-envelope-%d", n))
+	keys, err := NewPrivateReplayKeys(bindingID, binding, envelopeID, envelope)
+	if err != nil {
+		t.Fatalf("fresh model keys: %v", err)
+	}
+	if f.allKeys != nil {
+		f.allKeys[keys.bindingID+"/"+keys.envelopeID] = keys
+	}
+	return keys
+}
+
+func (f *claimStoreModelFixture) freshClaimID(t *testing.T, tag string) ClaimID {
+	t.Helper()
+	f.keySerial++
+	n := f.keySerial
+	callerBytes := make([]byte, 32)
+	keyBytes := make([]byte, 32)
+	copy(callerBytes, []byte(fmt.Sprintf("model-%s-caller-%d", tag, n)))
+	copy(keyBytes, []byte(fmt.Sprintf("model-%s-key-%d", tag, n)))
+	caller := mustPrivateCallerRef(t, callerBytes)
+	key := mustPrivateSubmitKeyRef(t, keyBytes)
+	return mustPrivateClaimID(t, caller, key)
+}
+
+func (f *claimStoreModelFixture) operationalRecordForClaim(t *testing.T, claim ClaimID,
+	plan BoundPlan, pair int, seed byte) durableClaimRecord {
+	t.Helper()
+	return f.operationalRecordWithKeys(t, claim, plan, f.keys[pair], seed)
+}
+
+func (f *claimStoreModelFixture) operationalRecordWithKeys(t *testing.T, claim ClaimID,
+	plan BoundPlan, keys PrivateReplayKeys, seed byte) durableClaimRecord {
+	t.Helper()
+	mutation := f.nextMutation(t)
+	record, err := newOperationalRecord(claim, plan, f.replayDescriptorForKeys(t, keys, 3, seed), f.nextTime(), mutation)
+	if err != nil {
+		t.Fatalf("model operational record for claim: %v", err)
+	}
+	return record
+}
+
+func claimStoreModelFrozenOriginal(t *testing.T, claim ClaimID, plan BoundPlan,
+	keys PrivateReplayKeys) PrivateReplayFrozen {
+	t.Helper()
+	record := durableClaimRecord{claim: claim, plan: plan}
+	raw := operationalFixturePayload(t, record, keys, "/model/fixture")
+	frozen, err := freezeReplayOriginal(operationalReplayFormat, claim, plan, keys, raw)
+	if err != nil {
+		t.Fatalf("freeze model operational original: %v", err)
+	}
+	return frozen
 }
 
 func (f *claimStoreModelFixture) nextTime() time.Time {
@@ -2215,7 +2493,12 @@ func (f *claimStoreModelFixture) nextMutation(t *testing.T) durableMutationRef {
 
 func (f *claimStoreModelFixture) replayDescriptor(t *testing.T, pair int, scope int64, seed byte) replayClaimDescriptor {
 	t.Helper()
-	keys := f.keys[pair]
+	return f.replayDescriptorForKeys(t, f.keys[pair], scope, seed)
+}
+
+func (f *claimStoreModelFixture) replayDescriptorForKeys(t *testing.T, keys PrivateReplayKeys,
+	scope int64, seed byte) replayClaimDescriptor {
+	t.Helper()
 	f.descriptors++
 	var intentMAC, contextMAC, fileSHA [32]byte
 	for i := range intentMAC {
@@ -2283,7 +2566,12 @@ func (f *claimStoreModelFixture) nextLegacyRecord(t *testing.T, current durableC
 
 func (f *claimStoreModelFixture) syntheticRecord(t *testing.T, caller, key int, pair int, seed byte) durableClaimRecord {
 	t.Helper()
-	claim, plan := f.claims[caller][key], f.plans[caller][key]
+	return f.syntheticRecordWithKeys(t, f.claims[caller][key], f.plans[caller][key], f.keys[pair], seed)
+}
+
+func (f *claimStoreModelFixture) syntheticRecordWithKeys(t *testing.T, claim ClaimID, plan BoundPlan,
+	keys PrivateReplayKeys, seed byte) durableClaimRecord {
+	t.Helper()
 	phase, err := NewPendingBeforeAssignment(claim, plan)
 	if err != nil {
 		t.Fatalf("model pending phase: %v", err)
@@ -2304,7 +2592,7 @@ func (f *claimStoreModelFixture) syntheticRecord(t *testing.T, caller, key int, 
 		t.Fatalf("model synthetic record: %v", err)
 	}
 	record.codecVersion = durableClaimCodecVersionSynthetic
-	record.replay = f.replayDescriptor(t, pair, 1, seed)
+	record.replay = f.replayDescriptorForKeys(t, keys, 1, seed)
 	if err := record.validate(); err != nil {
 		t.Fatalf("model validate synthetic record: %v", err)
 	}
@@ -2542,10 +2830,19 @@ const (
 	claimStoreModelEnvOrders = "ES_RELIABLE_SUBMIT_MODEL_ORDERS"
 )
 
-var claimStoreModelConstantSeeds = []uint64{14, 158, 559, 703, 753}
+var claimStoreModelConstantSeeds = []uint64{365, 765, 925}
 
 // claimStoreModelRequiredOutcomes is the written list of operation outcomes
 // that every constant-order run must reach at least three times.
+// Outcomes the model knows but this list leaves out, with the reason:
+//   - establish-load new claim: caller 0 and its four keys are seeded present in
+//     every start state, so establish-load always loads an existing claim.
+//   - consume success: doConsume always presents an invalid or absent permit;
+//     successful consumption is required under consume-unused and consume-twice.
+//   - operational-update stored claim and old revision: its target record is the
+//     stored row and the stale variant is the separate operational-update-old.
+//   - operational-insert slot occupied: that refusal is required under
+//     operational-insert-occupied.
 var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
 	{modelOpCheckKeys, "keys"},
 	{modelOpOperationalInsert, "keys"},
@@ -2565,9 +2862,30 @@ var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
 	{modelOpEstablishCreate, "new claim"},
 	{modelOpEstablishCreate, "stored claim"},
 	{modelOpEstablishLoad, "stored claim"},
+	{modelOpLoad, "reliable submit store: claim not found"},
+	{modelOpLoadFresh, "reliable submit store: claim not found"},
+	{modelOpCASMissing, "claim not found"},
 	{modelOpFaultResponseLost, "fault on a new claim"},
+	{modelOpFaultResponseLost, "fault on a stored claim"},
 	{modelOpFaultBeforeCommit, "fault on a new claim"},
+	{modelOpFaultBeforeCommit, "fault on a stored claim"},
 	{modelOpOperationalRefuse, "write before a refusal"},
+	{modelOpOperationalRefuse, "refusal without a write"},
+	{modelOpOperationalQualifyFail, "qualification refused"},
+	{modelOpOperationalUpdate, "missing claim"},
+	{modelOpOperationalExpire, "missing claim"},
+	{modelOpTransition, "missing key"},
+	{modelOpTransitionRetire, "missing key"},
+	{modelOpReserve, "reliable submit store: unsupported format"},
+	{modelOpConsume, "reliable submit store: temporarily unavailable"},
+	{modelOpConsumeUnused, "reliable submit store: temporarily unavailable"},
+	{modelOpConsumeTwice, "reliable submit store: temporarily unavailable"},
+	{modelOpAdmissionCommission, "operational handoff: admission refused"},
+	{modelOpAdmissionAdvance, "operational handoff: admission refused"},
+	{modelOpAdmissionAdvance, "operational handoff: admission trust is older than the stored floor"},
+	{modelOpAdmissionWithdraw, "operational handoff: admission refused"},
+	{modelOpContextEnded, "reliable submit store: temporarily unavailable"},
+	{modelOpContextEnded, "operational admission hint unavailable"},
 	{modelOpEstablishCreate, "success"},
 	{modelOpEstablishLoad, "success"},
 	{modelOpLoad, "success"},
@@ -2594,6 +2912,41 @@ var claimStoreModelRequiredOutcomes = []claimStoreModelOutcome{
 	{modelOpAdmissionWithdraw, "success"},
 	{modelOpTransition, "retired to retired"},
 	{modelOpTransition, "revoked to retired"},
+	{modelOpTransition, "revoked to revoked"},
+	{modelOpReserveLimit, "discarded reservation"},
+	{modelOpReserveLimit, "unknown committed reservation"},
+	{modelOpReserveLimit, "last grant allowed"},
+	{modelOpReserveLimit, "limit refused"},
+	{modelOpConsumeMismatch, "other key pair refused"},
+	{modelOpConsumeMismatch, "burned after other key pair"},
+	{modelOpConsumeMismatch, "other frozen digest refused"},
+	{modelOpConsumeMismatch, "burned after other frozen digest"},
+	{modelOpKeyRegistryMismatch, "other purpose"},
+	{modelOpKeyRegistryMismatch, "other fingerprint"},
+	{modelOpReserveWithScope, "taken slot"},
+	{modelOpReserveWithScope, "free slot"},
+	{modelOpReserveWithScope, "unregistered key"},
+	{modelOpAdmissionStaleToken, "stale token refused"},
+	{modelOpAdmissionStaleToken, "stale token withdrawal"},
+	{modelOpContextEndedWrite, "establish canceled before write"},
+	{modelOpContextEndedWrite, "cas canceled before write"},
+	{modelOpContextEndedWrite, "transition canceled before write"},
+	{modelOpContextEndedWrite, "reserve canceled before write"},
+	{modelOpContextEndedWrite, "scope reserve canceled before write"},
+	{modelOpContextEndedWrite, "consume canceled before write"},
+	{modelOpContextEndedWrite, "admission write canceled before write"},
+	{modelOpContextEndedWrite, "turn canceled before write"},
+	{modelOpContextEndedWrite, "allocation canceled before write"},
+	{modelOpContextEndedWrite, "establish hook canceled"},
+	{modelOpContextEndedWrite, "cas hook canceled"},
+	{modelOpContextEndedWrite, "transition hook canceled"},
+	{modelOpContextEndedWrite, "reserve hook canceled"},
+	{modelOpContextEndedWrite, "scope hook canceled"},
+	{modelOpContextEndedWrite, "consume hook canceled"},
+	{modelOpContextEndedWrite, "admission step canceled"},
+	{modelOpContextEndedWrite, "turn applied canceled"},
+	{modelOpContextEndedWrite, "turn refused canceled"},
+	{modelOpContextEndedWrite, "progress establish canceled before write"},
 }
 
 func claimStoreModelErrMatches(got, want error) bool {
@@ -2638,6 +2991,7 @@ type claimStoreModelRun struct {
 	handle               claimStoreConformanceHandle
 	observer             claimStoreConformanceHandle
 	permits              map[int]*privateSealPermit
+	permitKeys           map[int]PrivateReplayKeys
 	rng                  *rand.Rand
 	log                  []string
 	ctx                  context.Context
@@ -2649,6 +3003,9 @@ type claimStoreModelRun struct {
 	baseDigest           [32]byte
 	baseFloor            OperationalTrustFloor
 	stats                *claimStoreModelStats
+	enhanced             map[string]bool
+	establishCreateClaim ClaimID
+	establishCreatePlan  BoundPlan
 }
 
 type claimStoreModelStats struct {
@@ -2792,6 +3149,22 @@ func (r *claimStoreModelRun) failf(format string, args ...any) {
 	r.t.Fatalf("seed %d, operations:\n%s\n"+format, append([]any{r.seed, strings.Join(r.log, "\n")}, args...)...)
 }
 
+func (r *claimStoreModelRun) takeEnhanced(key string) bool {
+	r.t.Helper()
+	if !r.expandedProbeOrder() {
+		return false
+	}
+	if r.enhanced[key] {
+		return false
+	}
+	r.enhanced[key] = true
+	return true
+}
+
+func (r *claimStoreModelRun) expandedProbeOrder() bool {
+	return r.seed%16 == 13
+}
+
 func (r *claimStoreModelRun) logf(format string, args ...any) {
 	r.log = append(r.log, fmt.Sprintf(format, args...))
 }
@@ -2844,11 +3217,32 @@ func (r *claimStoreModelRun) verifyObserverClaimFresh(op string, claim ClaimID) 
 	r.compareLoad(op+" observer-fresh", claim, got, err, want, ok)
 }
 
+func (r *claimStoreModelRun) verifyBothClaim(op string, claim ClaimID) {
+	r.t.Helper()
+	r.verifyObserverClaim(op, claim)
+	want, ok := r.model.record(claim)
+	got, err := r.handle.store.loadClaim(r.ctx, loadClaimQuery{claim: claim})
+	r.compareLoad(op+" primary", claim, got, err, want, ok)
+}
+
 func (r *claimStoreModelRun) verifyObserverKeys(op string, pair int, activeOnly bool) {
 	r.t.Helper()
-	want := r.model.checkOriginalReplayKeys(r.f.keys[pair], activeOnly)
-	got := r.observer.store.checkOriginalReplayKeys(r.ctx, r.f.keys[pair], activeOnly)
+	r.verifyObserverKeysForKeys(fmt.Sprintf("%s pair=%d", op, pair), r.f.keys[pair], activeOnly)
+}
+
+func (r *claimStoreModelRun) verifyObserverKeysForKeys(op string, keys PrivateReplayKeys, activeOnly bool) {
+	r.t.Helper()
+	want := r.model.checkOriginalReplayKeys(keys, activeOnly)
+	got := r.observer.store.checkOriginalReplayKeys(r.ctx, keys, activeOnly)
 	r.compareError(fmt.Sprintf("%s observer keys activeOnly=%t", op, activeOnly), got, want)
+}
+
+func (r *claimStoreModelRun) verifyBothKeys(op string, keys PrivateReplayKeys, activeOnly bool) {
+	r.t.Helper()
+	r.verifyObserverKeysForKeys(op, keys, activeOnly)
+	want := r.model.checkOriginalReplayKeys(keys, activeOnly)
+	got := r.handle.store.checkOriginalReplayKeys(r.ctx, keys, activeOnly)
+	r.compareError(fmt.Sprintf("%s primary keys activeOnly=%t", op, activeOnly), got, want)
 }
 
 func (r *claimStoreModelRun) verifyObserverHint(op string) {
@@ -2857,6 +3251,17 @@ func (r *claimStoreModelRun) verifyObserverHint(op string) {
 	gotToken, gotOK := r.observer.store.operationalAdmissionHint(r.ctx)
 	if gotOK != wantOK || gotToken != wantToken {
 		r.failf("%s observer admission hint: got valid=%t ok=%t, model valid=%t ok=%t",
+			op, gotToken.Valid(), gotOK, wantToken.Valid(), wantOK)
+	}
+}
+
+func (r *claimStoreModelRun) verifyBothHint(op string) {
+	r.t.Helper()
+	r.verifyObserverHint(op)
+	wantToken, wantOK := r.model.operationalAdmissionHint(false)
+	gotToken, gotOK := r.handle.store.operationalAdmissionHint(r.ctx)
+	if gotOK != wantOK || gotToken != wantToken {
+		r.failf("%s primary admission hint: got valid=%t ok=%t, model valid=%t ok=%t",
 			op, gotToken.Valid(), gotOK, wantToken.Valid(), wantOK)
 	}
 }
@@ -3007,8 +3412,13 @@ func claimStoreModelAdmissionRowMatches(want claimStoreModelAdmissionOutcome, go
 
 func (r *claimStoreModelRun) reserveWithObservation(op string, pair int, digest [32]byte, isolated bool) error {
 	r.t.Helper()
+	return r.reserveKeysWithObservation(op, pair, r.f.keys[pair], digest, isolated)
+}
+
+func (r *claimStoreModelRun) reserveKeysWithObservation(op string, pair int, keys PrivateReplayKeys,
+	digest [32]byte, isolated bool) error {
+	r.t.Helper()
 	r.logf("%s pair=%d isolated=%t", op, pair, isolated)
-	keys := r.f.keys[pair]
 	permitID, wantErr := r.model.reserveReplaySealUse(pair, keys, digest, isolated)
 	permit, gotErr := r.handle.store.reserveReplaySealUse(r.ctx, keys, digest, isolated)
 	r.compareError(op, gotErr, wantErr)
@@ -3017,11 +3427,64 @@ func (r *claimStoreModelRun) reserveWithObservation(op string, pair int, digest 
 			r.failf("%s: model granted a permit, store returned nil", op)
 		}
 		r.permits[permitID] = permit
+		r.permitKeys[permitID] = keys
 	} else if permit != nil {
 		r.failf("%s: refused reservation returned a permit", op)
 	}
-	r.verifyObserverKeys(op, pair, true)
+	r.verifyObserverKeysForKeys(op, keys, true)
 	return wantErr
+}
+
+func (r *claimStoreModelRun) ensureActiveKeys(op string) (PrivateReplayKeys, int) {
+	r.t.Helper()
+	active := r.activeKeyPairs()
+	if len(active) != 0 {
+		pair := active[r.rng.Intn(len(active))]
+		return r.f.keys[pair], pair
+	}
+	keys := r.f.freshKeys(r.t, "active")
+	digest := claimStoreModelDigest(byte(0x70 + r.opIndex%0x40))
+	wantErr := r.reserveKeysWithObservation(op+" setup active keys", -1, keys, digest, true)
+	if wantErr != nil {
+		r.failf("%s: setup active keys refused: %v", op, wantErr)
+	}
+	return keys, -1
+}
+
+func (r *claimStoreModelRun) registeredActiveKeys(op string) PrivateReplayKeys {
+	r.t.Helper()
+	keys := r.f.freshKeys(r.t, "active-extra")
+	digest := claimStoreModelDigest(byte(0xa0 + r.opIndex%0x20))
+	if wantErr := r.reserveKeysWithObservation(op, -1, keys, digest, true); wantErr != nil {
+		r.failf("%s: register active keys refused: %v", op, wantErr)
+	}
+	return keys
+}
+
+func (r *claimStoreModelRun) unusedActivePermit(op string) (int, PrivateReplayKeys, [32]byte) {
+	r.t.Helper()
+	var active []int
+	for id := 0; id < r.model.nextPermit; id++ {
+		permit, ok := r.model.permits[id]
+		if !ok || permit.burned || permit.issuer != r.model.generation {
+			continue
+		}
+		if r.model.checkOriginalReplayKeys(r.permitKeys[id], true) != nil {
+			continue
+		}
+		active = append(active, id)
+	}
+	if len(active) != 0 {
+		id := active[r.rng.Intn(len(active))]
+		return id, r.permitKeys[id], r.model.permits[id].digest
+	}
+	keys := r.f.freshKeys(r.t, "permit")
+	digest := claimStoreModelDigest(byte(0xb0 + r.opIndex%0x40))
+	if wantErr := r.reserveKeysWithObservation(op+" setup permit", -1, keys, digest, true); wantErr != nil {
+		r.failf("%s: setup permit refused: %v", op, wantErr)
+	}
+	id := r.model.nextPermit - 1
+	return id, keys, digest
 }
 
 func (r *claimStoreModelRun) doReserve(op string, pair int, digest [32]byte, isolated bool) {
@@ -3048,12 +3511,34 @@ func (r *claimStoreModelRun) firstAdmissionToken() OperationalAdmissionToken {
 func (r *claimStoreModelRun) doAdmissionCommission(op string) {
 	r.t.Helper()
 	r.logf("%s", op)
-	first := r.firstAdmissionToken()
+	enhanced := r.takeEnhanced(op + " commission")
+	if enhanced && r.model.admission.present && r.model.admission.state == operationalAdmissionWithdrawn {
+		cur := r.model.admission.token
+		floor := r.model.admission.floor
+		if !floor.Valid() {
+			floor = r.baseFloor
+		}
+		digest := claimStoreModelDigest(byte(0x11 + r.opIndex%0x20))
+		if digest == cur.digest {
+			digest[0] ^= 0x55
+		}
+		r.advanceAdmissionForOp(op+" enable", cur.generation, digest, floor)
+	}
+	var token OperationalAdmissionToken
+	var floor OperationalTrustFloor
+	if r.model.admission.present {
+		token = r.model.admission.token
+		floor = r.model.admission.floor
+	} else {
+		token = r.firstAdmissionToken()
+		floor = r.baseFloor
+	}
 	oldUpdated := r.model.admission.updatedAt
-	want := r.model.commissionAdmission(r.install, r.epoch, r.baseDigest, r.baseFloor)
+	want := r.model.commissionAdmission(token.installation, token.epoch, token.digest, floor)
 	got, gotErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
 		qualify: func() error { return nil },
-		step:    operationalAdmissionCommissionStep(r.ctx, r.install, r.epoch, r.baseDigest, r.baseFloor, first),
+		step: operationalAdmissionCommissionStep(r.ctx, token.installation, token.epoch,
+			token.digest, floor, token),
 	})
 	r.compareError(op, gotErr, want.err)
 	r.stats.recordError(op, want.err)
@@ -3066,96 +3551,134 @@ func (r *claimStoreModelRun) doAdmissionCommission(op string) {
 			r.model.admission.updatedAt = got.updatedAt
 		}
 	}
-	r.verifyObserverHint(op)
+	r.verifyBothHint(op)
+	if !enhanced {
+		return
+	}
+	altToken := token
+	altToken.digest[0] ^= 0x33
+	altFloor := floor
+	if altFloor.Valid() {
+		altFloor.Digest[0] ^= 0x77
+	}
+	r.logf("%s refused altered digest=%x", op, altToken.digest[0])
+	wantAlt := r.model.commissionAdmission(altToken.installation, altToken.epoch, altToken.digest, altFloor)
+	gotAlt, gotAltErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step: operationalAdmissionCommissionStep(r.ctx, altToken.installation, altToken.epoch,
+			altToken.digest, altFloor, altToken),
+	})
+	if !errors.Is(wantAlt.err, errOperationalAdmissionRefused) {
+		r.failf("%s: altered commission model error = %v", op, wantAlt.err)
+	}
+	r.compareError(op+" altered", gotAltErr, wantAlt.err)
+	r.logf("%s altered commission error=%s", op, claimStoreModelErrorName(gotAltErr))
+	if gotAltErr == nil || wantAlt.wrote || gotAlt.present {
+		r.failf("%s: altered commission wrote=%t row=%+v err=%v", op, wantAlt.wrote, gotAlt, gotAltErr)
+	}
+	r.stats.recordError(op, wantAlt.err)
+	r.verifyBothHint(op + " altered")
 }
 
 func (r *claimStoreModelRun) doAdmissionAdvance(op string) {
 	r.t.Helper()
-	expectedGen := uint64(1)
-	digest := claimStoreModelDigest(byte(0x90 + r.opIndex))
-	floor := r.baseFloor
-	if r.model.admission.present {
-		expectedGen = r.model.admission.token.generation
-		current := r.model.admission.floor
-		if !r.admissionAdvanceDone {
-			// The first advance in every order is a valid successor; later
-			// advances in the order also try refused choices.
-			digest = claimStoreModelDigest(byte(0x91 + r.opIndex))
-			if digest == r.model.admission.token.digest {
-				digest[0] ^= 0x5a
-			}
-			floor = current
-		} else {
-			if r.rng.Intn(4) == 0 {
-				expectedGen++
-			}
-			switch r.rng.Intn(4) {
-			case 0:
-				floor = OperationalTrustFloor{Sequence: current.Sequence + 1, Digest: claimStoreModelDigest(byte(0xa1 + r.opIndex))}
-			case 1:
-				floor = current
-			case 2:
-				if current.Sequence > 1 {
-					floor = OperationalTrustFloor{Sequence: current.Sequence - 1, Digest: claimStoreModelDigest(byte(0xb1 + r.opIndex))}
-				} else {
-					floor = OperationalTrustFloor{Sequence: current.Sequence, Digest: claimStoreModelDigest(byte(0xc1 + r.opIndex))}
-				}
-			case 3:
-				floor = OperationalTrustFloor{Sequence: current.Sequence + 2, Digest: claimStoreModelDigest(byte(0xd1 + r.opIndex))}
-			}
-			if r.rng.Intn(4) == 0 {
-				digest = r.model.admission.token.digest
-			}
-		}
-		r.admissionAdvanceDone = true
-	}
+	enhanced := r.takeEnhanced(op + " advance")
+	r.ensureEnabledAdmission(op + " ensure")
+	cur := r.model.admission.token
+	floor := r.model.admission.floor
 	if !floor.Valid() {
 		floor = r.baseFloor
 	}
-	next := OperationalAdmissionToken{
-		installation: r.install,
-		epoch:        r.epoch,
-		generation:   expectedGen + 1,
-		digest:       digest,
+	expectedGen := cur.generation
+	digest := claimStoreModelDigest(byte(0x91 + r.opIndex%0x20))
+	if digest == cur.digest {
+		digest[0] ^= 0x5a
 	}
-	r.logf("%s expectedGeneration=%d newGeneration=%d floorSequence=%d", op, expectedGen, next.generation, floor.Sequence)
+	r.logf("%s success expectedGeneration=%d floorSequence=%d", op, expectedGen, floor.Sequence)
 	oldUpdated := r.model.admission.updatedAt
 	want := r.model.advanceAdmission(r.install, r.epoch, digest, floor, expectedGen)
+	next := OperationalAdmissionToken{installation: r.install, epoch: r.epoch, generation: expectedGen + 1, digest: digest}
 	got, gotErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
 		qualify: func() error { return nil },
 		step:    operationalAdmissionAdvanceStep(r.ctx, r.install, r.epoch, digest, floor, expectedGen, next),
 	})
-	r.compareError(op, gotErr, want.err)
+	r.compareError(op+" success", gotErr, want.err)
 	r.stats.recordError(op, want.err)
-	if want.err == nil {
-		ok, detail := claimStoreModelAdmissionRowMatches(want, got, oldUpdated)
-		if !ok {
-			r.failf("%s: admission row differs from model: %s", op, detail)
-		}
-		if want.wrote {
-			r.model.admission.updatedAt = got.updatedAt
-		}
+	if want.err != nil || gotErr != nil {
+		r.failf("%s: valid advance failed: want=%v got=%v", op, want.err, gotErr)
 	}
-	r.verifyObserverHint(op)
+	ok, detail := claimStoreModelAdmissionRowMatches(want, got, oldUpdated)
+	if !ok {
+		r.failf("%s: admission row differs from model: %s", op, detail)
+	}
+	if want.wrote {
+		r.model.admission.updatedAt = got.updatedAt
+	}
+	r.verifyBothHint(op + " success")
+	if !enhanced {
+		return
+	}
+	current := r.model.admission.token
+	badSeq := floor.Sequence
+	if badSeq > 1 {
+		badSeq--
+	}
+	badFloor := OperationalTrustFloor{Sequence: badSeq, Digest: claimStoreModelDigest(byte(0x21 + r.opIndex%0x20))}
+	if badFloor.Digest == floor.Digest {
+		badFloor.Digest[0] ^= 0x11
+	}
+	badDigest := claimStoreModelDigest(byte(0x31 + r.opIndex%0x20))
+	if badDigest == current.digest {
+		badDigest[0] ^= 0x5a
+	}
+	r.logf("%s below floor sequence=%d stored=%d", op, badFloor.Sequence, current.generation)
+	wantBelow := r.model.advanceAdmission(r.install, r.epoch, badDigest, badFloor, current.generation)
+	below, belowErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step: operationalAdmissionAdvanceStep(r.ctx, r.install, r.epoch, badDigest, badFloor,
+			current.generation, OperationalAdmissionToken{installation: r.install, epoch: r.epoch,
+				generation: current.generation + 1, digest: badDigest}),
+	})
+	if !errors.Is(wantBelow.err, errOperationalAdmissionBelowFloor) {
+		r.failf("%s: below-floor model error = %v", op, wantBelow.err)
+	}
+	r.compareError(op+" below floor", belowErr, wantBelow.err)
+	r.logf("%s below floor error=%s", op, claimStoreModelErrorName(belowErr))
+	if belowErr == nil || below.present || below.updatedAt != 0 {
+		r.failf("%s: below-floor advance row=%+v err=%v", op, below, belowErr)
+	}
+	r.stats.recordError(op, wantBelow.err)
+	wrongDigest := claimStoreModelDigest(byte(0x41 + r.opIndex%0x20))
+	if wrongDigest == current.digest {
+		wrongDigest[0] ^= 0x5a
+	}
+	r.logf("%s refused expectedGeneration=%d storedGeneration=%d", op, current.generation+1, current.generation)
+	wantRefused := r.model.advanceAdmission(r.install, r.epoch, wrongDigest, floor, current.generation+1)
+	refused, refusedErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step: operationalAdmissionAdvanceStep(r.ctx, r.install, r.epoch, wrongDigest, floor,
+			current.generation+1, OperationalAdmissionToken{installation: r.install, epoch: r.epoch,
+				generation: current.generation + 2, digest: wrongDigest}),
+	})
+	if !errors.Is(wantRefused.err, errOperationalAdmissionRefused) {
+		r.failf("%s: refused advance model error = %v", op, wantRefused.err)
+	}
+	r.compareError(op+" refused", refusedErr, wantRefused.err)
+	r.logf("%s refused advance error=%s", op, claimStoreModelErrorName(refusedErr))
+	if refusedErr == nil || refused.present || refused.updatedAt != 0 {
+		r.failf("%s: refused advance row=%+v err=%v", op, refused, refusedErr)
+	}
+	r.stats.recordError(op, wantRefused.err)
+	r.verifyBothHint(op + " refused")
 }
 
 func (r *claimStoreModelRun) doAdmissionWithdraw(op string) {
 	r.t.Helper()
-	var token OperationalAdmissionToken
-	choice := r.rng.Intn(4)
-	if r.model.admission.present {
-		token = r.model.admission.token
-		switch choice {
-		case 1:
-			token.generation++
-		case 2:
-			token.epoch++
-		case 3:
-			token = OperationalAdmissionToken{}
-		}
-	} else {
-		token = OperationalAdmissionToken{}
+	enhanced := r.takeEnhanced(op + " withdraw")
+	if !r.model.admission.present {
+		r.commissionAdmissionForOp(op+" ensure", r.baseDigest, r.baseFloor)
 	}
+	token := r.model.admission.token
 	r.logf("%s tokenValid=%t tokenGeneration=%d", op, token.Valid(), token.generation)
 	oldUpdated := r.model.admission.updatedAt
 	want := r.model.withdrawAdmission(token)
@@ -3174,7 +3697,110 @@ func (r *claimStoreModelRun) doAdmissionWithdraw(op string) {
 			r.model.admission.updatedAt = got.updatedAt
 		}
 	}
-	r.verifyObserverHint(op)
+	r.verifyBothHint(op)
+	if !enhanced {
+		return
+	}
+	zero := OperationalAdmissionToken{}
+	r.logf("%s refused zero token", op)
+	wantZero := r.model.withdrawAdmission(zero)
+	gotZero, gotZeroErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step:    operationalAdmissionWithdrawStep(r.ctx, zero),
+	})
+	if !errors.Is(wantZero.err, errOperationalAdmissionRefused) {
+		r.failf("%s: zero-token withdrawal model error = %v", op, wantZero.err)
+	}
+	r.compareError(op+" zero token", gotZeroErr, wantZero.err)
+	r.logf("%s zero-token withdrawal error=%s", op, claimStoreModelErrorName(gotZeroErr))
+	if gotZeroErr == nil || gotZero.present || gotZero.updatedAt != 0 {
+		r.failf("%s: zero-token withdrawal row=%+v err=%v", op, gotZero, gotZeroErr)
+	}
+	r.stats.recordError(op, wantZero.err)
+	r.verifyBothHint(op + " zero token")
+}
+
+func (r *claimStoreModelRun) commissionAdmissionForOp(op string, digest [32]byte,
+	floor OperationalTrustFloor) OperationalAdmissionToken {
+	r.t.Helper()
+	first := OperationalAdmissionToken{
+		installation: r.install, epoch: r.epoch, generation: 1, digest: digest,
+	}
+	oldUpdated := r.model.admission.updatedAt
+	r.logf("%s commission digest=%x floorSequence=%d", op, digest[0], floor.Sequence)
+	want := r.model.commissionAdmission(r.install, r.epoch, digest, floor)
+	if want.err != nil {
+		r.failf("%s: model commission refused: %v", op, want.err)
+	}
+	got, gotErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step:    operationalAdmissionCommissionStep(r.ctx, r.install, r.epoch, digest, floor, first),
+	})
+	r.compareError(op+" commission", gotErr, want.err)
+	if gotErr != nil {
+		r.failf("%s: commission failed: %v", op, gotErr)
+	}
+	ok, detail := claimStoreModelAdmissionRowMatches(want, got, oldUpdated)
+	if !ok {
+		r.failf("%s: admission row differs from model: %s", op, detail)
+	}
+	if want.wrote {
+		r.model.admission.updatedAt = got.updatedAt
+	}
+	r.verifyBothHint(op + " commission")
+	return got.enabled()
+}
+
+func (r *claimStoreModelRun) advanceAdmissionForOp(op string, expectedGen uint64, digest [32]byte,
+	floor OperationalTrustFloor) OperationalAdmissionToken {
+	r.t.Helper()
+	next := OperationalAdmissionToken{
+		installation: r.install, epoch: r.epoch, generation: expectedGen + 1, digest: digest,
+	}
+	oldUpdated := r.model.admission.updatedAt
+	r.logf("%s advance expectedGeneration=%d newGeneration=%d digest=%x floorSequence=%d",
+		op, expectedGen, next.generation, digest[0], floor.Sequence)
+	want := r.model.advanceAdmission(r.install, r.epoch, digest, floor, expectedGen)
+	if want.err != nil {
+		r.failf("%s: model advance refused: %v", op, want.err)
+	}
+	got, gotErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step:    operationalAdmissionAdvanceStep(r.ctx, r.install, r.epoch, digest, floor, expectedGen, next),
+	})
+	r.compareError(op+" advance", gotErr, want.err)
+	if gotErr != nil {
+		r.failf("%s: advance failed: %v", op, gotErr)
+	}
+	ok, detail := claimStoreModelAdmissionRowMatches(want, got, oldUpdated)
+	if !ok {
+		r.failf("%s: admission row differs from model: %s", op, detail)
+	}
+	if want.wrote {
+		r.model.admission.updatedAt = got.updatedAt
+	}
+	r.verifyBothHint(op + " advance")
+	return got.enabled()
+}
+
+func (r *claimStoreModelRun) ensureEnabledAdmission(op string) OperationalAdmissionToken {
+	r.t.Helper()
+	if !r.model.admission.present {
+		return r.commissionAdmissionForOp(op, r.baseDigest, r.baseFloor)
+	}
+	if r.model.admission.state != operationalAdmissionEnabled {
+		cur := r.model.admission.token
+		floor := r.model.admission.floor
+		if !floor.Valid() {
+			floor = r.baseFloor
+		}
+		digest := claimStoreModelDigest(byte(0x61 + r.opIndex%0x20))
+		if digest == cur.digest {
+			digest[0] ^= 0x5a
+		}
+		return r.advanceAdmissionForOp(op, cur.generation, digest, floor)
+	}
+	return r.model.admission.token
 }
 
 func (r *claimStoreModelRun) activeKeyPairs() []int {
@@ -3299,7 +3925,7 @@ func (r *claimStoreModelRun) doOperationalUpdate(op string, stale bool) {
 		}
 	}
 	pair := claimStoreModelKeyPairForRecord(r.f, target)
-	keys := r.f.keys[pair]
+	keys := r.keysForRecord(target)
 	opValue := []OperationalOperation{OperationalAssign, OperationalIntent, OperationalStamp, OperationalMark}[r.rng.Intn(4)]
 	r.logf("%s claim %v stale=%t operation=%d pair=%d", op, claimStoreModelKeyOf(target.claim), stale, opValue, pair)
 	admission := r.model.admissionEnabledToken()
@@ -3308,6 +3934,142 @@ func (r *claimStoreModelRun) doOperationalUpdate(op string, stale bool) {
 	r.compareTurnPrediction(op, pred, result, stepErr)
 	r.stats.recordTurn(op, pred)
 	r.verifyObserverClaim(op, target.claim)
+	r.doOperationalUpdateDeterministic(op, stale)
+}
+
+func (r *claimStoreModelRun) doOperationalUpdateDeterministic(op string, stale bool) {
+	r.t.Helper()
+	if !r.takeEnhanced(op + " update deterministic") {
+		return
+	}
+	zeroAdmission := OperationalAdmissionToken{}
+	freshKeys := r.f.freshKeys(r.t, "update-keys")
+	targetClaim, _ := r.existingClaim()
+	r.logf("%s deterministic keys refusal", op)
+	keyPred := r.model.predictOperationalUpdateTurn(targetClaim, durableClaimRecord{},
+		durableClaimRecord{}, freshKeys, r.model.admissionEnabledToken(), OperationalAssign)
+	keyResult, keyErr := r.runUpdateTurn(targetClaim, durableClaimRecord{},
+		durableClaimRecord{}, freshKeys, r.model.admissionEnabledToken(), OperationalAssign)
+	r.compareTurnPrediction(op+" keys", keyPred, keyResult, keyErr)
+	if keyPred.cause != "keys" {
+		r.failf("%s: deterministic keys cause = %q", op, keyPred.cause)
+	}
+	r.stats.recordTurn(op, keyPred)
+	r.verifyBothClaim(op+" keys", targetClaim)
+	keys, _ := r.ensureActiveKeys(op + " deterministic")
+	r.logf("%s deterministic admission refusal", op)
+	admissionPred := r.model.predictOperationalUpdateTurn(targetClaim, durableClaimRecord{},
+		durableClaimRecord{}, keys, zeroAdmission, OperationalAssign)
+	admissionResult, admissionErr := r.runUpdateTurn(targetClaim, durableClaimRecord{},
+		durableClaimRecord{}, keys, zeroAdmission, OperationalAssign)
+	r.compareTurnPrediction(op+" admission", admissionPred, admissionResult, admissionErr)
+	if admissionPred.cause != "admission off" {
+		r.failf("%s: deterministic admission cause = %q", op, admissionPred.cause)
+	}
+	r.stats.recordTurn(op, admissionPred)
+	r.verifyBothClaim(op+" admission", targetClaim)
+	token := r.ensureEnabledAdmission(op + " deterministic")
+	missingClaim, missingPlan := r.anyAbsentClaim()
+	missing := r.f.operationalRecordWithKeys(r.t, missingClaim, missingPlan, keys, byte(0x63+r.opIndex))
+	r.logf("%s deterministic missing claim=%v", op, claimStoreModelKeyOf(missingClaim))
+	missingPred := r.model.predictOperationalUpdateTurn(missingClaim, missing, missing, keys, token, OperationalAssign)
+	missingResult, missingErr := r.runUpdateTurn(missingClaim, missing, missing, keys, token, OperationalAssign)
+	r.compareTurnPrediction(op+" missing claim", missingPred, missingResult, missingErr)
+	if missingPred.cause != "missing claim" {
+		r.failf("%s: deterministic missing cause = %q", op, missingPred.cause)
+	}
+	r.stats.recordTurn(op, missingPred)
+	r.verifyBothClaim(op+" missing claim", missingClaim)
+	if stale {
+		if !r.ensureActiveOperationalRecord(op+" old", true) {
+			return
+		}
+		active, ok := r.firstOperational(func(record durableClaimRecord) bool {
+			recordKeys := r.keysForRecord(record)
+			return record.retention.state == durableRetentionActive &&
+				claimStoreModelCanAdvanceOperational(record) &&
+				r.model.requireOperationalKeys(recordKeys, true) == nil
+		})
+		if !ok {
+			return
+		}
+		before := active.clone()
+		before.revision--
+		next := active.clone()
+		r.logf("%s deterministic old revision claim=%v", op, claimStoreModelKeyOf(active.claim))
+		oldPred := r.model.predictOperationalUpdateTurn(active.claim, before, next, keys, token, OperationalAssign)
+		oldResult, oldErr := r.runUpdateTurn(active.claim, before, next, keys, token, OperationalAssign)
+		r.compareTurnPrediction(op+" old revision", oldPred, oldResult, oldErr)
+		if oldPred.cause != "old revision" {
+			r.failf("%s: deterministic old revision cause = %q", op, oldPred.cause)
+		}
+		r.stats.recordTurn(op, oldPred)
+		r.verifyBothClaim(op+" old revision", active.claim)
+		return
+	}
+	if !r.ensureActiveOperationalRecord(op+" success", true) {
+		return
+	}
+	active, ok := r.firstOperational(func(record durableClaimRecord) bool {
+		recordKeys := r.keysForRecord(record)
+		return record.retention.state == durableRetentionActive &&
+			claimStoreModelCanAdvanceOperational(record) &&
+			r.model.requireOperationalKeys(recordKeys, true) == nil
+	})
+	if ok {
+		recordKeys := r.keysForRecord(active)
+		before := active.clone()
+		candidate, ok := r.f.nextOperationalRecord(r.t, active)
+		if !ok {
+			r.failf("%s: deterministic update candidate disappeared", op)
+		}
+		next := candidate
+		r.logf("%s deterministic success claim=%v", op, claimStoreModelKeyOf(active.claim))
+		successPred := r.model.predictOperationalUpdateTurn(active.claim, before, next, recordKeys, token, OperationalAssign)
+		successResult, successErr := r.runUpdateTurn(active.claim, before, next, recordKeys, token, OperationalAssign)
+		r.compareTurnPrediction(op+" success", successPred, successResult, successErr)
+		if successPred.cause != "success" {
+			r.failf("%s: deterministic success cause = %q", op, successPred.cause)
+		}
+		r.stats.recordTurn(op, successPred)
+		r.verifyBothClaim(op+" success", active.claim)
+	}
+	expired, ok := r.firstOperational(func(record durableClaimRecord) bool {
+		return record.retention.state != durableRetentionActive
+	})
+	if !ok {
+		if !r.ensureActiveOperationalRecord(op+" expired", false) {
+			return
+		}
+		active, activeOK := r.firstOperational(func(record durableClaimRecord) bool {
+			return record.retention.state == durableRetentionActive
+		})
+		if !activeOK {
+			return
+		}
+		built, err := expiredOperationalRecord(active, r.f.nextTime(), r.keysForRecord(active))
+		if err != nil {
+			r.failf("%s: deterministic expired record: %v", op, err)
+		}
+		expirePred := r.model.predictOperationalExpireTurn(active.claim, active, built)
+		expireResult, expireErr := r.runExpireTurn(active.claim, active, built)
+		r.compareTurnPrediction(op+" deterministic expire", expirePred, expireResult, expireErr)
+		if expirePred.kind != OperationalApplied {
+			r.failf("%s: deterministic expire kind=%d", op, expirePred.kind)
+		}
+		r.model.claims[claimStoreModelKeyOf(active.claim)] = expireResult.record.clone()
+		r.verifyBothClaim(op+" deterministic expire", active.claim)
+		expired = expireResult.record
+	}
+	r.logf("%s deterministic expired row claim=%v", op, claimStoreModelKeyOf(expired.claim))
+	expiredPred := r.model.predictOperationalUpdateTurn(expired.claim, expired, expired, keys, token, OperationalAssign)
+	expiredResult, expiredErr := r.runUpdateTurn(expired.claim, expired, expired, keys, token, OperationalAssign)
+	r.compareTurnPrediction(op+" expired", expiredPred, expiredResult, expiredErr)
+	if expiredPred.cause != "expired row" {
+		r.failf("%s: deterministic expired cause = %q", op, expiredPred.cause)
+	}
+	r.stats.recordTurn(op, expiredPred)
+	r.verifyBothClaim(op+" expired", expired.claim)
 }
 
 func (r *claimStoreModelRun) doOperationalExpire(op string) {
@@ -3321,8 +4083,7 @@ func (r *claimStoreModelRun) doOperationalExpire(op string) {
 	} else {
 		target = targets[r.rng.Intn(len(targets))]
 		if target.retention.state == durableRetentionActive {
-			pair := claimStoreModelKeyPairForRecord(r.f, target)
-			built, err := expiredOperationalRecord(target, r.f.nextTime(), r.f.keys[pair])
+			built, err := expiredOperationalRecord(target, r.f.nextTime(), r.keysForRecord(target))
 			if err != nil {
 				r.failf("%s: build expired record: %v", op, err)
 			}
@@ -3337,6 +4098,58 @@ func (r *claimStoreModelRun) doOperationalExpire(op string) {
 	r.compareTurnPrediction(op, pred, result, stepErr)
 	r.stats.recordTurn(op, pred)
 	r.verifyObserverClaim(op, target.claim)
+	if r.takeEnhanced(op + " expire missing") {
+		missingClaim, missingPlan := r.anyAbsentClaim()
+		missing := r.f.operationalRecordWithKeys(r.t, missingClaim, missingPlan, r.f.keys[0], byte(0x62+r.opIndex))
+		r.logf("%s missing claim=%v", op, claimStoreModelKeyOf(missingClaim))
+		missingPred := r.model.predictOperationalExpireTurn(missingClaim, missing, missing)
+		missingResult, missingErr := r.runExpireTurn(missingClaim, missing, missing)
+		r.compareTurnPrediction(op+" missing claim", missingPred, missingResult, missingErr)
+		r.stats.recordTurn(op, missingPred)
+		r.verifyBothClaim(op+" missing claim", missingClaim)
+	}
+	if r.takeEnhanced(op + " expire deterministic") {
+		if !r.ensureActiveOperationalRecord(op+" expired", false) {
+			return
+		}
+		var expired durableClaimRecord
+		active, activeOK := r.firstOperational(func(record durableClaimRecord) bool {
+			return record.retention.state == durableRetentionActive
+		})
+		if activeOK {
+			built, err := expiredOperationalRecord(active, r.f.nextTime(), r.keysForRecord(active))
+			if err != nil {
+				r.failf("%s: deterministic expired record: %v", op, err)
+			}
+			setupPred := r.model.predictOperationalExpireTurn(active.claim, active, built)
+			setupResult, setupErr := r.runExpireTurn(active.claim, active, built)
+			r.compareTurnPrediction(op+" setup expire", setupPred, setupResult, setupErr)
+			if setupPred.kind != OperationalApplied {
+				r.failf("%s: setup expire kind=%d", op, setupPred.kind)
+			}
+			r.model.claims[claimStoreModelKeyOf(active.claim)] = setupResult.record.clone()
+			r.stats.recordTurn(op, setupPred)
+			r.verifyBothClaim(op+" setup expire", active.claim)
+			expired = setupResult.record
+		} else {
+			var ok bool
+			expired, ok = r.firstOperational(func(record durableClaimRecord) bool {
+				return record.retention.state != durableRetentionActive
+			})
+			if !ok {
+				return
+			}
+		}
+		r.logf("%s deterministic expired claim=%v", op, claimStoreModelKeyOf(expired.claim))
+		expirePred := r.model.predictOperationalExpireTurn(expired.claim, expired, expired)
+		expireResult, expireErr := r.runExpireTurn(expired.claim, expired, expired)
+		r.compareTurnPrediction(op+" deterministic expired", expirePred, expireResult, expireErr)
+		if expirePred.cause != "expired row" {
+			r.failf("%s: deterministic expired cause = %q", op, expirePred.cause)
+		}
+		r.stats.recordTurn(op, expirePred)
+		r.verifyBothClaim(op+" deterministic expired", expired.claim)
+	}
 }
 
 func (r *claimStoreModelRun) doOperationalRefuse(op string) {
@@ -3352,8 +4165,7 @@ func (r *claimStoreModelRun) doOperationalRefuse(op string) {
 			if !claimStoreModelCanAdvanceOperational(record) {
 				continue
 			}
-			pair := claimStoreModelKeyPairForRecord(r.f, record)
-			keys := r.f.keys[pair]
+			keys := r.keysForRecord(record)
 			if r.model.requireOperationalKeys(keys, true) != nil {
 				continue
 			}
@@ -3403,6 +4215,54 @@ func (r *claimStoreModelRun) doOperationalRefuse(op string) {
 	} else {
 		r.verifyObserverClaim(op, r.f.claims[0][0])
 	}
+	if r.takeEnhanced(op + " refuse unstaged") {
+		r.logf("%s unstaged refusal", op)
+		unstagedCalls := 0
+		unstaged := r.handle.store.runOperationalTurn(r.ctx, operationalTurnSpec{
+			op:      OperationalAssign,
+			qualify: func() error { return nil },
+			step: func(claimWriter) operationalTurnResult {
+				unstagedCalls++
+				return operationalTurnResult{kind: OperationalRefused}
+			},
+		})
+		if unstaged.kind != OperationalRefused || unstaged.reason != OperationalReasonNone || unstagedCalls != 1 {
+			r.failf("%s: unstaged refusal kind=%d reason=%d calls=%d",
+				op, unstaged.kind, unstaged.reason, unstagedCalls)
+		}
+		r.stats.recordRefusal(op, "refusal without a write")
+		r.verifyBothClaim(op+" unstaged", r.f.claims[0][0])
+	}
+	if r.takeEnhanced(op + " refuse staged insert") {
+		keys, _ := r.ensureActiveKeys(op + " staged")
+		r.ensureEnabledAdmission(op + " staged")
+		claim, plan := r.anyAbsentClaim()
+		candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys, byte(0x5c+r.opIndex))
+		var insertErr error
+		stagedCalls := 0
+		r.logf("%s staged insert refusal claim=%v", op, claimStoreModelKeyOf(claim))
+		stagedResult := r.handle.store.runOperationalTurn(r.ctx, operationalTurnSpec{
+			op:      OperationalAssign,
+			qualify: func() error { return nil },
+			step: func(writer claimWriter) operationalTurnResult {
+				stagedCalls++
+				written, err := writer.insertOperationalClaim(r.ctx, candidate)
+				if err != nil {
+					insertErr = err
+					return operationalTurnResult{kind: OperationalRefused, reason: operationalStorageReason(r.ctx, err)}
+				}
+				_ = written
+				return operationalTurnResult{kind: OperationalRefused}
+			},
+		})
+		r.compareError(op+" staged insert", insertErr, nil)
+		if stagedResult.kind != OperationalRefused || stagedResult.reason != OperationalReasonNone || stagedCalls != 1 {
+			r.failf("%s: staged insert refusal kind=%d reason=%d calls=%d",
+				op, stagedResult.kind, stagedResult.reason, stagedCalls)
+		}
+		r.stats.recordRefusal(op, "write before a refusal")
+		r.verifyBothClaim(op+" staged insert", claim)
+	}
 }
 
 func (r *claimStoreModelRun) doOperationalQualifyFail(op string) {
@@ -3447,29 +4307,30 @@ func (r *claimStoreModelRun) randomClaim() (int, int, ClaimID) {
 
 func (r *claimStoreModelRun) doEstablishCreate(op string) {
 	r.t.Helper()
-	var claim ClaimID
-	var candidate durableClaimRecord
 	order := [][2]int{{1, 0}, {1, 3}, {1, 1}, {1, 2}, {2, 0}, {2, 1}, {2, 2}, {2, 3}, {0, 0}, {0, 1}, {0, 2}, {0, 3}}
-	target := [2]int{0, 0}
-	for _, pair := range order {
-		record, ok := r.model.record(r.f.claims[pair[0]][pair[1]])
-		if ok && record.codecVersion == durableClaimCodecVersionOperational {
-			continue
-		}
-		target = pair
-		break
-	}
-	if active := r.activeKeyPairs(); len(active) != 0 {
-		pair := active[r.rng.Intn(len(active))]
-		claim = r.f.claims[target[0]][target[1]]
-		r.logf("%s caller=%d key=%d pair=%d", op, target[0], target[1], pair)
-		candidate = r.f.syntheticRecord(r.t, target[0], target[1], pair, byte(0x41+r.opIndex))
+	keys, pair := r.ensureActiveKeys(op)
+	var claim ClaimID
+	var plan BoundPlan
+	if r.establishCreateClaim.Valid() {
+		claim, plan = r.establishCreateClaim, r.establishCreatePlan
 	} else {
-		key := r.rng.Intn(4)
-		claim = r.f.claims[0][key]
-		r.logf("%s legacy-load caller=0 key=%d", op, key)
-		candidate = r.f.legacyRecord(r.t, 0, key)
+		found := false
+		for _, slot := range order {
+			candidateClaim := r.f.claims[slot[0]][slot[1]]
+			if _, ok := r.model.record(candidateClaim); ok {
+				continue
+			}
+			claim, plan = candidateClaim, r.f.plans[slot[0]][slot[1]]
+			found = true
+			break
+		}
+		if !found {
+			claim, plan = r.f.freshClaimID(r.t, "establish"), r.f.plans[0][0]
+		}
+		r.establishCreateClaim, r.establishCreatePlan = claim, plan
 	}
+	r.logf("%s claim=%v pair=%d", op, claimStoreModelKeyOf(claim), pair)
+	candidate := r.f.syntheticRecordWithKeys(r.t, claim, plan, keys, byte(0x41+r.opIndex))
 	wantRecord, created, wantErr := r.model.establish(claim, candidate)
 	got, gotErr := r.handle.store.establishClaim(r.ctx, establishClaimCommand{record: candidate})
 	r.compareError(op, gotErr, wantErr)
@@ -3487,7 +4348,17 @@ func (r *claimStoreModelRun) doEstablishCreate(op string) {
 	} else {
 		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
 	}
-	r.verifyObserverClaim(op, claim)
+	r.verifyBothClaim(op, claim)
+	repeated := r.f.syntheticRecordWithKeys(r.t, claim, plan, keys, byte(0x42+r.opIndex))
+	wantRepeated, repeatedCreated, repeatedErr := r.model.establish(claim, repeated)
+	gotRepeated, gotRepeatedErr := r.handle.store.establishClaim(r.ctx, establishClaimCommand{record: repeated})
+	r.compareError(op+" repeated", gotRepeatedErr, repeatedErr)
+	if gotRepeated.created != repeatedCreated || repeatedCreated {
+		r.failf("%s repeated: created=%t, model wants %t", op, gotRepeated.created, repeatedCreated)
+	}
+	r.compareRecord(op+" repeated", gotRepeated.record, wantRepeated, true)
+	r.stats.recordRefusal(op, "stored claim")
+	r.verifyBothClaim(op+" repeated", claim)
 }
 
 func (r *claimStoreModelRun) doEstablishLoad(op string) {
@@ -3518,7 +4389,23 @@ func (r *claimStoreModelRun) doEstablishLoad(op string) {
 
 func (r *claimStoreModelRun) doLoad(op string, fresh bool) {
 	r.t.Helper()
+	key := op + " load"
+	if fresh {
+		key = op + " load fresh"
+	}
+	if r.takeEnhanced(key) {
+		present, _ := r.existingClaim()
+		r.doLoadClaim(op, present, fresh)
+		absent, _ := r.anyAbsentClaim()
+		r.doLoadClaim(op, absent, fresh)
+		return
+	}
 	_, _, claim := r.randomClaim()
+	r.doLoadClaim(op, claim, fresh)
+}
+
+func (r *claimStoreModelRun) doLoadClaim(op string, claim ClaimID, fresh bool) {
+	r.t.Helper()
 	r.logf("%s claim=%v fresh=%t", op, claimStoreModelKeyOf(claim), fresh)
 	var want durableClaimRecord
 	var wantErr error
@@ -3637,6 +4524,33 @@ func (r *claimStoreModelRun) doCASMissing(op string) {
 
 func (r *claimStoreModelRun) doCheckKeys(op string) {
 	r.t.Helper()
+	if r.takeEnhanced(op + " deterministic") {
+		keys, _ := r.ensureActiveKeys(op)
+		for _, activeOnly := range []bool{true, false} {
+			want := r.model.checkOriginalReplayKeys(keys, activeOnly)
+			got := r.handle.store.checkOriginalReplayKeys(r.ctx, keys, activeOnly)
+			r.compareError(fmt.Sprintf("%s active activeOnly=%t", op, activeOnly), got, want)
+			if want != nil {
+				r.failf("%s: active keys model refusal = %v", op, want)
+			}
+			r.logf("%s active activeOnly=%t error=%s", op, activeOnly, claimStoreModelErrorName(got))
+			r.verifyBothKeys(op+" active", keys, activeOnly)
+		}
+		r.stats.recordSuccess(op)
+		missing := r.f.freshKeys(r.t, "check-keys-missing")
+		for _, activeOnly := range []bool{true, false} {
+			want := r.model.checkOriginalReplayKeys(missing, activeOnly)
+			got := r.handle.store.checkOriginalReplayKeys(r.ctx, missing, activeOnly)
+			if !errors.Is(want, errClaimStoreUnavailable) {
+				r.failf("%s: missing keys model refusal = %v", op, want)
+			}
+			r.compareError(fmt.Sprintf("%s missing activeOnly=%t", op, activeOnly), got, want)
+			r.logf("%s missing activeOnly=%t error=%s", op, activeOnly, claimStoreModelErrorName(got))
+			r.verifyBothKeys(op+" missing", missing, activeOnly)
+		}
+		r.stats.recordRefusal(op, "keys")
+		return
+	}
 	pair := r.rng.Intn(3)
 	activeOnly := r.rng.Intn(2) == 0
 	r.logf("%s pair=%d activeOnly=%t", op, pair, activeOnly)
@@ -3666,6 +4580,8 @@ func (r *claimStoreModelRun) doTransitionKey(op string, keyID string, target int
 		r.stats.recordRefusal(op, "retired to retired")
 	} else if previous.state == replayKeyStateRevoked && target == replayKeyStateRetired {
 		r.stats.recordRefusal(op, "revoked to retired")
+	} else if previous.state == replayKeyStateRevoked && target == replayKeyStateRevoked {
+		r.stats.recordRefusal(op, "revoked to revoked")
 	} else {
 		r.stats.recordRefusal(op, claimStoreModelErrorName(wantErr))
 	}
@@ -3715,6 +4631,20 @@ func (r *claimStoreModelRun) doRandomTransitionKey(op string) {
 	)
 	choice := choices[r.rng.Intn(len(choices))]
 	r.doTransitionKey(op, choice.keyID, choice.target, choice.pair)
+	if r.takeEnhanced(op + " transition deterministic") {
+		r.doTransitionKeyDeterministic(op)
+	}
+}
+
+func (r *claimStoreModelRun) doTransitionKeyDeterministic(op string) {
+	r.t.Helper()
+	keys, pair := r.ensureActiveKeys(op)
+	r.doTransitionKey(op, keys.bindingID, replayKeyStateRetired, pair)
+	r.doTransitionKey(op, keys.bindingID, replayKeyStateRetired, pair)
+	r.doTransitionKey(op, keys.bindingID, replayKeyStateRevoked, pair)
+	r.doTransitionKey(op, keys.bindingID, replayKeyStateRetired, pair)
+	r.doTransitionKey(op, keys.bindingID, replayKeyStateRevoked, pair)
+	r.doTransitionKey(op, fmt.Sprintf("Missing-Key-%d-Deterministic", r.opIndex), replayKeyStateRetired, -1)
 }
 
 func (r *claimStoreModelRun) doTransitionKeyOfKind(op string, binding bool, target int) {
@@ -3754,13 +4684,50 @@ func (r *claimStoreModelRun) doTransitionKeyOfKind(op string, binding bool, targ
 
 func (r *claimStoreModelRun) doReserveRandom(op string) {
 	r.t.Helper()
+	digest := claimStoreModelDigest(byte(0x20 + r.opIndex))
+	if r.takeEnhanced(op + " reserve deterministic") {
+		keys, pair := r.ensureActiveKeys(op)
+		if wantErr := r.reserveKeysWithObservation(op+" success", pair, keys, digest, true); wantErr != nil {
+			r.failf("%s: deterministic success refused: %v", op, wantErr)
+		}
+		r.stats.recordSuccess(op)
+		alt := r.f.freshKeys(r.t, "reserve-wrong-purpose")
+		wrongPurpose, err := NewPrivateReplayKeys(keys.envelopeID, keys.envelope[:],
+			alt.envelopeID, alt.envelope[:])
+		if err != nil {
+			r.failf("%s: wrong purpose keys: %v", op, err)
+		}
+		r.logf("%s keys refusal", op)
+		wantID, wantErr := r.model.reserveReplaySealUse(-1, wrongPurpose, digest, false)
+		permit, gotErr := r.handle.store.reserveReplaySealUse(r.ctx, wrongPurpose, digest, false)
+		if wantID >= 0 || !errors.Is(wantErr, errClaimStoreUnavailable) {
+			r.failf("%s: model keys refusal id=%d err=%v", op, wantID, wantErr)
+		}
+		r.compareError(op+" keys", gotErr, wantErr)
+		if permit != nil {
+			r.failf("%s: keys refusal returned a permit", op)
+		}
+		r.logf("%s keys refusal error=%s", op, claimStoreModelErrorName(gotErr))
+		r.stats.recordRefusal(op, "keys")
+		r.verifyBothKeys(op+" keys", wrongPurpose, true)
+		r.logf("%s invalid keys", op)
+		wantInvalidID, wantInvalidErr := r.model.reserveReplaySealUse(pair, PrivateReplayKeys{}, digest, false)
+		invalidPermit, gotInvalidErr := r.handle.store.reserveReplaySealUse(r.ctx, PrivateReplayKeys{}, digest, false)
+		r.compareError(op+" invalid keys", gotInvalidErr, wantInvalidErr)
+		if wantInvalidID >= 0 || invalidPermit != nil {
+			r.failf("%s: invalid key reservation returned a permit", op)
+		}
+		r.logf("%s invalid keys error=%s", op, claimStoreModelErrorName(gotInvalidErr))
+		r.stats.recordRefusal(op, claimStoreModelErrorName(wantInvalidErr))
+		r.verifyBothKeys(op+" invalid keys", PrivateReplayKeys{}, true)
+		return
+	}
 	pair := r.pairForReservation()
 	if refused, ok := r.pairForRefusedReservation(); ok && r.rng.Intn(3) != 0 {
 		pair = refused
 	} else if r.rng.Intn(3) == 0 {
 		pair = r.rng.Intn(3)
 	}
-	digest := claimStoreModelDigest(byte(0x20 + r.opIndex))
 	isolated := r.rng.Intn(6) == 0
 	r.doReserve(op, pair, digest, isolated)
 }
@@ -3831,8 +4798,14 @@ func (r *claimStoreModelRun) doConsume(op string) {
 		digest = r.model.permits[permitID].digest
 	}
 	r.logf("%s permit=%d pair=%d", op, permitID, pair)
-	keys := r.f.keys[pair]
-	wantErr := r.model.consumeReplaySealPermit(permitID, pair, keys, digest)
+	keys := r.f.keys[0]
+	if permitID < 0 && pair >= 0 {
+		keys = r.f.keys[pair]
+	}
+	if permitID >= 0 {
+		keys = r.permitKeys[permitID]
+	}
+	wantErr := r.model.consumeReplaySealPermit(permitID, keys, digest)
 	var permit *privateSealPermit
 	if permitID >= 0 {
 		permit = r.permits[permitID]
@@ -3840,46 +4813,55 @@ func (r *claimStoreModelRun) doConsume(op string) {
 	gotErr := r.handle.store.consumeReplaySealPermit(r.ctx, keys, digest, permit)
 	r.compareError(op, gotErr, wantErr)
 	r.stats.recordError(op, wantErr)
-	r.verifyObserverKeys(op, pair, true)
+	r.verifyObserverKeysForKeys(op, keys, true)
 }
 
 func (r *claimStoreModelRun) doConsumeUnused(op string) {
 	r.t.Helper()
-	permitID := -1
+	enhanced := r.takeEnhanced(op + " consume unused extra")
 	var activeUnused []int
-	var otherUnused []int
 	for id := 0; id < r.model.nextPermit; id++ {
 		permit, ok := r.model.permits[id]
 		if ok && !permit.burned && permit.issuer == r.model.generation {
-			if r.model.requireOperationalKeys(r.f.keys[permit.keys], true) == nil {
+			if r.model.requireOperationalKeys(r.permitKeys[id], true) == nil {
 				activeUnused = append(activeUnused, id)
-			} else {
-				otherUnused = append(otherUnused, id)
 			}
 		}
 	}
-	if len(activeUnused) != 0 {
-		permitID = activeUnused[r.rng.Intn(len(activeUnused))]
-	} else if len(otherUnused) != 0 && r.rng.Intn(3) == 0 {
-		permitID = otherUnused[r.rng.Intn(len(otherUnused))]
+	if len(activeUnused) == 0 {
+		if !enhanced {
+			return
+		}
+		keys := r.f.freshKeys(r.t, "consume-unused")
+		digest := claimStoreModelDigest(byte(0x39 + r.opIndex%0x20))
+		if wantErr := r.reserveKeysWithObservation(op+" setup", -1, keys, digest, true); wantErr != nil {
+			r.failf("%s: setup permit refused: %v", op, wantErr)
+		}
+		activeUnused = append(activeUnused, r.model.nextPermit-1)
 	}
-	pair := r.rng.Intn(3)
-	digest := claimStoreModelDigest(byte(0x61 + r.opIndex))
-	if permitID >= 0 {
-		pair = r.model.permits[permitID].keys
-		digest = r.model.permits[permitID].digest
-	}
-	r.logf("%s permit=%d pair=%d", op, permitID, pair)
-	keys := r.f.keys[pair]
-	wantErr := r.model.consumeReplaySealPermit(permitID, pair, keys, digest)
-	var permit *privateSealPermit
-	if permitID >= 0 {
-		permit = r.permits[permitID]
-	}
+	permitID := activeUnused[r.rng.Intn(len(activeUnused))]
+	digest := r.model.permits[permitID].digest
+	keys := r.permitKeys[permitID]
+	r.logf("%s permit=%d", op, permitID)
+	wantErr := r.model.consumeReplaySealPermit(permitID, keys, digest)
+	permit := r.permits[permitID]
 	gotErr := r.handle.store.consumeReplaySealPermit(r.ctx, keys, digest, permit)
-	r.compareError(op, gotErr, wantErr)
+	r.compareError(op+" success", gotErr, wantErr)
+	r.logf("%s success error=%s", op, claimStoreModelErrorName(gotErr))
 	r.stats.recordError(op, wantErr)
-	r.verifyObserverKeys(op, pair, true)
+	r.verifyBothKeys(op, keys, true)
+	if !enhanced {
+		return
+	}
+	noneKeys := r.f.keys[0]
+	noneDigest := claimStoreModelDigest(byte(0x61 + r.opIndex))
+	r.logf("%s missing permit refusal", op)
+	wantNone := r.model.consumeReplaySealPermit(-1, noneKeys, noneDigest)
+	gotNone := r.handle.store.consumeReplaySealPermit(r.ctx, noneKeys, noneDigest, nil)
+	r.compareError(op+" missing permit", gotNone, wantNone)
+	r.logf("%s missing permit error=%s", op, claimStoreModelErrorName(gotNone))
+	r.stats.recordError(op, wantNone)
+	r.verifyBothKeys(op+" missing permit", noneKeys, true)
 }
 
 func (r *claimStoreModelRun) doConsumeTwice(op string) {
@@ -3910,7 +4892,7 @@ func (r *claimStoreModelRun) doConsumeTwice(op string) {
 	digest := r.model.permits[permitID].digest
 	permit := r.permits[permitID]
 	r.logf("%s permit=%d first", op, permitID)
-	wantFirst := r.model.consumeReplaySealPermit(permitID, pair, keys, digest)
+	wantFirst := r.model.consumeReplaySealPermit(permitID, keys, digest)
 	gotFirst := r.handle.store.consumeReplaySealPermit(r.ctx, keys, digest, permit)
 	r.compareError(op+" first", gotFirst, wantFirst)
 	if wantFirst == nil {
@@ -3919,7 +4901,7 @@ func (r *claimStoreModelRun) doConsumeTwice(op string) {
 		r.stats.recordRefusal(op, claimStoreModelErrorName(wantFirst))
 	}
 	r.logf("%s permit=%d second", op, permitID)
-	wantSecond := r.model.consumeReplaySealPermit(permitID, pair, keys, digest)
+	wantSecond := r.model.consumeReplaySealPermit(permitID, keys, digest)
 	gotSecond := r.handle.store.consumeReplaySealPermit(r.ctx, keys, digest, permit)
 	r.compareError(op+" second", gotSecond, wantSecond)
 	if wantSecond == nil {
@@ -3927,7 +4909,7 @@ func (r *claimStoreModelRun) doConsumeTwice(op string) {
 	} else {
 		r.stats.recordRefusal(op, claimStoreModelErrorName(wantSecond))
 	}
-	r.verifyObserverKeys(op, pair, true)
+	r.verifyObserverKeysForKeys(op, keys, true)
 }
 
 func (r *claimStoreModelRun) doAdmissionHint(op string) {
@@ -3949,26 +4931,39 @@ func (r *claimStoreModelRun) doAdmissionHint(op string) {
 
 func (r *claimStoreModelRun) doExpiryKeysUsable(op string) {
 	r.t.Helper()
-	pair := r.rng.Intn(3)
-	r.logf("%s pair=%d", op, pair)
-	want, wantErr := r.model.operationalExpiryKeysUsable(r.f.keys[pair])
-	got, gotErr := r.handle.store.operationalExpiryKeysUsable(r.ctx, r.f.keys[pair])
-	r.compareError(fmt.Sprintf("%s pair %d", op, pair), gotErr, wantErr)
-	if got != want {
-		r.failf("%s pair %d: usable=%t, model wants %t", op, pair, got, want)
+	if r.takeEnhanced(op + " deterministic") {
+		keys, _ := r.ensureActiveKeys(op)
+		r.expiryKeysUsableCase(op+" active", keys)
+		missing := r.f.freshKeys(r.t, "expiry-keys-missing")
+		r.expiryKeysUsableCase(op+" missing", missing)
+		return
 	}
-	gotObserver, observerErr := r.observer.store.operationalExpiryKeysUsable(r.ctx, r.f.keys[pair])
-	r.compareError(fmt.Sprintf("%s pair %d observer", op, pair), observerErr, wantErr)
+	pair := r.rng.Intn(3)
+	r.expiryKeysUsableCase(op+fmt.Sprintf(" pair=%d", pair), r.f.keys[pair])
+}
+
+func (r *claimStoreModelRun) expiryKeysUsableCase(op string, keys PrivateReplayKeys) {
+	r.t.Helper()
+	r.logf("%s", op)
+	want, wantErr := r.model.operationalExpiryKeysUsable(keys)
+	got, gotErr := r.handle.store.operationalExpiryKeysUsable(r.ctx, keys)
+	r.compareError(op, gotErr, wantErr)
+	if got != want {
+		r.failf("%s: usable=%t, model wants %t", op, got, want)
+	}
+	r.logf("%s usable=%t error=%s", op, got, claimStoreModelErrorName(gotErr))
+	gotObserver, observerErr := r.observer.store.operationalExpiryKeysUsable(r.ctx, keys)
+	r.compareError(op+" observer", observerErr, wantErr)
 	if gotObserver != want {
-		r.failf("%s pair %d observer: usable=%t, model wants %t", op, pair, gotObserver, want)
+		r.failf("%s observer: usable=%t, model wants %t", op, gotObserver, want)
 	}
 	switch {
 	case wantErr != nil:
-		r.stats.recordRefusal(op, "keys")
+		r.stats.recordRefusal(modelOpExpiryKeysUsable, "keys")
 	case want:
-		r.stats.recordSuccess(op)
+		r.stats.recordSuccess(modelOpExpiryKeysUsable)
 	default:
-		r.stats.recordRefusal(op, "keys")
+		r.stats.recordRefusal(modelOpExpiryKeysUsable, "keys")
 	}
 }
 
@@ -4101,32 +5096,39 @@ func (r *claimStoreModelRun) doContextEnded(op string) {
 	r.t.Helper()
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	variant := r.rng.Intn(3)
-	switch variant {
-	case 0:
+	if !r.takeEnhanced(op + " variants") {
 		_, _, claim := r.randomClaim()
 		r.logf("%s variant=load claim=%v", op, claimStoreModelKeyOf(claim))
 		got, gotErr := r.handle.store.loadClaim(canceled, loadClaimQuery{claim: claim})
-		r.compareError(op, gotErr, errClaimStoreUnavailable)
-		r.compareRecord(op, got, durableClaimRecord{}, false)
+		r.compareError(op+" load", gotErr, errClaimStoreUnavailable)
+		r.compareRecord(op+" load", got, durableClaimRecord{}, false)
 		r.stats.recordRefusal(op, claimStoreModelErrorName(errClaimStoreUnavailable))
-		r.verifyObserverClaim(op, claim)
-	case 1:
-		pair := r.rng.Intn(3)
-		r.logf("%s variant=keys pair=%d", op, pair)
-		gotErr := r.handle.store.checkOriginalReplayKeys(canceled, r.f.keys[pair], r.rng.Intn(2) == 0)
-		r.compareError(op, gotErr, errClaimStoreUnavailable)
-		r.stats.recordRefusal(op, claimStoreModelErrorName(errClaimStoreUnavailable))
-		r.verifyObserverKeys(op, pair, true)
-	default:
-		r.logf("%s variant=hint", op)
-		token, ok := r.handle.store.operationalAdmissionHint(canceled)
-		if ok || token.Valid() {
-			r.failf("%s: canceled hint valid=%t ok=%t, want invalid/false", op, token.Valid(), ok)
-		}
-		r.stats.recordRefusal(op, "operational admission hint unavailable")
-		r.verifyObserverHint(op)
+		r.verifyBothClaim(op+" load", claim)
+		return
 	}
+	_, _, claim := r.randomClaim()
+	r.logf("%s variant=load claim=%v", op, claimStoreModelKeyOf(claim))
+	got, gotErr := r.handle.store.loadClaim(canceled, loadClaimQuery{claim: claim})
+	r.compareError(op+" load", gotErr, errClaimStoreUnavailable)
+	r.compareRecord(op+" load", got, durableClaimRecord{}, false)
+	r.stats.recordRefusal(op, claimStoreModelErrorName(errClaimStoreUnavailable))
+	r.verifyBothClaim(op+" load", claim)
+	pair := r.rng.Intn(3)
+	for _, activeOnly := range []bool{true, false} {
+		r.logf("%s variant=keys pair=%d activeOnly=%t", op, pair, activeOnly)
+		gotErr := r.handle.store.checkOriginalReplayKeys(canceled, r.f.keys[pair], activeOnly)
+		r.compareError(fmt.Sprintf("%s keys activeOnly=%t", op, activeOnly), gotErr, errClaimStoreUnavailable)
+		r.logf("%s keys activeOnly=%t error=%s", op, activeOnly, claimStoreModelErrorName(gotErr))
+	}
+	r.stats.recordRefusal(op, claimStoreModelErrorName(errClaimStoreUnavailable))
+	r.verifyBothKeys(op+" keys", r.f.keys[pair], true)
+	r.logf("%s variant=hint", op)
+	token, ok := r.handle.store.operationalAdmissionHint(canceled)
+	if ok || token.Valid() {
+		r.failf("%s: canceled hint valid=%t ok=%t, want invalid/false", op, token.Valid(), ok)
+	}
+	r.stats.recordRefusal(op, "operational admission hint unavailable")
+	r.verifyBothHint(op + " hint")
 }
 
 func (r *claimStoreModelRun) doCloseReopen(op string) {
@@ -4149,12 +5151,12 @@ func (r *claimStoreModelRun) verifyOldPermitAfterReopen(op string) {
 		if !ok {
 			continue
 		}
-		keys := r.f.keys[permit.keys]
+		keys := r.permitKeys[permitID]
 		if r.model.requireOperationalKeys(keys, true) != nil {
 			continue
 		}
 		r.logf("%s old-permit=%d pair=%d", op, permitID, permit.keys)
-		wantErr := r.model.consumeReplaySealPermit(permitID, permit.keys, keys, permit.digest)
+		wantErr := r.model.consumeReplaySealPermit(permitID, keys, permit.digest)
 		gotErr := r.handle.store.consumeReplaySealPermit(r.ctx, keys, permit.digest, r.permits[permitID])
 		r.compareError(op+" old permit", gotErr, wantErr)
 		r.stats.recordRefusal(modelOpConsume, claimStoreModelErrorName(wantErr))
@@ -4164,32 +5166,54 @@ func (r *claimStoreModelRun) verifyOldPermitAfterReopen(op string) {
 
 func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCommitFault, seed byte) {
 	r.t.Helper()
-	if r.faultArmed {
-		r.failf("%s: a fault is already installed in the model", op)
-	}
-	var claim ClaimID
-	var candidate durableClaimRecord
+	r.doFaultCommitNewClaim(op, fault, seed)
+	r.doFaultCommitStoredClaim(op, fault)
+}
+
+func (r *claimStoreModelRun) doFaultCommitNewClaim(op string, fault PrivateReplayClaimCommitFault, seed byte) {
+	r.t.Helper()
 	activePairs := r.activeKeyPairs()
-	absentFound := false
-	absCaller, absKey := 0, 0
+	var keys PrivateReplayKeys
 	if len(activePairs) != 0 {
-		for c := 1; c < 3 && !absentFound; c++ {
-			for k := 0; k < 4 && !absentFound; k++ {
-				target := r.f.claims[c][k]
-				if _, ok := r.model.record(target); ok {
-					continue
-				}
-				claim, absentFound = target, true
-				absCaller, absKey = c, k
+		keys = r.f.keys[activePairs[r.rng.Intn(len(activePairs))]]
+	} else {
+		keys, _ = r.ensureActiveKeys(op + " fault")
+	}
+	claim := ClaimID{}
+	absentPlan := BoundPlan{}
+	absentFound := false
+	for c := 1; c < 3 && !absentFound; c++ {
+		for k := 0; k < 4 && !absentFound; k++ {
+			target := r.f.claims[c][k]
+			if _, ok := r.model.record(target); ok {
+				continue
 			}
+			claim, absentFound = target, true
+			absentPlan = r.f.plans[c][k]
 		}
 	}
 	if !absentFound {
-		claim = r.f.claims[0][0]
-		candidate = r.f.legacyRecord(r.t, 0, 0)
-	} else {
-		pair := activePairs[r.rng.Intn(len(activePairs))]
-		candidate = r.f.syntheticRecord(r.t, absCaller, absKey, pair, seed)
+		r.failf("%s: no absent claim for the fault", op)
+	}
+	candidate := r.f.syntheticRecordWithKeys(r.t, claim, absentPlan, keys, seed)
+	r.faultCommitAttempt(op, fault, claim, candidate, "fault on a new claim")
+}
+
+func (r *claimStoreModelRun) doFaultCommitStoredClaim(op string, fault PrivateReplayClaimCommitFault) {
+	r.t.Helper()
+	claim := r.f.claims[0][0]
+	if _, ok := r.model.record(claim); !ok {
+		r.failf("%s: stored claim for the fault is missing", op)
+	}
+	candidate := r.f.legacyRecord(r.t, 0, 0)
+	r.faultCommitAttempt(op, fault, claim, candidate, "fault on a stored claim")
+}
+
+func (r *claimStoreModelRun) faultCommitAttempt(op string, fault PrivateReplayClaimCommitFault,
+	claim ClaimID, candidate durableClaimRecord, cause string) {
+	r.t.Helper()
+	if r.faultArmed {
+		r.failf("%s: a fault is already installed in the model", op)
 	}
 	beforeModel := r.model.clone()
 	afterModel := beforeModel.clone()
@@ -4206,10 +5230,6 @@ func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCo
 	r.compareError(op+" trigger", gotErr, errClaimStoreCommitUnknown)
 	if got.created || got.record.claim.Valid() {
 		r.failf("%s: unknown commit returned a record: created=%t valid=%t", op, got.created, got.record.claim.Valid())
-	}
-	cause := "fault on a stored claim"
-	if absentFound {
-		cause = "fault on a new claim"
 	}
 	r.stats.recordRefusal(op, cause)
 	r.logf("%s resolve-unknown load", op)
@@ -4249,6 +5269,906 @@ func (r *claimStoreModelRun) doFaultCommit(op string, fault PrivateReplayClaimCo
 	r.verifyObserverClaim(op+" reopened", claim)
 }
 
+func (r *claimStoreModelRun) existingClaim() (ClaimID, BoundPlan) {
+	r.t.Helper()
+	for c := 0; c < 3; c++ {
+		for k := 0; k < 4; k++ {
+			claim := r.f.claims[c][k]
+			if _, ok := r.model.record(claim); ok {
+				return claim, r.f.plans[c][k]
+			}
+		}
+	}
+	r.failf("model has no present claim")
+	return ClaimID{}, BoundPlan{}
+}
+
+func (r *claimStoreModelRun) freeOperationalClaim() (ClaimID, BoundPlan, bool) {
+	r.t.Helper()
+	if r.model.operationalCount() >= 4 {
+		return ClaimID{}, BoundPlan{}, false
+	}
+	for c := 0; c < 3; c++ {
+		for k := 0; k < 4; k++ {
+			claim := r.f.claims[c][k]
+			if _, ok := r.model.record(claim); !ok {
+				return claim, r.f.plans[c][k], true
+			}
+		}
+	}
+	return r.f.freshClaimID(r.t, "slot"), r.f.plans[0][0], true
+}
+
+func (r *claimStoreModelRun) anyAbsentClaim() (ClaimID, BoundPlan) {
+	r.t.Helper()
+	for c := 0; c < 3; c++ {
+		for k := 0; k < 4; k++ {
+			claim := r.f.claims[c][k]
+			if _, ok := r.model.record(claim); !ok {
+				return claim, r.f.plans[c][k]
+			}
+		}
+	}
+	return r.f.freshClaimID(r.t, "absent"), r.f.plans[0][0]
+}
+
+func (r *claimStoreModelRun) firstOperational(pred func(durableClaimRecord) bool) (durableClaimRecord, bool) {
+	r.t.Helper()
+	for _, record := range r.operationalRecords() {
+		if pred(record) {
+			return record, true
+		}
+	}
+	return durableClaimRecord{}, false
+}
+
+func (r *claimStoreModelRun) keysForRecord(record durableClaimRecord) PrivateReplayKeys {
+	r.t.Helper()
+	for _, keys := range r.f.allKeys {
+		if claimStoreModelReplayMatches(record, keys) {
+			return keys
+		}
+	}
+	return r.f.keys[claimStoreModelKeyPairForRecord(r.f, record)]
+}
+
+func (r *claimStoreModelRun) ensureActiveOperationalRecord(op string, canAdvance bool) bool {
+	r.t.Helper()
+	if _, ok := r.firstOperational(func(record durableClaimRecord) bool {
+		recordKeys := r.keysForRecord(record)
+		return record.retention.state == durableRetentionActive &&
+			(!canAdvance || claimStoreModelCanAdvanceOperational(record)) &&
+			r.model.requireOperationalKeys(recordKeys, true) == nil
+	}); ok {
+		return true
+	}
+	claim, plan, free := r.freeOperationalClaim()
+	if !free {
+		return false
+	}
+	keys, _ := r.ensureActiveKeys(op)
+	token := r.ensureEnabledAdmission(op)
+	candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys, byte(0x67+r.opIndex%0x10))
+	pred := r.model.predictOperationalInsertTurn(claim, candidate, keys, token)
+	result, stepErr := r.runInsertTurn(candidate, keys, token, OperationalEstablish)
+	r.compareTurnPrediction(op+" ensure record", pred, result, stepErr)
+	if !pred.inserted {
+		return false
+	}
+	written := result.record
+	expected := candidate.clone()
+	expected.progressRowID = written.progressRowID
+	if !written.equal(expected) {
+		r.failf("%s: ensured record differs from candidate: rowid=%d", op, written.progressRowID)
+	}
+	r.model.claims[claimStoreModelKeyOf(claim)] = written.clone()
+	r.verifyBothClaim(op+" ensured record", claim)
+	return true
+}
+
+// doReserveLimit follows store.go: "reserveReplaySealUse atomically ensures the
+// binding and envelope keys in keys are registered and active, enforces the
+// per-key and aggregate seal-use reservation bounds and commits one increment
+// of the envelope key's grant count." and "Only a known successful commit
+// returns a one-use permit bound to this store value." A discarded or
+// commit-unknown reservation counts as those sentences say.
+func (r *claimStoreModelRun) doReserveLimit(op string) {
+	r.t.Helper()
+	keys := r.f.freshKeys(r.t, "limit")
+	r.logf("%s start aggregate=%d", op, r.model.aggregate)
+	if r.model.aggregate <= replayFixtureGrantLimit-3 {
+		digest := claimStoreModelDigest(byte(0xc1 + r.opIndex%0x20))
+		if err := r.reserveKeysWithObservation(op+" register", -1, keys, digest, false); err != nil {
+			r.failf("%s: register limit keys: %v", op, err)
+		}
+		store := sqliteStoreOf(r.handle.store)
+		previousCommit := store.sealGrantCommit
+		discardCtx, discardCancel := context.WithCancel(r.ctx)
+		store.sealGrantCommit = func(callCtx context.Context, conn *sql.Conn) error {
+			discardCancel()
+			return commit(callCtx, conn)
+		}
+		wantDiscard := r.model.reserveReplaySealUseDiscarded(keys, false)
+		discardPermit, discardErr := r.handle.store.reserveReplaySealUse(discardCtx, keys,
+			claimStoreModelDigest(byte(0xd1+r.opIndex%0x20)), false)
+		discardCancel()
+		store.sealGrantCommit = previousCommit
+		r.compareError(op+" discarded reservation", discardErr, wantDiscard)
+		if discardPermit != nil {
+			r.failf("%s: discarded reservation returned a permit", op)
+		}
+		r.logf("%s discarded reservation error=%s", op, claimStoreModelErrorName(discardErr))
+		r.stats.recordRefusal(op, "discarded reservation")
+		r.verifyBothKeys(op+" discarded", keys, true)
+
+		store.sealGrantCommit = func(callCtx context.Context, conn *sql.Conn) error {
+			if err := commit(callCtx, conn); err != nil {
+				return err
+			}
+			return errClaimStoreCommitUnknown
+		}
+		wantUnknown := r.model.reserveReplaySealUseUnknownCommitted(keys, false)
+		unknownPermit, unknownErr := r.handle.store.reserveReplaySealUse(r.ctx, keys,
+			claimStoreModelDigest(byte(0xe1+r.opIndex%0x20)), false)
+		store.sealGrantCommit = previousCommit
+		r.compareError(op+" unknown committed reservation", unknownErr, wantUnknown)
+		if unknownPermit != nil {
+			r.failf("%s: unknown committed reservation returned a permit", op)
+		}
+		r.logf("%s unknown committed reservation error=%s", op, claimStoreModelErrorName(unknownErr))
+		r.stats.recordRefusal(op, "unknown committed reservation")
+		r.verifyBothKeys(op+" unknown committed", keys, true)
+	}
+	digest := claimStoreModelDigest(byte(0x91 + r.opIndex%0x20))
+	for r.model.aggregate < replayFixtureGrantLimit {
+		before := r.model.aggregate
+		if err := r.reserveKeysWithObservation(op+" fill", -1, keys, digest, false); err != nil {
+			r.failf("%s: fill grant at aggregate %d: %v", op, before, err)
+		}
+		if before+1 == replayFixtureGrantLimit {
+			r.logf("%s last grant allowed aggregate=%d", op, r.model.aggregate)
+			r.stats.recordOutcome(op, "last grant allowed")
+		}
+	}
+	wantID, wantErr := r.model.reserveReplaySealUse(-1, keys, digest, false)
+	permit, gotErr := r.handle.store.reserveReplaySealUse(r.ctx, keys, digest, false)
+	r.compareError(op+" limit refusal", gotErr, wantErr)
+	if wantID >= 0 || permit != nil {
+		r.failf("%s: limit refusal returned a permit", op)
+	}
+	r.logf("%s limit refusal error=%s", op, claimStoreModelErrorName(gotErr))
+	r.stats.recordRefusal(op, "limit refused")
+	r.verifyBothKeys(op+" limit", keys, true)
+}
+
+// doConsumeMismatch follows store.go: "consumeReplaySealPermit burns the
+// process-local permit before checking the active original keys, so a
+// foreign-store permit, a mismatched permit or a failed key check never
+// restores it. A permit issued by a different store value is refused and
+// remains burned." It checks another key pair and another frozen digest, then
+// reuses the same permit with the right values.
+func (r *claimStoreModelRun) doConsumeMismatch(op string) {
+	r.t.Helper()
+	caseRun := func(label string, keyMismatch bool) {
+		permitID, keys, digest := r.unusedActivePermit(op)
+		permit := r.permits[permitID]
+		wrongKeys := keys
+		wrongDigest := digest
+		if keyMismatch {
+			wrongKeys = r.registeredActiveKeys(op + " other keys")
+		} else {
+			wrongDigest[0] ^= 0x01
+		}
+		r.logf("%s %s permit=%d", op, label, permitID)
+		wantWrong := r.model.consumeReplaySealPermit(permitID, wrongKeys, wrongDigest)
+		gotWrong := r.handle.store.consumeReplaySealPermit(r.ctx, wrongKeys, wrongDigest, permit)
+		if !errors.Is(wantWrong, errClaimStoreUnavailable) {
+			r.failf("%s: model mismatch outcome = %v", op, wantWrong)
+		}
+		r.compareError(op+" "+label+" refusal", gotWrong, wantWrong)
+		r.logf("%s %s refusal error=%s", op, label, claimStoreModelErrorName(gotWrong))
+		r.verifyBothKeys(op+" "+label+" mismatched", wrongKeys, true)
+		wantRight := r.model.consumeReplaySealPermit(permitID, keys, digest)
+		gotRight := r.handle.store.consumeReplaySealPermit(r.ctx, keys, digest, permit)
+		if !errors.Is(wantRight, errClaimStoreUnavailable) {
+			r.failf("%s: model burned outcome = %v", op, wantRight)
+		}
+		r.compareError(op+" "+label+" burned", gotRight, wantRight)
+		r.logf("%s %s burned error=%s", op, label, claimStoreModelErrorName(gotRight))
+		r.stats.recordRefusal(op, label+" refused")
+		r.stats.recordRefusal(op, "burned after "+label)
+		r.verifyBothKeys(op+" "+label+" original", keys, true)
+	}
+	caseRun("other key pair", true)
+	caseRun("other frozen digest", false)
+}
+
+// doKeyRegistryMismatch follows store.go: "checkOriginalReplayKeys verifies in
+// one read observation that the key registry holds both keys in keys with
+// their purposes and fingerprints", "an existing key must match its purpose
+// and fingerprint and must be active", and "`operationalExpiryKeysUsable`
+// reports whether the key registry holds both keys in keys with their purposes
+// and fingerprints and neither revoked".
+func (r *claimStoreModelRun) doKeyRegistryMismatch(op string) {
+	r.t.Helper()
+	keys, _ := r.ensureActiveKeys(op)
+	alt := r.registeredActiveKeys(op + " alt")
+	extra := r.f.freshKeys(r.t, "key-mismatch-material")
+	wrongPurposeBinding, err := NewPrivateReplayKeys(alt.envelopeID, alt.envelope[:],
+		keys.envelopeID, keys.envelope[:])
+	if err != nil {
+		r.failf("%s: wrong purpose binding keys: %v", op, err)
+	}
+	wrongPurposeEnvelope, err := NewPrivateReplayKeys(keys.bindingID, keys.binding[:],
+		alt.bindingID, alt.binding[:])
+	if err != nil {
+		r.failf("%s: wrong purpose envelope keys: %v", op, err)
+	}
+	wrongFingerprintBinding, err := NewPrivateReplayKeys(alt.bindingID, extra.binding[:],
+		keys.envelopeID, keys.envelope[:])
+	if err != nil {
+		r.failf("%s: wrong fingerprint binding keys: %v", op, err)
+	}
+	wrongFingerprintEnvelope, err := NewPrivateReplayKeys(keys.bindingID, keys.binding[:],
+		alt.envelopeID, extra.envelope[:])
+	if err != nil {
+		r.failf("%s: wrong fingerprint envelope keys: %v", op, err)
+	}
+	check := func(label string, candidate PrivateReplayKeys) {
+		for _, activeOnly := range []bool{true, false} {
+			want := r.model.checkOriginalReplayKeys(candidate, activeOnly)
+			got := r.handle.store.checkOriginalReplayKeys(r.ctx, candidate, activeOnly)
+			if !errors.Is(want, errClaimStoreUnavailable) {
+				r.failf("%s %s model check = %v", op, label, want)
+			}
+			r.compareError(fmt.Sprintf("%s %s check activeOnly=%t", op, label, activeOnly), got, want)
+			r.logf("%s %s check activeOnly=%t error=%s", op, label, activeOnly, claimStoreModelErrorName(got))
+			r.verifyObserverKeysForKeys(fmt.Sprintf("%s %s", op, label), candidate, activeOnly)
+		}
+		wantUsable, wantErr := r.model.operationalExpiryKeysUsable(candidate)
+		gotUsable, gotErr := r.handle.store.operationalExpiryKeysUsable(r.ctx, candidate)
+		if wantUsable || wantErr != nil {
+			r.failf("%s %s model expiry keys usable=%t err=%v", op, label, wantUsable, wantErr)
+		}
+		r.compareError(op+" "+label+" expiry keys", gotErr, wantErr)
+		if gotUsable != wantUsable {
+			r.failf("%s %s expiry keys usable=%t, model wants %t", op, label, gotUsable, wantUsable)
+		}
+		r.logf("%s %s expiry keys usable=%t error=%s", op, label, gotUsable, claimStoreModelErrorName(gotErr))
+		observerUsable, observerErr := r.observer.store.operationalExpiryKeysUsable(r.ctx, candidate)
+		r.compareError(op+" "+label+" observer expiry keys", observerErr, wantErr)
+		if observerUsable != wantUsable {
+			r.failf("%s %s observer expiry keys usable=%t, model wants %t",
+				op, label, observerUsable, wantUsable)
+		}
+		digest := claimStoreModelDigest(byte(0xf1 + r.opIndex%0x10))
+		wantReserveID, wantReserve := r.model.reserveReplaySealUse(-1, candidate, digest, false)
+		permit, gotReserveErr := r.handle.store.reserveReplaySealUse(r.ctx, candidate, digest, false)
+		if wantReserveID >= 0 || !errors.Is(wantReserve, errClaimStoreUnavailable) {
+			r.failf("%s %s model reserve = %v", op, label, wantReserve)
+		}
+		r.compareError(op+" "+label+" reserve", gotReserveErr, wantReserve)
+		if permit != nil {
+			r.failf("%s %s mismatched reserve returned a permit", op, label)
+		}
+		r.logf("%s %s reserve error=%s", op, label, claimStoreModelErrorName(gotReserveErr))
+		r.verifyBothKeys(op+" "+label+" after reserve", candidate, false)
+	}
+	check("other purpose binding", wrongPurposeBinding)
+	check("other purpose envelope", wrongPurposeEnvelope)
+	r.stats.recordRefusal(op, "other purpose")
+	check("other fingerprint binding", wrongFingerprintBinding)
+	check("other fingerprint envelope", wrongFingerprintEnvelope)
+	r.stats.recordRefusal(op, "other fingerprint")
+}
+
+// doReserveWithScope follows store.go: "When operational is non-nil,
+// isolatedLifetimeProfile must be false, the frozen original must be an
+// operational original whose digest equals frozenDigest, and a free
+// operational claim slot and active registered keys are required before the
+// grant commits; in this operational case a missing key is refused with
+// errClaimStoreUnavailable and never registered. The same permit, rollback,
+// discard and commit-unknown guarantees hold."
+func (r *claimStoreModelRun) doReserveWithScope(op string) {
+	r.t.Helper()
+	keys, pair := r.ensureActiveKeys(op)
+	takenClaim, takenPlan := r.existingClaim()
+	takenFrozen := claimStoreModelFrozenOriginal(r.t, takenClaim, takenPlan, keys)
+	r.logf("%s taken claim=%v", op, claimStoreModelKeyOf(takenClaim))
+	wantTaken, takenErr := r.model.reserveReplaySealUseWithScope(pair, keys, takenFrozen.digest, false, &takenFrozen)
+	takenPermit, gotTakenErr := r.handle.store.reserveReplaySealUseWithScope(r.ctx, keys,
+		takenFrozen.digest, false, &takenFrozen)
+	if wantTaken >= 0 || !errors.Is(takenErr, errOperationalOccupied) {
+		r.failf("%s: model taken outcome id=%d err=%v", op, wantTaken, takenErr)
+	}
+	r.compareError(op+" taken slot", gotTakenErr, takenErr)
+	if wantTaken >= 0 || takenPermit != nil {
+		r.failf("%s: taken slot returned a permit", op)
+	}
+	r.logf("%s taken slot error=%s", op, claimStoreModelErrorName(gotTakenErr))
+	r.stats.recordRefusal(op, "taken slot")
+	r.verifyBothClaim(op+" taken slot", takenClaim)
+	freeClaim, freePlan, free := r.freeOperationalClaim()
+	if !free {
+		r.logf("%s no free operational slot", op)
+		return
+	}
+	if r.model.aggregate < replayFixtureGrantLimit {
+		freeFrozen := claimStoreModelFrozenOriginal(r.t, freeClaim, freePlan, keys)
+		r.logf("%s free slot claim=%v", op, claimStoreModelKeyOf(freeClaim))
+		wantFree, freeErr := r.model.reserveReplaySealUseWithScope(pair, keys, freeFrozen.digest, false, &freeFrozen)
+		freePermit, gotFreeErr := r.handle.store.reserveReplaySealUseWithScope(r.ctx, keys,
+			freeFrozen.digest, false, &freeFrozen)
+		if freeErr != nil || wantFree < 0 {
+			r.failf("%s: model free slot outcome id=%d err=%v", op, wantFree, freeErr)
+		}
+		r.compareError(op+" free slot", gotFreeErr, freeErr)
+		if gotFreeErr != nil || freePermit == nil {
+			r.failf("%s: free slot permit=%t err=%v", op, freePermit != nil, gotFreeErr)
+		}
+		r.permits[wantFree] = freePermit
+		r.permitKeys[wantFree] = keys
+		r.logf("%s free slot permit=%d", op, wantFree)
+		r.stats.recordOutcome(op, "free slot")
+		r.verifyBothKeys(op+" free slot", keys, true)
+		r.verifyBothClaim(op+" free slot", freeClaim)
+	}
+	missing := r.f.freshKeys(r.t, "scope-missing")
+	missingFrozen := claimStoreModelFrozenOriginal(r.t, freeClaim, freePlan, missing)
+	r.logf("%s unregistered key claim=%v", op, claimStoreModelKeyOf(freeClaim))
+	wantMissing, missingErr := r.model.reserveReplaySealUseWithScope(-1, missing,
+		missingFrozen.digest, false, &missingFrozen)
+	missingPermit, gotMissingErr := r.handle.store.reserveReplaySealUseWithScope(r.ctx, missing,
+		missingFrozen.digest, false, &missingFrozen)
+	if wantMissing >= 0 || !errors.Is(missingErr, errClaimStoreUnavailable) {
+		r.failf("%s: model missing key outcome id=%d err=%v", op, wantMissing, missingErr)
+	}
+	r.compareError(op+" unregistered key", gotMissingErr, missingErr)
+	if wantMissing >= 0 || missingPermit != nil {
+		r.failf("%s: unregistered key returned a permit", op)
+	}
+	r.logf("%s unregistered key error=%s", op, claimStoreModelErrorName(gotMissingErr))
+	r.stats.recordRefusal(op, "unregistered key")
+	r.verifyBothKeys(op+" unregistered key", missing, true)
+	r.verifyBothClaim(op+" unregistered key", freeClaim)
+}
+
+// doAdmissionStaleToken follows store.go's admission writer turn and the
+// operational turn's token check: a token from before the last change of the
+// admission row is refused for an operational write, while withdrawal names
+// only installation and epoch and accepts its older generation.
+func (r *claimStoreModelRun) doAdmissionStaleToken(op string) {
+	r.t.Helper()
+	var oldToken OperationalAdmissionToken
+	if !r.model.admission.present {
+		oldToken = r.commissionAdmissionForOp(op+" commission", r.baseDigest, r.baseFloor)
+	} else {
+		oldToken = r.model.admission.token
+		if !oldToken.Valid() {
+			r.failf("%s: present admission row has no valid token", op)
+		}
+	}
+	newDigest := claimStoreModelDigest(byte(0x51 + r.opIndex%0x40))
+	if newDigest == oldToken.digest {
+		newDigest[0] ^= 0x5a
+	}
+	floor := r.model.admission.floor
+	if !floor.Valid() {
+		floor = r.baseFloor
+	}
+	r.advanceAdmissionForOp(op+" change", oldToken.generation, newDigest, floor)
+	keys, pair := r.ensureActiveKeys(op)
+	records := r.operationalRecords()
+	if len(records) != 0 {
+		target := records[r.rng.Intn(len(records))]
+		before := target.clone()
+		next := target.clone()
+		pred := r.model.predictOperationalUpdateTurn(target.claim, before, next, keys, oldToken, OperationalAssign)
+		r.logf("%s stale update claim=%v", op, claimStoreModelKeyOf(target.claim))
+		result, stepErr := r.runUpdateTurn(target.claim, before, next, keys, oldToken, OperationalAssign)
+		r.compareTurnPrediction(op+" stale update", pred, result, stepErr)
+		if pred.cause != "admission off" {
+			r.failf("%s: stale update model cause = %q", op, pred.cause)
+		}
+		r.logf("%s stale update refusal step error=%s", op, claimStoreModelErrorName(stepErr))
+		r.verifyBothClaim(op+" stale update", target.claim)
+	} else {
+		claim, plan, ok := r.freeOperationalClaim()
+		if !ok {
+			r.failf("%s: no free operational slot for stale insert", op)
+		}
+		candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys, byte(0x67+r.opIndex%0x20))
+		pred := r.model.predictOperationalInsertTurn(claim, candidate, keys, oldToken)
+		r.logf("%s stale insert claim=%v", op, claimStoreModelKeyOf(claim))
+		result, stepErr := r.runInsertTurn(candidate, keys, oldToken, OperationalEstablish)
+		r.compareTurnPrediction(op+" stale insert", pred, result, stepErr)
+		if pred.cause != "admission off" {
+			r.failf("%s: stale insert model cause = %q", op, pred.cause)
+		}
+		r.logf("%s stale insert refusal step error=%s", op, claimStoreModelErrorName(stepErr))
+		r.verifyBothClaim(op+" stale insert", claim)
+	}
+	_ = pair
+	r.stats.recordRefusal(op, "stale token refused")
+	oldUpdated := r.model.admission.updatedAt
+	want := r.model.withdrawAdmission(oldToken)
+	got, gotErr := r.handle.store.writeOperationalAdmission(r.ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step:    operationalAdmissionWithdrawStep(r.ctx, oldToken),
+	})
+	if want.err != nil {
+		r.failf("%s: model stale withdrawal refused: %v", op, want.err)
+	}
+	r.compareError(op+" stale withdrawal", gotErr, want.err)
+	if gotErr != nil {
+		r.failf("%s: stale withdrawal failed: %v", op, gotErr)
+	}
+	ok, detail := claimStoreModelAdmissionRowMatches(want, got, oldUpdated)
+	if !ok {
+		r.failf("%s: stale withdrawal row differs from model: %s", op, detail)
+	}
+	if want.wrote {
+		r.model.admission.updatedAt = got.updatedAt
+	}
+	r.logf("%s stale withdrawal wrapped state=%d", op, got.state)
+	r.stats.recordOutcome(op, "stale token withdrawal")
+	r.verifyBothHint(op + " stale withdrawal")
+}
+
+func (r *claimStoreModelRun) verifyCanceledWriteError(op string, gotErr error) {
+	r.t.Helper()
+	if gotErr == nil {
+		r.failf("%s: canceled write returned no error", op)
+	}
+	var storeErr claimStoreError
+	if !errors.As(gotErr, &storeErr) {
+		r.failf("%s: canceled write error %v is not a claim store classification", op, gotErr)
+	}
+	r.logf("%s error=%s", op, claimStoreModelErrorName(gotErr))
+}
+
+// doContextEndedWrite follows the durable guarantee sentences of store.go for
+// each writing operation: a canceled request cannot produce a successful
+// commitment, and each operation with a package hook between its read and write
+// observes the end there. Afterwards both stores must read the model's state.
+func (r *claimStoreModelRun) doContextEndedWrite(op string) {
+	r.t.Helper()
+	canceled, cancel := context.WithCancel(r.ctx)
+	cancel()
+	keys, _ := r.ensureActiveKeys(op)
+	existing, _ := r.existingClaim()
+
+	r.logf("%s establish before write", op)
+	establishClaim, establishPlan := r.existingClaim()
+	establishCandidate := r.f.syntheticRecordWithKeys(r.t, establishClaim, establishPlan, keys, 0x49)
+	gotEst, gotEstErr := r.handle.store.establishClaim(canceled, establishClaimCommand{record: establishCandidate})
+	r.verifyCanceledWriteError(op+" establish", gotEstErr)
+	if gotEst.created || gotEst.record.claim.Valid() {
+		r.failf("%s: canceled establish returned created=%t record=%t", op, gotEst.created, gotEst.record.claim.Valid())
+	}
+	r.stats.recordRefusal(op, "establish canceled before write")
+	r.verifyBothClaim(op+" establish", establishClaim)
+
+	r.logf("%s cas before write", op)
+	casClaim, casRecord, ok := r.legacyClaimRecord()
+	if !ok {
+		r.failf("%s: no legacy claim for canceled CAS", op)
+	}
+	casNext := r.f.nextLegacyRecord(r.t, casRecord)
+	gotCAS, gotCASErr := r.handle.store.compareAndSwapClaim(canceled, compareAndSwapClaimCommand{
+		claim: casClaim, expectedRevision: casRecord.revision, next: casNext,
+	})
+	r.verifyCanceledWriteError(op+" cas", gotCASErr)
+	if gotCAS.applied || gotCAS.found || gotCAS.record.claim.Valid() {
+		r.failf("%s: canceled CAS returned result %+v", op, gotCAS)
+	}
+	r.stats.recordRefusal(op, "cas canceled before write")
+	r.verifyBothClaim(op+" cas", casClaim)
+
+	r.logf("%s transition before write", op)
+	gotTransitionErr := r.handle.store.transitionReplayKeyState(canceled, keys.bindingID, replayKeyStateRetired)
+	r.verifyCanceledWriteError(op+" transition", gotTransitionErr)
+	r.stats.recordRefusal(op, "transition canceled before write")
+	r.verifyBothKeys(op+" transition", keys, true)
+	r.verifyBothKeys(op+" transition retained", keys, false)
+
+	r.logf("%s reserve before write", op)
+	reserveKeys := r.f.freshKeys(r.t, "reserve-cancel")
+	reservePermit, reserveErr := r.handle.store.reserveReplaySealUse(canceled, reserveKeys,
+		claimStoreModelDigest(byte(0x31+r.opIndex%0x20)), false)
+	r.verifyCanceledWriteError(op+" reserve", reserveErr)
+	if reservePermit != nil {
+		r.failf("%s: canceled reserve returned a permit", op)
+	}
+	r.stats.recordRefusal(op, "reserve canceled before write")
+	r.verifyBothKeys(op+" reserve", reserveKeys, true)
+
+	r.logf("%s scope reserve before write", op)
+	scopeKeys, _ := r.ensureActiveKeys(op + " scope")
+	scopeClaim, scopePlan, scopeFree := r.freeOperationalClaim()
+	if !scopeFree {
+		scopeClaim, scopePlan = existing, r.f.plans[0][0]
+	}
+	scopeFrozen := claimStoreModelFrozenOriginal(r.t, scopeClaim, scopePlan, scopeKeys)
+	scopePermit, scopeErr := r.handle.store.reserveReplaySealUseWithScope(canceled, scopeKeys,
+		scopeFrozen.digest, false, &scopeFrozen)
+	r.verifyCanceledWriteError(op+" scope reserve", scopeErr)
+	if scopePermit != nil {
+		r.failf("%s: canceled scope reserve returned a permit", op)
+	}
+	r.stats.recordRefusal(op, "scope reserve canceled before write")
+	r.verifyBothKeys(op+" scope reserve", scopeKeys, true)
+
+	r.logf("%s consume before write", op)
+	consumeID, consumeKeys, consumeDigest := r.unusedActivePermit(op)
+	wantConsumeErr := r.model.consumeReplaySealPermitCanceled(consumeID)
+	gotConsumeErr := r.handle.store.consumeReplaySealPermit(canceled, consumeKeys, consumeDigest,
+		r.permits[consumeID])
+	r.compareError(op+" consume", gotConsumeErr, wantConsumeErr)
+	r.logf("%s consume error=%s", op, claimStoreModelErrorName(gotConsumeErr))
+	r.stats.recordRefusal(op, "consume canceled before write")
+	r.verifyBothKeys(op+" consume", consumeKeys, true)
+
+	r.logf("%s admission write before write", op)
+	admissionQualify, admissionStep := 0, 0
+	admissionRow, gotAdmissionErr := r.handle.store.writeOperationalAdmission(canceled, operationalAdmissionTurn{
+		qualify: func() error {
+			admissionQualify++
+			return nil
+		},
+		step: func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error) {
+			admissionStep++
+			return operationalAdmissionRow{}, false, nil
+		},
+	})
+	r.compareError(op+" admission write", gotAdmissionErr, errClaimStoreUnavailable)
+	r.logf("%s admission write error=%s", op, claimStoreModelErrorName(gotAdmissionErr))
+	if admissionQualify != 0 || admissionStep != 0 || admissionRow.present {
+		r.failf("%s: canceled admission write ran qualify=%d step=%d present=%t",
+			op, admissionQualify, admissionStep, admissionRow.present)
+	}
+	r.stats.recordRefusal(op, "admission write canceled before write")
+	r.verifyBothHint(op + " admission write")
+
+	r.logf("%s turn before write", op)
+	turnQualify, turnStep := 0, 0
+	turnResult := r.handle.store.runOperationalTurn(canceled, operationalTurnSpec{
+		op: OperationalAssign,
+		qualify: func() error {
+			turnQualify++
+			return nil
+		},
+		step: func(claimWriter) operationalTurnResult {
+			turnStep++
+			return operationalTurnResult{kind: OperationalApplied}
+		},
+	})
+	if turnResult.kind != OperationalRefused || turnResult.reason != OperationalReasonNone ||
+		turnQualify != 0 || turnStep != 0 {
+		r.failf("%s: canceled turn kind=%d reason=%d qualify=%d step=%d",
+			op, turnResult.kind, turnResult.reason, turnQualify, turnStep)
+	}
+	r.logf("%s turn result kind=%d reason=%d", op, turnResult.kind, turnResult.reason)
+	r.stats.recordRefusal(op, "turn canceled before write")
+	r.verifyBothClaim(op+" turn", existing)
+
+	r.logf("%s allocation before write", op)
+	allocateCalled := false
+	allocationErr := r.handle.store.runReplayObjectAllocation(canceled, func() error {
+		allocateCalled = true
+		return nil
+	})
+	r.compareError(op+" allocation", allocationErr, errClaimStoreUnavailable)
+	r.logf("%s allocation error=%s", op, claimStoreModelErrorName(allocationErr))
+	if allocateCalled {
+		r.failf("%s: canceled allocation ran allocate", op)
+	}
+	r.stats.recordRefusal(op, "allocation canceled before write")
+	r.progressContextChecks(op)
+
+	r.establishWaitHook(op, keys)
+	r.casHook(op)
+	r.transitionBeginHook(op, keys)
+	r.reserveCommitHook(op)
+	r.scopeBeginHook(op)
+	r.consumeReadHook(op)
+	r.admissionStepHook(op)
+	r.turnStepHooks(op, keys, existing)
+}
+
+func (r *claimStoreModelRun) progressContextChecks(op string) {
+	r.t.Helper()
+	// establishProgressRow follows store.go: "commits a new progress claim only
+	// when no claim with the same identity exists and fewer than four synthetic
+	// or progress (codec-3/4) claims are stored." A context that ends before
+	// that transaction writes nothing.
+	keys, _ := r.ensureActiveKeys(op + " progress")
+	cancelClaim := r.f.freshClaimID(r.t, "progress-cancel")
+	cancelDescriptor := conformanceProgressDescriptor(r.t, keys, byte(0x21+r.opIndex%0x20))
+	cancelInitial, err := newProgressInitialClaim(cancelClaim, r.f.plans[0][0],
+		durablePhasePendingBeforeAssignment, cancelDescriptor, r.f.nextTime())
+	if err != nil {
+		r.failf("%s: progress cancel record: %v", op, err)
+	}
+	r.logf("%s progress establish before write", op)
+	canceled, cancel := context.WithCancel(r.ctx)
+	cancel()
+	cancelReply, cancelErr := r.handle.store.establishProgressRow(canceled, cancelInitial)
+	r.compareError(op+" progress establish", cancelErr, errClaimStoreUnavailable)
+	r.logf("%s progress establish error=%s", op, claimStoreModelErrorName(cancelErr))
+	if cancelReply.applied || cancelReply.occupied || cancelReply.unknown || cancelReply.recoverable ||
+		cancelReply.record.claim.Valid() {
+		r.failf("%s: canceled progress establish returned %+v", op, cancelReply)
+	}
+	r.stats.recordRefusal(op, "progress establish canceled before write")
+	r.verifyBothClaim(op+" progress establish", cancelClaim)
+}
+
+func (r *claimStoreModelRun) legacyClaimRecord() (ClaimID, durableClaimRecord, bool) {
+	r.t.Helper()
+	for c := 0; c < 3; c++ {
+		for k := 0; k < 4; k++ {
+			claim := r.f.claims[c][k]
+			record, ok := r.model.record(claim)
+			if ok && record.codecVersion < durableClaimCodecVersionSynthetic {
+				return claim, record, true
+			}
+		}
+	}
+	return ClaimID{}, durableClaimRecord{}, false
+}
+
+func (r *claimStoreModelRun) establishWaitHook(op string, keys PrivateReplayKeys) {
+	r.t.Helper()
+	r.logf("%s establish hook before commit", op)
+	claim, plan := r.existingClaim()
+	candidate := r.f.syntheticRecordWithKeys(r.t, claim, plan, keys, 0x4a)
+	store := sqliteStoreOf(r.handle.store)
+	previous := store.claimCommit
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	store.claimCommit = func(callCtx context.Context, conn *sql.Conn) error {
+		operationCancel()
+		return commit(callCtx, conn)
+	}
+	got, gotErr := r.handle.store.establishClaim(operationCtx, establishClaimCommand{record: candidate})
+	store.claimCommit = previous
+	r.compareError(op+" establish hook", gotErr, errClaimStoreCommitUnknown)
+	r.logf("%s establish hook error=%s", op, claimStoreModelErrorName(gotErr))
+	if got.created || got.record.claim.Valid() {
+		r.failf("%s: canceled establish hook returned a record", op)
+	}
+	r.stats.recordRefusal(op, "establish hook canceled")
+	r.verifyBothClaim(op+" establish hook", claim)
+}
+
+func (r *claimStoreModelRun) casHook(op string) {
+	r.t.Helper()
+	r.logf("%s cas hook after begin", op)
+	claim, current, ok := r.legacyClaimRecord()
+	if !ok {
+		r.failf("%s: no legacy claim for CAS hook", op)
+	}
+	next := r.f.nextLegacyRecord(r.t, current)
+	store := sqliteStoreOf(r.handle.store)
+	previous := store.casAfterBegin
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	store.casAfterBegin = func(context.Context, *sql.Conn) error {
+		operationCancel()
+		return nil
+	}
+	result, gotErr := r.handle.store.compareAndSwapClaim(operationCtx, compareAndSwapClaimCommand{
+		claim: claim, expectedRevision: current.revision, next: next,
+	})
+	store.casAfterBegin = previous
+	r.verifyCanceledWriteError(op+" cas hook", gotErr)
+	if result.applied || result.found || result.record.claim.Valid() {
+		r.failf("%s: CAS hook returned result %+v", op, result)
+	}
+	r.stats.recordRefusal(op, "cas hook canceled")
+	r.verifyBothClaim(op+" cas hook", claim)
+}
+
+func (r *claimStoreModelRun) transitionBeginHook(op string, keys PrivateReplayKeys) {
+	r.t.Helper()
+	r.logf("%s transition hook after begin", op)
+	store := sqliteStoreOf(r.handle.store)
+	previous := store.beginImmediateAttempt
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	store.beginImmediateAttempt = func(callCtx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(callCtx, "BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		operationCancel()
+		return nil
+	}
+	gotErr := r.handle.store.transitionReplayKeyState(operationCtx, keys.bindingID, replayKeyStateRetired)
+	store.beginImmediateAttempt = previous
+	r.verifyCanceledWriteError(op+" transition hook", gotErr)
+	r.stats.recordRefusal(op, "transition hook canceled")
+	r.verifyBothKeys(op+" transition hook", keys, true)
+}
+
+func (r *claimStoreModelRun) reserveCommitHook(op string) {
+	r.t.Helper()
+	r.logf("%s reserve hook before commit", op)
+	reserveKeys := r.f.freshKeys(r.t, "reserve-hook")
+	store := sqliteStoreOf(r.handle.store)
+	previous := store.sealGrantCommit
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	store.sealGrantCommit = func(callCtx context.Context, conn *sql.Conn) error {
+		operationCancel()
+		return commit(callCtx, conn)
+	}
+	permit, gotErr := r.handle.store.reserveReplaySealUse(operationCtx, reserveKeys,
+		claimStoreModelDigest(byte(0x41+r.opIndex%0x20)), true)
+	store.sealGrantCommit = previous
+	r.compareError(op+" reserve hook", gotErr, errClaimStoreCommitUnknown)
+	r.logf("%s reserve hook error=%s", op, claimStoreModelErrorName(gotErr))
+	if permit != nil {
+		r.failf("%s: reserve hook returned a permit", op)
+	}
+	r.stats.recordRefusal(op, "reserve hook canceled")
+	r.verifyBothKeys(op+" reserve hook", reserveKeys, true)
+}
+
+func (r *claimStoreModelRun) scopeBeginHook(op string) {
+	r.t.Helper()
+	r.logf("%s scope hook after begin", op)
+	scopeKeys, _ := r.ensureActiveKeys(op + " scope hook")
+	claim, plan, free := r.freeOperationalClaim()
+	if !free {
+		claim, plan = r.existingClaim()
+	}
+	frozen := claimStoreModelFrozenOriginal(r.t, claim, plan, scopeKeys)
+	store := sqliteStoreOf(r.handle.store)
+	previous := store.beginImmediateAttempt
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	store.beginImmediateAttempt = func(callCtx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(callCtx, "BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		operationCancel()
+		return nil
+	}
+	permit, gotErr := r.handle.store.reserveReplaySealUseWithScope(operationCtx, scopeKeys,
+		frozen.digest, false, &frozen)
+	store.beginImmediateAttempt = previous
+	r.verifyCanceledWriteError(op+" scope hook", gotErr)
+	if permit != nil {
+		r.failf("%s: scope hook returned a permit", op)
+	}
+	r.stats.recordRefusal(op, "scope hook canceled")
+	r.verifyBothKeys(op+" scope hook", scopeKeys, true)
+}
+
+func (r *claimStoreModelRun) consumeReadHook(op string) {
+	r.t.Helper()
+	r.logf("%s consume hook after first key read", op)
+	permitID, keys, digest := r.unusedActivePermit(op)
+	permit := r.permits[permitID]
+	store := sqliteStoreOf(r.handle.store)
+	previous := store.a1ReadAfterFirstKey
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	store.a1ReadAfterFirstKey = func(*sql.Conn) error {
+		operationCancel()
+		return nil
+	}
+	wantErr := r.model.consumeReplaySealPermitCanceled(permitID)
+	gotErr := r.handle.store.consumeReplaySealPermit(operationCtx, keys, digest, permit)
+	store.a1ReadAfterFirstKey = previous
+	r.compareError(op+" consume hook", gotErr, wantErr)
+	r.logf("%s consume hook error=%s", op, claimStoreModelErrorName(gotErr))
+	wantAgain := r.model.consumeReplaySealPermit(permitID, keys, digest)
+	gotAgain := r.handle.store.consumeReplaySealPermit(r.ctx, keys, digest, permit)
+	r.compareError(op+" consume hook again", gotAgain, wantAgain)
+	r.logf("%s consume hook again error=%s", op, claimStoreModelErrorName(gotAgain))
+	r.stats.recordRefusal(op, "consume hook canceled")
+	r.verifyBothKeys(op+" consume hook", keys, true)
+}
+
+func (r *claimStoreModelRun) admissionStepHook(op string) {
+	r.t.Helper()
+	r.logf("%s admission hook between read and write", op)
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	var stepErr error
+	if !r.model.admission.present {
+		install, epoch, digest, floor := claimStoreModelAdmissionIdentity()
+		row, gotErr := r.handle.store.writeOperationalAdmission(operationCtx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step: func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+				operationCancel()
+				stepErr = writer.insertOperationalAdmission(operationCtx, install, epoch, digest, floor, now)
+				return operationalAdmissionRow{}, false, stepErr
+			},
+		})
+		if gotErr == nil || stepErr == nil || !claimStoreModelErrMatches(gotErr, stepErr) ||
+			row.present || row.updatedAt != 0 {
+			r.failf("%s: admission step hook row=%+v stepErr=%v err=%v", op, row, stepErr, gotErr)
+		}
+		r.logf("%s admission step hook error=%s", op, claimStoreModelErrorName(gotErr))
+	} else {
+		expectedGen := r.model.admission.token.generation
+		digest := claimStoreModelDigest(byte(0x71 + r.opIndex%0x20))
+		if digest == r.model.admission.token.digest {
+			digest[0] ^= 0x5a
+		}
+		floor := r.model.admission.floor
+		if !floor.Valid() {
+			floor = r.baseFloor
+		}
+		row, gotErr := r.handle.store.writeOperationalAdmission(operationCtx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step: func(writer operationalAdmissionWriter, row operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+				operationCancel()
+				stepErr = writer.advanceOperationalAdmission(operationCtx, expectedGen+1, digest, floor, now, expectedGen)
+				return operationalAdmissionRow{}, false, stepErr
+			},
+		})
+		if gotErr == nil || stepErr == nil || !claimStoreModelErrMatches(gotErr, stepErr) ||
+			row.present || row.updatedAt != 0 {
+			r.failf("%s: admission step hook row=%+v stepErr=%v err=%v", op, row, stepErr, gotErr)
+		}
+		r.logf("%s admission step hook error=%s", op, claimStoreModelErrorName(gotErr))
+	}
+	r.stats.recordRefusal(op, "admission step canceled")
+	r.verifyBothHint(op + " admission step")
+}
+
+func (r *claimStoreModelRun) turnStepHooks(op string, keys PrivateReplayKeys, existing ClaimID) {
+	r.t.Helper()
+	r.logf("%s turn hook applied then canceled", op)
+	operationCtx, operationCancel := context.WithCancel(r.ctx)
+	defer operationCancel()
+	result := r.handle.store.runOperationalTurn(operationCtx, operationalTurnSpec{
+		op:      OperationalAssign,
+		qualify: func() error { return nil },
+		step: func(writer claimWriter) operationalTurnResult {
+			_, _ = writer.readClaim(operationCtx, existing)
+			operationCancel()
+			return operationalTurnResult{kind: OperationalApplied, record: durableClaimRecord{}}
+		},
+	})
+	if result.kind != OperationalDefinitelyNotApplied || result.reason != OperationalReasonNone {
+		r.failf("%s: applied canceled turn kind=%d reason=%d", op, result.kind, result.reason)
+	}
+	r.logf("%s turn applied canceled kind=%d reason=%d", op, result.kind, result.reason)
+	r.stats.recordRefusal(op, "turn applied canceled")
+	r.verifyBothClaim(op+" turn applied canceled", existing)
+
+	r.logf("%s turn hook refused after canceled write", op)
+	r.ensureEnabledAdmission(op + " turn hook")
+	operationCtx2, operationCancel2 := context.WithCancel(r.ctx)
+	defer operationCancel2()
+	claim, plan := r.anyAbsentClaim()
+	candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys, byte(0x75+r.opIndex%0x10))
+	var turnStepErr error
+	result2 := r.handle.store.runOperationalTurn(operationCtx2, operationalTurnSpec{
+		op:      OperationalEstablish,
+		qualify: func() error { return nil },
+		step: func(writer claimWriter) operationalTurnResult {
+			_, _ = writer.readClaim(operationCtx2, existing)
+			operationCancel2()
+			_, turnStepErr = writer.insertOperationalClaim(operationCtx2, candidate)
+			return operationalTurnResult{kind: OperationalRefused}
+		},
+	})
+	r.compareError(op+" turn step canceled insert", turnStepErr, errClaimStoreUnavailable)
+	r.logf("%s turn step canceled insert error=%s", op, claimStoreModelErrorName(turnStepErr))
+	if result2.kind != OperationalRefused || result2.reason != OperationalCanceled {
+		r.failf("%s: refused canceled turn kind=%d reason=%d", op, result2.kind, result2.reason)
+	}
+	r.logf("%s turn refused canceled kind=%d reason=%d", op, result2.kind, result2.reason)
+	r.stats.recordRefusal(op, "turn refused canceled")
+	r.verifyBothClaim(op+" turn refused canceled", claim)
+}
+
 const (
 	modelOpEstablishCreate           = "establish-create"
 	modelOpEstablishLoad             = "establish-load"
@@ -4284,6 +6204,12 @@ const (
 	modelOpCloseReopen               = "close-reopen"
 	modelOpFaultResponseLost         = "fault-response-lost"
 	modelOpFaultBeforeCommit         = "fault-before-commit"
+	modelOpReserveLimit              = "reserve-limit"
+	modelOpConsumeMismatch           = "consume-mismatch"
+	modelOpKeyRegistryMismatch       = "key-registry-mismatch"
+	modelOpReserveWithScope          = "reserve-with-scope"
+	modelOpAdmissionStaleToken       = "admission-stale-token"
+	modelOpContextEndedWrite         = "context-ended-write"
 )
 
 func claimStoreModelMandatoryOps() []string {
@@ -4297,24 +6223,38 @@ func claimStoreModelMandatoryOps() []string {
 		modelOpLoadFresh,
 		modelOpCheckKeys,
 		modelOpTransitionRetire,
+		modelOpTransition,
+		modelOpReserve,
+		modelOpConsume,
+		modelOpConsumeUnused,
 		modelOpConsumeTwice,
 		modelOpAdmissionHint,
 		modelOpAdmissionCommission,
 		modelOpAdmissionCommission,
 		modelOpAdmissionAdvance,
+		modelOpAdmissionWithdraw,
 		modelOpOperationalInsert,
 		modelOpOperationalInsertOccupied,
 		modelOpOperationalUpdate,
 		modelOpOperationalUpdateOld,
 		modelOpOperationalExpire,
 		modelOpOperationalRefuse,
+		modelOpOperationalQualifyFail,
 		modelOpExpiryKeysUsable,
 		modelOpExpiryScanAt,
 		modelOpExpiryScanAfter,
+		modelOpExpiryScanBefore,
+		modelOpExpiryScanRandom,
 		modelOpContextEnded,
 		modelOpCloseReopen,
 		modelOpFaultResponseLost,
 		modelOpFaultBeforeCommit,
+		modelOpReserveLimit,
+		modelOpConsumeMismatch,
+		modelOpKeyRegistryMismatch,
+		modelOpReserveWithScope,
+		modelOpAdmissionStaleToken,
+		modelOpContextEndedWrite,
 	}
 }
 
@@ -4399,10 +6339,12 @@ func runClaimStoreModelOrder(t *testing.T, factory claimStoreConformanceFactory,
 	}
 	r := &claimStoreModelRun{
 		t: t, seed: seed, f: newClaimStoreModelFixture(t), model: newClaimStoreModel(),
-		permits: map[int]*privateSealPermit{},
-		rng:     rand.New(rand.NewSource(int64(seed))),
-		ctx:     context.Background(),
-		stats:   stats,
+		permits:    map[int]*privateSealPermit{},
+		permitKeys: map[int]PrivateReplayKeys{},
+		enhanced:   map[string]bool{},
+		rng:        rand.New(rand.NewSource(int64(seed))),
+		ctx:        context.Background(),
+		stats:      stats,
 	}
 	r.install, r.epoch, r.baseDigest, r.baseFloor = claimStoreModelAdmissionIdentity()
 	defer func() {
@@ -4529,6 +6471,9 @@ func (r *claimStoreModelRun) executeModelOp(kind string) {
 		r.doCheckKeys(kind)
 	case modelOpTransitionRetire:
 		r.doTransitionKeyOfKind(kind, true, replayKeyStateRetired)
+		fresh := r.registeredActiveKeys(kind + " retire setup")
+		r.doTransitionKey(kind, fresh.bindingID, replayKeyStateRetired, -1)
+		r.doTransitionKey(kind, fmt.Sprintf("Missing-Key-%d-Retire", r.opIndex), replayKeyStateRetired, -1)
 	case modelOpTransition:
 		r.doRandomTransitionKey(kind)
 	case modelOpReserve:
@@ -4580,27 +6525,113 @@ func (r *claimStoreModelRun) executeModelOp(kind string) {
 		r.doFaultCommit(kind, PrivateReplayClaimCommitResponseLost, 0x91)
 	case modelOpFaultBeforeCommit:
 		r.doFaultCommit(kind, PrivateReplayClaimConnectionClosedBeforeCommit, 0x92)
+	case modelOpReserveLimit:
+		if r.expandedProbeOrder() {
+			r.doReserveLimit(kind)
+		}
+	case modelOpConsumeMismatch:
+		if r.expandedProbeOrder() {
+			r.doConsumeMismatch(kind)
+		}
+	case modelOpKeyRegistryMismatch:
+		if r.expandedProbeOrder() {
+			r.doKeyRegistryMismatch(kind)
+		}
+	case modelOpReserveWithScope:
+		if r.expandedProbeOrder() {
+			r.doReserveWithScope(kind)
+		}
+	case modelOpAdmissionStaleToken:
+		if r.expandedProbeOrder() {
+			r.doAdmissionStaleToken(kind)
+		}
+	case modelOpContextEndedWrite:
+		if r.expandedProbeOrder() {
+			r.doContextEndedWrite(kind)
+		}
 	default:
 		r.failf("unknown model operation %q", kind)
 	}
 }
 
+func (r *claimStoreModelRun) operationalInsertAttempt(kind string, label string, claim ClaimID,
+	candidate durableClaimRecord, keys PrivateReplayKeys, admission OperationalAdmissionToken) claimStoreModelTurnPrediction {
+	r.t.Helper()
+	r.logf("%s %s claim=%v", kind, label, claimStoreModelKeyOf(claim))
+	pred := r.model.predictOperationalInsertTurn(claim, candidate, keys, admission)
+	result, stepErr := r.runInsertTurn(candidate, keys, admission, OperationalEstablish)
+	r.compareTurnPrediction(kind+" "+label, pred, result, stepErr)
+	if pred.inserted {
+		written := result.record
+		expected := candidate.clone()
+		expected.progressRowID = written.progressRowID
+		if !written.equal(expected) {
+			r.failf("%s %s: inserted record differs from candidate by more than its slot: rowid=%d",
+				kind, label, written.progressRowID)
+		}
+		r.model.claims[claimStoreModelKeyOf(claim)] = written.clone()
+	}
+	r.stats.recordTurn(kind, pred)
+	r.verifyBothClaim(kind+" "+label, claim)
+	return pred
+}
+
 func (r *claimStoreModelRun) doOperationalInsertGeneric(op string) {
 	r.t.Helper()
-	var absent [][2]int
-	for c := 0; c < 3; c++ {
-		for k := 0; k < 4; k++ {
-			if _, ok := r.model.record(r.f.claims[c][k]); !ok {
-				absent = append(absent, [2]int{c, k})
+	if !r.takeEnhanced(op + " insert generic") {
+		caller := 0
+		key := r.rng.Intn(4)
+		r.doOperationalInsert(op, caller, key, byte(0x55+r.opIndex))
+		return
+	}
+	keys, _ := r.ensureActiveKeys(op)
+	freeClaim, freePlan, free := r.freeOperationalClaim()
+	if free {
+		freshKeys := r.f.freshKeys(r.t, "insert-keys")
+		freshCandidate := r.f.operationalRecordWithKeys(r.t, freeClaim, freePlan,
+			freshKeys, byte(0x55+r.opIndex))
+		keysPred := r.operationalInsertAttempt(op, "keys", freeClaim, freshCandidate,
+			freshKeys, r.model.admissionEnabledToken())
+		if keysPred.cause != "keys" {
+			r.failf("%s: insert keys cause = %q", op, keysPred.cause)
+		}
+		admissionCandidate := r.f.operationalRecordWithKeys(r.t, freeClaim, freePlan,
+			keys, byte(0x56+r.opIndex))
+		admissionPred := r.operationalInsertAttempt(op, "admission off", freeClaim,
+			admissionCandidate, keys, OperationalAdmissionToken{})
+		if admissionPred.cause != "admission off" {
+			r.failf("%s: insert admission cause = %q", op, admissionPred.cause)
+		}
+		token := r.ensureEnabledAdmission(op)
+		for index := 0; ; index++ {
+			claim, plan, ok := r.freeOperationalClaim()
+			if !ok {
+				break
+			}
+			candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys,
+				byte(0x57+index+r.opIndex))
+			pred := r.operationalInsertAttempt(op, fmt.Sprintf("success %d", index),
+				claim, candidate, keys, token)
+			if pred.cause != "success" {
+				r.failf("%s: insert success %d cause = %q", op, index, pred.cause)
 			}
 		}
+		claim, plan := r.anyAbsentClaim()
+		candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys, byte(0x5f+r.opIndex))
+		capacityPred := r.operationalInsertAttempt(op, "no capacity", claim, candidate,
+			keys, OperationalAdmissionToken{})
+		if capacityPred.cause != "no capacity" {
+			r.failf("%s: insert capacity cause = %q", op, capacityPred.cause)
+		}
+		return
 	}
-	caller, key := 2, 0
-	if len(absent) != 0 {
-		chosen := absent[r.rng.Intn(len(absent))]
-		caller, key = chosen[0], chosen[1]
+	claim, plan := r.anyAbsentClaim()
+	candidate := r.f.operationalRecordWithKeys(r.t, claim, plan, keys, byte(0x58+r.opIndex))
+	capacityPred := r.operationalInsertAttempt(op, "no capacity", claim, candidate,
+		keys, OperationalAdmissionToken{})
+	if capacityPred.cause != "no capacity" {
+		r.failf("%s: insert capacity cause = %q", op, capacityPred.cause)
 	}
-	r.doOperationalInsert(op, caller, key, byte(0x55+r.opIndex))
 }
 
 func (r *claimStoreModelRun) finalModelVerification() {
@@ -4704,6 +6735,37 @@ func (r *claimStoreModelRun) finalSlotCheck(op string, claim ClaimID, wantErr er
 	}
 	r.compareError(op, gotErr, wantErr)
 	r.verifyObserverClaim(op, claim)
+}
+
+func TestClaimStoreStoredClaimCommitUnknownWithFailedDiscardReportsUnavailable(t *testing.T) {
+	store, _, current, _ := legacyCASFixture(t)
+	if current.codecVersion >= durableClaimCodecVersionSynthetic {
+		t.Fatalf("migrated fixture codec = %d, want a legacy codec", current.codecVersion)
+	}
+	candidate := current.clone()
+	commitErr := errors.New("synthetic failed commit on a stored claim")
+	rolledBack, closed := false, false
+	store.claimCommit = func(ctx context.Context, conn *sql.Conn) error {
+		if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+			t.Errorf("roll back faulted transaction: %v", err)
+		}
+		rolledBack = true
+		if err := conn.Close(); err != nil {
+			t.Errorf("close faulted connection: %v", err)
+		}
+		closed = true
+		return commitErr
+	}
+	got, err := store.establishClaim(context.Background(), establishClaimCommand{record: candidate})
+	store.claimCommit = nil
+	t.Logf("stored claim commit unknown with failed discard: %v", err)
+	if !rolledBack || !closed || !errors.Is(err, errClaimStoreUnavailable) || errors.Is(err, commitErr) ||
+		got.created || got.record.claim.Valid() {
+		t.Fatalf("stored claim fault with failed discard: result=%+v error=%v rolledBack=%t closed=%t",
+			got, err, rolledBack, closed)
+	}
+	assertSQLiteClaimUnchanged(t, store, current)
+	assertSQLiteClaimRowCount(t, store.db, 1)
 }
 
 func TestClaimStoreModelOrders(t *testing.T) {

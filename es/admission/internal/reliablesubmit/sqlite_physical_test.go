@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -144,6 +145,313 @@ func TestSQLiteClaimStoreMalformedAndInvalidCodecFailClosed(t *testing.T) {
 			t.Fatalf("invalid codec load error = %v", err)
 		}
 	})
+}
+
+func TestSQLiteClaimStoreIntegrityCheckRejectsIndexMissingRow(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if got := f.establish(f.base); got != OperationalApplied {
+		t.Fatalf("establish operational claim: %d", got)
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("close custody: %v", err)
+	}
+	damageOperationalActiveIndex(t, f.path)
+	check, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatalf("open damaged database: %v", err)
+	}
+	defer check.Close()
+	var quick, integrity string
+	if err := check.QueryRow("PRAGMA quick_check").Scan(&quick); err != nil {
+		t.Fatalf("quick_check damaged database: %v", err)
+	}
+	if quick != "ok" {
+		t.Fatalf("quick_check = %q, want ok", quick)
+	}
+	if err := check.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+		t.Fatalf("integrity_check damaged database: %v", err)
+	}
+	if integrity == "ok" {
+		t.Fatal("integrity_check accepted an index missing its table row")
+	}
+	t.Logf("damaged index: quick_check = %q, integrity_check = %q", quick, integrity)
+	var rows int
+	if err := check.QueryRow("SELECT count(*) FROM reliable_submit_claims").Scan(&rows); err != nil {
+		t.Fatalf("count claim table rows: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("claim table rows = %d, want 1", rows)
+	}
+	store, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: f.path})
+	t.Logf("openSQLiteClaimStore refused the damaged index: %v", err)
+	if store != nil || !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("openSQLiteClaimStore on missing index row: store=%v err=%v", store, err)
+	}
+	custody, err := OpenProvisionedOperationalCustody(ctx, f.root)
+	t.Logf("OpenProvisionedOperationalCustody refused the damaged index: %v", err)
+	if custody != nil || !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("OpenProvisionedOperationalCustody on missing index row: custody=%v err=%v", custody, err)
+	}
+}
+
+func damageOperationalActiveIndex(t *testing.T, path string) {
+	t.Helper()
+	damageSQLiteIndexLeaf(t, path, "reliable_submit_operational_active_age")
+}
+
+func damageSQLiteIndexLeaf(t *testing.T, path, indexName string) {
+	t.Helper()
+	reader, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open database reader: %v", err)
+	}
+	var pageSize, rootPage int64
+	if err := reader.QueryRow("PRAGMA page_size").Scan(&pageSize); err != nil {
+		_ = reader.Close()
+		t.Fatalf("read page size: %v", err)
+	}
+	if err := reader.QueryRow(`SELECT rootpage FROM sqlite_schema
+		WHERE type='index' AND name=?`, indexName).Scan(&rootPage); err != nil {
+		_ = reader.Close()
+		t.Fatalf("read index %s root page: %v", indexName, err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close database reader: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read database file: %v", err)
+	}
+	offset := int(rootPage-1) * int(pageSize)
+	if offset < 0 || offset+8 > len(raw) {
+		t.Fatalf("index %s root page %d at %d is outside a %d-byte database", indexName, rootPage, offset, len(raw))
+	}
+	cells := binary.BigEndian.Uint16(raw[offset+3 : offset+5])
+	if raw[offset] != 0x0a || cells == 0 {
+		t.Fatalf("index %s root page = %#x with %d cells, want a leaf with at least 1 cell",
+			indexName, raw[offset], cells)
+	}
+	// Empty the index leaf while leaving the table pages alone.
+	raw[offset+3], raw[offset+4] = 0, 0
+	raw[offset+5], raw[offset+6] = byte(pageSize>>8), byte(pageSize)
+	raw[offset+7] = 0
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatalf("write database with missing index row: %v", err)
+	}
+}
+
+func assertSQLiteIndexMissesRows(t *testing.T, path, tableName, indexName string) {
+	t.Helper()
+	check, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open damaged database: %v", err)
+	}
+	var tableRows int
+	tableErr := check.QueryRow(`SELECT count(*) FROM ` + tableName + ` NOT INDEXED`).Scan(&tableRows)
+	var integrity string
+	integrityErr := check.QueryRow("PRAGMA integrity_check").Scan(&integrity)
+	closeErr := check.Close()
+	if tableErr != nil {
+		t.Fatalf("count table rows: %v", tableErr)
+	}
+	if integrityErr != nil {
+		t.Fatalf("integrity_check damaged database: %v", integrityErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close damaged database: %v", closeErr)
+	}
+	if tableRows == 0 {
+		t.Fatalf("table %s has no rows for index %s to miss", tableName, indexName)
+	}
+	if integrity == "ok" || !strings.Contains(integrity, indexName) {
+		t.Fatalf("integrity_check = %q, want a missing-row report for index %s", integrity, indexName)
+	}
+}
+
+func TestOperationalSQLiteOpenReportsDamagedIndex(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if got := f.establish(f.base); got != OperationalApplied {
+		t.Fatalf("establish operational claim: %d", got)
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("close custody: %v", err)
+	}
+	accepted, err := openProvisionedOperationalSQLite(ctx, f.path)
+	if err != nil || accepted == nil {
+		t.Fatalf("openProvisionedOperationalSQLite before damage: store=%v err=%v", accepted != nil, err)
+	}
+	if err := accepted.close(); err != nil {
+		t.Fatalf("close accepted operational store: %v", err)
+	}
+	damageOperationalActiveIndex(t, f.path)
+	store, err := openProvisionedOperationalSQLite(ctx, f.path)
+	t.Logf("openProvisionedOperationalSQLite refused the damaged index: %v", err)
+	if store != nil || !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("openProvisionedOperationalSQLite on missing index row: store=%v err=%v", store != nil, err)
+	}
+}
+
+func TestOperationalSQLiteOpenIntegrityCheckCannotRun(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("close custody: %v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		checkErr error
+	}{
+		{"context ended", mapSQLiteError(context.Canceled)},
+		{"io error", mapSQLiteError(errors.New("disk I/O error"))},
+		{"malformed query", mapSQLiteError(errors.New("database disk image is malformed"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(context.Context, *sql.Conn) error { return tc.checkErr }
+			store, err := openProvisionedOperationalSQLiteWithIntegrityCheck(ctx, f.path, check, nil)
+			t.Logf("openProvisionedOperationalSQLite with %s check: store=%v err=%v", tc.name, store != nil, err)
+			if store != nil || !errors.Is(err, errClaimStoreUnavailable) || errors.Is(err, errClaimStoreCorrupt) {
+				t.Fatalf("openProvisionedOperationalSQLite with %s check: store=%v err=%v", tc.name, store != nil, err)
+			}
+		})
+	}
+	store, err := openProvisionedOperationalSQLite(ctx, f.path)
+	if err != nil || store == nil {
+		t.Fatalf("openProvisionedOperationalSQLite for live connection: store=%v err=%v", store != nil, err)
+	}
+	defer store.close()
+	conn, err := store.checkedConn(ctx)
+	if err != nil {
+		t.Fatalf("checkedConn: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	checkErr := sqliteIntegrityCheck(canceled, conn)
+	_ = conn.Close()
+	t.Logf("sqliteIntegrityCheck with ended context returned %v", checkErr)
+	var refusal sqliteIntegrityRefusal
+	if checkErr == nil || errors.As(checkErr, &refusal) || errors.Is(checkErr, errClaimStoreCorrupt) {
+		t.Fatalf("sqliteIntegrityCheck with ended context = %v, want a non-refusal error", checkErr)
+	}
+}
+
+func TestOperationalSQLiteOpenRefusalRequiresSuccessfulClose(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("close custody: %v", err)
+	}
+	check := func(context.Context, *sql.Conn) error { return sqliteIntegrityRefusal{} }
+	closeConn := func(conn *sql.Conn) error {
+		if err := conn.Close(); err != nil {
+			return err
+		}
+		return errors.New("close failed")
+	}
+	store, err := openProvisionedOperationalSQLiteWithIntegrityCheck(ctx, f.path, check, closeConn)
+	t.Logf("openProvisionedOperationalSQLite with failed close: store=%v err=%v", store != nil, err)
+	if store != nil || !errors.Is(err, errClaimStoreUnavailable) || errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("openProvisionedOperationalSQLite with failed close: store=%v err=%v", store != nil, err)
+	}
+}
+
+func TestSQLiteMigrationRecoveryRefusesDamagedIndex(t *testing.T) {
+	ctx := context.Background()
+	f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+	if got := f.establish(f.base); got != OperationalApplied {
+		t.Fatalf("establish operational claim: %d", got)
+	}
+	if err := f.c.Close(); err != nil {
+		t.Fatalf("close custody: %v", err)
+	}
+	damageOperationalActiveIndex(t, f.path)
+	store := openNonmigratingSQLiteFixture(t, f.path)
+	store.migrationOpeningVersion = sqliteClaimStoreSchemaVersion
+	err := store.verifyMigrationRecovery(ctx)
+	closeErr := store.close()
+	t.Logf("verifyMigrationRecovery refused the damaged index: %v", err)
+	if err == nil || !errors.Is(err, errClaimStoreUnavailable) || errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("verifyMigrationRecovery on missing index row: err=%v", err)
+	}
+	if closeErr != nil {
+		t.Fatalf("close recovery store: %v", closeErr)
+	}
+}
+
+func TestSQLiteMigrationRecoveryOlderSchemaRefusesDamagedIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		damage bool
+		want   error
+	}{
+		{"DamagedIndex", true, errClaimStoreUnavailable},
+		{"IntactControl", false, errClaimStoreMigrationRecoveredOld},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := fixtureMigrationPath(t, "recovery-older")
+			seedProgressMigrationV3(t, path)
+			if tc.damage {
+				damageSQLiteIndexLeaf(t, path, "reliable_submit_claims_envelope_ref_unique")
+				assertSQLiteIndexMissesRows(t, path, "reliable_submit_claims",
+					"reliable_submit_claims_envelope_ref_unique")
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := openNonmigratingSQLiteFixture(t, path)
+			store.migrationOpeningVersion = 3
+			got := store.verifyMigrationRecovery(ctx)
+			closeErr := store.close()
+			t.Logf("verifyMigrationRecovery on schema 3 damage=%t returned %v", tc.damage, got)
+			if closeErr != nil {
+				t.Fatalf("close recovery store: %v", closeErr)
+			}
+			if !errors.Is(got, tc.want) {
+				t.Fatalf("verifyMigrationRecovery = %v, want %v", got, tc.want)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("verifyMigrationRecovery changed the database file")
+			}
+		})
+	}
+}
+
+func TestSQLiteOpeningOlderSchemaRefusesDamagedIndex(t *testing.T) {
+	ctx := context.Background()
+	path := fixtureMigrationPath(t, "opening-older")
+	seedProgressMigrationV3(t, path)
+	damageSQLiteIndexLeaf(t, path, "sqlite_autoindex_reliable_submit_claims_1")
+	assertSQLiteIndexMissesRows(t, path, "reliable_submit_claims",
+		"sqlite_autoindex_reliable_submit_claims_1")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: path})
+	t.Logf("openSQLiteClaimStore on schema 3 damaged index: store=%v err=%v", store != nil, err)
+	if store != nil {
+		if closeErr := store.close(); closeErr != nil {
+			t.Fatalf("close opened store: %v", closeErr)
+		}
+		t.Fatal("openSQLiteClaimStore accepted an older schema with a damaged index")
+	}
+	if !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("openSQLiteClaimStore on damaged older index = %v, want %v", err, errClaimStoreCorrupt)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("openSQLiteClaimStore changed the damaged older database file")
+	}
 }
 
 func TestSQLiteClaimStoreTwoHandlesBusyTimeoutAndHelperProcessContention(t *testing.T) {

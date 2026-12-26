@@ -23,8 +23,6 @@ import (
 const (
 	// maxWorkloadGrantRules is the most grant rules a configuration may hold.
 	maxWorkloadGrantRules = 32
-	// maxWorkloadGrantRuleIDBytes is the longest rule ID.
-	maxWorkloadGrantRuleIDBytes = 64
 	// maxWorkloadGrantMatchValueBytes is the longest artifact type a rule
 	// may match.
 	maxWorkloadGrantMatchValueBytes = 256

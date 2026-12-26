@@ -12,6 +12,12 @@ import (
 )
 
 func openProvisionedOperationalSQLite(ctx context.Context, path string) (*sqliteClaimStore, error) {
+	return openProvisionedOperationalSQLiteWithIntegrityCheck(ctx, path, sqliteIntegrityCheck, nil)
+}
+
+func openProvisionedOperationalSQLiteWithIntegrityCheck(ctx context.Context, path string,
+	integrityCheck func(context.Context, *sql.Conn) error,
+	closeConn func(*sql.Conn) error) (*sqliteClaimStore, error) {
 	u, err := url.Parse(sqliteClaimStoreDSN(path, sqliteDefaultBusyTimeoutMS))
 	if err != nil {
 		return nil, errClaimStoreUnavailable
@@ -34,18 +40,29 @@ func openProvisionedOperationalSQLite(ctx context.Context, path string) (*sqlite
 		_ = db.Close()
 		return nil, err
 	}
-	err = qualifyOperationalOpening(ctx, conn)
-	if releaseErr := conn.Close(); releaseErr != nil || err != nil {
+	err = qualifyOperationalOpening(ctx, conn, integrityCheck)
+	closeAttempt := conn.Close
+	if closeConn != nil {
+		closeAttempt = func() error { return closeConn(conn) }
+	}
+	if releaseErr := closeAttempt(); releaseErr != nil || err != nil {
 		_ = db.Close()
-		if errors.Is(err, errOperationalCapacity) && releaseErr == nil {
-			return nil, err
+		if releaseErr == nil {
+			if errors.Is(err, errOperationalCapacity) {
+				return nil, err
+			}
+			var refusal sqliteIntegrityRefusal
+			if errors.As(err, &refusal) {
+				return nil, errClaimStoreCorrupt
+			}
 		}
 		return nil, errClaimStoreUnavailable
 	}
 	return s, nil
 }
 
-func qualifyOperationalOpening(ctx context.Context, conn *sql.Conn) (out error) {
+func qualifyOperationalOpening(ctx context.Context, conn *sql.Conn,
+	integrityChecks ...func(context.Context, *sql.Conn) error) (out error) {
 	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 		return errClaimStoreUnavailable
 	}
@@ -57,7 +74,11 @@ func qualifyOperationalOpening(ctx context.Context, conn *sql.Conn) (out error) 
 			out = errClaimStoreUnavailable
 		}
 	}()
-	if err := verifySQLiteStoreCurrent(ctx, conn); err != nil {
+	integrityCheck := sqliteIntegrityCheck
+	if len(integrityChecks) == 1 && integrityChecks[0] != nil {
+		integrityCheck = integrityChecks[0]
+	}
+	if err := verifySQLiteStoreCurrentWithIntegrityCheck(ctx, conn, integrityCheck); err != nil {
 		return err
 	}
 	count, err := operationalClaimCount(ctx, conn)
