@@ -2222,6 +2222,7 @@ func TestAdmissionTestOnlyStagingCustodyClaimInventoryIsExact(t *testing.T) {
 		"es/admission/lifecycle_test.go:TestDescriptorCloseRetainsSuccessfulRunRoot":                                   1,
 		"es/admission/resolved_execution_plan_test.go:TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization": 1,
 		"es/admission/resolved_execution_plan_test.go:TestRuntimeSupportMaterialIdentityMatchesCapturedBytes":          1,
+		"es/admission/staging_custody_rules_test.go:TestStagingCustodyRulesTreeAndClaimRefuseEscapingRunID":            1,
 		"es/admission/staging_custody_test.go:TestPhysicalTestTempDirPreservesIntentionalSymlinkRefusal":               1,
 		"es/admission/staging_custody_test.go:TestStagingCustodyRefusesEveryPreExistingObjectWithoutChangingIt":        1,
 		"es/admission/staging_custody_test.go:claimTestStagingCustody":                                                 1,
