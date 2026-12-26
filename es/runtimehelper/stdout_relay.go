@@ -26,6 +26,8 @@ const (
 	// missing part is then lost.
 	logCopyStallTimeout = 5 * time.Second
 	logCopyPollInterval = 50 * time.Millisecond
+	// logErrorReportTimeout is for the one line that says what went wrong.
+	logErrorReportTimeout = time.Second
 
 	nomadAllocationIDEnvKey        = "NOMAD_ALLOC_ID"
 	nomadAllocationDirectoryEnvKey = "NOMAD_ALLOC_DIR"
@@ -196,6 +198,21 @@ func finishRunLog(relay *stdoutRelay, platformDir string, stopped bool, signalCh
 	return waitForLogCopy(beforeTheEnd, nomadLog, deadline, signalCh)
 }
 
+// reportLogError says why the run's log will be incomplete, but does not wait
+// long for a Docker that does not read: the run's end is on record by now, and
+// what the workload left behind runs until the container ends.
+func reportLogError(err error) {
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		fmt.Fprintln(os.Stderr, err)
+	}()
+	select {
+	case <-reported:
+	case <-time.After(logErrorReportTimeout):
+	}
+}
+
 func maximumLogCopyWait(stopped bool) time.Duration {
 	if stopped {
 		return logCopyTimeoutWhenStopped
@@ -323,7 +340,7 @@ func (log *nomadLog) close() {
 }
 
 // writeStdoutRecord writes the record beside its final name and renames it, so
-// that ES sees either no record of this start or the whole one.
+// that ES sees either no record or the whole one.
 func writeStdoutRecord(platformDir string, record runlog.Record) error {
 	targetUID, targetGID, err := runtimePlatformStateOwner()
 	if err != nil {
@@ -338,33 +355,8 @@ func writeStdoutRecord(platformDir string, record runlog.Record) error {
 	}
 	path := filepath.Join(platformDir, runlog.RecordFileName)
 	temporaryPath := path + ".tmp"
-	// A supervisor that was killed can have left this.
-	if err := os.Remove(temporaryPath); err != nil && !isNotExist(err) {
-		return err
-	}
 	if err := writeNewFile(temporaryPath, append(content, '\n'), markerFileMode, targetUID, targetGID); err != nil {
 		return err
 	}
 	return os.Rename(temporaryPath, path)
-}
-
-// writeNewFile creates a file with this content, mode and owner, and returns
-// once it is on disk. It fails when anything has the file's name already.
-func writeNewFile(path string, content []byte, mode os.FileMode, uid int, gid int) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(content)
-	if err == nil {
-		err = file.Chown(uid, gid)
-	}
-	if err == nil {
-		// The umask can have taken something from the mode.
-		err = file.Chmod(mode)
-	}
-	if err == nil {
-		err = syncFile(file)
-	}
-	return errors.Join(err, file.Close())
 }

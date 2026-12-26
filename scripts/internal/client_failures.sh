@@ -178,11 +178,13 @@ client_troubleshooting_reference() {
 client_next_step_for_category() {
   local category=$1
   local phase=${2:-}
-  # An optional cause narrows a category whose advice depends on its code:
-  # the HTTP service codes logs_unavailable, logs_incomplete, logs_too_large,
-  # result_unavailable, result_incomplete, result_lost and result_too_large, or
-  # the curl certificate-verify causes curl_certificate_verify and
-  # curl_certificate_verify_60.
+  # An optional cause narrows a category whose advice depends on its code: the
+  # HTTP service codes logs_unavailable, logs_incomplete, logs_too_large,
+  # result_unavailable, result_incomplete, result_lost, result_too_large and
+  # execution_not_found, the curl certificate-verify causes
+  # curl_certificate_verify and curl_certificate_verify_60, exit_code_<code> of a
+  # run that has ended, or execution_timeout when the helper stopped waiting for
+  # a run's end.
   local cause=${3:-}
   local certificate_verify_note=""
   local reference
@@ -214,17 +216,32 @@ client_next_step_for_category() {
       printf '%s\n' "Re-run scripts/01_bringup.sh check, then verify Docker, required runtime-profile images, Nomad leader/client readiness, and ES submit config before retrying ${phase}. ${diagnostics} ${reference}"
       ;;
     "$(client_category_execution)")
-      if [[ "${cause}" == "logs_too_large" || "${cause}" == "result_too_large" ]]; then
-        printf '%s\n' "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
-      elif [[ "${cause}" == "logs_incomplete" ]]; then
-        printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
-      elif [[ "${cause}" == "result_incomplete" ]]; then
-        printf '%s\n' "The run's result may be incomplete, because the run was stopped or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ${diagnostics} ${reference}"
-      elif [[ "${cause}" == "result_lost" ]]; then
-        printf '%s\n' "The run is over and never handed its files back, so asking again gives the same answer: run it again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
-      else
-        printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
-      fi
+      case "${cause}" in
+        exit_code_123)
+          printf '%s\n' "Unless the workload itself exits with 123, it never ran: a run may start only within an hour of its admission, and this one could start only later. Submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        exit_code_125)
+          printf '%s\n' "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        logs_too_large|result_too_large)
+          printf '%s\n' "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
+          ;;
+        logs_incomplete)
+          printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
+          ;;
+        result_incomplete)
+          printf '%s\n' "The run's result may be incomplete, because the run was stopped or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ${diagnostics} ${reference}"
+          ;;
+        result_lost)
+          printf '%s\n' "The run is over and never handed its files back, so asking again gives the same answer: if you still need the result, submit the run again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
+          ;;
+        execution_timeout)
+          printf '%s\n' "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. ${diagnostics} ${reference}"
+          ;;
+        *)
+          printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"
+          ;;
+      esac
       ;;
     "$(client_category_input)")
       if [[ "${cause}" == "curl_certificate_verify" || "${cause}" == "curl_certificate_verify_60" ]]; then
@@ -232,6 +249,8 @@ client_next_step_for_category() {
           certificate_verify_note=" If curl names no reason, also check that your own CALLER_CERT has not expired."
         fi
         printf '%s\n' "Check that CA_CERT is the CA that signed the service's certificate and that the URL's host name is one the certificate names; if both are right, the service's certificate is wrong, so tell the operator.${certificate_verify_note} Retry ${phase} once the certificate verifies. ${diagnostics} ${reference}"
+      elif [[ "${cause}" == "execution_not_found" ]]; then
+        printf '%s\n' "Check the run_id, and ask with the caller identity that submitted the run: ES gives every other caller this answer. If both are right, Nomad no longer shows the run, and its workload may still be running: ask the operator to check that before you submit it as a new run. ${diagnostics} ${reference}"
       else
         printf '%s\n' "Check request JSON, env vars, readable file paths, and run_id values before retrying ${phase}. For artifact_fact_conflict, retrying unchanged is refused again: the artifact registry keeps the first registration of an artifact digest, and the digest comes from the payload, the artifact type, the intent digest and the publisher, so only your own earlier publication of the same artifact holds it. Publish under a new intent digest, or change the payload or the artifact type. Use the artifact already registered only if its signed claims are the ones you need; if ES refused it, publish under a new intent digest. ${diagnostics} ${reference}"
       fi

@@ -60,11 +60,9 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-run-0123456789abcdef":
-				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"dead","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-old","ModifyIndex":1},{"ID":"alloc-new","ModifyIndex":20}]`))
-			case "/v1/allocation/alloc-new":
-				_, _ = w.Write([]byte(`{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-old","ClientStatus":"complete","ModifyIndex":1},{"ID":"alloc-new","ClientStatus":"complete","ModifyIndex":25,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}}]`))
 			default:
 				t.Fatalf("unexpected path %q", r.URL.Path)
 			}
@@ -95,37 +93,36 @@ func TestStatusReturnsTerminalWithExitCodeFromProjectedAllocation(t *testing.T) 
 
 // Status projects every current Nomad lifecycle shape to the documented public
 // status values and outcome observation, trims status fields, and leaves
-// exit_code unset unless the task recorded a terminated event.
+// exit_code unset unless the task recorded an end. The run's folder shows
+// neither a start nor an end, so status goes by Nomad alone.
 func TestStatusProjectsNomadLifecycleState(t *testing.T) {
-	allocations := `[{"ID":"alloc-1","ModifyIndex":1}]`
 	exit7, exit9 := 7, 9
 	for _, test := range []struct {
-		name, jobStatus, allocations, allocation, wantStatus, wantObservation string
-		wantTerminal                                                          bool
-		wantExit                                                              *int
+		name, jobStatus, allocations, wantStatus, wantObservation string
+		wantTerminal                                              bool
+		wantExit                                                  *int
 	}{
-		{"dead job without allocation", " dead ", `[]`, "", "terminal", outcomeObservationNomadJobProjection, true, nil},
-		{"running allocation and task", "running", allocations, `{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}`, "running", outcomeObservationNomadTaskStateProjection, false, nil},
-		{"terminal allocation without task state", "running", allocations, `{"ID":"alloc-1","ClientStatus":" complete ","ModifyIndex":2,"TaskStates":{}}`, "terminal", outcomeObservationNomadProjectedAllocation, true, nil},
-		{"dead task in non-terminal allocation", "running", allocations, `{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":" dead ","Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"}]}}}`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit7},
-		{"last terminated event wins", "running", allocations, `{"ID":"alloc-1","ClientStatus":"failed","ModifyIndex":2,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":3},{"Type":"Terminated","ExitCode":9}]}}}`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit9},
+		{"dead job without allocation", " dead ", `[]`, "terminal", outcomeObservationNomadJobProjection, true, nil},
+		{"running allocation and task", "running", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}]`, "running", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"terminal allocation without task state", " dead ", `[{"ID":"alloc-1","ClientStatus":" complete ","ModifyIndex":2,"TaskStates":{}}]`, "terminal", outcomeObservationNomadProjectedAllocation, true, nil},
+		{"terminal allocation of a job that is not dead", "running", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{}}]`, "running", outcomeObservationNomadProjectedAllocation, false, nil},
+		{"dead task in non-terminal allocation", "dead", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":" dead ","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7},{"Type":"Not Restarting"}]}}}]`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit7},
+		{"last terminated event wins", "dead", `[{"ID":"alloc-1","ClientStatus":"failed","ModifyIndex":2,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":3},{"Type":"Terminated","ExitCode":9}]}}}]`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit9},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			service := Service{
-				cfg: minimalLifecycleConfig(t),
-				nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					switch r.URL.Path {
-					case "/v1/job/exec-run-0123456789abcdef":
-						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"` + test.jobStatus + `","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
-					case "/v1/job/exec-run-0123456789abcdef/allocations":
-						_, _ = w.Write([]byte(test.allocations))
-					case "/v1/allocation/alloc-1":
-						_, _ = w.Write([]byte(test.allocation))
-					default:
-						t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
-					}
-				})),
-			}
+			service, locator, _ := newResultTestService(t)
+			custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+			stageSupervisor(t, custody)
+			service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/job/exec-run-0123456789abcdef":
+					_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"` + test.jobStatus + `","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+				case "/v1/job/exec-run-0123456789abcdef/allocations":
+					_, _ = w.Write([]byte(test.allocations))
+				default:
+					t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+				}
+			}))
 			result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
 			if err != nil {
 				t.Fatalf("status: %+v", err)
@@ -175,9 +172,7 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 			case "/v1/job/exec-run-0123456789abcdef":
 				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":4}]`))
-			case "/v1/allocation/alloc-1":
-				_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
+				_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":4,"TaskStates":{"task":{"State":"running"}}}]`))
 			case "/v1/client/fs/logs/alloc-1":
 				query := r.URL.Query()
 				for key, want := range map[string]string{
@@ -211,17 +206,16 @@ func TestLogsReturnsTaskStdoutFromNomad(t *testing.T) {
 }
 
 func TestLogsReadinessAndFailureMappings(t *testing.T) {
-	allocations := `[{"ID":"alloc-1","ModifyIndex":1}]`
-	runningTask := `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`
+	runningTask := `[{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}]`
 	for _, test := range []struct {
-		name, allocations, allocation, wantCode, wantMessage string
-		logsStatus, wantStatus                               int
+		name, allocations, wantCode, wantMessage string
+		logsStatus, wantStatus                   int
 	}{
-		{"no allocation", `[]`, "", codeLogsUnavailable, "execution allocation is not ready", 0, http.StatusConflict},
-		{"allocation without task state", allocations, `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{}}`, codeLogsUnavailable, "execution allocation is not ready", 0, http.StatusConflict},
-		{"task pending", allocations, `{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"pending"}}}`, codeLogsUnavailable, "execution logs are not available yet", 0, http.StatusConflict},
-		{"logs not found", allocations, runningTask, codeLogsUnavailable, "execution logs are not available", http.StatusNotFound, http.StatusConflict},
-		{"logs provider failure", allocations, runningTask, codeExecutionRuntimeUnavailable, "execution logs returned status 502", http.StatusBadGateway, http.StatusServiceUnavailable},
+		{"no allocation", `[]`, codeLogsUnavailable, "execution allocation is not ready", 0, http.StatusConflict},
+		{"allocation without task state", `[{"ID":"alloc-1","ClientStatus":"running","TaskStates":{}}]`, codeLogsUnavailable, "execution allocation is not ready", 0, http.StatusConflict},
+		{"task pending", `[{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"pending"}}}]`, codeLogsUnavailable, "execution logs are not available yet", 0, http.StatusConflict},
+		{"logs not found", runningTask, codeLogsUnavailable, "execution logs are not available", http.StatusNotFound, http.StatusConflict},
+		{"logs provider failure", runningTask, codeExecutionRuntimeUnavailable, "execution logs returned status 502", http.StatusBadGateway, http.StatusServiceUnavailable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service := Service{
@@ -232,8 +226,6 @@ func TestLogsReadinessAndFailureMappings(t *testing.T) {
 						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
 					case "/v1/job/exec-run-0123456789abcdef/allocations":
 						_, _ = w.Write([]byte(test.allocations))
-					case "/v1/allocation/alloc-1":
-						_, _ = w.Write([]byte(test.allocation))
 					case "/v1/client/fs/logs/alloc-1":
 						if test.logsStatus == 0 {
 							t.Fatal("logs requested before the task was ready")
@@ -270,8 +262,6 @@ func TestNomadLifecycleReadersReportTransportErrors(t *testing.T) {
 	check("fetchJob", publicErr)
 	_, publicErr = client.fetchProjectedAllocation(context.Background(), "exec-run")
 	check("fetchProjectedAllocation", publicErr)
-	_, publicErr = client.fetchAllocation(context.Background(), "alloc-1")
-	check("fetchAllocation", publicErr)
 	_, publicErr = client.fetchTaskLogs(context.Background(), "alloc-1", nomadTaskName)
 	check("fetchTaskLogs", publicErr)
 	check("stopJob", client.stopJob(context.Background(), "exec-run"))
@@ -289,24 +279,25 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 		cutOff             bool
 		closeWithoutAnswer bool
 	}
-	newService := func(t *testing.T, allocation string, logs logsAnswer) (*Service, executionLocator) {
+	newService := func(t *testing.T, jobStatus string, allocation string, logs logsAnswer) (*Service, executionLocator) {
 		t.Helper()
 		service, locator, _ := newResultTestService(t)
-		custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+		custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 		if err := custody.writeFile("run/result/summary.txt", []byte(resultContent), stableStageFileMode); err != nil {
 			t.Fatalf("write staged result: %v", err)
 		}
 		if err := custody.close(); err != nil {
 			t.Fatalf("close staged result: %v", err)
 		}
+		if jobStatus == "dead" {
+			writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
+		}
 		service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/job/exec-" + locator.RunID:
-				_, _ = w.Write([]byte(`{"ID":"exec-` + locator.RunID + `","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+				_, _ = w.Write([]byte(nomadJobForTest(locator, jobStatus)))
 			case "/v1/job/exec-" + locator.RunID + "/allocations":
-				_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":20}]`))
-			case "/v1/allocation/alloc-1":
-				_, _ = w.Write([]byte(allocation))
+				_, _ = w.Write([]byte("[" + allocation + "]"))
 			case "/v1/client/fs/logs/alloc-1":
 				switch {
 				case logs.closeWithoutAnswer:
@@ -336,7 +327,7 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 		return &Error{Status: http.StatusServiceUnavailable, Code: codeExecutionRuntimeUnavailable, Message: message}
 	}
 
-	statusService, statusLocator := newService(t, terminalAllocation, logsAnswer{})
+	statusService, statusLocator := newService(t, "dead", terminalAllocation, logsAnswer{})
 	if status, err := statusService.Status(testCallerContext(), statusLocator.RunID); err != nil || !status.Terminal {
 		t.Fatalf("terminal status: status=%+v err=%+v", status, err)
 	}
@@ -358,7 +349,7 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 		}
 	}
 
-	terminalService, terminalLocator := newService(t, terminalAllocation, logsAnswer{status: http.StatusNotFound})
+	terminalService, terminalLocator := newService(t, "dead", terminalAllocation, logsAnswer{status: http.StatusNotFound})
 	_, err := terminalService.Logs(testCallerContext(), terminalLocator.RunID)
 	if err == nil || *err != *wantErr {
 		t.Fatalf("terminal logs failure = %+v, want %+v", err, wantErr)
@@ -377,7 +368,7 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 		{"dead_task_of_running_allocation", deadTaskRunningAllocation, logsAnswer{status: http.StatusNotFound}, wantErr},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			service, locator := newService(t, c.allocation, c.logs)
+			service, locator := newService(t, "dead", c.allocation, c.logs)
 			_, err := service.Logs(testCallerContext(), locator.RunID)
 			if err == nil || *err != *c.wantErr {
 				t.Fatalf("%s logs failure = %+v, want %+v", c.name, err, c.wantErr)
@@ -386,7 +377,7 @@ func TestLogsFailureRetainsResultOnlyForTerminalRun(t *testing.T) {
 		})
 	}
 
-	runningService, runningLocator := newService(t, runningAllocation, logsAnswer{status: http.StatusNotFound})
+	runningService, runningLocator := newService(t, "running", runningAllocation, logsAnswer{status: http.StatusNotFound})
 	_, err = runningService.Logs(testCallerContext(), runningLocator.RunID)
 	if err == nil || *err != *wantErr {
 		t.Fatalf("running logs failure = %+v, want %+v", err, wantErr)
@@ -616,17 +607,6 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 			wantCode:    codeExecutionRuntimeUnavailable,
 			wantMessage: "execution runtime returned status 404",
 		},
-		{
-			name:   "allocation detail provider failure",
-			status: http.StatusBadGateway,
-			invoke: func(client *nomadClient) *Error {
-				_, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
-				return publicErr
-			},
-			wantStatus:  http.StatusServiceUnavailable,
-			wantCode:    codeExecutionRuntimeUnavailable,
-			wantMessage: "execution runtime returned status 502",
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := fakeNomadResponse(test.status, []byte(marker), int64(len(marker)))
@@ -646,50 +626,27 @@ func TestNomadNonSuccessBodiesAreNotReadAndAreClosed(t *testing.T) {
 	}
 }
 
-// Nomad answers 404 for an allocation it has already cleaned up. The client
-// reports that as no allocation and no error, and still leaves the body unread.
-func TestNomadGoneAllocationIsNoErrorAndItsBodyIsNotRead(t *testing.T) {
-	const marker = "private-gone-allocation-body"
-	response := fakeNomadResponse(http.StatusNotFound, []byte(marker), int64(len(marker)))
-	probe := response.Body.(*readCloseProbe)
-	client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response { return response })
-	allocation, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
-	if allocation != nil || publicErr != nil {
-		t.Fatalf("gone allocation = %+v err = %+v, want neither", allocation, publicErr)
-	}
-	if probe.reads != 0 || !probe.closed {
-		t.Fatalf("gone allocation body reads=%d closed=%v, want 0/true", probe.reads, probe.closed)
-	}
-}
-
 func TestLifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *testing.T) {
 	t.Run("projected allocation list", func(t *testing.T) {
 		exact := paddedJSON(
-			`[{"ID":"alloc-1","ModifyIndex":7,"CompatibleUnknown":"`,
+			`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":7,"TaskStates":{},"CompatibleUnknown":"`,
 			`"}]`,
 			int(maxDependencyJSONResponseBytes),
 		)
 		listResponse := fakeNomadResponse(http.StatusOK, exact, -1)
 		listProbe := listResponse.Body.(*readCloseProbe)
-		detailResponse := fakeNomadResponse(http.StatusOK, []byte(`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":8,"TaskStates":{},"CompatibleUnknown":true}`), -1)
-		detailProbe := detailResponse.Body.(*readCloseProbe)
 		client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
-			switch request.URL.Path {
-			case "/v1/job/exec-run/allocations":
-				return listResponse
-			case "/v1/allocation/alloc-1":
-				return detailResponse
-			default:
+			if request.URL.Path != "/v1/job/exec-run/allocations" {
 				t.Fatalf("unexpected path %q", request.URL.Path)
-				return nil
 			}
+			return listResponse
 		})
 		allocation, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run")
-		if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 8 {
+		if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 7 {
 			t.Fatalf("exact-limit compatible list failed: allocation=%+v err=%+v", allocation, publicErr)
 		}
-		if !listProbe.closed || !detailProbe.closed {
-			t.Fatalf("successful allocation response bodies were not closed: list=%v detail=%v", listProbe.closed, detailProbe.closed)
+		if !listProbe.closed {
+			t.Fatal("successful allocation-list response body was not closed")
 		}
 
 		tooLarge := append(append([]byte(nil), exact...), ' ')
@@ -722,43 +679,6 @@ func TestLifecycleStructuredNomadReadersEnforceBoundedOneDocument(t *testing.T) 
 			})
 		}
 	})
-
-	t.Run("allocation detail", func(t *testing.T) {
-		exact := paddedJSON(
-			`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":9,"TaskStates":{},"CompatibleUnknown":"`,
-			`"}`,
-			int(maxDependencyJSONResponseBytes),
-		)
-		exactResponse := fakeNomadResponse(http.StatusOK, exact, -1)
-		exactProbe := exactResponse.Body.(*readCloseProbe)
-		client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
-			return exactResponse
-		})
-		allocation, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
-		if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != 9 {
-			t.Fatalf("exact-limit compatible allocation detail failed: allocation=%+v err=%+v", allocation, publicErr)
-		}
-		if !exactProbe.closed {
-			t.Fatal("successful allocation-detail response body was not closed")
-		}
-
-		for name, body := range map[string][]byte{
-			"limit plus one":  append(append([]byte(nil), exact...), ' '),
-			"malformed":       []byte(`{"ID":`),
-			"wrong type":      []byte(`{"ID":7}`),
-			"trailing":        []byte(`{"ID":"alloc-1"} trailing`),
-			"second document": []byte(`{"ID":"alloc-1"} {}`),
-		} {
-			t.Run(name, func(t *testing.T) {
-				client := fakeNomadClientWithResponse(t, func(*http.Request) *http.Response {
-					return fakeNomadResponse(http.StatusOK, body, -1)
-				})
-				if _, publicErr := client.fetchAllocation(context.Background(), "alloc-1"); publicErr == nil {
-					t.Fatalf("%s allocation detail succeeded", name)
-				}
-			})
-		}
-	})
 }
 
 func TestStructuredNomadTransportLengthAndNonSuccessBodies(t *testing.T) {
@@ -773,14 +693,6 @@ func TestStructuredNomadTransportLengthAndNonSuccessBodies(t *testing.T) {
 			valid: []byte(`[]`),
 			invoke: func(client *nomadClient) *Error {
 				_, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run")
-				return publicErr
-			},
-		},
-		{
-			name:  "allocation detail",
-			valid: []byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{}}`),
-			invoke: func(client *nomadClient) *Error {
-				_, publicErr := client.fetchAllocation(context.Background(), "alloc-1")
 				return publicErr
 			},
 		},
@@ -851,49 +763,18 @@ func TestFetchJobRemainsUnboundedCompatibleAndOneDocument(t *testing.T) {
 	}
 }
 
-func TestFetchProjectedAllocationKeepsHigherModifyIndexAndTrimsID(t *testing.T) {
-	for _, test := range []struct {
-		name, listID                      string
-		listIndex, detailIndex, wantIndex uint64
-	}{
-		{"list index newer", " alloc-1 ", 12, 8, 12},
-		{"detail index newer", "alloc-1", 7, 12, 12},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			client := fakeNomadClientWithResponse(t, func(request *http.Request) *http.Response {
-				switch request.URL.Path {
-				case "/v1/job/exec-run/allocations":
-					return fakeNomadResponse(http.StatusOK, []byte(fmt.Sprintf(`[{"ID":%q,"ModifyIndex":%d}]`, test.listID, test.listIndex)), -1)
-				case "/v1/allocation/alloc-1":
-					return fakeNomadResponse(http.StatusOK, []byte(fmt.Sprintf(`{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":%d,"TaskStates":{}}`, test.detailIndex)), -1)
-				default:
-					t.Fatalf("unexpected Nomad path %q", request.URL.Path)
-					return nil
-				}
-			})
-			allocation, publicErr := client.fetchProjectedAllocation(context.Background(), "exec-run")
-			if publicErr != nil || allocation == nil || allocation.ID != "alloc-1" || allocation.ModifyIndex != test.wantIndex {
-				t.Fatalf("projected allocation = %+v, err=%+v; want ModifyIndex %d", allocation, publicErr, test.wantIndex)
-			}
-		})
-	}
-}
-
 func TestNomadTruncatedBodiesAreRefusedByCallers(t *testing.T) {
 	const jobPath = "/v1/job/exec-run-0123456789abcdef"
 	const allocationsPath = jobPath + "/allocations"
-	const allocationPath = "/v1/allocation/alloc-1"
 	const logsPath = "/v1/client/fs/logs/alloc-1"
 	jobBody := `{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`
-	allocationsBody := `[{"ID":"alloc-1","ModifyIndex":1}]`
-	allocationBody := `{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}`
+	allocationsBody := `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}]`
 	for _, test := range []struct {
 		name, brokenPath, wantMessage string
 		logs                          bool
 	}{
 		{"job", jobPath, "execution runtime returned an invalid job response", false},
 		{"allocation list", allocationsPath, "execution runtime returned an invalid allocation response", false},
-		{"allocation detail", allocationPath, "execution runtime returned an invalid allocation response", false},
 		{"logs", logsPath, "execution logs read failed", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -906,8 +787,6 @@ func TestNomadTruncatedBodiesAreRefusedByCallers(t *testing.T) {
 					return fakeNomadResponse(http.StatusOK, []byte(jobBody), int64(len(jobBody)))
 				case allocationsPath:
 					return fakeNomadResponse(http.StatusOK, []byte(allocationsBody), int64(len(allocationsBody)))
-				case allocationPath:
-					return fakeNomadResponse(http.StatusOK, []byte(allocationBody), int64(len(allocationBody)))
 				case logsPath:
 					return fakeNomadResponse(http.StatusOK, []byte("logs"), 4)
 				default:
@@ -965,9 +844,7 @@ func TestSuccessfulPublicTaskLogsAreOpaqueAndMayExceedTheControlLimit(t *testing
 			case "/v1/job/exec-run-0123456789abcdef":
 				_, _ = response.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running",` + testSubmitterJobMeta + `}`))
 			case "/v1/job/exec-run-0123456789abcdef/allocations":
-				_, _ = response.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-			case "/v1/allocation/alloc-1":
-				_, _ = response.Write([]byte(`{"ID":"alloc-1","ClientStatus":"running","TaskStates":{"task":{"State":"running"}}}`))
+				_, _ = response.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":1,"TaskStates":{"task":{"State":"running"}}}]`))
 			case "/v1/client/fs/logs/alloc-1":
 				_, _ = response.Write(want)
 			default:

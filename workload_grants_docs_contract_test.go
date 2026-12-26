@@ -347,7 +347,7 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/system_overview/configuration.md", "- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
 		[]string{"identity grants (WI-3)"}},
-	{"PLANS.md", "Until WI-3, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault.",
+	{"PLANS.md", "Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		[]string{"identity grants (WI-3)"}},

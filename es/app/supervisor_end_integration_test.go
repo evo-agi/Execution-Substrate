@@ -3,7 +3,9 @@ package app_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"execution-substrate/es/internal/runend"
 )
 
 // supervisorEndScript is the workload of TestSupervisorHandsTheFilesBackHoweverTheRunEnds.
@@ -174,8 +178,9 @@ func buildRunEndProgram(t *testing.T, folder string) []byte {
 // TestSupervisorHandsTheFilesBackHoweverTheRunEnds runs ES's supervisor in a
 // container like that of an agent run and ends the run in every way. Each time
 // the files come back with a marker that says how the workload ended, or there
-// is no marker. A run with an identity has its real helper, which gets its
-// token from a stand-in for SPIRE.
+// is no marker. The supervisor also records the end, and a second start of the
+// same container changes nothing. A run with an identity has its real helper,
+// which gets its token from a stand-in for SPIRE.
 func TestSupervisorHandsTheFilesBackHoweverTheRunEnds(t *testing.T) {
 	requireHealthyDockerDaemon(t)
 	rootDir := newExecutionWorkspaceTempDir(t, "es-run-end-")
@@ -364,14 +369,15 @@ kill -TERM "$supervisor"`)
 				}
 			}
 			markerPath := filepath.Join(platformDir, "ownership-normalization.json")
+			endPath := filepath.Join(platformDir, "run-ended.json")
 			for path, file := range map[string]struct {
 				data []byte
 				mode os.FileMode
 			}{
 				filepath.Join(platformDir, "es-runtime-support"): {supervisor, 0o755},
 				filepath.Join(platformDir, "run-end-program"):    {runEndProgram, 0o755},
-				// A marker from an earlier start of the run says nothing about
-				// this one, and half of one does not stop this one's.
+				// A marker that is already there says nothing about this run, and
+				// half of one does not stop this run's.
 				markerPath:          {[]byte(`{"workload_end":"earlier"}`), 0o640},
 				markerPath + ".tmp": {[]byte(`{"workload_end":`), 0o640},
 			} {
@@ -397,6 +403,7 @@ kill -TERM "$supervisor"`)
 				"--volume", filepath.Join(folder, "staged") + ":/execution/staged:ro",
 				"--env", "MODE=" + test.mode,
 				"--env", "EXEC_RUN_ID=run-0123456789abcdef",
+				"--env", "NOMAD_ALLOC_ID=allocation-1",
 				"--env", "EXEC_PLATFORM_STATE_OWNER_SCHEMA=v1",
 				"--env", "EXEC_PLATFORM_STATE_OWNER_UID=" + strconv.Itoa(os.Geteuid()),
 				"--env", "EXEC_PLATFORM_STATE_OWNER_GID=" + strconv.Itoa(os.Getegid()),
@@ -413,7 +420,7 @@ kill -TERM "$supervisor"`)
 					t.Fatal(err)
 				}
 				arguments = append(arguments, "--volume", allocation+":/alloc:ro",
-					"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_ALLOC_ID=allocation-1", "--env", "NOMAD_TASK_NAME=task")
+					"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_TASK_NAME=task")
 			}
 			options := test.options
 			if test.identity != nil {
@@ -468,7 +475,24 @@ kill -TERM "$supervisor"`)
 				t.Errorf("the run took %s to end, want from %s to %s\n%s", took, test.atLeast, test.atMost, logs)
 			}
 
+			record, err := os.ReadFile(endPath)
+			if err != nil {
+				t.Fatalf("no record of the end: %v\n%s", err, logs)
+			}
+			if end, err := runend.Parse(record, "run-0123456789abcdef"); err != nil || end != (runend.End{AllocationID: "allocation-1", ExitCode: test.exitCode}) {
+				t.Fatalf("the record of the end says %+v, %v, want exit code %d\n%s", end, err, test.exitCode, logs)
+			}
 			data, err := os.ReadFile(markerPath)
+			startAgain := func() {
+				before := filesWithTimes(t, runDir)
+				docker(t, "start", container)
+				if exitCode := docker(t, "wait", container); exitCode != strconv.Itoa(startedAgainExitCode) {
+					t.Errorf("a second start ended with exit code %s, want %d\n%s", exitCode, startedAgainExitCode, docker(t, "logs", container))
+				}
+				if after := filesWithTimes(t, runDir); !maps.Equal(after, before) {
+					t.Errorf("a second start changed the run's files:\n%v\nwant\n%v", after, before)
+				}
+			}
 			if test.end == "" {
 				if !os.IsNotExist(err) {
 					t.Fatalf("there is a marker, %s (%v), although the files are not back\n%s", data, err, logs)
@@ -476,6 +500,7 @@ kill -TERM "$supervisor"`)
 				if _, err := os.Stat(filepath.Join(runDir, "result", "so-far")); (err == nil) == test.neverStarts {
 					t.Errorf("the workload started: %v, want %v\n%s", err == nil, !test.neverStarts, logs)
 				}
+				startAgain()
 				return
 			}
 			var marker struct {
@@ -507,7 +532,7 @@ kill -TERM "$supervisor"`)
 				t.Fatal(err)
 			}
 			// The marker is the last thing that happens to the files. Only the
-			// record of what the run printed comes later.
+			// records of the end and of what the run printed come later.
 			if err := filepath.WalkDir(runDir, func(path string, entry fs.DirEntry, err error) error {
 				if err != nil {
 					return err
@@ -519,13 +544,36 @@ kill -TERM "$supervisor"`)
 				if owner := info.Sys().(*syscall.Stat_t); int(owner.Uid) != os.Geteuid() || int(owner.Gid) != os.Getegid() {
 					t.Errorf("%s belongs to %d:%d after the run", path, owner.Uid, owner.Gid)
 				}
-				if path != platformDir && entry.Name() != "stdout-record.json" && info.ModTime().After(markerInfo.ModTime()) {
+				if path != platformDir && path != endPath && entry.Name() != "stdout-record.json" && info.ModTime().After(markerInfo.ModTime()) {
 					t.Errorf("%s changed after the marker was written", path)
 				}
 				return nil
 			}); err != nil {
 				t.Error(err)
 			}
+			startAgain()
 		})
 	}
+}
+
+// filesWithTimes returns every path under root with its size, mode, owner and
+// the time of its last change.
+func filesWithTimes(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	if err := filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		owner := info.Sys().(*syscall.Stat_t)
+		files[path] = fmt.Sprintln(info.Size(), info.Mode(), owner.Uid, owner.Gid, info.ModTime())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return files
 }

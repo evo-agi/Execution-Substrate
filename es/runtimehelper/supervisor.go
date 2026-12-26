@@ -30,6 +30,7 @@ const (
 	helperReadinessTimeout         = 10 * time.Second
 	processKillTimeout             = 5 * time.Second
 	workloadTimeoutExit            = 124
+	runStartedLateExit             = 123
 	markerFileMode                 = 0o640
 	activeRunTraversalDirMode      = 0o711
 	activePlatformTraversalDirMode = 0o711
@@ -68,7 +69,6 @@ const (
 
 var (
 	writeMarkerFile = writeNewFile
-	syncFile        = (*os.File).Sync
 
 	// stopSignals are the signals that tell the supervisor to stop the run.
 	// Docker sends the stop signal that the image names, SIGTERM if it names
@@ -108,31 +108,47 @@ func runSupervisor(args []string) error {
 			return err
 		}
 	}
-	if err := unlessToldToStop(signalCh, func() error { return prepareRuntimeFilesystem(cfg, paths) }); err != nil {
+	executablePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve runtime support path: %w", err)
+	}
+	platformDir := platformDirectory(cfg)
+	if err := claimOnlyStart(platformDir, executablePath); err != nil {
 		return err
+	}
+	stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
+	// The end goes on record before the log. Something can kill the supervisor
+	// while it waits for the log, and that must not change how the run ended.
+	ended := recordEnd(platformDir, outcome)
+	if stdout != nil {
+		if err := finishRunLog(stdout, platformDir, stopped, signalCh); err != nil {
+			reportLogError(err)
+		}
+	}
+	return ended
+}
+
+// superviseRun prepares the run's folders, starts the workload and returns once
+// it has ended and the supervisor has done everything for it but the records of
+// its end and of its log. stdout is nil when the workload cannot have printed
+// anything. stopped says that Nomad told the supervisor to stop, and kills the
+// container soon.
+func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh <-chan os.Signal) (stdout *stdoutRelay, stopped bool, outcome error) {
+	if err := unlessToldToStop(signalCh, func() error { return prepareRuntimeFilesystem(cfg, paths) }); err != nil {
+		return nil, errors.Is(err, errToldToStop), err
 	}
 	reserveThreads()
 	stdout, err := startStdoutRelay(os.Stdout)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
-
-	stopped, outcome := superviseRun(cfg, paths, stdout.writer, signalCh)
-	if err := finishRunLog(stdout, platformDirectory(cfg), stopped, signalCh); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-	}
-	return outcome
+	stopped, outcome = superviseWorkload(cfg, paths, executablePath, stdout.writer, signalCh)
+	return stdout, stopped, outcome
 }
 
-// superviseRun starts the workload and returns once it has ended and the
-// supervisor has done everything for it but its log. stopped says that Nomad
-// told the supervisor to stop, and kills the container soon.
-func superviseRun(cfg supervisorConfig, paths runtimePaths, stdout *os.File, signalCh <-chan os.Signal) (stopped bool, outcome error) {
-	executablePath, err := os.Executable()
-	if err != nil {
-		return false, fmt.Errorf("resolve runtime support path: %w", err)
-	}
-
+// superviseWorkload starts the workload and returns once it has ended and its
+// files are handed back.
+func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath string, stdout *os.File, signalCh <-chan os.Signal) (stopped bool, outcome error) {
 	// Without an identity there is no helper: its channel stays nil, which no
 	// receive below ever gets a value from, stopHelper has nothing to do, and
 	// no token can be missing.
@@ -741,9 +757,6 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig, end ownershipnorm.Work
 	if err := normalizePostWorkloadTree(cfg.resultDir, targetUID, targetGID, refuseSpecialFiles); err != nil {
 		return fmt.Errorf("normalize workload result dir: %w", err)
 	}
-	if err := syncTree(cfg.resultDir); err != nil {
-		return fmt.Errorf("write workload result dir to disk: %w", err)
-	}
 	for _, dir := range cfg.privateDirs {
 		if err := takeBackPrivateDir(dir, targetUID, targetGID); err != nil {
 			return fmt.Errorf("take back private workload dir: %w", err)
@@ -751,6 +764,12 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig, end ownershipnorm.Work
 	}
 	if err := restoreStableRunRoot(filepath.Dir(cfg.workDir), targetUID, targetGID); err != nil {
 		return fmt.Errorf("normalize runtime run dir: %w", err)
+	}
+	if err := syncTree(cfg.resultDir); err != nil {
+		return fmt.Errorf("write workload result dir to disk: %w", err)
+	}
+	if err := syncPath(filepath.Dir(cfg.workDir)); err != nil {
+		return fmt.Errorf("write runtime run dir to disk: %w", err)
 	}
 	if err := writeOwnershipNormalizationMarker(platformDir, strings.TrimSpace(runID), targetUID, targetGID, end); err != nil {
 		return fmt.Errorf("write ownership-normalization marker: %w", err)
@@ -876,32 +895,14 @@ func normalizePostWorkloadTree(root string, targetUID int, targetGID int, specia
 	})
 }
 
-// syncTree writes the files and folders under root to disk. Without it, a
-// power loss could leave the marker and only a part of the result it vouches
-// for.
-func syncTree(root string) error {
-	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if !entry.IsDir() && !entry.Type().IsRegular() {
-			return nil
-		}
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		return errors.Join(syncFile(file), file.Close())
-	})
-}
-
 // temporaryMarkerPath is the marker's name while it is being written.
 func temporaryMarkerPath(platformDir string) string {
 	return ownershipnorm.MarkerPath(platformDir) + ".tmp"
 }
 
-// removeEarlierMarker removes what an earlier start of the run left under the
-// marker's two names: it says nothing about this start.
+// removeEarlierMarker removes what has one of the marker's two names before this
+// start touches the result: it says nothing about the result of this start. The
+// run starts only once, so there should be nothing.
 func removeEarlierMarker(platformDir string) error {
 	for _, path := range []string{ownershipnorm.MarkerPath(platformDir), temporaryMarkerPath(platformDir)} {
 		if err := os.Remove(path); err != nil && !isNotExist(err) {

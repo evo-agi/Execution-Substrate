@@ -131,6 +131,9 @@ type stagingCustody struct {
 	rootIdentity    custodyIdentity
 	owner           executionPlatformStateOwner
 	expectedRoot    *custodyExpectedNode
+	// syncDirectory writes a directory through to the disk: unix.Fsync, except
+	// in a test that watches or refuses it.
+	syncDirectory func(directoryFD int) error
 	// takenOver: the run root was made by an attempt that stopped, so entries
 	// this claim stages may exist already (claimRunRoot).
 	takenOver bool
@@ -551,6 +554,7 @@ func claimRunRoot(parent *qualifiedDirectory, runID string, owner executionPlatf
 		rootFD:          -1,
 		parentIdentity:  parent.identity,
 		owner:           owner,
+		syncDirectory:   unix.Fsync,
 		takenOver:       claim == stoppedKeyedRunRoot,
 	}
 	failAfterCreation := func(cause error) (*stagingCustody, error) {
@@ -1018,13 +1022,17 @@ type custodyHeldDirectory struct {
 }
 
 // revalidateBeforeHandoff compares the whole staged tree with what this claim
-// registered. It walks down from the claimed run root and opens every
-// directory once, by its name in the parent it holds open, so its work grows
-// with the number of staged files and folders and not with their depth. It
-// holds one descriptor for each directory on the path it is on. It checks a
-// directory when it enters it, and again when it has checked everything below
-// it, so a change made in between is refused too. It stops at the next
-// directory once ctx has ended.
+// registered, and syncs every directory of it. The files were synced as they
+// were written. The runtime can start the run after its host lost power, and
+// must then find everything, not empty or missing inputs.
+//
+// It walks down from the claimed run root and opens every directory once, by
+// its name in the parent it holds open, so its work grows with the number of
+// staged files and folders and not with their depth. It holds one descriptor
+// for each directory on the path it is on. It checks a directory when it enters
+// it, and again when it has checked everything below it and synced it, so a
+// change made in between is refused too. It stops at the next directory once
+// ctx has ended.
 func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) error {
 	if beforeStagingHandoffValidationForTest != nil {
 		beforeStagingHandoffValidationForTest(custody)
@@ -1062,6 +1070,9 @@ func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) erro
 			}
 			continue
 		}
+		if err := custody.syncDirectory(current.fd); err != nil {
+			return err
+		}
 		parentFD := custody.parentFD
 		if last > 0 {
 			parentFD = path[last-1].fd
@@ -1073,6 +1084,9 @@ func (custody *stagingCustody) revalidateBeforeHandoff(ctx context.Context) erro
 		if err := unix.Close(current.fd); err != nil {
 			return err
 		}
+	}
+	if err := custody.syncDirectory(custody.parentFD); err != nil {
+		return err
 	}
 	return custody.verifyVisibleRootIdentity()
 }

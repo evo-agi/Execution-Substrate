@@ -109,31 +109,21 @@ func TestIncompleteResultIsReturnedOnlyWhenAskedFor(t *testing.T) {
 }
 
 // runNomad is a Nomad that holds the test run's job in status jobStatus, with
-// one allocation in allocationStatus, or none when that is empty.
+// one allocation in allocationStatus.
 func runNomad(t *testing.T, jobStatus string, allocationStatus string) *nomadClient {
 	t.Helper()
+	const job = "/v1/job/exec-run-0123456789abcdef"
 	task := `{"State":"running"}`
 	if allocationStatus == "complete" || allocationStatus == "failed" {
-		task = `{"State":"dead","Events":[{"Type":"Terminated","ExitCode":1}]}`
+		task = `{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":1}]}`
 	}
-	return runNomadWithTask(t, jobStatus, allocationStatus, task)
-}
-
-// runNomadWithTask is runNomad with task as Nomad's state of the run's task.
-func runNomadWithTask(t *testing.T, jobStatus string, allocationStatus string, task string) *nomadClient {
-	t.Helper()
-	const job = "/v1/job/exec-run-0123456789abcdef"
 	return newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == job:
+		switch r.URL.Path {
+		case job:
 			_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"` + jobStatus + `",` + testSubmitterJobMeta + `}`))
-		case r.URL.Path == job+"/allocations" && allocationStatus == "":
-			_, _ = w.Write([]byte(`[]`))
-		case r.URL.Path == job+"/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case r.URL.Path == "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + allocationStatus + `","TaskStates":{"task":` + task + `}}`))
-		case r.URL.Path == "/v1/client/fs/logs/alloc-1":
+		case job + "/allocations":
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1,"ClientStatus":"` + allocationStatus + `","TaskStates":{"task":` + task + `}}]`))
+		case "/v1/client/fs/logs/alloc-1":
 			_, _ = w.Write([]byte("logs\n"))
 		default:
 			t.Errorf("unexpected Nomad path %q", r.URL.Path)
@@ -142,107 +132,39 @@ func runNomadWithTask(t *testing.T, jobStatus string, allocationStatus string, t
 }
 
 // Without a marker nothing says that the run's files are handed back, however
-// finished the run looks. The answer is final only when no supervisor can
-// write one any more.
+// finished the run looks. TestARunIsOverOnlyWhenEveryAllocationHasEnded has the
+// cases; this is what the caller reads, and that a "not yet" is not kept.
 func TestResultWithoutAMarkerIsLostOnlyOnceTheRunIsOver(t *testing.T) {
-	for _, test := range []struct {
-		job, allocation string
-		want            string
-	}{
-		{"pending", "", "result_unavailable"},
-		{"pending", "pending", "result_unavailable"},
-		{"running", "", "result_unavailable"},
-		{"running", "running", "result_unavailable"},
-		{"running", "complete", "result_unavailable"},
-		{"running", "failed", "result_unavailable"},
-		// Nomad calls a cancelled job dead while its container still runs.
-		{"dead", "running", "result_unavailable"},
-		{"dead", "pending", "result_unavailable"},
-		// The host of a lost allocation can come back with the run on it.
-		{"dead", "lost", "result_unavailable"},
-		{"dead", "unknown", "result_unavailable"},
-		// Nomad removes a lost allocation before its job.
-		{"dead", "", "result_unavailable"},
-		{"dead", "complete", "result_lost"},
-		{"dead", "failed", "result_lost"},
-	} {
-		t.Run(test.job+" "+test.allocation, func(t *testing.T) {
-			service, locator, layout := newResultTestService(t)
-			writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("half wri"), 0o600)
-			service.nomadClient = runNomad(t, test.job, test.allocation)
-			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
-				bundle, err := read(testCallerContext(), locator.RunID)
-				if err == nil || err.Status != http.StatusConflict || err.Code != test.want || bundle.Payload != nil {
-					t.Fatalf("%d bytes, %+v, want 409 %s", len(bundle.Payload), err, test.want)
-				}
-				if test.want == "result_lost" && err.Message != "the run ended without handing its files back, so its result can never come: run it again" {
-					t.Fatalf("message = %q", err.Message)
-				}
+	service, locator, layout := newResultTestService(t)
+	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("half wri"), 0o600)
+	writeFileWithMode(t, filepath.Join(layout.platformStageDir, "run-started"), nil, 0o600)
+	requireNoResult := func(want Error) {
+		t.Helper()
+		for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
+			bundle, err := read(testCallerContext(), locator.RunID)
+			if err == nil || *err != want || bundle.Payload != nil {
+				t.Fatalf("%d bytes, %+v, want %+v", len(bundle.Payload), err, want)
 			}
-			assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
+		}
+		assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
+	}
 
-			// None of these answers is kept: once the marker is there, the
-			// result is too, if Nomad has seen the run end.
-			writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
-			service.nomadClient = runNomad(t, "dead", "complete")
-			if bundle, err := service.Result(testCallerContext(), locator.RunID); err != nil || bundle.WorkloadEnd != "exited" {
-				t.Fatalf("with the marker: end %q, %+v", bundle.WorkloadEnd, err)
-			}
-		})
+	// Nomad calls a cancelled job dead while its container still runs.
+	service.nomadClient = runNomad(t, "dead", "running")
+	requireNoResult(Error{Status: http.StatusConflict, Code: "result_unavailable", Message: "execution is not terminal"})
+	service.nomadClient = runNomad(t, "dead", "complete")
+	requireNoResult(Error{Status: http.StatusConflict, Code: "result_lost", Message: "the run ended without handing its files back, so its result can never come: if you still need the result, submit the run again"})
+
+	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
+	if bundle, err := service.Result(testCallerContext(), locator.RunID); err != nil || bundle.WorkloadEnd != "exited" {
+		t.Fatalf("with the marker: end %q, %+v", bundle.WorkloadEnd, err)
 	}
 }
 
-// When Nomad has not seen the container of a finished task end, the run can
-// still work and hand its files back, so its result is not lost.
-func TestResultIsNotLostWhenNomadDidNotSeeTheRunEnd(t *testing.T) {
-	const started = `"State":"dead","StartedAt":"2026-12-23T20:00:00Z","FinishedAt":"2026-12-23T20:01:00Z"`
-	for name, test := range map[string]struct {
-		allocation, task string
-		want             string
-	}{
-		// The first four are Nomad's own answers: its Docker daemon was
-		// killed, the same right after a cancel, a process of a run that
-		// then ended with 0 was killed for memory, and a cancel. The run's own
-		// exit code 0 always comes with a marker, and this run has none.
-		"Docker is gone":                {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_unavailable"},
-		"Docker is gone after a cancel": {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false","signal":"0"}},{"Type":"Killed","Details":{}}]}`, "result_unavailable"},
-		"memory ran out, exit code 0":   {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"OOM Killed","oom_killed":"true","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_unavailable"},
-		"cancelled":                     {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":143,"Details":{"exit_code":"143","exit_message":"Docker container exited with non-zero exit code: 143","oom_killed":"false","signal":"0"}},{"Type":"Killed","Details":{}}]}`, "result_lost"},
-
-		"memory ran out, exit code 137": {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137,"Details":{"exit_code":"137","exit_message":"OOM Killed","oom_killed":"true","signal":"0"}},{"Type":"Not Restarting","Details":{"fails_task":"true"}}]}`, "result_lost"},
-		"ended with 0":                  {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","oom_killed":"false","signal":"0"}}]}`, "result_unavailable"},
-		"failed with 0, no message":     {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0}]}`, "result_unavailable"},
-		"started, no end reported":      {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
-		"no start, no end reported":     {"complete", `{` + started + `,"Failed":false,"Events":[{"Type":"Killing"}]}`, "result_unavailable"},
-		// An end that Nomad saw is not enough while the allocation is not over.
-		"a lost allocation":    {"lost", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}`, "result_unavailable"},
-		"an unknown one":       {"unknown", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}`, "result_unavailable"},
-		"one that still works": {"running", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137}]}`, "result_unavailable"},
-		// Docker can have started the container before Nomad reports this.
-		"could not be started":       {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Received"},{"Type":"Task Setup"},{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}`, "result_unavailable"},
-		"could not be started again": {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Driver Failure"}]}`, "result_unavailable"},
-		"never reached Docker":       {"failed", `{"State":"dead","Failed":true,"StartedAt":null,"Events":[{"Type":"Received"},{"Type":"Setup Failure"}]}`, "result_unavailable"},
-		"started again, no end":      {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Started"},{"Type":"Killing"}]}`, "result_unavailable"},
-		"the last end counts":        {"failed", `{` + started + `,"Failed":true,"Events":[{"Type":"Terminated","ExitCode":7},{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_message":"unexpected EOF"}}]}`, "result_unavailable"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			service, locator, layout := newResultTestService(t)
-			writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("half wri"), 0o600)
-			service.nomadClient = runNomadWithTask(t, "dead", test.allocation, test.task)
-			for _, read := range []resultRead{service.Result, service.ResultAllowingIncomplete} {
-				if bundle, err := read(testCallerContext(), locator.RunID); err == nil || err.Status != http.StatusConflict || err.Code != test.want || bundle.Payload != nil {
-					t.Fatalf("%d bytes, %+v, want 409 %s", len(bundle.Payload), err, test.want)
-				}
-			}
-			assertDirectoryEmpty(t, service.cfg.Execution.ResultsRootDir)
-		})
-	}
-}
-
-// A run that starts again takes its marker away and then empties its result
+// The supervisor removes a marker that it finds before it empties the result
 // folder. What ES read of the result meanwhile says nothing, neither a result
 // nor that there is none, nor that it is over a limit.
-func TestAResultThatWasReadWhileTheRunStartedAgainDoesNotCount(t *testing.T) {
+func TestAResultWhoseMarkerIsRemovedWhileItIsReadDoesNotCount(t *testing.T) {
 	remove := func(path string) error { return os.Remove(path) }
 	replace := func(path string) error {
 		data, err := os.ReadFile(path)
@@ -262,9 +184,9 @@ func TestAResultThatWasReadWhileTheRunStartedAgainDoesNotCount(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		prepare func(t *testing.T, resultDir string)
-		// reads is how often ES reads the result before the run starts again.
-		reads int
-		start func(markerPath string) error
+		// reads is how often ES reads the result before the marker is removed.
+		reads  int
+		change func(markerPath string) error
 	}{
 		{"while it is measured", nil, 1, remove},
 		{"while it is copied", nil, 2, remove},
@@ -291,7 +213,7 @@ func TestAResultThatWasReadWhileTheRunStartedAgainDoesNotCount(t *testing.T) {
 			reads := 0
 			retained, err := service.retainTerminalResultWithHooks(locator, testRunSubmitter, retainedResultInstallHooks{afterResultRead: func() {
 				if reads++; reads == test.reads {
-					if err := test.start(ownershipnorm.MarkerPath(layout.platformStageDir)); err != nil {
+					if err := test.change(ownershipnorm.MarkerPath(layout.platformStageDir)); err != nil {
 						t.Error(err)
 					}
 				}
@@ -314,6 +236,7 @@ func TestAResultThatWasReadWhileTheRunStartedAgainDoesNotCount(t *testing.T) {
 func TestResultIsNotReadBeforeTheMarkerIsThere(t *testing.T) {
 	service, locator, layout := newResultTestService(t)
 	mkdirWithMode(t, layout.resultStageDir, 0o700)
+	writeFileWithMode(t, filepath.Join(layout.platformStageDir, "run-started"), nil, 0o600)
 	if err := unix.Mkfifo(filepath.Join(layout.resultStageDir, "pipe"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -388,6 +311,7 @@ func TestAPipeInPlaceOfTheMarkerDoesNotStopES(t *testing.T) {
 func TestAMarkerThatIsNotInPlaceDoesNotCount(t *testing.T) {
 	service, locator, layout := newResultTestService(t)
 	writeFileWithMode(t, filepath.Join(layout.resultStageDir, "summary.txt"), []byte("so far\n"), 0o600)
+	writeFileWithMode(t, filepath.Join(layout.platformStageDir, "run-started"), nil, 0o600)
 	writeOwnershipNormalizationMarker(t, layout.platformStageDir, validOwnershipNormalizationMarker(locator.RunID), 0o600)
 	markerPath := ownershipnorm.MarkerPath(layout.platformStageDir)
 	if err := os.Rename(markerPath, markerPath+".tmp"); err != nil {

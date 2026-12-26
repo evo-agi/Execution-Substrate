@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"execution-substrate/es/internal/ownershipnorm"
+	"execution-substrate/es/internal/runend"
+	"execution-substrate/es/internal/runstart"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -35,10 +38,9 @@ const (
 
 var (
 	errResultTooLarge = errors.New("execution result is over a result limit")
-	// errResultNotHandedBack says that the run's supervisor has not written
-	// the hand-back marker: the workload may still be running, or the run
-	// ended without handing its files back.
-	errResultNotHandedBack = errors.New("the run's files are not handed back")
+	// errResultNotHandedBack says that a run that is over has started and left
+	// no hand-back marker, so none can come any more.
+	errResultNotHandedBack = errors.New("the run ended without handing its files back")
 )
 
 // Result returns the result of a run whose workload ended by itself. Any other
@@ -92,16 +94,11 @@ func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool
 		return ExecutionResultBundle{}, retainedErr
 	}
 
-	allocation, err := s.nomadClient.fetchProjectedAllocation(ctx, locator.JobID())
+	run, err := s.observeRun(ctx, locator, job)
 	if err != nil {
 		return ExecutionResultBundle{}, err
 	}
-
-	terminal := strings.TrimSpace(job.Status) == "dead"
-	if allocation != nil {
-		terminal = terminal || allocationTerminal(allocation)
-	}
-	if !terminal {
+	if !run.over {
 		return ExecutionResultBundle{}, resultUnavailableError("execution is not terminal")
 	}
 
@@ -110,7 +107,7 @@ func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool
 		if errors.Is(retainErr, errResultTooLarge) {
 			return ExecutionResultBundle{}, resultTooLargeError()
 		}
-		if errors.Is(retainErr, errResultNotHandedBack) && runIsOver(job, allocation) {
+		if errors.Is(retainErr, errResultNotHandedBack) {
 			return ExecutionResultBundle{}, resultLostError()
 		}
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
@@ -140,27 +137,106 @@ func releaseResult(bundle ExecutionResultBundle, allowIncomplete bool) (Executio
 	return bundle, nil
 }
 
-// runIsOver says that nothing of the run runs or will run, so that its
-// supervisor writes no marker any more. It says so only when Nomad shows it:
-// the caller is told to run the work again. Nomad calls a cancelled job dead
-// while its allocation still runs, calls an allocation lost whose host may come
-// back with it, and later removes a lost allocation but keeps the job.
-func runIsOver(job nomadJobSummary, allocation *nomadAllocationDetail) bool {
-	if strings.TrimSpace(job.Status) != "dead" || allocation == nil {
-		return false
+// runFolder is what the run's platform folder tells about the run. The workload
+// cannot write there.
+type runFolder struct {
+	// mayHaveStarted says that the supervisor recorded the run's one start. It
+	// is also true when the folder is gone, because ES makes one for every run
+	// and never deletes it.
+	mayHaveStarted bool
+	// end is what the supervisor recorded once the run had ended, nil when it
+	// left no record of that.
+	end *runend.End
+}
+
+// readRunFolder reads the run's folder. ES refuses to use its folders while the
+// host's mounts change, and Docker changes them when a container starts or
+// ends, so also when the caller asks for a run that has just ended.
+func (s *Service) readRunFolder(locator executionLocator) (runFolder, error) {
+	return readWithRetries(func() (runFolder, error) { return s.readRunFolderOnce(locator) })
+}
+
+func (s *Service) readRunFolderOnce(locator executionLocator) (runFolder, error) {
+	gone := runFolder{mayHaveStarted: true}
+	roots, err := qualifyExecutionRoots(s.cfg.Execution.StagingRootDir, s.cfg.Execution.ResultsRootDir, nil)
+	if err != nil {
+		return runFolder{}, err
 	}
-	switch strings.TrimSpace(allocation.ClientStatus) {
-	case "complete", "failed":
-		return allocation.TaskStates[nomadTaskName].endSeen()
-	default:
-		return false
+	defer roots.close()
+	if !roots.staging.observed() {
+		return gone, nil
+	}
+	stagingRoot, err := roots.duplicateStagingQualifiedDirectory()
+	if err != nil {
+		return runFolder{}, err
+	}
+	stageTree, err := openStagingTreeFromQualifiedRoot(stagingRoot, locator.RunID)
+	if errors.Is(err, unix.ENOENT) {
+		return gone, nil
+	}
+	if err != nil {
+		return runFolder{}, err
+	}
+	defer stageTree.close()
+	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
+	if errors.Is(err, unix.ENOENT) {
+		return gone, nil
+	}
+	if err != nil {
+		return runFolder{}, err
+	}
+	defer unix.Close(platformFD)
+
+	// The staging root belongs to the platform state owner.
+	end, err := readRunEnd(platformFD, stageTree.parentIdentity, locator.RunID)
+	if err == nil {
+		return runFolder{mayHaveStarted: true, end: &end}, nil
+	}
+	if !errors.Is(err, unix.ENOENT) {
+		return runFolder{}, err
+	}
+	started, err := startRecorded(platformFD)
+	return runFolder{mayHaveStarted: started}, err
+}
+
+// startRecorded says whether the supervisor recorded the run's one start.
+func startRecorded(platformFD int) (bool, error) {
+	var start unix.Stat_t
+	err := unix.Fstatat(platformFD, runstart.FileName, &start, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// readRunEnd reads the supervisor's record of the run's end, which only owner
+// can have written. A record that is not there is unix.ENOENT.
+func readRunEnd(platformFD int, owner custodyIdentity, runID string) (runend.End, error) {
+	record, err := readPlatformStateFileAt(platformFD, "run end", "record", runend.FileName, runend.MaximumBytes, &owner.UID, &owner.GID)
+	if err != nil {
+		return runend.End{}, err
+	}
+	return runend.Parse(record, runID)
+}
+
+const (
+	maximumReadAttempts = 5
+	readRetryPause      = 20 * time.Millisecond
+)
+
+// readWithRetries reads something of the staging root again when that fails,
+// unless it is not there.
+func readWithRetries[T any](read func() (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		content, err := read()
+		if err == nil || errors.Is(err, unix.ENOENT) || attempt == maximumReadAttempts {
+			return content, err
+		}
+		time.Sleep(readRetryPause)
 	}
 }
 
-func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter, allocation *nomadAllocationDetail) {
-	if !allocationTerminal(allocation) {
-		return
-	}
+func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter runSubmitter) {
 	if _, err := s.retainTerminalResult(locator, submitter); err != nil {
 		log.Printf("es result retention failed run_id=%s", locator.RunID)
 	}
@@ -168,7 +244,9 @@ func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter 
 
 // retainTerminalResult retains the run's result for submitter, whom the
 // caller has already checked against the run's job (runSubmitterError): the
-// record it publishes binds the result to that submitter.
+// record it publishes binds the result to that submitter. The run must be over
+// (observeRun): only then does a missing hand-back marker mean that no result
+// can come.
 func (s *Service) retainTerminalResult(locator executionLocator, submitter runSubmitter) (bool, error) {
 	return s.retainTerminalResultWithHooks(locator, submitter, retainedResultInstallHooks{})
 }
@@ -212,8 +290,9 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 		return false, err
 	}
 	defer stageTree.close()
-	// The marker is read before the result: the supervisor writes it last, so
-	// this start of the run changes nothing of the result once it is there.
+	// The marker is read before the result: the supervisor writes it last, and a
+	// run's workload starts only once, so the result does not change any more
+	// once it is there.
 	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -235,12 +314,21 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 		return false, err
 	}
 	if stageMarker == nil {
+		started, err := startRecorded(platformFD)
+		if err != nil {
+			return false, err
+		}
+		if !started {
+			// The run has no result: its workload never ran.
+			return false, nil
+		}
 		return false, errResultNotHandedBack
 	}
-	// Another start of the run removes the marker before it touches the result.
-	// So what ES read of the result counts, also that there is none or that it
-	// is over a limit, only if that same marker is still in place afterwards.
-	// Its open file tells: no later marker can be taken for it.
+	// ES does not rest on the one start alone. The supervisor removes a marker
+	// that it finds before it touches the result, so what ES read of the result
+	// counts, also that there is none or that it is over a limit, only if that
+	// same marker is still in place afterwards. Its open file tells: no later
+	// marker can be taken for it.
 	whole := func(hasFiles bool, readErr error) (bool, error) {
 		if hooks.afterResultRead != nil {
 			hooks.afterResultRead()
@@ -250,7 +338,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 			return false, err
 		}
 		if marker.Nlink == 0 {
-			return false, errors.New("the run started again while its result was read")
+			return false, errors.New("the run's hand-back marker was removed while its result was read")
 		}
 		return hasFiles, readErr
 	}
@@ -1337,17 +1425,6 @@ func resultBundleEntryName(root string, path string) (string, error) {
 	return relativePath, nil
 }
 
-func allocationTerminal(allocation *nomadAllocationDetail) bool {
-	if allocation == nil {
-		return false
-	}
-	if isTerminalAllocationStatus(strings.TrimSpace(allocation.ClientStatus)) {
-		return true
-	}
-	taskState, ok := allocation.TaskStates[nomadTaskName]
-	return ok && strings.TrimSpace(taskState.State) == "dead"
-}
-
 func resultIncompleteError(end ownershipnorm.WorkloadEnd) *Error {
 	how := "how this run ended was not recorded, so its result may be incomplete"
 	switch end {
@@ -1371,7 +1448,7 @@ func resultLostError() *Error {
 	return &Error{
 		Status:  http.StatusConflict,
 		Code:    codeResultLost,
-		Message: "the run ended without handing its files back, so its result can never come: run it again",
+		Message: "the run ended without handing its files back, so its result can never come: if you still need the result, submit the run again",
 	}
 }
 

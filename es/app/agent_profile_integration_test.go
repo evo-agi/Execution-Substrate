@@ -316,8 +316,6 @@ func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 // container breaks one of the promises made to such a run.
 func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
 	const workloadRan = "THE WORKLOAD RAN"
-	container := newSupervisorContainer(t, "#!/bin/sh\necho "+workloadRan+"\n")
-
 	for _, test := range []struct {
 		name string
 		// options are what this container has beyond a good one.
@@ -333,6 +331,7 @@ func TestSupervisorStartsNothingInAContainerThatIsNotCutOff(t *testing.T) {
 		{"folder of the workload user", []string{"--tmpfs", "/secrets:uid=10000"}, "close directory to workload: /secrets belongs to the workload user 10000"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			container := newSupervisorContainer(t, "#!/bin/sh\necho "+workloadRan+"\n")
 			output, err := container.command(test.options...).CombinedOutput()
 			if ran := strings.Contains(string(output), workloadRan); ran != (test.refusal == "") {
 				t.Fatalf("the workload ran = %t: %v\n%s", ran, err, output)
@@ -378,6 +377,7 @@ func (container supervisorContainer) command(options ...string) *exec.Cmd {
 		"--volume", filepath.Join(container.rootDir, "run") + ":/execution/run",
 		"--volume", filepath.Join(container.rootDir, "staged") + ":/execution/staged:ro",
 		"--env", "EXEC_RUN_ID=run-0123456789abcdef",
+		"--env", "NOMAD_ALLOC_ID=allocation-1",
 		"--env", "EXEC_PLATFORM_STATE_OWNER_SCHEMA=v1",
 		"--env", "EXEC_PLATFORM_STATE_OWNER_UID=" + strconv.Itoa(os.Geteuid()),
 		"--env", "EXEC_PLATFORM_STATE_OWNER_GID=" + strconv.Itoa(os.Getegid()),

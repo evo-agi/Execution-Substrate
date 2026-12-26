@@ -42,12 +42,12 @@ import (
 const (
 	testVanishedAllocationRunID          = "run-0123456789abcdef"
 	testVanishedAllocationJobID          = "exec-run-0123456789abcdef"
-	testVanishedAllocationID             = "alloc-1"
 	testVanishedAllocationCaller         = "spiffe://execution.internal/operator/local"
 	testVanishedAllocationCallerPath     = "operator/local"
 	testVanishedAllocationToken          = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
 	testVanishedAllocationServerName     = "server.global.nomad"
 	testVanishedAllocationPrivateBody    = "private-vanished-allocation-provider-body"
+	testVanishedAllocationListPath       = "/v1/job/" + testVanishedAllocationJobID + "/allocations"
 	testVanishedAllocationStagedResult   = "finished\n"
 	testVanishedAllocationJobModifyIndex = 11
 )
@@ -69,20 +69,12 @@ func (recorder *testVanishedAllocationRequestRecorder) testVanishedAllocationReq
 	return append([]string(nil), recorder.paths...)
 }
 
-func (recorder *testVanishedAllocationRequestRecorder) testVanishedAllocationRequestCount(path string) int {
-	count := 0
-	for _, recorded := range recorder.testVanishedAllocationRequestPaths() {
-		if recorded == path {
-			count++
-		}
-	}
-	return count
-}
-
+// testVanishedAllocationNomadHandler answers for a job of which Nomad lists no
+// allocation, as it does before it has placed one and after it has removed it.
 func testVanishedAllocationNomadHandler(
 	t *testing.T,
 	jobStatus string,
-	allocationStatus int,
+	listStatus int,
 	recorder *testVanishedAllocationRequestRecorder,
 ) http.Handler {
 	t.Helper()
@@ -101,14 +93,13 @@ func testVanishedAllocationNomadHandler(
 				strconv.Itoa(testVanishedAllocationJobModifyIndex) + `,"Meta":{"execution_substrate.run_submitter":"` +
 				testVanishedAllocationCaller + `"}}`
 			_, _ = w.Write([]byte(body))
-		case "/v1/job/" + testVanishedAllocationJobID + "/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"` + testVanishedAllocationID + `","ModifyIndex":20}]`))
-		case "/v1/allocation/" + testVanishedAllocationID:
-			w.WriteHeader(allocationStatus)
-			body := `{"ID":"` + testVanishedAllocationID + `","ClientStatus":"complete","ModifyIndex":99,` +
-				`"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":42}]}},` +
-				`"UnknownPrivate":"` + testVanishedAllocationPrivateBody + `"}`
-			_, _ = w.Write([]byte(body))
+		case testVanishedAllocationListPath:
+			if listStatus == http.StatusOK {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			w.WriteHeader(listStatus)
+			_, _ = w.Write([]byte(testVanishedAllocationPrivateBody))
 		default:
 			t.Errorf("unexpected vanished allocation Nomad path %q", request.URL.Path)
 			http.Error(w, "unexpected path", http.StatusInternalServerError)
@@ -335,6 +326,7 @@ func newVanishedAllocationService(
 			t.Fatal(err)
 		}
 	}
+	seedVanishedAllocationRunFolder(t, stagingRoot)
 	pki := newVanishedAllocationNomadPKI(t)
 	server := startVanishedAllocationNomadServer(t, handler, pki)
 	cfg := newVanishedAllocationConfig(t, server.URL, pki, stagingRoot, resultsRoot)
@@ -386,20 +378,29 @@ func assertVanishedAllocationError(
 	}
 }
 
-func assertVanishedAllocationThreeRequests(t *testing.T, recorder *testVanishedAllocationRequestRecorder) {
+func assertVanishedAllocationTwoRequests(t *testing.T, recorder *testVanishedAllocationRequestRecorder) {
 	t.Helper()
-	want := []string{
-		"/v1/job/" + testVanishedAllocationJobID,
-		"/v1/job/" + testVanishedAllocationJobID + "/allocations",
-		"/v1/allocation/" + testVanishedAllocationID,
-	}
-	got := recorder.testVanishedAllocationRequestPaths()
-	if !reflect.DeepEqual(got, want) {
+	want := []string{"/v1/job/" + testVanishedAllocationJobID, testVanishedAllocationListPath}
+	if got := recorder.testVanishedAllocationRequestPaths(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("vanished allocation Nomad requests = %v, want %v", got, want)
 	}
-	allocationPath := "/v1/allocation/" + testVanishedAllocationID
-	if count := recorder.testVanishedAllocationRequestCount(allocationPath); count != 1 {
-		t.Fatalf("vanished allocation detail requests = %d, want 1", count)
+}
+
+// seedVanishedAllocationRunFolder makes the run's folder as Submit leaves it.
+// The supervisor has recorded neither a start nor an end in it.
+func seedVanishedAllocationRunFolder(t *testing.T, stagingRoot string) {
+	t.Helper()
+	runRoot := filepath.Join(stagingRoot, testVanishedAllocationRunID)
+	for _, dir := range []string{runRoot, filepath.Join(runRoot, "run"), filepath.Join(runRoot, "run", "platform")} {
+		if err := os.Mkdir(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(dir, os.Getuid(), os.Getgid()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -471,12 +472,12 @@ func testVanishedAllocationResultEntries(t *testing.T, payload []byte) map[strin
 	return entries
 }
 
-func TestStatusLogsResultVanishedAllocation404(t *testing.T) {
+func TestStatusLogsResultVanishedAllocation(t *testing.T) {
 	for _, jobStatus := range []string{"running", "dead"} {
 		for _, operation := range []string{"status", "logs", "result"} {
 			t.Run(jobStatus+"/"+operation, func(t *testing.T) {
 				recorder := &testVanishedAllocationRequestRecorder{}
-				handler := testVanishedAllocationNomadHandler(t, jobStatus, http.StatusNotFound, recorder)
+				handler := testVanishedAllocationNomadHandler(t, jobStatus, http.StatusOK, recorder)
 				service, _, _ := newVanishedAllocationService(t, handler)
 				ctx := testVanishedAllocationCallerContext(t)
 				switch operation {
@@ -525,13 +526,13 @@ func TestStatusLogsResultVanishedAllocation404(t *testing.T) {
 						t.Fatalf("vanished allocation result returned payload %q", string(bundle.Payload))
 					}
 				}
-				assertVanishedAllocationThreeRequests(t, recorder)
+				assertVanishedAllocationTwoRequests(t, recorder)
 			})
 		}
 	}
 }
 
-func TestStatusLogsResultVanishedAllocation500(t *testing.T) {
+func TestStatusLogsResultVanishedAllocationListFails(t *testing.T) {
 	for _, jobStatus := range []string{"running", "dead"} {
 		for _, operation := range []string{"status", "logs", "result"} {
 			t.Run(jobStatus+"/"+operation, func(t *testing.T) {
@@ -562,30 +563,30 @@ func TestStatusLogsResultVanishedAllocation500(t *testing.T) {
 						t.Fatalf("vanished allocation result error returned payload %q", string(bundle.Payload))
 					}
 				}
-				assertVanishedAllocationThreeRequests(t, recorder)
+				assertVanishedAllocationTwoRequests(t, recorder)
 			})
 		}
 	}
 }
 
-func TestStatusVanishedAllocationCountsThreeNomadRequests(t *testing.T) {
+func TestStatusVanishedAllocationCountsTwoNomadRequests(t *testing.T) {
 	for _, jobStatus := range []string{"running", "dead"} {
 		t.Run(jobStatus, func(t *testing.T) {
 			recorder := &testVanishedAllocationRequestRecorder{}
-			handler := testVanishedAllocationNomadHandler(t, jobStatus, http.StatusNotFound, recorder)
+			handler := testVanishedAllocationNomadHandler(t, jobStatus, http.StatusOK, recorder)
 			service, _, _ := newVanishedAllocationService(t, handler)
 			result, err := service.Status(testVanishedAllocationCallerContext(t), testVanishedAllocationRunID)
 			if err != nil || !result.Success {
 				t.Fatalf("vanished allocation status = %+v, err=%+v", result, err)
 			}
-			assertVanishedAllocationThreeRequests(t, recorder)
+			assertVanishedAllocationTwoRequests(t, recorder)
 		})
 	}
 }
 
 func TestStatusVanishedAllocationHTTPRawBody(t *testing.T) {
 	recorder := &testVanishedAllocationRequestRecorder{}
-	handler := testVanishedAllocationNomadHandler(t, "running", http.StatusNotFound, recorder)
+	handler := testVanishedAllocationNomadHandler(t, "running", http.StatusOK, recorder)
 	service, _, _ := newVanishedAllocationService(t, handler)
 	server := esapi.NewServer(service, "bootstrap", []string{testVanishedAllocationCallerPath}, func() bool { return true })
 	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{},
@@ -604,12 +605,12 @@ func TestStatusVanishedAllocationHTTPRawBody(t *testing.T) {
 	if got := response.Body.String(); got != wantBody {
 		t.Fatalf("vanished allocation raw status body = %q, want %q", got, wantBody)
 	}
-	assertVanishedAllocationThreeRequests(t, recorder)
+	assertVanishedAllocationTwoRequests(t, recorder)
 }
 
 func TestResultVanishedAllocationDeadJobRetainsStagedResultAndReusesKeptResult(t *testing.T) {
 	recorder := &testVanishedAllocationRequestRecorder{}
-	handler := testVanishedAllocationNomadHandler(t, "dead", http.StatusNotFound, recorder)
+	handler := testVanishedAllocationNomadHandler(t, "dead", http.StatusOK, recorder)
 	service, stagingRoot, _ := newVanishedAllocationService(t, handler)
 	seedVanishedAllocationStagedResult(t, stagingRoot, testVanishedAllocationStagedResult)
 	ctx := testVanishedAllocationCallerContext(t)
@@ -621,7 +622,7 @@ func TestResultVanishedAllocationDeadJobRetainsStagedResultAndReusesKeptResult(t
 	if entries["summary.txt"] != testVanishedAllocationStagedResult {
 		t.Fatalf("vanished allocation result entries = %v, want summary.txt=%q", entries, testVanishedAllocationStagedResult)
 	}
-	assertVanishedAllocationThreeRequests(t, recorder)
+	assertVanishedAllocationTwoRequests(t, recorder)
 	beforeKept := len(recorder.testVanishedAllocationRequestPaths())
 	again, err := service.Result(ctx, testVanishedAllocationRunID)
 	if err != nil {
@@ -637,7 +638,7 @@ func TestResultVanishedAllocationDeadJobRetainsStagedResultAndReusesKeptResult(t
 
 func TestResultVanishedAllocationRunningJobDoesNotRetainStagedResult(t *testing.T) {
 	recorder := &testVanishedAllocationRequestRecorder{}
-	handler := testVanishedAllocationNomadHandler(t, "running", http.StatusNotFound, recorder)
+	handler := testVanishedAllocationNomadHandler(t, "running", http.StatusOK, recorder)
 	service, stagingRoot, resultsRoot := newVanishedAllocationService(t, handler)
 	seedVanishedAllocationStagedResult(t, stagingRoot, testVanishedAllocationStagedResult)
 	bundle, err := service.Result(testVanishedAllocationCallerContext(t), testVanishedAllocationRunID)
@@ -648,5 +649,5 @@ func TestResultVanishedAllocationRunningJobDoesNotRetainStagedResult(t *testing.
 	if _, statErr := os.Stat(filepath.Join(resultsRoot, testVanishedAllocationRunID)); !os.IsNotExist(statErr) {
 		t.Fatalf("vanished allocation running result created retained directory: %v", statErr)
 	}
-	assertVanishedAllocationThreeRequests(t, recorder)
+	assertVanishedAllocationTwoRequests(t, recorder)
 }

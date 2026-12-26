@@ -242,6 +242,7 @@ func TestReadRetainedResultBundleFailsClosedWithoutReconcilingExistingFinal(t *t
 func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-1111111111111111")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	fixture.writeNormalizedRunState(t, &marker)
 
@@ -288,23 +289,20 @@ func TestStatusTerminalSuccessWithValidNormalizationMarkerRetainsResultAndStage(
 }
 
 // A finished run without a marker has not handed its files back. What lies in
-// its result folder can be half written, so ES keeps none of it. The answer is
-// final only with an exit code other than 0: a supervisor that ended with 0 has
-// written the marker.
+// its result folder can be half written, so ES keeps none of it.
 func TestResultOfAFinishedRunWithoutAMarkerIsNotKept(t *testing.T) {
-	for name, test := range map[string]struct {
-		client func(*testing.T, string) *nomadClient
-		want   string
-	}{
-		"exit code 0": {terminalSuccessNomadClient, codeResultUnavailable},
-		"exit code 137": {func(t *testing.T, jobID string) *nomadClient {
-			return terminalFailedNomadClient(t, jobID, 137)
-		}, codeResultLost},
+	for name, record := range map[string]string{
+		"its supervisor recorded the end": "1",
+		"its supervisor was killed":       "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newSyntheticNormalizedRunFixture(t, "run-2222222222222222")
-			fixture.service.nomadClient = test.client(t, fixture.locator.JobID())
+			fixture.service.nomadClient = terminalFailedNomadClient(t, fixture.locator.JobID(), 137)
 			fixture.writeNormalizedRunState(t, nil)
+			writeFileWithMode(t, filepath.Join(fixture.layout.platformStageDir, "run-started"), nil, 0o600)
+			if record != "" {
+				writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", record))
+			}
 
 			status, err := fixture.service.Status(testCallerContext(), fixture.locator.RunID)
 			if err != nil {
@@ -316,8 +314,8 @@ func TestResultOfAFinishedRunWithoutAMarkerIsNotKept(t *testing.T) {
 			requirePathExists(t, fixture.layout.stageRootDir)
 			for _, read := range []func(context.Context, string) (ExecutionResultBundle, *Error){fixture.service.Result, fixture.service.ResultAllowingIncomplete} {
 				bundle, resultErr := read(testCallerContext(), fixture.locator.RunID)
-				if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != test.want || bundle.Payload != nil {
-					t.Fatalf("a result nobody handed back: bundle of %d bytes, %+v, want %s", len(bundle.Payload), resultErr, test.want)
+				if resultErr == nil || resultErr.Status != http.StatusConflict || resultErr.Code != codeResultLost || bundle.Payload != nil {
+					t.Fatalf("a result nobody handed back: bundle of %d bytes, %+v, want result_lost", len(bundle.Payload), resultErr)
 				}
 			}
 			if _, err := os.Lstat(fixture.service.retainedResultRunDir(fixture.locator)); !os.IsNotExist(err) {
@@ -346,6 +344,7 @@ func TestResultFailsClosedWhenPreservedNormalizationEvidenceIsInvalid(t *testing
 func TestStatusTerminalSuccessWithInvalidNormalizationMarkerSkipsCleanupAndLeavesResultUnavailable(t *testing.T) {
 	fixture := newSyntheticNormalizedRunFixture(t, "run-3333333333333333")
 	fixture.service.nomadClient = terminalSuccessNomadClient(t, fixture.locator.JobID())
+	writeRunEndRecord(t, fixture.layout, runEndRecordForTest(fixture.locator.RunID, "alloc-1", "0"))
 	marker := validOwnershipNormalizationMarker(fixture.locator.RunID)
 	marker.CompletedAt = "not-a-timestamp"
 	fixture.writeNormalizedRunState(t, &marker)
@@ -781,27 +780,11 @@ func terminalNomadClient(t *testing.T, jobID string, clientStatus string, exitCo
 		case "/v1/job/" + jobID:
 			_, _ = w.Write([]byte(`{"ID":"` + jobID + `","Status":"dead",` + testSubmitterJobMeta + `}`))
 		case "/v1/job/" + jobID + "/allocations":
-			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ModifyIndex":1}]`))
-		case "/v1/allocation/alloc-1":
-			_, _ = w.Write([]byte(`{"ID":"alloc-1","ClientStatus":"` + clientStatus + `","TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":` + exitCodeString(exitCode) + `}]}}}`))
+			_, _ = w.Write([]byte(`[{"ID":"alloc-1","ClientStatus":"` + clientStatus + `","ModifyIndex":1,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":` + exitCodeString(exitCode) + `}]}}}]`))
 		default:
 			t.Fatalf("unexpected path %q", r.URL.Path)
 		}
 	}))
-}
-
-func terminalSuccessAllocation() *nomadAllocationDetail {
-	return &nomadAllocationDetail{
-		ClientStatus: "complete",
-		TaskStates: map[string]nomadTaskState{
-			nomadTaskName: {
-				State: "dead",
-				Events: []nomadTaskEvent{
-					{Type: "Terminated", ExitCode: 0},
-				},
-			},
-		},
-	}
 }
 
 func mkdirWithMode(t *testing.T, path string, mode os.FileMode) {

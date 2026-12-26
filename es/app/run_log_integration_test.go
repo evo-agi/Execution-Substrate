@@ -17,6 +17,7 @@ import (
 
 	"execution-substrate/es/admission"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/runend"
 )
 
 // runLogTestScript prints in ways that can cost a run parts of its log: fast,
@@ -231,7 +232,7 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 			}
 			name := filepath.Base(container.rootDir)
 			command := container.command("--name", name, "--tmpfs", "/secrets", "--volume", allocation+":/alloc",
-				"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_ALLOC_ID=allocation-1", "--env", "NOMAD_TASK_NAME=task")
+				"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_TASK_NAME=task")
 			var stdout bytes.Buffer
 			command.Stdout = &stdout
 			stderr, err := command.StderrPipe()
@@ -281,6 +282,47 @@ func TestSupervisorCountsTheOutputAndWaitsForItsCopy(t *testing.T) {
 				t.Errorf("record = %q (%v), want %q", record, err, want)
 			}
 		})
+	}
+}
+
+// While the supervisor waits for the copy of the log, something can kill it, for
+// example Nomad at its own time limit. How the run ended is on record by then.
+func TestTheEndOfARunIsOnRecordBeforeTheWaitForItsLog(t *testing.T) {
+	container := newSupervisorContainer(t, "#!/bin/sh\nexit 3\n")
+	allocation := filepath.Join(container.rootDir, "alloc")
+	if err := os.MkdirAll(filepath.Join(allocation, "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(container.rootDir)
+	command := container.command("--name", name, "--tmpfs", "/secrets", "--volume", allocation+":/alloc",
+		"--env", "NOMAD_ALLOC_DIR=/alloc", "--env", "NOMAD_TASK_NAME=task")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	platformDir := filepath.Join(container.rootDir, "run", "platform")
+	// The supervisor writes this record and then waits: here for five seconds,
+	// because Nomad copies nothing.
+	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Lstat(filepath.Join(platformDir, "stdout-record.json")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("there is no record of the log after a minute")
+		}
+	}
+	if output, err := exec.Command("docker", "kill", name).CombinedOutput(); err != nil {
+		t.Fatalf("docker kill: %v\n%s", err, output)
+	}
+	_ = command.Wait()
+	if code := command.ProcessState.ExitCode(); code != 137 {
+		t.Fatalf("the container ended with %d before anything killed it", code)
+	}
+	content, err := os.ReadFile(filepath.Join(platformDir, runend.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end, err := runend.Parse(content, "run-0123456789abcdef"); err != nil || end != (runend.End{AllocationID: "allocation-1", ExitCode: 3}) {
+		t.Fatalf("the record of the end is %+v (%v), want exit code 3", end, err)
 	}
 }
 

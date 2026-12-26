@@ -123,7 +123,7 @@ print(payload.get("status", ""))
 PY
 )"
     if ((SECONDS >= deadline)); then
-      client_report_local_failure "lifecycle" "$(client_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s"
+      client_report_local_failure "lifecycle" "$(client_category_execution)" "timed out waiting for execution ${RUN_ID} to become terminal within ${TIMEOUT_SECONDS}s" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "execution_timeout")"
       print_status_json
       exit 1
     fi
@@ -171,9 +171,10 @@ while true; do
     fi
   fi
   client_report_http_failure "logs" "${logs_http}" "${logs_path}"
-  # What a run prints must not keep it from being canceled: ES refuses a log
-  # that is too large while the run still goes on.
-  if [[ "${terminal_state}" == "true" ]]; then
+  # A run that failed gets its exit code explained below. And what a run prints
+  # must not keep it from being canceled: ES refuses a log that is too large
+  # while the run still goes on.
+  if [[ "${terminal_state}" == "true" && "${exit_code_json}" == "0" ]]; then
     exit 22
   fi
   logs_failed="true"
@@ -186,7 +187,7 @@ if [[ "${terminal_state}" == "true" ]]; then
     exit 1
   fi
   if [[ "${exit_code_json}" != "0" ]]; then
-    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}"
+    client_report_local_failure "lifecycle" "$(client_category_execution)" "execution ${RUN_ID} reached terminal state with exit_code=${exit_code_json}" "$(client_next_step_for_category "$(client_category_execution)" "lifecycle" "exit_code_${exit_code_json}")"
     exit 1
   fi
   echo "lifecycle: execution completed successfully"

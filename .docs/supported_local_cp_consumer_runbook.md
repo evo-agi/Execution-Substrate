@@ -236,7 +236,7 @@ projection. Zero or multiple entries, a malformed entry, or an invalid ID fail
 closed without that projection, later result validation, or proof success.
 Previously written summary, status, and log assertions remain honest partial
 evidence in the exclusive failure generation. This proof-only rule does not
-alter ES's internal latest-`ModifyIndex` selection and does not define a
+alter ES's internal allocation selection and does not define a
 general Nomad retry or reschedule policy. Multiple meaningful allocations
 require an explicit proof-contract redesign. The base staging check and private
 one-writer host-manifest behavior retain their Review-11 posture. Live proof,
@@ -760,16 +760,17 @@ result reference.
 - the workload wrote no result files
 - the workload wrote output somewhere other than `/execution/run/result`
 - the CP-owned runner did not produce the expected artifact set
+- the run never started, for example because it was cancelled before Nomad placed it
 - an operator removed the run's staging folder before ES had kept a result
 
 `result_incomplete` means that the run was stopped before it ended by itself, for
 example at its time limit or by a cancel, so its result may be incomplete. The
 message says how it ended, and
 `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns what is there.
-`result_lost` means that the run is over and never handed its files back: no
-result can come, so submit the run again.
+`result_lost` means that the run is over and never handed its files back, so no
+result can come: if you still need the result, submit the run again.
 
-`result_unavailable` means ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. For a run that never started, the answer does not change, because ES cannot tell whether a result still comes: read the run's status before asking for longer.
+`result_unavailable` means ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id.
 
 ES does not fabricate a result bundle from stdout, status, staging metadata, or CP expectations. Logs remain the `GET /v1/executions/{run_id}/logs` surface. Retained results are opaque tar.gz output material, not CP checkpoints, review decisions, or finalization records.
 ES-retained result bundles remain opaque output artifacts owned by ES; CP may
@@ -815,7 +816,7 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 | CP contract probe expects routes or fields beyond the listed API surface | The probe is asking for behavior outside the accepted ES client contract. | CP proof harness / contract probe |
 | `submit-ready: false`, missing Docker, missing Nomad leader/client, `DevMode=true`, `cpu.totalcompute=0`, missing profile image, missing Docker plugin `gc.image = false`, or Docker limits not as supported | ES is refusing to claim runtime readiness honestly. The fix is substrate/profile/image lifecycle, not a runtime contract widening. | Local environment / Infra Manager for bootstrap and lifecycle; ES docs define the readiness truth |
 | `:submit` returns `execution_runtime_unavailable`, `submission_failed`, or a Nomad/Docker runtime placement problem after readiness | `execution_runtime_unavailable` or `500 submission_failed`: ES stopped before it sent the job to Nomad. `503 submission_failed`: ES could not confirm whether Nomad took the job, so the run may have started; the operator must look in Nomad before anyone submits again, as "What do the failures mean?" in `.runbooks/system/Governed Execution ES System Bring-Up.md` says. A placement problem: the substrate has the job, but could not place or run that workload shape. | ES runtime/profile config or local Nomad/Docker environment, based on the concrete failure |
-| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, or the current Nomad-backed lookup finds no run. ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |
+| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, the current Nomad-backed lookup finds no run, or Nomad no longer shows a run that is not known to have ended (`.docs/execution_lifecycle/contracts.md` section 12). ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |
 | Workload starts, then identity endpoint or Vault login fails | The run passed ES submit. Check endpoint use, helper-private SPIRE availability, workload-Vault metadata, CA trust, and the proof-scoped Vault target. | ES runtime contract if injected values/files are wrong; workload/CP runner if it misuses them; local environment for SPIRE/Vault availability |
 | Workload reaches terminal success but `GET /result` returns `result_not_found` | ES has no retained bundle. If `/execution/run/result` was not written, this is not an ES result-retention bug. | CP runner/workload first, ES only if result files existed and were not retained |
 | CP proof harness fails review, finalization, checkpoint promotion, expected Codex semantics, or proof-matrix assertions after ES returned the expected status/log/result contract | ES fulfilled the bounded runtime surface; the failing semantics are above ES ownership. | Control Plane proof harness / orchestration |
