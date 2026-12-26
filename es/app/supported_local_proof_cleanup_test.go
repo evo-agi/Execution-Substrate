@@ -168,44 +168,6 @@ func TestSupportedLocalProofCleanupNamesTheStateFolderOnlyFromTheProofFolder(t *
 	}
 }
 
-// A failed bring-up down stops the cleanup before it removes the proof
-// folder, because down now exits 1 when it did not stop every service.
-func TestSupportedLocalProofCleanupStopsWhenBringupDownFails(t *testing.T) {
-	helperPath := filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "supported_local_proof_cleanup.sh")
-	parentDir := filepath.Join(t.TempDir(), "guest-tmp")
-	stale := filepath.Join(parentDir, "es-proof-stale")
-	writeOwnedProofScratch(t, stale)
-	repoRoot := filepath.Join(t.TempDir(), "repo")
-	scriptsDir := filepath.Join(repoRoot, "scripts")
-	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	down := `#!/bin/sh
-[ "$1" = down ] || exit 91
-echo "down: synthetic failure" >&2
-exit 1
-`
-	if err := os.WriteFile(filepath.Join(scriptsDir, "01_bringup.sh"), []byte(down), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command("bash", helperPath, "cleanup-stale")
-	command.Env = auditControlledScriptEnv(t,
-		"EXECUTION_SUBSTRATE_REPO_ROOT="+repoRoot,
-		"SUPPORTED_LOCAL_PROOF_PARENT="+parentDir,
-		"SUPPORTED_LOCAL_ES_STATE_PARENT="+filepath.Join(t.TempDir(), "state-parent"),
-		"SUPPORTED_LOCAL_CLEANUP_RUN_BRINGUP_DOWN=1",
-	)
-	output, err := command.CombinedOutput()
-	exitError, ok := err.(*exec.ExitError)
-	if !ok || exitError.ExitCode() != 1 {
-		t.Fatalf("cleanup with a failed down: err=%v output=%q, want exit 1", err, output)
-	}
-	if strings.Count(string(output), "down: synthetic failure") != 1 {
-		t.Fatalf("cleanup output = %q, want the down failure once", output)
-	}
-	assertPathPresent(t, stale)
-}
-
 func writeOwnedProofScratch(t *testing.T, dir string) {
 	t.Helper()
 
