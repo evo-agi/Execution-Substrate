@@ -526,10 +526,79 @@ func TestSupportedLocalProofRulesHostObservationValues(t *testing.T) {
 			want    map[string]any
 		}{
 			{"accepts baseline", nil, false, want},
+			{"accepts aarch64 architecture", func(v map[string]any) { v["Architecture"] = "aarch64" }, false, want},
 			{"accepts amd64 architecture", func(v map[string]any) { v["Architecture"] = "amd64" }, false,
 				func() map[string]any {
 					out := helperSupportedLocalProofRulesCloneMap(t, want)
 					out["architecture"] = "amd64"
+					return out
+				}()},
+			{"accepts arm64 architecture", func(v map[string]any) { v["Architecture"] = "arm64" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["architecture"] = "arm64"
+					return out
+				}()},
+			{"accepts x86_64 architecture", func(v map[string]any) { v["Architecture"] = "x86_64" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["architecture"] = "x86_64"
+					return out
+				}()},
+			{"normalizes unknown architecture", func(v map[string]any) { v["Architecture"] = "riscv64" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["architecture"] = nil
+					return out
+				}()},
+			{"accepts overlay2 driver", func(v map[string]any) { v["Driver"] = "overlay2" }, false, want},
+			{"accepts overlay driver", func(v map[string]any) { v["Driver"] = "overlay" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["storage_driver"] = "overlay"
+					return out
+				}()},
+			{"accepts btrfs driver", func(v map[string]any) { v["Driver"] = "btrfs" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["storage_driver"] = "btrfs"
+					return out
+				}()},
+			{"accepts zfs driver", func(v map[string]any) { v["Driver"] = "zfs" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["storage_driver"] = "zfs"
+					return out
+				}()},
+			{"accepts vfs driver", func(v map[string]any) { v["Driver"] = "vfs" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["storage_driver"] = "vfs"
+					return out
+				}()},
+			{"accepts devicemapper driver", func(v map[string]any) { v["Driver"] = "devicemapper" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["storage_driver"] = "devicemapper"
+					return out
+				}()},
+			{"normalizes unknown driver", func(v map[string]any) { v["Driver"] = "aufs" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["storage_driver"] = nil
+					return out
+				}()},
+			{"accepts cgroup version 2", func(v map[string]any) { v["CgroupVersion"] = "2" }, false, want},
+			{"accepts cgroup version 1", func(v map[string]any) { v["CgroupVersion"] = "1" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["cgroup_version"] = "1"
+					return out
+				}()},
+			{"normalizes unknown cgroup version", func(v map[string]any) { v["CgroupVersion"] = "3" }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["cgroup_version"] = nil
 					return out
 				}()},
 			{"accepts max cpu count", func(v map[string]any) { v["NCPU"] = 1000000 }, false,
@@ -554,6 +623,12 @@ func TestSupportedLocalProofRulesHostObservationValues(t *testing.T) {
 				func() map[string]any {
 					out := helperSupportedLocalProofRulesCloneMap(t, want)
 					out["memory_bytes"] = int64(1 << 60)
+					return out
+				}()},
+			{"normalizes memory bytes over max", func(v map[string]any) { v["MemTotal"] = int64(1<<60) + 1 }, false,
+				func() map[string]any {
+					out := helperSupportedLocalProofRulesCloneMap(t, want)
+					out["memory_bytes"] = nil
 					return out
 				}()},
 			{"normalizes nonmatching volume list", func(v map[string]any) {
@@ -693,6 +768,7 @@ func TestSupportedLocalProofRulesHostObservationValues(t *testing.T) {
 			want    map[string]any
 		}{
 			{"accepts baseline", nil, false, want},
+			{"accepts complete state", func(v map[string]any) { v["state"] = "complete" }, false, want},
 			{"accepts uppercase fields", func(v map[string]any) {
 				delete(v, "state")
 				delete(v, "terminal")
@@ -707,6 +783,22 @@ func TestSupportedLocalProofRulesHostObservationValues(t *testing.T) {
 			{"accepts missing state", func(v map[string]any) { delete(v, "state") }, false, map[string]any{
 				"schema": "supported-local-execution-status-safe-v1",
 				"state":  nil, "terminal": true, "exit_code": 0,
+			}},
+			{"accepts pending state", func(v map[string]any) { v["state"] = "pending" }, false, map[string]any{
+				"schema": "supported-local-execution-status-safe-v1",
+				"state":  "pending", "terminal": true, "exit_code": 0,
+			}},
+			{"accepts running state", func(v map[string]any) { v["state"] = "running" }, false, map[string]any{
+				"schema": "supported-local-execution-status-safe-v1",
+				"state":  "running", "terminal": true, "exit_code": 0,
+			}},
+			{"accepts terminal state", func(v map[string]any) { v["state"] = "terminal" }, false, map[string]any{
+				"schema": "supported-local-execution-status-safe-v1",
+				"state":  "terminal", "terminal": true, "exit_code": 0,
+			}},
+			{"accepts failed state", func(v map[string]any) { v["state"] = "failed" }, false, map[string]any{
+				"schema": "supported-local-execution-status-safe-v1",
+				"state":  "failed", "terminal": true, "exit_code": 0,
 			}},
 			{"accepts lost state", func(v map[string]any) { v["state"] = "lost" }, false, map[string]any{
 				"schema": "supported-local-execution-status-safe-v1",
@@ -982,7 +1074,7 @@ func TestSupportedLocalProofRulesHostManifestRefusalsAndBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := syscall.Mkfifo(path, 0o600); err != nil {
-			t.Skipf("FIFO unavailable on this platform: %v", err)
+			t.Fatalf("create FIFO: %v", err)
 		}
 		if err := os.Chmod(path, 0o600); err != nil {
 			t.Fatal(err)
@@ -1292,13 +1384,19 @@ func helperSupportedLocalProofRulesRequireCanonicalJSON(t *testing.T, data []byt
 
 func TestSupportedLocalProofRulesSourceSnapshotSelection(t *testing.T) {
 	files := map[string]string{
-		"main.go":              "package main\n",
-		"es/executable.go":     "package es\n",
-		"scripts/untracked.py": "print('x')\n",
-		"es/untracked.sh":      "#!/bin/sh\n",
-		"es/untracked.md":      "# notes\n",
-		"NOTES.md":             "# root notes\n",
-		".out/Dockerfile":      "FROM scratch\n",
+		"main.go":                "package main\n",
+		"es/executable.go":       "package es\n",
+		"scripts/untracked.py":   "print('x')\n",
+		"es/untracked.sh":        "#!/bin/sh\n",
+		"es/untracked.md":        "# notes\n",
+		"ags/untracked.py":       "print('ags')\n",
+		"ars/untracked.sh":       "#!/bin/sh\n",
+		"cmd/untracked.go":       "package cmd\n",
+		".docs/untracked.md":     "# docs\n",
+		".examples/untracked.py": "print('examples')\n",
+		"other/untracked.py":     "print('outside')\n",
+		"NOTES.md":               "# root notes\n",
+		".out/Dockerfile":        "FROM scratch\n",
 	}
 	repo := helperSupportedLocalProofRulesGitRepo(t, files, []string{"main.go", "es/executable.go", ".out/Dockerfile"})
 	if err := os.Chmod(filepath.Join(repo, "es", "executable.go"), 0o755); err != nil {
@@ -1311,7 +1409,12 @@ func TestSupportedLocalProofRulesSourceSnapshotSelection(t *testing.T) {
 		t.Fatalf("snapshot success wrote stdout: %q", stdout)
 	}
 	memberData, members, manifest, digest := helperSupportedLocalProofRulesReadSnapshot(t, scratch, evidence)
-	wantPaths := []string{".out/Dockerfile", "NOTES.md", "es/executable.go", "es/untracked.md", "es/untracked.sh", "main.go", "scripts/untracked.py"}
+	wantPaths := []string{
+		".docs/untracked.md", ".examples/untracked.py", ".out/Dockerfile", "NOTES.md",
+		"ags/untracked.py", "ars/untracked.sh", "cmd/untracked.go", "es/executable.go",
+		"es/untracked.md", "es/untracked.sh", "main.go", "scripts/untracked.py",
+	}
+	sort.Strings(wantPaths)
 	if len(manifest.Files) != len(wantPaths) {
 		t.Fatalf("selected source count: got=%d want=%d files=%+v", len(manifest.Files), len(wantPaths), manifest.Files)
 	}
@@ -1355,7 +1458,7 @@ func TestSupportedLocalProofRulesSourceSnapshotSelection(t *testing.T) {
 	}
 	archiveSum := sha256.Sum256(archive)
 	if digest.Schema != "supported-local-source-snapshot-v1" || digest.SHA256 != hex.EncodeToString(archiveSum[:]) ||
-		digest.Size != len(archive) || digest.FileCount != len(wantPaths) || digest.TrackedCount != 3 || digest.UntrackedCount != 4 {
+		digest.Size != len(archive) || digest.FileCount != len(wantPaths) || digest.TrackedCount != 3 || digest.UntrackedCount != 9 {
 		t.Fatalf("source snapshot digest mismatch: %+v archive=%d", digest, len(archive))
 	}
 	manifestBytes, readErr := os.ReadFile(filepath.Join(evidence, "source-manifest.json"))
@@ -1481,8 +1584,8 @@ func TestSupportedLocalProofRulesSourceSnapshotFileRefusals(t *testing.T) {
 		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
 	})
 	t.Run("refuses undecodable filename", func(t *testing.T) {
-		if runtime.GOOS != "linux" {
-			t.Skip("this platform refuses non-UTF-8 filenames")
+		if runtime.GOOS == "darwin" {
+			t.Skip("macOS refuses non-UTF-8 test filenames")
 		}
 		repo := helperSupportedLocalProofRulesGitRepo(t, baseFiles(), []string{"main.go"})
 		if err := os.MkdirAll(filepath.Join(repo, "es"), 0o700); err != nil {
@@ -1542,7 +1645,7 @@ func TestSupportedLocalProofRulesSourceSnapshotFileRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := syscall.Mkfifo(path, 0o600); err != nil {
-			t.Skipf("FIFO unavailable on this platform: %v", err)
+			t.Fatalf("create FIFO: %v", err)
 		}
 		scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
 		stdout, stderr, err := runSupportedLocalProofRulesPython(t, "supported_local_proof_source_snapshot.py", nil, nil, "snapshot", repo, scratch, evidence)
@@ -1551,17 +1654,16 @@ func TestSupportedLocalProofRulesSourceSnapshotFileRefusals(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		bit  os.FileMode
-		bits int
 	}{
-		{"setuid source mode", os.ModeSetuid, 0o4000},
-		{"setgid source mode", os.ModeSetgid, 0o2000},
-		{"sticky source mode", os.ModeSticky, 0o1000},
+		{"setuid source mode", os.ModeSetuid},
+		{"setgid source mode", os.ModeSetgid},
+		{"sticky source mode", os.ModeSticky},
 	} {
 		test := test
 		t.Run("refuses "+test.name, func(t *testing.T) {
 			repo := helperSupportedLocalProofRulesGitRepo(t, baseFiles(), []string{"main.go"})
 			path := filepath.Join(repo, "main.go")
-			if err := os.Chmod(path, 0o600|os.FileMode(test.bits)); err != nil {
+			if err := os.Chmod(path, 0o600|test.bit); err != nil {
 				t.Fatal(err)
 			}
 			info, err := os.Lstat(path)
@@ -1569,7 +1671,7 @@ func TestSupportedLocalProofRulesSourceSnapshotFileRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 			if info.Mode()&test.bit == 0 {
-				t.Skipf("filesystem did not retain %s", test.name)
+				t.Fatalf("source mode %s was not retained after chmod", test.name)
 			}
 			scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
 			stdout, stderr, runErr := runSupportedLocalProofRulesPython(t, "supported_local_proof_source_snapshot.py", nil, nil, "snapshot", repo, scratch, evidence)
@@ -2248,7 +2350,7 @@ func TestSupportedLocalProofRulesProjectionInputPaths(t *testing.T) {
 		root := t.TempDir()
 		path := filepath.Join(root, "input.json")
 		if err := syscall.Mkfifo(path, 0o600); err != nil {
-			t.Skipf("FIFO unavailable on this platform: %v", err)
+			t.Fatalf("create FIFO: %v", err)
 		}
 		fifoFD, err := syscall.Open(path, syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 		if err != nil {
@@ -2423,9 +2525,9 @@ func TestSupportedLocalProofRulesProjectionOutputPaths(t *testing.T) {
 			}
 		}
 	})
-	t.Run("accepts result input over raw bound", func(t *testing.T) {
+	t.Run("accepts result input at exact bundle bound", func(t *testing.T) {
 		base := proofResultFixture(t, "")
-		padded := helperSupportedLocalProofRulesPadGzip(t, base, 5<<20)
+		padded := helperSupportedLocalProofRulesPadGzip(t, base, 16<<20)
 		root := t.TempDir()
 		input := filepath.Join(root, "result.tar.gz")
 		if err := os.WriteFile(input, padded, 0o600); err != nil {
@@ -2442,15 +2544,32 @@ func TestSupportedLocalProofRulesProjectionOutputPaths(t *testing.T) {
 		if err := json.Unmarshal(data, &parsed); err != nil {
 			t.Fatal(err)
 		}
-		if parsed["bundle_size"] != float64(5<<20) {
+		if parsed["bundle_size"] != float64(16<<20) {
 			t.Fatalf("padded result input bound: %v", parsed["bundle_size"])
+		}
+	})
+	t.Run("refuses result input one byte over bundle bound", func(t *testing.T) {
+		base := proofResultFixture(t, "")
+		padded := helperSupportedLocalProofRulesPadGzip(t, base, (16<<20)+1)
+		root := t.TempDir()
+		input := filepath.Join(root, "result.tar.gz")
+		if err := os.WriteFile(input, padded, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output := filepath.Join(root, "control-plane-normal-shell-result-evidence.json")
+		stdout, stderr, err := runSupportedLocalProofRulesPython(t, "supported_local_proof_projection.py", nil, nil, "result", input, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("over-bound result input left output")
 		}
 	})
 }
 
 type helperSupportedLocalProofRulesFetchResponses struct {
-	nodes   []byte
-	details map[string][]byte
+	nodes          []byte
+	details        map[string][]byte
+	redirectNodes  string
+	redirectDetail string
 }
 
 func TestSupportedLocalProofRulesNodeDetailsAdmissionAndBounds(t *testing.T) {
@@ -2482,8 +2601,27 @@ func TestSupportedLocalProofRulesNodeDetailsAdmissionAndBounds(t *testing.T) {
 	}
 	var fetchResponse atomic.Value
 	var detailRequests atomic.Int64
+	var redirectRequests atomic.Int64
 	server, material := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		responses := fetchResponse.Load().(*helperSupportedLocalProofRulesFetchResponses)
+		if responses.redirectNodes != "" && r.URL.Path == "/v1/nodes" {
+			http.Redirect(w, r, responses.redirectNodes, http.StatusFound)
+			return
+		}
+		if responses.redirectNodes == "/redirected-nodes" && r.URL.Path == "/redirected-nodes" {
+			redirectRequests.Add(1)
+			w.Write(responses.nodes)
+			return
+		}
+		if responses.redirectDetail != "" && strings.HasPrefix(r.URL.Path, "/v1/node/") {
+			http.Redirect(w, r, responses.redirectDetail, http.StatusFound)
+			return
+		}
+		if responses.redirectDetail == "/redirected-detail" && r.URL.Path == "/redirected-detail" {
+			redirectRequests.Add(1)
+			w.Write(validDetail)
+			return
+		}
 		if r.URL.Path == "/v1/nodes" {
 			w.Write(responses.nodes)
 			return
@@ -2501,6 +2639,7 @@ func TestSupportedLocalProofRulesNodeDetailsAdmissionAndBounds(t *testing.T) {
 		t.Helper()
 		fetchResponse.Store(&helperSupportedLocalProofRulesFetchResponses{nodes: nodesBody, details: details})
 		detailRequests.Store(0)
+		redirectRequests.Store(0)
 		root := t.TempDir()
 		output := filepath.Join(root, "node-details-safe.json")
 		stdout, stderr, err := runSupportedLocalProofRulesPython(t, "supported_local_proof_projection.py", nil,
@@ -2539,6 +2678,65 @@ func TestSupportedLocalProofRulesNodeDetailsAdmissionAndBounds(t *testing.T) {
 			"schema": "supported-local-node-details-safe-v1", "detail_count": 1,
 			"positive_compute_count": 1, "docker_healthy_count": 1,
 		})
+	})
+	t.Run("refuses redirect of node list", func(t *testing.T) {
+		fetchResponse.Store(&helperSupportedLocalProofRulesFetchResponses{
+			nodes: makeNodes(nodeA), details: map[string][]byte{nodeA: validDetail},
+			redirectNodes: "/redirected-nodes",
+		})
+		redirectRequests.Store(0)
+		root := t.TempDir()
+		output := filepath.Join(root, "node-details-safe.json")
+		stdout, stderr, err := runSupportedLocalProofRulesPython(t, "supported_local_proof_projection.py", nil,
+			[]string{"NOMAD_CACERT=" + material.caFile, "NOMAD_TOKEN_FILE="}, "fetch-node-details", server.URL, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if redirectRequests.Load() != 0 {
+			t.Fatalf("node list redirect target was requested %d times", redirectRequests.Load())
+		}
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("node list redirect left output")
+		}
+	})
+	t.Run("refuses redirect of node detail", func(t *testing.T) {
+		fetchResponse.Store(&helperSupportedLocalProofRulesFetchResponses{
+			nodes: makeNodes(nodeA), details: map[string][]byte{nodeA: validDetail},
+			redirectDetail: "/redirected-detail",
+		})
+		redirectRequests.Store(0)
+		root := t.TempDir()
+		output := filepath.Join(root, "node-details-safe.json")
+		stdout, stderr, err := runSupportedLocalProofRulesPython(t, "supported_local_proof_projection.py", nil,
+			[]string{"NOMAD_CACERT=" + material.caFile, "NOMAD_TOKEN_FILE="}, "fetch-node-details", server.URL, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if redirectRequests.Load() != 0 {
+			t.Fatalf("node detail redirect target was requested %d times", redirectRequests.Load())
+		}
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("node detail redirect left output")
+		}
+	})
+	t.Run("refuses TLS 1.2 server before any request", func(t *testing.T) {
+		var requests atomic.Int64
+		nodes := makeNodes(nodeA)
+		tls12 := httptestTLS12Server(t, material, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.URL.Path == "/v1/nodes" {
+				w.Write(nodes)
+				return
+			}
+			w.Write(validDetail)
+		}))
+		root := t.TempDir()
+		output := filepath.Join(root, "node-details-safe.json")
+		stdout, stderr, err := runSupportedLocalProofRulesPython(t, "supported_local_proof_projection.py", nil,
+			[]string{"NOMAD_CACERT=" + material.caFile, "NOMAD_TOKEN_FILE="}, "fetch-node-details", tls12.URL, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if requests.Load() != 0 {
+			t.Fatalf("TLS 1.2 server received %d requests", requests.Load())
+		}
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("TLS 1.2 fetch left output")
+		}
 	})
 	t.Run("refuses unsafe URLs before any request", func(t *testing.T) {
 		nodes := makeNodes(nodeA)
@@ -3012,6 +3210,16 @@ func TestSupportedLocalProofRulesCapturedResultBounds(t *testing.T) {
 		stdout, stderr, err := helperSupportedLocalProofRulesRunCaptured(t, guest, "")
 		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
 	})
+	t.Run("refuses padded result one byte over bundle bound", func(t *testing.T) {
+		guest := proofPhysicalTempDir(t)
+		bundle := helperSupportedLocalProofRulesPadGzip(t, proofResultFixture(t, ""), (16<<20)+1)
+		writeCapturedProofResultFixture(t, guest, bundle)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunCaptured(t, guest, "")
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(guest, helperSupportedLocalProofRulesCapturedResultName)); statErr == nil {
+			t.Fatal("over-bound padded result left output")
+		}
+	})
 	t.Run("accepts summary at exact raw bound", func(t *testing.T) {
 		guest, workdir, _ := helperSupportedLocalProofRulesCapturedFixture(t)
 		summary := proofExecutionLoopSummary(t, workdir, "run-fedcba9876543210", proofResultFixture(t, ""))
@@ -3144,6 +3352,22 @@ func TestSupportedLocalProofRulesCapturedResultSummaryAndLineage(t *testing.T) {
 		}},
 		{"refuses zero result bytes", func(t *testing.T, guest, workdir string) {
 			rewriteBothProofSummaries(t, guest, workdir, func(v map[string]any) { v["result_bytes"] = 0 })
+		}},
+		{"refuses zero result bytes with empty archive", func(t *testing.T, guest, workdir string) {
+			if err := os.Truncate(filepath.Join(workdir, "result.tar.gz"), 0); err != nil {
+				t.Fatal(err)
+			}
+			rewriteBothProofSummaries(t, guest, workdir, func(v map[string]any) { v["result_bytes"] = 0 })
+		}},
+		{"refuses summary size one more than result", func(t *testing.T, guest, workdir string) {
+			rewriteBothProofSummaries(t, guest, workdir, func(v map[string]any) {
+				v["result_bytes"] = int(v["result_bytes"].(float64)) + 1
+			})
+		}},
+		{"refuses summary size one less than result", func(t *testing.T, guest, workdir string) {
+			rewriteBothProofSummaries(t, guest, workdir, func(v map[string]any) {
+				v["result_bytes"] = int(v["result_bytes"].(float64)) - 1
+			})
 		}},
 		{"refuses negative result bytes", func(t *testing.T, guest, workdir string) {
 			rewriteBothProofSummaries(t, guest, workdir, func(v map[string]any) { v["result_bytes"] = -1 })
@@ -3619,5 +3843,332 @@ func TestSupportedLocalProofRulesResultArchiveShape(t *testing.T) {
 	})
 	t.Run("refuses truncated outer gzip trailer", func(t *testing.T) {
 		run(t, base[:len(base)-8], true)
+	})
+	t.Run("refuses second gzip member after result", func(t *testing.T) {
+		second := helperSupportedLocalProofRulesGzipBytes(t, []byte("second member"))
+		run(t, append(append([]byte{}, base...), second...), true)
+	})
+	t.Run("refuses single byte after result gzip", func(t *testing.T) {
+		run(t, append(append([]byte{}, base...), 'X'), true)
+	})
+}
+
+func helperSupportedLocalProofRulesPythonLiteral(t *testing.T, value string) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func helperSupportedLocalProofRulesRunStandIn(t *testing.T, helper, prefix string, input []byte, args ...string) ([]byte, []byte, error) {
+	t.Helper()
+	script := helperSupportedLocalProofRulesPythonLiteral(t, proofBoundaryHelper(t, helper))
+	wrapper := prefix + "\nscript = " + script +
+		"\nsys.argv = [script] + sys.argv[1:]\nimport runpy\nrunpy.run_path(script, run_name=\"__main__\")\n"
+	root := t.TempDir()
+	wrapperPath := filepath.Join(root, "stand_in.py")
+	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("python3", append([]string{"-I", wrapperPath}, args...)...)
+	command.Dir = executionPlatformRepoRoot(t)
+	command.Stdin = bytes.NewReader(input)
+	command.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func helperSupportedLocalProofRulesRunFstatStandIn(
+	t *testing.T, helper, targetOpen string, callNumber int, requireCreate bool,
+	input []byte, args ...string,
+) ([]byte, []byte, error) {
+	t.Helper()
+	pythonBool := "False"
+	if requireCreate {
+		pythonBool = "True"
+	}
+	prefix := fmt.Sprintf(`import os, sys
+target_open = %s
+call_number = %d
+require_create = %s
+real_open = os.open
+real_fstat = os.fstat
+real_close = os.close
+tagged = set()
+calls = {}
+def stand_in_open(*args, **kwargs):
+    fd = real_open(*args, **kwargs)
+    if args:
+        try:
+            name = os.fspath(args[0])
+        except TypeError:
+            name = None
+        if name == target_open:
+            is_create = len(args) > 1 and (args[1] & os.O_CREAT) != 0
+            if is_create == require_create:
+                tagged.add(fd)
+    return fd
+def stand_in_close(fd):
+    try:
+        return real_close(fd)
+    finally:
+        tagged.discard(fd)
+        calls.pop(fd, None)
+def stand_in_fstat(fd):
+    result = real_fstat(fd)
+    if fd in tagged:
+        calls[fd] = calls.get(fd, 0) + 1
+        if calls[fd] == call_number:
+            values = list(tuple(result))
+            values[1] = values[1] + 1
+            return os.stat_result(tuple(values))
+    return result
+os.open = stand_in_open
+os.fstat = stand_in_fstat
+os.close = stand_in_close`,
+		helperSupportedLocalProofRulesPythonLiteral(t, targetOpen), callNumber, pythonBool)
+	return helperSupportedLocalProofRulesRunStandIn(t, helper, prefix, input, args...)
+}
+
+func helperSupportedLocalProofRulesRunLstatStandIn(
+	t *testing.T, helper, targetPath string, callNumber int, input []byte, args ...string,
+) ([]byte, []byte, error) {
+	t.Helper()
+	prefix := fmt.Sprintf(`import os, sys
+target_path = %s
+call_number = %d
+real_lstat = os.lstat
+lstat_calls = [0]
+def stand_in_lstat(path, *args, **kwargs):
+    result = real_lstat(path, *args, **kwargs)
+    try:
+        name = os.fspath(path)
+    except TypeError:
+        name = None
+    if name == target_path:
+        lstat_calls[0] = lstat_calls[0] + 1
+        if lstat_calls[0] == call_number:
+            values = list(tuple(result))
+            values[1] = values[1] + 1
+            return os.stat_result(tuple(values))
+    return result
+os.lstat = stand_in_lstat`,
+		helperSupportedLocalProofRulesPythonLiteral(t, targetPath), callNumber)
+	return helperSupportedLocalProofRulesRunStandIn(t, helper, prefix, input, args...)
+}
+
+func helperSupportedLocalProofRulesRunListdirStandIn(t *testing.T, helper, targetDir string, input []byte, args ...string) ([]byte, []byte, error) {
+	t.Helper()
+	prefix := fmt.Sprintf(`import os, sys
+target_dir = %s
+real_open = os.open
+real_listdir = os.listdir
+tagged = set()
+calls = {}
+def stand_in_open(*args, **kwargs):
+    fd = real_open(*args, **kwargs)
+    if args:
+        try:
+            name = os.fspath(args[0])
+        except TypeError:
+            name = None
+        if name == target_dir:
+            tagged.add(fd)
+    return fd
+def stand_in_listdir(*args, **kwargs):
+    result = real_listdir(*args, **kwargs)
+    if args and isinstance(args[0], int) and args[0] in tagged:
+        calls[args[0]] = calls.get(args[0], 0) + 1
+        if calls[args[0]] == 2:
+            return list(result) + ["stand-in-extra"]
+    return result
+os.open = stand_in_open
+os.listdir = stand_in_listdir`,
+		helperSupportedLocalProofRulesPythonLiteral(t, targetDir))
+	return helperSupportedLocalProofRulesRunStandIn(t, helper, prefix, input, args...)
+}
+
+func helperSupportedLocalProofRulesRunPadArchiveStandIn(t *testing.T, helper string, target int, input []byte, args ...string) ([]byte, []byte, error) {
+	t.Helper()
+	prefix := fmt.Sprintf(`import io, sys
+pad_target = %d
+class PaddedBytesIO(io.BytesIO):
+    def getvalue(self):
+        data = super().getvalue()
+        if len(data) > 0 and len(data) < pad_target:
+            return data + b"\x00" * (pad_target - len(data))
+        return data
+io.BytesIO = PaddedBytesIO`, target)
+	return helperSupportedLocalProofRulesRunStandIn(t, helper, prefix, input, args...)
+}
+
+func TestSupportedLocalProofRulesChangedInputStandIns(t *testing.T) {
+	t.Run("projection input opened identity changed", func(t *testing.T) {
+		root := t.TempDir()
+		inputPath := filepath.Join(root, "input.json")
+		if err := os.WriteFile(inputPath, []byte(`{"config":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output := filepath.Join(root, "nomad-agent-safe.json")
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_projection.py", inputPath, 1, false, nil,
+			"host-agent", inputPath, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("changed input opening left output")
+		}
+	})
+	t.Run("projection input final identity changed", func(t *testing.T) {
+		root := t.TempDir()
+		inputPath := filepath.Join(root, "input.json")
+		if err := os.WriteFile(inputPath, []byte(`{"config":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		output := filepath.Join(root, "nomad-agent-safe.json")
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_projection.py", inputPath, 2, false, nil,
+			"host-agent", inputPath, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("changed input after read left output")
+		}
+	})
+	t.Run("projection bound file opened identity changed", func(t *testing.T) {
+		guest, _, _ := helperSupportedLocalProofRulesCapturedFixture(t)
+		output := filepath.Join(guest, helperSupportedLocalProofRulesCapturedResultName)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_projection.py", "control-plane-normal-shell-summary.json",
+			1, false, nil, "captured-result", guest, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("changed bound file opening left output")
+		}
+	})
+	t.Run("projection bound file final identity changed", func(t *testing.T) {
+		guest, _, _ := helperSupportedLocalProofRulesCapturedFixture(t)
+		output := filepath.Join(guest, helperSupportedLocalProofRulesCapturedResultName)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_projection.py", "control-plane-normal-shell-summary.json",
+			2, false, nil, "captured-result", guest, output)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_projection.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(output); statErr == nil {
+			t.Fatal("changed bound file after read left output")
+		}
+	})
+	t.Run("host manifest evidence opened identity changed", func(t *testing.T) {
+		root := helperSupportedLocalProofRulesSimpleManifestRoot(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_host_manifest.py", "proof-metadata.json", 1, false, nil,
+			"finalize", root)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_host_manifest.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(root, "host-evidence-manifest.json")); statErr == nil {
+			t.Fatal("changed host evidence opening left manifest")
+		}
+	})
+	t.Run("host manifest evidence final identity changed", func(t *testing.T) {
+		root := helperSupportedLocalProofRulesSimpleManifestRoot(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_host_manifest.py", "proof-metadata.json", 2, false, nil,
+			"finalize", root)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_host_manifest.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(root, "host-evidence-manifest.json")); statErr == nil {
+			t.Fatal("changed host evidence after read left manifest")
+		}
+	})
+	t.Run("source private directory identity changed", func(t *testing.T) {
+		repo := helperSupportedLocalProofRulesGitRepo(t, map[string]string{"main.go": "package main\n"}, []string{"main.go"})
+		scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_source_snapshot.py", scratch, 1, false, nil,
+			"snapshot", repo, scratch, evidence)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(evidence, "source-manifest.json")); statErr == nil {
+			t.Fatal("changed private directory identity wrote manifest")
+		}
+	})
+	t.Run("source scratch final identity changed", func(t *testing.T) {
+		scratch, identity := helperSupportedLocalProofRulesCreateScratch(t, "proof-standin")
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_source_snapshot.py", scratch, 2, false, nil,
+			"cleanup-scratch", scratch, identity)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(scratch); statErr != nil {
+			t.Fatalf("changed scratch final identity removed scratch: %v", statErr)
+		}
+	})
+	t.Run("source scratch path identity changed", func(t *testing.T) {
+		scratch, identity := helperSupportedLocalProofRulesCreateScratch(t, "proof-standin")
+		stdout, stderr, err := helperSupportedLocalProofRulesRunLstatStandIn(
+			t, "supported_local_proof_source_snapshot.py", scratch, 2, nil,
+			"cleanup-scratch", scratch, identity)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(scratch); statErr != nil {
+			t.Fatalf("changed scratch path identity removed scratch: %v", statErr)
+		}
+	})
+	t.Run("source file opened identity changed", func(t *testing.T) {
+		repo := helperSupportedLocalProofRulesGitRepo(t, map[string]string{"main.go": "package main\n"}, []string{"main.go"})
+		scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_source_snapshot.py", "main.go", 1, false, nil,
+			"snapshot", repo, scratch, evidence)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(evidence, "source-manifest.json")); statErr == nil {
+			t.Fatal("changed source opening wrote manifest")
+		}
+	})
+	t.Run("source file final identity changed", func(t *testing.T) {
+		repo := helperSupportedLocalProofRulesGitRepo(t, map[string]string{"main.go": "package main\n"}, []string{"main.go"})
+		scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_source_snapshot.py", "main.go", 2, false, nil,
+			"snapshot", repo, scratch, evidence)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(evidence, "source-manifest.json")); statErr == nil {
+			t.Fatal("changed source after read wrote manifest")
+		}
+	})
+	t.Run("host manifest reopened identity changed", func(t *testing.T) {
+		root := helperSupportedLocalProofRulesSimpleManifestRoot(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunFstatStandIn(
+			t, "supported_local_proof_host_manifest.py", "host-evidence-manifest.json",
+			1, true, nil, "finalize", root)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_host_manifest.py", stdout, stderr, err)
+	})
+	t.Run("host manifest directory changed during finalize", func(t *testing.T) {
+		root := helperSupportedLocalProofRulesSimpleManifestRoot(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunListdirStandIn(t, "supported_local_proof_host_manifest.py", root, nil, "finalize", root)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_host_manifest.py", stdout, stderr, err)
+	})
+	t.Run("source snapshot archive exact bound", func(t *testing.T) {
+		repo := helperSupportedLocalProofRulesGitRepo(t, map[string]string{"main.go": "package main\n"}, []string{"main.go"})
+		scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunPadArchiveStandIn(
+			t, "supported_local_proof_source_snapshot.py", 64<<20, nil,
+			"snapshot", repo, scratch, evidence)
+		requireSupportedLocalProofRulesSuccess(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		info, statErr := os.Lstat(filepath.Join(scratch, "host-repo-snapshot.tar.gz"))
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Size() != 64<<20 {
+			t.Fatalf("padded snapshot archive size: got=%d want=%d", info.Size(), 64<<20)
+		}
+	})
+	t.Run("source snapshot archive one over bound", func(t *testing.T) {
+		repo := helperSupportedLocalProofRulesGitRepo(t, map[string]string{"main.go": "package main\n"}, []string{"main.go"})
+		scratch, evidence := helperSupportedLocalProofRulesMakeDirs(t)
+		stdout, stderr, err := helperSupportedLocalProofRulesRunPadArchiveStandIn(
+			t, "supported_local_proof_source_snapshot.py", (64<<20)+1, nil,
+			"snapshot", repo, scratch, evidence)
+		requireSupportedLocalProofRulesRefusal(t, "supported_local_proof_source_snapshot.py", stdout, stderr, err)
+		if _, statErr := os.Lstat(filepath.Join(scratch, "host-repo-snapshot.tar.gz")); statErr == nil {
+			t.Fatal("over-bound snapshot archive was written")
+		}
 	})
 }

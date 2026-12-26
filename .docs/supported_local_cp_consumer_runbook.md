@@ -210,7 +210,7 @@ normal-shell labeled summaries retain their separate validated public
 `run-[0-9a-f]{16}` IDs. Each labeled fixed Nomad execution projection retains
 that run ID, `exec-<run_id>` job ID, bounded allocation ID, and the two
 observation booleans. Raw Nomad responses and logs remain excluded. The
-node-detail helper admits only a parsed `http` or `https` loopback
+node-detail helper admits only a parsed `https` loopback
 `127.0.0.1` authority with an explicit port, no userinfo, and no query,
 fragment, or non-root path. It enforces per-response and aggregate byte bounds
 and projects counters incrementally.
