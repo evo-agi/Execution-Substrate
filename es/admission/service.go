@@ -76,6 +76,8 @@ const (
 	codeResultUnavailable               = "result_unavailable"
 	codeResultNotFound                  = "result_not_found"
 	codeResultTooLarge                  = "result_too_large"
+	codeResultIncomplete                = "result_incomplete"
+	codeResultLost                      = "result_lost"
 	codeMountConflict                   = "mount_conflict"
 	codeMountArtifactInvalid            = "mount_artifact_invalid"
 )

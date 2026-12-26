@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/ownershipnorm"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,17 +36,18 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 		keyID:     "test_key",
 		runID:     "run-0123456789abcdef",
 		submitter: sha256.Sum256([]byte(testGrantCaller)),
+		end:       ownershipnorm.WorkloadTimedOut,
 		root:      custodyIdentity{Device: 1, Inode: 2, Mode: unix.S_IFDIR},
 		run:       custodyIdentity{Device: 1, Inode: 3, Mode: unix.S_IFDIR},
 		final:     custodyIdentity{Device: 1, Inode: 4, Mode: unix.S_IFREG},
 		length:    17,
 		digest:    sha256.Sum256([]byte("synthetic payload")),
 	}
-	encoded := auth.encodeRecord(record)
+	encoded := auth.encodeRecord(retainedResultRecordCurrent, record)
 	if len(encoded) > retainedResultRecordMaxBytes {
 		t.Fatalf("record exceeded bounded format: %d", len(encoded))
 	}
-	got, err := auth.verifyRecord(encoded)
+	got, err := auth.verifyRecord(retainedResultRecordCurrent, encoded)
 	if err != nil || got != record {
 		t.Fatalf("canonical record did not verify: got=%+v err=%v", got, err)
 	}
@@ -57,22 +59,23 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 		{"trailing", append(bytes.Clone(encoded), '\n')},
 		{"forged", bytes.Replace(bytes.Clone(encoded), []byte("length=0000000000000011"), []byte("length=0000000000000012"), 1)},
 		{"forged submitter", bytes.Replace(bytes.Clone(encoded), []byte(hex.EncodeToString(record.submitter[:])), []byte(hex.EncodeToString(testRunSubmitterDigestOf(testOtherCaller))), 1)},
-		{"unknown version", bytes.Replace(bytes.Clone(encoded), []byte("commit-v2"), []byte("commit-v3"), 1)},
+		{"forged workload end", bytes.Replace(bytes.Clone(encoded), []byte("workload_end=timed_out"), []byte("workload_end=exited"), 1)},
+		{"unknown version", bytes.Replace(bytes.Clone(encoded), []byte("commit-v3"), []byte("commit-v4"), 1)},
 		{"oversized", bytes.Repeat([]byte{'x'}, retainedResultRecordMaxBytes+1)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := auth.verifyRecord(test.data); err == nil {
+			if _, err := auth.verifyRecord(retainedResultRecordCurrent, test.data); err == nil {
 				t.Fatal("invalid completion record authenticated")
 			}
 		})
 	}
 	wrongKey := *auth
 	wrongKey.key[0] ^= 1
-	if _, err := wrongKey.verifyRecord(encoded); err == nil {
+	if _, err := wrongKey.verifyRecord(retainedResultRecordCurrent, encoded); err == nil {
 		t.Fatal("different key authenticated an existing record")
 	}
 	var absent *retainedResultAuthenticator
-	if _, err := absent.verifyRecord(encoded); err == nil {
+	if _, err := absent.verifyRecord(retainedResultRecordCurrent, encoded); err == nil {
 		t.Fatal("nil verifier authenticated a record")
 	}
 	for _, test := range []struct {
@@ -84,7 +87,7 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 	} {
 		invalid := record
 		test.change(&invalid)
-		if _, err := auth.verifyRecord(auth.encodeRecord(invalid)); err == nil {
+		if _, err := auth.verifyRecord(retainedResultRecordCurrent, auth.encodeRecord(retainedResultRecordCurrent, invalid)); err == nil {
 			t.Fatalf("signed record with %s authenticated", test.name)
 		}
 	}
@@ -98,7 +101,7 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 	if bytes.Equal(uppercaseMAC, encoded) {
 		t.Fatal("fixture MAC had no lowercase hex letters")
 	}
-	if _, err := auth.verifyRecord(uppercaseMAC); err == nil {
+	if _, err := auth.verifyRecord(retainedResultRecordCurrent, uppercaseMAC); err == nil {
 		t.Fatal("noncanonical uppercase MAC authenticated a record")
 	}
 	signedPayload := encoded[:bytes.LastIndex(encoded, []byte("mac="))]
@@ -106,7 +109,12 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 		name    string
 		payload []byte
 	}{
-		{"signed unknown version", bytes.Replace(bytes.Clone(signedPayload), []byte("commit-v2"), []byte("commit-v3"), 1)},
+		{"signed unknown version", bytes.Replace(bytes.Clone(signedPayload), []byte("commit-v3"), []byte("commit-v4"), 1)},
+		{"signed earlier version with a workload end", bytes.Replace(bytes.Clone(signedPayload), []byte("commit-v3"), []byte("commit-v2"), 1)},
+		{"signed without the workload end line", bytes.Replace(bytes.Clone(signedPayload), []byte("workload_end=timed_out\n"), nil, 1)},
+		{"signed unknown workload end", bytes.Replace(bytes.Clone(signedPayload), []byte("workload_end=timed_out"), []byte("workload_end=finished"), 1)},
+		{"signed empty workload end", bytes.Replace(bytes.Clone(signedPayload), []byte("workload_end=timed_out"), []byte("workload_end="), 1)},
+		{"signed only the first line", signedPayload[:bytes.IndexByte(signedPayload, '\n')+1]},
 		{"signed uppercase digest", bytes.Replace(bytes.Clone(signedPayload), []byte("sha256="+hex.EncodeToString(record.digest[:])), []byte("sha256=A"+hex.EncodeToString(record.digest[:])[1:]), 1)},
 		{"signed duplicate field", append(bytes.Clone(signedPayload), []byte("length=0000000000000011\n")...)},
 		{"signed uppercase submitter", bytes.Replace(bytes.Clone(signedPayload), []byte("submitter_sha256="+hex.EncodeToString(record.submitter[:])), []byte("submitter_sha256="+strings.ToUpper(hex.EncodeToString(record.submitter[:]))), 1)},
@@ -119,7 +127,7 @@ func TestRetainedResultAuthRecordRejectsNoncanonicalAndUnauthenticatedBytes(t *t
 			mac := hmac.New(sha256.New, auth.key[:])
 			_, _ = mac.Write(test.payload)
 			signed := append(bytes.Clone(test.payload), []byte("mac="+hex.EncodeToString(mac.Sum(nil))+"\n")...)
-			if _, err := auth.verifyRecord(signed); err == nil {
+			if _, err := auth.verifyRecord(retainedResultRecordCurrent, signed); err == nil {
 				t.Fatal("authenticated but noncanonical completion record was accepted")
 			}
 		})
@@ -354,7 +362,7 @@ func TestRetainedResultAuthPublicReaderRejectsIncompleteAndAlteredPairs(t *testi
 		mutate func(t *testing.T, service *Service, locator executionLocator)
 	}{
 		{"unmarked final", func(t *testing.T, s *Service, l executionLocator) {
-			if err := os.Remove(filepath.Join(s.retainedResultRunDir(l), retainedResultRecordFileName)); err != nil {
+			if err := os.Remove(filepath.Join(s.retainedResultRunDir(l), retainedResultRecordCurrent.fileName)); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -364,7 +372,7 @@ func TestRetainedResultAuthPublicReaderRejectsIncompleteAndAlteredPairs(t *testi
 			}
 		}},
 		{"forged record", func(t *testing.T, s *Service, l executionLocator) {
-			path := filepath.Join(s.retainedResultRunDir(l), retainedResultRecordFileName)
+			path := filepath.Join(s.retainedResultRunDir(l), retainedResultRecordCurrent.fileName)
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -455,12 +463,12 @@ func TestRetainedResultReviewHeldFileRejectsLateMetadataChange(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
 			writeRetainedResultBundleBytes(t, service, locator, []byte("synthetic committed bytes"))
 			finalPath := service.retainedResultBundlePath(locator)
-			recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+			recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 			recordBytes, err := os.ReadFile(recordPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			record, err := service.resultAuth.verifyRecord(recordBytes)
+			record, err := service.resultAuth.verifyRecord(retainedResultRecordCurrent, recordBytes)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -521,11 +529,11 @@ func TestRetainedResultAuthCrossRunRecordIsUnavailable(t *testing.T) {
 	second := newExecutionLocatorFromRunID("run-fedcba9876543210")
 	writeRetainedResultBundleBytes(t, service, first, []byte("shared bytes"))
 	writeRetainedResultBundleBytes(t, service, second, []byte("shared bytes"))
-	firstRecord, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(first), retainedResultRecordFileName))
+	firstRecord, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(first), retainedResultRecordCurrent.fileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(service.retainedResultRunDir(second), retainedResultRecordFileName), firstRecord, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(service.retainedResultRunDir(second), retainedResultRecordCurrent.fileName), firstRecord, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	withSubmitterJob(t, service)
@@ -537,7 +545,7 @@ func TestRetainedResultAuthCrossRunRecordIsUnavailable(t *testing.T) {
 
 func TestRetainedResultAuthPreexistingUnmarkedFinalIsNeverAdopted(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
-	custody, _ := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("stable result"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +555,7 @@ func TestRetainedResultAuthPreexistingUnmarkedFinalIsNeverAdopted(t *testing.T) 
 	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
 		t.Fatalf("first retention: %t %v", retained, err)
 	}
-	recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+	recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 	if err := os.Remove(recordPath); err != nil {
 		t.Fatal(err)
 	}
@@ -567,7 +575,7 @@ func TestRetainedResultAuthPreexistingUnmarkedFinalIsNeverAdopted(t *testing.T) 
 func TestRetainedResultAuthRecordHasNoSecretOrKeyPath(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
 	writeRetainedResultBundleBytes(t, service, locator, []byte("synthetic committed bytes"))
-	data, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+	data, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,12 +587,12 @@ func TestRetainedResultAuthRecordHasNoSecretOrKeyPath(t *testing.T) {
 func TestRetainedResultRecordIsBoundToRunIDAndDirectoryIdentities(t *testing.T) {
 	service, locator, _ := newResultTestService(t)
 	writeRetainedResultBundleBytes(t, service, locator, []byte("bound result"))
-	recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+	recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 	original, err := os.ReadFile(recordPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record, err := service.resultAuth.verifyRecord(original)
+	record, err := service.resultAuth.verifyRecord(retainedResultRecordCurrent, original)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +612,7 @@ func TestRetainedResultRecordIsBoundToRunIDAndDirectoryIdentities(t *testing.T) 
 			}
 			altered.root.Inode += test.rootInode
 			altered.run.Inode += test.runInode
-			if err := os.WriteFile(recordPath, service.resultAuth.encodeRecord(altered), 0o600); err != nil {
+			if err := os.WriteFile(recordPath, service.resultAuth.encodeRecord(retainedResultRecordCurrent, altered), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			withSubmitterJob(t, service)
@@ -618,7 +626,7 @@ func TestRetainedResultRecordIsBoundToRunIDAndDirectoryIdentities(t *testing.T) 
 
 func TestRetainedResultRecordPublicationChecksBoundsAndExistingRecord(t *testing.T) {
 	directory, runPath := newRetainedResultDirectoryFixture(t)
-	recordPath := filepath.Join(runPath, retainedResultRecordFileName)
+	recordPath := filepath.Join(runPath, retainedResultRecordCurrent.fileName)
 	for _, data := range [][]byte{nil, bytes.Repeat([]byte{'x'}, retainedResultRecordMaxBytes+1)} {
 		if err := directory.publishRetainedResultRecord(data); err == nil {
 			t.Fatal("invalid record data was published")
@@ -693,7 +701,7 @@ func TestRetainedResultRecordPublicationRevalidatesBeforeEachEffect(t *testing.T
 				t.Fatalf("revalidation failure = %v, want injected", err)
 			}
 			matches, _ := filepath.Glob(filepath.Join(runPath, ".commit-*"))
-			_, recordErr := os.Lstat(filepath.Join(runPath, retainedResultRecordFileName))
+			_, recordErr := os.Lstat(filepath.Join(runPath, retainedResultRecordCurrent.fileName))
 			if recordErr == nil || (len(matches) > 0) != test.wantTemp || (test.emptyAtFail && len(tempContent) != 0) {
 				t.Fatalf("failed publication left record=%v temporaries=%d content=%q", recordErr, len(matches), tempContent)
 			}

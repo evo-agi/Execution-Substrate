@@ -238,7 +238,7 @@ func TestOutputOverALimitSaysToRunAgainWithLess(t *testing.T) {
 	// The runbook's matrix names this category by its longer label.
 	requireRunbookAdvice(t, "execution outcome after successful submit",
 		[]string{
-			"or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`)",
+			"or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`), because it cannot show that the log is complete (`409 logs_incomplete`), because the result may be incomplete (`409 result_incomplete`), or because no result can come (`409 result_lost`).",
 			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging.",
 		},
 		"operator misuse / invalid input |")
@@ -266,10 +266,41 @@ func TestIncompleteLogSaysHowToSeeWhatThereIs(t *testing.T) {
 	}
 	requireRunbookAdvice(t, "execution outcome after successful submit",
 		[]string{
-			"or because it cannot show that the log is complete (`409 logs_incomplete`).",
+			"because it cannot show that the log is complete (`409 logs_incomplete`),",
 			"For `409 logs_incomplete`, asking again gives the same answer too: to see what there is of the log, request `/v1/executions/<run_id>/logs?allow_incomplete=true`; to get all of it, run the work again with less output, or write the output to `/execution/run/result`.",
 		},
 		"operator misuse / invalid input |")
+}
+
+// ES has the incomplete result and gives it to a caller that asks for it,
+// so running it again is not the only way. A lost result never comes, so
+// asking again is none.
+func TestResultOfARunThatDidNotFinishSaysWhatHelps(t *testing.T) {
+	for _, tc := range []struct{ code, advice, runbook string }{
+		{
+			"result_incomplete",
+			"The run's result may be incomplete, because the run was stopped or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ",
+			"For `409 result_incomplete`, the result may be incomplete: ask with `GET /v1/executions/{run_id}/result?allow_incomplete=true` to get what is there.",
+		},
+		{
+			"result_lost",
+			"The run is over and never handed its files back, so asking again gives the same answer: if you still need the result, submit the run again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ",
+			"For `409 result_lost`, the run ended without handing its files back: if you still need the result, submit the run again; the files are still in the retained staging.",
+		},
+	} {
+		responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"`+tc.code+`","message":"it says why"}`)
+		output, err := runClientFailuresFunction(t, "client_report_http_failure", "result", "409", responsePath)
+		if err != nil {
+			t.Fatalf("report: %v\n%s", err, output)
+		}
+		if !strings.Contains(output, "failure category: execution failure after successful submit\n") || !strings.Contains(output, "message: it says why\n") {
+			t.Errorf("%s: output lacks the category or the message:\n%s", tc.code, output)
+		}
+		if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, tc.advice) {
+			t.Errorf("%s: next step = %q, want it to start with %q", tc.code, next, tc.advice)
+		}
+		requireRunbookAdvice(t, "execution outcome after successful submit", []string{tc.runbook}, "operator misuse / invalid input |")
+	}
 }
 
 func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testing.T) {

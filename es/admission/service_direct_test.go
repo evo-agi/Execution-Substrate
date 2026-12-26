@@ -455,7 +455,7 @@ func TestRetainedResultReviewStartupNaturalDirectoryMask(t *testing.T) {
 		t.Fatalf("qualified mask %s refused startup: %v", mask, err)
 	}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
-	custody, _ := claimTestStagingCustody(t, stage, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, stage, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("qualified"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestRetainedResultReviewFreshServiceReopensPersistedResultWithReloadedKey(t
 		t.Fatalf("first service startup: %v", err)
 	}
 	locator := newExecutionLocatorFromRunID("run-0123456789abcdef")
-	custody, _ := claimTestStagingCustody(t, stage, locator.RunID)
+	custody, _ := claimFinishedRunCustody(t, stage, locator.RunID)
 	if err := custody.writeFile("run/result/summary.txt", []byte("persisted"), stableStageFileMode); err != nil {
 		t.Fatal(err)
 	}

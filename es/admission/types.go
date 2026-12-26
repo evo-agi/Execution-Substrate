@@ -1,5 +1,7 @@
 package admission
 
+import "execution-substrate/es/internal/ownershipnorm"
+
 type ExecutionMode string
 
 const (
@@ -177,7 +179,10 @@ type ExecutionLogsResult struct {
 type ExecutionResultBundle struct {
 	MediaType       string
 	OutcomeEvidence ExecutionOutcomeEvidence
-	Payload         []byte
+	// WorkloadEnd is how the run's workload ended. The result may be
+	// incomplete unless it ended by itself.
+	WorkloadEnd ownershipnorm.WorkloadEnd
+	Payload     []byte
 }
 
 type ErrorResponse struct {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"execution-substrate/internal/pathtrust"
 )
@@ -100,12 +101,14 @@ func newResolvedRuntimeCommand(workloadArgv []string, timeoutSeconds int, superv
 }
 
 // agentSupervisorOptions tell the supervisor of a run on the agent profile
-// that the run has no identity, which folders to create for the workload
-// alone, and which to close to it: those Nomad's Docker driver mounts into
+// that the run has no identity, how long the workload has to finish when it is
+// told to stop, which folders to create for the workload alone, and which to
+// close to it: those Nomad's Docker driver mounts into
 // every container. Nomad's own API socket is in /secrets.
 func agentSupervisorOptions() []string {
 	return []string{
 		"--no-identity",
+		"--time-to-finish-seconds", strconv.Itoa(int(agentTimeToFinish / time.Second)),
 		"--private-dir", executionRuntimeHomeDir,
 		"--private-dir", executionRuntimeTemporaryDir,
 		"--closed-dir", "/alloc",

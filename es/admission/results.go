@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"execution-substrate/es/internal/ownershipnorm"
 	"execution-substrate/es/internal/runend"
 	"execution-substrate/es/internal/runstart"
 
@@ -35,9 +36,27 @@ const (
 	maximumResultFolderLevels = 128
 )
 
-var errResultTooLarge = errors.New("execution result is over a result limit")
+var (
+	errResultTooLarge = errors.New("execution result is over a result limit")
+	// errResultNotHandedBack says that a run that is over has started and left
+	// no hand-back marker, so none can come any more.
+	errResultNotHandedBack = errors.New("the run ended without handing its files back")
+)
 
+// Result returns the result of a run whose workload ended by itself. Any other
+// may be incomplete and is refused, so a caller that knows nothing of such
+// results never takes one for a complete result.
 func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
+	return s.result(ctx, runID, false)
+}
+
+// ResultAllowingIncomplete returns a run's result however its workload ended.
+// The bundle's WorkloadEnd says how.
+func (s *Service) ResultAllowingIncomplete(ctx context.Context, runID string) (ExecutionResultBundle, *Error) {
+	return s.result(ctx, runID, true)
+}
+
+func (s *Service) result(ctx context.Context, runID string, allowIncomplete bool) (ExecutionResultBundle, *Error) {
 	locator, err := resolveExecutionLocator(runID)
 	if err != nil {
 		return ExecutionResultBundle{}, err
@@ -46,7 +65,7 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	submitter := runSubmitterFrom(ctx)
 	bundle, retained, runPair, retainedErr := s.readRetainedResultPair(locator, submitter)
 	if retained {
-		return bundle, nil
+		return releaseResult(bundle, allowIncomplete)
 	}
 	if retainedErr != nil && !runPair {
 		// The results root failed before ES opened this run's folder: every
@@ -88,12 +107,15 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 		if errors.Is(retainErr, errResultTooLarge) {
 			return ExecutionResultBundle{}, resultTooLargeError()
 		}
+		if errors.Is(retainErr, errResultNotHandedBack) {
+			return ExecutionResultBundle{}, resultLostError()
+		}
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
 	} else if !retained {
 		return ExecutionResultBundle{}, &Error{
 			Status:  http.StatusNotFound,
 			Code:    codeResultNotFound,
-			Message: "execution completed without a retained result bundle",
+			Message: "ES has no result of this run: it wrote no file to /execution/run/result, or its staging folder is gone",
 		}
 	}
 
@@ -103,6 +125,14 @@ func (s *Service) Result(ctx context.Context, runID string) (ExecutionResultBund
 	}
 	if !ok {
 		return ExecutionResultBundle{}, resultUnavailableError("execution result bundle is not available")
+	}
+	return releaseResult(bundle, allowIncomplete)
+}
+
+// releaseResult is the one way a result leaves the service.
+func releaseResult(bundle ExecutionResultBundle, allowIncomplete bool) (ExecutionResultBundle, *Error) {
+	if bundle.WorkloadEnd.ResultMayBeIncomplete() && !allowIncomplete {
+		return ExecutionResultBundle{}, resultIncompleteError(bundle.WorkloadEnd)
 	}
 	return bundle, nil
 }
@@ -165,12 +195,18 @@ func (s *Service) readRunFolderOnce(locator executionLocator) (runFolder, error)
 	if !errors.Is(err, unix.ENOENT) {
 		return runFolder{}, err
 	}
+	started, err := startRecorded(platformFD)
+	return runFolder{mayHaveStarted: started}, err
+}
+
+// startRecorded says whether the supervisor recorded the run's one start.
+func startRecorded(platformFD int) (bool, error) {
 	var start unix.Stat_t
-	err = unix.Fstatat(platformFD, runstart.FileName, &start, unix.AT_SYMLINK_NOFOLLOW)
+	err := unix.Fstatat(platformFD, runstart.FileName, &start, unix.AT_SYMLINK_NOFOLLOW)
 	if errors.Is(err, unix.ENOENT) {
-		return runFolder{}, nil
+		return false, nil
 	}
-	return runFolder{mayHaveStarted: true}, err
+	return err == nil, err
 }
 
 // readRunEnd reads the supervisor's record of the run's end, which only owner
@@ -208,7 +244,9 @@ func (s *Service) maybeRetainTerminalResult(locator executionLocator, submitter 
 
 // retainTerminalResult retains the run's result for submitter, whom the
 // caller has already checked against the run's job (runSubmitterError): the
-// record it publishes binds the result to that submitter.
+// record it publishes binds the result to that submitter. The run must be over
+// (observeRun): only then does a missing hand-back marker mean that no result
+// can come.
 func (s *Service) retainTerminalResult(locator executionLocator, submitter runSubmitter) (bool, error) {
 	return s.retainTerminalResultWithHooks(locator, submitter, retainedResultInstallHooks{})
 }
@@ -252,25 +290,63 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 		return false, err
 	}
 	defer stageTree.close()
-	expectations := ownershipExpectationsForRun(locator.RunID, targetOwner, false)
+	// The marker is read before the result: the supervisor writes it last, and a
+	// run's workload starts only once, so the result does not change any more
+	// once it is there.
 	platformFD, err := stageTree.openDirectory(executionRunStageDirName + "/platform")
-	var stageMarker *ownershipNormalizationMarker
-	var stageMarkerBytes []byte
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, errResultNotHandedBack
+		}
+		return false, err
+	}
+	defer unix.Close(platformFD)
+	// Without a marker this opens nothing, and a marker that comes right after
+	// it counts at the next request: whole below fails without the open file.
+	markerFD, err := platformOpenAtNoFollow(platformFD, ownershipNormalizationMarkerName, unix.O_RDONLY|unix.O_NONBLOCK, 0, true)
 	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return false, err
 	}
-	if err == nil {
-		stageMarker, stageMarkerBytes, err = loadValidatedOwnershipNormalizationMarkerAt(platformFD, expectations)
-		_ = unix.Close(platformFD)
+	defer unix.Close(markerFD)
+	expectations := ownershipExpectationsForRun(locator.RunID, targetOwner, false)
+	stageMarker, stageMarkerBytes, err := loadValidatedOwnershipNormalizationMarkerAt(platformFD, expectations)
+	if err != nil {
+		return false, err
+	}
+	if stageMarker == nil {
+		started, err := startRecorded(platformFD)
 		if err != nil {
 			return false, err
 		}
+		if !started {
+			// The run has no result: its workload never ran.
+			return false, nil
+		}
+		return false, errResultNotHandedBack
+	}
+	// ES does not rest on the one start alone. The supervisor removes a marker
+	// that it finds before it touches the result, so what ES read of the result
+	// counts, also that there is none or that it is over a limit, only if that
+	// same marker is still in place afterwards. Its open file tells: no later
+	// marker can be taken for it.
+	whole := func(hasFiles bool, readErr error) (bool, error) {
+		if hooks.afterResultRead != nil {
+			hooks.afterResultRead()
+		}
+		var marker unix.Stat_t
+		if err := unix.Fstat(markerFD, &marker); err != nil {
+			return false, err
+		}
+		if marker.Nlink == 0 {
+			return false, errors.New("the run's hand-back marker was removed while its result was read")
+		}
+		return hasFiles, readErr
 	}
 
 	resultSourceFD, err := stageTree.openDirectory(executionRunStageDirName + "/" + executionResultStageDirName)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return false, nil
+			return whole(false, nil)
 		}
 		return false, err
 	}
@@ -289,7 +365,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	// Measure the whole result before anything is created in the results
 	// root, so a result over a limit leaves nothing there. The bundle written
 	// below is held to the same limits.
-	hasFiles, err := writeResultArchive(io.Discard, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	hasFiles, err := whole(writeResultArchive(io.Discard, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner))
 	if err != nil {
 		return false, err
 	}
@@ -308,7 +384,7 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 	}
 	defer tempFile.Close()
 	emitted := newRetainedResultEmissionWriter(tempFile)
-	hasFiles, err = writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner)
+	hasFiles, err = whole(writeResultBundleFromDescriptor(emitted, resultSourceFD, stageTree.rootIdentity.Device, &targetOwner))
 	if err != nil {
 		return false, err
 	}
@@ -359,13 +435,14 @@ func (s *Service) retainTerminalResultWithHooks(locator executionLocator, submit
 			keyID:     s.resultAuth.keyID,
 			runID:     locator.RunID,
 			submitter: submitter.digest(),
+			end:       stageMarker.End(),
 			root:      resultDirectory.rootIdentity,
 			run:       resultDirectory.runIdentity,
 			final:     custodyIdentityFromStat(held),
 			length:    uint64(fingerprint.size),
 			digest:    fingerprint.digest,
 		}
-		if err := resultDirectory.publishRetainedResultRecord(s.resultAuth.encodeRecord(record)); err != nil {
+		if err := resultDirectory.publishRetainedResultRecord(s.resultAuth.encodeRecord(retainedResultRecordCurrent, record)); err != nil {
 			return false, err
 		}
 		if hooks.afterRecordPublish != nil {
@@ -437,9 +514,18 @@ func (s *Service) readRetainedRunPair(roots *qualifiedExecutionRoots, locator ex
 	if err != nil {
 		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
 	}
-	recordExists, err := resultDirectory.regularFileExists(retainedResultRecordFileName, retainedResultBundleFileMode)
+	recordFormat := retainedResultRecordCurrent
+	recordExists, err := resultDirectory.regularFileExists(recordFormat.fileName, retainedResultBundleFileMode)
 	if err != nil {
 		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
+	}
+	olderRecordExists, err := resultDirectory.regularFileExists(retainedResultRecordWithoutEnd.fileName, retainedResultBundleFileMode)
+	if err != nil || recordExists && olderRecordExists {
+		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
+	}
+	if olderRecordExists {
+		recordFormat = retainedResultRecordWithoutEnd
+		recordExists = true
 	}
 	if !finalExists && !recordExists {
 		return ExecutionResultBundle{}, false, nil
@@ -447,11 +533,11 @@ func (s *Service) readRetainedRunPair(roots *qualifiedExecutionRoots, locator ex
 	if !finalExists || !recordExists {
 		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
 	}
-	recordBytes, exists, err := resultDirectory.readRetainedResultRecordBytes()
+	recordBytes, exists, err := resultDirectory.readRetainedResultRecordBytes(recordFormat)
 	if err != nil || !exists {
 		return ExecutionResultBundle{}, false, resultUnavailableError("execution result bundle is not readable")
 	}
-	record, err := s.resultAuth.verifyRecord(recordBytes)
+	record, err := s.resultAuth.verifyRecord(recordFormat, recordBytes)
 	if err != nil || record.runID != locator.RunID ||
 		!sameCustodyObject(record.root, resultDirectory.rootIdentity) ||
 		!sameCustodyObject(record.run, resultDirectory.runIdentity) {
@@ -465,6 +551,7 @@ func (s *Service) readRetainedRunPair(roots *qualifiedExecutionRoots, locator ex
 		return ExecutionResultBundle{
 			MediaType:       resultBundleMediaType,
 			OutcomeEvidence: retainedResultOutcomeEvidence(),
+			WorkloadEnd:     record.end,
 			Payload:         payload,
 		}, true, nil
 	}
@@ -726,6 +813,7 @@ type retainedResultFingerprint struct {
 }
 
 type retainedResultInstallHooks struct {
+	afterResultRead    func()
 	beforePublish      func() error
 	afterExistingOpen  func()
 	afterFinalInstall  func() error
@@ -1335,6 +1423,33 @@ func resultBundleEntryName(root string, path string) (string, error) {
 		return "", fmt.Errorf("result entry escapes result directory: %s", path)
 	}
 	return relativePath, nil
+}
+
+func resultIncompleteError(end ownershipnorm.WorkloadEnd) *Error {
+	how := "how this run ended was not recorded, so its result may be incomplete"
+	switch end {
+	case ownershipnorm.WorkloadTimedOut:
+		how = "the run was stopped at its time limit, so its result may be incomplete"
+	case ownershipnorm.WorkloadStopped:
+		how = "the run was told to stop, so its result may be incomplete"
+	case ownershipnorm.WorkloadKilled:
+		how = "the run was ended by a signal, for example because memory ran out, so its result may be incomplete"
+	case ownershipnorm.WorkloadIdentityLost:
+		how = "the run lost its identity, so its result may be incomplete"
+	}
+	return &Error{
+		Status:  http.StatusConflict,
+		Code:    codeResultIncomplete,
+		Message: how + ": ask again with ?allow_incomplete=true to get what is there",
+	}
+}
+
+func resultLostError() *Error {
+	return &Error{
+		Status:  http.StatusConflict,
+		Code:    codeResultLost,
+		Message: "the run ended without handing its files back, so its result can never come: if you still need the result, submit the run again",
+	}
 }
 
 func resultTooLargeError() *Error {

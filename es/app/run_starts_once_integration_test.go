@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,8 +35,11 @@ const (
 // Nomad do that to a real run while its workload runs. The workload must have
 // started once, what it wrote must still be there, and ES must report the run
 // as over, with the workload's log, which is incomplete when the supervisor was
-// killed before it could leave its record. Where Nomad knows how the first start
-// ended, ES shows that exit code, and otherwise the one for a refused start.
+// killed before it could leave its record. Where the supervisor recorded how the
+// first start ended, ES shows that exit code, and otherwise the one for a refused
+// start. The refused start changes nothing about the result either: ES hands out
+// what the supervisor handed back after the first one, and none when it was
+// killed before that.
 func TestAContainerThatNomadStartsAgainDoesNotStartTheWorkloadAgain(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -46,17 +50,20 @@ func TestAContainerThatNomadStartsAgainDoesNotStartTheWorkloadAgain(t *testing.T
 		// allocations is how many allocations the run has in the end.
 		allocations int
 		wantExit    int
+		// wantRefusal is why ES refuses the result, "" when it does not.
+		wantRefusal string
 	}{
-		{"the host lost power", true, loseHostPower, 1, startedAgainExitCode},
-		{"the allocation was restarted", false, restartAllocation, 1, 143},
-		{"the allocation was replaced", false, stopAllocation, 2, 143},
+		{"the host lost power", true, loseHostPower, 1, startedAgainExitCode, "result_lost"},
+		{"the host lost power before Nomad saw the end", true, loseHostPowerAfterTheEnd, 1, 0, ""},
+		{"the allocation was restarted", false, restartAllocation, 1, 143, "result_incomplete"},
+		{"the allocation was replaced", false, stopAllocation, 2, 143, "result_incomplete"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadKeepsState: test.keepsState})
 			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, `#!/bin/sh
 cat /proc/sys/kernel/random/uuid > /execution/run/result/first-start
 echo `+workloadStartedLine+`
-exec sleep 300
+while ! test -e /execution/run/result/end; do sleep 0.2; done
 `))
 			submitted := submitExecution(t, stack, 10, 128)
 			jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
@@ -100,11 +107,25 @@ exec sleep 300
 				t.Fatalf("ES does not report the run as over with exit code %d: %+v", test.wantExit, status)
 			}
 			query, complete := "", "true"
-			if test.keepsState {
+			if test.wantExit == startedAgainExitCode {
 				query, complete = "?allow_incomplete=true", "false"
 			}
 			if logs := requireRunLog(t, stack, submitted.RunID, query, complete); logs != workloadStartedLine+"\n" {
 				t.Fatalf("ES serves the logs of a start that ran nothing: %q", logs)
+			}
+			result := executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local")
+			if test.wantRefusal != "" {
+				requireExecutionRefusal(t, result, http.StatusConflict, test.wantRefusal)
+				result = incompleteResultRequest(t, stack, submitted.RunID)
+			}
+			if test.wantRefusal == "result_lost" {
+				requireExecutionRefusal(t, result, http.StatusConflict, test.wantRefusal)
+				return
+			}
+			defer result.Body.Close()
+			body := mustReadBody(t, result.Body)
+			if result.StatusCode != http.StatusOK || readResultBundleEntries(t, body)["first-start"] != string(written) {
+				t.Fatalf("the result is not what the first start left behind: HTTP %d, %d bytes", result.StatusCode, len(body))
 			}
 		})
 	}
@@ -131,6 +152,81 @@ func TestARunWhoseReplacementNomadHoldsBackIsNotOver(t *testing.T) {
 	waitUntilRunEnded(t, stack.nomad, jobID, 2)
 	if status := fetchExecutionStatus(t, stack, submitted.RunID); !status.Terminal || status.ExitCode == nil || *status.ExitCode != 143 {
 		t.Fatalf("ES does not report the run as over with its own exit code: %+v", status)
+	}
+}
+
+// A run can be over although its workload never ran. Whether the supervisor
+// recorded the run's start decides what ES says about the result: that there is
+// none, or that it is lost, because ES cannot tell what a start left behind.
+func TestARunWhoseWorkloadNeverRanHasNoResult(t *testing.T) {
+	proxy := startDockerProxy(t)
+	stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
+	publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\necho ran > /execution/run/result/ran\n"))
+	cancel := func(t *testing.T, runID string) {
+		t.Helper()
+		response := executionCancelRequestWithCaller(t, stack, runID, "operator/local")
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("cancel: HTTP %d %s", response.StatusCode, mustReadBody(t, response.Body))
+		}
+	}
+	for _, test := range []struct {
+		name string
+		// end ends the run, whose folder is runDir. Nomad holds the run back
+		// until then.
+		end        func(t *testing.T, runID string, runDir string)
+		wantExit   int // -1 for none
+		wantStatus int
+		wantCode   string
+	}{
+		{"cancelled before Nomad placed it", func(t *testing.T, runID string, _ string) {
+			cancel(t, runID)
+		}, -1, http.StatusNotFound, "result_not_found"},
+		{"its image could not be pulled", func(t *testing.T, _ string, _ string) {
+			proxy.noImages.Store(true)
+			t.Cleanup(func() { proxy.noImages.Store(false) })
+			setNodeEligibility(t, stack.nomad, "eligible")
+		}, -1, http.StatusNotFound, "result_not_found"},
+		{"cancelled while the supervisor prepared it", func(t *testing.T, runID string, runDir string) {
+			// The supervisor never gets past a pipe that nothing writes to.
+			archive := filepath.Join(filepath.Dir(runDir), "payload", "artifact.tar.gz")
+			if err := os.Remove(archive); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(archive, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setNodeEligibility(t, stack.nomad, "eligible")
+			waitForPath(t, filepath.Join(runDir, "platform", "run-started"))
+			cancel(t, runID)
+		}, 143, http.StatusConflict, "result_lost"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			setNodeEligibility(t, stack.nomad, "ineligible")
+			submitted := submitExecution(t, stack, 10, 128)
+			jobID := stack.nomad.waitForExecutionJob(t, submitted.RunID)
+			t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
+			requireExecutionRefusal(t, incompleteResultRequest(t, stack, submitted.RunID), http.StatusConflict, "result_unavailable")
+
+			runDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run")
+			test.end(t, submitted.RunID, runDir)
+			status := fetchExecutionStatus(t, stack, submitted.RunID)
+			for deadline := time.Now().Add(30 * time.Second); !status.Terminal && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+				status = fetchExecutionStatus(t, stack, submitted.RunID)
+			}
+			exit := -1
+			if status.ExitCode != nil {
+				exit = *status.ExitCode
+			}
+			if !status.Terminal || exit != test.wantExit {
+				t.Fatalf("ES does not report the run as over with exit code %d: %+v, exit code %d", test.wantExit, status, exit)
+			}
+			requireExecutionRefusal(t, executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local"), test.wantStatus, test.wantCode)
+			requireExecutionRefusal(t, incompleteResultRequest(t, stack, submitted.RunID), test.wantStatus, test.wantCode)
+			if _, err := os.Stat(filepath.Join(runDir, "result", "ran")); !os.IsNotExist(err) {
+				t.Fatalf("the workload ran: %v", err)
+			}
+		})
 	}
 }
 
@@ -350,7 +446,7 @@ while ! test -e /execution/run/result/end; do :; done
 		wantStderr string
 	}{
 		{"at the run's time limit", 1, nil, 124, "workload timed out after 1 seconds\n"},
-		{"while the workload runs", 0, func(string) bool { return true }, 143, "received terminated\n"},
+		{"while the workload runs", 0, func(string) bool { return true }, 143, "told to stop\n"},
 		{"after the workload ended", 0, func(runDir string) bool {
 			info, err := os.Lstat(filepath.Join(runDir, "result"))
 			if err != nil {
@@ -479,9 +575,11 @@ type dockerProxy struct {
 	// onceStarted runs when Docker has started a container and before the Nomad
 	// hears of it.
 	onceStarted func(proxy *dockerProxy)
-	mu          sync.Mutex
-	gone        bool
-	open        []net.Conn
+	// noImages makes Docker have no image and get none.
+	noImages atomic.Bool
+	mu       sync.Mutex
+	gone     bool
+	open     []net.Conn
 }
 
 func startDockerProxy(t *testing.T) *dockerProxy {
@@ -565,6 +663,11 @@ func (proxy *dockerProxy) answerItself(w http.ResponseWriter, r *http.Request) b
 	default:
 	}
 	switch {
+	case proxy.noImages.Load() && strings.Contains(r.URL.Path, "/images/"):
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"message":"the test's Docker proxy has no such image"}`)
+		return true
 	case !ofContainer:
 		return false
 	case action == "start" && proxy.onceStarted != nil:
@@ -666,6 +769,30 @@ func (proxy *dockerProxy) interrupt() {
 func loseHostPower(t *testing.T, nomad *nomadHarness, allocationID string) {
 	t.Helper()
 
+	killNomad(t, nomad)
+	removeContainer(t, "task-"+allocationID)
+	startNomadAgain(t, nomad)
+}
+
+// loseHostPowerAfterTheEnd is loseHostPower for a workload that ends well first,
+// at a moment when Nomad cannot see it any more.
+func loseHostPowerAfterTheEnd(t *testing.T, nomad *nomadHarness, allocationID string) {
+	t.Helper()
+
+	killNomad(t, nomad)
+	container := "task-" + allocationID
+	endWorkload := exec.Command("docker", "exec", container, "touch", "/execution/run/result/end")
+	if output, err := endWorkload.CombinedOutput(); err != nil {
+		t.Fatalf("tell the workload to end: %v output=%s", err, output)
+	}
+	waitForContainerState(t, container, "exited 0")
+	removeContainer(t, container)
+	startNomadAgain(t, nomad)
+}
+
+func killNomad(t *testing.T, nomad *nomadHarness) {
+	t.Helper()
+
 	children := childProcesses(t, nomad.cmd.Process.Pid)
 	if err := nomad.cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill nomad: %v", err)
@@ -674,10 +801,19 @@ func loseHostPower(t *testing.T, nomad *nomadHarness, allocationID string) {
 	for _, pid := range children {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
-	remove := exec.Command("docker", "rm", "-f", "task-"+allocationID)
+}
+
+func removeContainer(t *testing.T, container string) {
+	t.Helper()
+
+	remove := exec.Command("docker", "rm", "-f", container)
 	if output, err := remove.CombinedOutput(); err != nil {
 		t.Fatalf("remove the run's container: %v output=%s", err, output)
 	}
+}
+
+func startNomadAgain(t *testing.T, nomad *nomadHarness) {
+	t.Helper()
 
 	logFile, err := os.OpenFile(nomad.outputPath, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {

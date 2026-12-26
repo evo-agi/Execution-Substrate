@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"execution-substrate/es/admission/internal/grantcaller"
+	"execution-substrate/es/internal/ownershipnorm"
 	"execution-substrate/internal/callerauth"
 	"golang.org/x/sys/unix"
 )
@@ -289,12 +290,12 @@ func encodeRetiredRetainedResultRecord(auth *retainedResultAuthenticator, record
 func TestResultWithOnlyAVersion1RecordIsNeverServed(t *testing.T) {
 	setup := func(t *testing.T) (*Service, executionLocator) {
 		service, locator := newResultTestServiceWithPair(t)
-		recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+		recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 		recordBytes, err := os.ReadFile(recordPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		record, err := service.resultAuth.verifyRecord(recordBytes)
+		record, err := service.resultAuth.verifyRecord(retainedResultRecordCurrent, recordBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,15 +329,15 @@ func TestResultWithOnlyAVersion1RecordIsNeverServed(t *testing.T) {
 			}
 		})
 	}
-	// A version 1 record put under the version 2 name fails to verify.
-	t.Run("a version 1 record under the version 2 name", func(t *testing.T) {
+	// A version 1 record put under the current name fails to verify.
+	t.Run("a version 1 record under the current name", func(t *testing.T) {
 		service, locator := newResultTestServiceWithPair(t)
-		recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName)
+		recordPath := filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName)
 		recordBytes, err := os.ReadFile(recordPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		record, err := service.resultAuth.verifyRecord(recordBytes)
+		record, err := service.resultAuth.verifyRecord(retainedResultRecordCurrent, recordBytes)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +356,7 @@ func TestResultWithOnlyAVersion1RecordIsNeverServed(t *testing.T) {
 // submitter, so a read for any other submitter, or for none, finds the pair
 // unreadable.
 func TestRetainedResultRecordBindsTheRunSubmitter(t *testing.T) {
-	service, locator, layout := newResultTestService(t)
+	service, locator, layout := newFinishedRunTestService(t)
 	if err := os.MkdirAll(layout.resultStageDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -371,13 +372,13 @@ func TestRetainedResultRecordBindsTheRunSubmitter(t *testing.T) {
 	if retained, err := service.retainTerminalResult(locator, testRunSubmitter); err != nil || !retained {
 		t.Fatalf("retention for the submitter: retained=%t err=%v", retained, err)
 	}
-	recordBytes, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+	recordBytes, err := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256([]byte(testGrantCaller))
-	if lines := strings.Split(string(recordBytes), "\n"); len(lines) != 12 || lines[0] != "es-retained-result-commit-v2" || lines[4] != "submitter_sha256="+hex.EncodeToString(digest[:]) {
-		t.Fatalf("the record does not name the submitter on its fifth line:\n%s", recordBytes)
+	if lines := strings.Split(string(recordBytes), "\n"); len(lines) != 13 || lines[0] != "es-retained-result-commit-v3" || lines[4] != "submitter_sha256="+hex.EncodeToString(digest[:]) || lines[5] != "workload_end=exited" {
+		t.Fatalf("the record does not name the submitter and the workload's end on its fifth and sixth line:\n%s", recordBytes)
 	}
 	if _, ok, readErr := service.readRetainedResultBundle(locator, testRunSubmitter); readErr != nil || !ok {
 		t.Fatalf("the submitter's read: ok=%t err=%+v", ok, readErr)
@@ -427,8 +428,7 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service, locator, _ := newResultTestService(t)
-			custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
-			stageSupervisor(t, custody)
+			custody, layout := claimFinishedRunCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 			if test.finished {
 				writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
 			}
@@ -467,11 +467,11 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 			} else if _, err := service.Logs(testCallerContext(), locator.RunID); err != nil {
 				t.Fatalf("the submitter's logs: %+v", err)
 			}
-			recordBytes, readErr := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordFileName))
+			recordBytes, readErr := os.ReadFile(filepath.Join(service.retainedResultRunDir(locator), retainedResultRecordCurrent.fileName))
 			if readErr != nil {
 				t.Fatalf("%s retained no record: %v", test.route, readErr)
 			}
-			if lines := strings.Split(string(recordBytes), "\n"); len(lines) != 12 || lines[4] != "submitter_sha256="+hex.EncodeToString(testRunSubmitterDigestOf(testGrantCaller)) {
+			if lines := strings.Split(string(recordBytes), "\n"); len(lines) != 13 || lines[4] != "submitter_sha256="+hex.EncodeToString(testRunSubmitterDigestOf(testGrantCaller)) {
 				t.Fatalf("the record %s retained does not name the run's submitter:\n%s", test.route, recordBytes)
 			}
 
@@ -487,8 +487,8 @@ func TestStatusAndLogsRetainTheResultForTheCheckedSubmitter(t *testing.T) {
 	}
 }
 
-// The longest version 2 record, with 32-byte store and key identifiers, is
-// 513 bytes, within the 1024-byte bound the contract names.
+// The longest record, with 32-byte store and key identifiers and the longest
+// workload end, is 540 bytes, within the 1024-byte bound the contract names.
 func TestRetainedResultRecordLongestEncodingFitsItsBound(t *testing.T) {
 	auth := &retainedResultAuthenticator{storeID: strings.Repeat("s", 32), keyID: strings.Repeat("k", 32)}
 	record := retainedResultRecord{
@@ -496,17 +496,18 @@ func TestRetainedResultRecordLongestEncodingFitsItsBound(t *testing.T) {
 		keyID:     auth.keyID,
 		runID:     "run-0123456789abcdef",
 		submitter: testRunSubmitter.digest(),
+		end:       ownershipnorm.WorkloadIdentityLost,
 		root:      custodyIdentity{Device: ^uint64(0), Inode: ^uint64(0), Mode: unix.S_IFDIR},
 		run:       custodyIdentity{Device: ^uint64(0), Inode: ^uint64(0), Mode: unix.S_IFDIR},
 		final:     custodyIdentity{Device: ^uint64(0), Inode: ^uint64(0), Mode: unix.S_IFREG},
 		// length is always 16 hex digits wide.
 		length: 17,
 	}
-	encoded := auth.encodeRecord(record)
-	if len(encoded) != 513 || retainedResultRecordMaxBytes != 1024 {
-		t.Fatalf("longest record is %d bytes with bound %d, want 513 within 1024", len(encoded), retainedResultRecordMaxBytes)
+	encoded := auth.encodeRecord(retainedResultRecordCurrent, record)
+	if len(encoded) != 540 || retainedResultRecordMaxBytes != 1024 {
+		t.Fatalf("longest record is %d bytes with bound %d, want 540 within 1024", len(encoded), retainedResultRecordMaxBytes)
 	}
-	if got, err := auth.verifyRecord(encoded); err != nil || got != record {
+	if got, err := auth.verifyRecord(retainedResultRecordCurrent, encoded); err != nil || got != record {
 		t.Fatalf("longest record did not verify: %+v %v", got, err)
 	}
 }

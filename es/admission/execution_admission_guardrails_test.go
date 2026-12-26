@@ -1389,7 +1389,7 @@ func validatePlanBoundedSourceInventories(sources map[string]string) error {
 			return fmt.Errorf("runtime command grammar inventory changed for %q: %v", literal, literalSites[literal])
 		}
 	}
-	for literal, count := range map[string]int{"--no-identity": 1, "--private-dir": 2, "--closed-dir": 3} {
+	for literal, count := range map[string]int{"--no-identity": 1, "--time-to-finish-seconds": 1, "--private-dir": 2, "--closed-dir": 3} {
 		sites := literalSites[literal]
 		if len(sites) != count {
 			return fmt.Errorf("agent supervisor option inventory changed for %q: %v", literal, sites)
@@ -1713,7 +1713,7 @@ func planGrammarLiteralSites(fileName string, source string) (map[string][]strin
 		return nil, err
 	}
 	parents := astParentMap(file)
-	wanted := map[string]bool{"supervisor": true, "--payload-archive": true, "--work-dir": true, "--result-dir": true, "--entrypoint": true, "--timeout-seconds": true, "--": true, "--no-identity": true, "--private-dir": true, "--closed-dir": true}
+	wanted := map[string]bool{"supervisor": true, "--payload-archive": true, "--work-dir": true, "--result-dir": true, "--entrypoint": true, "--timeout-seconds": true, "--": true, "--no-identity": true, "--time-to-finish-seconds": true, "--private-dir": true, "--closed-dir": true}
 	sites := make(map[string][]string, len(wanted))
 	ast.Inspect(file, func(node ast.Node) bool {
 		literal, ok := node.(*ast.BasicLit)
@@ -2803,9 +2803,10 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "helperServer",
 			fieldName:  "mu",
 			want: map[string]int{
-				"es/runtimehelper/helper.go:runHelper|zero-initializer":      1,
-				"es/runtimehelper/helper.go:helperServer.currentToken":       2,
-				"es/runtimehelper/helper.go:helperServer.fetchAndStoreToken": 2,
+				"es/runtimehelper/helper.go:runHelper|zero-initializer":   1,
+				"es/runtimehelper/helper.go:helperServer.currentToken":    2,
+				"es/runtimehelper/helper.go:helperServer.tokenForRequest": 2,
+				"es/runtimehelper/helper.go:helperServer.storeToken":      2,
 			},
 		},
 		{
@@ -2814,9 +2815,21 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 			typeName:   "helperServer",
 			fieldName:  "token",
 			want: map[string]int{
-				"es/runtimehelper/helper.go:runHelper|zero-initializer":      1,
-				"es/runtimehelper/helper.go:helperServer.currentToken":       1,
-				"es/runtimehelper/helper.go:helperServer.fetchAndStoreToken": 1,
+				"es/runtimehelper/helper.go:runHelper|zero-initializer":   1,
+				"es/runtimehelper/helper.go:helperServer.currentToken":    1,
+				"es/runtimehelper/helper.go:helperServer.tokenForRequest": 2,
+				"es/runtimehelper/helper.go:helperServer.storeToken":      1,
+			},
+		},
+		{
+			label:      "runtime-helper protected refusal",
+			importPath: "execution-substrate/es/runtimehelper",
+			typeName:   "helperServer",
+			fieldName:  "refused",
+			want: map[string]int{
+				"es/runtimehelper/helper.go:runHelper|zero-initializer":   1,
+				"es/runtimehelper/helper.go:helperServer.tokenForRequest": 2,
+				"es/runtimehelper/helper.go:helperServer.storeToken":      1,
 			},
 		},
 		{

@@ -36,6 +36,23 @@ const (
 	activePlatformTraversalDirMode = 0o711
 	activeTrustFileMode            = 0o644
 	privateDirMode                 = 0o700
+	// How long a workload that is told to stop has to finish its result, when
+	// ES names no time (--time-to-finish-seconds). Nomad kills the container 5
+	// seconds after it told the supervisor to stop, and the files must be
+	// handed back by then.
+	defaultTimeToFinish            = 5 * time.Second
+	defaultTimeToFinishWhenStopped = 2 * time.Second
+	maximumTimeToFinishSeconds     = 600
+	// stopNoticeTime is how long after the workload's own end a stop still
+	// counts as the cause of it.
+	stopNoticeTime = 250 * time.Millisecond
+	// workloadOOMScoreAdjustment is the oom_score_adj of the workload.
+	workloadOOMScoreAdjustment = "500"
+	// workloadGoneTimeout is how long the workload's processes may take to
+	// be gone once they are killed.
+	workloadGoneTimeout        = 5 * time.Second
+	workloadGonePollInterval   = 10 * time.Millisecond
+	workloadFinishPollInterval = 100 * time.Millisecond
 	// supervisorProcs and reservedThreads are for reserveThreads. The
 	// supervisor does one thing at a time. Beside it, it waits for two
 	// processes, a signal and a timer, and passes on what the run prints.
@@ -50,9 +67,28 @@ const (
 	platformStateOwnerSchema       = "v1"
 )
 
-var writeMarkerFile = os.WriteFile
+var (
+	writeMarkerFile = writeNewFile
+
+	// stopSignals are the signals that tell the supervisor to stop the run.
+	// Docker sends the stop signal that the image names, SIGTERM if it names
+	// none, and the image is the owner's choice. The last one is SIGRTMIN+3,
+	// which images with systemd name.
+	stopSignals = []os.Signal{
+		syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2,
+		syscall.SIGTERM, syscall.SIGWINCH, syscall.Signal(37),
+	}
+
+	errToldToStop = newExitError(128+int(syscall.SIGTERM), errors.New("told to stop"))
+)
 
 func runSupervisor(args []string) error {
+	// The Go runtime ignores some of these signals until a program asks for
+	// them, and the workload of a run that is told to stop must not start.
+	signalCh := make(chan os.Signal, 1)
+	signal.Notify(signalCh, stopSignals...)
+	defer signal.Stop(signalCh)
+
 	cfg, err := parseSupervisorArgs(args)
 	if err != nil {
 		return err
@@ -80,10 +116,6 @@ func runSupervisor(args []string) error {
 	if err := claimOnlyStart(platformDir, executablePath); err != nil {
 		return err
 	}
-	// Once the workload runs, a signal must not end the supervisor before it has
-	// recorded the end.
-	signalCh := make(chan os.Signal, 1)
-	defer signal.Stop(signalCh)
 	stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
 	// The end goes on record before the log. Something can kill the supervisor
 	// while it waits for the log, and that must not change how the run ended.
@@ -101,9 +133,9 @@ func runSupervisor(args []string) error {
 // its end and of its log. stdout is nil when the workload cannot have printed
 // anything. stopped says that Nomad told the supervisor to stop, and kills the
 // container soon.
-func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh chan os.Signal) (stdout *stdoutRelay, stopped bool, outcome error) {
-	if err := prepareRuntimeFilesystem(cfg, paths); err != nil {
-		return nil, false, err
+func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath string, signalCh <-chan os.Signal) (stdout *stdoutRelay, stopped bool, outcome error) {
+	if err := unlessToldToStop(signalCh, func() error { return prepareRuntimeFilesystem(cfg, paths) }); err != nil {
+		return nil, errors.Is(err, errToldToStop), err
 	}
 	reserveThreads()
 	stdout, err := startStdoutRelay(os.Stdout)
@@ -116,10 +148,12 @@ func superviseRun(cfg supervisorConfig, paths runtimePaths, executablePath strin
 
 // superviseWorkload starts the workload and returns once it has ended and its
 // files are handed back.
-func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath string, stdout *os.File, signalCh chan os.Signal) (stopped bool, outcome error) {
+func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath string, stdout *os.File, signalCh <-chan os.Signal) (stopped bool, outcome error) {
 	// Without an identity there is no helper: its channel stays nil, which no
-	// receive below ever gets a value from, and stopHelper has nothing to do.
+	// receive below ever gets a value from, stopHelper has nothing to do, and
+	// no token can be missing.
 	var helperErrCh chan error
+	var askForToken func() error
 	stopHelper := func() {}
 	if !cfg.noIdentity {
 		helperCmd := exec.Command(executablePath, "helper")
@@ -132,16 +166,18 @@ func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath 
 		helperErrCh = make(chan error, 1)
 		go func() {
 			helperErrCh <- helperCmd.Wait()
+			close(helperErrCh)
 		}()
 		stopHelper = func() {
 			terminateProcess(helperCmd.Process)
 			<-helperErrCh
 		}
 
-		if err := waitForHelperReadiness(paths.endpointPath, helperErrCh); err != nil {
+		if err := unlessToldToStop(signalCh, func() error { return waitForHelperReadiness(paths.endpointPath, helperErrCh) }); err != nil {
 			terminateProcess(helperCmd.Process)
-			return false, err
+			return errors.Is(err, errToldToStop), err
 		}
+		askForToken = func() error { return askIdentityEndpointForToken(paths.endpointPath) }
 	}
 
 	workloadArgs := append([]string{"exec-workload", "--entrypoint", cfg.entrypoint, "--work-dir", cfg.workDir, "--"}, cfg.workloadArgv...)
@@ -149,7 +185,6 @@ func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath 
 	workloadCmd.Stdout = stdout
 	workloadCmd.Stderr = os.Stderr
 	workloadCmd.Env = os.Environ()
-	signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)
 	if err := workloadCmd.Start(); err != nil {
 		stopHelper()
 		return false, fmt.Errorf("start workload process: %w", err)
@@ -164,31 +199,199 @@ func superviseWorkload(cfg supervisorConfig, paths runtimePaths, executablePath 
 		timeoutCh = time.After(time.Duration(cfg.timeoutSeconds) * time.Second)
 	}
 
-	for {
-		select {
-		case helperErr := <-helperErrCh:
-			terminateProcess(workloadCmd.Process)
-			<-workloadErrCh
-			if helperErr == nil {
-				return false, fmt.Errorf("runtime identity helper exited unexpectedly")
-			}
-			return false, fmt.Errorf("runtime identity helper exited: %w", helperErr)
-		case workloadErr := <-workloadErrCh:
-			workloadOutcome := workloadExitError(workloadErr)
-			normalizationErr := postWorkloadNormalizationPhase(cfg)
-			stopHelper()
-			return false, combineWorkloadAndNormalizationError(workloadOutcome, normalizationErr)
-		case sig := <-signalCh:
-			terminateProcess(workloadCmd.Process)
-			stopHelper()
-			<-workloadErrCh
-			return true, newExitError(128+int(sig.(syscall.Signal)), fmt.Errorf("received %s", sig.String()))
-		case <-timeoutCh:
-			terminateProcess(workloadCmd.Process)
-			stopHelper()
-			<-workloadErrCh
-			return false, newExitError(workloadTimeoutExit, fmt.Errorf("workload timed out after %d seconds", cfg.timeoutSeconds))
+	end, stopped, outcome := waitForWorkloadEnd(cfg, workloadCmd.Process, workloadErrCh, askForToken, helperErrCh, signalCh, timeoutCh)
+	handBackErr := handBackRun(cfg, end)
+	stopHelper()
+	return stopped, combineWorkloadAndNormalizationError(outcome, handBackErr)
+}
+
+// unlessToldToStop does a step that a stop makes pointless. It returns the
+// step's error, or errToldToStop once it took a stop signal from signalCh. The
+// step then goes on beside the supervisor, which ends soon.
+func unlessToldToStop(signalCh <-chan os.Signal, step func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- step() }()
+	select {
+	case <-signalCh:
+		return errToldToStop
+	case err := <-done:
+		return err
+	}
+}
+
+// toldToStopWithin says whether a stop signal is there or comes within wait.
+// Whoever stops a whole host signals the supervisor and the workload at once,
+// and the supervisor can learn of the workload's end first. That workload has
+// not finished its work, so its end is not one by itself.
+func toldToStopWithin(signalCh <-chan os.Signal, wait time.Duration) bool {
+	select {
+	case <-signalCh:
+		return true
+	case <-time.After(wait):
+	}
+	// Both can be ready when the supervisor got no CPU time for a while.
+	select {
+	case <-signalCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitForWorkloadEnd waits until the workload's first process has ended by
+// itself, or the run has to stop and the workload has had its time to finish.
+// It returns how the workload ended, whether Nomad has told the supervisor to
+// stop, which it can do after another end too, and the supervisor's own outcome.
+// The first process has ended by then; others of the workload can be left.
+// askForToken returns an error when the run's identity endpoint has no token,
+// and is nil for a run without an identity.
+func waitForWorkloadEnd(
+	cfg supervisorConfig,
+	workload *os.Process,
+	workloadErrCh <-chan error,
+	askForToken func() error,
+	helperErrCh <-chan error,
+	signalCh <-chan os.Signal,
+	timeoutCh <-chan time.Time,
+) (end ownershipnorm.WorkloadEnd, stopped bool, outcome error) {
+	timeToFinish := cfg.timeToFinish
+	var workloadErr error
+	firstProcessEnded := false
+	select {
+	case workloadErr = <-workloadErrCh:
+		firstProcessEnded = true
+	case helperErr := <-helperErrCh:
+		end = ownershipnorm.WorkloadIdentityLost
+		outcome = fmt.Errorf("runtime identity helper exited unexpectedly")
+		if helperErr != nil {
+			outcome = fmt.Errorf("runtime identity helper exited: %w", helperErr)
 		}
+	case <-signalCh:
+		stopped = true
+	case <-timeoutCh:
+		end = ownershipnorm.WorkloadTimedOut
+		outcome = newExitError(workloadTimeoutExit, fmt.Errorf("workload timed out after %d seconds", cfg.timeoutSeconds))
+	}
+	if !firstProcessEnded && !stopped {
+		// A select with several ready cases picks any, and a workload that has
+		// ended already did so by itself.
+		select {
+		case workloadErr = <-workloadErrCh:
+			firstProcessEnded = true
+		default:
+		}
+	}
+	if firstProcessEnded {
+		stopped = toldToStopWithin(signalCh, stopNoticeTime)
+		if !stopped && askForToken != nil {
+			// The workload can have ended because it got no token, and the
+			// helper ends only later. Once a request got none, no later one
+			// gets one.
+			err := unlessToldToStop(signalCh, askForToken)
+			if stopped = errors.Is(err, errToldToStop); !stopped && err != nil {
+				return ownershipnorm.WorkloadIdentityLost, false, fmt.Errorf("the workload ended without its identity: %w", err)
+			}
+		}
+		if !stopped {
+			return workloadEndedByItself(workloadErr), false, workloadExitError(workloadErr)
+		}
+	}
+	if stopped {
+		end = ownershipnorm.WorkloadStopped
+		outcome = errToldToStop
+		timeToFinish = cfg.timeToFinishWhenStopped
+	}
+
+	askWorkloadToFinish(workload)
+	deadline := time.Now().Add(timeToFinish)
+	poll := time.NewTicker(workloadFinishPollInterval)
+	defer poll.Stop()
+	for time.Now().Before(deadline) {
+		select {
+		case <-workloadErrCh:
+			firstProcessEnded = true
+		case <-signalCh:
+			// Nomad now waits for the supervisor too, so the workload has no
+			// more time than after any other stop.
+			stopped = true
+			if sooner := time.Now().Add(cfg.timeToFinishWhenStopped); sooner.Before(deadline) {
+				deadline = sooner
+			}
+		case <-poll.C:
+		}
+		// The first process is often a shell, which SIGTERM ends at once while
+		// the program it started still finishes its result.
+		if firstProcessEnded {
+			if left, err := workloadProcessesLeft(); err != nil || !left {
+				return end, stopped, outcome
+			}
+		}
+	}
+	if !firstProcessEnded {
+		_ = workload.Kill()
+		<-workloadErrCh
+	}
+	return end, stopped, outcome
+}
+
+// workloadEndedByItself is the end of a workload that the supervisor did not
+// stop. A signal then came from somewhere else, such as the kernel when memory
+// ran out.
+func workloadEndedByItself(workloadErr error) ownershipnorm.WorkloadEnd {
+	var exitErr *exec.ExitError
+	if errors.As(workloadErr, &exitErr) {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); !ok || status.Signaled() {
+			return ownershipnorm.WorkloadKilled
+		}
+	}
+	return ownershipnorm.WorkloadExited
+}
+
+// askWorkloadToFinish sends SIGTERM to every process of the workload. A signal
+// to its first process alone would not reach the program a shell waits for. A
+// failure is no reason to stop: the workload is killed when its time to finish
+// is over.
+func askWorkloadToFinish(workload *os.Process) {
+	// Until the first process becomes the workload user, it is alone and the
+	// signal to that user's processes does not reach it.
+	if status, err := readProcessStatus(workload.Pid); err == nil && !status.ofWorkloadUser {
+		_ = workload.Signal(syscall.SIGTERM)
+	}
+	if err := signalWorkloadProcesses(syscall.SIGTERM); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+}
+
+// handBackRun kills what is left of the workload, gives the run's files back
+// to the platform state owner and then writes the marker. The workload's first
+// process has ended.
+func handBackRun(cfg supervisorConfig, end ownershipnorm.WorkloadEnd) error {
+	if err := endWorkloadProcesses(); err != nil {
+		return err
+	}
+	return postWorkloadNormalizationPhase(cfg, end)
+}
+
+// endWorkloadProcesses kills every process of the workload and returns once
+// none is left. While one is left, it could change a file that root is handing
+// back, or a result that ES already keeps.
+func endWorkloadProcesses() error {
+	if err := signalWorkloadProcesses(syscall.SIGKILL); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(workloadGoneTimeout)
+	for {
+		left, err := workloadProcessesLeft()
+		if err != nil {
+			return err
+		}
+		if !left {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("a workload process is still there %s after it was killed", workloadGoneTimeout)
+		}
+		time.Sleep(workloadGonePollInterval)
 	}
 }
 
@@ -225,6 +428,11 @@ type supervisorConfig struct {
 	resultDir      string
 	entrypoint     string
 	timeoutSeconds int
+	// timeToFinish is how long the workload has after SIGTERM before it is
+	// killed, and timeToFinishWhenStopped the same when Nomad waits for the
+	// supervisor.
+	timeToFinish            time.Duration
+	timeToFinishWhenStopped time.Duration
 	// noIdentity says that the run has no workload identity: the supervisor
 	// starts no identity helper, and no workload when its environment holds
 	// part of an identity.
@@ -240,12 +448,14 @@ func parseSupervisorArgs(args []string) (supervisorConfig, error) {
 	fs := flag.NewFlagSet("supervisor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
-	cfg := supervisorConfig{}
+	cfg := supervisorConfig{timeToFinish: defaultTimeToFinish, timeToFinishWhenStopped: defaultTimeToFinishWhenStopped}
+	timeToFinishSeconds := 0
 	fs.StringVar(&cfg.payloadArchive, "payload-archive", "", "path to the staged workload archive")
 	fs.StringVar(&cfg.workDir, "work-dir", "", "path to the workload runtime directory")
 	fs.StringVar(&cfg.resultDir, "result-dir", "", "path to the workload result directory")
 	fs.StringVar(&cfg.entrypoint, "entrypoint", "", "path to the runtime entrypoint")
 	fs.IntVar(&cfg.timeoutSeconds, "timeout-seconds", 0, "maximum workload execution time in seconds")
+	fs.IntVar(&timeToFinishSeconds, "time-to-finish-seconds", 0, "time a workload that is told to stop has before it is killed, in seconds")
 	fs.BoolVar(&cfg.noIdentity, "no-identity", false, "run the workload without a workload identity")
 	fs.Func("private-dir", "path to a directory to create for the workload alone; may be repeated", appendDirectoryArgument(&cfg.privateDirs))
 	fs.Func("closed-dir", "path to a directory to close to the workload; may be repeated", appendDirectoryArgument(&cfg.closedDirs))
@@ -266,6 +476,13 @@ func parseSupervisorArgs(args []string) (supervisorConfig, error) {
 	}
 	if cfg.timeoutSeconds < 0 || cfg.timeoutSeconds > runlimit.Maximum {
 		return supervisorConfig{}, fmt.Errorf("--timeout-seconds must be from 0 to %d", runlimit.Maximum)
+	}
+	if timeToFinishSeconds < 0 || timeToFinishSeconds > maximumTimeToFinishSeconds {
+		return supervisorConfig{}, fmt.Errorf("--time-to-finish-seconds must be from 0 to %d", maximumTimeToFinishSeconds)
+	}
+	if timeToFinishSeconds > 0 {
+		cfg.timeToFinish = time.Duration(timeToFinishSeconds) * time.Second
+		cfg.timeToFinishWhenStopped = cfg.timeToFinish
 	}
 	cfg.workloadArgv = fs.Args()
 	return cfg, nil
@@ -318,6 +535,9 @@ func prepareRuntimeFilesystem(cfg supervisorConfig, paths runtimePaths) error {
 	platformDir := platformDirectory(cfg)
 	if err := validateStablePlatformDir(platformDir, targetUID, targetGID); err != nil {
 		return fmt.Errorf("validate platform runtime dir: %w", err)
+	}
+	if err := removeEarlierMarker(platformDir); err != nil {
+		return fmt.Errorf("remove earlier ownership-normalization marker: %w", err)
 	}
 	if err := prepareActiveWorkloadVisibility(cfg.workDir, platformDir, !cfg.noIdentity); err != nil {
 		return err
@@ -512,7 +732,9 @@ func workloadVisibleTrustPaths(platformDir string) ([]string, error) {
 	return paths, nil
 }
 
-func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
+// postWorkloadNormalizationPhase gives the run's files back to the platform
+// state owner, and writes the marker once every one of them is back.
+func postWorkloadNormalizationPhase(cfg supervisorConfig, end ownershipnorm.WorkloadEnd) error {
 	targetUID, targetGID, err := runtimePlatformStateOwner()
 	if err != nil {
 		return err
@@ -526,13 +748,13 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 		return err
 	}
 	platformDir := platformDirectory(cfg)
-	if err := normalizePostWorkloadTree(platformDir, targetUID, targetGID); err != nil {
+	if err := normalizePostWorkloadTree(platformDir, targetUID, targetGID, refuseSpecialFiles); err != nil {
 		return fmt.Errorf("normalize platform runtime dir: %w", err)
 	}
-	if err := normalizePostWorkloadTree(cfg.workDir, targetUID, targetGID); err != nil {
+	if err := normalizePostWorkloadTree(cfg.workDir, targetUID, targetGID, leaveSpecialFiles); err != nil {
 		return fmt.Errorf("normalize workload runtime dir: %w", err)
 	}
-	if err := normalizePostWorkloadTree(cfg.resultDir, targetUID, targetGID); err != nil {
+	if err := normalizePostWorkloadTree(cfg.resultDir, targetUID, targetGID, refuseSpecialFiles); err != nil {
 		return fmt.Errorf("normalize workload result dir: %w", err)
 	}
 	for _, dir := range cfg.privateDirs {
@@ -549,7 +771,7 @@ func postWorkloadNormalizationPhase(cfg supervisorConfig) error {
 	if err := syncPath(filepath.Dir(cfg.workDir)); err != nil {
 		return fmt.Errorf("write runtime run dir to disk: %w", err)
 	}
-	if err := writeOwnershipNormalizationMarker(platformDir, strings.TrimSpace(runID), targetUID, targetGID); err != nil {
+	if err := writeOwnershipNormalizationMarker(platformDir, strings.TrimSpace(runID), targetUID, targetGID, end); err != nil {
 		return fmt.Errorf("write ownership-normalization marker: %w", err)
 	}
 	return nil
@@ -621,7 +843,20 @@ func validateStablePlatformDir(platformDir string, targetUID int, targetGID int)
 	return nil
 }
 
-func normalizePostWorkloadTree(root string, targetUID int, targetGID int) error {
+// specialFiles says what normalizePostWorkloadTree does with a file that is no
+// regular file, folder or link, such as a socket.
+type specialFiles int
+
+const (
+	// refuseSpecialFiles is for a folder ES reads, which holds only files,
+	// folders and links.
+	refuseSpecialFiles specialFiles = iota
+	// leaveSpecialFiles is for the workload's own folder: programs leave
+	// sockets there, above all when they are stopped, and ES never reads it.
+	leaveSpecialFiles
+)
+
+func normalizePostWorkloadTree(root string, targetUID int, targetGID int, special specialFiles) error {
 	info, err := os.Lstat(root)
 	if err != nil {
 		return err
@@ -651,7 +886,7 @@ func normalizePostWorkloadTree(root string, targetUID int, targetGID int) error 
 			if err := os.Chmod(path, normalizedRegularMode(info.Mode())); err != nil {
 				return fmt.Errorf("set file mode on %s: %w", path, err)
 			}
-		case info.Mode()&os.ModeSymlink != 0:
+		case info.Mode()&os.ModeSymlink != 0 || special == leaveSpecialFiles:
 			return nil
 		default:
 			return fmt.Errorf("path %s uses unsupported file mode %s", path, info.Mode().String())
@@ -660,9 +895,36 @@ func normalizePostWorkloadTree(root string, targetUID int, targetGID int) error 
 	})
 }
 
-func writeOwnershipNormalizationMarker(platformDir string, runID string, targetUID int, targetGID int) error {
+// temporaryMarkerPath is the marker's name while it is being written.
+func temporaryMarkerPath(platformDir string) string {
+	return ownershipnorm.MarkerPath(platformDir) + ".tmp"
+}
+
+// removeEarlierMarker removes what has one of the marker's two names before this
+// start touches the result: it says nothing about the result of this start. The
+// run starts only once, so there should be nothing.
+func removeEarlierMarker(platformDir string) error {
+	for _, path := range []string{ownershipnorm.MarkerPath(platformDir), temporaryMarkerPath(platformDir)} {
+		if err := os.Remove(path); err != nil && !isNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeOwnershipNormalizationMarker writes the marker beside its final name
+// and renames it, so that ES sees either no marker or the whole one.
+func writeOwnershipNormalizationMarker(platformDir string, runID string, targetUID int, targetGID int, end ownershipnorm.WorkloadEnd) error {
 	markerPath := ownershipnorm.MarkerPath(platformDir)
-	marker := ownershipnorm.NewNormalizedMarker(runID, targetUID, targetGID, time.Now())
+	temporaryPath := temporaryMarkerPath(platformDir)
+	marker := ownershipnorm.NewNormalizedMarker(runID, targetUID, targetGID, end, time.Now())
+	if err := ownershipnorm.Validate(marker, ownershipnorm.ValidationOptions{
+		RunID:       runID,
+		ExpectedUID: &targetUID,
+		ExpectedGID: &targetGID,
+	}); err != nil {
+		return err
+	}
 
 	if err := ensureMarkerAuthorityBoundary(platformDir, "", workloadUID, workloadGID); err != nil {
 		return err
@@ -672,31 +934,13 @@ func writeOwnershipNormalizationMarker(platformDir string, runID string, targetU
 	if err != nil {
 		return fmt.Errorf("marshal marker: %w", err)
 	}
-	if err := writeMarkerFile(markerPath, append(payload, '\n'), markerFileMode); err != nil {
+	if err := writeMarkerFile(temporaryPath, append(payload, '\n'), markerFileMode, targetUID, targetGID); err != nil {
 		return err
 	}
-	if err := os.Lchown(markerPath, targetUID, targetGID); err != nil {
-		return fmt.Errorf("set marker ownership: %w", err)
-	}
-	if err := os.Chmod(markerPath, markerFileMode); err != nil {
-		return fmt.Errorf("set marker mode: %w", err)
-	}
-	// ES refuses the result of a run whose marker is there and empty, which a
-	// power loss right after the record of the run's end could leave otherwise.
-	if err := syncPath(markerPath); err != nil {
-		return fmt.Errorf("write marker to disk: %w", err)
-	}
-	if err := ensureMarkerAuthorityBoundary(platformDir, markerPath, workloadUID, workloadGID); err != nil {
+	if err := ensureMarkerAuthorityBoundary(platformDir, temporaryPath, workloadUID, workloadGID); err != nil {
 		return err
 	}
-	if err := ownershipnorm.Validate(marker, ownershipnorm.ValidationOptions{
-		RunID:       runID,
-		ExpectedUID: &targetUID,
-		ExpectedGID: &targetGID,
-	}); err != nil {
-		return err
-	}
-	return nil
+	return os.Rename(temporaryPath, markerPath)
 }
 
 func ensureMarkerAuthorityBoundary(platformDir string, markerPath string, uid int, gid int) error {
@@ -970,16 +1214,28 @@ func waitForHelperReadiness(endpointPath string, helperErrCh <-chan error) error
 		default:
 		}
 
-		response, err := callIdentityEndpoint(endpointPath, endpointRequest{
-			Kind:   endpointRequestKindJWTSVID,
-			Target: endpointRequestTargetWorkload,
-		})
-		if err == nil && strings.TrimSpace(response.JWT) != "" {
+		if askIdentityEndpointForToken(endpointPath) == nil {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("runtime identity helper did not become ready")
+}
+
+// askIdentityEndpointForToken asks as the workload does. It returns an error
+// when it gets no token.
+func askIdentityEndpointForToken(endpointPath string) error {
+	response, err := callIdentityEndpoint(endpointPath, endpointRequest{
+		Kind:   endpointRequestKindJWTSVID,
+		Target: endpointRequestTargetWorkload,
+	})
+	if err != nil {
+		return fmt.Errorf("ask the identity endpoint for a token: %w", err)
+	}
+	if strings.TrimSpace(response.JWT) == "" {
+		return errors.New("the identity endpoint has no token")
+	}
+	return nil
 }
 
 func callIdentityEndpoint(endpointPath string, request endpointRequest) (endpointResponse, error) {
@@ -1058,6 +1314,14 @@ func runExecWorkload(args []string) error {
 		return fmt.Errorf("--work-dir is required")
 	}
 
+	// When memory runs out, the kernel ends the process with the most memory and
+	// adds half of the limit to the workload's processes for this value. Many
+	// small ones would otherwise leave the supervisor as the largest, and
+	// without it the run's files are never handed back. The workload can lower
+	// the value again, but not below the supervisor's.
+	if err := os.WriteFile("/proc/self/oom_score_adj", []byte(workloadOOMScoreAdjustment), 0); err != nil {
+		return fmt.Errorf("let the workload end before the supervisor when memory runs out: %w", err)
+	}
 	snapshot, err := prepareWorkloadBoundary(workloadUID, workloadGID)
 	if err != nil {
 		return err

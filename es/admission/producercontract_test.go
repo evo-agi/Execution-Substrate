@@ -53,7 +53,7 @@ func TestProducerContractDeclarationRequiresGovernedOutcomeEvidence(t *testing.T
 	assertEvidenceSurface(t, evidence.ResultHeaders, "http_headers", "", resultBundleMediaType, outcomeEvidenceSourceRetainedResultStore, outcomeAccessClassOpaqueResultBundle, []string{
 		outcomeObservationRetainedResultBundle,
 	})
-	assertContainsAll(t, evidence.ResultHeaders.RequiredHeaders, []string{OutcomeHeaderSource, OutcomeHeaderObservation, OutcomeHeaderAccessClass})
+	assertContainsAll(t, evidence.ResultHeaders.RequiredHeaders, []string{OutcomeHeaderSource, OutcomeHeaderObservation, OutcomeHeaderAccessClass, "Execution-Substrate-Workload-End"})
 
 	for _, required := range []string{
 		"not_service_health",

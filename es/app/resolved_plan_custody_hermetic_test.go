@@ -28,6 +28,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/ownershipnorm"
 	"execution-substrate/es/internal/runend"
 	"execution-substrate/es/internal/runlog"
 	"execution-substrate/internal/contracts/runtimeconfig"
@@ -255,7 +256,7 @@ func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsMutation
 
 func TestResolvedPlanCustodyHermeticAuthenticatedResultHTTPReaderRejectsUnmarkedFinal(t *testing.T) {
 	stack, runID, committed, nomad := startHermeticCommittedResult(t)
-	recordPath := filepath.Join(stack.rootDir, "es-results", runID, "result.commit.v2")
+	recordPath := filepath.Join(stack.rootDir, "es-results", runID, "result.commit.v3")
 	if err := os.Remove(recordPath); err != nil {
 		t.Fatal(err)
 	}
@@ -362,11 +363,17 @@ func startHermeticCommittedResult(t *testing.T) (*submitStack, string, []byte, *
 	if err := os.WriteFile(resultPath, []byte("synthetic result\n"), 0o640); err != nil {
 		t.Fatalf("write synthetic staged result: %v", err)
 	}
-	// The run's supervisor leaves this record.
+	// The run's supervisor leaves the marker of a finished hand-back and the
+	// record of what the run printed.
+	platformDir := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform")
+	marker := mustMarshalJSON(t, ownershipnorm.NewNormalizedMarker(submitted.RunID, os.Geteuid(), os.Getegid(), ownershipnorm.WorkloadExited, time.Now()))
+	if err := os.WriteFile(ownershipnorm.MarkerPath(platformDir), marker, 0o640); err != nil {
+		t.Fatalf("write synthetic marker: %v", err)
+	}
 	log := runlog.NewDockerLog()
 	_, _ = log.Write([]byte(hermeticRunLog))
 	record := mustMarshalJSON(t, runlog.NewRecord(submitted.RunID, "alloc-success", log.End()))
-	if err := os.WriteFile(filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform", runlog.RecordFileName), record, 0o640); err != nil {
+	if err := os.WriteFile(filepath.Join(platformDir, runlog.RecordFileName), record, 0o640); err != nil {
 		t.Fatalf("write synthetic record of the run's log: %v", err)
 	}
 	writeCleanRunEnd(t, stack, submitted.RunID, "alloc-success")

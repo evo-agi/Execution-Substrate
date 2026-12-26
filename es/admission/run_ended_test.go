@@ -22,6 +22,10 @@ import (
 // over, and that nothing of its result is retained before. Nomad reports the
 // job as dead unless the case says otherwise, because it does so as soon as it
 // accepts a stop, while the workload may still run.
+//
+// Each case also runs without the hand-back marker. ES then retains nothing, and
+// says that a result can still come for as long as the run is not over. After
+// that the result is lost, or there is none because the run never started.
 func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 	const (
 		running           = `{"task":{"State":"running","Events":[{"Type":"Started"}]}}`
@@ -38,6 +42,11 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		dockerDiedAtStop  = `{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false"}},{"Type":"Killed"}]}}`
 		secondStartLost   = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":1},{"Type":"Restarting"},{"Type":"Started"},{"Type":"Failed Restoring Task"},{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}}`
 		cannotStart       = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}}`
+		stoppedInTime     = `{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Killing"},{"Type":"Terminated","ExitCode":143,"Details":{"exit_code":"143","exit_message":"Docker container exited with non-zero exit code: 143","oom_killed":"false"}},{"Type":"Killed"}]}}`
+		endNotSeen        = `{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Killing"}]}}`
+		secondEndNotSeen  = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Started"},{"Type":"Killing"}]}}`
+		secondNotStarted  = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":137},{"Type":"Driver Failure"}]}}`
+		noImage           = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Received"},{"Type":"Setup Failure"}]}}`
 		dockerDied        = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"unexpected EOF","oom_killed":"false"}}]}}`
 		outOfMemory       = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":0,"Details":{"exit_code":"0","exit_message":"OOM Killed","oom_killed":"true"}}]}}`
 		failedWithMessage = `{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7,"Details":{"exit_code":"7","exit_message":"Docker container exited with non-zero exit code: 7","oom_killed":"false"}}]}}`
@@ -100,6 +109,10 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "one was restarted by hand while Docker died and the second start refused", allocations: []allocationForTest{{"first", "failed", restartedUnseen}}, folder: started, wantEnded: true, wantExit: 125},
 
 		{name: "its container could not start", allocations: []allocationForTest{{"first", "failed", cannotStart}}, wantEnded: true, wantExit: -1},
+		{name: "it never got to Docker", allocations: []allocationForTest{{"first", "failed", noImage}}, wantEnded: true, wantExit: -1},
+		{name: "its container ended before it recorded the start", allocations: []allocationForTest{{"first", "complete", stoppedInTime}}, wantEnded: true, wantExit: 143},
+		{name: "one was cancelled and recorded no end", allocations: []allocationForTest{{"first", "complete", stoppedInTime}}, folder: started, wantEnded: true, wantExit: 143},
+		{name: "one ended and Nomad could not start it again", allocations: []allocationForTest{{"first", "failed", secondNotStarted}}, folder: started, wantEnded: true, wantExit: 137},
 
 		// Nomad says 0 and the supervisor recorded no end.
 		{name: "Docker missed the end or the run was cut off", allocations: []allocationForTest{{"first", "complete", exited}}, folder: started, wantExit: -1},
@@ -123,6 +136,8 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "the first is complete and the second still runs", allocations: []allocationForTest{{"first", "complete", exited}, {"second", "running", running}}, folder: endedWith0, wantExit: -1},
 
 		// Nomad did not see the end.
+		{name: "Nomad shows the start and no end", allocations: []allocationForTest{{"first", "complete", endNotSeen}}, folder: started, wantExit: -1},
+		{name: "Nomad shows no end of a later start", allocations: []allocationForTest{{"first", "failed", secondEndNotSeen}}, folder: started, wantExit: -1},
 		{name: "Docker died", allocations: []allocationForTest{{"first", "failed", dockerDied}}, folder: started, wantExit: -1},
 		{name: "Docker died and the second start was refused", allocations: []allocationForTest{{"first", "failed", dockerDied}, {"second", "failed", refused}}, folder: started, wantExit: -1},
 		{name: "Docker died while Nomad stopped the run", allocations: []allocationForTest{{"first", "complete", dockerDiedAtStop}}, folder: started, wantExit: -1},
@@ -156,14 +171,19 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "one was started again and refused", allocations: []allocationForTest{{"first", "failed", refusedAgain}}, folder: started, wantEnded: true, wantExit: 125},
 		{name: "one was refused as too late", allocations: []allocationForTest{{"first", "failed", late}}, folder: started, wantEnded: true, wantExit: 123},
 	} {
-		for _, route := range []string{"status", "logs", "result"} {
+		for _, route := range []string{"status", "logs", "result", "status without a marker", "logs without a marker", "result without a marker"} {
 			t.Run(tc.name+"/"+route, func(t *testing.T) {
+				route, noMarker := strings.CutSuffix(route, " without a marker")
+				claimCustody := claimFinishedRunCustody
+				if noMarker {
+					claimCustody = claimTestStagingCustody
+				}
 				didTheWork := tc.didTheWork
 				if didTheWork == "" {
 					didTheWork = "first"
 				}
 				service, locator, _ := newResultTestService(t)
-				custody, layout := claimTestStagingCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
+				custody, layout := claimCustody(t, service.cfg.Execution.StagingRootDir, locator.RunID)
 				if err := custody.writeFile("run/result/summary.txt", []byte("so far"), stableStageFileMode); err != nil {
 					t.Fatal(err)
 				}
@@ -198,7 +218,7 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 					}
 				}))
 
-				wantRetained := tc.wantEnded
+				wantRetained := tc.wantEnded && !noMarker
 				switch route {
 				case "status":
 					status, err := service.Status(testCallerContext(), locator.RunID)
@@ -264,11 +284,22 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 						assertRunForgotten(t, err)
 						break
 					}
-					if tc.wantEnded && err != nil {
-						t.Fatalf("result: %+v", err)
+					wantStatus, wantCode := 0, ""
+					switch {
+					case !tc.wantEnded:
+						wantStatus, wantCode = http.StatusConflict, "result_unavailable"
+					case !noMarker:
+					case tc.folder == "":
+						wantStatus, wantCode = http.StatusNotFound, "result_not_found"
+					default:
+						wantStatus, wantCode = http.StatusConflict, "result_lost"
 					}
-					if !tc.wantEnded && (err == nil || err.Status != http.StatusConflict || err.Code != codeResultUnavailable) {
-						t.Fatalf("result of a run that is not over: %+v", err)
+					gotStatus, gotCode := 0, ""
+					if err != nil {
+						gotStatus, gotCode = err.Status, err.Code
+					}
+					if gotStatus != wantStatus || gotCode != wantCode {
+						t.Fatalf("result: %+v, want %d %s", err, wantStatus, wantCode)
 					}
 				}
 				assertResultRetained(t, service, locator, wantRetained)

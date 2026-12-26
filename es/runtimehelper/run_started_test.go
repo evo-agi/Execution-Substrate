@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -247,14 +248,16 @@ func TestAStartThatCouldNotBeSyncedWasTheRunsOnlyOne(t *testing.T) {
 	assertStartRefusedAsSecond(t, claimOnlyStart(platformDir, program))
 }
 
-// Before the run has claimed its one start, the supervisor may read its
-// arguments and its surroundings, and nothing else: a second start must find the
-// run's folder and its processes as the first one left them. The test names what
-// is allowed there, so a call that is new there fails it.
+// Before the run has claimed its one start, the supervisor may take the stop
+// signals over and read its arguments and its surroundings, and nothing else: a
+// second start must find the run's folder and its processes as the first one left
+// them. The test names what is allowed there, so a call that is new there fails
+// it.
 //
 // After the claim, nothing may end the supervisor without a record of the run's
-// end. So the record comes before the wait for the run's log, in which something
-// can kill the supervisor, and once there is a workload, no signal ends it.
+// end. So it takes the signals over before it does anything else, and the record
+// comes before the wait for the run's log, in which something can kill the
+// supervisor.
 func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndBeforeItsLog(t *testing.T) {
 	files := token.NewFileSet()
 	file, err := parser.ParseFile(files, "supervisor.go", nil, 0)
@@ -275,12 +278,19 @@ func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndBeforeItsLog(t *testing
 			functions[function.Name.Name] = function
 		}
 	}
-	supervisor, supervise := functions["runSupervisor"], functions["superviseWorkload"]
-	if supervisor == nil || supervise == nil {
-		t.Fatal("supervisor.go has no runSupervisor or no superviseWorkload")
+	supervisor := functions["runSupervisor"]
+	if supervisor == nil {
+		t.Fatal("supervisor.go has no runSupervisor")
+	}
+
+	if first, want := source(supervisor.Body.List[:3]), `signalCh := make(chan os.Signal, 1)
+signal.Notify(signalCh, stopSignals...)
+defer signal.Stop(signalCh)`; first != want {
+		t.Errorf("runSupervisor begins with\n%s\nwant\n%s", first, want)
 	}
 
 	allowed := map[string]bool{
+		"make": true, "signal.Notify": true, "signal.Stop": true,
 		"parseSupervisorArgs": true, "runtimePathsFromEnvironment": true,
 		"refuseIdentityEnvironment": true, "os.Environ": true, "platformDirectory": true,
 		"os.Geteuid": true, "os.Getegid": true, "os.Executable": true,
@@ -315,9 +325,7 @@ func TestTheSupervisorClaimsTheStartFirstAndRecordsTheEndBeforeItsLog(t *testing
 	if afterClaim < 0 {
 		t.Fatal("runSupervisor never claims the run's one start")
 	}
-	if after, want := source(supervisor.Body.List[afterClaim:]), `signalCh := make(chan os.Signal, 1)
-defer signal.Stop(signalCh)
-stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
+	if after, want := source(supervisor.Body.List[afterClaim:]), `stdout, stopped, outcome := superviseRun(cfg, paths, executablePath, signalCh)
 
 ended := recordEnd(platformDir, outcome)
 if stdout != nil {
@@ -329,12 +337,14 @@ return ended`; after != want {
 		t.Fatalf("after the claim runSupervisor does\n%s\nwant\n%s", after, want)
 	}
 
-	body := source(supervise.Body)
-	notify := strings.Index(body, "signal.Notify(signalCh, syscall.SIGINT, syscall.SIGTERM)")
-	if start := strings.Index(body, "workloadCmd.Start()"); notify < 0 || start < notify {
-		t.Error("superviseWorkload must take the signals over before it starts the workload")
-	}
-	if strings.Count(body, "signal.") != 1 {
-		t.Error("superviseWorkload must keep the signals until the end of the run is recorded")
+	var signalCalls []string
+	ast.Inspect(file, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok && strings.HasPrefix(types.ExprString(call.Fun), "signal.") {
+			signalCalls = append(signalCalls, types.ExprString(call))
+		}
+		return true
+	})
+	if want := []string{"signal.Notify(signalCh, stopSignals...)", "signal.Stop(signalCh)"}; !slices.Equal(signalCalls, want) {
+		t.Errorf("the supervisor calls %q, want %q: it must keep the signals until the end of the run is recorded", signalCalls, want)
 	}
 }

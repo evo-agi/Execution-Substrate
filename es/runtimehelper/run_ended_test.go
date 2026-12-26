@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"execution-substrate/es/internal/ownershipnorm"
 )
 
 const allocationIDForTest = "8e2c0f3a-0000-4000-8000-000000000001"
@@ -272,20 +274,24 @@ func TestTheResultIsOnTheDiskBeforeTheEndIsRecorded(t *testing.T) {
 	cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-0123456789abcdef")
 	runDir := filepath.Dir(platformDir)
 	marker := filepath.Join(platformDir, "ownership-normalization.json")
+	unnamedMarker := marker + ".tmp"
 	synced := recordSyncs(t)
 	countSync := syncFile
 	syncFile = func(file *os.File) error {
-		if file.Name() == marker {
+		if file.Name() == unnamedMarker {
 			info, err := file.Stat()
 			if err != nil || info.Size() == 0 || info.Mode().Perm() != markerFileMode {
 				t.Errorf("the marker goes to disk before it is finished: %v, %v", info, err)
 			}
-		} else if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("the marker is there before %s is on the disk: %v", file.Name(), err)
+		} else if _, err := os.Lstat(unnamedMarker); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the marker is written before %s is on the disk: %v", file.Name(), err)
+		}
+		if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the marker has its name before %s is on the disk: %v", file.Name(), err)
 		}
 		return countSync(file)
 	}
-	if err := postWorkloadNormalizationPhase(cfg); err != nil {
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(marker); err != nil {
@@ -297,20 +303,23 @@ func TestTheResultIsOnTheDiskBeforeTheEndIsRecorded(t *testing.T) {
 		filepath.Join(cfg.resultDir, "nested"),
 		filepath.Join(cfg.resultDir, "nested", "runner"),
 		runDir,
-		marker,
+		unnamedMarker,
 	} {
 		if !slices.Contains(*synced, want) {
 			t.Errorf("%s did not go to disk; %q did", want, *synced)
 		}
 	}
-	for _, path := range []string{filepath.Join(cfg.resultDir, "summary.txt"), runDir, marker} {
+	for _, path := range []string{filepath.Join(cfg.resultDir, "summary.txt"), runDir, unnamedMarker} {
 		if err := os.Remove(marker); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			t.Fatal(err)
 		}
 		t.Run("without "+filepath.Base(path), func(t *testing.T) {
 			failSyncOf(t, path)
-			if err := postWorkloadNormalizationPhase(cfg); err == nil || !strings.Contains(err.Error(), "sync refused by the test") {
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err == nil || !strings.Contains(err.Error(), "sync refused by the test") {
 				t.Fatalf("%s does not reach the disk: %v", path, err)
+			}
+			if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("the marker is there although %s did not reach the disk: %v", path, err)
 			}
 		})
 	}

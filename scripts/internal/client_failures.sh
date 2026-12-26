@@ -180,10 +180,11 @@ client_next_step_for_category() {
   local phase=${2:-}
   # An optional cause narrows a category whose advice depends on its code: the
   # HTTP service codes logs_unavailable, logs_incomplete, logs_too_large,
-  # result_unavailable, result_too_large and execution_not_found, the curl
-  # certificate-verify causes curl_certificate_verify and
-  # curl_certificate_verify_60, exit_code_<code> of a run that has ended, or
-  # execution_timeout when the helper stopped waiting for a run's end.
+  # result_unavailable, result_incomplete, result_lost, result_too_large and
+  # execution_not_found, the curl certificate-verify causes
+  # curl_certificate_verify and curl_certificate_verify_60, exit_code_<code> of a
+  # run that has ended, or execution_timeout when the helper stopped waiting for
+  # a run's end.
   local cause=${3:-}
   local certificate_verify_note=""
   local reference
@@ -227,6 +228,12 @@ client_next_step_for_category() {
           ;;
         logs_incomplete)
           printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
+          ;;
+        result_incomplete)
+          printf '%s\n' "The run's result may be incomplete, because the run was stopped or how it ended was not recorded, as the message says. To get what is there, send GET /v1/executions/<run_id>/result?allow_incomplete=true. ${diagnostics} ${reference}"
+          ;;
+        result_lost)
+          printf '%s\n' "The run is over and never handed its files back, so asking again gives the same answer: if you still need the result, submit the run again. The files are still in the host staging folder execution.staging_root_dir/<run_id>. ${diagnostics} ${reference}"
           ;;
         execution_timeout)
           printf '%s\n' "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. ${diagnostics} ${reference}"
@@ -731,7 +738,7 @@ client_category_for_http_failure() {
     network_access_not_granted|workload_identity_not_granted|destructive_shell_command_denied|configured_static_script_content_denied)
       client_category_policy
       ;;
-    logs_incomplete|logs_too_large|result_too_large)
+    logs_incomplete|logs_too_large|result_too_large|result_incomplete|result_lost)
       client_category_execution
       ;;
     workload_zone_vault_unavailable)

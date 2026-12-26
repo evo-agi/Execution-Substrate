@@ -689,6 +689,8 @@ Response on failure:
 {"error":"<bounded error code>"}
 ```
 
+`identity_unavailable` is final: the endpoint has no token for any later request either, and the run ends as `identity_lost`.
+
 Only the `jwt_svid` request for the `workload_vault` target is in the current bounded contract. The raw SPIRE Workload API socket remains helper-private and must not be exposed to the workload.
 
 ### Workload-Vault metadata
@@ -754,11 +756,19 @@ result reference.
 
 `result_not_found` means the execution is terminal but ES has no retained result bundle for that `run_id`. Common causes include:
 
-- the workload never started
 - the workload failed before writing result files
 - the workload wrote no result files
 - the workload wrote output somewhere other than `/execution/run/result`
 - the CP-owned runner did not produce the expected artifact set
+- the run never started, for example because it was cancelled before Nomad placed it
+- an operator removed the run's staging folder before ES had kept a result
+
+`result_incomplete` means that the run was stopped before it ended by itself, for
+example at its time limit or by a cancel, so its result may be incomplete. The
+message says how it ended, and
+`GET /v1/executions/{run_id}/result?allow_incomplete=true` returns what is there.
+`result_lost` means that the run is over and never handed its files back, so no
+result can come: if you still need the result, submit the run again.
 
 `result_unavailable` means ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id.
 
@@ -820,6 +830,6 @@ Route based on the first failed boundary. Do not over-classify a later symptom u
 5. For `control-plane-normal-shell/v1`, confirm the request sets `invocation.annotations["execution_substrate.runtime_profile"]="control-plane-normal-shell/v1"` and the published artifact has `network_access=true`. A `403 network_access_not_granted` means ES configuration has no workload grant for that publisher, ES caller, signer key, artifact type and profile (`.docs/execution_lifecycle/contracts.md`, section 5B).
 6. Confirm the configured profile image exists in the Docker daemon used by Nomad and Nomad's Docker plugin reports `gc.image = false`.
 7. If the workload starts, inspect logs for endpoint/Vault/trust-material failures before treating the issue as submit readiness.
-8. If retained result fetch returns `result_unavailable`, ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. If it returns `result_not_found`, the run is terminal and ES has no retained result bundle: check whether the workload wrote result files under `/execution/run/result`.
+8. If retained result fetch returns `result_unavailable`, ES has no result to hand out for this run right now; the message says why. Asking again for the result is safe and does not start a run. If the message says that the result bundle is not readable or not available, the operator should check ES's results folder (execution.results_root_dir) and look in es.log for a line about this run_id. If it returns `result_not_found`, the run is terminal and ES has no retained result bundle: check whether the workload wrote result files under `/execution/run/result`. For `result_incomplete` and `result_lost`, see section 8.
 
 Use `.runbooks/system/Governed Execution ES System Bring-Up.md` for the broader troubleshooting matrix and diagnostics collection. This runbook is the ES-side CP consumer overlay for that same accepted supported-local surface.

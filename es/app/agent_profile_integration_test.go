@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"execution-substrate/es/admission"
 	esconfig "execution-substrate/es/config"
@@ -74,9 +75,11 @@ fork)
   ) 2>/dev/null
   exit 0
   ;;
-forever)
-  trap '' TERM
-  while :; do sleep 1; done
+finish-late)
+  # Longer than the 5 seconds Nomad waits when the job names no time.
+  trap 'sleep 8; echo late > "$result/last"; exit 0' TERM
+  echo early > "$result/first"
+  while :; do sleep 0.1; done
   ;;
 quiet)
   echo one line
@@ -228,10 +231,60 @@ func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 		}
 	})
 
+	// Both files are there, so the workload had more than 8 seconds to finish.
+	requireIncomplete := func(t *testing.T, submitted admission.SubmitResult, end string) {
+		t.Helper()
+		requireExecutionRefusal(t, executionResultRequestWithCaller(t, stack, submitted.RunID, "operator/local"), http.StatusConflict, "result_incomplete")
+		response := incompleteResultRequest(t, stack, submitted.RunID)
+		defer response.Body.Close()
+		body := mustReadBody(t, response.Body)
+		if got := response.Header.Get("Execution-Substrate-Workload-End"); response.StatusCode != http.StatusOK || got != end {
+			t.Fatalf("HTTP %d with the end %q, want 200 with %q", response.StatusCode, got, end)
+		}
+		if entries := readResultBundleEntries(t, body); entries["first"] != "early\n" || entries["last"] != "late\n" {
+			t.Fatalf("result = %q", entries)
+		}
+	}
+
 	t.Run("time limit", func(t *testing.T) {
-		if _, status := run(t, "forever", 3); *status.ExitCode != 124 {
+		submitted, status := run(t, "finish-late", 3)
+		if *status.ExitCode != 124 {
 			t.Fatalf("exit code %d, want 124", *status.ExitCode)
 		}
+		requireIncomplete(t, submitted, "timed_out")
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		submitted := submitAgentRun(t, stack, "finish-late", 0)
+		first := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "result", "first")
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			if info, err := os.Stat(first); err == nil && info.Size() > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the workload never started")
+			}
+		}
+		response := executionCancelRequestWithCaller(t, stack, submitted.RunID, "operator/local")
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("cancel: HTTP %d", response.StatusCode)
+		}
+		// Nomad calls the job dead at once, while the workload still writes.
+		// What is there is no result yet, and no lost one either.
+		if job := stack.nomad.waitForExecutionJobTerminalStatus(t, submitted.RunID); job.Status != "dead" {
+			t.Fatalf("job status %q", job.Status)
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(first), "last")); !os.IsNotExist(err) {
+			t.Fatalf("the workload had finished before Nomad called the job dead: %v", err)
+		}
+		requireExecutionRefusal(t, incompleteResultRequest(t, stack, submitted.RunID), http.StatusConflict, "result_unavailable")
+
+		stack.nomad.waitForTerminalExecutionAllocation(t, submitted.RunID)
+		if status := fetchExecutionStatus(t, stack, submitted.RunID); status.ExitCode == nil || *status.ExitCode != 143 {
+			t.Fatalf("status = %+v, want exit code 143", status)
+		}
+		requireIncomplete(t, submitted, "stopped")
 	})
 
 	t.Run("logs", func(t *testing.T) {
@@ -336,6 +389,13 @@ func (container supervisorContainer) command(options ...string) *exec.Cmd {
 		"--result-dir", "/execution/run/result",
 		"--entrypoint", "/execution/run/work/entrypoint",
 		"--no-identity", "--closed-dir", "/secrets", "--")...)
+}
+
+// incompleteResultRequest asks for a run's result also if it is incomplete.
+func incompleteResultRequest(t *testing.T, stack *submitStack, runID string) *http.Response {
+	t.Helper()
+	return doJSONRequest(t, stack.es.Addr(), http.MethodGet, "/v1/executions/"+runID+"/result?allow_incomplete=true",
+		stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, "operator/local", false), nil)
 }
 
 func submitAgentRun(t *testing.T, stack *submitStack, mode string, timeoutSeconds int) admission.SubmitResult {

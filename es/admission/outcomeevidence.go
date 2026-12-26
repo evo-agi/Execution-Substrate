@@ -12,6 +12,9 @@ const (
 	// LogsHeaderComplete says on every log whether it is complete (contracts.md
 	// section 8).
 	LogsHeaderComplete = "Execution-Substrate-Logs-Complete"
+	// ResultHeaderWorkloadEnd says on every result how the run's workload
+	// ended (contracts.md section 9).
+	ResultHeaderWorkloadEnd = "Execution-Substrate-Workload-End"
 
 	outcomeEvidenceSourceNomad                 = "nomad"
 	outcomeEvidenceSourceRetainedResultStore   = "es_retained_result_store"

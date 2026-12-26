@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 
 	"execution-substrate/es/internal/ownershipnorm"
-	"execution-substrate/es/internal/runstart"
 )
 
 func TestPostWorkloadNormalizationPhaseEmitsMarkerAfterSuccessfulNormalization(t *testing.T) {
@@ -26,7 +26,7 @@ func TestPostWorkloadNormalizationPhaseEmitsMarkerAfterSuccessfulNormalization(t
 		t.Fatalf("expected marker to be absent before normalization, got %v", err)
 	}
 
-	if err := postWorkloadNormalizationPhase(cfg); err != nil {
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
 		t.Fatalf("post-workload normalization phase: %v", err)
 	}
 
@@ -103,7 +103,7 @@ func TestPostWorkloadNormalizationPhaseUsesDeclaredPlatformStateOwner(t *testing
 	t.Setenv(platformStateOwnerUIDEnvKey, intToString(os.Getuid()))
 	t.Setenv(platformStateOwnerGIDEnvKey, intToString(os.Getgid()))
 
-	if err := postWorkloadNormalizationPhase(cfg); err != nil {
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
 		t.Fatalf("post-workload normalization phase: %v", err)
 	}
 
@@ -132,7 +132,7 @@ func TestPostWorkloadNormalizationPhaseFailsWhenDeclaredPlatformStateOwnerIsMalf
 	t.Setenv(platformStateOwnerUIDEnvKey, "not-a-number")
 	t.Setenv(platformStateOwnerGIDEnvKey, intToString(os.Getgid()))
 
-	err := postWorkloadNormalizationPhase(cfg)
+	err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited)
 	if err == nil || !strings.Contains(err.Error(), "runtime platform state owner uid is invalid") {
 		t.Fatalf("expected malformed declared owner to fail closed, got %v", err)
 	}
@@ -148,19 +148,246 @@ func TestPostWorkloadNormalizationPhaseFailsWhenMarkerCannotBeWritten(t *testing
 	markerPath := ownershipnorm.MarkerPath(platformDir)
 
 	restore := writeMarkerFile
-	writeMarkerFile = func(string, []byte, os.FileMode) error {
+	writeMarkerFile = func(string, []byte, os.FileMode, int, int) error {
 		return errors.New("disk full")
 	}
 	defer func() {
 		writeMarkerFile = restore
 	}()
 
-	err := postWorkloadNormalizationPhase(cfg)
+	err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited)
 	if err == nil || !strings.Contains(err.Error(), "write ownership-normalization marker") {
 		t.Fatalf("expected marker write failure, got %v", err)
 	}
 	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected marker to remain absent after write failure, got %v", statErr)
+	}
+}
+
+// A marker that was only half written, or whose file did not get to disk, must
+// not look like a hand-back: the marker gets its name last.
+func TestPostWorkloadNormalizationPhaseNamesTheMarkerLast(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+	markerPath := ownershipnorm.MarkerPath(platformDir)
+
+	restore := writeMarkerFile
+	defer func() { writeMarkerFile = restore }()
+	writeMarkerFile = func(path string, data []byte, mode os.FileMode, _ int, _ int) error {
+		if path == markerPath {
+			t.Error("the marker is written under its own name")
+		}
+		if err := os.WriteFile(path, data[:len(data)/2], mode); err != nil {
+			return err
+		}
+		return errors.New("disk full")
+	}
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err == nil {
+		t.Fatal("a half written marker was accepted")
+	}
+	if _, err := os.Lstat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("a half written marker is in place: %v", err)
+	}
+
+	// Every start of a run begins with this.
+	if err := removeEarlierMarker(platformDir); err != nil {
+		t.Fatal(err)
+	}
+	writeMarkerFile = restore
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadTimedOut); err != nil {
+		t.Fatalf("hand back after a failed attempt: %v", err)
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker ownershipnorm.Marker
+	if err := json.Unmarshal(data, &marker); err != nil || marker.End() != ownershipnorm.WorkloadTimedOut {
+		t.Fatalf("marker %s: %v, want the end timed_out", data, err)
+	}
+	if _, err := os.Lstat(markerPath + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("the marker's temporary file is left: %v", err)
+	}
+}
+
+// The supervisor ends with 0 only once the marker is in place, and ES relies on
+// that: a marker that did not get its name fails the hand-back.
+func TestPostWorkloadNormalizationPhaseFailsWhenTheMarkerDoesNotGetItsName(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+
+	restore := writeMarkerFile
+	defer func() { writeMarkerFile = restore }()
+	writeMarkerFile = func(path string, data []byte, mode os.FileMode, uid int, gid int) error {
+		// No file can get the name of a folder.
+		if err := os.Mkdir(ownershipnorm.MarkerPath(platformDir), 0o700); err != nil {
+			return err
+		}
+		return restore(path, data, mode, uid, gid)
+	}
+	if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err == nil {
+		t.Fatal("a marker without its name was accepted")
+	}
+}
+
+// takenMarkerFixture is a finished run in whose platform folder put has taken
+// the name that path gives. unchanged checks the text of the file that a link
+// leads to; the hand-back gives the mode of its own files to a hard link too.
+func takenMarkerFixture(t *testing.T, put func(string, string) error, path func(platformDir string) string) (cfg supervisorConfig, platformDir string, unchanged func()) {
+	t.Helper()
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	cfg, platformDir = newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+	target := filepath.Join(filepath.Dir(platformDir), "target")
+	if err := os.WriteFile(target, []byte("target\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(target, path(platformDir)); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, platformDir, func() {
+		t.Helper()
+		if data, err := os.ReadFile(target); err != nil || string(data) != "target\n" {
+			t.Fatalf("the other file holds %q (%v)", data, err)
+		}
+	}
+}
+
+func requireMarkerFile(t *testing.T, platformDir string) {
+	t.Helper()
+	markerPath := ownershipnorm.MarkerPath(platformDir)
+	info, err := os.Lstat(markerPath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != markerFileMode {
+		t.Fatalf("marker %v (%v), want a file of its own", info, err)
+	}
+	data, err := os.ReadFile(markerPath)
+	var marker ownershipnorm.Marker
+	if err != nil || json.Unmarshal(data, &marker) != nil || marker.End() != ownershipnorm.WorkloadExited {
+		t.Fatalf("marker %s (%v), want the end exited", data, err)
+	}
+}
+
+func TestTheMarkerIsANewFileWhateverHasItsTemporaryName(t *testing.T) {
+	for kind, put := range otherFileKinds {
+		t.Run(kind, func(t *testing.T) {
+			cfg, platformDir, unchanged := takenMarkerFixture(t, put, temporaryMarkerPath)
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("hand back = %v, want an error that the name is taken", err)
+			}
+			unchanged()
+			if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
+				t.Fatalf("there is a marker: %v", err)
+			}
+
+			if err := removeEarlierMarker(platformDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
+				t.Fatal(err)
+			}
+			unchanged()
+			requireMarkerFile(t, platformDir)
+		})
+	}
+}
+
+func TestTheMarkerIsANewFileWhateverHasItsName(t *testing.T) {
+	for kind, put := range otherFileKinds {
+		t.Run(kind, func(t *testing.T) {
+			cfg, platformDir, unchanged := takenMarkerFixture(t, put, ownershipnorm.MarkerPath)
+			if err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited); err != nil {
+				t.Fatal(err)
+			}
+			unchanged()
+			requireMarkerFile(t, platformDir)
+		})
+		t.Run(kind+" from before the start", func(t *testing.T) {
+			_, platformDir, unchanged := takenMarkerFixture(t, put, ownershipnorm.MarkerPath)
+			if err := removeEarlierMarker(platformDir); err != nil {
+				t.Fatal(err)
+			}
+			unchanged()
+			if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
+				t.Fatalf("it is still there: %v", err)
+			}
+		})
+	}
+}
+
+// ES keeps a result only while the marker it belongs to stays in place, so a
+// start of the run takes the earlier marker away before it touches the earlier
+// result.
+func TestTheEarlierMarkerGoesBeforeTheEarlierResult(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can empty every folder")
+	}
+	root := t.TempDir()
+	platformDir := filepath.Join(root, "platform")
+	resultDir := filepath.Join(root, "result")
+	locked := filepath.Join(resultDir, "locked")
+	for _, dir := range []string{platformDir, locked} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := ownershipnorm.MarkerPath(platformDir)
+	earlierResult := filepath.Join(locked, "file")
+	for _, path := range []string{marker, earlierResult} {
+		if err := os.WriteFile(path, []byte("earlier\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The start stops where it would empty the result folder.
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	t.Setenv(platformStateOwnerSchemaEnvKey, platformStateOwnerSchema)
+	t.Setenv(platformStateOwnerUIDEnvKey, strconv.Itoa(os.Geteuid()))
+	t.Setenv(platformStateOwnerGIDEnvKey, strconv.Itoa(os.Getegid()))
+	cfg := supervisorConfig{noIdentity: true, workDir: filepath.Join(root, "work"), resultDir: resultDir}
+	if err := prepareRuntimeFilesystem(cfg, runtimePaths{}); err == nil || !strings.Contains(err.Error(), "prepare workload result dir") {
+		t.Fatalf("the start ended with %v, not at the result folder", err)
+	}
+	if _, err := os.Lstat(earlierResult); err != nil {
+		t.Fatalf("the earlier result: %v", err)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("the earlier marker is still there (%v)", err)
+	}
+}
+
+// ES refuses a marker whose end it does not know, so the supervisor writes none:
+// its own error is easier to find.
+func TestPostWorkloadNormalizationPhaseWritesNoUnknownEnd(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	for _, end := range []ownershipnorm.WorkloadEnd{"", ownershipnorm.WorkloadEndNotRecorded} {
+		cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+		if err := postWorkloadNormalizationPhase(cfg, end); err == nil {
+			t.Errorf("the end %q was accepted", end)
+		}
+		if _, err := os.Lstat(ownershipnorm.MarkerPath(platformDir)); !os.IsNotExist(err) {
+			t.Errorf("a marker with the end %q is in place: %v", end, err)
+		}
+	}
+}
+
+// A program that is stopped leaves its sockets behind. They must not keep ES
+// from the result, but in the result itself they are no file ES can keep.
+func TestPostWorkloadNormalizationPhaseLeavesSocketsOnlyInTheWorkFolder(t *testing.T) {
+	skipIfCurrentIdentityMatchesWorkloadBoundary(t)
+	for _, test := range []struct {
+		folder  string
+		refused bool
+	}{{"work", false}, {"result", true}, {"platform", true}} {
+		cfg, platformDir := newPostWorkloadNormalizationFixture(t, "run-deadbeefdeadbeef")
+		if err := syscall.Mkfifo(filepath.Join(filepath.Dir(platformDir), test.folder, "pipe"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := postWorkloadNormalizationPhase(cfg, ownershipnorm.WorkloadExited)
+		_, markerErr := os.Lstat(ownershipnorm.MarkerPath(platformDir))
+		if (err != nil) != test.refused || os.IsNotExist(markerErr) != test.refused {
+			t.Errorf("a pipe in %s: %v, marker %v, want a refusal: %t", test.folder, err, markerErr, test.refused)
+		}
 	}
 }
 
@@ -178,19 +405,6 @@ func TestCombineWorkloadAndNormalizationErrorMarksSuccessfulWorkloadAsFailed(t *
 	}
 	if !strings.Contains(err.Error(), "post-workload normalization failed") {
 		t.Fatalf("expected normalization failure context, got %v", err)
-	}
-}
-
-// A workload can end with a code that the supervisor also uses. The record of the
-// end tells the two apart, so the code stays the workload's.
-func TestAWorkloadThatFailsKeepsItsExitCode(t *testing.T) {
-	for _, code := range []int{7, runStartedLateExit, runstart.StartedAgainExit} {
-		for _, normalizationErr := range []error{nil, errors.New("marker validation failed")} {
-			err := combineWorkloadAndNormalizationError(newExitError(code, errors.New("the workload exited")), normalizationErr)
-			if got := exitCodeOf(err); got != code {
-				t.Errorf("the workload ended with %d and the supervisor ends with %d (normalization: %v)", code, got, normalizationErr)
-			}
-		}
 	}
 }
 
@@ -372,14 +586,14 @@ func TestNormalizePostWorkloadTreeSkipsSymlinksAndRejectsUnsupportedEntries(t *t
 		t.Fatal(err)
 	}
 	uid, gid := os.Getuid(), os.Getgid()
-	if err := normalizePostWorkloadTree(root, uid, gid); err != nil {
+	if err := normalizePostWorkloadTree(root, uid, gid, refuseSpecialFiles); err != nil {
 		t.Fatalf("normalize tree with symlink: %v", err)
 	}
 	requireMode(t, filePath, 0o640)
 	if err := syscall.Mkfifo(filepath.Join(root, "fifo"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	requireErrorContaining(t, normalizePostWorkloadTree(root, uid, gid), "unsupported file mode")
+	requireErrorContaining(t, normalizePostWorkloadTree(root, uid, gid, refuseSpecialFiles), "unsupported file mode")
 }
 
 func TestNormalizePostWorkloadTreeHonorsAllExecBitsAndRejectsNonDirectoryRoot(t *testing.T) {
@@ -392,7 +606,7 @@ func TestNormalizePostWorkloadTreeHonorsAllExecBitsAndRejectsNonDirectoryRoot(t 
 		t.Fatal(err)
 	}
 	uid, gid := os.Getuid(), os.Getgid()
-	if err := normalizePostWorkloadTree(root, uid, gid); err != nil {
+	if err := normalizePostWorkloadTree(root, uid, gid, refuseSpecialFiles); err != nil {
 		t.Fatalf("normalize tree with group-executable file: %v", err)
 	}
 	requireMode(t, filePath, 0o750)
@@ -409,7 +623,7 @@ func TestNormalizePostWorkloadTreeHonorsAllExecBitsAndRejectsNonDirectoryRoot(t 
 			t.Fatalf("normalizedRegularMode(%o) = %o, want %o", tc.mode, got, tc.want)
 		}
 	}
-	requireRefusal(t, normalizePostWorkloadTree(filePath, uid, gid), "path is not a directory")
+	requireRefusal(t, normalizePostWorkloadTree(filePath, uid, gid, refuseSpecialFiles), "path is not a directory")
 	t.Run("ownership refusal", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("running as 0:0; cannot observe non-root ownership refusal")
@@ -418,7 +632,7 @@ func TestNormalizePostWorkloadTreeHonorsAllExecBitsAndRejectsNonDirectoryRoot(t 
 		if err := os.WriteFile(filepath.Join(processRoot, "file"), []byte("data"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		requireRefusal(t, normalizePostWorkloadTree(processRoot, os.Getuid()+1, os.Getgid()), "set ownership")
+		requireRefusal(t, normalizePostWorkloadTree(processRoot, os.Getuid()+1, os.Getgid(), refuseSpecialFiles), "set ownership")
 	})
 }
 

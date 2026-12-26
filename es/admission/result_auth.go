@@ -10,17 +10,40 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/es/internal/ownershipnorm"
 	"golang.org/x/sys/unix"
 )
 
-const (
-	retainedResultRecordFileName = "result.commit.v2"
-	retainedResultRecordMaxBytes = 1024
-	retainedResultRecordDomain   = "es-retained-result-commit-v2"
+const retainedResultRecordMaxBytes = 1024
+
+// retainedResultRecordFormat is one version of the record that ES keeps beside
+// a retained result (contracts.md section 9).
+type retainedResultRecordFormat struct {
+	fileName string
+	// domain is the record's first line.
+	domain string
+	// namesWorkloadEnd says that the record has a workload_end line.
+	namesWorkloadEnd bool
+}
+
+var (
+	// retainedResultRecordCurrent is the format ES writes.
+	retainedResultRecordCurrent = retainedResultRecordFormat{
+		fileName:         "result.commit.v3",
+		domain:           "es-retained-result-commit-v3",
+		namesWorkloadEnd: true,
+	}
+	// retainedResultRecordWithoutEnd is the format before it. ES only reads
+	// it, and takes the workload's end as not recorded.
+	retainedResultRecordWithoutEnd = retainedResultRecordFormat{
+		fileName: "result.commit.v2",
+		domain:   "es-retained-result-commit-v2",
+	}
 )
 
 // The key is service-private. The data/record subtree may be interfered with;
@@ -38,11 +61,13 @@ type retainedResultRecord struct {
 	// submitter is the SHA-256 of the run submitter's canonical SPIFFE ID
 	// (runSubmitter.digest).
 	submitter [sha256.Size]byte
-	root      custodyIdentity
-	run       custodyIdentity
-	final     custodyIdentity
-	length    uint64
-	digest    [sha256.Size]byte
+	// end is how the run's workload ended.
+	end    ownershipnorm.WorkloadEnd
+	root   custodyIdentity
+	run    custodyIdentity
+	final  custodyIdentity
+	length uint64
+	digest [sha256.Size]byte
 }
 
 func loadRetainedResultAuthenticator(cfg esconfig.ExecutionConfig) (*retainedResultAuthenticator, error) {
@@ -116,9 +141,13 @@ func validateRetainedResultKeyStat(st unix.Stat_t) error {
 	return nil
 }
 
-func (auth *retainedResultAuthenticator) encodeRecord(record retainedResultRecord) []byte {
-	payload := fmt.Sprintf("%s\nstore_id=%s\nkey_id=%s\nrun_id=%s\nsubmitter_sha256=%x\nroot=%s\nrun_dir=%s\nfinal=%s\nlength=%016x\nsha256=%x\n",
-		retainedResultRecordDomain, record.storeID, record.keyID, record.runID, record.submitter,
+func (auth *retainedResultAuthenticator) encodeRecord(format retainedResultRecordFormat, record retainedResultRecord) []byte {
+	workloadEnd := ""
+	if format.namesWorkloadEnd {
+		workloadEnd = "workload_end=" + string(record.end) + "\n"
+	}
+	payload := fmt.Sprintf("%s\nstore_id=%s\nkey_id=%s\nrun_id=%s\nsubmitter_sha256=%x\n%sroot=%s\nrun_dir=%s\nfinal=%s\nlength=%016x\nsha256=%x\n",
+		format.domain, record.storeID, record.keyID, record.runID, record.submitter, workloadEnd,
 		formatRetainedResultIdentity(record.root), formatRetainedResultIdentity(record.run), formatRetainedResultIdentity(record.final),
 		record.length, record.digest)
 	mac := hmac.New(sha256.New, auth.key[:])
@@ -137,7 +166,7 @@ func formatRetainedResultIdentity(identity custodyIdentity) string {
 	return fmt.Sprintf("%016x:%016x:%c", identity.Device, identity.Inode, typeByte)
 }
 
-func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResultRecord, error) {
+func (auth *retainedResultAuthenticator) verifyRecord(format retainedResultRecordFormat, data []byte) (retainedResultRecord, error) {
 	const trailerBytes = len("mac=") + sha256.Size*2 + len("\n")
 	if auth == nil || len(data) <= trailerBytes || len(data) > retainedResultRecordMaxBytes {
 		return retainedResultRecord{}, errors.New("retained result commitment is invalid")
@@ -158,7 +187,28 @@ func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResu
 	}
 	// Parse only after authentication; the record is already bounded above.
 	lines := strings.Split(string(payload), "\n")
-	if len(lines) != 11 || lines[10] != "" || lines[0] != retainedResultRecordDomain {
+	if lines[0] != format.domain {
+		return retainedResultRecord{}, errors.New("retained result commitment encoding is invalid")
+	}
+	end := ownershipnorm.WorkloadEndNotRecorded
+	if format.namesWorkloadEnd {
+		// The line after the submitter's; the others are those of the format
+		// without it.
+		const endLine = 5
+		if len(lines) <= endLine {
+			return retainedResultRecord{}, errors.New("retained result commitment encoding is invalid")
+		}
+		endText, err := retainedResultLine(lines[endLine], "workload_end=")
+		if err != nil {
+			return retainedResultRecord{}, err
+		}
+		end = ownershipnorm.WorkloadEnd(endText)
+		if !end.Recorded() && end != ownershipnorm.WorkloadEndNotRecorded {
+			return retainedResultRecord{}, errors.New("retained result commitment workload end is invalid")
+		}
+		lines = slices.Delete(lines, endLine, endLine+1)
+	}
+	if len(lines) != 11 || lines[10] != "" {
 		return retainedResultRecord{}, errors.New("retained result commitment encoding is invalid")
 	}
 	storeID, err := retainedResultLine(lines[1], "store_id=")
@@ -232,8 +282,8 @@ func (auth *retainedResultAuthenticator) verifyRecord(data []byte) (retainedResu
 	}
 	var submitter [sha256.Size]byte
 	copy(submitter[:], submitterBytes)
-	record := retainedResultRecord{storeID: storeID, keyID: keyID, runID: runID, submitter: submitter, root: root, run: run, final: final, length: length, digest: digest}
-	if !bytes.Equal(auth.encodeRecord(record), data) {
+	record := retainedResultRecord{storeID: storeID, keyID: keyID, runID: runID, submitter: submitter, end: end, root: root, run: run, final: final, length: length, digest: digest}
+	if !bytes.Equal(auth.encodeRecord(format, record), data) {
 		return retainedResultRecord{}, errors.New("retained result commitment is noncanonical")
 	}
 	return record, nil
@@ -276,12 +326,12 @@ func isLowerHex(value string) bool {
 	return true
 }
 
-func (directory *retainedResultDirectory) readRetainedResultRecordBytes() ([]byte, bool, error) {
+func (directory *retainedResultDirectory) readRetainedResultRecordBytes(format retainedResultRecordFormat) ([]byte, bool, error) {
 	if err := directory.verifyVisible(); err != nil {
 		return nil, false, err
 	}
 	var visible unix.Stat_t
-	if err := unix.Fstatat(directory.runFD, retainedResultRecordFileName, &visible, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := unix.Fstatat(directory.runFD, format.fileName, &visible, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, false, nil
 		}
@@ -290,7 +340,7 @@ func (directory *retainedResultDirectory) readRetainedResultRecordBytes() ([]byt
 	if err := directory.validateRetainedResultStat(visible, retainedResultBundleFileMode); err != nil || visible.Size > retainedResultRecordMaxBytes {
 		return nil, false, errors.New("retained result commitment file is invalid")
 	}
-	fd, err := platformOpenAtNoFollow(directory.runFD, retainedResultRecordFileName, unix.O_RDONLY, 0, true)
+	fd, err := platformOpenAtNoFollow(directory.runFD, format.fileName, unix.O_RDONLY, 0, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -314,13 +364,14 @@ func (directory *retainedResultDirectory) readRetainedResultRecordBytes() ([]byt
 		return nil, false, errors.New("retained result commitment changed while reading")
 	}
 	var afterVisible unix.Stat_t
-	if err := unix.Fstatat(directory.runFD, retainedResultRecordFileName, &afterVisible, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+	if err := unix.Fstatat(directory.runFD, format.fileName, &afterVisible, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
 		!sameCustodyObject(custodyIdentityFromStat(before), custodyIdentityFromStat(afterVisible)) {
 		return nil, false, errors.New("retained result commitment path changed while reading")
 	}
 	return data, true, nil
 }
 
+// publishRetainedResultRecord publishes data, a record in the current format.
 func (directory *retainedResultDirectory) publishRetainedResultRecord(data []byte) error {
 	if len(data) == 0 || len(data) > retainedResultRecordMaxBytes {
 		return errors.New("retained result commitment length is invalid")
@@ -364,10 +415,10 @@ func (directory *retainedResultDirectory) publishRetainedResultRecord(data []byt
 	if err := directory.verifyBeforeEffect(); err != nil {
 		return err
 	}
-	if err := platformRenameNoReplace(directory.runFD, tempName, directory.runFD, retainedResultRecordFileName); err != nil && !errors.Is(err, unix.EEXIST) {
+	if err := platformRenameNoReplace(directory.runFD, tempName, directory.runFD, retainedResultRecordCurrent.fileName); err != nil && !errors.Is(err, unix.EEXIST) {
 		return err
 	}
-	observed, exists, err := directory.readRetainedResultRecordBytes()
+	observed, exists, err := directory.readRetainedResultRecordBytes(retainedResultRecordCurrent)
 	if err != nil || !exists || !bytes.Equal(observed, data) {
 		return errors.New("retained result commitment does not match intended record")
 	}

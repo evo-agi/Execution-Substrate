@@ -92,7 +92,8 @@ func writeNewFile(path string, content []byte, mode os.FileMode, uid int, gid in
 }
 
 // syncTree writes the files and folders under root to disk. Without it, a power
-// loss could leave the record of the run's end and only a part of the result.
+// loss could leave the hand-back marker, or the record of the run's end, and only
+// a part of the result.
 func syncTree(root string) error {
 	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {

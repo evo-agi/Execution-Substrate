@@ -14081,8 +14081,11 @@ func TestRetainedResultAuthProtocolDocsContract(t *testing.T) {
 	for _, required := range []string{
 		"execution.retained_result_auth.store_id",
 		"exactly 32 raw bytes",
+		"es-retained-result-commit-v3",
+		"result.commit.v3",
 		"es-retained-result-commit-v2",
 		"result.commit.v2",
+		"workload_end=<exited, killed, timed_out, stopped, identity_lost or not_recorded>",
 		"at most 1024 bytes",
 		"submitter_sha256=<64 lowercase hex digits>",
 		"crypto/hmac.Equal",
@@ -14119,7 +14122,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 		"| Execution not found, or the caller is not the run's submitter | `status`, `logs`, `result`, `cancel` | `404` | JSON | `execution_not_found` |",
 		"a topology failure never falls through to Nomad.",
 		"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID",
-		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` answers `result_unavailable` on it. The older ES neither changes nor replaces a v2 record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet on a job without that meta says, to their submitter too.",
+		"Rolling ES back to a build from before this rule undoes it until ES is upgraded again: the older ES answers every run to every allowed caller, and it reads only `result.commit.v1` records, so a result retained under `result.commit.v2` or `result.commit.v3` answers `result_unavailable` on it. The older ES neither changes nor replaces such a record, so after the upgrade those results answer their submitters again. What the older ES did stays after the upgrade: the runs it submitted have no run submitter, and the results it retained have only a `result.commit.v1` record, so they answer as the bullet on a job without that meta says, to their submitter too.",
 		"Only ES's Nomad token, and the host's root-only Nomad management token, may write jobs in ES's Nomad namespace, so that value is ES's own record; the workload can read it, as it can the rest of its job meta (`NOMAD_META_` environment variables).",
 		"For that caller ES reads no allocation, logs or result bytes, retains nothing and sends no stop request.",
 		"For `result`, ES does open the run's retained folder and authenticate its record, when one exists, before that answer.",
@@ -14130,7 +14133,7 @@ func TestRunSubmitterDocsContract(t *testing.T) {
 	}
 	for path, required := range map[string]string{
 		".docs/system_overview/contracts.md":                                   "ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it;",
-		".docs/system_overview/remote_supported_host_alpha.md":                 "A rollback, or any redeploy, to an ES build from before the run submitter rule (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes that rule until ES is upgraded again: the older ES answers every run to every allowed caller, and a result retained under `result.commit.v2` answers `result_unavailable` on it. After the upgrade, a run the older ES submitted answers `execution_not_found` to every caller, its submitter included, and a result the older ES retained is never served through ES (`result_unavailable` while Nomad holds a job that names the caller as its submitter, `execution_not_found` otherwise); the operator can still read both on the host.",
+		".docs/system_overview/remote_supported_host_alpha.md":                 "A rollback, or any redeploy, to an ES build from before the run submitter rule (`.docs/execution_lifecycle/contracts.md` section 4, run submitter) undoes that rule until ES is upgraded again: the older ES answers every run to every allowed caller, and a result retained under `result.commit.v2` or `result.commit.v3` answers `result_unavailable` on it. A `result.commit.v3` result also does so on an ES from before that version. After the upgrade, a run the older ES submitted answers `execution_not_found` to every caller, its submitter included, and a result the older ES retained is never served through ES (`result_unavailable` while Nomad holds a job that names the caller as its submitter, `execution_not_found` otherwise); the operator can still read both on the host.",
 		".docs/supported_local_cp_consumer_runbook.md":                         "| `status`, `logs`, `result`, or `cancel` returns `execution_not_found` for a syntactically valid `run_id` | ES has no lifecycle observation of that `run_id` for this caller: the caller is not the run's submitter, the current Nomad-backed lookup finds no run, or Nomad no longer shows a run that is not known to have ended (`.docs/execution_lifecycle/contracts.md` section 12). ES answers a run only to the caller identity that submitted it, and every other caller exactly as for a run that does not exist (`.docs/execution_lifecycle/contracts.md` section 4, run submitter). This is run lifecycle observation absence, not producer declaration incompatibility or submit readiness. | The client first: poll with the identity that submitted the run. Then ES/Nomad lifecycle observation; CP if the `run_id` was never submitted to this ES instance |",
 		".runbooks/system/Governed Execution ES Remote Alpha User Identity.md": "`revoke` does not stop runs the caller already submitted, and ES answers a run's lifecycle routes only to the caller that submitted it, so neither that caller nor the operator can cancel them through ES: stop any that must not finish on the box, as step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) shows (its listing prints each run's submitter).",
 		"PLANS.md": "ES answers a run's status, logs, result and cancel only to the caller that submitted it, its run submitter,",
@@ -14160,7 +14163,7 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"ES keeps no run store for this.",
 			"It records the submitter in the two places the lifecycle routes already read.",
 			"The Nomad job ES registers carries the submitter's SPIFFE ID in its job meta under `execution_substrate.run_submitter`.",
-			"The retained-result record `result.commit.v2` carries the SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so `result` keeps answering the submitter, and only the submitter, after Nomad has removed the job.",
+			"The retained-result record `result.commit.v3` carries the SHA-256 of the submitter's SPIFFE ID under its HMAC (section 9), so `result` keeps answering the submitter, and only the submitter, after Nomad has removed the job.",
 			"Through the API that cannot happen.",
 			"To stop another caller's run, such as a revoked caller's, the operator stops its Nomad job on the host (runbook \"Governed Execution ES Revoke An Artifact Or Signer\", step 5).",
 			"The term is run submitter, not run owner, so that a later rule can add a run owner distinct from the submitter, for example when a proxy submits for someone else.",
@@ -14179,13 +14182,13 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"`result` answers only the run's submitter (section 4, run submitter).",
 			"ES serves a retained bundle when its authenticated record names the caller as submitter, without asking Nomad.",
 			"Otherwise it answers as it would for a `run_id` with no retained bundle: it needs the runtime, looks the job up and checks the job's run submitter, so a caller that is not the submitter gets `execution_not_found`, or `execution_runtime_unavailable` while Nomad cannot answer, exactly as for a `run_id` that names no run.",
-			"Only a caller that the record or the live job shows to be the submitter ever gets `result_unavailable` or `result_not_found`.",
+			"Only a caller that the record or the live job shows to be the submitter ever gets `result_unavailable`, `result_incomplete`, `result_lost` or `result_not_found`.",
 			"A record that is invalid, or a final with only a `result.commit.v1` record, therefore answers `result_unavailable` only while Nomad still holds the job and the job names the caller, and `execution_not_found` once Nomad has removed it.",
 			"For such a pair ES asks Nomad only for the job: it reads no allocation and neither retains nor repairs the pair.",
 			"A results root that fails its checks before ES opens the run's own folder answers `result_unavailable` at once and without Nomad, alike for every caller and every `run_id`, so a topology failure never falls through to Nomad.",
-			"The private record is `<results_root>/<run_id>/result.commit.v2`, mode `0600`, separate from `ownership-normalization.json`.",
-			"It is at most 1024 bytes (513 with the longest identifiers) and has exactly eleven LF-terminated ASCII lines, with no extra bytes:",
-			"```text es-retained-result-commit-v2 store_id=<identifier> key_id=<identifier> run_id=run-<16 lowercase hex digits> submitter_sha256=<64 lowercase hex digits> root=<16 lowercase hex device>:<16 lowercase hex inode>:d run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d final=<16 lowercase hex device>:<16 lowercase hex inode>:f length=<16 lowercase hex digits> sha256=<64 lowercase hex digits> mac=<64 lowercase hex digits> ```",
+			"The private record is `<results_root>/<run_id>/result.commit.v3`, mode `0600`, separate from `ownership-normalization.json`.",
+			"It is at most 1024 bytes (540 with the longest values) and has exactly twelve LF-terminated ASCII lines, with no extra bytes:",
+			"```text es-retained-result-commit-v3 store_id=<identifier> key_id=<identifier> run_id=run-<16 lowercase hex digits> submitter_sha256=<64 lowercase hex digits> workload_end=<exited, killed, timed_out, stopped, identity_lost or not_recorded> root=<16 lowercase hex device>:<16 lowercase hex inode>:d run_dir=<16 lowercase hex device>:<16 lowercase hex inode>:d final=<16 lowercase hex device>:<16 lowercase hex inode>:f length=<16 lowercase hex digits> sha256=<64 lowercase hex digits> mac=<64 lowercase hex digits> ```",
 			"`submitter_sha256` is the SHA-256 of the run submitter's canonical SPIFFE ID (section 4, run submitter), taken from the job's run submitter after the caller was checked against it; retention happens only after that check.",
 			"Version 1 of the record, `result.commit.v1` with first line `es-retained-result-commit-v1`, at most 512 bytes, had no submitter line.",
 			"ES no longer reads or writes it: a final with only a v1 record is a final without a valid record.",
@@ -14202,7 +14205,7 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"Fetch job summary and check the run submitter.",
 			"Fetch job summary and check the run submitter.",
 			"Fetch job summary and check the run submitter.",
-			"The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v2` record, which also binds the SHA-256 of the run submitter's SPIFFE ID and which a reader serves only to that submitter.",
+			"The selected R1 refinement hashes the compressed writer output, keeps and rechecks the candidate descriptor, verifies the installed winner, and exclusively publishes a bounded authenticated `result.commit.v3` record, which also binds how the workload ended and the SHA-256 of the run submitter's SPIFFE ID and which a reader serves only to that submitter.",
 		},
 		".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
 			"The last item is in place for every run: the job the handoff projects names the delivery's bound claim caller as its run submitter, as an unkeyed Submit's job names its caller, and the lifecycle routes answer only that submitter (contracts.md section 4, run submitter).",
@@ -14211,7 +14214,7 @@ func TestRunSubmitterDocsSentences(t *testing.T) {
 			"The record is result-byte eligibility plus the binding of the result to its run submitter, which a public result read checks against the caller (lifecycle contracts section 4, run submitter); it has no lifecycle, Coordinator or reliable-submit authority.",
 		},
 		".docs/system_overview/configuration.md": {
-			"authenticated `result.commit.v2` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable",
+			"authenticated `result.commit.v3` is private result-byte eligibility evidence plus the binding of the result to its run submitter, which `result` checks against the caller, and to how the workload ended; it is not execution success, lifecycle truth or reliable-submit state; legacy unmarked finals, and finals with only a `result.commit.v1` record, stay unavailable",
 		},
 		".docs/system_overview/contracts.md": {
 			"ES answers status, logs, result and cancel only for the run's submitter, the caller that submitted it; any other caller gets the `execution_not_found` answer of a run that does not exist.",
@@ -16334,7 +16337,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Red-team pass B of PR #107 (RT107-1): a stopped job shows `dead`
 		// while its workload still runs, so step 5 waits for the allocations.
 		"The job's status is what Nomad has been asked to do; an allocation's client status is what the Nomad client that runs it reports.",
-		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run: Nomad gives it five seconds after the stop signal by default (ES sets no other kill timeout), and longer if the client cannot act on the stop.",
+		"A job shows `dead` as soon as Nomad accepts a stop, while its workload can still run: Nomad gives it five seconds after the stop signal, or 30 seconds for a run on the `agent/v1` profile, and longer if the client cannot act on the stop.",
 		"A run's workload has ended only once each status after `allocations:` on its line is `complete` or `failed` and the last block of this step shows no container of it.",
 		// Check 01 of PR #147 (C01-N2): `dead` with `allocations: none` has no
 		// statuses to wait for.
@@ -16344,6 +16347,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		"A run with a `lost` or `unknown` allocation, or whose container Nomad lost sight of and which has recorded no end, stays `running` in ES, so the script gives up on it; once Nomad has removed the run, the script stops with `execution_not_found`. In both cases go on below.",
 		"- `TestRevokeRunbookStep5WaitsForTheWorkloadNotTheJobStatus` in the same file runs one job shaped like ES's, with two allocations, on a real Nomad 2.1.1 with ACLs and a Docker client, as a workload that ignores the stop signal, stops it with the box stop block and runs the listing block until the run's line says the workload has ended: the line never says so while Docker still runs the container, and it first shows the job `dead` with its allocations `running`, which is why step 5 waits for the allocations.",
 		"- **2026-12-18:** red-team pass B of PR #107: Nomad showed a stopped job `dead` about five seconds before its workload ended, so the listing prints each allocation's client status, and step 5 waits for `complete` or `failed` instead of `dead` (RT107-1); a `dead` job whose line shows `allocations: none` never ran (check 01 of PR #147).",
+		"- **2026-12-24:** step 5 says that a stopped run on the `agent/v1` profile has 30 seconds to end, not five (PR #287). No step's commands changed.",
 		"`TestSubmitRecordsTheMountArtifactDigestsInTaskMeta` in `es/admission/submit_trust_recheck_test.go` checks that a run with mounts also records its mount artifact digests, sorted and each once, and a run without mounts no such key, and `TestRevocationRunbookStep5PrintsTheArtifactKeysSubmitWrites` that step 5's block prints all three keys.",
 		"- The other tests in `es/admission/submit_trust_recheck_test.go` hold a submit at one of its calls to ARS or Nomad, serve a revocation of its artifact, one of its mounts or its signer, and then let it go on: ES refuses it with the code \"What is it?\" names and registers nothing with Nomad, after exactly two trust reads. A failed or older answer at the second read refuses it with HTTP 503, and the second read comes after the payload is staged and before the register. `TestSubmitRegistersRightAfterTheTrustRecheck` reads `Submit`'s source: the statement before the second read is the staged tree's revalidation and the one after it the register, so ES waits for nothing else between them.",
 		"- `TestEGSAndNomadTimeoutsTogetherAreAtMostTheRevocationWaitAllows` in `es/config/config_test.go` checks that an ES that submits refuses a `dependencies.execution_governance.timeout_seconds` plus `nomad.timeout_seconds` above 60, which the two-minute wait relies on.",

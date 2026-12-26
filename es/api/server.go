@@ -26,6 +26,7 @@ type preparationService interface {
 	Logs(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	LogsAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	Result(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
+	ResultAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
 	Cancel(ctx context.Context, runID string) (admission.ExecutionCancelResult, *admission.Error)
 }
 
@@ -227,7 +228,20 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(result.Payload)
 	case "result":
-		bundle, err := s.service.Result(ctx, runID)
+		allowIncomplete, queryErr := allowIncompleteFromQuery(r.URL.RawQuery)
+		if queryErr != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
+				Success: false,
+				Error:   queryErr.Error(),
+				Code:    "invalid_request",
+			})
+			return
+		}
+		fetchResult := s.service.Result
+		if allowIncomplete {
+			fetchResult = s.service.ResultAllowingIncomplete
+		}
+		bundle, err := fetchResult(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -238,17 +252,19 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", bundle.MediaType)
 		writeOutcomeEvidenceHeaders(w.Header(), bundle.OutcomeEvidence)
+		w.Header().Set(admission.ResultHeaderWorkloadEnd, string(bundle.WorkloadEnd))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bundle.Payload)
 	}
 }
 
-// queryAllowIncomplete is the query parameter of a request that also takes a
-// log with parts missing.
+// queryAllowIncomplete is the query parameter of a request that also takes an
+// incomplete log or result (contracts.md sections 8 and 9).
 const queryAllowIncomplete = "allow_incomplete"
 
 // allowIncompleteFromQuery reads queryAllowIncomplete. "true" is its only
-// value: a misspelled one must not look like a request for a complete log.
+// value: a misspelled one must not look like a request for a complete log or
+// result.
 // url.ParseQuery leaves out each part that it cannot read, which could be this
 // parameter, so ES refuses the whole query then.
 func allowIncompleteFromQuery(rawQuery string) (bool, error) {

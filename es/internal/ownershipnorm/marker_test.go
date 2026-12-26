@@ -26,7 +26,7 @@ func TestAlphaCompatibilityModeAcceptsMissingMarker(t *testing.T) {
 }
 
 func TestAlphaCompatibilityModeRejectsInvalidPresentMarker(t *testing.T) {
-	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 	marker.CompletedAt = "not-a-timestamp"
 
 	if _, err := ValidateState(&marker, ValidationOptions{RunID: marker.RunID}); err == nil {
@@ -35,7 +35,7 @@ func TestAlphaCompatibilityModeRejectsInvalidPresentMarker(t *testing.T) {
 }
 
 func TestValidMarkerWithoutExpectedOwnerReportsTargetOwnerUnverified(t *testing.T) {
-	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 
 	result, err := ValidateState(&marker, ValidationOptions{RunID: marker.RunID})
 	if err != nil {
@@ -68,7 +68,7 @@ func TestFutureNonRootRequiredModeBlocksMissingMarker(t *testing.T) {
 func TestFutureNonRootRequiredModeBlocksTargetOwnerMismatch(t *testing.T) {
 	expectedUID := 123
 	expectedGID := 456
-	marker := NewNormalizedMarker("run-0123456789abcdef", 999, expectedGID, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 999, expectedGID, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 
 	result, err := ValidateState(&marker, ValidationOptions{
 		RunID:         marker.RunID,
@@ -86,11 +86,11 @@ func TestFutureNonRootRequiredModeBlocksTargetOwnerMismatch(t *testing.T) {
 
 func TestMarkerIdentityAndPath(t *testing.T) {
 	if MarkerFileName != "ownership-normalization.json" ||
-		SchemaVersion != "execution-substrate.es.runtime-ownership-normalization.v1" ||
+		SchemaName != "execution-substrate.es.runtime-ownership-normalization" || SchemaVersion != "v2" ||
 		MarkerStatus != "normalized" ||
 		ValidationModeAlphaCompatibility == ValidationModeNonRootRequired ||
 		ValidationModeAlphaCompatibility == "" || ValidationModeNonRootRequired == "" {
-		t.Fatalf("unexpected marker identity: %q %q %q %q %q", MarkerFileName, SchemaVersion, MarkerStatus, ValidationModeAlphaCompatibility, ValidationModeNonRootRequired)
+		t.Fatalf("unexpected marker identity: %q %q %q %q %q %q", MarkerFileName, SchemaName, SchemaVersion, MarkerStatus, ValidationModeAlphaCompatibility, ValidationModeNonRootRequired)
 	}
 	const platformDir = "/execution/run/platform"
 	if got, want := MarkerPath(platformDir), filepath.Join(platformDir, "ownership-normalization.json"); got != want {
@@ -100,8 +100,9 @@ func TestMarkerIdentityAndPath(t *testing.T) {
 
 func TestNewNormalizedMarkerNormalizesIdentityAndOwner(t *testing.T) {
 	completedAt := time.Date(2026, 4, 25, 14, 0, 0, 500_000_000, time.FixedZone("UTC+2", 2*60*60))
-	marker := NewNormalizedMarker("  run-0123456789abcdef  ", 123, 456, completedAt)
-	if marker.SchemaVersion != SchemaVersion || marker.Status != MarkerStatus ||
+	marker := NewNormalizedMarker("  run-0123456789abcdef  ", 123, 456, WorkloadExited, completedAt)
+	if marker.Schema == nil || *marker.Schema != (Schema{Name: SchemaName, Version: SchemaVersion}) || marker.OldSchema != "" ||
+		marker.Status != MarkerStatus || marker.WorkloadEnd != WorkloadExited ||
 		marker.RunID != "run-0123456789abcdef" ||
 		marker.TargetUID == nil || *marker.TargetUID != 123 ||
 		marker.TargetGID == nil || *marker.TargetGID != 456 ||
@@ -118,7 +119,7 @@ func TestRequiredPathsReturnsIndependentCopy(t *testing.T) {
 		t.Fatalf("RequiredPaths() = %v, want %v", got, want)
 	}
 	got[0] = "tampered"
-	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 	marker.PathsNormalized[0] = "marker-tampered"
 	if again := RequiredPaths(); !slices.Equal(again, want) {
 		t.Fatalf("RequiredPaths() changed through alias: %v", again)
@@ -126,7 +127,7 @@ func TestRequiredPathsReturnsIndependentCopy(t *testing.T) {
 }
 
 func TestMarkerJSONCarriesDeclaredFieldNames(t *testing.T) {
-	payload, err := json.Marshal(NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z")))
+	payload, err := json.Marshal(NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,14 +135,14 @@ func TestMarkerJSONCarriesDeclaredFieldNames(t *testing.T) {
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{"schema_version": SchemaVersion, "status": MarkerStatus, "run_id": "run-0123456789abcdef", "target_uid": float64(123), "target_gid": float64(456), "paths_normalized": []any{"run/platform", "run/work", "run/result"}, "completed_at": "2026-04-25T12:00:00Z"}
+	want := map[string]any{"schema": map[string]any{"name": SchemaName, "version": SchemaVersion}, "workload_end": "exited", "status": MarkerStatus, "run_id": "run-0123456789abcdef", "target_uid": float64(123), "target_gid": float64(456), "paths_normalized": []any{"run/platform", "run/work", "run/result"}, "completed_at": "2026-04-25T12:00:00Z"}
 	if !reflect.DeepEqual(decoded, want) {
 		t.Fatalf("marker JSON = %v, want %v", decoded, want)
 	}
 }
 
 func TestValidateDelegatesToMarkerValidation(t *testing.T) {
-	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+	marker := NewNormalizedMarker("run-0123456789abcdef", 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 	options := ValidationOptions{RunID: marker.RunID, ExpectedUID: intPtr(123), ExpectedGID: intPtr(456)}
 	if err := Validate(marker, options); err != nil {
 		t.Fatalf("Validate rejected matching marker: %v", err)
@@ -168,7 +169,7 @@ func TestValidateStateVerifiesMatchingTargetOwner(t *testing.T) {
 		{"non-root required", true, ValidationModeNonRootRequired, 123, 456},
 		{"zero owner", true, ValidationModeNonRootRequired, 0, 0},
 	} {
-		marker := NewNormalizedMarker(runID, tc.uid, tc.gid, mustTime(t, "2026-04-25T12:00:00Z"))
+		marker := NewNormalizedMarker(runID, tc.uid, tc.gid, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 		result, err := ValidateState(&marker, ValidationOptions{
 			RunID: runID, ExpectedUID: intPtr(tc.uid), ExpectedGID: intPtr(tc.gid), RequireMarker: tc.requireMarker,
 		})
@@ -191,7 +192,7 @@ func TestValidateStateRejectsTargetOwnerMismatch(t *testing.T) {
 		{"GID mismatch", 123, 999, 123, 456},
 		{"both mismatch", 999, 999, 123, 456},
 	} {
-		marker := NewNormalizedMarker(runID, tc.uid, tc.gid, mustTime(t, "2026-04-25T12:00:00Z"))
+		marker := NewNormalizedMarker(runID, tc.uid, tc.gid, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 		result, err := ValidateState(&marker, ValidationOptions{RunID: runID, ExpectedUID: intPtr(tc.expectUID), ExpectedGID: intPtr(tc.expectGID)})
 		if err == nil || !result.MarkerPresent || !result.MarkerValid || !result.TargetOwnerChecked || result.TargetOwnerVerified {
 			t.Fatalf("%s: result=%+v err=%v", tc.name, result, err)
@@ -206,7 +207,7 @@ func TestValidateStateRejectsMalformedMarkerStructure(t *testing.T) {
 		name    string
 		prepare func(*Marker, *ValidationOptions)
 	}{
-		{"wrong schema", func(m *Marker, _ *ValidationOptions) { m.SchemaVersion = "wrong" }}, {"wrong status", func(m *Marker, _ *ValidationOptions) { m.Status = "wrong" }},
+		{"wrong schema", func(m *Marker, _ *ValidationOptions) { m.Schema.Version = "wrong" }}, {"wrong status", func(m *Marker, _ *ValidationOptions) { m.Status = "wrong" }},
 		{"missing run ID", func(m *Marker, o *ValidationOptions) { m.RunID = "  "; o.RunID = "" }},
 		{"mismatched run ID", func(m *Marker, _ *ValidationOptions) { m.RunID = "run-other" }},
 		{"missing target UID", func(m *Marker, _ *ValidationOptions) { m.TargetUID = nil }}, {"negative target UID", func(m *Marker, _ *ValidationOptions) { m.TargetUID = intPtr(-1) }},
@@ -217,7 +218,7 @@ func TestValidateStateRejectsMalformedMarkerStructure(t *testing.T) {
 		{"missing paths", func(m *Marker, _ *ValidationOptions) { m.PathsNormalized = nil }},
 		{"blank paths", func(m *Marker, _ *ValidationOptions) { m.PathsNormalized = []string{" ", "\t"} }},
 	} {
-		marker := NewNormalizedMarker(runID, 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+		marker := NewNormalizedMarker(runID, 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 		options := ValidationOptions{RunID: runID}
 		tc.prepare(&marker, &options)
 		result, err := ValidateState(&marker, options)
@@ -226,7 +227,7 @@ func TestValidateStateRejectsMalformedMarkerStructure(t *testing.T) {
 		}
 	}
 	for i, missing := range required {
-		marker := NewNormalizedMarker(runID, 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+		marker := NewNormalizedMarker(runID, 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 		marker.PathsNormalized = slices.Delete(slices.Clone(required), i, i+1)
 		result, err := ValidateState(&marker, ValidationOptions{RunID: runID})
 		if err == nil || result.MarkerValid {
@@ -237,8 +238,7 @@ func TestValidateStateRejectsMalformedMarkerStructure(t *testing.T) {
 
 func TestValidateStateAcceptsPaddedFieldsAndEmptyRunIDExpectation(t *testing.T) {
 	const runID = "run-0123456789abcdef"
-	marker := NewNormalizedMarker(runID, 0, 0, mustTime(t, "2026-04-25T12:00:00Z"))
-	marker.SchemaVersion = " " + SchemaVersion + " "
+	marker := NewNormalizedMarker(runID, 0, 0, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 	marker.Status = "\t" + MarkerStatus + " "
 	marker.RunID = " " + runID + " "
 	marker.PathsNormalized = []string{"", " ", " run/platform ", "run/work\t", "run/result", "extra/path"}
@@ -263,7 +263,7 @@ func TestValidateStateRejectsIncompleteOwnerOptions(t *testing.T) {
 		{"non-root without expected owner", ValidationOptions{RunID: runID, RequireMarker: true}, ValidationModeNonRootRequired},
 		{"non-root with only UID", ValidationOptions{RunID: runID, ExpectedUID: intPtr(123), RequireMarker: true}, ValidationModeNonRootRequired},
 	} {
-		marker := NewNormalizedMarker(runID, 123, 456, mustTime(t, "2026-04-25T12:00:00Z"))
+		marker := NewNormalizedMarker(runID, 123, 456, WorkloadExited, mustTime(t, "2026-04-25T12:00:00Z"))
 		result, err := ValidateState(&marker, tc.options)
 		if err == nil || result.Mode != tc.mode || !result.MarkerPresent || result.MarkerValid ||
 			result.TargetOwnerChecked || result.TargetOwnerVerified {
