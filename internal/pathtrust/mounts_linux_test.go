@@ -901,20 +901,25 @@ func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// facts are those of the mounts on a, a/b and a/b/c, which holds the
-		// source. lost says that the table lacks what the first lies on.
+		// source. lost says that the table lacks what the first lies on, and
+		// below is what a mount shows that the last one lies over.
 		facts      [3]string
 		lost       bool
+		below      string
 		want, host string
 	}{
-		{"three file systems of root", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false,
+		{"three file systems of root", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false, "",
 			"{folder}/a/b/c/none, which storage.root_dir is mounted from, is not there, and no other mount hides it: start ARS again when nobody moves it",
 			"{folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is not there, and no other mount hides it: start the service again when nobody moves it"},
-		{"the last is another user's", [3]string{"ext4 x rw", "ext4 x rw", "fuse.x x rw,user_id=1001"}, false,
+		{"the last is another user's", [3]string{"ext4 x rw", "ext4 x rw", "fuse.x x rw,user_id=1001"}, false, "",
 			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system",
 			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, is a FUSE file system that user 1001 runs: that user decides what it shows, so name storage.root_dir on another file system"},
-		{"the table lacks one", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, true,
+		{"the table lacks one", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, true, "",
 			"check storage.root_dir: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none",
 			"cannot check storage.root_dir on this host: /proc/self/mountinfo has no complete record of the mounts on the way to {folder}/a/b/c/none"},
+		{"the last lies over one that shows a folder", [3]string{"ext4 x rw", "ext4 x rw", "ext4 x rw"}, false, "/a/shown",
+			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir is mounted from, holds two mounts, one over the other, and the lower one shows /shown of its file system: unmount one of them",
+			"{folder}/a/b/c, on the way to {folder}/a/b/c/none, which storage.root_dir {state} is mounted from on this host, holds two mounts, one over the other, and the lower one shows /shown of its file system: unmount one of them"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			l := newLayout(t)
@@ -927,6 +932,9 @@ func TestCheckGoesThroughTheMountsThatShowASource(t *testing.T) {
 			}
 			if test.lost {
 				mounts[0].over = &saidMount{}
+			}
+			if test.below != "" {
+				mounts[2].over = &saidMount{shows: l.folder + test.below, facts: "ext4 x rw"}
 			}
 			setup := withSaidMounts(t, append(mounts, saidMount{holds: l.state, point: l.state, shows: l.folder + "/a/b/c/none", facts: "ext4 x rw"})...)
 			fill := strings.NewReplacer("{folder}", l.folder, "{state}", l.state).Replace
