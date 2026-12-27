@@ -123,3 +123,63 @@ func TestBlankSubmitSettingThroughLoadIsRefused(t *testing.T) {
 		t.Fatalf("Load() with blank nomad.base_url = %v, want %q", err, want)
 	}
 }
+
+var submitSettingWhiteSpaceCases = []struct {
+	field string
+	value string
+	set   func(*Config, string)
+}{
+	{"nomad.datacenter", "dc1", func(c *Config, value string) { c.Nomad.Datacenter = value }},
+	{"execution.staging_root_dir", "/tmp/es-stage", func(c *Config, value string) { c.Execution.StagingRootDir = value }},
+	{"execution.results_root_dir", "/tmp/es-results", func(c *Config, value string) { c.Execution.ResultsRootDir = value }},
+	{"execution.base_image", "alpine:3.20", func(c *Config, value string) { c.Execution.BaseImage = value }},
+	{
+		"execution.runtime_support_binary",
+		"/usr/local/bin/es-runtime-support",
+		func(c *Config, value string) { c.Execution.RuntimeSupportBinary = value },
+	},
+	{
+		"execution.spire_workload_api_socket_path",
+		"/run/spire/sockets/agent.sock",
+		func(c *Config, value string) { c.Execution.SPIREWorkloadAPISocketPath = value },
+	},
+}
+
+func TestSubmitSettingRefusesWhiteSpaceAroundValue(t *testing.T) {
+	for _, tc := range submitSettingWhiteSpaceCases {
+		for _, variant := range []struct{ name, prefix, suffix string }{
+			{"space in front", " ", ""},
+			{"line break at end", "", "\n"},
+			{"space in front and line break at end", " ", "\n"},
+		} {
+			value := variant.prefix + tc.value + variant.suffix
+			want := tc.field + " must not have white space around the value"
+			t.Run(tc.field+"/"+variant.name+"/Validate", func(t *testing.T) {
+				cfg := validSubmitTestConfig()
+				tc.set(&cfg, value)
+				err := cfg.Validate()
+				t.Logf("Validate() with %s = %q: %v", tc.field, value, err)
+				if err == nil || err.Error() != want {
+					t.Fatalf("Validate() with %s = %q = %v, want %q", tc.field, value, err, want)
+				}
+			})
+			t.Run(tc.field+"/"+variant.name+"/Load", func(t *testing.T) {
+				cfg := validSubmitTestConfig()
+				tc.set(&cfg, value)
+				raw, err := json.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(t.TempDir(), "es.json")
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				_, err = Load(path)
+				t.Logf("Load() with %s = %q: %v", tc.field, value, err)
+				if err == nil || err.Error() != want {
+					t.Fatalf("Load() with %s = %q = %v, want %q", tc.field, value, err, want)
+				}
+			})
+		}
+	}
+}

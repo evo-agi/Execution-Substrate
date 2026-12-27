@@ -460,9 +460,20 @@ func (c Config) TrustedPaths() []pathtrust.Path {
 }
 
 // cleanRoot is an execution root as ES opens it (es/admission,
-// planExecutionRoot).
+// planExecutionRoot), with the white space around it already refused by
+// Validate.
 func cleanRoot(root string) string {
-	return filepath.Clean(strings.TrimSpace(root))
+	return filepath.Clean(root)
+}
+
+// validateNoSurroundingWhiteSpace refuses a value with white space before or
+// after it. A value that is empty or holds only white space is refused as
+// required before this check.
+func validateNoSurroundingWhiteSpace(field string, value string) error {
+	if value != strings.TrimSpace(value) {
+		return fmt.Errorf("%s must not have white space around the value", field)
+	}
+	return nil
 }
 
 // validatePlacement keeps state.dir and every trusted path but the execution
@@ -693,6 +704,9 @@ func (c NomadConfig) Validate(field string) error {
 	if strings.TrimSpace(c.Datacenter) == "" {
 		return fmt.Errorf("%s.datacenter is required", field)
 	}
+	if err := validateNoSurroundingWhiteSpace(field+".datacenter", c.Datacenter); err != nil {
+		return err
+	}
 	if c.TimeoutSeconds <= 0 {
 		return fmt.Errorf("%s.timeout_seconds must be greater than 0", field)
 	}
@@ -771,16 +785,25 @@ func (c ExecutionConfig) Validate(field string) error {
 	if strings.TrimSpace(c.StagingRootDir) == "" {
 		return fmt.Errorf("%s.staging_root_dir is required", field)
 	}
+	if err := validateNoSurroundingWhiteSpace(field+".staging_root_dir", c.StagingRootDir); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.BaseImage) == "" {
 		return fmt.Errorf("%s.base_image is required", field)
+	}
+	if err := validateNoSurroundingWhiteSpace(field+".base_image", c.BaseImage); err != nil {
+		return err
 	}
 	if strings.TrimSpace(c.ResultsRootDir) == "" {
 		return fmt.Errorf("%s.results_root_dir is required", field)
 	}
-	if !filepath.IsAbs(strings.TrimSpace(c.StagingRootDir)) {
+	if err := validateNoSurroundingWhiteSpace(field+".results_root_dir", c.ResultsRootDir); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(c.StagingRootDir) {
 		return fmt.Errorf("%s.staging_root_dir must be an absolute path", field)
 	}
-	if !filepath.IsAbs(strings.TrimSpace(c.ResultsRootDir)) {
+	if !filepath.IsAbs(c.ResultsRootDir) {
 		return fmt.Errorf("%s.results_root_dir must be an absolute path", field)
 	}
 	if pathsOverlap(cleanRoot(c.StagingRootDir), cleanRoot(c.ResultsRootDir)) {
@@ -789,13 +812,19 @@ func (c ExecutionConfig) Validate(field string) error {
 	if strings.TrimSpace(c.RuntimeSupportBinary) == "" {
 		return fmt.Errorf("%s.runtime_support_binary is required", field)
 	}
-	if !filepath.IsAbs(strings.TrimSpace(c.RuntimeSupportBinary)) {
+	if err := validateNoSurroundingWhiteSpace(field+".runtime_support_binary", c.RuntimeSupportBinary); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(c.RuntimeSupportBinary) {
 		return fmt.Errorf("%s.runtime_support_binary must be an absolute path", field)
 	}
 	if strings.TrimSpace(c.SPIREWorkloadAPISocketPath) == "" {
 		return fmt.Errorf("%s.spire_workload_api_socket_path is required", field)
 	}
-	if !filepath.IsAbs(strings.TrimSpace(c.SPIREWorkloadAPISocketPath)) {
+	if err := validateNoSurroundingWhiteSpace(field+".spire_workload_api_socket_path", c.SPIREWorkloadAPISocketPath); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(c.SPIREWorkloadAPISocketPath) {
 		return fmt.Errorf("%s.spire_workload_api_socket_path must be an absolute path", field)
 	}
 	if c.RuntimeIdentityTmpfsSize < 0 {

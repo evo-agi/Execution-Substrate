@@ -471,7 +471,7 @@ func TestRetainedResultReviewStartupNaturalDirectoryMask(t *testing.T) {
 	}
 }
 
-func TestRetainedResultReviewStartupUsesExactKeyParentWithPaddedRoots(t *testing.T) {
+func TestRetainedResultReviewStartupRefusesPaddedRootsAndUsesExactKeyParent(t *testing.T) {
 	workspace := physicalTestTempDir(t)
 	stage := filepath.Join(workspace, "stage")
 	results := filepath.Join(workspace, "results")
@@ -483,8 +483,13 @@ func TestRetainedResultReviewStartupUsesExactKeyParentWithPaddedRoots(t *testing
 		}
 	}
 	cfg := newExecutionRootStartupTestConfig(t, stage, results)
-	cfg.Execution.StagingRootDir = " " + stage + " "
-	cfg.Execution.ResultsRootDir = results + " "
+	padded := cfg
+	padded.Execution.StagingRootDir = " " + stage + " "
+	padded.Execution.ResultsRootDir = results + " "
+	const paddedRefusal = "execution.staging_root_dir must not have white space around the value"
+	if service, err := NewService(padded); err == nil || service != nil || err.Error() != paddedRefusal {
+		t.Fatalf("padded execution roots accepted: service=%v err=%v", service != nil, err)
+	}
 	exactPath := filepath.Join(exactParent, "key")
 	trimmedPath := filepath.Join(trimmedParent, "key")
 	exactKey := bytes.Repeat([]byte{0x53}, 32)
@@ -523,8 +528,6 @@ func TestRetainedResultReviewStartupPreservesSpaceBearingKeyAncestor(t *testing.
 		}
 	}
 	cfg := newExecutionRootStartupTestConfig(t, stage, results)
-	cfg.Execution.StagingRootDir = " " + stage + " "
-	cfg.Execution.ResultsRootDir = results + " "
 	exactPath := filepath.Join(exactAncestor, "keys", "key")
 	otherPath := filepath.Join(otherAncestor, "keys", "key")
 	firstKey := bytes.Repeat([]byte{0x53}, 32)
@@ -564,7 +567,7 @@ func TestRetainedResultReviewStartupPreservesSpaceBearingKeyAncestor(t *testing.
 		cfg.Execution.RetainedResultAuth.KeyFile = filepath.Join(rootPath, "key")
 		if service, err := NewService(cfg); err == nil || service != nil ||
 			strings.Contains(err.Error(), cfg.Execution.RetainedResultAuth.KeyFile) {
-			t.Fatalf("startup accepted key inside padded effective root: service=%v err=%v", service != nil, err)
+			t.Fatalf("startup accepted key inside effective root: service=%v err=%v", service != nil, err)
 		}
 	}
 }

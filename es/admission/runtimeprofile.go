@@ -51,7 +51,7 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 	if requested == "" {
 		return executionRuntimeProfile{
 			name:  runtimeProfileDefaultStaticScript,
-			image: strings.TrimSpace(cfg.BaseImage),
+			image: cfg.BaseImage,
 		}, nil
 	}
 

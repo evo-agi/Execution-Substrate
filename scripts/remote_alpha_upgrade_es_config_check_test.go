@@ -194,6 +194,29 @@ func TestESConfigCheckAgreesWithConfigLoad(t *testing.T) {
 		// refusing to start on the new binaries is what stops it.)
 		{"published signing keys", published},
 	}
+	for _, field := range []struct {
+		name    string
+		section string
+		field   string
+	}{
+		{"nomad.datacenter", "nomad", "datacenter"},
+		{"execution.staging_root_dir", "execution", "staging_root_dir"},
+		{"execution.results_root_dir", "execution", "results_root_dir"},
+		{"execution.base_image", "execution", "base_image"},
+		{"execution.runtime_support_binary", "execution", "runtime_support_binary"},
+		{"execution.spire_workload_api_socket_path", "execution", "spire_workload_api_socket_path"},
+	} {
+		cases = append(cases, struct {
+			name string
+			data []byte
+		}{
+			name: field.name + " white space around value",
+			data: mutate(func(doc map[string]any) {
+				group := section(doc, field.section)
+				group[field.field] = " " + group[field.field].(string) + "\n"
+			}),
+		})
+	}
 	refused := 0
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,6 +237,7 @@ func TestESConfigCheckAgreesWithConfigLoad(t *testing.T) {
 				return
 			}
 			refused++
+			t.Logf("config.Load() error: %v", loadErr)
 			var exitErr *exec.ExitError
 			if !errors.As(runErr, &exitErr) || exitErr.ExitCode() != 1 {
 				t.Fatalf("config.Load refuses it (%v) but the helper exited with %v", loadErr, runErr)
