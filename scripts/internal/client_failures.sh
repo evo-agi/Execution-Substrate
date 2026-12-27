@@ -761,7 +761,7 @@ client_category_for_http_failure() {
 
 client_submit_5xx_code_is_before_nomad() {
   case "$1" in
-    execution_runtime_unavailable|trust_model_unavailable|artifact_evidence_unavailable|workload_zone_vault_unavailable|payload_unavailable|submission_failed)
+    execution_runtime_unavailable|trust_model_unavailable|artifact_evidence_unavailable|workload_zone_vault_unavailable|payload_unavailable|decision_record_unavailable|submission_failed)
       return 0
       ;;
   esac
