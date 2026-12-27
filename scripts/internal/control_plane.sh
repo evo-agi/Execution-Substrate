@@ -97,6 +97,12 @@ print(re.sub(r"[^A-Za-z0-9_.-]+", "-", name))
 PY
 }
 
+# new_private_file <path>: an empty file for its owner only, in place of what
+# has that name. noclobber makes a new file and follows no link.
+new_private_file() {
+  rm -f -- "$1" && (umask 077 && set -o noclobber && : >"$1")
+}
+
 ensure_control_plane_image() {
   local log_file=$1
   local image
@@ -142,6 +148,7 @@ ensure_control_plane_image() {
   fi
 
   mkdir -p "$(dirname "${log_file}")"
+  new_private_file "${log_file}" || return 1
   if ! docker build --build-arg "TARGETARCH=${target_arch}" -t "${image}" -f "${dockerfile}" "${repo_root}" >"${log_file}" 2>&1; then
     echo "control-plane image build failed; see ${log_file}" >&2
     return 1
@@ -1055,6 +1062,7 @@ PY
 
   proof_path="${BRINGUP_DIR}/staging-invariant.json"
   mkdir -p "$(dirname "${proof_path}")"
+  new_private_file "${proof_path}" || return 1
   python3 -I -X utf8 - <<'PY' "${proof_path}" "${staging_root}" "${results_root}" "${roots_profile}"
 import json
 import pathlib
