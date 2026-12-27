@@ -57,7 +57,7 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 	workstreamD := compactDocSection(t, mustRead(t, "PLANS.md"), "### Workstream D - Policy And Authorization Reset", "### Workstream E - Lookup And Config Indirection Reset")
 	assertContainsAll(t, "PLANS Workstream D", workstreamD,
 		"- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. "+
-			"The record is implemented (`.docs/execution_lifecycle/contracts.md`, section 5C), the rules are not; the conditions, and what stays excluded, are in the Workstream D decision record.",
+			"Only the record is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.",
 		"- `es/admission/`, for ES's own admission policy",
 		"- ES admits a run only under rules the owner signed, and keeps a record of each admission decision.",
 	)

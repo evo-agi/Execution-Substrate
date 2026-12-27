@@ -297,6 +297,7 @@ var environmentReads = map[string]string{
 
 	`ars/store: os.CreateTemp(dir, tempPrefix + "*")`:                          "dir is the folder of the file to replace",
 	`ars/store: os.CreateTemp(filepath.Dir(path), filepath.Base(path) + "-*")`: "path is a record in ARS's storage",
+	`es/controlstate: os.CreateTemp(dir, FileName + "-room-*")`:                "dir is state.dir, where the store has its database open",
 }
 
 // environmentReaders are the functions and variables that read the
@@ -554,7 +555,8 @@ import (
 }
 
 // noPath are the fields of the four configs that name no file or folder of
-// this host.
+// this host. documentDigest is no field of es.json: it is the digest of the
+// file that Load read.
 var noPath = strings.Fields(`
 	admission_policy.configured_static_script_literal_deny.entries.id
 	admission_policy.configured_static_script_literal_deny.entries.input_class
@@ -573,6 +575,7 @@ var noPath = strings.Fields(`
 	dependencies.artifact_registry.server_name
 	dependencies.execution_governance.base_url
 	dependencies.execution_governance.server_name
+	documentDigest
 	execution.base_image
 	execution.retained_result_auth.key_id
 	execution.retained_result_auth.store_id

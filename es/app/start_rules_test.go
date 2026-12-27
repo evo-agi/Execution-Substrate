@@ -384,7 +384,7 @@ func TestStartRulesESAppTLSBoundaryAndRefusals(t *testing.T) {
 		}
 		wantHealth := "{\"status\":\"healthy\",\"ready\":true,\"service\":\"execution\"," +
 			"\"additional_properties\":{\"dependencies\":{\"artifact_registry\":\"healthy\"}," +
-			"\"readiness\":{\"server_started\":\"started\",\"trust_model\":\"loaded\"}}}"
+			"\"readiness\":{\"server_started\":\"started\",\"trust_model\":\"loaded\",\"decision_record\":\"available\"}}}"
 		if status != http.StatusOK || strings.TrimSpace(string(body)) != wantHealth {
 			t.Fatalf("health raw body %q (status %d), want %q", string(body), status, wantHealth)
 		}
