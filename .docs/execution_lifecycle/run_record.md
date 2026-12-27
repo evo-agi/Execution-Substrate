@@ -178,6 +178,11 @@ Rules for all parts:
   complete, and a result when its files are exactly those of the supervisor's
   list. How large both may be, and when a log is complete, is in [the lifecycle
   contracts](contracts.md), sections 8 and 9.
+- A whole result can still be incomplete, as section 9 of [the lifecycle
+  contracts](contracts.md) means it: ES cannot say that the workload ended by
+  itself, so it may not have written everything. ES keeps such a result too, and
+  the result's own record says how the workload ended. Without the supervisor's
+  hand-back marker, which the same section describes, ES keeps no result.
 - An output that is not whole, is over its limit, or that ES cannot find is
   recorded as not kept, with that reason. When the disk is full or a store does
   not answer, ES tries again on its next pass.
@@ -238,7 +243,8 @@ after the handoff refuses nothing: ES logs it and tries again on its next pass.
 - `logs` comes from the runtime until ES has kept the log, and from the kept log
   after that. A log that ES could not keep still comes from the runtime, by
   today's rules, for as long as the runtime has it. `result` serves only a kept
-  result, as today.
+  result, as today, and an incomplete one only to a request that asks for it
+  ([the lifecycle contracts](contracts.md), section 9).
 - While there is no final report and the runtime says that it does not hold the
   run, and after the record was closed without a report, `status` says that ES
   does not know what became of the run. For a run that was never taken, it says

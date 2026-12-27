@@ -1337,7 +1337,7 @@ everything else there.
 
 Time to finish. At its time limit, and when it is told to stop, a run on this
 profile gets `SIGTERM` and then 20 seconds to finish its result, more than on
-the other two profiles (section 9). The supervisor then stops it and hands back
+`static-script/default` (section 9). The supervisor then stops it and hands back
 what it had written.
 
 Not covered. The profile puts no limit on the disk the run's folders use. The
@@ -2261,7 +2261,7 @@ and no other process. When a workload process is still there 5 seconds after
 
 The marker says how the workload ended:
 
-| `workload_end` | The workload | Exit code in status | Time to finish on `agent/v1` | Time to finish on the other profiles |
+| `workload_end` | The workload | Exit code in status | Time to finish on `agent/v1` | Time to finish on `static-script/default` |
 | --- | --- | --- | --- | --- |
 | `exited` | ended by itself, with any exit code | the workload's own | none needed | none needed |
 | `killed` | was ended by a signal that the supervisor did not send, for example because memory ran out | 128 plus the signal's number | none | none |
@@ -2293,13 +2293,13 @@ The marker says how the workload ended:
   with at most 20 processes and threads. The supervisor starts all it needs
   before the workload, so a workload that has used up the limit cannot keep it
   from stopping the run and handing the files back.
-- On a cancel Nomad waits for the supervisor before it kills the container:
-  30 seconds on `agent/v1`, and Nomad's default of 5 seconds on the other two
-  profiles, whose Nomad job stays as it was. The time to finish is shorter than
-  that wait, so that the hand-back, the record of the end and then at most 2
-  seconds for the log fit into the rest. If the hand-back does not fit, or the
-  host's Nomad caps the wait (`max_kill_timeout`), the run ends without a
-  marker.
+- On a cancel Nomad waits for the supervisor before it kills the container: 30
+  seconds on `agent/v1`, and Nomad's default of 5 seconds on
+  `static-script/default`, whose Nomad job stays as it was. The time to finish
+  is shorter than that wait, so that the hand-back, the record of the end and
+  then at most 2 seconds for the log fit into the rest. If the hand-back does
+  not fit, or the host's Nomad caps the wait (`max_kill_timeout`), the run ends
+  without a marker.
 - Docker waits only about 10 seconds when it is itself stopped in an orderly
   way. A workload that then needs longer to finish is killed, and the run ends
   without a marker.
