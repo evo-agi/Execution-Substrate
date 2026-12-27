@@ -396,8 +396,8 @@ func TestFiniteSemanticShapeGuardrails(t *testing.T) {
 // of live Service state (planBuildPostFreezeClosure records the call and does
 // not descend). So this test pins what it may do: take only the request
 // context and the frozen trust subjects, return only a refusal, and call
-// nothing but the ordinary trust read, the trust rule, the mount remapping
-// and the log line.
+// nothing but the ordinary trust read, the trust rule, the mount remapping,
+// the log line, and the check and refusal of a Submit that has ended.
 func TestPostFreezeTrustRecheckOnlyRefuses(t *testing.T) {
 	views := loadTypedProductionPackages(t, "./es/admission")
 	for _, view := range views {
@@ -441,7 +441,7 @@ func TestPostFreezeTrustRecheckOnlyRefuses(t *testing.T) {
 			calls[object.Name()]++
 			return true
 		})
-		want := map[string]int{"len": 1, "currentTrustModel": 1, "Printf": 1, "enforceTrustModel": 1, "remapMountArtifactPreparationError": 1}
+		want := map[string]int{"len": 1, "currentTrustModel": 1, "Printf": 1, "enforceTrustModel": 1, "remapMountArtifactPreparationError": 1, "Err": 1, "requestEndedSubmissionError": 1}
 		if !reflect.DeepEqual(calls, want) {
 			t.Fatalf("%s: recheckTrustBeforeRegister calls %v, want %v", view.target, calls, want)
 		}

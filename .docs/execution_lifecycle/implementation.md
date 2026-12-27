@@ -403,8 +403,9 @@ What `Prepare` reads:
     `enforceTrustModel`. A revocation refuses with the code the first read
     would have given (403 `artifact_revoked`, `signer_revoked` or
     `signer_not_allowed`; 409 `mount_artifact_invalid` for a mount), and a
-    failed or refused read with 503 `trust_model_unavailable`. Either way no
-    job reaches Nomad and, as after every post-claim failure, the staged run
+    failed or refused read with 503 `trust_model_unavailable`. A Submit that
+    has ended by then refuses with `requestEndedSubmissionError`. In each case
+    no job reaches Nomad and, as after every post-claim failure, the staged run
     root stays.
 14. Submit the job once through `nomadClient.submitJob`.
 15. Return the unchanged bounded `SubmitResult`.

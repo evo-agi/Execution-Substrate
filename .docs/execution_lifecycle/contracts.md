@@ -1928,9 +1928,13 @@ the refusal ES gives whenever this request fails: for example `503`
 reads from ARS. No run was started then either. One that ends
 while ES reads the second trust model, after it stages and checks the files,
 gets `503` `trust_model_unavailable`, and no run was started. One that ends
-while ES waits for Nomad's answer to the job gets `503` `execution submission
-failed`, like every submission Nomad did not confirm: the run may have started.
-A Prepare ends only when its caller closes the connection.
+while ES stores a newer trust floor from that read gets the refusal of the
+read, when ES could not store the floor or the newer lists refuse an artifact or
+a signer, and otherwise one of the three `500` messages above. No run was
+started in either case. One that ends while ES waits for Nomad's answer to the
+job gets `503` `execution submission failed`, like every submission Nomad did not
+confirm: the run may have started. A Prepare ends only when its caller closes
+the connection.
 
 No underlying cause, provider body, cause field, diagnostic field, or new code
 is included. Existing safe specific errors outside these families remain

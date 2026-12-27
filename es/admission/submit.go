@@ -165,9 +165,10 @@ func (s *Service) Submit(ctx context.Context, req PrepareRequest) (_ SubmitResul
 }
 
 // requestEndedSubmissionError answers a Submit whose context ended while ES
-// resolved the run, checked Nomad's access control, or staged or checked the
-// run's files. ES has sent nothing to Nomad by then, so the status is 500:
-// with 503, the caller would have to look in Nomad.
+// resolved the run, checked Nomad's access control, staged or checked the run's
+// files, or stored the trust floor of its second trust read. ES has sent nothing
+// to Nomad by then, so the status is 500: with 503, the caller would have to look
+// in Nomad.
 //
 // stepErr is the refusal of the step that ran when the context ended, or nil.
 // It stays the answer when the time limit ended the Submit. If the limit cut off
