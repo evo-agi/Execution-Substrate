@@ -1,5 +1,5 @@
 // Package callerauth authenticates the caller of a request to an ES service
-// (ARS, AGS, EGS, CGS and ES). It reads the caller's SPIFFE ID from the
+// (ARS, AGS, EGS and ES). It reads the caller's SPIFFE ID from the
 // verified TLS client certificate and refuses the request when that identity
 // is missing, ambiguous, malformed, outside the ES trust domain or a workload
 // identity, when the verified chain is no longer (or not yet) within its
@@ -24,7 +24,7 @@
 // state or a request, or change the certificates it is read from.
 //
 // The rules are the contract in .docs/system_overview/contracts.md, section
-// "3A. Caller Authentication". The five services use this package and keep
+// "3A. Caller Authentication". The four services use this package and keep
 // no copy of these rules.
 package callerauth
 
@@ -108,7 +108,7 @@ type SPIFFEID struct {
 // requirement of a path, because the trust domain's own ID names no
 // workload, plus the refusal of workload identities. Callers use
 // ParseSPIFFEID for caller identities only: an authenticated caller, an
-// allowlist prefix, or a CGS principal.
+// allowlist prefix, or a principal that a workload grant names.
 func ParseSPIFFEID(raw string) (SPIFFEID, error) {
 	if !strings.HasPrefix(raw, spiffeScheme) {
 		return SPIFFEID{}, ErrMalformedSPIFFEID

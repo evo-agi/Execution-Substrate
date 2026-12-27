@@ -296,12 +296,14 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 # itself. go.yml runs it as root.
 skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
 
-# The supported-local renderer's signing key tests source
+# The supported-local renderer's signing key tests, and the test of the folders
+# that the launchers mount for its configs, source
 # scripts/72_supported_local_setup.sh, which runs on Linux; a Mac runs it in
-# its Lima guest. Both tests skip themselves on any other system. go.yml runs
-# the first, and runs the second as root.
+# its Lima guest. All three skip themselves on any other system. go.yml runs
+# the first and the third, and runs the second as root.
 skips-itself execution-substrate/scripts TestSupportedLocalRendererKeepsTheSigningKeysPrivate
 skips-itself execution-substrate/scripts TestSupportedLocalRendererRefusesASigningKeyFileAnotherUserOwns
+skips-itself execution-substrate/scripts TestSupportedLocalSetupKeepsWhatTheLaunchersMountBelowTheProofFolder
 
 # The tests of the files that the supported-local setup writes secrets into
 # source the same script, for the same reason. go.yml runs all four.

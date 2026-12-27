@@ -27,11 +27,6 @@ func DecodeStrictJSON(reader io.Reader, target any) error {
 	return nil
 }
 
-func DecodeStrictJSONAndClose(body io.ReadCloser, target any) error {
-	defer body.Close()
-	return DecodeStrictJSON(body, target)
-}
-
 // ReadBody reads the body of r, and refuses one longer than maxBytes with an
 // *http.MaxBytesError (see BodyTooLarge): before it reads anything when the
 // request declares a longer body (Content-Length), and otherwise as soon as
