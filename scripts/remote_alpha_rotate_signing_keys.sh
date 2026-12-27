@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Give the Remote Alpha box's AGS and EGS new signing keys, and point EGS and
 # ES at them.
-#   sudo scripts/remote_alpha_rotate_signing_keys.sh check
-#   sudo scripts/remote_alpha_rotate_signing_keys.sh apply
+#   sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]
+#   sudo scripts/remote_alpha_rotate_signing_keys.sh apply [--new-store]
 #   sudo scripts/remote_alpha_rotate_signing_keys.sh rollback --backup-dir <dir>
 # Contract: .docs/system_overview/remote_supported_host_alpha.md, section
 # "Remote Signing Key Rotation".

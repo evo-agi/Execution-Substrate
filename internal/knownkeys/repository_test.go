@@ -65,12 +65,12 @@ var signingKeyValue = regexp.MustCompile(`(?i)\b(private_?key_?hex|public_?key_?
 
 // TestRepositoryShipsNoSigningKeyAServiceAccepts is the guard for each host
 // having its own signing keys (.docs/system_overview/configuration.md,
-// "Signing keys"). Every signing key value in a file outside the tests is a
-// known key, one that AGS, EGS and ES refuse at startup
-// (.docs/system_overview/contracts.md, section 3B). So no configuration the
-// repository ships or a script writes can put a fixed key into a real
-// install: a script that generates keys holds none, and an example's keys
-// stop the service until the host gives it its own.
+// "Signing keys"). Every public signing key in a file outside the tests is a
+// known key, one that AGS, EGS and ES refuse at startup, and there is no
+// private one (.docs/system_overview/contracts.md, section 3B). So no
+// configuration the repository ships or a script writes can put a fixed key
+// into a real install: an example's keys stop the service until the host
+// gives it its own.
 //
 // Go test files may hold fixed keys: they reach no install. Every Go test
 // that starts AGS, EGS or ES generates its keys.
@@ -99,12 +99,9 @@ func TestRepositoryShipsNoSigningKeyAServiceAccepts(t *testing.T) {
 				t.Fatal(err)
 			}
 			if field == "privatekeyhex" {
-				err = knownkeys.CheckPrivate(match[1], key)
-			} else {
-				err = knownkeys.Check(match[1], key)
-			}
-			if err == nil {
-				t.Errorf("%s: %s %s... is a signing key that AGS, EGS and ES would accept; the repository may ship only known keys outside Go tests, and an install generates its own", file, match[1], value[:8])
+				t.Errorf("%s: %s %s... is a private signing key; those are made in the secret store and stay there", file, match[1], value[:8])
+			} else if knownkeys.Check(match[1], key) == nil {
+				t.Errorf("%s: %s %s... is a signing key that AGS, EGS and ES would accept; the repository may ship only known keys outside Go tests, and an install makes its own", file, match[1], value[:8])
 			}
 			if strings.HasPrefix(file, ".examples/config/") {
 				examplesWithKeys[file] = true
@@ -120,16 +117,16 @@ func TestRepositoryShipsNoSigningKeyAServiceAccepts(t *testing.T) {
 }
 
 // TestSupportedLocalSetupWritesNoFixedSigningKey: the supported-local setup
-// script names no key value at all; the keys of each install come from
-// scripts/internal/signingkeygen.
+// script names no key value at all; the keys of each install come from its
+// own secret store.
 func TestSupportedLocalSetupWritesNoFixedSigningKey(t *testing.T) {
 	setup := testutil.Read(t, filepath.Join("scripts", "72_supported_local_setup.sh"))
 	if match := signingKeyValue.FindString(setup); match != "" {
 		t.Fatalf("scripts/72_supported_local_setup.sh holds a signing key value: %.40s...", match)
 	}
 	for _, want := range []string{
-		"generate_supported_local_signing_keys \"${PROOF_DIR}\"",
-		"go run ./scripts/internal/signingkeygen \"${role}\"",
+		"start_supported_local_secret_store \"${PROOF_DIR}\"",
+		"internal/supported_local_secret_store.py\" \"${proof_dir}\"",
 		"\"signer\": ags_signer,",
 		"\"signer\": egs_signer,",
 		"\"allowed_signers\": [ags_signer[\"key_id\"]]",

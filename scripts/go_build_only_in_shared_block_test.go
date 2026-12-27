@@ -249,7 +249,7 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		want       bool
 	}{
 		{"x.sh", `  env GOTOOLCHAIN=local CGO_ENABLED=0 go build -o "${out}" ./cmd/es || return 1`, true},
-		{"x.sh", `go run ./scripts/internal/signingkeygen`, true},
+		{"x.sh", `go run ./scripts/internal/revocationcarryover`, true},
 		{"x.sh", `$(go install example.com/tool@latest)`, true},
 		{"x.sh", `        ["env", "GOTOOLCHAIN=local", "go", "build", "-o", out, "./cmd/es"],`, true},
 		{"x.py", `    proc = run([args.go, "build", "-trimpath", "-o", out, package])`, true},

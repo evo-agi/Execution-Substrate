@@ -27,12 +27,12 @@ func TestAGSHealthReportsReadinessAndDependencies(t *testing.T) {
 		wantRegistry string
 		wantBody     string
 	}{
-		{"ready", started, true, true, "healthy", true, "started", "initialized", "healthy",
-			"{\"status\":\"healthy\",\"ready\":true,\"service\":\"artifact-governance\",\"additional_properties\":{\"dependencies\":{\"artifact_registry\":\"healthy\"},\"readiness\":{\"server_started\":\"started\",\"signer\":\"initialized\"}}}\n"},
-		{"server_not_started", notStarted, true, true, "unhealthy", false, "not_started", "initialized", "healthy", ""},
-		{"signer_missing", started, false, true, "unhealthy", false, "started", "missing", "healthy", ""},
-		{"registry_unhealthy", started, true, false, "unhealthy", false, "started", "initialized", "unhealthy", ""},
-		{"no_started_check", nil, true, true, "unhealthy", false, "not_started", "initialized", "healthy", ""},
+		{"ready", started, true, true, "healthy", true, "started", "ready", "healthy",
+			"{\"status\":\"healthy\",\"ready\":true,\"service\":\"artifact-governance\",\"additional_properties\":{\"dependencies\":{\"artifact_registry\":\"healthy\"},\"readiness\":{\"server_started\":\"started\",\"signer\":\"ready\"}}}\n"},
+		{"server_not_started", notStarted, true, true, "unhealthy", false, "not_started", "ready", "healthy", ""},
+		{"signer_unavailable", started, false, true, "unhealthy", false, "started", "unavailable", "healthy", ""},
+		{"registry_unhealthy", started, true, false, "unhealthy", false, "started", "ready", "unhealthy", ""},
+		{"no_started_check", nil, true, true, "unhealthy", false, "not_started", "ready", "healthy", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			publisher := &recordingPublisher{snapshot: publish.HealthSnapshot{

@@ -1,14 +1,16 @@
+// Package sign signs the trust model that EGS answers with. The key is in the
+// secret store, and EGS never holds it
+// (.docs/system_overview/secret_store.md).
 package sign
 
 import (
-	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/hex"
-	"fmt"
-	"strings"
+	"errors"
 
 	"execution-substrate/egs/contract"
+	"execution-substrate/internal/secretstore"
 )
 
 type Result struct {
@@ -28,70 +30,36 @@ type NoncedTrustModelResult struct {
 }
 
 type Signer interface {
-	Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, error)
-	SignNoncedTrustModel(model contract.NoncedTrustModel) (NoncedTrustModelResult, error)
+	// Check shows that the key signs now.
+	Check(ctx context.Context) error
+	Sign(ctx context.Context, runtimeTrust contract.RuntimeTrustPolicy) (Result, error)
+	SignNoncedTrustModel(ctx context.Context, model contract.NoncedTrustModel) (NoncedTrustModelResult, error)
 	Algorithm() string
 	KeyID() string
 }
 
-type Ed25519Signer struct {
-	privateKey ed25519.PrivateKey
-	publicKey  ed25519.PublicKey
-	keyID      string
+// StoreSigner signs with a key of the secret store.
+type StoreSigner struct {
+	key   *secretstore.Signer
+	keyID string
 }
 
-func NewEd25519Signer(keyID string, privateKeyHex string, publicKeyHex string) (*Ed25519Signer, error) {
-	if strings.TrimSpace(keyID) == "" {
-		return nil, fmt.Errorf("signer.key_id is required")
+// NewStoreSigner returns the Signer that others know as keyID. keyName is what
+// the store calls its key, and publicKey is the key's public half.
+func NewStoreSigner(store secretstore.Store, keyID, keyName string, publicKey ed25519.PublicKey) (*StoreSigner, error) {
+	if keyID == "" {
+		return nil, errors.New("signer.key_id is required")
 	}
-
-	privateKeyBytes, err := hex.DecodeString(strings.TrimSpace(privateKeyHex))
+	key, err := secretstore.NewSigner(store, keyName, publicKey)
 	if err != nil {
-		return nil, fmt.Errorf("decode signer.private_key_hex: %w", err)
+		return nil, err
 	}
-	var privateKey ed25519.PrivateKey
-	switch len(privateKeyBytes) {
-	case ed25519.SeedSize:
-		privateKey = ed25519.NewKeyFromSeed(privateKeyBytes)
-	case ed25519.PrivateKeySize:
-		// A 64-byte key is the seed followed by its public key. Go signs
-		// with the seed, hashes the stored public half into every
-		// signature, and returns that half from Public without deriving it.
-		// A key whose halves do not belong together signs nothing that
-		// verifies, and its signatures give the seed away once the same
-		// bytes are signed again under the right public key.
-		privateKey = ed25519.NewKeyFromSeed(privateKeyBytes[:ed25519.SeedSize])
-		if !bytes.Equal(privateKey, privateKeyBytes) {
-			return nil, fmt.Errorf("signer.private_key_hex is a %d-byte private key whose second half is not the public key of its first half", ed25519.PrivateKeySize)
-		}
-	default:
-		return nil, fmt.Errorf("signer.private_key_hex must be a %d-byte seed or %d-byte private key", ed25519.SeedSize, ed25519.PrivateKeySize)
-	}
-
-	publicKeyBytes, err := hex.DecodeString(strings.TrimSpace(publicKeyHex))
-	if err != nil {
-		return nil, fmt.Errorf("decode signer.public_key_hex: %w", err)
-	}
-	if len(publicKeyBytes) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("signer.public_key_hex must be a %d-byte public key", ed25519.PublicKeySize)
-	}
-
-	derivedPublicKey, ok := privateKey.Public().(ed25519.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("derive signer public key: unexpected key type")
-	}
-	if !bytes.Equal(derivedPublicKey, publicKeyBytes) {
-		return nil, fmt.Errorf("signer public key does not match private key")
-	}
-
-	return &Ed25519Signer{
-		privateKey: privateKey,
-		publicKey:  ed25519.PublicKey(publicKeyBytes),
-		keyID:      strings.TrimSpace(keyID),
-	}, nil
+	return &StoreSigner{key: key, keyID: keyID}, nil
 }
 
-func (s *Ed25519Signer) Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, error) {
+func (s *StoreSigner) Check(ctx context.Context) error { return s.key.Check(ctx) }
+
+func (s *StoreSigner) Sign(ctx context.Context, runtimeTrust contract.RuntimeTrustPolicy) (Result, error) {
 	payloadDigest, err := runtimeTrust.PayloadDigest()
 	if err != nil {
 		return Result{}, err
@@ -101,7 +69,10 @@ func (s *Ed25519Signer) Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, 
 		return Result{}, err
 	}
 
-	signature := ed25519.Sign(s.privateKey, signed)
+	signature, err := s.key.Sign(ctx, signed)
+	if err != nil {
+		return Result{}, err
+	}
 	return Result{
 		RuntimeTrust:  runtimeTrust.Normalized(),
 		Algorithm:     "ed25519",
@@ -113,12 +84,15 @@ func (s *Ed25519Signer) Sign(runtimeTrust contract.RuntimeTrustPolicy) (Result, 
 
 // SignNoncedTrustModel signs the statement about the model. The model it
 // returns carries the normalized trust lists it vouches for.
-func (s *Ed25519Signer) SignNoncedTrustModel(model contract.NoncedTrustModel) (NoncedTrustModelResult, error) {
+func (s *StoreSigner) SignNoncedTrustModel(ctx context.Context, model contract.NoncedTrustModel) (NoncedTrustModelResult, error) {
 	message, err := model.SignedBytes()
 	if err != nil {
 		return NoncedTrustModelResult{}, err
 	}
-	signature := ed25519.Sign(s.privateKey, message)
+	signature, err := s.key.Sign(ctx, message)
+	if err != nil {
+		return NoncedTrustModelResult{}, err
+	}
 	signed := model
 	signed.RuntimeTrust = model.RuntimeTrust.Normalized()
 	return NoncedTrustModelResult{
@@ -129,14 +103,6 @@ func (s *Ed25519Signer) SignNoncedTrustModel(model contract.NoncedTrustModel) (N
 	}, nil
 }
 
-func (s *Ed25519Signer) Algorithm() string {
-	return "ed25519"
-}
+func (s *StoreSigner) Algorithm() string { return "ed25519" }
 
-func (s *Ed25519Signer) KeyID() string {
-	return s.keyID
-}
-
-func (s *Ed25519Signer) PublicKey() ed25519.PublicKey {
-	return append(ed25519.PublicKey(nil), s.publicKey...)
-}
+func (s *StoreSigner) KeyID() string { return s.keyID }

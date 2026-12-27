@@ -323,6 +323,7 @@ stop_pid_file() {
 }
 
 stop_pid_file "$GUEST_PROOF_DIR/vault-dev.pid"
+stop_pid_file "$GUEST_PROOF_DIR/secret-store.pid"
 stop_pid_file "$GUEST_PROOF_DIR/spire-agent.pid"
 stop_pid_file "$GUEST_PROOF_DIR/spire-server.pid"
 rm -rf "$GUEST_BOOTSTRAP_DIR"
