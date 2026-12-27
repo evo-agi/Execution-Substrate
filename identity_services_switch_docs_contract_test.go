@@ -88,5 +88,5 @@ func TestRemoteAlphaIdentityServicesAreDocumented(t *testing.T) {
 			t.Fatalf("the section differs from the reviewed text at entry %d:\n got: %q\nwant: %q\nupdate identityServicesSection in the same change", i, got, want)
 		}
 	}
-	assertDocsHaveSentences(t, identityServicesSentences)
+	assertKeepsSentences(t, identityServicesSentences)
 }
