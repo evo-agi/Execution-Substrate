@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -183,5 +184,130 @@ func TestSQLiteV3SyntheticScopeCannotTransition(t *testing.T) {
 	_, err = service.exactReplayOrLoad(ctx, exactReplayRequest{claim: record.claim, binding: record.plan.Binding()})
 	if !errors.Is(err, errClaimStoreUnsupported) {
 		t.Fatalf("legacy service accepted synthetic row: %v", err)
+	}
+}
+
+func TestReplayClaimDescriptorScopeGrammarAndEquality(t *testing.T) {
+	descriptor := func(scope int64) replayClaimDescriptor {
+		return replayClaimDescriptor{
+			scope: scope, intentFormat: 1, wrapperFormat: scope, payloadFormat: scope, algorithm: 1,
+			ref: "objects/v1/" + strings.Repeat("a", 64), size: 29,
+			bindingKeyID: "Binding-A", envelopeKeyID: "Envelope-A",
+			bindingKeyFP: [32]byte{1}, envelopeKeyFP: [32]byte{2},
+			intentMAC: [32]byte{3}, contextMAC: [32]byte{4}, fileSHA: [32]byte{5},
+		}
+	}
+	for _, scope := range []int64{1, 2, 3} {
+		d := descriptor(scope)
+		if d.zero() || !d.validForScope(scope) || d.valid() != (scope == 1) {
+			t.Fatalf("scope %d: zero=%t validForScope=%t valid=%t", scope, d.zero(), d.validForScope(scope), d.valid())
+		}
+		if d.validForScope(scope + 1) {
+			t.Fatalf("scope %d accepted for scope %d", scope, scope+1)
+		}
+	}
+	for _, scope := range []int64{-1, 0, 4} {
+		if descriptor(scope).validForScope(scope) {
+			t.Fatalf("unsupported scope %d validated", scope)
+		}
+	}
+	valid := descriptor(1)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*replayClaimDescriptor)
+	}{
+		{"intent format", func(d *replayClaimDescriptor) { d.intentFormat = 2 }},
+		{"wrapper format", func(d *replayClaimDescriptor) { d.wrapperFormat = 2 }},
+		{"payload format", func(d *replayClaimDescriptor) { d.payloadFormat = 2 }},
+		{"algorithm", func(d *replayClaimDescriptor) { d.algorithm = 2 }},
+		{"short object ref", func(d *replayClaimDescriptor) { d.ref = "objects/v1/" + strings.Repeat("a", 63) }},
+		{"wrong object prefix", func(d *replayClaimDescriptor) { d.ref = "objects/v2/" + strings.Repeat("a", 64) }},
+		{"first object hex not hex", func(d *replayClaimDescriptor) { d.ref = "objects/v1/:" + strings.Repeat("a", 63) }},
+		{"size below minimum", func(d *replayClaimDescriptor) { d.size = 28 }},
+		{"size above maximum", func(d *replayClaimDescriptor) { d.size = replaySealedLimit + 1 }},
+		{"binding key ID punctuation", func(d *replayClaimDescriptor) { d.bindingKeyID = ".bad" }},
+		{"binding key ID colon", func(d *replayClaimDescriptor) { d.bindingKeyID = "Binding:A" }},
+		{"binding key ID too long", func(d *replayClaimDescriptor) { d.bindingKeyID = strings.Repeat("b", 65) }},
+		{"envelope key ID punctuation", func(d *replayClaimDescriptor) { d.envelopeKeyID = ".bad" }},
+		{"envelope key ID too long", func(d *replayClaimDescriptor) { d.envelopeKeyID = strings.Repeat("e", 65) }},
+		{"same key IDs", func(d *replayClaimDescriptor) { d.bindingKeyID, d.envelopeKeyID = "Same", "Same" }},
+		{"same key fingerprints", func(d *replayClaimDescriptor) { d.bindingKeyFP, d.envelopeKeyFP = [32]byte{7}, [32]byte{7} }},
+	} {
+		mutated := valid
+		tc.mutate(&mutated)
+		if mutated.valid() {
+			t.Errorf("%s validated", tc.name)
+		}
+	}
+	for _, size := range []int64{29, replaySealedLimit} {
+		d := valid
+		d.size = size
+		if !d.valid() {
+			t.Fatalf("size %d refused", size)
+		}
+	}
+	rows := map[string]func(*replayClaimDescriptor){
+		"scope":         func(d *replayClaimDescriptor) { d.scope = 2 },
+		"intentFormat":  func(d *replayClaimDescriptor) { d.intentFormat = 2 },
+		"intentMAC":     func(d *replayClaimDescriptor) { d.intentMAC[0] ^= 1 },
+		"contextMAC":    func(d *replayClaimDescriptor) { d.contextMAC[0] ^= 1 },
+		"wrapperFormat": func(d *replayClaimDescriptor) { d.wrapperFormat = 2 },
+		"payloadFormat": func(d *replayClaimDescriptor) { d.payloadFormat = 2 },
+		"algorithm":     func(d *replayClaimDescriptor) { d.algorithm = 2 },
+		"ref":           func(d *replayClaimDescriptor) { d.ref = "objects/v1/" + strings.Repeat("b", 64) },
+		"size":          func(d *replayClaimDescriptor) { d.size++ },
+		"fileSHA":       func(d *replayClaimDescriptor) { d.fileSHA[0] ^= 1 },
+		"bindingKeyID":  func(d *replayClaimDescriptor) { d.bindingKeyID = "Binding-B" },
+		"bindingKeyFP":  func(d *replayClaimDescriptor) { d.bindingKeyFP[0] ^= 1 },
+		"envelopeKeyID": func(d *replayClaimDescriptor) { d.envelopeKeyID = "Envelope-B" },
+		"envelopeKeyFP": func(d *replayClaimDescriptor) { d.envelopeKeyFP[0] ^= 1 },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(replayClaimDescriptor{}), func(a, b replayClaimDescriptor) bool { return a.equal(b) },
+		func(v replayClaimDescriptor) replayClaimDescriptor { return v.clone() }, valid, rows)
+}
+
+func TestReplayClaimConstructorsValidateInputs(t *testing.T) {
+	record, descriptor := syntheticReplayRecordFixture(t)
+	if _, err := newReplayDurableClaimRecord(record.claim, record.plan, descriptor, record.createdAt); err != nil {
+		t.Fatalf("control synthetic record: %v", err)
+	}
+	for _, length := range []int{256, 257} {
+		plan := mustPrivateBoundPlan(t, mustPrivatePlanBinding(t, bytes.Repeat([]byte{'b'}, length)), record.plan.Witness())
+		_, err := newReplayDurableClaimRecord(record.claim, plan, descriptor, record.createdAt)
+		if (length == 256) != (err == nil) || (err != nil && !errors.Is(err, errInvalidDurableRecord)) {
+			t.Fatalf("binding length %d error = %v", length, err)
+		}
+	}
+	for _, tc := range []struct {
+		name                 string
+		callerLen, submitLen int
+	}{
+		{"short caller", 31, 32}, {"long caller", 33, 32},
+		{"short submit key", 32, 31}, {"long submit key", 32, 33},
+	} {
+		progress := descriptor
+		progress.scope, progress.wrapperFormat, progress.payloadFormat = 2, 2, 2
+		caller := mustPrivateCallerRef(t, bytes.Repeat([]byte{1}, tc.callerLen))
+		submit := mustPrivateSubmitKeyRef(t, bytes.Repeat([]byte{2}, tc.submitLen))
+		claim := mustPrivateClaimID(t, caller, submit)
+		if _, err := newReplayDurableClaimRecord(claim, record.plan, descriptor, record.createdAt); !errors.Is(err, errInvalidDurableRecord) {
+			t.Fatalf("%s error = %v", tc.name, err)
+		}
+		if _, err := newProgressInitialClaim(claim, record.plan, durablePhasePendingBeforeAssignment, progress, record.createdAt); !errors.Is(err, errInvalidDurableRecord) {
+			t.Fatalf("%s progress error = %v", tc.name, err)
+		}
+	}
+	progress := descriptor
+	progress.scope, progress.wrapperFormat, progress.payloadFormat = 2, 2, 2
+	for _, tag := range []durablePhaseTag{durablePhasePendingBeforeAssignment, durablePhaseAmbiguousBeforeAssignment} {
+		if _, err := newProgressInitialClaim(record.claim, record.plan, tag, progress, record.createdAt); err != nil {
+			t.Fatalf("progress tag %d refused: %v", tag, err)
+		}
+	}
+	if _, err := newProgressInitialClaim(record.claim, record.plan, durablePhaseAccepted, progress, record.createdAt); !errors.Is(err, errInvalidDurableRecord) {
+		t.Fatalf("non-initial progress phase error = %v", err)
+	}
+	if _, err := newProgressInitialClaim(record.claim, record.plan, durablePhasePendingBeforeAssignment, descriptor, record.createdAt); !errors.Is(err, errInvalidDurableRecord) {
+		t.Fatalf("scope-1 descriptor as progress error = %v", err)
 	}
 }

@@ -6,7 +6,7 @@ This document describes the current ES lifecycle design in the repository's boun
 
 The lifecycle slice documented here is real and implemented today. At the same time, some lifecycle rules are intentionally bounded and must not be mistaken for long-term architecture simply because they are active in the current slice.
 
-Foundational ES lifecycle and runtime-boundary clarification is primary Execution Substrate program work, not a secondary architecture-only exercise. Control Plane is an important consumer of the accepted ES lifecycle surface, but CP orchestration, review, checkpoint, hold/resume/reject, finalization, and proof-harness semantics do not define ES lifecycle ownership.
+Foundational ES lifecycle and runtime-boundary clarification is primary Execution Substrate program work, not a secondary architecture-only exercise. No consumer defines ES lifecycle ownership: CP orchestration, review, checkpoint, hold/resume/reject, finalization, and proof-harness semantics do not define ES lifecycle ownership.
 
 This file stays design-level. Detailed endpoint and response rules belong in `.docs/execution_lifecycle/contracts.md`. Current implementation behavior belongs in `.docs/execution_lifecycle/implementation.md`.
 
@@ -51,15 +51,14 @@ tests pass.
 C2 is the tests/docs guardrail slice for submit and lifecycle projection. It
 pins `:submit` as the ES-owned async Nomad handoff, keeps lifecycle projection
 Nomad-backed with `source=nomad` and an opaque same-run read-coordination
-revision, preserves current status/logs/result/cancel and
-`control-plane-normal-shell/v1` compatibility, and does not redesign runtime
-behavior.
+revision, preserves current status/logs/result/cancel compatibility, and does
+not redesign runtime behavior.
 
 C3 is the focused tests/docs guardrail slice for retained-result and
 `authority_handoff` boundaries. C3 is guardrail work, not runtime redesign.
 C3 pins that retained result bundles remain ES-owned opaque output artifacts
-and that CP may materialize, review, checkpoint, and finalize retained result
-contents semantically, but CP does not own the retained bundle as run-control
+and that a client may materialize, review, checkpoint, and finalize retained
+result contents semantically, but does not own the retained bundle as run-control
 state. Retained result references, paths, manifests, archives, `.out` copies,
 and materialized workspaces are evidence/projection or implementation detail,
 not orchestration authority. `GET /v1/executions/{run_id}/result`
@@ -71,9 +70,8 @@ workflow state, scheduler truth, or retained-result authority. Runtime
 identity/Vault handoff remains workload-side and non-secret; ES does not
 become a Vault token broker or Codex credential broker. `outcome_evidence`
 remains bounded evidence/projection; current labels remain compatibility
-surfaces. `control-plane-normal-shell/v1` and
-`execution_substrate.runtime_profile` compatibility remain preserved unless an
-explicit migration/versioning plan exists.
+surfaces. The `execution_substrate.runtime_profile` annotation remains
+preserved unless an explicit migration/versioning plan exists.
 
 C4 is the focused tests/docs guardrail slice for runtime identity and Vault
 handoff boundaries. C4 is guardrail work, not runtime redesign and not live
@@ -94,15 +92,14 @@ and SVID material. ES must not expose raw SPIRE socket access to workloads as
 public ES grammar. `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the
 workload-facing identity endpoint contract rather than raw SPIRE socket
 access. Runtime identity and Vault handoff evidence remains non-authoritative
-and redacted. CP may consume runtime identity/Vault handoff evidence, but CP
+and redacted. A client may consume runtime identity/Vault handoff evidence, but
 does not own credential acquisition, Vault tokens, SPIRE identity issuance, or
 ES runtime handoff boundaries. IM and Maintenance Agent may report
 diagnostics/readiness/status, but do not own runtime identity or Vault
-authority. `control-plane-normal-shell/v1` and
-`execution_substrate.runtime_profile` compatibility remain preserved unless an
-explicit migration/versioning plan exists. Existing workload-auth Remote Alpha
-helpers remain bounded operator/support surfaces, not ES token brokerage or
-production Vault readiness.
+authority. The `execution_substrate.runtime_profile` annotation remains
+preserved unless an explicit migration/versioning plan exists. Existing
+workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
+not ES token brokerage or production Vault readiness.
 
 C5 is the focused tests/docs guardrail slice for current
 status/logs/result/cancel compatibility and non-authority posture. C5 is
@@ -259,9 +256,9 @@ At a design level:
 - when ES observes terminal execution through `status`, `logs`, or `result`, it idempotently packages non-empty result contents into a retained tar.gz bundle keyed by `run_id`
 - retained bundles live under `execution.results_root_dir`, outside `execution.staging_root_dir`
 - result publication success, absence, conflict, or failure never mutates the retained staging root
-- ES-retained result bundles remain opaque output artifacts owned by ES; CP
-  may materialize, review, and finalize their contents semantically, but CP
-  does not own the retained bundle as run-control state.
+- ES-retained result bundles remain opaque output artifacts owned by ES; a client
+  may materialize, review, and finalize their contents semantically, but does not
+  own the retained bundle as run-control state.
 
 Every post-claim run root is retained: failed or partial Submit, ambiguous or
 accepted Nomad registration, terminal success or failure, cancellation, loss,
@@ -291,7 +288,10 @@ This is intentionally not a general output platform. It does not create callback
   success, failure, cancellation, loss, ambiguity, unknown provider evidence,
   and result-publication success, absence, conflict, or failure grant no
   staging deletion authority, and the current slice attempts no whole-run-root
-  cleanup.
+  cleanup. One exception is accepted and not implemented: the
+  [run record](run_record.md), section 9, deletes a finished run's own output
+  there once the time that the owner set for it is over, or when the owner trims
+  the record.
 - Retained result bundles are ES-owned opaque output artifacts, not durable lifecycle records or orchestration state.
 
 ## 7. Bounded slice rules
@@ -301,12 +301,12 @@ This is intentionally not a general output platform. It does not create callback
 - `POST /v1/executions:prepare` is active today as a bounded milestone/public slice surface.
 - `GET /v1/executions:contract` is active today as a bounded producer-side compatibility declaration, not as a broad capability registry.
 - Submission is currently async-only.
-- `control-plane-normal-shell/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path. It exists to give the CP-owned remote normal-shell attempt path a governed ES-owned runtime-profile-selection and runtime-identity-delivery contract without moving CP orchestration or review semantics into ES.
-- `control-plane-normal-shell/v1` and `execution_substrate.runtime_profile`
-  compatibility remain preserved unless an explicit migration/versioning plan
-  exists.
-- The current slice assumes one meaningful allocation per execution.
-- ES keeps one explicit internal projected-allocation rule that selects the latest allocation by `ModifyIndex` for detailed status/log lookup only; that internal rule does not define public `lifecycle_projection.revision` semantics.
+- `agent/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the default profile serves callers whose runs need an identity and carry no owner limits.
+- The `execution_substrate.runtime_profile` annotation remains preserved
+  unless an explicit migration/versioning plan exists.
+- A run's workload starts at most once. Nomad can start the run's container again without asking ES, so the runtime supervisor, not the job's restart settings, enforces this ([contracts](contracts.md) section 12A).
+- The current slice assumes one meaningful allocation per execution: the one that ran the workload.
+- ES keeps one explicit internal projected-allocation rule that selects one allocation for detailed status/log lookup only, and counts a run as over when its job is `dead` and every one of its allocations has ended, with exit code `0` only when the runtime supervisor recorded it ([contracts](contracts.md) section 12); that internal rule does not define public `lifecycle_projection.revision` semantics.
 - The current logs surface is intentionally narrow: task `task`, stdout only, plain text.
 - The current result surface is intentionally narrow: a retained tar.gz bundle of `/execution/run/result` for the `static-script` slice.
 - The current `GET /v1/executions/{run_id}/result` route, public `run_id` lookup, and opaque tar.gz bundle encoding remain the bounded compatibility retrieval path for that retained bundle surface.
@@ -333,6 +333,11 @@ These rules are active today, but they should be treated as scoped slice design 
 
 These absences are part of the current design shape, not missing implementation work.
 
+One exception is accepted and not implemented: the [run record](run_record.md).
+ES keeps one record for each run that it admits, and looks after the open ones
+in one read-only pass. It is no lifecycle-state store, and the pass repairs,
+retries and schedules nothing.
+
 Selected for the reliable keyed path, not implemented yet
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
 18): one ES-owned, observe-only reconciler that records the registration
@@ -349,7 +354,7 @@ list above describes current behavior until those changes land.
 - `:prepare` is both an active public surface and an explicitly bounded preflight surface, which creates ongoing design tension about its long-term role.
 - ES currently depends on aggregate evidence as the only first-class admission input, which means lifecycle admission now rises or falls with the evidence-native publish/store path.
 - Lifecycle lookup currently depends on an explicit ES-owned execution-locator policy whose current mapping is `run_id -> exec-<run_id>`.
-- Projected-allocation selection is coherent only because the current slice assumes no meaningful retry or reschedule behavior.
+- Projected-allocation selection is coherent only because a run's workload starts at most once.
 - Runtime identity handoff depends on reserved path and workspace conventions that are active but not settled.
 - `:submit` now localizes its current staging, result directory, and package-resolution behavior behind one internal execution-package layout, but the current `/execution/...` runtime path conventions, result directory convention, and mount layout remain bounded slice rules rather than settled architecture.
 - ES is coherent today as a thin admission and Nomad handoff boundary, but it still carries redesign pressure around how much lifecycle minimalism is fundamental versus merely bounded.
@@ -436,9 +441,9 @@ semantic profile/caller environment inputs, one typed command, distinct
 artifact/payload/derivation/output identities, ordered mounts, network
 permission, current authority inputs, runtime-support digest,
 runtime-identity tmpfs size, and the fixed semantic job envelope. Current
-authority handoff is structurally present and unconditional; only the Codex
-credential-location subcomponent is optional. Raw payload, runtime-support,
-mount, and trust bytes live only in separate private owned material.
+authority handoff is structurally present and unconditional. Raw payload,
+runtime-support, mount, and trust bytes live only in separate private owned
+material.
 
 Captured host context contains only normalized qualified values: the cleaned
 absolute staging root, qualified owner UID/GID, cleaned absolute SPIRE source
@@ -484,17 +489,17 @@ calls retain only the fixed event `es result retention failed run_id=%s` and a
 validated public run ID.
 
 The B2 control-response policy is deliberately non-universal. Submit
-registration, projected-allocation list, and allocation detail use the existing
-256 KiB acquisition boundary and exactly one unknown-field-compatible JSON
-document. Job lookup remains unbounded but one-document because no rule bounds
+registration and the projected-allocation list use the existing 256 KiB
+acquisition boundary and exactly one unknown-field-compatible JSON document.
+Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
-remain unbounded opaque workload bytes. The private
+are opaque workload bytes of at most 64 MiB. A longer log, or an incomplete one
+of a run that has ended, is refused unless the caller allows it, and is then
+marked as incomplete (contracts.md section 8). The private
 `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and
-ordinary `{}` JSON, and a second complete source-distinct direct literal golden
-covers the `control-plane-normal-shell/v1` provider job and handoff as ES
-profile-coverage evidence. The rejected 2.9 MB position-indexed B2 guard is not
+ordinary `{}` JSON. The rejected 2.9 MB position-indexed B2 guard is not
 accepted assurance. Its replacement is behavior-first, uses only local
 position-independent structural checks, and makes cancellation non-purging by
 private construction with no purge option. The directly authored compact field
@@ -612,8 +617,8 @@ ES currently reserves and/or stages these runtime areas as part of submission:
 
 Design-level meaning:
 
+- A run on `agent/v1` has none of this interaction: ES hands it no endpoint, no workload-vault metadata and no trust material, and its handoff fact says so.
 - ES injects the canonical endpoint-discovery environment convention, currently retains a temporary legacy alias, and backs the discovered endpoint with an ES-owned runtime subtree.
-- For `control-plane-normal-shell/v1`, ES also injects non-secret Codex CLI location metadata, workload-vault credential-location metadata, and any configured workload-zone Vault CA trust material. The workload remains responsible for using the existing identity endpoint and workload-vault auth metadata to read the credential material; ES does not become a Vault or Codex token broker.
 - Runtime identity and workload credential handoff remain non-secret and
   workload-side; ES must not become a Vault token broker or Codex credential
   broker.
@@ -647,7 +652,7 @@ This file should remain the high-level lifecycle design map.
 
 - The role and future of `:prepare`
 - The internal execution-locator policy behind `run_id` lookup
-- Latest-allocation lifecycle projection
+- Single-allocation lifecycle projection
 - The current execution-package layout and `/execution/...` runtime path conventions inside `:submit`
 - The current `/execution/run/result` terminal result convention
 - Runtime identity reserved-path and endpoint conventions
@@ -655,16 +660,16 @@ This file should remain the high-level lifecycle design map.
 - The extent to which current lifecycle minimalism is a durable invariant versus a bounded slice rule
 
 Cross-repo evidence seams remain outside lifecycle ownership.
-Control Plane owns orchestration, Temporal workflow state, review, checkpoint,
-finalization, intervention, and operator-facing control semantics.
-CP consumes accepted ES surfaces but does not define ES core contracts.
-IM readiness/profile/support-bundle/provenance artifacts remain
+Orchestration, workflow state, review, checkpoint, finalization, intervention,
+and operator-facing control semantics belong to a consumer, not to ES, and no
+consumer defines ES core contracts. IM
+readiness/profile/support-bundle/provenance artifacts remain
 evidence/projection/diagnostics only; they do not become ES or CP authority.
 Maintenance Agent summaries remain scheduler/notifier/local-evidence outputs
-only and do not define ES route semantics.
-Generated evidence, `.out`, reports, traces, logs, summaries, support bundles,
-retained bundles, proof artifacts, and maintenance summaries remain
-non-authoritative evidence/projection.
+only and do not define ES route semantics. Generated evidence, `.out`,
+reports, traces, logs, summaries, support bundles, retained bundles, proof
+artifacts, and maintenance summaries remain non-authoritative
+evidence/projection.
 
 These seams are live today and intentionally not fixed.
 

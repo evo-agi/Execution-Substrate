@@ -46,7 +46,7 @@ var policyLayerRecordBullets = []string{
 		"A route that serves the record, who else may read it, and a signature of ES over it are open.",
 	"- Cedar rules and reliable submit: the reliable-submit admission content holds the built-in policy set and accepts no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, \"Admission content, digest, token and view\"). " +
 		"The change that brings Cedar rules into ES defines there how they enter that content, so that what is hashed stays what is enforced.",
-	"- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, CGS `id.conf` reuse, user-defined reason codes and user-defined API messages. " +
+	"- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, user-defined reason codes and user-defined API messages. " +
 		"The inputs of v0, its literal entries and the workload grants, keep exact matching.",
 }
 
@@ -69,7 +69,7 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 
 	c6 := workstreamRecord(t, "C")
 	assertContainsAll(t, "Workstream C decision record", c6,
-		"C6 must not add OPA/Rego, Cedar or another DSL, customer regex configuration, CGS `id.conf` reuse, signed policy bundles, "+
+		"C6 must not add OPA/Rego, Cedar or another DSL, customer regex configuration, signed policy bundles, "+
 			"an external policy-decision service, durable policy-decision storage, CP prompt/workspace parsing, workspace archive decoding, "+
 			"binary payload inspection, retained bundle scanning, support-bundle scanning, or raw payload/matched-content disclosure.",
 		"The Workstream D decision record accepts three of these, each in its own change and under its own conditions: "+
@@ -90,7 +90,7 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 
 	systemContracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
 	assertContainsAll(t, "system contracts", systemContracts,
-		"not a CGS/EGS policy-language redesign, OPA/Rego surface, DSL, customer regex configuration, signed policy-bundle system, "+
+		"not a policy-language redesign, OPA/Rego surface, DSL, customer regex configuration, signed policy-bundle system, "+
 			"external policy service, or durable policy-decision store. "+accepts+inTheContracts+".",
 		"- The long-term ES admission policy model is explicitly reopened in `PLANS.md` (Workstream D). ## 8. EGS Policy Contract",
 		"- The ES request model, payload-resolution path, and scheduler handoff shape. - The long-term ES admission policy model. - The EGS runtime-trust form",
@@ -98,7 +98,7 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 
 	boundaries := compactText(mustRead(t, ".docs/system_overview/boundaries.md"))
 	assertContainsAll(t, "system boundaries", boundaries,
-		"or import CGS `id.conf`, OPA/Rego, a DSL, customer regex config, signed policy bundles, an external policy service, "+
+		"or import OPA/Rego, a DSL, customer regex config, signed policy bundles, an external policy service, "+
 			"or durable policy-decision storage into ES. "+accepts+inTheContracts+", and an external policy service stays excluded.",
 		"- The long-term ES request model and package-resolution shape - The long-term ES admission policy model - The current division",
 		"- ES admission surface and runtime package boundary, including prepare/submit partitioning, the admission policy model and package-resolution assumptions",
@@ -114,9 +114,9 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 	assertContainsAll(t, "ES admission model", model,
 		"| Long-term ES admission policy model | `reopened seam` | C6 proves only a replaceable ES-owned policy seam and one built-in bounded content policy. "+
 			accepts+"[contracts](contracts.md), section 5C); the two kinds of rules are not. "+
-			"What that decision record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. "+
+			"What that decision record leaves open stays open, and so do customer policy distribution, EGS policy redesign and the audit model. "+
 			"An external policy service stays excluded. |",
-		"- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer regex config, CGS `id.conf`, signed policy bundles, "+
+		"- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer regex config, signed policy bundles, "+
 			"external policy decision service, or durable policy-decision storage by drift. "+
 			"What the Workstream D decision record accepts comes in its own changes and under that record's conditions. "+
 			"The record of ES's admission decisions is one of these ([contracts](contracts.md), section 5C): it records v0's decisions and takes no part in them. "+

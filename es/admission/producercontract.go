@@ -54,7 +54,7 @@ func producerContractDeclaration(cfg esconfig.Config) ProducerContractDeclaratio
 func producerRuntimeProfileDeclarations(cfg esconfig.Config, submitConfigured bool) []ProducerRuntimeProfileDeclaration {
 	return []ProducerRuntimeProfileDeclaration{
 		producerRuntimeProfileDeclaration(runtimeProfileDefaultStaticScript, submitConfigured, disabledReasonForProfile(submitConfigured, true)),
-		producerRuntimeProfileDeclaration(runtimeProfileControlPlaneNormalShell, submitConfigured && cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled, disabledReasonForProfile(submitConfigured, cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled)),
+		producerRuntimeProfileDeclaration(runtimeProfileAgent, submitConfigured && cfg.Execution.RuntimeProfiles.Agent.Enabled, disabledReasonForProfile(submitConfigured, cfg.Execution.RuntimeProfiles.Agent.Enabled)),
 	}
 }
 

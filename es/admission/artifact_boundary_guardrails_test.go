@@ -125,11 +125,11 @@ func TestAdmissionPublicGrammarExcludesARSSupportTuplesAndCPProofFields(t *testi
 	}
 }
 
-func TestControlPlaneNormalShellProfileConstantsUnchanged(t *testing.T) {
+func TestRuntimeProfileCompatibilityNamesUnchanged(t *testing.T) {
 	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
 		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
 	}
-	if runtimeProfileControlPlaneNormalShell != "control-plane-normal-shell/v1" {
-		t.Fatalf("control-plane normal-shell profile compatibility name changed to %q", runtimeProfileControlPlaneNormalShell)
+	if runtimeProfileDefaultStaticScript != "static-script/default" {
+		t.Fatalf("default runtime profile compatibility name changed to %q", runtimeProfileDefaultStaticScript)
 	}
 }

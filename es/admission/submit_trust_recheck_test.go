@@ -149,12 +149,22 @@ func newTrustRecheckFixtureMounting(t *testing.T, targets ...string) *trustReche
 // different payloads and mounts the i-th target from artifact i modulo count.
 func newTrustRecheckFixtureWithMountArtifacts(t *testing.T, count int, targets ...string) *trustRecheckFixture {
 	t.Helper()
+	var archives [][]byte
+	for i := 0; i < count; i++ {
+		archives = append(archives, mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config.txt", body: []byte(fmt.Sprintf("mount %d", i)), typeflag: '0', mode: 0o644}))
+	}
+	return newTrustRecheckFixtureWithMountArchives(t, archives, targets...)
+}
+
+// newTrustRecheckFixtureWithMountArchives builds one mount artifact from each
+// archive and mounts the i-th target from artifact i modulo their count.
+func newTrustRecheckFixtureWithMountArchives(t *testing.T, archives [][]byte, targets ...string) *trustRecheckFixture {
+	t.Helper()
+	count := len(archives)
 	artifact, signed := signedStaticScriptFixture(t)
 	artifact = artifact.withMountTargets(t, targets...)
 	var mounts []preparedArtifactFixture
-	var archives [][]byte
-	for i := 0; i < count; i++ {
-		archive := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config.txt", body: []byte(fmt.Sprintf("mount %d", i)), typeflag: '0', mode: 0o644})
+	for _, archive := range archives {
 		mount := artifact.withPayload(t, archive)
 		for _, other := range append([]preparedArtifactFixture{artifact}, mounts...) {
 			if mount.discovery.Artifact.ArtifactDigest == other.discovery.Artifact.ArtifactDigest {
@@ -162,7 +172,6 @@ func newTrustRecheckFixtureWithMountArtifacts(t *testing.T, count int, targets .
 			}
 		}
 		mounts = append(mounts, mount)
-		archives = append(archives, archive)
 	}
 	service, stagingRoot, _ := newAdmissionTestService(t, artifact)
 	egs := attachOperationalTrustAuthority(t, service, artifact.trustModel)
@@ -604,7 +613,7 @@ func TestSubmitRegistersRightAfterTheTrustRecheck(t *testing.T) {
 	if at < 1 || at+1 >= len(body.List) {
 		t.Fatalf("Submit's trust recheck is at statement %d of %d", at, len(body.List))
 	}
-	if before := source(body.List[at-1]); !strings.HasPrefix(before, "if err := custody.revalidateBeforeHandoff(); err != nil {") {
+	if before := source(body.List[at-1]); !strings.HasPrefix(before, "if err := custody.revalidateBeforeHandoff(ctx); err != nil {") {
 		t.Fatalf("the statement before the trust recheck is %q, want the staged tree's revalidation", before)
 	}
 	recheck := body.List[at].(*ast.IfStmt)

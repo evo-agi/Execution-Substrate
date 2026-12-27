@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 
 	"execution-substrate/egs/api"
 	"execution-substrate/egs/config"
 	"execution-substrate/egs/contract"
 	"execution-substrate/egs/sign"
+	"execution-substrate/internal/pathtrust"
 )
 
 type App struct {
@@ -34,14 +36,22 @@ func New(cfg config.Config) (*App, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	// Before the first of them is opened (internal/pathtrust).
+	if err := pathtrust.Service("EGS").Check(cfg.TrustedPaths()...); err != nil {
+		return nil, err
+	}
 
 	runtimeTrust := cfg.RuntimeTrust.Normalized()
 	publication := cfg.Publication.Normalized()
-	signer, err := sign.NewEd25519Signer(
-		cfg.Signer.KeyID,
-		cfg.Signer.PrivateKeyHex,
-		cfg.Signer.PublicKeyHex,
-	)
+	publicKey, err := cfg.Signer.PublicKey()
+	if err != nil {
+		return nil, err
+	}
+	store, err := cfg.SecretStore.Open(api.ServiceName)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := sign.NewStoreSigner(store, strings.TrimSpace(cfg.Signer.KeyID), cfg.Signer.KeyName, publicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -87,11 +97,12 @@ func (a *App) Addr() string {
 }
 
 func (a *App) Start(ctx context.Context) (string, error) {
-	_ = ctx
-
 	tlsConfig, err := a.loadTLSConfig()
 	if err != nil {
 		return "", err
+	}
+	if err := a.signer.Check(ctx); err != nil {
+		return "", fmt.Errorf("check the signing key: %w", err)
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)

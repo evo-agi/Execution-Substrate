@@ -220,23 +220,14 @@ func operationalVectorBinding(t *testing.T, original verifiedOperationalOriginal
 	command := operationalVectorPBRecord(10, operationalVectorPBString(1, p.runtimeCommand.executable),
 		operationalVectorPBStrings(2, p.runtimeCommand.arguments))
 	var emptyMounts []byte = operationalVectorU64(0)
-	location := p.authority.codexCredential
-	var codex []byte
-	if !location.applicable {
-		codex = operationalVectorPBRecord(3, operationalVectorPBState(1, 2))
-	} else {
-		codex = operationalVectorPBRecord(3, operationalVectorPBState(1, 1),
-			operationalVectorPBString(2, location.cliPath), operationalVectorPBString(3, location.credentialSource),
-			operationalVectorPBString(4, location.vaultSecretPath), operationalVectorPBString(5, location.vaultSecretField))
-	}
 	vault := p.authority.workloadVault
 	authority := operationalVectorPBRecord(14, operationalVectorPBState(1, 1),
-		operationalVectorPBString(2, p.authority.runtimeProfileName), codex,
-		operationalVectorPBRecord(4, operationalVectorPBString(1, vault.mode), operationalVectorPBString(2, vault.address),
+		operationalVectorPBString(2, p.authority.runtimeProfileName),
+		operationalVectorPBRecord(3, operationalVectorPBString(1, vault.mode), operationalVectorPBString(2, vault.address),
 			operationalVectorPBString(3, vault.authMount), operationalVectorPBString(4, vault.authRole),
 			operationalVectorPBString(5, vault.jwtAudience)),
-		operationalVectorPBString(5, p.authority.workloadZoneVaultConfigDigest),
-		operationalVectorPBRecord(6, operationalVectorPBBool(1, p.authority.trustMaterial.vaultCACert),
+		operationalVectorPBString(4, p.authority.workloadZoneVaultConfigDigest),
+		operationalVectorPBRecord(5, operationalVectorPBBool(1, p.authority.trustMaterial.vaultCACert),
 			operationalVectorPBBool(2, p.authority.trustMaterial.workloadTLSBundle)))
 	support := operationalVectorPBRecord(15, operationalVectorPBString(1, p.runtimeSupportDigest),
 		operationalVectorPBDescriptor(2, m.runtimeSupportBytes, 1))
@@ -334,9 +325,7 @@ func operationalVectorWire(t *testing.T, f *operationalFixture, original verifie
 	}
 	a := p.authority
 	authority := operationalVectorObject(
-		[]byte(a.runtimeProfileName), operationalVectorBool(a.codexCredential.applicable),
-		[]byte(a.codexCredential.cliPath), []byte(a.codexCredential.credentialSource),
-		[]byte(a.codexCredential.vaultSecretPath), []byte(a.codexCredential.vaultSecretField),
+		[]byte(a.runtimeProfileName),
 		[]byte(a.workloadVault.mode), []byte(a.workloadVault.address), []byte(a.workloadVault.authMount),
 		[]byte(a.workloadVault.authRole), []byte(a.workloadVault.jwtAudience),
 		[]byte(a.workloadZoneVaultConfigDigest), operationalVectorBool(a.trustMaterial.vaultCACert),
@@ -438,6 +427,57 @@ func TestOperationalOriginalBindingAndCustody(t *testing.T) {
 	}
 }
 
+// TestReplayPlanKeepsEachAuthorityFieldInItsPlace gives each of the nine
+// authority fields of the replay payload a value of its own, one trust flag
+// set and the other not, and checks the bytes against an encoder written for
+// the tests and the values that the reader takes from them. In the fixtures
+// both flags are equal, so an exchange of the two would show nowhere else.
+func TestReplayPlanKeepsEachAuthorityFieldInItsPlace(t *testing.T) {
+	f := makeOperationalFixture(t, "")
+	caller, err := newSyntheticCallerFact(f.domain.caller.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := parsePrivateReplayDelivery(f.raw, caller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, failure := f.service.resolveExecutionForSubmit(context.Background(), request.request)
+	if failure != nil {
+		t.Fatalf("resolve selected fixture: %s", failure.Code)
+	}
+	for _, trust := range []stagedWorkloadTrustMaterial{{vaultCACert: true}, {workloadTLSBundle: true}} {
+		plan := resolved.plan
+		plan.authority = resolvedAuthorityPlan{
+			runtimeProfileName: "authority-profile",
+			workloadVault: resolvedWorkloadVaultPlan{
+				mode: "authority-mode", address: "authority-address", authMount: "authority-mount",
+				authRole: "authority-role", jwtAudience: "authority-audience",
+			},
+			workloadZoneVaultConfigDigest: "authority-digest",
+			trustMaterial:                 trust,
+		}
+		encoder := privateReplayEncoder{}
+		wire := encoder.plan(plan)
+		if encoder.err != nil {
+			t.Fatal(encoder.err)
+		}
+		want := operationalVectorObject([]byte("authority-profile"), []byte("authority-mode"), []byte("authority-address"),
+			[]byte("authority-mount"), []byte("authority-role"), []byte("authority-audience"), []byte("authority-digest"),
+			operationalVectorBool(trust.vaultCACert), operationalVectorBool(trust.workloadTLSBundle))
+		if !bytes.Contains(wire, want) {
+			t.Errorf("trust %+v: the plan does not hold the authority object %x", trust, want)
+		}
+		facts, err := (&privateReplayReader{}).plan(wire)
+		if err != nil {
+			t.Fatalf("trust %+v: read the plan back: %v", trust, err)
+		}
+		if facts.authority != plan.authority {
+			t.Errorf("read back the authority %+v, want %+v", facts.authority, plan.authority)
+		}
+	}
+}
+
 func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 	t.Run("complete signed v2 outer wire and PB1 commitment", func(t *testing.T) {
 		f := makeOperationalFixture(t, "")
@@ -464,7 +504,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 			signed.Seal.Signature == "" || signed.Seal.ContentDigest == "" ||
 			!bytes.Equal(fullRecord, []byte(f.expectedEvidence)) || bytes.Equal(fullRecord, claimsOnly) ||
 			signed.Seal.ContentDigest != "sha256:"+hex.EncodeToString(claimsDigest[:]) ||
-			!ed25519.Verify(verifier.PublicKey, claimsOnly, signature) ||
+			!ed25519.Verify(verifier.PublicKey, statementAbout("artifact-evidence", claimsOnly), signature) ||
 			evidence.Verify(signed, verifier.KeyID, verifier.Algorithm, verifier.PublicKey) != nil {
 			t.Fatal("synthetic full Claims and Seal record is not validly signed")
 		}
@@ -524,7 +564,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 				copy(ref[:], mac.Sum(nil))
 				return ref
 			}
-			identity := func(buf []byte, name string) []byte {
+			metadata := func(buf []byte, name string) []byte {
 				t.Helper()
 				var st unix.Stat_t
 				if err := unix.Lstat(name, &st); err != nil {
@@ -535,12 +575,9 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 					tag = 1
 				}
 				buf = append(buf, tag)
-				buf = binary.BigEndian.AppendUint64(buf, uint64(st.Dev))
-				buf = binary.BigEndian.AppendUint64(buf, st.Ino)
 				buf = binary.BigEndian.AppendUint32(buf, st.Uid)
 				buf = binary.BigEndian.AppendUint32(buf, st.Gid)
-				buf = binary.BigEndian.AppendUint32(buf, uint32(st.Mode)&0o7777)
-				return binary.BigEndian.AppendUint64(buf, uint64(st.Nlink))
+				return binary.BigEndian.AppendUint32(buf, uint32(st.Mode)&0o7777)
 			}
 			seen := false
 			var artifactEvidence []byte
@@ -596,14 +633,13 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 				}); err != nil || (len(children) != 6 && len(children) != 8) {
 					t.Fatalf("stage vector layout %v %v", children, err)
 				}
-				stage := append(append([]byte("ESOHSTG1"), prefix...), wantI[:]...)
+				stage := append(append([]byte("ESOHSTG2"), prefix...), wantI[:]...)
 				stage = append(stage, wantP[:]...)
-				stage = identity(stage, f.domain.stage.path)
-				stage = identity(stage, stageRoot)
+				stage = metadata(stage, stageRoot)
 				stage = binary.BigEndian.AppendUint16(stage, uint16(len(children)))
 				for _, child := range children {
 					path := filepath.Join(stageRoot, child)
-					stage = identity(frame(stage, child), path)
+					stage = metadata(frame(stage, child), path)
 					info, err := os.Lstat(path)
 					if err != nil {
 						t.Fatal(err)
@@ -635,7 +671,7 @@ func TestOperationalHandoffIndependentBindingVectors(t *testing.T) {
 					t.Fatal("independent L/P/I/S/D/C preimages disagree with captured sender")
 				}
 				if checkMutants {
-					modeAt := 8 + len(prefix) + 64 + 25
+					modeAt := 8 + len(prefix) + 64 + 9
 					changed := bytes.Clone(stage)
 					changed[modeAt+3] ^= 0o20
 					if sha256.Sum256(changed) == b.stamp {

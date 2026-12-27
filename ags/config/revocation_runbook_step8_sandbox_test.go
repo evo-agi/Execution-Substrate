@@ -14,9 +14,9 @@ import (
 
 // step8Sandbox runs the program named after "--" where the kernel lets it
 // write in one folder only. It is the main check that step 8 leaves no copy
-// of ags.json, and with it AGS's private key, anywhere but in the config's
-// folder: the kernel refuses every other write to a file, whatever makes it
-// (Python, native code, a child process, a thread, an atexit handler).
+// of ags.json anywhere but in the config's folder: the kernel refuses every
+// other write to a file, whatever makes it (Python, native code, a child
+// process, a thread, an atexit handler).
 //
 // Before the program starts, the sandbox:
 //
@@ -40,7 +40,7 @@ import (
 // segment the program makes dies with the IPC namespace.
 //
 // What it does not stop: the program's own output (the tests check it for
-// the key), a write to a FIFO that already exists outside the folder and
+// the signer's key), a write to a FIFO that already exists outside the folder and
 // has a reader (the data goes to the reader, not to a file), a unix socket
 // bound after the sandbox started or in another network namespace, and
 // anything that lives only in the kernel's memory, such as a key added to a
@@ -66,7 +66,7 @@ import (
 // from the box, and the test's config from the box's
 // /etc/execution-substrate/ags.json. Every test runs step 8 somewhere other
 // than the box, so no test can catch a program that acts only there. A
-// change to step 8 is a change to code that holds AGS's private key: it is
+// change to step 8 is a change to code that decides who may publish: it is
 // reviewed as one, and each new capability it takes is a visible change of
 // step8Identifiers.
 //

@@ -2,6 +2,7 @@ package admission
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ func TestTrustMaterializationCauseUsesFixedPublicError(t *testing.T) {
 	})
 
 	_, publicErr := materializeExecutionInputs(
+		context.Background(),
 		custody,
 		resolvedRunProjection{layout: layout},
 		resolvedExecutionMaterial{
@@ -76,14 +78,14 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		return stagedExecutionInputs{}, err
 	}
 	defer func() { _ = custody.close() }()
-	stage, publicErr := materializeExecutionInputs(custody, run, resolvedExecutionMaterial{
+	stage, publicErr := materializeExecutionInputs(context.Background(), custody, run, resolvedExecutionMaterial{
 		payloadBytes:        append([]byte(nil), payloadBytes...),
 		runtimeSupportBytes: runtimeSupportBytes,
 	})
 	if publicErr != nil {
 		return stagedExecutionInputs{}, publicErr
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		return stagedExecutionInputs{}, err
 	}
 	return stage, nil
@@ -226,10 +228,10 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T) {
 	rootDir := physicalTestTempDir(t)
 	systemBundlePath := filepath.Join(rootDir, "system-ca.pem")
-	if err := os.WriteFile(systemBundlePath, []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n"), 0o600); err != nil {
+	systemBundle := []byte("-----BEGIN CERTIFICATE-----\nsystem\n-----END CERTIFICATE-----\n")
+	if err := os.WriteFile(systemBundlePath, systemBundle, 0o600); err != nil {
 		t.Fatal("write system bundle failed")
 	}
-	t.Setenv("SSL_CERT_FILE", systemBundlePath)
 
 	stagingRoot := filepath.Join(rootDir, "stage")
 	if err := os.Mkdir(stagingRoot, 0o700); err != nil {
@@ -238,16 +240,18 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	custody, layout := claimTestStagingCustody(t, stagingRoot, "run-0123456789abcdef")
 	captured, err := captureWorkloadTrustMaterial(esconfig.ResolvedWorkloadVaultAuthPlan{
 		CABundlePEM: "-----BEGIN CERTIFICATE-----\nvault\n-----END CERTIFICATE-----",
-	})
+	}, systemBundlePath)
 	if err != nil {
 		t.Fatal("capture workload vault trust material failed")
+	}
+	if !bytes.HasPrefix(captured.workloadTLSBundleBytes, systemBundle) {
+		t.Fatal("the combined bundle does not start with the CAs of the named system bundle")
 	}
 	expectedVaultDigest := digestBytes(captured.vaultCACertBytes)
 	expectedCombinedDigest := digestBytes(captured.workloadTLSBundleBytes)
 	if err := os.WriteFile(systemBundlePath, []byte("mutated-system-source"), 0o600); err != nil {
 		t.Fatal("mutate system bundle source failed")
 	}
-	t.Setenv("SSL_CERT_FILE", filepath.Join(rootDir, "removed-system-source.pem"))
 	if err := custody.ensureDirectory(executionRunStageDirName+"/platform", stableStageDirMode); err != nil {
 		t.Fatal("create platform directory failed")
 	}
@@ -274,6 +278,11 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	if digestBytes(combinedBundle) != expectedCombinedDigest {
 		t.Fatal("staged combined trust bytes changed after trust-source mutation")
 	}
+	if info, err := os.Stat(layout.workloadTLSBundleStagePath()); err != nil {
+		t.Fatal("stat combined CA bundle failed")
+	} else if info.Mode().Perm() != stableStageFileMode {
+		t.Fatalf("expected combined CA bundle mode %o, got %o", stableStageFileMode, info.Mode().Perm())
+	}
 	if info, err := os.Stat(layout.platformStageDir); err != nil {
 		t.Fatal("stat platform stage dir failed")
 	} else if info.Mode().Perm() != stableStageDirMode {
@@ -287,4 +296,153 @@ func TestWorkloadTrustMaterialCaptureWritesVaultAndCombinedBundles(t *testing.T)
 	if layout.workloadVaultCACertRuntimePath() != "/execution/run/platform/workload-vault-ca.pem" {
 		t.Fatalf("unexpected runtime Vault CA path %q", layout.workloadVaultCACertRuntimePath())
 	}
+}
+
+func TestRuntimePEMNormalizationAndBundleAssembly(t *testing.T) {
+	for _, test := range []struct{ name, input, want string }{
+		{"whitespace", " \n\t ", ""}, {"trimmed with newline", "  CERT\n", "CERT\n"},
+	} {
+		gotText, gotBytes := normalizePEMForRuntimeFile(test.input), normalizePEMBytesForRuntimeFile([]byte(test.input))
+		if test.want == "" {
+			if gotText != nil || gotBytes != nil {
+				t.Fatalf("%s: empty PEM normalized to %q / %q, want nil", test.name, gotText, gotBytes)
+			}
+			continue
+		}
+		if string(gotText) != test.want || string(gotBytes) != test.want {
+			t.Fatalf("%s: PEM normalized to %q / %q, want %q", test.name, gotText, gotBytes, test.want)
+		}
+	}
+	for _, test := range []struct{ name, base, extra, want string }{
+		{"both", "A", "B", "A\nB"}, {"base only", "A", "", "A"}, {"extra only", "", "B", "B"}, {"both empty", "", "", ""},
+	} {
+		if got := appendNormalizedPEMBundle([]byte(test.base), []byte(test.extra)); string(got) != test.want {
+			t.Fatalf("bundle %s = %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestReadSystemCABundleEnforcesConfiguredAndFallbackRules(t *testing.T) {
+	root := physicalTestTempDir(t)
+	write := func(name string, content []byte) string {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, content, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return path
+	}
+	mustFail := func(name, configured string) {
+		if _, err := readSystemCABundle(configured); err == nil {
+			t.Fatalf("%s: system CA bundle accepted", name)
+		}
+	}
+	whitespace := write("whitespace.pem", []byte(" \n\t "))
+	mustFail("whitespace-only configured bundle", whitespace)
+	mustFail("configured bundle over normalized limit",
+		write("at-limit.pem", bytes.Repeat([]byte{'s'}, int(maxSystemCABundleBytes))))
+	good, missing := write("good.pem", []byte("  system-ca\n")), filepath.Join(root, "missing.pem")
+	previous := systemCABundleCandidatePaths
+	t.Cleanup(func() { systemCABundleCandidatePaths = previous })
+	systemCABundleCandidatePaths = []string{missing, whitespace, good}
+	if got, err := readSystemCABundle(""); err != nil || string(got) != "system-ca\n" {
+		t.Fatalf("candidate fallback = %q, %v; want normalized good candidate", got, err)
+	}
+	overLimitCandidate := write("over-limit.pem", bytes.Repeat([]byte{'c'}, int(maxSystemCABundleBytes)))
+	systemCABundleCandidatePaths = []string{overLimitCandidate, good}
+	if got, err := readSystemCABundle(""); err != nil || string(got) != "system-ca\n" {
+		t.Fatalf("candidate over-limit fallback = %q, %v; want next candidate", got, err)
+	}
+	systemCABundleCandidatePaths = []string{missing, whitespace}
+	mustFail("no usable candidate", "")
+}
+
+func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
+	newCustody := func(t *testing.T) (*stagingCustody, executionPackageLayout) {
+		return claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
+	}
+	material := resolvedExecutionMaterial{payloadBytes: []byte("payload"), runtimeSupportBytes: []byte("support")}
+	trustMaterial := resolvedExecutionMaterial{
+		payloadBytes:        []byte("payload"),
+		runtimeSupportBytes: []byte("support"),
+		trust: resolvedTrustMaterial{
+			vaultCACertBytes:       []byte("vault-ca"),
+			workloadTLSBundleBytes: []byte("workload-ca-bundle"),
+		},
+	}
+	t.Run("closed custody", func(t *testing.T) {
+		custody, layout := newCustody(t)
+		if err := custody.close(); err != nil {
+			t.Fatal(err)
+		}
+		_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, material)
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
+	})
+	for _, test := range []struct {
+		name        string
+		prepare     func(t *testing.T, custody *stagingCustody)
+		material    resolvedExecutionMaterial
+		wantMessage string
+	}{
+		{
+			name: "payload archive occupied",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionPayloadStageDirName+"/"+executionPayloadArchiveName, []byte("occupied"), stableStageFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+			material:    material,
+			wantMessage: "stage artifact payload failed",
+		},
+		{
+			name: "result folder occupied by a file",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionRunStageDirName+"/"+executionResultStageDirName, []byte("occupied"), stableStageFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+			material:    material,
+			wantMessage: "stage artifact payload failed",
+		},
+		{
+			name: "support binary occupied",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionRuntimeSupportName, []byte("existing"), stableStageExecFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+			material:    material,
+			wantMessage: "stage artifact payload failed",
+		},
+		{
+			name: "vault CA file occupied",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionWorkloadVaultCAName, []byte("existing"), stableStageFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+			material:    trustMaterial,
+			wantMessage: "stage workload vault trust material failed",
+		},
+		{
+			name: "TLS bundle occupied",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionWorkloadTLSBundleName, []byte("existing"), stableStageFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+			material:    trustMaterial,
+			wantMessage: "stage workload vault trust material failed",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			custody, layout := newCustody(t)
+			test.prepare(t, custody)
+			_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, test.material)
+			assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, test.wantMessage)
+		})
+	}
+	custody, layout := newCustody(t)
+	run := resolvedRunProjection{layout: layout, mounts: []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}}}
+	_, publicErr := materializeExecutionInputs(t.Context(), custody, run, material)
+	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "runtime mount material did not match the resolved plan")
 }

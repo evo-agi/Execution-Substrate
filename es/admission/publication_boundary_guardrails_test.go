@@ -1,8 +1,6 @@
 package admission
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -22,6 +20,7 @@ import (
 
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 func TestAdmissionVerifiesSignedEvidenceEnvelopeAndPackageIdentity(t *testing.T) {
@@ -884,34 +883,6 @@ func TestESImplementationExcludesControlPlaneGrammar(t *testing.T) {
 	}, nil)
 }
 
-func TestControlPlaneNormalShellProfileStillResolves(t *testing.T) {
-	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
-		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
-	}
-	if runtimeProfileControlPlaneNormalShell != "control-plane-normal-shell/v1" {
-		t.Fatalf("control-plane normal-shell profile compatibility name changed to %q", runtimeProfileControlPlaneNormalShell)
-	}
-
-	profile, err := resolveExecutionRuntimeProfile(controlPlaneNormalShellProfileExecutionConfig(), PrepareRequest{
-		Invocation: ArtifactInvocation{
-			Annotations: map[string]string{
-				runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
-			},
-		},
-	}, preparedArtifact{
-		manifest: Manifest{
-			ArtifactType: "static-script",
-		},
-		networkAccess: true,
-	})
-	if err != nil {
-		t.Fatalf("expected existing control-plane normal-shell profile to resolve, got %+v", err)
-	}
-	if profile.name != runtimeProfileControlPlaneNormalShell {
-		t.Fatalf("expected profile %q, got %+v", runtimeProfileControlPlaneNormalShell, profile)
-	}
-}
-
 func signedAdmissionEvidence(t *testing.T, fixture preparedArtifactFixture, mutate func(*evidence.ArtifactEvidence)) evidence.ArtifactEvidence {
 	t.Helper()
 
@@ -922,7 +893,7 @@ func signedAdmissionEvidence(t *testing.T, fixture preparedArtifactFixture, muta
 	if err != nil {
 		t.Fatalf("canonicalize mutated evidence: %v", err)
 	}
-	record.Seal = evidence.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
+	record.Seal = evidencetest.Seal(t, canonical, fixture.keyID, fixture.privateKey)
 	return record
 }
 

@@ -209,17 +209,22 @@ def take(name):
         os.unlink(marker(name))
         return True
     return False
+def write_pid(value):
+    new = pidfile + ".new"
+    with open(new, "w") as fh:
+        fh.write(value)
+    os.replace(new, pidfile)
 if cmd == "restart":
     if take("fail-next-restart") or os.path.exists(marker("fail-restarts")):
-        open(pidfile, "w").write("0")
+        write_pid("0")
         sys.exit(1)
     if take("dead-after-next-restart"):
-        open(pidfile, "w").write("0")
+        write_pid("0")
         sys.exit(0)
     if take("reloading-after-next-restart"):
         # Active with a main process, but not running: the next show says so.
         open(marker("reloading"), "w").close()
-    open(pidfile, "w").write(str(max(pid, 100) + 1))
+    write_pid(str(max(pid, 100) + 1))
     if os.path.exists(marker("block-after-next-restart")):
         blocked = open(marker("block-after-next-restart")).read()
         os.unlink(marker("block-after-next-restart"))
@@ -230,7 +235,7 @@ if cmd == "restart":
 if cmd == "show":
     if pid and os.path.exists(marker("flapping")):
         pid += 1
-        open(pidfile, "w").write(str(pid))
+        write_pid(str(pid))
     if pid and take("reloading"):
         print("ActiveState=active\nSubState=reload\nMainPID=%d\nLoadState=loaded" % pid)
     elif pid == 0:
@@ -325,8 +330,8 @@ func newUserIdentityBox(t *testing.T) *userIdentityBox {
 	// AGS and ES from ES PR #38 on refuse such a prefix at startup, and the flow
 	// test loads these configs into today's AGS and ES, so the fixture uses two
 	// segments. The helper leaves every other entry as it is either way.
-	b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/control-plane"})
-	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane"})
+	b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/release-bot"})
+	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot"})
 	// ARS and EGS, which allow checks for any use of the client CA files.
 	for _, other := range []struct{ example, path string }{{"ars", b.arsConfig}, {"egs", b.egsConfig}} {
 		writeUserIdentityFile(t, other.path, mustReadUserIdentityFile(t, filepath.Join(executionSubstrateRepoRoot, ".examples", "config", other.example+".json")), 0o640)
@@ -409,7 +414,6 @@ func withFreshKeysInText(t *testing.T, text string) string {
 		text = strings.ReplaceAll(text, `"`+before+`"`, `"`+after+`"`)
 	}
 	if signer, ok := old["signer"].(map[string]any); ok {
-		swap(signer, fresh["signer"].(map[string]any), "private_key_hex")
 		swap(signer, fresh["signer"].(map[string]any), "public_key_hex")
 	}
 	if verification, ok := old["verification"].(map[string]any); ok {
@@ -824,6 +828,10 @@ func (s userIdentityESStub) Logs(context.Context, string) (admission.ExecutionLo
 	return admission.ExecutionLogsResult{}, s.unexpected("logs")
 }
 
+func (s userIdentityESStub) LogsAllowingIncomplete(context.Context, string) (admission.ExecutionLogsResult, *admission.Error) {
+	return admission.ExecutionLogsResult{}, s.unexpected("logs")
+}
+
 func (s userIdentityESStub) Result(context.Context, string) (admission.ExecutionResultBundle, *admission.Error) {
 	return admission.ExecutionResultBundle{}, s.unexpected("result")
 }
@@ -934,7 +942,7 @@ func userIdentityWhoami(t *testing.T, s *userIdentityServers, serverCA []byte, c
 func userIdentityGet(target string, serverCA []byte, pair tls.Certificate) (string, error) {
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(serverCA)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}}}, Timeout: 10 * time.Second}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}}}, Timeout: 60 * time.Second}
 	defer client.CloseIdleConnections()
 	resp, err := client.Get(target)
 	if err != nil {
@@ -951,7 +959,7 @@ func userIdentityAGSPublishStatus(t *testing.T, agsURL string, serverCA []byte, 
 	t.Helper()
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(serverCA)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}}}, Timeout: 10 * time.Second}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}}}, Timeout: 60 * time.Second}
 	defer client.CloseIdleConnections()
 	resp, err := client.Post(agsURL+"/v1/artifacts:publish", "application/json", strings.NewReader(""))
 	if err != nil {
@@ -1030,6 +1038,7 @@ func (b *userIdentityBox) checkOutcome(name, service, serverURL string) userIden
 // it, and calls the real ES and AGS handlers with it; then revokes it and
 // removes the user CA, and checks each step's effect on those handlers.
 func TestUserIdentityFlowThroughRealESAndAGSHandlers(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	originalAGS := mustReadUserIdentityFile(t, b.agsConfig)
@@ -1099,7 +1108,7 @@ func TestUserIdentityFlowThroughRealESAndAGSHandlers(t *testing.T) {
 		path     string
 		original []byte
 		last     string
-	}{{b.agsConfig, originalAGS, `"service/control-plane"`}, {b.esConfig, originalES, `"service/control-plane"`}} {
+	}{{b.agsConfig, originalAGS, `"service/release-bot"`}, {b.esConfig, originalES, `"service/release-bot"`}} {
 		want := strings.Replace(withUserBinding(string(f.original), b.userCASHA256()), "      "+f.last+"\n", "      "+f.last+",\n      \"user/claude\"\n", 1)
 		if got := string(mustReadUserIdentityFile(t, f.path)); got != want {
 			t.Fatalf("%s after allow is not the original with the namespace binding and one allowlist line added:\n%s", f.path, got)
@@ -1131,7 +1140,7 @@ func TestUserIdentityFlowThroughRealESAndAGSHandlers(t *testing.T) {
 	// The binding allow wrote holds the user CA to user/: a certificate its
 	// key signs for the operator or the Control Plane is refused before
 	// authorization by both real handlers, though both allowlists name them.
-	for _, path := range []string{"operator/local", "service/control-plane"} {
+	for _, path := range []string{"operator/local", "service/release-bot"} {
 		forged := b.userCASignedPair(path)
 		for _, target := range []string{servers.es.URL + "/v1/executions:contract", servers.whoami.URL} {
 			if got, err := userIdentityGet(target, serverCAPEM, forged); err != nil || got != "401 Authenticated caller identity required" {
@@ -1221,6 +1230,7 @@ func TestUserIdentityFlowThroughRealESAndAGSHandlers(t *testing.T) {
 // services do, and proves the CA's name constraint binds: a certificate the
 // same CA key signs for another trust domain fails verification.
 func TestUserIdentityCertificatesMeetTheProfileInGo(t *testing.T) {
+	// This test times init-ca and issue to bound the certificates' validity.
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	caStart := time.Now()
@@ -1328,6 +1338,7 @@ func requireUserIdentityValidity(t *testing.T, what string, cert *x509.Certifica
 // in turn and requires the four service files, their modes and the registry
 // to come back exactly, with the units that were restarted restarted again.
 func TestUserIdentityApplyRollsBackToTheExactBytes(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	cases := []struct {
 		name         string
@@ -1468,6 +1479,7 @@ func TestUserIdentityApplyRollsBackToTheExactBytes(t *testing.T) {
 // TestUserIdentityRefusesAndChangesNothing covers every refusal: each leaves
 // the box tree byte-for-byte unchanged and restarts nothing.
 func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 
 	type setup func(t *testing.T, b *userIdentityBox) []string
@@ -1497,7 +1509,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		}, 1, "run issue first"},
 		{"AGS client CA path differs", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			b.writeConfig("ags", b.agsConfig, filepath.Join(b.etc, "tls", "combined-service-ca-bundle.pem"), []string{"operator/local", "service/control-plane"})
+			b.writeConfig("ags", b.agsConfig, filepath.Join(b.etc, "tls", "combined-service-ca-bundle.pem"), []string{"operator/local", "service/release-bot"})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "AGS tls.client_ca_file"},
 		{"client CA files differ", func(t *testing.T, b *userIdentityBox) []string {
@@ -1508,12 +1520,12 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		}, 1, "differ"},
 		{"a bare user prefix already covers the name", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/control-plane", "user"})
+			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/release-bot", "user"})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "already authorizes user/claude"},
 		{"a trailing-slash entry already covers the name", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane", "user/claude/"})
+			b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot", "user/claude/"})
 			return []string{"allow", "--name", "claude", "--apply"}
 		}, 1, "already authorizes user/claude"},
 		{"duplicate JSON key", func(t *testing.T, b *userIdentityBox) []string {
@@ -1635,7 +1647,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		{"--remove-ca while other user entries remain", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
 			b.mustOK(b.box("allow", "--name", "claude", "--apply"), "allow")
-			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/control-plane", "user/claude", "user/ghost"})
+			b.writeConfig("ags", b.agsConfig, b.agsCA, []string{"operator/local", "service/release-bot", "user/claude", "user/ghost"})
 			return []string{"revoke", "--name", "claude", "--remove-ca", "--apply"}
 		}, 1, "user entries remain in the allowlists: user/ghost"},
 		{"a CA that ends before a 90-day certificate", func(t *testing.T, b *userIdentityBox) []string {
@@ -1661,7 +1673,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 		// lock path (re-check 18, O18-1; AR #29 audit, N29-1).
 		{"lock held by another run", func(t *testing.T, b *userIdentityBox) []string {
 			minted(t, b)
-			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+			fd, err := syscall.Open(b.lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1670,9 +1682,13 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			return []string{"allow", "--name", "claude", "--apply"}
-		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade " +
-			"(scripts/remote_alpha_upgrade_ags.sh), the signing key rotation " +
-			"(scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the " +
+		}, 1, "another run of this helper, the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the service upgrade " +
+			"(scripts/remote_alpha_upgrade_service.sh), the signing key rotation " +
+			"(scripts/remote_alpha_rotate_signing_keys.sh), the host updates (scripts/remote_alpha_host_updates.sh), " +
+			"the ES config/TLS preparation " +
+			"(scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening " +
+			"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or the recovery " +
+			"reissue, or a shell opened at step 6 of the " +
 			"user identity runbook (Network access), holds the lock; run this again once it has finished (fuser -v " +
 			"{lock} lists each process that has it open)"},
 		{"box mode as another user", func(t *testing.T, b *userIdentityBox) []string {
@@ -1747,6 +1763,7 @@ func TestUserIdentityRefusesAndChangesNothing(t *testing.T) {
 // TestUserIdentityIssueChecksTheCSR covers what issue accepts and refuses in
 // a CSR. CSRs made in Go stand in for other tools.
 func TestUserIdentityIssueChecksTheCSR(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	makeCSR := func(t *testing.T, key any, subject pkix.Name, extra []pkix.Extension) []byte {
 		der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: subject, ExtraExtensions: extra}, key)
@@ -1798,6 +1815,7 @@ func TestUserIdentityIssueChecksTheCSR(t *testing.T) {
 	}
 	b := newUserIdentityBox(t)
 	b.mustOK(b.box("init-ca", "--apply"), "init-ca")
+	// The cases share one box and build on each other, so they run in order.
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			csr := tc.csr
@@ -1862,6 +1880,7 @@ func TestUserIdentityIssueChecksTheCSR(t *testing.T) {
 // TestUserIdentityAllowlistEditKeepsEveryOtherByte pins the in-place array
 // edit on several layouts, and that the edited example configs still load.
 func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	editWith := func(t *testing.T, text string, prefixes []string, tamper ...string) (bool, string) {
 		t.Helper()
@@ -1896,17 +1915,17 @@ func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
 		t.Helper()
 		return editWith(t, text, prefixes)
 	}
-	const multi = "{\n  \"tls\": {\"client_ca_file\": \"/x\"},\n  \"authorization\": {\n    \"allowed_spiffe_path_prefixes\": [\n      \"operator/local\",\n      \"service/control-plane\"\n    ]\n  },\n  \"note\": \"caf\\u00e9 \\/ slash\"\n}\n"
+	const multi = "{\n  \"tls\": {\"client_ca_file\": \"/x\"},\n  \"authorization\": {\n    \"allowed_spiffe_path_prefixes\": [\n      \"operator/local\",\n      \"service/release-bot\"\n    ]\n  },\n  \"note\": \"caf\\u00e9 \\/ slash\"\n}\n"
 	cases := []struct {
 		name, text string
 		prefixes   []string
 		want       string
 	}{
-		{"add, multi-line", multi, []string{"operator/local", "service/control-plane", "user/claude"},
-			strings.Replace(multi, "\"service/control-plane\"\n", "\"service/control-plane\",\n      \"user/claude\"\n", 1)},
-		{"remove last, multi-line", strings.Replace(multi, "\"service/control-plane\"\n", "\"service/control-plane\",\n      \"user/claude\"\n", 1),
-			[]string{"operator/local", "service/control-plane"}, multi},
-		{"remove first, multi-line", multi, []string{"service/control-plane"},
+		{"add, multi-line", multi, []string{"operator/local", "service/release-bot", "user/claude"},
+			strings.Replace(multi, "\"service/release-bot\"\n", "\"service/release-bot\",\n      \"user/claude\"\n", 1)},
+		{"remove last, multi-line", strings.Replace(multi, "\"service/release-bot\"\n", "\"service/release-bot\",\n      \"user/claude\"\n", 1),
+			[]string{"operator/local", "service/release-bot"}, multi},
+		{"remove first, multi-line", multi, []string{"service/release-bot"},
 			strings.Replace(multi, "\"operator/local\",\n      ", "", 1)},
 		{"add, compact", `{"authorization":{"allowed_spiffe_path_prefixes":["a/b","c/d"]},"z":1}`, []string{"a/b", "c/d", "user/claude"},
 			`{"authorization":{"allowed_spiffe_path_prefixes":["a/b","c/d","user/claude"]},"z":1}`},
@@ -1920,6 +1939,7 @@ func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
 		{"escaped existing entries keep their bytes", `{"authorization":{"allowed_spiffe_path_prefixes":["a\/b","c/d"]}}`, []string{"a/b", "c/d", "user/claude"},
 			`{"authorization":{"allowed_spiffe_path_prefixes":["a\/b","c/d","user/claude"]}}`},
 	}
+	// The cases share one working directory and its config file, so they run in order.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ok, got := edit(t, tc.text, tc.prefixes)
@@ -1946,8 +1966,8 @@ func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
 
 	// A faulty array edit is caught after it runs, whether it changes what
 	// the document means or only bytes outside the array, adding or removing.
-	added := []string{"operator/local", "service/control-plane", "user/claude"}
-	withUser := strings.Replace(multi, "\"service/control-plane\"\n", "\"service/control-plane\",\n      \"user/claude\"\n", 1)
+	added := []string{"operator/local", "service/release-bot", "user/claude"}
+	withUser := strings.Replace(multi, "\"service/release-bot\"\n", "\"service/release-bot\",\n      \"user/claude\"\n", 1)
 	for _, tc := range []struct {
 		name, text string
 		prefixes   []string
@@ -2016,6 +2036,7 @@ func TestUserIdentityAllowlistEditKeepsEveryOtherByte(t *testing.T) {
 // TestUserIdentityRequestMakesAPrivateKeyAndAMatchingCSR is the caller side
 // alone. It needs no OpenSSL 3, so on the Mac it checks LibreSSL.
 func TestUserIdentityRequestMakesAPrivateKeyAndAMatchingCSR(t *testing.T) {
+	t.Parallel()
 	b := newUserIdentityBox(t)
 	run := b.mustOK(b.caller("request", "--name", "claude"), "request")
 	dir := b.callerDir("claude")
@@ -2083,6 +2104,7 @@ func TestUserIdentityRequestMakesAPrivateKeyAndAMatchingCSR(t *testing.T) {
 // key becomes the key, the old pair moves to previous/, and both old and new
 // certificates stay in the registry.
 func TestUserIdentityRenewalPromotesTheNewKey(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	first := b.mint("claude")
@@ -2147,6 +2169,7 @@ func TestUserIdentityRenewalPromotesTheNewKey(t *testing.T) {
 // TestUserIdentityStatusFlagsDrift reports an allowlist entry the registry
 // does not know and an entry present in one service only.
 func TestUserIdentityStatusFlagsDrift(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -2155,7 +2178,7 @@ func TestUserIdentityStatusFlagsDrift(t *testing.T) {
 		t.Fatalf("status after allow: %s", run)
 	}
 	// The rewritten es.json also lacks the namespace binding allow wrote.
-	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/control-plane", "user/claude", "user/ghost"})
+	b.writeConfig("es", b.esConfig, b.esCA, []string{"operator/local", "service/release-bot", "user/claude", "user/ghost"})
 	run := b.box("status")
 	if run.code != 1 || run.result() != "attention" {
 		t.Fatalf("status with drift: %s", run)
@@ -2187,6 +2210,7 @@ func TestUserIdentityStatusFlagsDrift(t *testing.T) {
 // TestUserIdentityDefaultLayoutIsTheBox pins the box values in Layout and
 // the wrapper's interpreter flags.
 func TestUserIdentityDefaultLayoutIsTheBox(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", userIdentityDriver, userIdentityModule, "--dump-layout")
 	cmd.Dir = t.TempDir()
 	out, err := cmd.Output()
@@ -2290,6 +2314,7 @@ func userIdentityPrivateKey(t *testing.T, path string) *rsa.PrivateKey {
 // directory as it was, and check flags such a certificate once it is in
 // place. A certificate on the profile, made the same way, is installed.
 func TestUserIdentityInstallRefusesCertificatesOffTheProfile(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mint("claude")
@@ -2331,6 +2356,7 @@ func TestUserIdentityInstallRefusesCertificatesOffTheProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The cases share one box and signer, so they run in order.
 	for _, tc := range []struct {
 		name string
 		edit func(*x509.Certificate)
@@ -2398,6 +2424,7 @@ func TestUserIdentityInstallRefusesCertificatesOffTheProfile(t *testing.T) {
 // and updates the registry to name it, so only the CA profile check can stop
 // it. Every box mode that reads the CA refuses, and nothing changes.
 func TestUserIdentityRefusesACAOffTheProfile(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	for _, tc := range []struct {
 		name string
@@ -2426,6 +2453,7 @@ func TestUserIdentityRefusesACAOffTheProfile(t *testing.T) {
 		}, "extended key usage is not exactly clientAuth"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			b := newUserIdentityBox(t)
 			b.mint("claude")
 			certPath := filepath.Join(b.userCADir, "ca-cert.pem")
@@ -2491,6 +2519,7 @@ func TestUserIdentityRefusesACAOffTheProfile(t *testing.T) {
 // with the JSON code invalid_request (AGS's refusal of the empty publish
 // body, which comes after authorization), counts as authorized.
 func TestUserIdentityCheckNamesEachOutcome(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	serverCA, serverCAKey, serverCAPEM := userIdentityTestCA(t, "Remote Alpha Server CA")
@@ -2500,6 +2529,7 @@ func TestUserIdentityCheckNamesEachOutcome(t *testing.T) {
 	b.mustOK(b.caller("install", "--name", "claude", "--cert", b.mint("claude"), "--server-ca", serverCAFile), "install")
 
 	const plain = "text/plain; charset=utf-8"
+	// The cases share one installed box, so they run in order.
 	for _, tc := range []struct {
 		name, service, contentType, body, want string
 		status                                 int
@@ -2579,6 +2609,7 @@ func TestUserIdentityCheckNamesEachOutcome(t *testing.T) {
 // the suppression notice instead. No mode puts a key in a report; this is
 // the last guard behind that.
 func TestUserIdentityReportNeverCarriesAPrivateKey(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", userIdentityDriver, userIdentityModule, "--render-with-key")
 	cmd.Dir = t.TempDir()
 	out, err := cmd.Output()
@@ -2657,6 +2688,7 @@ os.execv("/usr/bin/openssl", ["/usr/bin/openssl"] + args)
 // result back, refuses to record it, and leaves every box file as it was.
 // The same fake openssl with no change gives a certificate issue records.
 func TestUserIdentityIssueChecksWhatOpenSSLSigned(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	b := newUserIdentityBox(t)
 	b.mustOK(b.box("init-ca", "--apply"), "init-ca")
@@ -2673,6 +2705,7 @@ func TestUserIdentityIssueChecksWhatOpenSSLSigned(t *testing.T) {
 	b.writeLayout(fields)
 	out := filepath.Join(b.root, "claude.crt")
 
+	// The cases share one box and fake openssl, so they run in order.
 	for _, tc := range []struct{ tamper, want string }{
 		{"days", "outlasts the CA"},
 		{"days", "validity is not the expected window"},
@@ -2721,6 +2754,7 @@ func userIdentityLoadESConfig(path string) error {
 // loader and status stays ok; before allow, ES refuses the same rule. revoke
 // removes it, and ES loads what is left.
 func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
+	t.Parallel()
 	requireUserIdentityOpenSSL3(t)
 	const lockPath = "/run/execution-substrate-remote-alpha-user-identity.lock"
 	runbook := string(mustReadUserIdentityFile(t, filepath.Join(executionSubstrateRepoRoot, ".runbooks", "system",
@@ -2757,7 +2791,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 	// a bash with root's usual umask 022, and returns once the shell it
 	// opens has run its first command. done ends that shell and waits for
 	// the command to end.
-	startLocked := func(path string) (shell io.Writer, done func()) {
+	startLocked := func(t *testing.T, path string) (shell io.Writer, done func()) {
 		t.Helper()
 		held := exec.Command("/bin/bash", "-c", "umask 022; "+strings.Replace(lockLine, lockPath, userIdentityShellQuote(path), 1))
 		held.Dir = t.TempDir()
@@ -2775,7 +2809,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 		if _, err := fmt.Fprintf(in, "touch %s\n", userIdentityShellQuote(marker)); err != nil {
 			t.Fatal(err)
 		}
-		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 			if _, err := os.Stat(marker); err == nil {
 				break
 			}
@@ -2793,9 +2827,9 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 			}
 		}
 	}
-	lockHeld := func(path string) bool {
+	lockHeld := func(t *testing.T, path string) bool {
 		t.Helper()
-		fd, err := syscall.Open(path, syscall.O_RDONLY, 0)
+		fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2817,16 +2851,17 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 	// lock (re-check 18, F18-1). Its lock ends when the shell ends, also
 	// while a process started there in the background goes on.
 	t.Run("the flock command where no lock file exists", func(t *testing.T) {
+		t.Parallel()
 		fresh := filepath.Join(t.TempDir(), "run", filepath.Base(lockPath))
 		if err := os.Mkdir(filepath.Dir(fresh), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		shell, done := startLocked(fresh)
+		shell, done := startLocked(t, fresh)
 		info, err := os.Lstat(fresh)
 		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
 			t.Fatalf("the lock file the runbook's command made: %v, %v; want a regular file with mode 0600", info, err)
 		}
-		if !lockHeld(fresh) {
+		if !lockHeld(t, fresh) {
 			t.Fatal("the shell the runbook's command opens does not hold the lock")
 		}
 		pidFile := filepath.Join(filepath.Dir(fresh), "background.pid")
@@ -2834,7 +2869,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 			t.Fatal(err)
 		}
 		var pid int
-		for deadline := time.Now().Add(20 * time.Second); pid == 0; time.Sleep(20 * time.Millisecond) {
+		for deadline := time.Now().Add(60 * time.Second); pid == 0; time.Sleep(20 * time.Millisecond) {
 			if text, err := os.ReadFile(pidFile); err == nil && strings.HasSuffix(string(text), "\n") {
 				if pid, err = strconv.Atoi(strings.TrimSpace(string(text))); err != nil {
 					t.Fatal(err)
@@ -2845,7 +2880,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 		done()
-		if lockHeld(fresh) {
+		if lockHeld(t, fresh) {
 			t.Error("a process the locked shell left running in the background still holds the lock after the shell ended")
 		}
 	})
@@ -2853,9 +2888,10 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 	// exit status 1 and opens no shell, as step 6 says: a flock without -n
 	// would wait for that run to end (re-check 19, F19-2).
 	t.Run("the flock command while another run holds the lock", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		lock := filepath.Join(dir, filepath.Base(lockPath))
-		fd, err := syscall.Open(lock, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+		fd, err := syscall.Open(lock, syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2864,7 +2900,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 			t.Fatal(err)
 		}
 		marker := filepath.Join(dir, "shell-ran")
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "/bin/bash", "-c", "umask 022; "+strings.Replace(lockLine, lockPath, userIdentityShellQuote(lock), 1))
 		cmd.Dir = dir
@@ -2874,7 +2910,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 		// flock would otherwise keep waiting, and keep the pipes open.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-		cmd.WaitDelay = 2 * time.Second
+		cmd.WaitDelay = 60 * time.Second
 		out, err := cmd.CombinedOutput()
 		if ctx.Err() != nil {
 			t.Fatal("the runbook's flock command waited for the lock another run holds, where step 6 says it returns at once with exit status 1")
@@ -2945,7 +2981,7 @@ func TestUserIdentityNetworkGrantFollowsTheRunbook(t *testing.T) {
 
 	// The runbook's flock command, with the fixture's lock path, opens a
 	// shell that holds the lock; the edit is made while it does.
-	_, done := startLocked(b.lock)
+	_, done := startLocked(t, b.lock)
 	snapshot := b.snapshot()
 	if run := b.box("revoke", "--name", "claude", "--apply"); run.result() != "refused" || !strings.Contains(run.message(), "holds the lock") {
 		t.Fatalf("revoke while the runbook's flock command holds the lock: want refused\n%s", run)

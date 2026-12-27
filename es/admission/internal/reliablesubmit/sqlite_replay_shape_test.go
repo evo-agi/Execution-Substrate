@@ -351,3 +351,48 @@ func TestSQLiteLiteralInternalNamespaceQualification(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLiteShapeCheckRejectsForeignKeyViolation(t *testing.T) {
+	ctx := context.Background()
+	path := sqliteTestPath(t, "state", "foreign-key-violation.sqlite3")
+	store := mustOpenSQLiteClaimStore(t, path)
+	record, descriptor := syntheticReplayRecordFixture(t)
+	registerSyntheticRecordKeys(t, store, descriptor)
+	if created, err := store.establishClaim(ctx, establishClaimCommand{record: record}); err != nil || !created.created {
+		t.Fatalf("seed claim: created=%t error=%v", created.created, err)
+	}
+	if err := store.close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := mustRawSQLiteDB(t, path)
+	defer raw.Close()
+	raw.SetMaxOpenConns(1)
+	conn, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	var triggerSQL string
+	if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='reliable_submit_claims_guard_update'`).Scan(&triggerSQL); err != nil || triggerSQL == "" {
+		t.Fatalf("update guard trigger unavailable: %v", err)
+	}
+	for _, statement := range []string{"DROP TRIGGER reliable_submit_claims_guard_update",
+		"UPDATE reliable_submit_claims SET binding_key_id='Missing-Key'", triggerSQL} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: path})
+	if reopened != nil {
+		_ = reopened.close()
+		t.Fatal("opened store with a foreign key violation")
+	}
+	if !errors.Is(err, errClaimStoreCorrupt) {
+		t.Fatalf("foreign key violation error = %v", err)
+	}
+}
