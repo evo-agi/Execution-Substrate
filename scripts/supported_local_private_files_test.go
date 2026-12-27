@@ -27,7 +27,7 @@ var supportedLocalSecretFiles = []supportedLocalSecretFile{
 	{"spire-join-token.txt", `token="$(generate_spire_join_token "$P")"; [[ "$token" == secret-join-token ]]`, "Token: secret-join-token"},
 	{"logs/spire-agent.log", `start_spire_agent "$P" secret-join-token "$P/logs/spire-agent.log" "$P/spire-agent.pid"`, "-joinToken secret-join-token"},
 	{"logs/vault-dev.log", `start_vault_dev_server "$P/logs/vault-dev.log" "$P/vault-dev.pid" secret-root-token host.example`, "-dev-root-token-id=secret-root-token"},
-	{"managed-secrets.conf", `write_managed_secrets_file "$P/managed-secrets.conf" https://v:1 https://v:1 v 1 secret-root-token secret-value mount path image /codex realization cred-path cred-field secret-credential`, `PROOF_CODEX_CREDENTIAL_VALUE="secret-credential"`},
+	{"managed-secrets.conf", `write_managed_secrets_file "$P/managed-secrets.conf" https://v:1 https://v:1 v 1 secret-root-token secret-value mount path`, `PROOF_VAULT_SECRET_VALUE="secret-value"`},
 }
 
 // supportedLocalSecretHost makes a proof folder with stand-ins for SPIRE and

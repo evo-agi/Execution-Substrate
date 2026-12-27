@@ -240,7 +240,7 @@ func TestLoadMapsEveryJSONField(t *testing.T) {
     ]
   },
   "authorization": {
-    "allowed_spiffe_path_prefixes": ["operator/local", "service/control-plane"]
+    "allowed_spiffe_path_prefixes": ["operator/local", "service/release-bot"]
   },
   "dependencies": {
     "artifact_registry": {
@@ -297,7 +297,7 @@ func TestLoadMapsEveryJSONField(t *testing.T) {
 			},
 		},
 		Authorization: AuthorizationConfig{
-			AllowedSPIFFEPathPrefixes: []string{"operator/local", "service/control-plane"},
+			AllowedSPIFFEPathPrefixes: []string{"operator/local", "service/release-bot"},
 		},
 		Dependencies: DependenciesConfig{ArtifactRegistry: DependencyConfig{
 			BaseURL:        "https://ars.internal:8443",

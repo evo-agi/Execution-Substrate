@@ -115,7 +115,7 @@ Probes do not define new behavior on their own and must not silently widen a ser
 
 Read-only producer contract declarations, such as ES `GET /v1/executions:contract`, are not runtime capability probes.
 
-They may declare static compatibility facts owned by the producer, such as the current governed-execution producer contract, config-enabled runtime-profile names, and mandatory response-evidence carriers. They must not perform background probing, call runtime dependencies, create run state, or replace health/readiness checks.
+They may declare static compatibility facts owned by the producer, such as the current governed-execution producer contract, the names of ES's runtime profiles, and mandatory response-evidence carriers. They must not perform background probing, call runtime dependencies, create run state, or replace health/readiness checks.
 
 Consumers may use such declarations as early compatibility gates, but runtime readiness still belongs to the documented validation and readiness boundaries.
 

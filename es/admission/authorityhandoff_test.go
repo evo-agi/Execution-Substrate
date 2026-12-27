@@ -13,15 +13,7 @@ var testWorkloadZoneVaultConfigDigest = digestBytes([]byte(validWorkloadZoneVaul
 
 func TestBuildExecutionAuthorityHandoffReportsSelectedNonSecretFacts(t *testing.T) {
 	handoff := buildResolvedExecutionAuthorityHandoff(newExecutionAuthorityHandoffProjection(
-		executionRuntimeProfile{
-			name: runtimeProfileControlPlaneNormalShell,
-			env: map[string]string{
-				codexCLIPathEnvKey:                    "/usr/local/bin/codex",
-				codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-				codexCredentialVaultSecretPathEnvKey:  "proof-secrets/data/codex-runtime-profile",
-				codexCredentialVaultSecretFieldEnvKey: "api_key",
-			},
-		},
+		executionRuntimeProfile{name: runtimeProfileDefaultStaticScript},
 		runtimeIdentityHandoff{
 			endpointEnvKey: runtimeIdentityEndpointEnvKey,
 			endpointURI:    "unix:///run/es-runtime-identity/run-0123456789abcdef/endpoint",
@@ -43,7 +35,7 @@ func TestBuildExecutionAuthorityHandoffReportsSelectedNonSecretFacts(t *testing.
 	if handoff.AuthorityPath != executionAuthorityPathWorkloadVault {
 		t.Fatalf("unexpected authority path %q", handoff.AuthorityPath)
 	}
-	if handoff.RuntimeProfile.Name != runtimeProfileControlPlaneNormalShell {
+	if handoff.RuntimeProfile.Name != runtimeProfileDefaultStaticScript {
 		t.Fatal("unexpected runtime profile")
 	}
 	if handoff.IdentityHandoff.EndpointEnv != runtimeIdentityEndpointEnvKey {
@@ -61,14 +53,8 @@ func TestBuildExecutionAuthorityHandoffReportsSelectedNonSecretFacts(t *testing.
 	if handoff.RuntimeConfigRefs.WorkloadZoneVaultConfig.Digest != testWorkloadZoneVaultConfigDigest {
 		t.Fatal("unexpected workload-zone Vault config reference")
 	}
-	if handoff.CodexCredentialLocation == nil ||
-		handoff.CodexCredentialLocation.CredentialSource != codexCredentialSourceWorkloadVault ||
-		handoff.CodexCredentialLocation.VaultSecretPath != "proof-secrets/data/codex-runtime-profile" {
-		t.Fatal("unexpected Codex credential location")
-	}
 	if handoff.Evidence.Source != executionAuthorityEvidenceSourceSubmittedRuntimeSpec ||
-		handoff.Evidence.WorkloadVault != executionAuthorityEvidenceWorkloadVault ||
-		handoff.Evidence.CodexCredentialLocation == "" {
+		handoff.Evidence.WorkloadVault != executionAuthorityEvidenceWorkloadVault {
 		t.Fatal("unexpected authority handoff evidence")
 	}
 }

@@ -251,19 +251,14 @@ func (e *privateReplayEncoder) plan(plan resolvedExecutionPlan) []byte {
 	a := plan.authority
 	authority := e.object(
 		e.field(1, e.string(a.runtimeProfileName, 4096)),
-		e.field(2, replayBool(a.codexCredential.applicable)),
-		e.field(3, e.string(a.codexCredential.cliPath, 4096)),
-		e.field(4, e.string(a.codexCredential.credentialSource, 4096)),
-		e.field(5, e.string(a.codexCredential.vaultSecretPath, 4096)),
-		e.field(6, e.string(a.codexCredential.vaultSecretField, 4096)),
-		e.field(7, e.string(a.workloadVault.mode, 4096)),
-		e.field(8, e.string(a.workloadVault.address, 4096)),
-		e.field(9, e.string(a.workloadVault.authMount, 4096)),
-		e.field(10, e.string(a.workloadVault.authRole, 4096)),
-		e.field(11, e.string(a.workloadVault.jwtAudience, 4096)),
-		e.field(12, e.string(a.workloadZoneVaultConfigDigest, 4096)),
-		e.field(13, replayBool(a.trustMaterial.vaultCACert)),
-		e.field(14, replayBool(a.trustMaterial.workloadTLSBundle)),
+		e.field(2, e.string(a.workloadVault.mode, 4096)),
+		e.field(3, e.string(a.workloadVault.address, 4096)),
+		e.field(4, e.string(a.workloadVault.authMount, 4096)),
+		e.field(5, e.string(a.workloadVault.authRole, 4096)),
+		e.field(6, e.string(a.workloadVault.jwtAudience, 4096)),
+		e.field(7, e.string(a.workloadZoneVaultConfigDigest, 4096)),
+		e.field(8, replayBool(a.trustMaterial.vaultCACert)),
+		e.field(9, replayBool(a.trustMaterial.workloadTLSBundle)),
 	)
 	job := plan.jobEnvelope
 	options := make([][]byte, 0, len(job.securityOptions))

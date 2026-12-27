@@ -14,12 +14,12 @@ import (
 
 func TestOutsideObserverStageADocumentationBoundary(t *testing.T) {
 	for path, required := range map[string][]string{
-		standingAdmissionRulesPath:            {"R6J-R9.28/Stage-A", "RunEntryV4", "untrusted", "control-plane-normal-shell/v1"},
+		standingAdmissionRulesPath:            {"R6J-R9.28/Stage-A", "RunEntryV4", "untrusted"},
 		".docs/system_overview/boundaries.md": {"R6J-R9.28/Stage-A", "proposed observer/receiver endpoint", "permit-consumption authority"},
 		".docs/execution_lifecycle/outside_observer_protocol.md": {
 			"17 fields", "16 fields", "untrusted", "AUTHORITY", "RunEntryV4",
 			"SOURCE_STATE/v2", "issuer_id", "key_id", "R9.28.2", "R9.28.6",
-			"Stage B", "Stage C", "Stage D", "Stage E", "control-plane-normal-shell/v1",
+			"Stage B", "Stage C", "Stage D", "Stage E",
 		},
 	} {
 		data, err := os.ReadFile(path)

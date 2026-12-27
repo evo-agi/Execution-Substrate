@@ -197,16 +197,7 @@ type RetainedResultAuthConfig struct {
 }
 
 type RuntimeProfilesConfig struct {
-	ControlPlaneNormalShell ControlPlaneNormalShellProfileConfig `json:"control_plane_normal_shell,omitempty"`
-	Agent                   AgentRuntimeProfileConfig            `json:"agent,omitempty"`
-}
-
-type ControlPlaneNormalShellProfileConfig struct {
-	Enabled                    bool   `json:"enabled"`
-	Image                      string `json:"image,omitempty"`
-	CodexCLIPath               string `json:"codex_cli_path,omitempty"`
-	CredentialVaultSecretPath  string `json:"credential_vault_secret_path,omitempty"`
-	CredentialVaultSecretField string `json:"credential_vault_secret_field,omitempty"`
+	Agent AgentRuntimeProfileConfig `json:"agent,omitempty"`
 }
 
 // AgentRuntimeProfileConfig is execution.runtime_profiles.agent: the image
@@ -846,9 +837,6 @@ func validRetainedResultAuthIdentifier(value string) bool {
 }
 
 func (c RuntimeProfilesConfig) Validate(field string) error {
-	if err := c.ControlPlaneNormalShell.Validate(field + ".control_plane_normal_shell"); err != nil {
-		return err
-	}
 	return c.Agent.Validate(field + ".agent")
 }
 
@@ -908,34 +896,6 @@ var (
 	imageRegistryHost  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::[0-9]{1,5})?$`)
 	imagePathComponent = regexp.MustCompile(`^[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*$`)
 )
-
-func (c ControlPlaneNormalShellProfileConfig) Validate(field string) error {
-	if !c.Enabled {
-		return nil
-	}
-	if strings.TrimSpace(c.Image) == "" {
-		return fmt.Errorf("%s.image is required when enabled", field)
-	}
-	if strings.TrimSpace(c.CodexCLIPath) == "" {
-		return fmt.Errorf("%s.codex_cli_path is required when enabled", field)
-	}
-	if !filepath.IsAbs(strings.TrimSpace(c.CodexCLIPath)) {
-		return fmt.Errorf("%s.codex_cli_path must be an absolute container path", field)
-	}
-	if strings.TrimSpace(c.CredentialVaultSecretPath) == "" {
-		return fmt.Errorf("%s.credential_vault_secret_path is required when enabled", field)
-	}
-	if strings.HasPrefix(strings.TrimSpace(c.CredentialVaultSecretPath), "/") {
-		return fmt.Errorf("%s.credential_vault_secret_path must be a Vault API path without a leading slash", field)
-	}
-	if strings.Contains(strings.TrimSpace(c.CredentialVaultSecretPath), "..") {
-		return fmt.Errorf("%s.credential_vault_secret_path must not contain path traversal segments", field)
-	}
-	if strings.TrimSpace(c.CredentialVaultSecretField) == "" {
-		return fmt.Errorf("%s.credential_vault_secret_field is required when enabled", field)
-	}
-	return nil
-}
 
 func pathsOverlap(left string, right string) bool {
 	if left == right {
@@ -1052,7 +1012,6 @@ func (c Config) SubmitConfigured() bool {
 		c.Execution.BaseImage != "" ||
 		c.Execution.RuntimeSupportBinary != "" ||
 		c.Execution.SPIREWorkloadAPISocketPath != "" ||
-		c.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled ||
 		c.Execution.RuntimeProfiles.Agent.Enabled
 }
 
