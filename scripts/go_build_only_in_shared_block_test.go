@@ -2,7 +2,7 @@ package scripts_test
 
 // No script of the repository builds Go code outside the shared build block
 // (O93-4 of the AGS upgrade's audits): the remote alpha builds run go build
-// only through go_build in the build inputs block, which the AGS upgrade, the
+// only through go_build in the build inputs block, which the service upgrade, the
 // ES upgrade and the ES binary deployment's build carry word for word
 // (TestAGSAndESUpgradesCheckTheBuildInputsAlike), with its fixed environment,
 // git settings and checks. A script that runs go build, go run or go install
@@ -247,7 +247,7 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		want       bool
 	}{
 		{"x.sh", `  env GOTOOLCHAIN=local CGO_ENABLED=0 go build -o "${out}" ./cmd/es || return 1`, true},
-		{"x.sh", `go run ./scripts/internal/signingkeygen`, true},
+		{"x.sh", `go run ./scripts/internal/revocationcarryover`, true},
 		{"x.sh", `$(go install example.com/tool@latest)`, true},
 		{"x.sh", `        ["env", "GOTOOLCHAIN=local", "go", "build", "-o", out, "./cmd/es"],`, true},
 		{"x.py", `    proc = run([args.go, "build", "-trimpath", "-o", out, package])`, true},

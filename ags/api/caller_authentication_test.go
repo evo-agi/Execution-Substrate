@@ -14,19 +14,22 @@ import (
 const testBootstrapIssuer = "bootstrap-ca"
 
 type recordingPublisher struct {
-	mu      sync.Mutex
-	callers []publish.CallerIdentity
+	mu         sync.Mutex
+	callers    []publish.CallerIdentity
+	snapshot   publish.HealthSnapshot
+	result     publish.PublishResult
+	publishErr *publish.Error
 }
 
 func (p *recordingPublisher) Health(context.Context) publish.HealthSnapshot {
-	return publish.HealthSnapshot{}
+	return p.snapshot
 }
 
 func (p *recordingPublisher) Publish(_ context.Context, caller publish.CallerIdentity, _ publish.PublishRequest) (publish.PublishResult, *publish.Error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.callers = append(p.callers, caller)
-	return publish.PublishResult{}, nil
+	return p.result, p.publishErr
 }
 
 func (p *recordingPublisher) count() int {

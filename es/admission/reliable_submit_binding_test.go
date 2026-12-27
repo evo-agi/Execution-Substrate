@@ -62,6 +62,7 @@ func reliableBindingCloneResolved(input resolvedExecution) resolvedExecution {
 		result.material.mounts = make([]validatedMountArchive, len(input.material.mounts))
 		for index, archive := range input.material.mounts {
 			result.material.mounts[index].compressedBytes = bytes.Clone(archive.compressedBytes)
+			result.material.mounts[index].countedEntries = archive.countedEntries
 			if archive.entries != nil {
 				result.material.mounts[index].entries = make([]validatedMountEntry, len(archive.entries))
 				for entryIndex, entry := range archive.entries {
@@ -108,6 +109,7 @@ func reliableBindingAttachMount(t *testing.T, resolved *resolvedExecution, archi
 		maxRuntimeMountTotalBytes,
 		maxRuntimeMountStreamBytes,
 		maxRuntimeMountTotalStreamBytes,
+		maxRuntimeMountEntries,
 		nil,
 	)
 	if err != nil {

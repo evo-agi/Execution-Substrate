@@ -288,7 +288,10 @@ This is intentionally not a general output platform. It does not create callback
   success, failure, cancellation, loss, ambiguity, unknown provider evidence,
   and result-publication success, absence, conflict, or failure grant no
   staging deletion authority, and the current slice attempts no whole-run-root
-  cleanup.
+  cleanup. One exception is accepted and not implemented: the
+  [run record](run_record.md), section 9, deletes a finished run's own output
+  there once the time that the owner set for it is over, or when the owner trims
+  the record.
 - Retained result bundles are ES-owned opaque output artifacts, not durable lifecycle records or orchestration state.
 
 ## 7. Bounded slice rules
@@ -301,8 +304,9 @@ This is intentionally not a general output platform. It does not create callback
 - `agent/v1` is an explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because runs on `static-script/default` carry no owner limits.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
-- The current slice assumes one meaningful allocation per execution.
-- ES keeps one explicit internal projected-allocation rule that selects the latest allocation by `ModifyIndex` for detailed status/log lookup only; that internal rule does not define public `lifecycle_projection.revision` semantics.
+- A run's workload starts at most once. Nomad can start the run's container again without asking ES, so the runtime supervisor, not the job's restart settings, enforces this ([contracts](contracts.md) section 12A).
+- The current slice assumes one meaningful allocation per execution: the one that ran the workload.
+- ES keeps one explicit internal projected-allocation rule that selects one allocation for detailed status/log lookup only, and counts a run as over when its job is `dead` and every one of its allocations has ended, with exit code `0` only when the runtime supervisor recorded it ([contracts](contracts.md) section 12); that internal rule does not define public `lifecycle_projection.revision` semantics.
 - The current logs surface is intentionally narrow: task `task`, stdout only, plain text.
 - The current result surface is intentionally narrow: a retained tar.gz bundle of `/execution/run/result` for the `static-script` slice.
 - The current `GET /v1/executions/{run_id}/result` route, public `run_id` lookup, and opaque tar.gz bundle encoding remain the bounded compatibility retrieval path for that retained bundle surface.
@@ -329,6 +333,11 @@ These rules are active today, but they should be treated as scoped slice design 
 
 These absences are part of the current design shape, not missing implementation work.
 
+One exception is accepted and not implemented: the [run record](run_record.md).
+ES keeps one record for each run that it admits, and looks after the open ones
+in one read-only pass. It is no lifecycle-state store, and the pass repairs,
+retries and schedules nothing.
+
 Selected for the reliable keyed path, not implemented yet
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
 18): one ES-owned, observe-only reconciler that records the registration
@@ -345,7 +354,7 @@ list above describes current behavior until those changes land.
 - `:prepare` is both an active public surface and an explicitly bounded preflight surface, which creates ongoing design tension about its long-term role.
 - ES currently depends on aggregate evidence as the only first-class admission input, which means lifecycle admission now rises or falls with the evidence-native publish/store path.
 - Lifecycle lookup currently depends on an explicit ES-owned execution-locator policy whose current mapping is `run_id -> exec-<run_id>`.
-- Projected-allocation selection is coherent only because the current slice assumes no meaningful retry or reschedule behavior.
+- Projected-allocation selection is coherent only because a run's workload starts at most once.
 - Runtime identity handoff depends on reserved path and workspace conventions that are active but not settled.
 - `:submit` now localizes its current staging, result directory, and package-resolution behavior behind one internal execution-package layout, but the current `/execution/...` runtime path conventions, result directory convention, and mount layout remain bounded slice rules rather than settled architecture.
 - ES is coherent today as a thin admission and Nomad handoff boundary, but it still carries redesign pressure around how much lifecycle minimalism is fundamental versus merely bounded.
@@ -472,9 +481,9 @@ calls retain only the fixed event `es result retention failed run_id=%s` and a
 validated public run ID.
 
 The B2 control-response policy is deliberately non-universal. Submit
-registration, projected-allocation list, and allocation detail use the existing
-256 KiB acquisition boundary and exactly one unknown-field-compatible JSON
-document. Job lookup remains unbounded but one-document because no rule bounds
+registration and the projected-allocation list use the existing 256 KiB
+acquisition boundary and exactly one unknown-field-compatible JSON document.
+Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
@@ -631,7 +640,7 @@ This file should remain the high-level lifecycle design map.
 
 - The role and future of `:prepare`
 - The internal execution-locator policy behind `run_id` lookup
-- Latest-allocation lifecycle projection
+- Single-allocation lifecycle projection
 - The current execution-package layout and `/execution/...` runtime path conventions inside `:submit`
 - The current `/execution/run/result` terminal result convention
 - Runtime identity reserved-path and endpoint conventions

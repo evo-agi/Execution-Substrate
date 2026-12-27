@@ -4,7 +4,7 @@ package scripts_test
 // which the stage step runs on the caller's workstation, is the hermetic
 // build of the AGS and ES upgrades, with their build inputs block and go
 // build info block (O93-4 of the AGS upgrade's audits): these tests run it
-// with the fake go and the fixture of the AGS upgrade's build tests
+// with the fake go and the fixture of the service upgrade's build tests
 // (newBuildRepo), for what the deployment adds (its five binaries, their
 // build info, its provenance, a payload folder in the clone's output
 // folder) and the block's refusals that reach it.
@@ -31,6 +31,7 @@ var deployPayload = [][2]string{
 }
 
 func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		prepare  func(t *testing.T, r *agsBuildRepo)
@@ -144,7 +145,9 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 		}, says: "could change what go builds from: the payload folder: <base>/drop is writable by its group or others (0777)"},
 	}
 	for _, tc := range cases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			r := newBuildRepo(t, deployBuildPython)
 			base := filepath.Dir(r.repo)
 			or := func(value, fallback string) string {
@@ -284,6 +287,7 @@ func TestRemoteAlphaDeployESBinariesBuild(t *testing.T) {
 // only place the deployment names it (RT95-3 took the stage step's own
 // version probe out), and the upgrades' builds name the same.
 func TestScriptsBuildsNeedTheGoOfGoMod(t *testing.T) {
+	t.Parallel()
 	mod := regexp.MustCompile(`(?m)^go ([0-9.]+)$`).FindStringSubmatch(mustRead(t, repoPath("go.mod")))
 	if mod == nil {
 		t.Fatal("go.mod names no go version")
@@ -305,6 +309,7 @@ func TestScriptsBuildsNeedTheGoOfGoMod(t *testing.T) {
 // build's judgment, and the mark is never made. The clone holds the stage
 // step's scripts, which the build judges too (O6-1 of check 06).
 func TestRemoteAlphaESBinaryDeploymentStageRunsNoGoBeforeTheBuildJudgesIt(t *testing.T) {
+	t.Parallel()
 	r, _ := newDeployScriptsRepo(t)
 	open := filepath.Join(t.TempDir(), "open")
 	if err := os.Mkdir(open, 0o755); err != nil {

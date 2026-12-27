@@ -13,6 +13,15 @@ import (
 // does not know.
 const retiredControlPlaneNormalShellProfile = "control-plane-normal-shell/v1"
 
+// TestResolveExecutionRuntimeProfileTrimsTheConfiguredImage: the image comes
+// from execution.base_image, without white space around it.
+func TestResolveExecutionRuntimeProfileTrimsTheConfiguredImage(t *testing.T) {
+	profile, err := resolveExecutionRuntimeProfile(esconfig.ExecutionConfig{BaseImage: "  alpine:3.20\n"}, PrepareRequest{}, preparedArtifact{})
+	if err != nil || profile != (executionRuntimeProfile{name: runtimeProfileDefaultStaticScript, image: "alpine:3.20"}) {
+		t.Fatalf("got %+v, %+v", profile, err)
+	}
+}
+
 func TestResolveExecutionRuntimeProfileKeepsDefaultWhenAnnotationAbsentOrBlank(t *testing.T) {
 	cfg := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
 	for name, annotations := range map[string]map[string]string{
@@ -33,14 +42,20 @@ func TestResolveExecutionRuntimeProfileKeepsDefaultWhenAnnotationAbsentOrBlank(t
 	}
 }
 
-func TestResolveExecutionRuntimeProfileRefusesEveryNamedProfile(t *testing.T) {
+// The one profile a request selects by its name is the agent profile
+// (agent_profile_test.go). ES refuses every other name, also with that profile
+// switched on.
+func TestResolveExecutionRuntimeProfileRefusesEveryOtherName(t *testing.T) {
 	cfg := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
+	cfg.RuntimeProfiles.Agent = agentTestProfileConfig()
 	for _, requested := range []string{
 		// The default is implicit: naming it is not a way to select it.
 		runtimeProfileDefaultStaticScript,
 		retiredControlPlaneNormalShellProfile,
 		"future-runtime/v1",
 		"unknown/v1",
+		"Agent/v1",
+		"agent",
 		// An image is not a profile.
 		"alpine:3.20",
 	} {
@@ -48,7 +63,7 @@ func TestResolveExecutionRuntimeProfileRefusesEveryNamedProfile(t *testing.T) {
 			t.Run(spelling, func(t *testing.T) {
 				profile, err := resolveExecutionRuntimeProfile(cfg, PrepareRequest{Invocation: ArtifactInvocation{
 					Annotations: map[string]string{runtimeProfileAnnotationKey: spelling},
-				}}, preparedArtifact{})
+				}}, preparedArtifact{manifest: Manifest{ArtifactType: "static-script"}})
 				if profile != (executionRuntimeProfile{}) {
 					t.Fatalf("a refused request still resolved %+v", profile)
 				}

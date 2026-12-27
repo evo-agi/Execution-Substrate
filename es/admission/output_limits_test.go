@@ -205,6 +205,8 @@ func TestResultIsRetainedOnlyWithinItsLimits(t *testing.T) {
 func TestResultOverALimitIsAnsweredAsTooLarge(t *testing.T) {
 	service, locator, folder := newResultLimitTest(t)
 	writeSizedFile(t, folder, 64<<20)
+	layout := executionPackageLayout{platformStageDir: filepath.Join(filepath.Dir(folder), "platform")}
+	writeRunEndRecord(t, layout, runEndRecordForTest(locator.RunID, "alloc-1", "0"))
 	service.nomadClient = newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/v1/job/" + locator.JobID():

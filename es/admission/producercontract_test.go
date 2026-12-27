@@ -301,9 +301,9 @@ func TestProducerContractRuntimeProfileMatrixStaysBoundedAndNonSecret(t *testing
 
 	payload := mustMarshalAdmissionTestJSON(t, declaration)
 	assertTextOmitsAll(t, payload,
+		agentImage, "86399", "7919", "7907", "7901",
 		retiredControlPlaneNormalShellProfile,
 		cfg.Execution.BaseImage,
-		agentImage, "86399", "7919", "7907", "7901",
 		`"image":`,
 		`"package_kind":`,
 		`"runtime_auth_plan":`,

@@ -1419,8 +1419,10 @@ func TestRemoteAlphaIdentityServicesOnlyOffNeedsTheLockOfTheESConfiguration(t *t
 	b.hold(b.configLock)
 	off := b.services("off")
 	off.expect(t, 1, "refused")
-	want := "the user identity helper (scripts/remote_alpha_user_identity.sh), the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), " +
-		"the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " + b.configLock +
+	want := "the user identity helper (scripts/remote_alpha_user_identity.sh), the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the service upgrade (scripts/remote_alpha_upgrade_service.sh), " +
+		"the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), the host updates (scripts/remote_alpha_host_updates.sh), " +
+		"the ES config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening " +
+		"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " + b.configLock +
 		"; run this again once it has finished (fuser -v " + b.configLock + " lists each process that has it open); nothing was changed"
 	if message := identityServicesMessage(off); message != want {
 		t.Errorf("off says %q, want %q", message, want)

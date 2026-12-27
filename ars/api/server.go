@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,12 +21,23 @@ import (
 )
 
 const (
-	serviceName        = "artifact-registry"
-	writerSPIFFEPath   = "service/artifact-governance"
-	registerPath       = "/v1/artifacts:register"
-	blobPathPrefix     = "/v1/blobs/"
-	artifactPathPrefix = "/v1/artifacts/"
+	serviceName         = "artifact-registry"
+	writerSPIFFEPath    = "service/artifact-governance"
+	registerPath        = "/v1/artifacts:register"
+	blobPathPrefix      = "/v1/blobs/"
+	artifactPathPrefix  = "/v1/artifacts/"
+	blobOperationRead   = "read"
+	blobOperationExists = "exists"
+	blobOperationUpload = "upload"
 )
+
+type blobStoreFailureEvent struct {
+	Event     string `json:"event"`
+	Service   string `json:"service"`
+	Operation string `json:"operation"`
+	Digest    string `json:"digest"`
+	Error     string `json:"error"`
+}
 
 type Server struct {
 	blobStore           store.BlobStore
@@ -96,18 +108,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		indexHealthy = true
 	}
 
-	// After a failed sync ARS refuses every upload and registration until the
-	// host has rebooted and ARS started again (ars/store/durable.go), so
-	// neither its storage nor its index is ready. Their readiness says
-	// stopped rather than missing while they are still there to read.
+	// After a failed or interrupted sync ARS refuses every upload and
+	// registration until the host has rebooted and ARS started again
+	// (ars/store/durable.go), so neither its storage nor its index is ready.
+	// Their readiness says which of the two it was, stopped or interrupted,
+	// rather than missing while they are still there to read.
 	storageReadiness := readyLabel(storageHealthy)
 	indexReadiness := readyLabel(indexHealthy)
-	if s.syncFailure() != nil {
+	if err := s.syncFailure(); err != nil {
+		readiness := writesStoppedLabel
+		var interrupted store.EarlierSyncInterruptedError
+		if errors.As(err, &interrupted) {
+			readiness = writesInterruptedLabel
+		}
 		if storageHealthy {
-			storageReadiness = writesStoppedLabel
+			storageReadiness = readiness
 		}
 		if indexHealthy {
-			indexReadiness = writesStoppedLabel
+			indexReadiness = readiness
 		}
 		storageHealthy = false
 		indexHealthy = false
@@ -227,15 +245,12 @@ func (s *Server) handleBlobExists(w http.ResponseWriter, rawDigest string) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		var corrupt store.BlobCorruptError
-		switch {
-		case errors.Is(err, store.ErrBlobNotFound):
+		if errors.Is(err, store.ErrBlobNotFound) {
 			w.WriteHeader(http.StatusNotFound)
-		case errors.As(err, &corrupt):
-			w.WriteHeader(http.StatusInternalServerError)
-		default:
-			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
+		logBlobStoreFailure(blobOperationExists, digest, err)
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -285,11 +300,13 @@ func (s *Server) handleBlobUpload(w http.ResponseWriter, r *http.Request, rawDig
 				Digest: mismatch.Digest,
 			})
 		case errors.As(err, &corrupt):
+			logBlobStoreFailure(blobOperationUpload, digest, err)
 			writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 				Error:  "stored blob digest mismatch",
 				Digest: corrupt.Digest,
 			})
 		default:
+			logBlobStoreFailure(blobOperationUpload, digest, err)
 			writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 				Error:  "internal server error",
 				Digest: digest,
@@ -559,16 +576,38 @@ func (s *Server) writeBlobReadError(w http.ResponseWriter, digest string, err er
 			Digest: digest,
 		})
 	case errors.As(err, &corrupt):
+		logBlobStoreFailure(blobOperationRead, digest, err)
 		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 			Error:  "stored blob digest mismatch",
 			Digest: corrupt.Digest,
 		})
 	default:
+		logBlobStoreFailure(blobOperationRead, digest, err)
 		writeJSON(w, http.StatusInternalServerError, contract.BlobErrorResponse{
 			Error:  "internal server error",
 			Digest: digest,
 		})
 	}
+}
+
+// logBlobStoreFailure writes one JSON line for a blob request that ARS
+// answers 500 because its blob store failed. The line names the operation,
+// the requested digest and the store's error, and carries no blob bytes or
+// request headers.
+func logBlobStoreFailure(operation string, digest string, err error) {
+	event := blobStoreFailureEvent{
+		Event:     "blob_store_failure",
+		Service:   serviceName,
+		Operation: operation,
+		Digest:    digest,
+		Error:     err.Error(),
+	}
+	line, marshalErr := json.Marshal(event)
+	if marshalErr != nil {
+		log.Printf("ARS blob store failure: operation=%q digest=%q error=%q", operation, digest, err.Error())
+		return
+	}
+	log.Print(string(line))
 }
 
 func (s *Server) requireAuthorizedCaller(w http.ResponseWriter, r *http.Request) bool {
@@ -623,9 +662,14 @@ func healthLabel(healthy bool) string {
 	return "unhealthy"
 }
 
-// writesStoppedLabel is the readiness of storage and index that are in
-// place while ARS's writes are stopped after a failed sync.
-const writesStoppedLabel = "stopped"
+// writesStoppedLabel and writesInterruptedLabel are the readiness of storage
+// and index that are in place while ARS's writes are stopped: after a failed
+// sync, and after an earlier ARS process ended while a sync was under way, so
+// that whether that sync failed is unknown.
+const (
+	writesStoppedLabel     = "stopped"
+	writesInterruptedLabel = "interrupted"
+)
 
 func readyLabel(ready bool) string {
 	if ready {

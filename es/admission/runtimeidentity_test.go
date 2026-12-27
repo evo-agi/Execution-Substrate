@@ -101,12 +101,15 @@ func TestNoRunIsHandedAnIdentityOrAVault(t *testing.T) {
 	}
 }
 
-func TestValidateReservedRuntimePathsRejectsTheIdentityHelpersFolder(t *testing.T) {
+func TestValidateReservedRuntimePathsRejectsEachReservedFolder(t *testing.T) {
 	for _, targetPath := range []string{
 		"/run/es-runtime-identity",
 		"/run/es-runtime-identity/run-0123456789abcdef",
 		"/run/es-runtime-identity/run-0123456789abcdef/endpoint",
 		"/run",
+		" /run/es-runtime-identity ",
+		executionRuntimePayloadRoot,
+		executionRuntimeRunRoot,
 	} {
 		t.Run(targetPath, func(t *testing.T) {
 			err := ValidateReservedRuntimePaths([]string{targetPath})
@@ -118,7 +121,7 @@ func TestValidateReservedRuntimePathsRejectsTheIdentityHelpersFolder(t *testing.
 }
 
 func TestValidateReservedRuntimePathsAllowsCallerRuntimeMountSubtree(t *testing.T) {
-	err := ValidateReservedRuntimePaths([]string{"/execution/mounts/config"})
+	err := ValidateReservedRuntimePaths([]string{"", "   ", "/execution/mounts/config"})
 	if err != nil {
 		t.Fatalf("expected caller mount subtree to remain allowed, got %v", err)
 	}
