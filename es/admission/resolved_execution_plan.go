@@ -505,20 +505,17 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "derive execution host context failed",
 		}
 	}
-	resources := resolvedTaskResources{}
-	resources.cpu, resources.memoryMB = resolveTaskResources(prepared.admittedRequest.Resources)
-	timeoutSeconds := prepared.admittedRequest.TimeoutSeconds
+	limits := runtimeProfile.limits(prepared.admittedRequest)
+	resources, timeoutSeconds := resolvedTaskResources{cpu: limits.cpu, memoryMB: limits.memoryMB}, limits.timeoutSeconds
 	workloadVaultPlan := prepared.workloadVaultPlan
 	workloadZoneVaultConfigDigest := strings.TrimSpace(prepared.workloadZoneVaultConfigRef.Digest)
 	runtimeIdentityTmpfsSize := config.runtimeIdentityTmpfsSize
 	var supervisorOptions []string
 	withoutIdentity := runtimeProfile.agent != nil
 	if withoutIdentity {
-		// The run gets the owner's limits, and from here on nothing of the
-		// workload-zone Vault that admission read: every value of the plan
-		// that would carry some of it is built from these empty ones.
-		resources.cpu, resources.memoryMB = runtimeProfile.agent.cpu, runtimeProfile.agent.memoryMB
-		timeoutSeconds = runtimeProfile.agent.timeoutSeconds
+		// From here on the run gets nothing of the workload-zone Vault that
+		// admission read: every value of the plan that would carry some of it is
+		// built from these empty ones.
 		workloadVaultPlan = esconfig.ResolvedWorkloadVaultAuthPlan{}
 		workloadZoneVaultConfigDigest = ""
 		runtimeIdentityTmpfsSize = 0

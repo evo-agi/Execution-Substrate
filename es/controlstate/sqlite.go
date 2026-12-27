@@ -84,7 +84,7 @@ BEGIN SELECT RAISE(ABORT, 'a floor only rises; at the same value it keeps its di
 var decisionSchema = []schemaObject{
 	{"table", "es_decision", `CREATE TABLE es_decision (
     sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),
-    entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 32768)
+    entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 65536)
 ) STRICT`},
 	{"trigger", "es_decision_kept", `CREATE TRIGGER es_decision_kept BEFORE UPDATE ON es_decision
 BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END`},

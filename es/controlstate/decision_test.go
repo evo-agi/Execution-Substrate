@@ -224,7 +224,7 @@ func (c recordConformance) run(t *testing.T) {
 			if err == nil || errors.Is(err, ErrCommitUnknown) {
 				t.Errorf("%s: %v", name, err)
 			} else if name == "too long" {
-				if !errors.Is(err, ErrDecisionTooLong) || errors.Is(err, ErrUnavailable) || !regexp.MustCompile(`^the entry is too long for the record of admission decisions: it has 3[0-9]{4} bytes, and the record takes at most 32768$`).MatchString(err.Error()) {
+				if !errors.Is(err, ErrDecisionTooLong) || errors.Is(err, ErrUnavailable) || !regexp.MustCompile(`^the entry is too long for the record of admission decisions: it has 6[0-9]{4} bytes, and the record takes at most 65536$`).MatchString(err.Error()) {
 					t.Errorf("%s: %v", name, err)
 				}
 			}
@@ -409,8 +409,14 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		Request: DecisionRequest{Digest: digest("1"), TraceID: "0123456789abcdef0123456789abcdef"},
 		Artifact: &DecisionArtifact{Digest: digest("2"), EvidenceDigest: digest("3"), Type: "static-script",
 			Publisher: "spiffe://example.org/publisher", SignerKeyID: "ags-key-1", NetworkAccess: true},
-		Mounts:         []DecisionArtifact{{Digest: digest("4"), EvidenceDigest: digest("5")}},
+		Mounts: []DecisionMount{
+			{DecisionArtifact: DecisionArtifact{Digest: digest("4"), EvidenceDigest: digest("5"), Type: "folder",
+				Publisher: "spiffe://example.org/publisher", SignerKeyID: "ags-key-1", NetworkAccess: true}, TargetPath: "/execution/mounts/a"},
+			{DecisionArtifact: DecisionArtifact{Digest: digest("a")}, TargetPath: "/execution/mounts/<b>"},
+		},
 		RuntimeProfile: "default-static-script/v1",
+		Limits:         &DecisionLimits{CPUMHz: 500, MemoryMB: 256, TimeoutSeconds: 60},
+		EgressLane:     "unrestricted",
 		Trust:          &DecisionTrust{Sequence: 12, ListsDigest: digest("6")},
 		Config:         &DecisionConfig{Digest: digest("7")},
 		Release:        &DecisionRelease{Revision: strings.Repeat("8", 40), Executable: digest("9")},
@@ -428,8 +434,11 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		`"request":{"digest":"` + digest("1") + `","trace_id":"0123456789abcdef0123456789abcdef"},` +
 		`"artifact":{"digest":"` + digest("2") + `","evidence_digest":"` + digest("3") + `","type":"static-script",` +
 		`"publisher":"spiffe://example.org/publisher","signer_key_id":"ags-key-1","network_access":true},` +
-		`"mounts":[{"digest":"` + digest("4") + `","evidence_digest":"` + digest("5") + `"}],` +
-		`"runtime_profile":"default-static-script/v1","trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
+		`"mounts":[{"digest":"` + digest("4") + `","evidence_digest":"` + digest("5") + `","type":"folder",` +
+		`"publisher":"spiffe://example.org/publisher","signer_key_id":"ags-key-1","network_access":true,"target_path":"/execution/mounts/a"},` +
+		`{"digest":"` + digest("a") + `","target_path":"/execution/mounts/\u003cb\u003e"}],` +
+		`"runtime_profile":"default-static-script/v1","limits":{"cpu_mhz":500,"memory_mb":256,"timeout_seconds":60},` +
+		`"egress_lane":"unrestricted","trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
 		`"config":{"digest":"` + digest("7") + `"},"release":{"revision":"` + strings.Repeat("8", 40) + `","executable":"` + digest("9") + `"}}`
 	if string(full) != want {
 		t.Fatalf("the entry is\n%s\nwant\n%s", full, want)

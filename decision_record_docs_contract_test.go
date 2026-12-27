@@ -53,8 +53,13 @@ var decisionRecordContract = []string{
 		"`evidence_digest` is there once ES has read the evidence. " +
 		"`type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. " +
 		"The publisher chose the `type`, so ES leaves out one that is not 1 to 128 letters, digits and `.`, `_`, `+`, `/` or `-`: the evidence holds it. |",
-	"| `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |",
+	"| `mounts` | Every mount of the request, in its order, once ES has checked the request against the artifact's evidence. " +
+		"Each has the fields of `artifact` and `target_path`, which is a path that the evidence declares. " +
+		"A mount that ES did not look at, as every one on a `:prepare`, has only `digest` and `target_path`. |",
 	"| `runtime_profile` | The runtime profile the run gets. |",
+	"| `limits` | What the run gets, also where the request leaves it out: `cpu_mhz`, `memory_mb` and, when the run has a time limit, `timeout_seconds`. " +
+		"A run without a time limit has no `timeout_seconds` here, and never 0. |",
+	"| `egress_lane` | The egress lane that a workload grant gives the run (section 5B). Left out when the run gets no network. |",
 	"| `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. " +
 		"Left out when ES accepted no answer of EGS for that check. |",
 	"| `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. " +
@@ -79,8 +84,9 @@ var decisionRecordContract = []string{
 	"| `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. The entry's `trust` is that answer's. |",
 	"| `nomad_register` | After the admit: sending Nomad the job. Its outcome is `unknown`. |",
 	"The entry does not hold the workload grant that matched. " +
-		"The publisher, the signer key, the type, the runtime profile, the caller and the `config` digest say which rule did: at most one rule matches a run. " +
-		"Naming an egress lane here waits for WI-4, which gives lanes other than `unrestricted` a meaning.",
+		"The publisher, the signer key, the type, the runtime profile, the caller and the `config` digest say which rule did: at most one rule matches a run.",
+	"An entry holds what a rule about a run can compare: the caller, the artifact, the runtime profile, the limits, the egress lane, and each mount with its target path. " +
+		"So new rules can be tried on what ES has already decided. A mount that ES did not look at is named by its digest, which leads to its evidence.",
 	"These fields and stages are all of `v1`. " +
 		"A change of ES that adds one, removes one or gives one another meaning writes entries of a new version and gives the database a new format, so that an older ES refuses the database instead of calling its record damaged. " +
 		"The entries already written keep their version, so one record can then have entries of more than one.",
@@ -92,13 +98,13 @@ var decisionRecordContract = []string{
 		"No later entry names the newest one yet: a change to that one shows only beside its hash in the log or in a printed copy.",
 	"- ES writes one log line for each entry: `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. " +
 		"The hash is the one the next entry names, so logs kept on another host show a record that was changed or cut after them.",
-	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB each: usually about 1.4 KB, and about 4 KB for a run with eight mounts. " +
+	"- ES deletes no entry. The record takes 1,000,000 entries, of at most 64 KiB each: usually about 1.4 KB, and about 4 KB for a run with eight mounts. " +
 		"Once it has room for fewer than 100,000 more, ES says in its log, every 1,000 entries, how much room is left.",
 	"- At most 100,000 of them are of one caller, so that no caller can fill the record alone. " +
 		"Once a caller has room for fewer than 10,000 more, ES says in its log, every 1,000 entries of that caller, which caller it is and how much room it has left. " +
 		"The second entry of an admitted run counts, but is stored even when its caller, or the whole record, has no room left.",
 	"- No request makes an entry too long. " +
-		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, and for each artifact a type of at most 128 characters. " +
+		"Of what a caller or a publisher chooses, an entry holds only digests and a trace ID, which have a fixed length, for each artifact a type of at most 128 characters, and for each of at most eight mounts a target path of at most 512 bytes, which JSON can make up to six times as long. " +
 		"It also holds SPIFFE IDs: the owner's SPIRE registrations choose those, and must keep to the 2,048 bytes that the SPIFFE standard allows, because ES does not check that.",
 	"- The owner reads and trims the record with `es state decisions` and `es state trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`, ES, \"state\"). " +
 		"Only the user ES runs as, and root, can read it: no route serves it, and `GET /health` says only whether it takes entries.",
@@ -115,7 +121,7 @@ var decisionRecordContract = []string{
 		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
 	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": " +
 		"\"unavailable\"` under `readiness`, while the record takes no entry from any caller: after a write of unknown outcome, when the record is full, and after an entry that ES could not store, until it has stored one again. " +
-		"When the disk had no room for that entry, ES is ready again as soon as there is room: to see that, each `GET /health` until then writes 64 KiB to a file of its own in `state.dir`, at the offset where the database ends, so that a limit on the size of a file counts too, syncs it and removes it. " +
+		"When the disk had no room for that entry, ES is ready again as soon as there is room: to see that, each `GET /health` until then writes 128 KiB to a file of its own in `state.dir`, at the offset where the database ends, so that a limit on the size of a file counts too, syncs it and removes it. " +
 		"It does not see what stops writes to the database file alone, such as that file's immutable attribute: ES is then ready while it refuses every request. " +
 		"ES notices a disk without room at the first entry it cannot store, not before.",
 	"- A caller that leaves before the answer does not keep its request out of the record.",
@@ -142,11 +148,13 @@ var decisionRecordContract = []string{
 	"- A caller that section 4 accepts can use up its own room in the record with requests, and ten such callers together can fill the record for everyone. " +
 		"A caller is one SPIFFE ID, so whoever can issue client certificates below an allowed path prefix can be all ten. " +
 		"Many requests of one caller also slow the others down, because ES stores one entry at a time.",
+	"- With a publisher that declares the longest target paths, one caller can make entries of about 28 KB, which take about 3 GB of the disk at 100,000 entries.",
 	"- The request digest lets a person who has the record and a guess of a whole request body check that guess.",
 	"- A trim leaves the file of the database at its size, and ES uses the room again.",
 	"### Guardrails",
 	"- The record never holds a secret, payload text, a configured literal or matched content. " +
-		"Of the request it holds the artifact digests it names, the trace ID and one of the fixed runtime profile names, and no other text: no environment key or value, argument, annotation, path or unknown field. " +
+		"Of the request it holds the artifact digests it names, the trace ID, one of the fixed runtime profile names, the limits, and mount target paths that the artifact's evidence declares. " +
+		"It holds no other text: no environment key or value, argument, annotation, other path or unknown field. " +
 		"A message of ES that quotes the request is recorded without the quote.",
 	"- No admission, answer, claim or readiness value reads what an entry says. " +
 		"In admission, ES's code adds entries, asks whether the record takes them, and has no other use of the record. " +
@@ -171,7 +179,8 @@ var decisionRecordProcedures = []string{
 		"The command needs a little free space on the disk: free some first when the disk is full. " +
 		"ES uses the room of the removed entries again, but the file does not get smaller, and until then their text can still be read in it.",
 	"- The record has room for 1,000,000 entries, and ES deletes none. " +
-		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 4 GB when most entries are of runs with eight mounts. " +
+		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 5 GB when most entries are of runs with eight mounts. " +
+		"When their target paths are as long as they can be, the entries of one caller alone can take about 3 GB. " +
 		"Each start of ES and each `es state` command but `init` reads all of it. " +
 		"For a full record that takes some seconds, or about a minute after a reboot of the host, when the file is not in memory, and `es state restore` reads it twice. " +
 		"`scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. " +

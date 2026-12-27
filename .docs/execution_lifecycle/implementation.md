@@ -707,7 +707,7 @@ Cancel path:
   - read-only mounts only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
-  - target paths of at most 1,024 bytes, in names of at most 255 bytes
+  - target paths of at most 512 bytes, in names of at most 255 bytes
   - no overlapping mount targets
 - Submit resolution validates mount archives before freeze. For each mount
   artifact it:

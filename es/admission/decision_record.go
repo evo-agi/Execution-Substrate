@@ -77,7 +77,10 @@ type decision struct {
 	record controlstate.DecisionRecord
 	// known holds everything but the outcome, the stage and the answer.
 	known controlstate.Decision
-	stage string
+	// judging is the mount that ES judges now, or nil while it judges the
+	// artifact to run.
+	judging *controlstate.DecisionMount
+	stage   string
 	// unrecorded says that the admit could not be written, so the answer
 	// already says so and there is nothing further to record.
 	unrecorded bool
@@ -127,19 +130,34 @@ func (d *decision) artifact(digest string) {
 	}
 }
 
-// mount names the next mount artifact that ES judges, by a digest of that same
-// form.
-func (d *decision) mount(digest string) {
-	if d != nil {
-		d.known.Mounts = append(d.known.Mounts, controlstate.DecisionArtifact{Digest: digest})
+// mounts names every mount of the request, also those that ES never comes to
+// judge. The request has been checked against the artifact's evidence by then:
+// each digest has the form of one and each target path is one that the evidence
+// declares, so neither is a text of the caller's choice.
+func (d *decision) mounts(mounts []RuntimeMount) {
+	if d == nil {
+		return
+	}
+	for _, mount := range mounts {
+		d.known.Mounts = append(d.known.Mounts, controlstate.DecisionMount{
+			DecisionArtifact: controlstate.DecisionArtifact{Digest: mount.Source.ArtifactDigest},
+			TargetPath:       mount.TargetPath,
+		})
 	}
 }
 
-// judged is the artifact that ES judges now: the newest mount's, or the one to
-// run while no mount has been named.
+// judgeMount says that ES now judges the artifact of the mount with this place
+// in the request.
+func (d *decision) judgeMount(index int) {
+	if d != nil {
+		d.judging = &d.known.Mounts[index]
+	}
+}
+
+// judged is the artifact that ES judges now.
 func (d *decision) judged() *controlstate.DecisionArtifact {
-	if last := len(d.known.Mounts) - 1; last >= 0 {
-		return &d.known.Mounts[last]
+	if d.judging != nil {
+		return &d.judging.DecisionArtifact
 	}
 	return d.known.Artifact
 }
@@ -172,10 +190,18 @@ func (d *decision) evidenceVerified(artifactType string, facts workloadGrantEvid
 	}
 }
 
-// profile names the runtime profile the run gets.
-func (d *decision) profile(name string) {
+// profile names the runtime profile the run gets, and its limits.
+func (d *decision) profile(name string, limits runLimits) {
 	if d != nil {
 		d.known.RuntimeProfile = name
+		d.known.Limits = &controlstate.DecisionLimits{CPUMHz: limits.cpu, MemoryMB: limits.memoryMB, TimeoutSeconds: limits.timeoutSeconds}
+	}
+}
+
+// lane names the egress lane the run gets, or none for a run without a network.
+func (d *decision) lane(name string) {
+	if d != nil {
+		d.known.EgressLane = name
 	}
 }
 

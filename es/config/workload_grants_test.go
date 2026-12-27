@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"go/types"
 	"io/fs"
@@ -597,8 +598,10 @@ func setStringFields(value reflect.Value, name string) {
 // The last part of the unrestricted lane's machine trigger looks at use, not
 // at configuration: a lane does nothing until code reads it, and realizing
 // lanes (WI-4) has to read the lane a run was granted. Today nothing does.
-// ES admission computes the decision and drops it, and only the grant code
-// itself reads a lane. So, while ES still accepts the temporary lane, this
+// ES admission computes the decision and drops it. Only the grant code itself
+// reads a lane, and names it to the record of admission decisions, which
+// stores the name and does nothing with it (laneRecorders pins both places).
+// So, while ES still accepts the temporary lane, this
 // test fails when, in any non-test Go file of the module:
 //   - a call of decideWorkloadGrants keeps the decision instead of dropping
 //     it into _;
@@ -652,6 +655,7 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 		grantFile + " workloadGrantsFromConfig":                         true,
 	}
 	configuredLaneReads := 0
+	recorded := map[ast.Node]bool{}
 	var decisionCalls, droppedDecisions, laneReads int
 	files := 0
 	pinned := map[string]bool{}
@@ -692,6 +696,17 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 				pinGrantDeclaration(t, decl, pinned, fail)
 			}
 			ast.Inspect(decl, func(node ast.Node) bool {
+				if stmt, ok := node.(ast.Stmt); ok {
+					var text strings.Builder
+					if want := laneRecorders[rel+" "+name]; want != "" && printer.Fprint(&text, fset, stmt) == nil && text.String() == want {
+						ast.Inspect(stmt, func(inner ast.Node) bool {
+							if selector, ok := inner.(*ast.SelectorExpr); ok && strings.EqualFold(selector.Sel.Name, "egressLane") {
+								recorded[selector] = true
+							}
+							return true
+						})
+					}
+				}
 				switch node := node.(type) {
 				case *ast.AssignStmt:
 					if len(node.Rhs) == 1 && isCallOf(node.Rhs[0], "decideWorkloadGrants") {
@@ -704,6 +719,9 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 						decisionCalls++
 					}
 				case *ast.SelectorExpr:
+					if recorded[node] {
+						return true
+					}
 					switch node.Sel.Name {
 					case "egressLane":
 						if rel != grantFile || !laneReaders[name] {
@@ -737,9 +755,21 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 			fail("%s is no longer declared in %s", name, grantFile)
 		}
 	}
+	if len(recorded) != len(laneRecorders) {
+		fail("%d of the %d places that name a run's lane to the record of admission decisions read as laneRecorders says", len(recorded), len(laneRecorders))
+	}
 	if droppedDecisions != decisionCalls {
 		fail("%d of %d calls of decideWorkloadGrants keep the decision", decisionCalls-droppedDecisions, decisionCalls)
 	}
+}
+
+// laneRecorders are the two functions through which the record of admission
+// decisions learns a run's lane, each with the one statement that may name it:
+// the call in the grant code, and the whole body of the method it calls, so
+// that the method can do nothing else with the name.
+var laneRecorders = map[string]string{
+	"es/admission/workload_grants.go *Service.decideWorkloadGrants": "decision.lane(granted.egressLane)",
+	"es/admission/decision_record.go *decision.lane":                "{\n\tif d != nil {\n\t\td.known.EgressLane = name\n\t}\n}",
 }
 
 func isCallOf(expr ast.Expr, name string) bool {

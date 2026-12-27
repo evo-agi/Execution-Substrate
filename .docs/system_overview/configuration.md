@@ -1075,9 +1075,10 @@ of the installation is to join this database rather than a second store.
   entries again, but the file does not get smaller, and until then their text can
   still be read in it.
 - The record has room for 1,000,000 entries, and ES deletes none. Full, it takes
-  about 2 GB on the disk that holds `state.dir`, and about 4 GB when most entries
-  are of runs with eight mounts. Each start of ES and each `es state` command but
-  `init` reads all of it. For a full record that takes some seconds, or about a
+  about 2 GB on the disk that holds `state.dir`, and about 5 GB when most entries
+  are of runs with eight mounts. When their target paths are as long as they can
+  be, the entries of one caller alone can take about 3 GB. Each start of ES and
+  each `es state` command but `init` reads all of it. For a full record that takes some seconds, or about a
   minute after a reboot of the host, when the file is not in memory, and
   `es state restore` reads it twice. `scripts/01_bringup.sh` and
   `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher

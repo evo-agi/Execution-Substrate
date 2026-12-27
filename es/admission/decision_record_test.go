@@ -104,7 +104,12 @@ type decisionFixture struct {
 
 func newDecisionFixture(t *testing.T) *decisionFixture {
 	t.Helper()
-	f := &decisionFixture{trustRecheckFixture: newTrustRecheckFixture(t), body: []byte(" {\"the\":\"exact bytes of the request\"}\r\n")}
+	return newDecisionFixtureOf(t, newTrustRecheckFixture(t))
+}
+
+func newDecisionFixtureOf(t *testing.T, fixture *trustRecheckFixture) *decisionFixture {
+	t.Helper()
+	f := &decisionFixture{trustRecheckFixture: fixture, body: []byte(" {\"the\":\"exact bytes of the request\"}\r\n")}
 	record, err := controlstate.Open(context.Background(), newTestStateDir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -143,8 +148,9 @@ const (
 	knowsTrust
 	knowsEvidence
 	knowsPublisher
+	knowsMounts
 	knowsProfile
-	knowsMount
+	knowsLane
 	knowsMountEvidence
 	knowsMountPublisher
 )
@@ -185,11 +191,21 @@ func (f *decisionFixture) entry(operation string, known int) controlstate.Decisi
 	if known >= knowsTrust {
 		entry.Trust = &controlstate.DecisionTrust{Sequence: 1, ListsDigest: controlstate.DigestText(lists)}
 	}
-	if known >= knowsProfile {
-		entry.RuntimeProfile = runtimeProfileDefaultStaticScript
+	if known >= knowsMounts {
+		for _, mount := range f.request.Invocation.Mounts {
+			entry.Mounts = append(entry.Mounts, controlstate.DecisionMount{
+				DecisionArtifact: named(f.mount, known >= knowsMountEvidence, known >= knowsMountPublisher),
+				TargetPath:       mount.TargetPath,
+			})
+		}
 	}
-	if known >= knowsMount {
-		entry.Mounts = []controlstate.DecisionArtifact{named(f.mount, known >= knowsMountEvidence, known >= knowsMountPublisher)}
+	if known >= knowsProfile {
+		// What a run gets whose request names no limits.
+		entry.RuntimeProfile = runtimeProfileDefaultStaticScript
+		entry.Limits = &controlstate.DecisionLimits{CPUMHz: 10, MemoryMB: 128}
+	}
+	if known >= knowsLane {
+		entry.EgressLane = "unrestricted"
 	}
 	return entry
 }
@@ -273,21 +289,24 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 		{"an environment key the artifact does not declare", both, func(f *decisionFixture) {
 			f.request.Invocation.Env = map[string]string{"CALLER_CHOSEN": "x"}
 		}, knowsPublisher, "artifact", http.StatusBadRequest, codeInvalidRequest, "environment key is not allowed by the runtime interface"},
+		{"a mount target the artifact does not declare", both, func(f *decisionFixture) {
+			f.request.Invocation.Mounts[0].TargetPath = "/execution/mounts/caller-chosen"
+		}, knowsPublisher, "artifact", http.StatusBadRequest, codeInvalidRequest, "mount target_path is not declared by the runtime interface"},
 		{"no workload vault configuration", both, func(f *decisionFixture) {
 			f.arsFailing("/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", http.StatusInternalServerError)
-		}, knowsPublisher, "workload_vault", http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable, "artifact registry workload-zone vault blob is unavailable"},
+		}, knowsMounts, "workload_vault", http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable, "artifact registry workload-zone vault blob is unavailable"},
 		{"an unknown runtime profile", both, func(f *decisionFixture) {
 			f.request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: "caller-chosen/v1"}
-		}, knowsPublisher, "network_grant", http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile"},
+		}, knowsMounts, "network_grant", http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile"},
 		{"no network grant", both, func(f *decisionFixture) { f.service.cfg.AdmissionPolicy = nil },
 			knowsProfile, "network_grant", http.StatusForbidden, codeNetworkAccessNotGranted, "network access not granted by admission policy"},
 		{"a payload the content policy denies", both, func(f *decisionFixture) { f.service.admissionPolicyEvaluator = denyingAdmissionPolicy{} },
-			knowsProfile, "content_policy", http.StatusForbidden, "test_policy_denied", "denied by the test policy"},
+			knowsLane, "content_policy", http.StatusForbidden, "test_policy_denied", "denied by the test policy"},
 		{"a payload ARS does not serve", submit, func(f *decisionFixture) { f.arsFailing(f.payloadPath(), http.StatusInternalServerError) },
-			knowsProfile, "execution", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
+			knowsLane, "execution", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
 		{"a mount artifact ARS does not serve", submit, func(f *decisionFixture) {
 			f.arsFailing("/v1/artifacts/"+f.mount.discovery.Artifact.ArtifactDigest+"/discovery", http.StatusInternalServerError)
-		}, knowsMount, "mounts", http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable, "artifact evidence is unavailable"},
+		}, knowsLane, "mounts", http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable, "artifact evidence is unavailable"},
 		{"a mount payload ARS does not serve", submit, func(f *decisionFixture) { f.arsFailing(f.mountPayloadPath(), http.StatusInternalServerError) },
 			knowsMountPublisher, "mounts", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
 		{"a staging folder ES cannot use", submit, func(f *decisionFixture) {
@@ -330,8 +349,9 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 		if _, refusal := f.run(OperationPrepare); refusal != nil {
 			t.Fatal(refusal)
 		}
-		// :prepare reads no mount artifact, and admits no run.
-		requireEntries(t, f.record, f.entry(OperationPrepare, knowsProfile))
+		// :prepare names the mounts and reads none of their artifacts, and it
+		// admits no run.
+		requireEntries(t, f.record, f.entry(OperationPrepare, knowsLane))
 	})
 	t.Run("submit", func(t *testing.T) {
 		f := newDecisionFixture(t)
@@ -343,6 +363,115 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 		want.Run = &controlstate.DecisionRun{ID: runID}
 		requireEntries(t, f.record, want)
 	})
+}
+
+// Every mount of the request is named in its place, also one that ES never came
+// to, and the evidence of each is recorded with that mount and no other.
+func TestEachMountIsRecordedInItsPlace(t *testing.T) {
+	targets := []string{"/execution/mounts/c", "/execution/mounts/a", "/execution/mounts/b"}
+	for failing := range len(targets) + 1 {
+		f := newDecisionFixtureOf(t, newTrustRecheckFixtureWithMountArtifacts(t, len(targets), targets...))
+		if failing < len(targets) {
+			f.arsFailing("/v1/blobs/"+f.mounts[failing].discovery.Payload.Digest+":bytes", http.StatusInternalServerError)
+		}
+		runID, refusal := f.run(OperationSubmit)
+		want := f.entry(OperationSubmit, knowsLane)
+		for index, target := range targets {
+			// ES has read the evidence of the mount whose payload it did not get.
+			known := knowsMountPublisher
+			if index > failing {
+				known = knowsLane
+			}
+			f.mount = f.mounts[index]
+			want.Mounts[index] = f.entry(OperationSubmit, known).Mounts[index]
+			if want.Mounts[index].TargetPath != target {
+				t.Fatalf("control: mount %d is at %q, want %q", index, want.Mounts[index].TargetPath, target)
+			}
+		}
+		if failing < len(targets) {
+			assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codePayloadUnavailable)
+			want = refusedAt(want, "mounts", refusal.Status, refusal.Code, refusal.Message)
+		} else if refusal != nil {
+			t.Fatal(refusal)
+		} else {
+			want.Run = &controlstate.DecisionRun{ID: runID}
+		}
+		requireEntries(t, f.record, want)
+	}
+}
+
+// The limits in an entry are the ones that Nomad gets with the job, whether the
+// request names them or not. A run without a time limit has no timeout_seconds.
+func TestAnEntryNamesTheLimitsThatTheJobGets(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		agent     bool
+		timeout   int
+		resources *ExecutionResources
+		want      string
+	}{
+		{"none asked for", false, 0, nil, `{"cpu_mhz":10,"memory_mb":128}`},
+		{"all asked for", false, 7, &ExecutionResources{CPU: 250, MemoryMB: 64}, `{"cpu_mhz":250,"memory_mb":64,"timeout_seconds":7}`},
+		{"the owner's maxima", true, 0, nil, `{"cpu_mhz":1500,"memory_mb":2048,"timeout_seconds":900}`},
+		{"less than the owner's maxima", true, 7, &ExecutionResources{CPU: 250, MemoryMB: 64}, `{"cpu_mhz":250,"memory_mb":64,"timeout_seconds":7}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newAgentRun(t, false)
+			if !test.agent {
+				run.request.Invocation.Annotations = nil
+			}
+			run.request.TimeoutSeconds, run.request.Resources = test.timeout, test.resources
+			record, err := controlstate.Open(context.Background(), newTestStateDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer record.Close()
+			run.service.decisions = record
+			if _, refusal := run.service.Prepare(testCallerContext(), run.request); refusal != nil {
+				t.Fatal(refusal)
+			}
+			run.submit(t)
+			var job struct {
+				Job struct {
+					TaskGroups []struct {
+						Tasks []struct {
+							Config    struct{ Args []string }
+							Resources struct{ CPU, MemoryMB int }
+						}
+					}
+				}
+			}
+			if err := json.Unmarshal(run.submitted[0], &job); err != nil {
+				t.Fatal(err)
+			}
+			task := job.Job.TaskGroups[0].Tasks[0]
+			at := slices.Index(task.Config.Args, "--timeout-seconds") + 1
+			if at == 0 {
+				t.Fatalf("the job has no time limit argument: %q", task.Config.Args)
+			}
+			got := fmt.Sprintf(`{"cpu_mhz":%d,"memory_mb":%d,"timeout_seconds":%s}`, task.Resources.CPU, task.Resources.MemoryMB, task.Config.Args[at])
+			if got = strings.Replace(got, `,"timeout_seconds":0}`, "}", 1); got != test.want {
+				t.Fatalf("the job gets %s, want %s", got, test.want)
+			}
+			entries := 0
+			if err := record.Decisions(context.Background(), 0, func(stored controlstate.StoredDecision) error {
+				entries++
+				if got := string(fieldValue(t, stored.Entry, "limits")); got != test.want {
+					t.Errorf("entry %d has the limits %s, want %s", stored.Sequence, got, test.want)
+				}
+				// The run asks for no network.
+				if bytes.Contains(stored.Entry, []byte("egress_lane")) {
+					t.Errorf("entry %d names an egress lane: %s", stored.Sequence, stored.Entry)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if entries != 2 {
+				t.Fatalf("the record holds %d entries, want one of each request", entries)
+			}
+		})
+	}
 }
 
 // A run that ES admitted and then did not start gets a second entry with its
@@ -1024,14 +1153,17 @@ func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 			t.Fatal("control: the longest type is left out")
 		}
 	}
-	d := &decision{record: f.record, known: f.entry(OperationSubmit, knowsProfile)}
+	d := &decision{record: f.record, known: f.entry(OperationSubmit, knowsTrust)}
 	d.known.Caller = longestID
 	d.artifact(labeledDigest("a1"))
 	judge(d)
-	for range maxRuntimeMounts {
-		d.mount(labeledDigest("a1"))
+	d.mounts(longestMounts(t))
+	for index := range maxRuntimeMounts {
+		d.judgeMount(index)
 		judge(d)
 	}
+	d.profile(runtimeProfileDefaultStaticScript, runLimits{timeoutSeconds: esconfig.MaximumRunLimit, cpu: esconfig.MaximumRunLimit, memoryMB: esconfig.MaximumRunLimit})
+	d.lane(strings.Repeat("l", 63))
 	if refusal := d.admit(f.context(), executionLocator{RunID: "run-" + strings.Repeat("0", 32)}); refusal != nil {
 		t.Fatalf("the admit: %+v", refusal)
 	}
@@ -1047,6 +1179,34 @@ func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// longestMounts are as many mounts as a request can have, each at a target path
+// that is as long as ES takes and holds characters that JSON writes in six
+// bytes each.
+func longestMounts(t *testing.T) []RuntimeMount {
+	t.Helper()
+	at := func(index, length int) RuntimeMount {
+		target := fmt.Sprintf("%s/%d", runtimeMountRoot, index)
+		for len(target) < length {
+			target += "/" + strings.Repeat("\x01", min(255, length-len(target)-1))
+		}
+		return RuntimeMount{Source: MountSource{ArtifactDigest: labeledDigest("a1")}, TargetPath: target, ReadOnly: true}
+	}
+	var longest, longer []RuntimeMount
+	for index := range maxRuntimeMounts {
+		longest = append(longest, at(index, 512))
+		longer = append(longer, at(index, 513))
+	}
+	if err := validateRuntimeMounts(longest); err != nil {
+		t.Fatalf("control: mounts at the longest target paths: %+v", err)
+	}
+	for _, mount := range longer {
+		if validateRuntimeMounts([]RuntimeMount{mount}) == nil {
+			t.Fatal("control: ES takes a longer target path")
+		}
+	}
+	return longest
 }
 
 // longestSignerKeyID is a signer key ID of 256 bytes, the most that es/config

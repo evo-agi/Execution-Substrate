@@ -1128,7 +1128,7 @@ Current successful response shapes:
   - absolute
   - already cleaned
   - under `/execution/mounts`
-  - at a target path of at most 1,024 bytes, in names of at most 255 bytes
+  - at a target path of at most 512 bytes, in names of at most 255 bytes
   - non-overlapping
   - at a target path the artifact declares in its signed `mount_targets`; an artifact that declares none admits no caller mount
 - Caller environment keys are limited to portable names that the artifact declares in its signed `environment_variables` and that ES does not reserve; an empty list admits none (`.docs/execution_lifecycle/contracts.md`, section 5).

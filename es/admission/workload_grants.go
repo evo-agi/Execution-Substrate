@@ -213,9 +213,12 @@ func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, 
 	if profileErr != nil {
 		return workloadGrantDecision{}, profileErr
 	}
-	decisionFrom(ctx).profile(profile.name)
+	decision := decisionFrom(ctx)
+	decision.profile(profile.name, profile.limits(req))
 	facts := newWorkloadGrantFacts(grantcaller.From(ctx), profile.name, artifact)
-	return workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	granted, refusal := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	decision.lane(granted.egressLane)
+	return granted, refusal
 }
 
 // networkAccessNotGrantedError is the denial of the network grant policy,

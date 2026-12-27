@@ -34,6 +34,25 @@ type agentRunLimits struct {
 	maxProcesses   int
 }
 
+// runLimits are the limits that the job of a run gets. timeoutSeconds is 0 for
+// a run without a time limit.
+type runLimits struct {
+	timeoutSeconds int
+	cpu            int
+	memoryMB       int
+}
+
+// limits returns what a run on the profile gets for req, also where req asks
+// for nothing. The job and the record of admission decisions both take it from
+// here.
+func (p executionRuntimeProfile) limits(req PrepareRequest) runLimits {
+	if p.agent != nil {
+		return runLimits{timeoutSeconds: p.agent.timeoutSeconds, cpu: p.agent.cpu, memoryMB: p.agent.memoryMB}
+	}
+	cpu, memoryMB := resolveTaskResources(req.Resources)
+	return runLimits{timeoutSeconds: req.TimeoutSeconds, cpu: cpu, memoryMB: memoryMB}
+}
+
 func (s *Service) validateRuntimeProfileForPrepare(req PrepareRequest, prepared preparedAdmission) *Error {
 	_, err := resolveExecutionRuntimeProfile(s.cfg.Execution, req, prepared.artifact)
 	return err

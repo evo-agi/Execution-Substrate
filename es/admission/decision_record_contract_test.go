@@ -50,13 +50,14 @@ func TestDecisionRecordContractNamesWhatTheCodeWrites(t *testing.T) {
 		}
 		value := field.value
 		if bytes.HasPrefix(value, []byte("[")) {
-			// A mount has the fields of `artifact`, as its row says.
+			// A mount has the fields of `artifact` and one more, as its row says.
 			var elements []json.RawMessage
 			if err := json.Unmarshal(value, &elements); err != nil || len(elements) == 0 {
 				t.Fatalf("read %s: %v", field.name, err)
 			}
-			if !strings.Contains(row, "each with the fields of `artifact`") || !bytes.Equal(elements[0], fieldValue(t, entry, "artifact")) {
-				t.Errorf("section 5C does not say that an element of %q has the fields of `artifact`", field.name)
+			artifact, _ := bytes.CutSuffix(fieldValue(t, entry, "artifact"), []byte("}"))
+			if !strings.Contains(row, "Each has the fields of `artifact` and `target_path`") || string(elements[0]) != string(artifact)+`,"target_path":"x"}` {
+				t.Errorf("section 5C does not say that an element of %q has these fields: %s", field.name, elements[0])
 			}
 			continue
 		}

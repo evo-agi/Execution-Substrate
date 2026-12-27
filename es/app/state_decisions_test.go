@@ -64,7 +64,8 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	noRuntime := answer{http.StatusServiceUnavailable, "execution_runtime_unavailable", "execution runtime is unavailable"}
 	requests := []sent{
 		{"operator/local", http.MethodPost, "/v1/executions:prepare", prepare, answer{status: http.StatusOK},
-			&controlstate.Decision{Operation: "prepare", Outcome: "admit", Caller: caller, Request: controlstate.DecisionRequest{Digest: digestOf(prepare)}, RuntimeProfile: "static-script/default"}},
+			&controlstate.Decision{Operation: "prepare", Outcome: "admit", Caller: caller, Request: controlstate.DecisionRequest{Digest: digestOf(prepare)}, RuntimeProfile: "static-script/default",
+				Limits: &controlstate.DecisionLimits{CPUMHz: 10, MemoryMB: 128}}},
 		{"operator/local", http.MethodPost, "/v1/executions:prepare", unknown, otherOutput, refused("prepare", "artifact", digestOf(unknown), otherOutput)},
 		{"operator/local", http.MethodPost, "/v1/executions:submit", prepare, noRuntime, refused("submit", "runtime", digestOf(prepare), noRuntime)},
 		{"operator/local", http.MethodPost, "/v1/executions:prepare", malformed, invalidBody, refused("prepare", "request", digestOf(malformed), invalidBody)},

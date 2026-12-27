@@ -154,7 +154,7 @@ func TestResolvedExecutionPlanPostFreezeConsumerGuardrails(t *testing.T) {
 	submitSource := mustReadAdmissionSource(t, "submit.go")
 	jobBuilder := admissionSourceSection(t, submitSource, "func buildNomadJobSpec", "func newNomadClient")
 	assertAdmissionFoundationOmitsAll(t, "typed Nomad builder defaults", jobBuilder,
-		"defaultSubmit", "runtimeSupervisorArgs", "resolveTaskResources", "selectedRuntimeImage", "s.cfg", "strings.TrimSpace",
+		"defaultSubmit", "runtimeSupervisorArgs", "resolveTaskResources", ".limits(", "selectedRuntimeImage", "s.cfg", "strings.TrimSpace",
 	)
 	views := loadTypedProductionPackages(t, "./es/admission", "./es/internal/staticarchive", "./es/runtimehelper")
 	for _, view := range views {
@@ -10432,7 +10432,7 @@ func validateResolvedPlanSemanticCallFlow(pkg *typedProductionPackage) error {
 		{label: "snapshot configuration", name: "newSubmitConfigSnapshot"},
 		{label: "resolve runtime profile", name: "resolveExecutionRuntimeProfile"},
 		{label: "normalize placement", name: "normalizeSubmitPlacementFacts"},
-		{label: "resolve resources", name: "resolveTaskResources"},
+		{label: "resolve resources", receiver: "executionRuntimeProfile", name: "limits"},
 		{label: "acquire payload", receiver: "Service", name: "fetchPayloadBytes"},
 		{label: "capture runtime support", name: "captureRuntimeSupport"},
 		{label: "resolve mounts", receiver: "Service", name: "resolveRuntimeMounts"},

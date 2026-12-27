@@ -534,7 +534,7 @@ object or scheduler handoff.
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
-  - each target path at most 1,024 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target.
+  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. An entry of the record of admission decisions also names every target path (section 5C).
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
 - A request whose `invocation.artifact_digest` or `invocation.derivation_spec_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validatePrepareRequest`, before ES asks EGS or ARS, reads any evidence, stages anything or contacts Nomad. A request whose mount `source.artifact_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validateInvocationAgainstManifest`, after ES verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
@@ -1030,8 +1030,9 @@ Rules for these policies:
   unavailable dependency, not a grant denial.
 - The decision holds the matching rule ID, the effective identity name and
   the effective lane name. These are safe, non-secret values. Until WI-3,
-  nothing reads them: the only lane, `unrestricted`, is realized as the
-  network mode signed `network_access` already selects. WI-3 hands the
+  nothing acts on them: the only lane, `unrestricted`, is realized as the
+  network mode signed `network_access` already selects. The record of
+  admission decisions names the lane (section 5C). WI-3 hands the
   identity name to runtime realization and carries it into durable formats,
   and WI-5 does the latter for the lane name.
 - Every delivery that can cause an effect evaluates the grants again with the
@@ -1052,7 +1053,8 @@ Rules for these policies:
   listed in any other configuration list as well, or by any string written
   in ES's source; once any code keeps the grant decision; or once any
   non-test Go code other than the grant validation in `es/config` and the
-  grant code in admission reads a lane.
+  grant code in admission reads a lane. The grant code may also hand the
+  lane's name to the record of admission decisions, which only stores it.
 
 ### Guardrails
 
@@ -1141,8 +1143,10 @@ does not apply is left out:
 | `caller` | The SPIFFE ID of the ES caller of the connection. |
 | `request` | `digest`, the SHA-256 of the exact bytes of the request body, left out when ES did not read the whole body; and `trace_id`, the trace ID in ES's log lines about the request, which the caller can choose. |
 | `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. `evidence_digest` is there once ES has read the evidence. `type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. The publisher chose the `type`, so ES leaves out one that is not 1 to 128 letters, digits and `.`, `_`, `+`, `/` or `-`: the evidence holds it. |
-| `mounts` | The mount artifacts, each with the fields of `artifact`, in the order of the request, up to the last one ES looked at. Only on a `:submit`. |
+| `mounts` | Every mount of the request, in its order, once ES has checked the request against the artifact's evidence. Each has the fields of `artifact` and `target_path`, which is a path that the evidence declares. A mount that ES did not look at, as every one on a `:prepare`, has only `digest` and `target_path`. |
 | `runtime_profile` | The runtime profile the run gets. |
+| `limits` | What the run gets, also where the request leaves it out: `cpu_mhz`, `memory_mb` and, when the run has a time limit, `timeout_seconds`. A run without a time limit has no `timeout_seconds` here, and never 0. |
+| `egress_lane` | The egress lane that a workload grant gives the run (section 5B). Left out when the run gets no network. |
 | `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. Left out when ES accepted no answer of EGS for that check. |
 | `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. It does not cover the files that `es.json` names. |
 | `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. Left out for a build that is not from a clean git checkout, and on macOS. |
@@ -1167,8 +1171,12 @@ does not apply is left out:
 
 The entry does not hold the workload grant that matched. The publisher, the
 signer key, the type, the runtime profile, the caller and the `config` digest
-say which rule did: at most one rule matches a run. Naming an egress lane here
-waits for WI-4, which gives lanes other than `unrestricted` a meaning.
+say which rule did: at most one rule matches a run.
+
+An entry holds what a rule about a run can compare: the caller, the artifact,
+the runtime profile, the limits, the egress lane, and each mount with its target
+path. So new rules can be tried on what ES has already decided. A mount that ES
+did not look at is named by its digest, which leads to its evidence.
 
 These fields and stages are all of `v1`. A change of ES that adds one, removes
 one or gives one another meaning writes entries of a new version and gives the
@@ -1191,7 +1199,7 @@ one record can then have entries of more than one.
   <operation>, <outcome>, trace <trace ID>`. The hash is the one the next entry
   names, so logs kept on another host show a record that was changed or cut
   after them.
-- ES deletes no entry. The record takes 1,000,000 entries, of at most 32 KiB
+- ES deletes no entry. The record takes 1,000,000 entries, of at most 64 KiB
   each: usually about 1.4 KB, and about 4 KB for a run with eight mounts. Once it
   has room for fewer than 100,000 more, ES says in its log, every 1,000 entries,
   how much room is left.
@@ -1201,8 +1209,10 @@ one record can then have entries of more than one.
   has left. The second entry of an admitted run counts, but is stored even when
   its caller, or the whole record, has no room left.
 - No request makes an entry too long. Of what a caller or a publisher chooses, an
-  entry holds only digests and a trace ID, which have a fixed length, and for each
-  artifact a type of at most 128 characters. It also holds SPIFFE IDs: the owner's
+  entry holds only digests and a trace ID, which have a fixed length, for each
+  artifact a type of at most 128 characters, and for each of at most eight mounts
+  a target path of at most 512 bytes, which JSON can make up to six times as long.
+  It also holds SPIFFE IDs: the owner's
   SPIRE registrations choose those, and must keep to the 2,048 bytes that the
   SPIFFE standard allows, because ES does not check that.
 - The owner reads and trims the record with `es state decisions` and `es state
@@ -1239,7 +1249,7 @@ one record can then have entries of more than one.
   write of unknown outcome, when the record is full, and after an entry that ES
   could not store, until it has stored one again. When the disk had no room for
   that entry, ES is ready again as soon as there is room: to see that, each `GET
-  /health` until then writes 64 KiB to a file of its own in `state.dir`, at the
+  /health` until then writes 128 KiB to a file of its own in `state.dir`, at the
   offset where the database ends, so that a limit on the size of a file counts
   too, syncs it and removes it. It does not see what stops writes to the database
   file alone, such as that file's immutable attribute: ES is then ready while it
@@ -1289,6 +1299,8 @@ one record can then have entries of more than one.
   caller is one SPIFFE ID, so whoever can issue client certificates below an
   allowed path prefix can be all ten. Many requests of one caller also slow the
   others down, because ES stores one entry at a time.
+- With a publisher that declares the longest target paths, one caller can make
+  entries of about 28 KB, which take about 3 GB of the disk at 100,000 entries.
 - The request digest lets a person who has the record and a guess of a whole
   request body check that guess.
 - A trim leaves the file of the database at its size, and ES uses the room again.
@@ -1296,9 +1308,10 @@ one record can then have entries of more than one.
 ### Guardrails
 
 - The record never holds a secret, payload text, a configured literal or matched
-  content. Of the request it holds the artifact digests it names, the trace ID
-  and one of the fixed runtime profile names, and no other text: no environment
-  key or value, argument, annotation, path or unknown field. A message of ES
+  content. Of the request it holds the artifact digests it names, the trace ID,
+  one of the fixed runtime profile names, the limits, and mount target paths that
+  the artifact's evidence declares. It holds no other text: no environment key or
+  value, argument, annotation, other path or unknown field. A message of ES
   that quotes the request is recorded without the quote.
 - No admission, answer, claim or readiness value reads what an entry says. In
   admission, ES's code adds entries, asks whether the record takes them, and has

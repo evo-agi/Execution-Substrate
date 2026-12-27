@@ -35,7 +35,7 @@ const (
 	// caller's decisions with ErrCallerRoomUsed until a trim removes some.
 	MaxDecisionsPerCaller = MaxDecisions / 10
 	// MaxDecisionBytes is the longest entry the record takes.
-	MaxDecisionBytes = 32 << 10
+	MaxDecisionBytes = 64 << 10
 
 	decisionTimeFormat = "2006-01-02T15:04:05.000Z"
 	digestLabel        = "sha256:"
@@ -72,17 +72,20 @@ type Decision struct {
 	Outcome   string `json:"outcome"`
 	// Stage and Answer say where ES stopped and what it answered. An admit has
 	// neither.
-	Stage          string             `json:"stage,omitempty"`
-	Answer         *DecisionAnswer    `json:"answer,omitempty"`
-	Run            *DecisionRun       `json:"run,omitempty"`
-	Caller         string             `json:"caller,omitempty"`
-	Request        DecisionRequest    `json:"request"`
-	Artifact       *DecisionArtifact  `json:"artifact,omitempty"`
-	Mounts         []DecisionArtifact `json:"mounts,omitempty"`
-	RuntimeProfile string             `json:"runtime_profile,omitempty"`
-	Trust          *DecisionTrust     `json:"trust,omitempty"`
-	Config         *DecisionConfig    `json:"config,omitempty"`
-	Release        *DecisionRelease   `json:"release,omitempty"`
+	Stage          string            `json:"stage,omitempty"`
+	Answer         *DecisionAnswer   `json:"answer,omitempty"`
+	Run            *DecisionRun      `json:"run,omitempty"`
+	Caller         string            `json:"caller,omitempty"`
+	Request        DecisionRequest   `json:"request"`
+	Artifact       *DecisionArtifact `json:"artifact,omitempty"`
+	Mounts         []DecisionMount   `json:"mounts,omitempty"`
+	RuntimeProfile string            `json:"runtime_profile,omitempty"`
+	Limits         *DecisionLimits   `json:"limits,omitempty"`
+	// EgressLane is empty for a run that gets no network.
+	EgressLane string           `json:"egress_lane,omitempty"`
+	Trust      *DecisionTrust   `json:"trust,omitempty"`
+	Config     *DecisionConfig  `json:"config,omitempty"`
+	Release    *DecisionRelease `json:"release,omitempty"`
 }
 
 // DecisionAnswer is the refusal ES answered with.
@@ -114,6 +117,22 @@ type DecisionArtifact struct {
 	Publisher      string `json:"publisher,omitempty"`
 	SignerKeyID    string `json:"signer_key_id,omitempty"`
 	NetworkAccess  bool   `json:"network_access,omitempty"`
+}
+
+// DecisionMount is one mount of the request: its artifact, as far as ES judged
+// it, and where the run would find it.
+type DecisionMount struct {
+	DecisionArtifact
+	TargetPath string `json:"target_path"`
+}
+
+// DecisionLimits are the limits the run gets, also where the request leaves
+// them out. TimeoutSeconds is 0, and then not in the entry, for a run without a
+// time limit.
+type DecisionLimits struct {
+	CPUMHz         int `json:"cpu_mhz"`
+	MemoryMB       int `json:"memory_mb"`
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // DecisionTrust names the EGS trust model ES judged under.
