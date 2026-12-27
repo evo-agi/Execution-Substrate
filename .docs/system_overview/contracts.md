@@ -672,7 +672,7 @@ Current registration record is discovery-centered:
 - `GET /v1/blobs/{digest}:bytes` and `GET /v1/blobs/{digest}:json` both re-read and re-verify blob integrity on the read path.
 - `GET /v1/blobs/{digest}:json` additionally requires the blob bytes to be valid JSON.
 - When a blob request (`HEAD /v1/blobs/{digest}`, `PUT /v1/blobs/{digest}`, `GET /v1/blobs/{digest}:bytes` or `GET /v1/blobs/{digest}:json`) is answered `500` because its blob store failed, ARS logs one `blob_store_failure` JSON event with the operation (`read`, `exists` or `upload`), the digest and the store's error, also for a damaged blob (`store.BlobCorruptError`). The answer to the caller stays the same, and the line carries no blob bytes and nothing from the request's headers. An answer that the store explains itself (a blob not found, a digest that is not valid or does not match the uploaded bytes, or a body larger than the limit) gets no new line (`.docs/system_overview/observability.md`, section 3).
-- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when that registration's own sync failed or was interrupted, only once ARS starts after a reboot of the host (the sync rule above).
+- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when any sync failed or was interrupted while that registration was being written, only once ARS starts after a reboot of the host (the sync rule above).
 - ARS serves the registered discovery record as the first-class artifact discoverability surface at `/v1/artifacts/{artifact_digest}/discovery`.
 - ARS requires `discovery_digest` for artifact registration.
 - `descriptor_digest` is optional secondary support data for descriptor and manifest reads.
@@ -1190,7 +1190,11 @@ Current successful response shapes:
   result-publication failure. Closing held descriptors does not delete it.
 - Authenticated result capture is separate from retained staging. Retention
   increases disk use and sensitive-material residence; no TTL, garbage
-  collector, operator deletion authority, or reclamation policy is selected.
+  collector, operator deletion authority, or reclamation policy is selected. One
+  exception is accepted and not implemented: the
+  [run record](../execution_lifecycle/run_record.md), section 9, deletes a
+  finished run's own output there once the time that the owner set for it
+  is over, or when the owner trims the record.
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad

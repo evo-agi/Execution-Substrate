@@ -791,6 +791,12 @@ explicitly re-derives them.
 
 If `/execution/run/result` contains result files for a terminal run and ES still returns `result_not_found`, that is an ES-side retention issue to investigate. If the result directory was never written, route first to the workload or CP runner.
 
+Treat a retained result as data from somebody else: a Git repository in it can make a person,
+script or editor running `git status` or `git diff`, or an editor or build tool started in the
+folder, run a program the workload chose outside the sandbox. Fetch commits into a clean clone or
+read files without Git, as
+[Reading a result safely](execution_lifecycle/contracts.md#reading-a-result-safely) describes.
+
 ## 9. Blocker routing
 
 Route based on the first failed boundary. Do not over-classify a later symptom until the earliest failed boundary is clear.
