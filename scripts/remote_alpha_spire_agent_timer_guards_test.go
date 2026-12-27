@@ -1837,6 +1837,7 @@ func newSPIREAgentGuardRoot(t *testing.T, python, openssl string) *spireAgentGua
 		"lock_path":             filepath.Join(root, "run/es-lock/lock"),
 		"spire_server_bin":      filepath.Join(root, "bin/spire-server"), "spire_agent_bin": filepath.Join(root, "bin/spire-agent"),
 		"systemctl_bin": filepath.Join(root, "bin/systemctl"), "setpriv_bin": filepath.Join(root, "bin/setpriv"),
+		"proc_dir":    emptyProcDir(t, root),
 		"openssl_bin": openssl, "tmpfiles_bin": filepath.Join(root, "bin/tmpfiles"),
 		"command_path_env": filepath.Dir(python) + ":/usr/bin:/bin",
 		"python_argv":      []string{python, "-I", "-B", "-S"},
