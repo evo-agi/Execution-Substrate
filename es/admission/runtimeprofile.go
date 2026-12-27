@@ -52,7 +52,7 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 	case runtimeProfileAgent:
 		return resolveAgentRuntimeProfile(cfg, req, artifact)
 	default:
-		return executionRuntimeProfile{}, quotingRequestError(codeUnsupportedRuntimeProfile, "unsupported runtime profile", fmt.Sprintf(" %q", requested))
+		return executionRuntimeProfile{}, quotingRequestError(codeUnsupportedRuntimeProfile, "unsupported runtime profile", fmt.Sprintf(" %q", requested), "")
 	}
 }
 
