@@ -111,12 +111,14 @@ func TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget(t *testin
 	if spireTarball := strings.TrimSpace(os.Getenv("SUPPORTED_LOCAL_TEST_SPIRE_TARBALL")); spireTarball != "" {
 		command.Env = append(command.Env, "SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+spireTarball)
 	}
-	// Setup starts SPIRE and Vault in the background and leaves them running.
+	// Setup starts SPIRE and two Vaults, one for the workloads and one that is
+	// the services' secret store, in the background and leaves them running.
 	// The cleanup is registered before setup runs, so that a setup that fails
 	// after it started one of them does not leave it holding its port for
 	// the next run. A process that setup never started has no PID file.
 	t.Cleanup(func() {
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "vault-dev.pid"))
+		stopProcessFromPIDFile(t, filepath.Join(proofDir, "secret-store.pid"))
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "spire-agent.pid"))
 		stopProcessFromPIDFile(t, filepath.Join(proofDir, "spire-server.pid"))
 	})

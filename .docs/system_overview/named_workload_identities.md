@@ -15,9 +15,9 @@ this page, and of the two pages above, to current behavior in the same change.
 
 ## 2. Take away first, then add
 
-Today every run gets the same identity and may log in to Vault with the same
-role. So a run that reaches Vault can read whatever any other run can read
-there.
+Today every run but those on `agent/v1`, which get none, gets the same identity
+and may log in to Vault with the same role. So a run that reaches Vault can
+read whatever any other run can read there.
 
 Giving each workload its own identity closes that gap. So does giving no
 identity to a run that has no use for one, and this is far less work: it needs
@@ -179,9 +179,10 @@ whole Nomad job: `TestDefaultProfileLiteralNomadJobAndAuthorityHandoff` for a
 run without a network, and
 `TestDefaultProfileNomadJobWithANetworkDiffersOnlyInTheNetwork` for a run with
 one, the only kind that can hold an identity. Every other runtime profile needs
-such a test for each kind of run it allows. In `es/app`,
-`TestRealNomadOffersOnlyTheLimitedDockerDriver` shows that a real Nomad
-refuses a privileged container and a capability it is not set up to allow, and
+such a test for each kind of run it allows: for `agent/v1`, whose runs get no
+network, it is `TestAgentProfileLiteralNomadJob`. In `es/app`,
+`TestRealNomadOffersOnlyTheLimitedDockerDriver` shows that a real Nomad refuses
+a privileged container and a capability it is not set up to allow, and
 `TestNomadRuntimePostureCheckRefusesLoosenedDockerLimits` that the readiness
 check refuses a Nomad whose limits are looser. Nomad refuses nothing else that
 the rule names (`.docs/system_overview/configuration.md`, "Known limits of this

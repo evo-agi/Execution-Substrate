@@ -568,9 +568,8 @@ func TestPrivacyIndependentAssuranceDocsContract(t *testing.T) {
 		"fetchjob",
 		"caller-environment aggregates",
 		"successful authenticated public logs",
-		"unbounded opaque",
+		"opaque workload output of at most 64 mib",
 		"universal provider-response",
-		"workload-output limit",
 		"preparedadmission",
 		"ordinary formatting",
 		"ordinary json",
@@ -1141,9 +1140,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"When a listed test panics, the package runs again without it",
 		"They fail the run when a run stops and no listed test reported a failure as it stopped: a test that is not listed, or the time limit of `go test`, stopped it",
 		"They also fail the run when the run of an entry for a subtest starts another test under the path of that entry",
-		"Every `go test` of the gate that runs tests gives each test binary a time limit of 60 minutes instead of the default of 10 of `go test`",
-		"the slowest package, `execution-substrate/scripts`, took up to 1597 seconds, about 27 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-11 after the gate began to run in shards (run 48761307418), and once went past an earlier limit of 20 minutes",
-		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 120 minutes, so the log shows where it hung",
+		"Every `go test` of the gate that runs tests gives each test binary a time limit of 100 minutes instead of the default of 10 of `go test`",
+		"the slowest package, `execution-substrate/scripts`, took up to 3311 seconds, about 55 minutes, in its run on macOS with nothing skipped in the runs of 2026-12-26 (run 51938367743), and went past earlier limits of 20 and of 60 minutes",
+		"A test binary that runs longer panics with the stacks of its goroutines inside the shard job's own limit of 200 minutes, so the log shows where it hung",
 		"After every `go test` that runs tests, the gate names the five slowest top-level tests of each package with the seconds that `go test` reported for them, and it warns on the page of the run when a test binary ran for more than half of its time limit; the warning does not fail the run",
 		"`.github/ci/go_test_gate_selftest.py` checks these behaviors on every run, in the job beside the shards",
 		"It also holds the workflow file by its SHA-256, so every edit of the workflow has to change that value in the same change",
@@ -1165,7 +1164,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"runs the units of the gate for the packages that `./scripts/...` names in the shards of `.github/ci/gate-shards-macos.txt`, with a list of its own: `.github/ci/environment-only-tests-macos.txt`, under the same rules",
 		"The self-check runs in the job of the shard `scripts-gate`, after its units, so that a run of the workflow takes three macOS runners and not four: GitHub runs only a few macOS jobs of an account at a time",
 		"`go_test_gate.py` takes that package pattern as an optional third argument; without it the gate covers every package of the module",
-		"Each macOS shard job has a limit of 120 minutes, so a test binary that hangs there also reaches the gate's limit of 60 minutes inside the job",
+		"Each macOS shard job has a limit of 200 minutes, so a test binary that hangs there also reaches the gate's limit of 100 minutes inside the job",
 		"The job `test on macOS`, the check that the branch rules require, checks the records of those shards in the same way; it runs on `ubuntu-24.04`, because it runs no test and no `go` command",
 		"The self-check holds that workflow file by its SHA-256 as well",
 		"A green macOS run is validation evidence that the tests of those packages that its list does not name pass on that runner image",
@@ -1175,7 +1174,9 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"no CI system introduced",
 		"skips exactly those entries",
 		"a time limit of 40 minutes",
+		"a time limit of 60 minutes",
 		"own limit of 90 minutes",
+		"own limit of 120 minutes",
 		"takes up to 19 minutes on the current tree",
 		"runs the self-check in one job",
 		"runs on the same events",
@@ -1185,7 +1186,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  pull_request:\n  merge_group:\n",
 		"\n  push:\n    branches:\n      - trunk_dev\n",
 		"runs-on: ubuntu-24.04",
-		"timeout-minutes: 120\n",
+		"timeout-minutes: 200\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1241,7 +1242,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  check:\n    name: test on macOS, shard scripts-gate, and check the test gate\n    # Skipped only for a draft pull request; a merge queue run has no pull\n    # request in its event, so it runs. The same in \"shard\".\n    if: github.event.pull_request.draft != true\n",
 		"\n  shard:\n    name: test on macOS, shard ${{ matrix.shard }}\n    if: github.event.pull_request.draft != true\n",
 		"runs-on: macos-26",
-		"timeout-minutes: 120\n",
+		"timeout-minutes: 200\n",
 		"GOTOOLCHAIN: local",
 		"GOFLAGS: -mod=readonly",
 		"go-version-file: go.mod",
@@ -1260,7 +1261,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		"\n  test:\n    name: test on macOS\n    needs: [check, shard]\n    if: always()\n    runs-on: ubuntu-24.04\n",
 		"run: python3 -I -B .github/ci/go_test_gate.py combine \"$ENVIRONMENT_ONLY_TESTS\" \"$TESTED_PACKAGES\" \"$GATE_SHARDS\" \"$RUNNER_TEMP/gate-records\"",
 	)
-	// Each job that runs units of the gate has a limit of 120 minutes: the
+	// Each job that runs units of the gate has a limit of 200 minutes: the
 	// shard jobs of both workflows and the macOS job that runs the shard
 	// scripts-gate. Every other job has a shorter limit of its own. The
 	// limit is a key of the job itself, indented by four spaces: under a
@@ -1269,8 +1270,8 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 		name, text string
 		jobs       int
 	}{{".github/workflows/go.yml", ciWorkflow, 1}, {".github/workflows/go-macos.yml", macOSWorkflow, 2}} {
-		if got := strings.Count(workflow.text, "\n    timeout-minutes: 120\n"); got != workflow.jobs {
-			t.Fatalf("%s has %d jobs with a limit of 120 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 60 minutes", workflow.name, got, workflow.jobs)
+		if got := strings.Count(workflow.text, "\n    timeout-minutes: 200\n"); got != workflow.jobs {
+			t.Fatalf("%s has %d jobs with a limit of 200 minutes, want %d: each job that runs units of the gate needs room for the gate's limit of 100 minutes", workflow.name, got, workflow.jobs)
 		}
 	}
 	// No line of either workflow sources a file (workflowLineSources).
@@ -1316,7 +1317,7 @@ func TestGoToolchainBaselineDocsAndBuildContract(t *testing.T) {
 	// The time limit of each test binary that the gate starts, which the
 	// baseline doc states.
 	assertContainsAll(t, "Go CI gate test binary time limit", mustRead(t, ".github/ci/go_test_gate.py"),
-		"\nTIME_LIMIT = \"60m\"\n",
+		"\nTIME_LIMIT = \"100m\"\n",
 		"command = [\"go\", \"test\", \"-json\", \"-timeout=\" + TIME_LIMIT] + arguments\n",
 		"\nSLOWEST_SHOWN = 5\n",
 		"\nWARN_AFTER_SECONDS = TIME_LIMIT_SECONDS // 2\n",
@@ -6683,7 +6684,7 @@ func TestAdmissionPolicyLayerV0ContractIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "Workstream C record C6 admission policy posture", record,
 		"C6 is the focused ES Admission Policy Layer v0 slice.",
-		"It is a Workstream C admission extension, not the Workstream D CGS/EGS policy-language redesign.",
+		"It is a Workstream C admission extension, not the Workstream D policy-language redesign.",
 		"small ES-owned, replaceable policy-evaluation seam in the shared `:prepare`/`:submit` admission path",
 		"one built-in selected-pattern static-script content policy to prove the seam",
 		"ES remains the final admission-policy gate for ES-bound executions.",
@@ -6775,7 +6776,6 @@ func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
 			"request",
 			"OPA/Rego",
 			"DSL",
-			"CGS `id.conf` reuse",
 			"external evaluator",
 			"Denials remain redacted",
 		)
@@ -6792,7 +6792,6 @@ func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
 		"there is no regex, glob, shell expression, Boolean policy language, OPA/Rego, DSL, customer policy bundle, external evaluator service",
 		"request-supplied policy entry",
 		"CP-supplied policy input",
-		"CGS `id.conf` reuse",
 	)
 
 	assertContainsAll(t, "MVP C6 configurable input non-claims", mvp,
@@ -6805,7 +6804,6 @@ func TestConfigurableAdmissionPolicyInputsAreDocumented(t *testing.T) {
 		"external evaluator service",
 		"CP-defined ES policy input",
 		"request-supplied policy entries",
-		"CGS `id.conf` reuse",
 	)
 }
 
@@ -6960,10 +6958,8 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 	workstreamE := compactDocSection(t, plansRaw, "### Workstream E - Lookup And Config Indirection Reset", "### Workstream F - Runtime Identity Handoff Reset")
 	workstreamF := compactDocSection(t, plansRaw, "### Workstream F - Runtime Identity Handoff Reset", "## Host And Runtime Boundary Rules")
 
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
-	cgsContractSection := compactDocSection(t, contractsRaw, "## 9. CGS Authorization Contract", "## 10. Runtime Identity Handoff Contract")
-	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. CGS boundary")
-	cgsBoundarySection := compactDocSection(t, boundariesRaw, "## 10. CGS boundary", "## 11. Cross-cutting packages that are not service boundaries")
+	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. Retired contract")
+	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. Retired boundary")
 	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
 
 	dIndex := strings.Index(plansRaw, "### Workstream D - Policy And Authorization Reset")
@@ -6981,8 +6977,13 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 		"Workstream E - Lookup And Config Indirection Reset",
 		"Workstream F - Runtime Identity Handoff Reset",
 	)
+	assertContainsAll(t, "PLANS definition of done", plans,
+		"- Policy and authorization ownership is clearly defined.",
+	)
 	assertContainsAll(t, "Workstream D section", workstreamD,
-		"Dependencies: - Workstream A - Workstream C",
+		"- Re-derive policy ownership across EGS and the other services.",
+		"- EGS no longer carries accidental compatibility behavior without documented ownership.",
+		"Dependencies: - Workstream A - Workstream C The current bounded planning direction, with the accepted D1c slice and the Workstream D seams that remain reopened, is in [`.docs/standing_rules/workstream_decisions.md`",
 	)
 	assertContainsAll(t, "Workstream E section", workstreamE,
 		"Dependencies: - Workstream A - Workstream B - Workstream C - Workstream D",
@@ -6998,17 +6999,6 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 		"It does not carry authorization decisions, runtime auth-plan material, or ES runtime handoff facts.",
 	)
 
-	assertContainsAll(t, "CGS contracts section", cgsContractSection,
-		"Provide a direct authorize-only decision boundary for credential-related access.",
-		"ES is not a current CGS consumer in the active ES hot path.",
-		"CGS is a direct authorize-only boundary.",
-		"The authenticated caller identity must equal `workload.workload_identity_id`.",
-		"`requested_capabilities` currently allows only `vault:read`.",
-		"Current authorize responses include no secret material and no runtime auth-plan payload.",
-		"`id.conf` is an active local policy input and current authorize-shape dependency",
-		"final core authorization contract or final policy architecture.",
-	)
-
 	assertContainsAll(t, "EGS boundary section", egsBoundarySection,
 		"Signed signer/artifact runtime-trust publication plus separate EGS-owned publication metadata",
 		"publication metadata remaining separate and outside the signed payload",
@@ -7016,50 +7006,37 @@ func TestPolicyAuthorizationBoundaryClarificationIsDocumented(t *testing.T) {
 		"ES runtime handoff facts",
 	)
 
-	assertContainsAll(t, "CGS boundary section", cgsBoundarySection,
-		"Direct authorize-only decisions for current requested capabilities",
-		"Workload-bound caller/workload identity matching on the live request path",
-		"CGS is active today, but it is not part of the current ES hot path",
-		"caller/workload identity interpretation",
-		"Runtime auth-plan shaping",
-		"Credential material, Vault token material, or JWT-SVID material",
-		"declared complete production policy grammar or final policy architecture",
-	)
-	assertContainsNone(t, "CGS boundary section", cgsBoundarySection,
-		"workload vault configuration shapes",
-	)
-
 	assertContainsAll(t, "ES boundary section", esBoundarySection,
-		"Composition across startup-owned runtime-config references, ARS, and EGS during prepare and submit, with CGS explicitly outside the current hot path",
-		"CGS authorize decisions, policy-approval state, or runtime auth-plan truth as ES hot-path admission inputs, `authority_handoff` facts, `outcome_evidence`, or producer-contract truth",
+		"Composition across startup-owned runtime-config references, ARS, and EGS during prepare and submit - Current runtime-config consumer",
+		"Authorization decisions of another service, policy-approval state, or runtime auth-plan truth as ES hot-path admission inputs, `authority_handoff` facts, `outcome_evidence`, or producer-contract truth",
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` config/startup verifier shapes are residue from earlier admission forms.",
 	)
 
 	assertContainsAll(t, "architecture policy flow", architecture,
+		"### Policy / authorization flow EGS publishes runtime trust. ES consumes no authorization decision from another service.",
+		"```text publish caller -> AGS -> ARS execution caller -> ES -> ARS -> EGS -> Nomad -> Docker ```",
 		"EGS publishes signed runtime trust for signer and artifact trust only, plus separate EGS-owned publication metadata outside the signed payload.",
-		"CGS provides a direct authorize-only surface backed by authenticated caller/workload identity matching and explicit `id.conf` subject records.",
-		"CGS responses remain bounded to decision and audit facts; they do not become runtime auth plans or ES runtime handoff facts.",
-		"CGS is active, but it is intentionally not part of the current ES hot path.",
 		"This current split clarifies today’s boundary only. It does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
 	)
 
 	assertContainsAll(t, "configuration residue note", configuration,
 		"`verification.derivation_attestation.*` and `verification.workload_identity_binding.*` remain required because the current ES startup path still constructs those verifier shapes",
-		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning, not CGS policy truth, and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+		"those two verifier config groups are current configuration/startup-verifier residue, not active shared-kernel authorization meaning and not a settlement of Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
+	)
+
+	assertContainsAll(t, "boundaries residue note", compactText(boundariesRaw),
+		"They do not add active shared-kernel authorization meaning to the current ES hot path.",
 	)
 
 	assertContainsAll(t, "admission model policy split", admissionModel,
-		"ES admission composition remains CGS-independent in the current hot path.",
+		"ES admission consumes no authorization decision from another service.",
 		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
-		"CGS authorize remains outside the current hot path.",
 	)
 
 	assertContainsAll(t, "implementation residue and independence", implementation,
 		"The current `verification.derivation_attestation` and `verification.workload_identity_binding` config groups remain startup verifier residue from earlier admission shapes.",
-		"they do not add active shared-kernel authorization meaning, CGS policy meaning, Workstream E runtime-config ownership, or Workstream F runtime-identity ownership.",
-		"CGS is not a current read dependency of `Prepare` or `Submit`",
-		"`Prepare` does not call CGS or consume a CGS authorize response.",
-		"`Submit` does not call CGS, and `authority_handoff` remains assembled from ES-selected runtime facts rather than CGS authorize output or policy-approval state.",
+		"they do not add active shared-kernel authorization meaning, Workstream E runtime-config ownership, or Workstream F runtime-identity ownership.",
+		"`Submit` assembles `authority_handoff` from ES-selected runtime facts, not from an authorization decision or policy-approval state.",
 	)
 
 	assertContainsAll(t, "lifecycle contracts producer non-authority", lifecycleContracts,
@@ -7072,26 +7049,16 @@ func TestVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
 	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
-	configurationRaw := mustRead(t, ".docs/system_overview/configuration.md")
-	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 
 	recordD := workstreamRecord(t, "D")
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
-	cgsContractSection := compactDocSection(t, contractsRaw, "## 9. CGS Authorization Contract", "## 10. Runtime Identity Handoff Contract")
-	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
-	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. CGS boundary")
-	cgsBoundarySection := compactDocSection(t, boundariesRaw, "## 10. CGS boundary", "## 11. Cross-cutting packages that are not service boundaries")
+	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. Retired contract")
+	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. Retired boundary")
 	architecture := compactText(architectureRaw)
-	configuration := compactText(configurationRaw)
-	admissionModel := compactText(admissionModelRaw)
 
 	assertContainsAll(t, "Workstream D record versioning direction", recordD,
-		"CGS v1 compatibility surface",
-		"EGS v1 compatibility surface",
-		"Semantic expansion requires explicit versioning before implementation.",
-		"`audit.policy_version` and EGS `publication.version` as service-owned audit/publication metadata, not transport/schema/API versioning.",
-		"`id.conf` as current-CGS-v1 compatibility/config residue",
-		"allow/deny plus opaque decision reference and expiry",
+		"- Treat the current `GET /v1/trust-model` route plus wrapper/payload shape as an EGS v1 compatibility surface. Do not semantically widen it in place. Semantic expansion requires explicit versioning before implementation.",
+		"- Treat EGS `publication.version` as service-owned publication metadata, not transport/schema/API versioning.",
+		"- Future policy-input redesign requires explicit Workstream D follow-up.",
 		"D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
 	)
 
@@ -7101,193 +7068,39 @@ func TestVersioningGuardrailBeforeSemanticExpansionIsDocumented(t *testing.T) {
 		"Semantic expansion of the EGS trust surface requires explicit wrapper/payload versioning before implementation; do not widen the current v1 surface in place.",
 	)
 
-	assertContainsAll(t, "CGS contracts versioning guardrail", cgsContractSection,
-		"`audit.policy_version` inside `audit` is CGS audit/evaluation metadata. It is not transport, schema, or API versioning for the current authorize surface.",
-		"The current request/response shape is the live CGS v1 compatibility surface.",
-		"`id.conf` remains current-CGS-v1 compatibility/config residue even while it is active today.",
-		"Semantic expansion of the CGS authorize surface requires explicit versioning before implementation; do not widen the current v1 surface in place.",
-	)
-
 	assertContainsAll(t, "EGS boundary versioning guardrail", egsBoundarySection,
 		"The current route plus wrapper/payload shape are the live EGS v1 compatibility surface.",
 		"`publication.version` and `publication.update_revision` are EGS publication metadata, not trust-contract/schema/API versioning for that surface.",
 		"Semantic expansion of the EGS trust surface requires explicit wrapper/payload versioning before implementation; do not widen the current v1 surface in place.",
 	)
 
-	assertContainsAll(t, "CGS boundary versioning guardrail", cgsBoundarySection,
-		"The current request/response shape is the live CGS v1 compatibility surface.",
-		"`audit.policy_version` is CGS audit/evaluation metadata, not transport/schema/API versioning.",
-		"`id.conf` remains current-CGS-v1 compatibility/config residue even while it is active today.",
-		"Semantic expansion of the CGS authorize surface requires explicit versioning before implementation; do not widen the current v1 surface in place.",
-	)
-
 	assertContainsAll(t, "architecture D1 versioning guardrail", architecture,
-		"The current `GET /v1/trust-model` and `POST /v1/credential/authorize` surfaces are v1 compatibility surfaces.",
-		"`publication.version` and `audit.policy_version` are service-owned metadata, not trust-contract or transport/API versioning.",
-		"D1 preserves that ES consumes no CGS facts.",
-		"allow/deny plus opaque decision reference and expiry",
-		"runtime auth plans, workload-vault fields, runtime-config refs, credential material, or identity-handoff facts.",
-	)
-
-	assertContainsAll(t, "configuration D1 residue note", configuration,
-		"current-CGS-v1 compatibility/config residue for the current authorize surface",
-		"not documented as transport/schema/API versioning or final repo-wide policy language",
-	)
-
-	assertContainsAll(t, "ES boundary D1 guardrail", esBoundarySection,
-		"D1 keeps ES consuming no CGS facts.",
-		"separately versioned bounded authorization fact such as allow/deny plus opaque decision reference and expiry",
-		"`audit.policy_version`",
-		"runtime auth-plan material",
-		"workload-vault fields",
-		"runtime-config refs",
-		"identity-handoff facts",
-	)
-
-	assertContainsAll(t, "admission model D1 guardrail", admissionModel,
-		"D1a preserves that ES consumes no CGS facts.",
-		"any later ES-consumed authorization fact must be separately versioned and bounded",
-		"current CGS v1 authorize shape, subject grammar, or audit fields.",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
+		"The current `GET /v1/trust-model` surface is a v1 compatibility surface. `publication.version` is service-owned metadata, not trust-contract or transport/API versioning.",
 	)
 }
 
-func TestCGSV2AuthorizeContractDesignIsDocumented(t *testing.T) {
-	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
-	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
-	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
-	configurationRaw := mustRead(t, ".docs/system_overview/configuration.md")
-	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
+// ES consumes no authorization decision from another service. If it later
+// does, the decision may reach it only as a separately versioned fact with a
+// closed list of contents, and four documents state that rule.
+func TestConsumedAuthorizationFactStaysVersionedAndBounded(t *testing.T) {
+	const contents = "carries only allow/deny, an opaque decision reference, and expiry or another bounded freshness indicator if justified."
 
-	recordD := workstreamRecord(t, "D")
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
-	cgsContractSection := compactDocSection(t, contractsRaw, "## 9. CGS Authorization Contract", "## 10. Runtime Identity Handoff Contract")
-	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
-	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. CGS boundary")
-	cgsBoundarySection := compactDocSection(t, boundariesRaw, "## 10. CGS boundary", "## 11. Cross-cutting packages that are not service boundaries")
-	architecture := compactText(architectureRaw)
-	configuration := compactText(configurationRaw)
-	admissionModel := compactText(admissionModelRaw)
-
-	assertContainsAll(t, "Workstream D1b design-only plan", recordD,
-		"D1b is an accepted docs/tests-only slice on that seam",
-		"keep the current `POST /v1/credential/authorize` route and wire shape as CGS v1 compatibility",
-		"define any future CGS v2 authorize contract only at design level",
-		"require explicit versioning before any behavior change lands",
-		"allow/deny, an opaque decision reference, and expiry or another bounded freshness indicator if justified",
-		"audit/evaluation metadata on that fact remains non-authoritative outside CGS",
-		"runtime auth plans",
-		"Vault token material",
-		"JWT-SVIDs",
-		"credential payloads",
-		"scheduler facts",
-		"ES lifecycle/admission facts",
-		"runtime-config refs",
-		"workload-zone Vault ownership facts",
-		"identity-handoff facts",
-		"Control Plane review/approval/checkpoint/finalization semantics",
-		"does not rewrite its grammar or evaluation",
-		"does not expand EGS beyond signer/artifact runtime-trust publication",
-		"D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+	assertContainsAll(t, "Workstream D record", workstreamRecord(t, "D"),
+		"- ES consumes no authorization decision from another service. If it later does, the decision must reach ES as a separately versioned, bounded authorization fact that "+contents+" Any audit/evaluation metadata on that fact is non-authoritative outside the service that decided.",
+		"- That authorization fact must not carry runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler facts, ES lifecycle/admission facts, runtime-config refs, workload-zone Vault ownership facts, identity-handoff facts, or Control Plane review/approval/checkpoint/finalization semantics.",
 	)
-
-	assertContainsAll(t, "CGS D1b contract design", cgsContractSection,
-		"D1b is design-only and docs/tests-only.",
-		"It does not implement CGS v2 or change the current `POST /v1/credential/authorize` route, DTO, wire shape, or `id.conf` evaluation behavior.",
-		"The current `POST /v1/credential/authorize` request/response shape therefore remains the live CGS v1 compatibility surface until an explicitly versioned replacement exists.",
-		"If a future CGS v2 authorize contract is implemented, it must be explicitly versioned before behavior changes land.",
-		"allow/deny result",
-		"opaque decision reference",
-		"expiry or another bounded freshness indicator if justified",
-		"audit/evaluation metadata that remains non-authoritative outside CGS",
-		"runtime auth plans",
-		"Vault token material",
-		"JWT-SVIDs",
-		"credential payloads",
-		"scheduler facts",
-		"ES lifecycle/admission facts",
-		"runtime-config refs",
-		"workload-zone Vault ownership facts",
-		"identity-handoff facts",
-		"Control Plane review/approval/checkpoint/finalization semantics",
-		"ES remains a non-consumer in D1b.",
-		"`id.conf` evaluation behavior",
-		"D1b does not expand EGS beyond signer/artifact runtime-trust publication and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
+	assertContainsAll(t, "architecture policy flow", compactText(mustRead(t, ".docs/system_overview/architecture.md")),
+		"- If a later slice lets ES consume an authorization decision of another service, it must do so through a separately versioned, bounded authorization fact that "+contents,
+		"- That fact must not carry runtime auth plans, workload-vault fields, Vault token material, JWT-SVIDs, credential payloads, scheduler facts, ES lifecycle/admission facts, runtime-config refs, workload-zone Vault ownership facts, identity-handoff facts, or Control Plane review/approval/checkpoint/finalization semantics.",
 	)
-
-	assertContainsAll(t, "CGS D1b boundary design", cgsBoundarySection,
-		"Scheduler facts or ES lifecycle/admission facts",
-		"Runtime-config refs or workload-zone Vault ownership facts",
-		"Credential material, Vault token material, or JWT-SVID material",
-		"Credential payloads",
-		"Control Plane review/approval/checkpoint/finalization semantics",
-		"D1b is design-only and docs/tests-only.",
-		"The current `POST /v1/credential/authorize` shape remains CGS v1 compatibility",
-		"any future CGS v2 authorize contract must be explicitly versioned before behavior changes land",
-		"D1b keeps ES as a non-consumer.",
-		"allow/deny, opaque decision reference, expiry or another bounded freshness indicator if justified",
-		"audit/evaluation metadata that remains non-authoritative outside CGS",
-		"D1b does not rewrite the current `id.conf` grammar or evaluation and does not expand EGS beyond signer/artifact runtime-trust publication.",
+	assertContainsAll(t, "ES boundary", compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 8. ES boundary", "## 9. EGS boundary"),
+		"- ES consumes no authorization decision from another service. If a later slice adds one as an ES admission input, it must use a separately versioned bounded authorization fact that "+contents,
+		"- That fact must not carry runtime auth-plan material, workload-vault fields, runtime-config refs, credential material, identity-handoff facts, JWT-SVIDs, credential payloads, scheduler facts, ES lifecycle/admission facts, workload-zone Vault ownership facts, or Control Plane review/approval/checkpoint/finalization semantics.",
 	)
-
-	assertContainsAll(t, "architecture D1b design guardrail", architecture,
-		"D1 preserves that ES consumes no CGS facts.",
-		"D1b keeps any future CGS v2 authorize contract design-only.",
-		"allow/deny, opaque decision reference, and expiry or another bounded freshness indicator if justified",
-		"audit/evaluation metadata remaining non-authoritative outside CGS",
-		"Vault token material",
-		"JWT-SVIDs",
-		"credential payloads",
-		"scheduler facts",
-		"ES lifecycle/admission facts",
-		"workload-zone Vault ownership facts",
-		"Control Plane review/approval/checkpoint/finalization semantics",
-		"D1b does not expand EGS beyond signer/artifact runtime-trust publication.",
-		"This current split clarifies today’s boundary only. It does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
-	)
-
-	assertContainsAll(t, "configuration D1b id.conf residue note", configuration,
-		"that checked-in file and `policy.id_conf_path` are current-CGS-v1 compatibility/config residue for the current authorize surface",
-		"D1b does not rewrite the current `id.conf` grammar or evaluation and does not promote `id.conf` into repo-wide future policy language",
-	)
-
-	assertContainsAll(t, "ES boundary D1b non-consumer guardrail", esBoundarySection,
-		"D1 keeps ES consuming no CGS facts.",
-		"D1b keeps that future fact design-only.",
-		"allow/deny, opaque decision reference, expiry or another bounded freshness indicator if justified",
-		"audit/evaluation metadata that remains non-authoritative outside CGS",
-		"JWT-SVIDs",
-		"credential payloads",
-		"scheduler facts",
-		"ES lifecycle/admission facts",
-		"workload-zone Vault ownership facts",
-		"Control Plane review/approval/checkpoint/finalization semantics",
-	)
-
-	assertContainsAll(t, "admission model D1b design-only guardrail", admissionModel,
-		"D1a preserves that ES consumes no CGS facts.",
-		"D1b keeps any future CGS v2 authorize contract design-only.",
-		"allow/deny, opaque decision reference, and expiry or another bounded freshness indicator if justified",
-		"audit/evaluation metadata remaining non-authoritative outside CGS",
-		"runtime auth plans",
-		"scheduler facts",
-		"ES lifecycle/admission facts",
-		"runtime-config refs",
-		"workload-zone Vault ownership facts",
-		"identity-handoff facts",
-		"Control Plane review/approval/checkpoint/finalization semantics",
-		"This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
-	)
-
-	assertContainsAll(t, "EGS D1b non-expansion contract", egsContractSection,
-		"D1b does not expand this EGS surface.",
-		"EGS remains signer/artifact runtime-trust publication plus separate EGS-owned publication metadata only.",
-	)
-
-	assertContainsAll(t, "EGS D1b non-expansion boundary", egsBoundarySection,
-		"D1b does not expand the EGS boundary.",
-		"EGS remains signer/artifact runtime-trust publication plus separate EGS-owned publication metadata only.",
-		"D1b keeps that surface design-stable at signer/artifact runtime trust only",
+	assertContainsAll(t, "admission model", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
+		"ES composes ARS discovery plus evidence/payload refs, aggregate evidence verification, narrow shared execution/runtime claims from `internal/contracts/evidence`, EGS runtime-trust output, the configured workload-zone Vault runtime-config reference/blob, and caller authentication plus configured SPIFFE allowlist authorization. |",
+		"- ES admission consumes no authorization decision from another service. Workstream D may later redesign policy/authorization ownership, but any later ES-consumed authorization fact must be separately versioned and bounded: it is limited to allow/deny, an opaque decision reference, and expiry or another bounded freshness indicator if justified, and any audit/evaluation metadata on it is non-authoritative outside the service that decided.",
+		"It must not carry runtime auth plans, scheduler facts, ES lifecycle/admission facts, runtime-config refs, workload-zone Vault ownership facts, identity-handoff facts, or Control Plane review/approval/checkpoint/finalization semantics. This decision does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
 	)
 }
 
@@ -7299,9 +7112,9 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
 
 	recordD := workstreamRecord(t, "D")
-	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	egsContractSection := compactDocSection(t, contractsRaw, "## 8. EGS Policy Contract", "## 9. Retired contract")
 	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
-	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. CGS boundary")
+	egsBoundarySection := compactDocSection(t, boundariesRaw, "## 9. EGS boundary", "## 10. Retired boundary")
 	architecture := compactText(architectureRaw)
 	configuration := compactText(configurationRaw)
 	admissionModel := compactText(admissionModelRaw)
@@ -7315,25 +7128,15 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"EGS publication metadata remains outside the signed runtime-trust payload",
 		"`publication.version` remains service-owned publication metadata rather than trust-contract/schema/API versioning",
 		"signed runtime-trust payload facts, unsigned publication/discovery metadata, compatibility routing or API version, and non-authoritative service metadata",
-		"CGS authorization decisions",
-		"runtime auth plans",
-		"Vault token material",
-		"JWT-SVIDs",
-		"credential payloads",
-		"scheduler truth",
-		"ES lifecycle/admission truth",
-		"runtime-config refs",
-		"workload-zone Vault ownership facts",
-		"runtime identity handoff facts",
-		"AGS/ARS artifact-publication authority",
+		"That future D1c wrapper design must not carry authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
 		"ES consuming EGS only for signer/artifact runtime trust",
-		"ES consuming no CGS facts",
 		"does not reopen the accepted Workstream A/B/C decisions",
 		"does not change the Workstream B AGS/ARS artifact publication/storage/discoverability decision or the Workstream C ES admission/runtime public model",
 		"does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
 	)
 
 	assertContainsAll(t, "EGS D1c contract design", egsContractSection,
+		"EGS remains signer/artifact runtime-trust publication plus separate EGS-owned publication metadata only.",
 		"D1c is design-only and docs/tests-only.",
 		"It does not implement EGS v2 or change the current `GET /v1/trust-model` route, wrapper, signed `runtime_trust` payload shape, or signing behavior.",
 		"The current `GET /v1/trust-model` route plus wrapper/payload shape therefore remains the live EGS v1 compatibility surface until an explicitly versioned replacement exists.",
@@ -7347,7 +7150,7 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 		"compatibility routing or API version",
 		"non-authoritative service metadata",
 		"That future wrapper must not carry:",
-		"CGS authorization decisions",
+		"That future wrapper must not carry: - authorization decisions - Control Plane",
 		"Control Plane review/approval/checkpoint/finalization semantics",
 		"runtime auth plans",
 		"Vault token material",
@@ -7362,21 +7165,23 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "EGS D1c boundary design", egsBoundarySection,
+		"EGS remains signer/artifact runtime-trust publication plus separate EGS-owned publication metadata only.",
+		"D1c keeps that surface design-stable at signer/artifact runtime trust only; it does not add authorization, runtime-config, runtime-identity, or orchestration semantics to EGS.",
 		"D1c keeps any future EGS versioned trust wrapper design-only.",
 		"ES continues to consume EGS only for signed signer/artifact runtime trust, while EGS publication metadata remains unsigned service-owned metadata outside that payload.",
 		"D1c is design-only and docs/tests-only.",
 		"It does not implement EGS v2 or change the current `GET /v1/trust-model` route, wrapper, signed `runtime_trust` payload, or signing behavior.",
 		"Any future EGS semantic expansion requires explicit wrapper/payload/versioning before implementation.",
 		"Any future versioned EGS trust wrapper must distinguish signed runtime-trust payload facts, unsigned publication/discovery metadata, compatibility routing or API version, and non-authoritative service metadata.",
-		"That future wrapper must not carry CGS authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
+		"That future wrapper must not carry authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
 	)
 
 	assertContainsAll(t, "architecture D1c guardrail", architecture,
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only.",
 		"The current `GET /v1/trust-model` route plus wrapper/payload shape remain the EGS v1 compatibility surface until an explicitly versioned replacement exists.",
 		"Any future EGS versioned trust wrapper must distinguish signed runtime-trust payload facts, unsigned publication/discovery metadata, compatibility routing or API version, and non-authoritative service metadata.",
-		"That hypothetical future wrapper must not carry CGS authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
-		"D1c keeps ES consuming EGS only for signer/artifact runtime trust from the signed payload and keeps ES consuming no CGS facts.",
+		"That hypothetical future wrapper must not carry authorization decisions, Control Plane review/approval/checkpoint/finalization semantics, runtime auth plans, Vault token material, JWT-SVIDs, credential payloads, scheduler truth, ES lifecycle/admission truth, runtime-config refs, workload-zone Vault ownership facts, runtime identity handoff facts, or AGS/ARS artifact-publication authority.",
+		"D1c keeps ES consuming EGS only for signer/artifact runtime trust from the signed payload.",
 		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics, does not change the accepted Workstream C ES admission/runtime public model, and does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
 	)
 
@@ -7387,7 +7192,6 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 	)
 
 	assertContainsAll(t, "ES boundary D1c guardrail", esBoundarySection,
-		"D1 keeps ES consuming no CGS facts.",
 		"D1c keeps ES consuming EGS only for signed signer/artifact runtime trust.",
 		"EGS publication metadata remains outside the signed payload and outside ES hot-path admission facts.",
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only and requires explicit wrapper/payload/versioning before implementation.",
@@ -7397,99 +7201,20 @@ func TestEGSVersionedRuntimeTrustWrapperDesignIsDocumented(t *testing.T) {
 	assertContainsAll(t, "admission model D1c guardrail", admissionModel,
 		"D1c keeps any future EGS versioned runtime-trust wrapper design-only.",
 		"ES continues to consume EGS only for signed signer/artifact runtime trust, and EGS publication metadata remains outside the signed payload and outside ES hot-path admission facts.",
-		"Any future EGS semantic expansion must use explicit wrapper/payload/versioning before implementation and must not import CGS decisions, runtime-config ownership, runtime identity handoff, AGS/ARS artifact-publication authority, or Control Plane orchestration semantics into the EGS trust surface.",
+		"Any future EGS semantic expansion must use explicit wrapper/payload/versioning before implementation and must not import authorization decisions, runtime-config ownership, runtime identity handoff, AGS/ARS artifact-publication authority, or Control Plane orchestration semantics into the EGS trust surface.",
 		"D1c does not change the accepted Workstream B artifact publication/storage/discoverability semantics or the accepted Workstream C ES admission/runtime public model.",
 		"This decision still does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
 	)
 }
 
-func TestIDConfCompatibilityDowngradeIsDocumented(t *testing.T) {
-	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
-	boundariesRaw := mustRead(t, ".docs/system_overview/boundaries.md")
-	architectureRaw := mustRead(t, ".docs/system_overview/architecture.md")
-	configurationRaw := mustRead(t, ".docs/system_overview/configuration.md")
-	admissionModelRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
-
-	recordD := workstreamRecord(t, "D")
-	cgsContractSection := compactDocSection(t, contractsRaw, "## 9. CGS Authorization Contract", "## 10. Runtime Identity Handoff Contract")
-	esBoundarySection := compactDocSection(t, boundariesRaw, "## 8. ES boundary", "## 9. EGS boundary")
-	cgsBoundarySection := compactDocSection(t, boundariesRaw, "## 10. CGS boundary", "## 11. Cross-cutting packages that are not service boundaries")
-	architecture := compactText(architectureRaw)
-	configuration := compactText(configurationRaw)
-	admissionModel := compactText(admissionModelRaw)
-
-	assertContainsAll(t, "Workstream D1d design-only plan", recordD,
-		"D1d is an accepted docs/tests-only slice on that seam",
-		"keep checked-in `cgs/policy/id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as current-CGS-v1 compatibility/config residue only",
-		"`id.conf` is not a shared policy language",
-		"not an ES admission policy input",
-		"not an EGS trust input",
-		"not a Control Plane review/approval/checkpoint/finalization policy input",
-		"not an Infrastructure Manager readiness/profile/support-bundle authority input",
-		"keeps the current CGS v1 subject grammar local to current CGS v1 evaluation",
-		"keeps the checked-in `cgs/policy/id.conf` baseline as implementation/config residue rather than future product policy architecture",
-		"keeps `policy.id_conf_path` as a CGS-local current-v1 configuration pointer rather than a repo-wide policy registry",
-		"must not move `id.conf` into runtime-config ownership before Workstream E or fold it into runtime-identity handoff before Workstream F",
-		"Future policy-input redesign requires explicit Workstream D follow-up and, if it changes CGS semantics, a versioned CGS contract.",
-		"D1d does not change CGS v1 authorize behavior, does not implement CGS v2, and does not change EGS, ES admission, Workstream E runtime-config ownership, or Workstream F runtime-identity handoff.",
-	)
-
-	assertContainsAll(t, "Workstream D record checkpoint status", recordD,
+func TestWorkstreamDCheckpointIsDocumented(t *testing.T) {
+	assertContainsAll(t, "Workstream D record checkpoint status", workstreamRecord(t, "D"),
 		"D0-D1d completed the guardrail/design phase.",
 		"Workstream D remains open;",
 		"future EGS versioned contracts and the long-term policy-input model remain reopened seams.",
-		"The CGS authorize DTO and `id.conf` are not reopened seams: they go with CGS.",
 		"Those remaining D seams are non-blocking follow-ups for Workstream E planning.",
 		"No D2 behavior-changing slice is required before Workstream E planning.",
 		"D1 does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff.",
-	)
-
-	assertContainsAll(t, "CGS D1d contract seam", cgsContractSection,
-		"`id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` remain local to current CGS v1 evaluation only.",
-		"They are not a shared policy language, not ES admission policy truth, not EGS trust truth, not Control Plane review/approval/checkpoint/finalization policy truth, and not Infrastructure Manager readiness/profile/support-bundle authority truth.",
-		"`policy.id_conf_path` remains a CGS-local configuration pointer for current v1 only. It is not a repo-wide policy registry.",
-		"`id.conf` must not move into runtime-config ownership before Workstream E and must not fold into runtime-identity handoff before Workstream F.",
-		"The checked-in `cgs/policy/id.conf` baseline is implementation/config residue, not future product policy architecture.",
-		"D1d is design-only and docs/tests-only.",
-		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change the current `id.conf` grammar, `policy.id_conf_path`, or checked-in `cgs/policy/id.conf` baseline.",
-		"Future policy-input redesign requires explicit Workstream D follow-up and, if it changes CGS semantics, a versioned CGS contract.",
-	)
-
-	assertContainsAll(t, "CGS D1d boundary seam", cgsBoundarySection,
-		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as CGS-local current-v1 compatibility/config residue rather than a shared policy language or repo-wide policy registry.",
-		"D1d keeps those surfaces out of ES admission policy truth, EGS trust truth, Control Plane review/approval/checkpoint/finalization policy truth, and Infrastructure Manager readiness/profile/support-bundle authority truth.",
-		"D1d keeps `id.conf` out of Workstream E runtime-config ownership and Workstream F runtime-identity handoff.",
-		"D1d is design-only and docs/tests-only.",
-		"It does not change current `POST /v1/credential/authorize` behavior, does not implement CGS v2, and does not change EGS trust semantics, ES admission behavior, Workstream E runtime-config ownership, or Workstream F runtime-identity handoff.",
-	)
-
-	assertContainsAll(t, "architecture D1d seam", architecture,
-		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` as current-CGS-v1 compatibility/config residue local to CGS v1 evaluation only.",
-		"They are not a shared policy language, not ES admission policy input, not EGS trust input, not Control Plane review/approval/checkpoint/finalization policy input, and not Infrastructure Manager readiness/profile/support-bundle authority input.",
-		"D1d keeps `id.conf` out of Workstream E runtime-config ownership and Workstream F runtime-identity handoff.",
-		"Future policy-input redesign requires explicit Workstream D follow-up and a versioned CGS contract if CGS semantics change.",
-	)
-
-	assertContainsAll(t, "configuration D1d seam", configuration,
-		"`policy.id_conf_path` remains a CGS-local current-v1 configuration pointer only. It is not a repo-wide policy registry, runtime-config owner surface, or runtime-identity handoff input.",
-		"the current `id.conf` grammar and checked-in baseline remain local to current CGS v1 evaluation only",
-		"they are not ES admission policy truth",
-		"they are not EGS trust truth",
-		"they are not Control Plane review/approval/checkpoint/finalization policy truth",
-		"they are not Infrastructure Manager readiness/profile/support-bundle authority truth",
-		"D1d does not move `id.conf` into Workstream E runtime-config ownership or Workstream F runtime-identity handoff",
-	)
-
-	assertContainsAll(t, "ES boundary D1d non-consumer seam", esBoundarySection,
-		"D1 keeps ES consuming no CGS facts.",
-		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` outside the ES admission model.",
-		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth, runtime-config ownership input, or runtime-identity handoff input.",
-	)
-
-	assertContainsAll(t, "admission model D1d seam", admissionModel,
-		"D1d keeps `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path` outside the ES admission model.",
-		"They remain CGS-local current-v1 compatibility/config residue, not ES admission policy truth, runtime-config ownership input, or runtime-identity handoff input.",
-		"D1d does not implement CGS v2, does not change EGS trust semantics, does not change ES admission behavior, and still does not settle Workstream E runtime-config ownership or Workstream F runtime-identity handoff ownership.",
 	)
 }
 
@@ -7549,7 +7274,8 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 
 	assertContainsAll(t, "runtime-config ownership decision summary", decision,
 		"E0 documents the current ownership model before any behavior-changing Workstream E implementation.",
-		"Runtime-config semantics are owned by the runtime-config contract surface, not by ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
+		"Runtime-config semantics are owned by the runtime-config contract surface, not by ARS blob mechanics, ES startup placement, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
+		"- EGS publication metadata does not own runtime-config semantics.",
 		"The current typed shared schema for workload-zone Vault runtime config is `internal/contracts/runtimeconfig`.",
 		"ARS owns blob storage and blob read by digest.",
 		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
@@ -7568,11 +7294,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 
 	dExclusions := compactDocSection(t, decisionRaw, "## 6. Required D exclusions", "## 7. Workstream F stop lines")
 	assertContainsAll(t, "runtime-config ownership D exclusions", dExclusions,
-		"CGS authorize output",
-		"`id.conf`",
-		"`policy.id_conf_path`",
-		"`audit.policy_version`",
-		"EGS `publication.version`",
+		"None of the following are runtime-config authority: - EGS `publication.version`",
 		"EGS unsigned publication metadata",
 		"AGS `policy_decisions`",
 		"ES retained bundles",
@@ -7601,7 +7323,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 	assertContainsAll(t, "system contracts runtime-config E0 alignment", runtimeConfigContract,
 		"`runtime_config_ownership.md`",
 		"There is no ACS hop in the runtime-config path.",
-		"Runtime-config semantics are owned by the runtime-config contract surface",
+		"- Runtime-config semantics are owned by the runtime-config contract surface, not by ARS blob mechanics, ES startup placement, EGS publication metadata, IM profiles, support bundles, or CP orchestration.",
 		"Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff.",
 		"ES is the current runtime-config consumer and lookup orchestrator during `:prepare` and `:submit`.",
 		"ARS owns blob storage and retrieval by digest only. ARS does not own workload-zone Vault runtime-config semantics.",
@@ -7613,7 +7335,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 	assertContainsAll(t, "system boundaries runtime-config E0 alignment", runtimeConfigBoundary,
 		"Runtime-config semantics for the current workload-zone Vault reference/blob surface",
 		"ARS blob mechanics as semantic ownership of workload-zone Vault config",
-		"Runtime-config authority from CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, or CP review/approval/checkpoint/finalization state",
+		"Runtime-config authority from EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles, ES `outcome_evidence`, ES `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, or CP review/approval/checkpoint/finalization state",
 		"Vault tokens, JWT-SVIDs, secret payloads, leases, Codex credential material, or runtime identity handoff",
 		"No ACS hop exists in the current runtime-config path",
 		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref` is compatibility/config residue on a reopened ownership seam.",
@@ -7634,7 +7356,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 		"ES startup config currently carries the required workload-zone Vault runtime-config reference as compatibility/config residue on a reopened ownership seam",
 		"does that runtime-config lookup directly, with no ACS hop",
 		"`internal/contracts/runtimeconfig` owns the typed semantics, ARS owns blob storage/read by digest",
-		"ARS blob mechanics, ES startup placement, CGS, EGS publication metadata, IM profiles, support bundles, CP orchestration state, and evidence/report artifacts are not runtime-config authority.",
+		"ARS blob mechanics, ES startup placement, EGS publication metadata, IM profiles, support bundles, CP orchestration state, and evidence/report artifacts are not runtime-config authority.",
 		"ES startup-config placement of `runtime_config.workload_zone_vault_config_ref`, the digest-only ref shape, and `workload_vault_auth.default_mode` are compatibility/config residue or bounded current surfaces for Workstream E",
 	)
 
@@ -7658,7 +7380,7 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 		"`authority_handoff.runtime_config_refs` is non-secret handoff evidence only.",
 		"Workload-zone Vault runtime-config lookup | `bounded slice rule`",
 		"Current `authority_handoff.runtime_config_refs` digest evidence",
-		"Do not treat ARS blob mechanics, ES startup placement, CGS authorize output, EGS publication metadata, IM profiles, support bundles, logs, traces, reports, retained bundles, `.out` artifacts, CP review/approval/checkpoint/finalization state, `authority_handoff`, or `outcome_evidence` as runtime-config authority.",
+		"Do not treat ARS blob mechanics, ES startup placement, EGS publication metadata, IM profiles, support bundles, logs, traces, reports, retained bundles, `.out` artifacts, CP review/approval/checkpoint/finalization state, `authority_handoff`, or `outcome_evidence` as runtime-config authority.",
 	)
 
 	assertContainsAll(t, "execution lifecycle prepare runtime-config E0 alignment", prepareContract,
@@ -7678,47 +7400,12 @@ func TestRuntimeConfigOwnershipDecisionIsDocumented(t *testing.T) {
 		"Runtime-config semantics live in `internal/contracts/runtimeconfig`; ARS owns blob storage/read by digest only; ES is the current consumer and lookup orchestrator.",
 		"That startup rule is a typed reference-availability guarantee, not a startup blob-fetch guarantee and not final runtime-config ownership by ES startup config.",
 		"There is no ACS hop in this runtime-config path.",
-		"CGS is not a current read dependency of `Prepare` or `Submit`",
 		"`workload_vault_auth.default_mode` is current ES config residue and bounded current behavior, not a generalized runtime-auth-plan contract.",
 	)
 
 	assertContainsAll(t, "Workstream E record E0 global docs", recordE,
 		"E0 preserves `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `control-plane-normal-shell/v1`, CP compatibility, and M6 support-bundle inputs.",
 	)
-}
-
-func TestRuntimeConfigOwnershipKeepsESCGSOutOfESInternal(t *testing.T) {
-	forbidden := []string{
-		"execution-substrate/cgs",
-		"credential-governance",
-		"/v1/credential/authorize",
-		"id.conf",
-		"id_conf_path",
-	}
-
-	for _, root := range []string{"es", "internal"} {
-		if err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if info.IsDir() {
-				return nil
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			text := string(data)
-			for _, phrase := range forbidden {
-				if strings.Contains(text, phrase) {
-					t.Fatalf("%s must not contain ES/internal CGS or id.conf dependency phrase %q", path, phrase)
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("walk %s: %v", root, err)
-		}
-	}
 }
 
 func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
@@ -7774,6 +7461,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"SPIRE owns JWT-SVID issuance.",
 		"Vault owns token, secret, and lease issuance after workload-side login.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
+		"- EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` do not own runtime identity or credentials.",
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy.",
 		"Capability validation remains behavior-based and local to validation boundaries",
 		"Workload-visible discovery is explicit while implementation remains platform-owned.",
@@ -7796,12 +7484,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 
 	dExclusions := compactDocSection(t, decisionRaw, "## 6. Required D exclusions", "## 7. Required E exclusions")
 	assertContainsAll(t, "runtime-identity D exclusions", dExclusions,
-		"CGS authorize output",
-		"`id.conf`",
-		"`policy.id_conf_path`",
-		"`audit.policy_version`",
-		"CGS v1/v2 design docs",
-		"EGS `publication.version`",
+		"None of the following are runtime-identity or credential authority: - EGS `publication.version`",
 		"EGS unsigned publication metadata",
 		"AGS `policy_decisions`",
 		"These exclusions preserve the accepted D0-D1d guardrails.",
@@ -7840,8 +7523,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"`GET /v1/executions:contract`",
 		"`POST /v1/executions:prepare`",
 		"runtime-config schema/source files or ownership",
-		"ES-to-CGS dependency",
-		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` behavior",
+		"- ARS blob APIs - EGS behavior - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` behavior",
 		"SPIRE/Vault handoff implementation",
 		"reserved runtime paths",
 		"runtime helper behavior",
@@ -7862,7 +7544,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"Runtime identity handoff is currently ES-selected and platform-delivered.",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
-		"CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` are not runtime-identity or credential authority.",
+		"- EGS `publication.version`, EGS unsigned publication metadata, and AGS `policy_decisions` are not runtime-identity or credential authority.",
 		"Retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state remain evidence/projection",
 		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 	)
@@ -7873,7 +7555,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"Raw SPIRE socket exposure to workloads",
 		"JWT-SVID issuance or payload brokerage",
 		"Vault token, secret, or lease issuance after workload-side login",
-		"Runtime identity or credential authority from CGS authorize output",
+		"Runtime identity or credential authority from EGS `publication.version`, EGS unsigned publication metadata,",
 		"`EXEC_WORKLOAD_IDENTITY_ENDPOINT` is the bounded workload-visible discovery contract only.",
 		"Helper start as `0:0`, Nomad task `User: \"0:0\"`, fixed workload `10000:10000`, helper-private SPIRE traversal, and current reserved runtime paths are bounded or compatibility-heavy first-slice surfaces.",
 		"The long-term runtime-identity owner, helper/root/task-user model, SPIRE selector posture, Vault posture, and reserved-path architecture",
@@ -7910,6 +7592,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"F0 does not change runtime-config ownership from E0/E1",
 		"Runtime identity handoff ownership | `bounded slice rule`",
 		"Do not reinterpret `EXEC_WORKLOAD_IDENTITY_ENDPOINT` as raw SPIRE socket exposure, Vault token brokerage, runtime-config authority, or a secret payload.",
+		"- Do not treat EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob mechanics, digest-only runtime-config refs, `workload_vault_auth.default_mode`, retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, or CP review/approval/checkpoint/finalization state as runtime-identity or credential authority.",
 	)
 
 	assertContainsAll(t, "execution lifecycle runtime-identity F0 alignment", lifecycleRuntimeIdentity,
@@ -7923,6 +7606,7 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 		"Current helper/root/Nomad task user/SPIRE traversal/reserved-path surfaces are bounded or compatibility-heavy, not final generalized architecture.",
 		"Runtime-config refs, `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics, digest-only runtime-config refs, and `workload_vault_auth.default_mode` are not runtime-identity or credential authority.",
+		"- EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles, support bundles, logs, traces, reports, `.out` artifacts, and CP review/approval/checkpoint/finalization state are not runtime-identity or credential authority.",
 	)
 	assertContainsAll(t, "execution lifecycle authority handoff F0 alignment", authorityHandoffContract,
 		"F0 classifies `authority_handoff` as non-secret runtime-handoff evidence only.",
@@ -7938,40 +7622,6 @@ func TestRuntimeIdentityHandoffOwnershipDecisionIsDocumented(t *testing.T) {
 		"`authority_handoff`, `outcome_evidence`, retained bundles, support bundles, logs, traces, reports, profiles, and `.out` artifacts remain non-authority evidence/projection",
 		"ES does not broker Vault tokens, Vault secrets, JWT-SVID payloads, leases, Codex credential material, or credential payloads.",
 	)
-}
-
-func TestRuntimeIdentityKeepsESCGSOutOfESInternal(t *testing.T) {
-	forbidden := []string{
-		"execution-substrate/cgs",
-		"credential-governance",
-		"/v1/credential/authorize",
-		"id.conf",
-		"id_conf_path",
-	}
-
-	for _, root := range []string{"es", "internal"} {
-		if err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if info.IsDir() {
-				return nil
-			}
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			text := string(data)
-			for _, phrase := range forbidden {
-				if strings.Contains(text, phrase) {
-					t.Fatalf("%s must not contain ES/internal CGS or id.conf dependency phrase %q", path, phrase)
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("walk %s: %v", root, err)
-		}
-	}
 }
 
 func TestResultSurfaceClassificationStaysConsistent(t *testing.T) {
@@ -8115,6 +7765,57 @@ func TestRetainedResultBundleClarificationIsDocumented(t *testing.T) {
 	)
 }
 
+// TestReadingRetainedResultAsUntrustedDataIsDocumented pins the untrusted-result
+// rule and its two commands beside the retained-result contract text around
+// them.
+func TestReadingRetainedResultAsUntrustedDataIsDocumented(t *testing.T) {
+	contractsPath := ".docs/execution_lifecycle/contracts.md"
+	runbookPath := ".docs/supported_local_cp_consumer_runbook.md"
+	contractsRaw := mustRead(t, contractsPath)
+	runbookRaw := mustRead(t, runbookPath)
+
+	before := compactDocSection(t, contractsRaw, "### Runtime output convention", "### Reading a result safely")
+	assertContainsAll(t, contractsPath+" retained result neighbours", before,
+		"ES packages retained result content opaquely and does not parse Control Plane semantics, checkpoint decisions,",
+		"review outcomes, or finalization metadata from those files.",
+		"Host staging paths, Nomad allocation IDs, and Docker bind-mount sources are not part of the client-facing result contract.",
+	)
+	reading := compactDocSection(t, contractsRaw, "### Reading a result safely", "### Lookup and retention contract")
+	assertDocTextIs(t, contractsPath+" reading a result safely", "TestReadingRetainedResultAsUntrustedDataIsDocumented", reading, []string{
+		"### Reading a result safely",
+		"Treat a result as data from somebody else. Git reads the settings of the repository it is started in, some of which name programs it starts, such as",
+		"`core.fsmonitor` and `diff.external`, so a person, script or editor running `git status` or `git diff` there can run a program",
+		"the workload chose outside the sandbox;",
+		"the same holds for an editor or build tool started in the folder. To take commits out, clone with",
+		"`git clone --no-local --no-checkout /path/to/result /path/to/clean` and work in the clone.",
+		"Git tries to ignore the hooks and dangerous settings of a repository it clones from, and `--no-local` makes it do so for a folder of your own too.",
+		"Unpack the bundle as yourself; don't add the folder to `safe.directory`.",
+		"The files in the clone are still the workload's: don't build them or open them in an editor that runs project tasks outside a sandbox.",
+		"To read files without Git, run",
+		"`tar -xOzf /path/to/result.tar.gz path/to/file`. Any review step built later must follow this rule, with a test that uses a result with such a setting.",
+	})
+	assertContainsAll(t, contractsPath+" reading a result safely", reading,
+		"Git tries to ignore the hooks and dangerous settings of a repository it clones from, and `--no-local` makes it do so for a folder of your own too.",
+		"Unpack the bundle as yourself; don't add the folder to `safe.directory`.",
+		"The files in the clone are still the workload's: don't build them or open them in an editor that runs project tasks outside a sandbox.",
+	)
+	assertContainsNone(t, contractsPath+" reading a result safely", reading,
+		"`git-upload-pack` does not honor the result's hooks or dangerous settings",
+		"`--no-local` is needed for another user's folder",
+	)
+
+	after := compactDocSection(t, runbookRaw, "If `/execution/run/result` contains result files for a terminal run", "## 9. Blocker routing")
+	assertDocTextIs(t, runbookPath+" retained result reading paragraph", "TestReadingRetainedResultAsUntrustedDataIsDocumented", after, []string{
+		"If `/execution/run/result` contains result files for a terminal run and ES still returns `result_not_found`,",
+		"that is an ES-side retention issue to investigate. If the result directory was never written, route first to the workload or CP runner.",
+		"Treat a retained result as data from somebody else: a Git repository in it can make a person,",
+		"script or editor running `git status` or `git diff`, or an editor or build tool started in the",
+		"folder, run a program the workload chose outside the sandbox. Fetch commits into a clean clone or",
+		"read files without Git, as",
+		"[Reading a result safely](execution_lifecycle/contracts.md#reading-a-result-safely) describes.",
+	})
+}
+
 func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 	mvpRaw := mustRead(t, ".docs/mvp.md")
 	decisionRaw := mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")
@@ -8141,7 +7842,7 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 		"`control-plane-normal-shell/v1` plus `execution_substrate.runtime_profile` compatibility | `stable contract`",
 	)
 	assertContainsAll(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
-		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `control-plane-normal-shell/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`. |",
+		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `control-plane-normal-shell/v1` or `agent/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; unsupported or disabled non-empty selection fails `:prepare`/`:submit`. |",
 	)
 	assertContainsNone(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
 		"| Runtime-profile selection | `stable contract` |",
@@ -8249,7 +7950,7 @@ func TestRuntimeProfileCompatibilityMatrixIsDocumented(t *testing.T) {
 	assertContainsAll(t, "runtime profile matrix redaction", matrix,
 		"Runtime-profile public surfaces remain non-secret.",
 		"Producer declarations expose only profile names, status, disabled reasons, and outcome-evidence declarations.",
-		"`authority_handoff` may expose only the documented non-secret runtime profile, workload identity endpoint, workload-Vault metadata, runtime-config digest, and Codex credential-location labels.",
+		"`authority_handoff` may expose only the documented non-secret runtime profile, workload identity endpoint, workload-Vault metadata, runtime-config digest, and Codex credential-location labels; for an `agent/v1` run it exposes the runtime profile and the absence of an identity (section 7).",
 		"Runtime-profile fields must not expose private keys, PEM bodies, raw cert bodies, env values, endpoint secrets, TLS/SPIFFE/Vault material beyond documented safe labels, raw logs, support/retained/proof payloads, unsafe paths, or CP workflow, review, checkpoint, and finalization fields.",
 	)
 	assertContainsAll(t, "runtime profile decision row names default and unsupported behavior", decision,
@@ -12249,7 +11950,7 @@ func TestRemoteAlphaExternalTLSOneTimeIncidentClosureAndSunset(t *testing.T) {
 		namesRoute := strings.Contains(lower, "external") && strings.Contains(lower, "tls") && (strings.Contains(lower, "incident") || strings.Contains(lower, "single-use"))
 		requireRemoteAlphaTLS(t, !namesRoute, "operator source names a single-use external TLS route at line %d", lineNumber+1)
 	}
-	for _, root := range []string{"ags", "ars", "cgs", "cmd", "egs", "es", "internal", "scripts"} {
+	for _, root := range []string{"ags", "ars", "cmd", "egs", "es", "internal", "scripts"} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil || entry.IsDir() || strings.HasSuffix(path, "_test.go") || (!strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, ".sh")) {
 				return walkErr
@@ -12738,9 +12439,6 @@ func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ars`",
 		"`/etc/execution-substrate/ars.json`",
-		"`/etc/execution-substrate/tls/ars-server-cert.pem`",
-		"`/etc/execution-substrate/tls/ars-server-key.pem`",
-		"`/etc/execution-substrate/tls/runtime-ca.pem`",
 		"`/etc/execution-substrate/ars-tls`",
 		"`/etc/execution-substrate/ars-tls/ars-server-cert.pem`",
 		"`/etc/execution-substrate/ars-tls/ars-server-key.pem`",
@@ -12767,6 +12465,51 @@ func TestRemoteSupportedHostAlphaARSServiceHardeningSliceIsDocumented(t *testing
 			t.Fatalf("remote ARS hardening docs missing %q", required)
 		}
 	}
+
+	documents := []struct {
+		path string
+		text string
+	}{
+		{".docs/system_overview/remote_supported_host_alpha.md", remote},
+		{".docs/system_overview/configuration.md", configuration},
+	}
+	requiredInEach := []string{
+		"source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem` - " +
+			"source client CA / runtime root CA at the time of the hardening " +
+			"`/etc/execution-substrate/tls/runtime-ca.pem`",
+		"ARS reads the shared paths above only until the host is hardened: " +
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+			"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths.",
+		"After that step, and on any later run, ARS reads only the dedicated paths under `/etc/execution-substrate/ars-tls`.",
+		"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it.",
+		"keeps ARS config, the pre-hardening source TLS material, and ARS writable state root-owned",
+	}
+	forbidden := []string{
+		"current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`",
+		"current source server key `/etc/execution-substrate/tls/ars-server-key.pem`",
+		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
+		"current source TLS material",
+		"The shared TLS paths above are read only while a host is hardened: " +
+			"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+			"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths.",
+	}
+	for _, document := range documents {
+		assertContainsAll(t, document.path, document.text, requiredInEach...)
+		assertContainsNone(t, document.path, document.text, forbidden...)
+	}
+	arsSharedTLS := "ARS reads the shared paths above only until the host is hardened: " +
+		"`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's " +
+		"pre-hardening `ars.json` still names the shared TLS directory, copies them into " +
+		"`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated paths. " +
+		"After that step, and on any later run, ARS reads only the dedicated paths under " +
+		"`/etc/execution-substrate/ars-tls`. AGS keeps reading " +
+		"`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it."
+	assertContainsAll(t, ".docs/system_overview/configuration.md ARS shared TLS", configuration, arsSharedTLS)
+	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md ARS shared TLS", remote, arsSharedTLS)
 }
 
 func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing.T) {
@@ -12836,9 +12579,6 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/egs`",
 		"`/etc/execution-substrate/egs.json`",
-		"`/etc/execution-substrate/tls/egs-server-cert.pem`",
-		"`/etc/execution-substrate/tls/egs-server-key.pem`",
-		"`/etc/execution-substrate/tls/runtime-ca.pem`",
 		"`/etc/execution-substrate/egs-tls`",
 		"`/etc/execution-substrate/egs-tls/egs-server-cert.pem`",
 		"`/etc/execution-substrate/egs-tls/egs-server-key.pem`",
@@ -12868,6 +12608,51 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 			t.Fatalf("remote EGS hardening docs missing %q", required)
 		}
 	}
+
+	documents := []struct {
+		path string
+		text string
+	}{
+		{".docs/system_overview/remote_supported_host_alpha.md", remote},
+		{".docs/system_overview/configuration.md", configuration},
+	}
+	requiredInEach := []string{
+		"source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`",
+		"source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem` - " +
+			"source client CA / runtime root CA at the time of the hardening " +
+			"`/etc/execution-substrate/tls/runtime-ca.pem`",
+		"EGS reads the shared paths above only until the host is hardened: " +
+			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
+		"After that step, and on any later run, EGS reads only the dedicated paths under `/etc/execution-substrate/egs-tls`.",
+		"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it.",
+		"keeps EGS config, the pre-hardening source TLS material, and the inline signer material in that config root-owned",
+	}
+	forbidden := []string{
+		"current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`",
+		"current source server key `/etc/execution-substrate/tls/egs-server-key.pem`",
+		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
+		"current source TLS material",
+		"The shared TLS paths above are read only while a host is hardened: " +
+			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
+	}
+	for _, document := range documents {
+		assertContainsAll(t, document.path, document.text, requiredInEach...)
+		assertContainsNone(t, document.path, document.text, forbidden...)
+	}
+	egsSharedTLS := "EGS reads the shared paths above only until the host is hardened: " +
+		"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
+		"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
+		"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths. " +
+		"After that step, and on any later run, EGS reads only the dedicated paths under " +
+		"`/etc/execution-substrate/egs-tls`. AGS keeps reading " +
+		"`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it."
+	assertContainsAll(t, ".docs/system_overview/configuration.md EGS shared TLS", configuration, egsSharedTLS)
+	assertContainsAll(t, ".docs/system_overview/remote_supported_host_alpha.md EGS shared TLS", remote, egsSharedTLS)
 }
 
 func TestRemoteSupportedHostAlphaESConfigTLSPrepSliceIsDocumented(t *testing.T) {
@@ -13135,11 +12920,11 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 		"The default staged-wrapper path must perform a noninteractive `sudo -n` preflight and fail cleanly with structured `sudo_unavailable` evidence",
 		"An explicit `--interactive-sudo` mode may be used only from a visible terminal when a bounded password handoff is authorized.",
 		"`install: cannot stat`",
-		"preserving the accepted live `es.service` identity for the current host slice",
-		"current post-migration binary refreshes must instead preserve the accepted long-lived `User=es`, `Group=es`, `UMask=0027` posture",
-		"current post-migration binary refreshes must block any root-like service identity",
+		"preserving the accepted live `es.service` identity on the host",
+		"current binary deployments must instead preserve the accepted long-lived `User=es`, `Group=es`, `UMask=0027` posture",
+		"current binary deployments must block any root-like service identity",
 		"`plan.service_identity_matches_current_supported_posture=true`",
-		"Historical earlier-slice artifacts may preserve the then live `root(default)` service identity",
+		"Historical artifacts from earlier deployments may preserve the then live `root(default)` service identity",
 		"restart `es.service` at most once",
 		"validate `/health` plus `GET /v1/executions:contract` afterward",
 	} {
@@ -13147,6 +12932,18 @@ func TestRemoteSupportedHostAlphaESBinaryDeploymentOperatorFlowIsDocumented(t *t
 			t.Fatalf("remote ES binary deployment docs missing %q", required)
 		}
 	}
+	assertContainsAll(t, "configuration.md ES binary deployment limits", configuration,
+		"this tool replaces only the live ES binary and its runtime helper",
+		"it does not change writable-state or service-user posture",
+		"must preserve the accepted live `es.service` identity on the host and must not change `User=`, `Group=`, or `UMask=`",
+		"Current reruns must instead preserve the accepted `User=es`, `Group=es`, `UMask=0027` posture and must not treat that accepted service identity as drift",
+		"current apply evidence must preserve `User=es`, `Group=es`, `UMask=0027` instead of treating it as drift",
+	)
+	assertContainsAll(t, "remote_supported_host_alpha.md ES binary deployment limits", remote,
+		"replaces the ES binary and its runtime helper on the host with ones built from this repository",
+		"current binary deployments must instead preserve the accepted long-lived "+
+			"`User=es`, `Group=es`, `UMask=0027` posture and must not treat that accepted service identity as drift",
+	)
 
 	// What the staging record says of a run, the health wait after the
 	// restart, the summary root writes for the staged wrapper, and the
@@ -16212,6 +16009,40 @@ func TestARSStorageCheckDocsContract(t *testing.T) {
 	}
 }
 
+// The configuration page records what Nomad's Docker driver still lets a
+// holder of ES's token do, that Nomad accepts the job and fails the task when
+// it starts, which versions refuse the host namespace modes, the other task
+// options it allows, and that ES builds its own jobs so no caller can set them.
+func TestNomadDockerDriverLimitsAreDocumented(t *testing.T) {
+	configuration := mustRead(t, ".docs/system_overview/configuration.md")
+	limits := compactDocSection(t, configuration, "Known limits of this lock:", "### Docker requirements")
+	assertContainsAll(t, "Nomad Docker driver limits", limits,
+		"The supported Nomad refuses privileged containers, capabilities beyond the seven above, "+
+			"drivers other than Docker and, from Nomad 2.0.4 on, the four modes in the last point below.",
+		"these options, among others, still run for any holder of ES's token (audit INF-02):",
+		"Nomad accepts the job: if it refuses a container option, the task fails when it starts",
+		"a job for a driver the node does not offer is placed on no node",
+		"`network_mode = \"container:<name>\"` (the container joins the network of another container)",
+		"`devices` (host device nodes mapped into the container)",
+		"`cgroupns` (the container's cgroup namespace)",
+		"`logging` (the container's logging driver and its options)",
+		"an image from any registry (`image`)",
+		"on Nomad versions before 2.0.4, `pid_mode = \"host\"`, `ipc_mode = \"host\"`",
+		"(the container joins the host IPC namespace), `userns_mode = \"host\"` and `uts_mode = \"host\"` (the container shares the host's name).",
+		"Nomad 2.0.4 is the first version that refuses these four:",
+		"it accepts the job, and the task fails when it starts.",
+		"No caller can set any of these fields: ES makes the job itself in `buildNomadJobSpec` (`es/admission/submit.go`)",
+		"the ES API takes no Docker task configuration, image, task user or host mount source from a request.",
+		"Nomad's Docker plugin has no setting that refuses the options that still run.",
+	)
+	assertContainsNone(t, "stale Nomad Docker driver limits", limits,
+		"on Nomad 2.0.0 only",
+		"Nomad 2.1.1 refuses all three",
+		"The supported Nomad refuses only privileged containers, capabilities beyond the seven above, and drivers other than Docker",
+		"Nomad 2.0.4 is the first version that refuses these three:",
+	)
+}
+
 // Live trust (backlog SEC-1): ES asks EGS for the trust model at each
 // admission, so the documents that described a trust model loaded once at
 // startup say so, and none says the old rule.
@@ -16243,11 +16074,11 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		t.Fatalf("contracts.md section 3B's temporary compatibility edges are %q, want only \"- None. The rule refuses; it keeps no old key working.\"", edges)
 	}
 	assertContainsAll(t, "a rotation keeps what the carry-over reads", remote,
-		"Once the rotated host has run its smoke test, delete the backup's copies of `ags.json` and `egs.json`, since they hold the old private keys, and treat any later copy of `/etc/execution-substrate` as secret.",
-		"Keep the rest of the folder: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
+		"A backup of the rotation that moved the host to the store, and every older one, holds private keys: its `ags.json` and `egs.json` have them. Once the rotated host has run its smoke test, delete those two files, and treat any copy of `/etc/execution-substrate` from that time as secret.",
+		"Keep the rest of the folder, of every rotation: the Revoke runbook's step 7 reads its `ars-index.json` and its `es.json`, which hold no private key, to carry over the revocations of the records this rotation retired.",
 		"Without that `ars-index.json` and `es.json`, a revocation of such a record lapses at the move to claims schema v2.",
-		"A backup whose `es.json` trusts the AGS key the repository's example configurations published, as a host's first rotation leaves it, is the exception: anyone could have sealed its records, so step 7 refuses it; delete that folder whole.",
-		"Once `ags.json` and `egs.json` are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
+		"A backup whose `es.json` trusts the AGS key the repository's example configurations published, as a host's first rotation left it, is the exception: anyone could have sealed its records, so step 7 refuses it; delete that folder whole.",
+		"Once they are deleted, the folder can no longer be rolled back, and `check` and `apply` read only a finished rotation's records (`summary.json`, `rollback-started.json`, `rollback.json`), not its copies.")
 	assertContainsNone(t, "a rotation keeps what the carry-over reads", remote,
 		"delete the rotation's backup folder, since it holds the old private keys")
 	assertContainsAll(t, "ES and EGS boundaries", boundaries,
@@ -16285,7 +16116,7 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 	assertContainsAll(t, "README", readme,
 		`ES -->|"read trust<br/>(each admission)"| EGS`,
 		"checks them against the signed runtime trust that EGS publishes. ES asks EGS for that trust at each admission, so a revocation applies to the next request. Missing or corrupt evidence means the request is refused.",
-		"Every run gets an identity from SPIRE before its workload starts. A workload that needs secrets logs in to Vault with it itself, so ES does not handle the workload's tokens or secrets.")
+		"Every run but those on the agent runtime profile gets an identity from SPIRE before its workload starts. A workload that needs secrets logs in to Vault with it itself, so ES does not handle the workload's tokens or secrets.")
 	assertContainsNone(t, "README", readme, "ES loads that trust once, when it starts.", "(at startup)")
 	assertContainsAll(t, "revocation runbook live trust steps", runbook,
 		"**A revocation takes effect once EGS restarts with the new list; ES needs no restart.** EGS reads its config file when it starts ([cmd/egs/main.go](../../cmd/egs/main.go)). ES asks EGS for its signed list at each prepare and submit and decides under that answer, and each submit asks EGS once more right before it hands its run to Nomad, so a request that the restarted EGS answers is refused (functions `currentTrustModel` and `recheckTrustBeforeRegister` in [es/admission/service.go](../../es/admission/service.go)). While EGS is down, ES refuses every request. Step 2 also raises `publication.update_revision` by one: ES refuses a changed list under a value it has already accepted, and then refuses every request until EGS serves a higher one ([.docs/system_overview/contracts.md](../../.docs/system_overview/contracts.md), section 8, \"Trust floor\"). ES keeps the highest value it has seen in its installation database, so an ES restarted meanwhile does not start until then either. The private reliable-submit path, which no production caller uses yet, never applies a new list while running: when EGS's list changes, it stops admitting and stays stopped until ES restarts and that path is commissioned or advanced again ([.docs/execution_lifecycle/reliable_submit_operational_handoff.md](../../.docs/execution_lifecycle/reliable_submit_operational_handoff.md), sections \"Admission content, digest, token and view\" and \"Freshness\").",
@@ -16355,6 +16186,9 @@ func TestLiveTrustIsDocumented(t *testing.T) {
 		// Step 7's command reads the v2 route, as ES does since SEC-1.
 		"Step 7's command asks EGS for the list on the v2 trust route, with a fresh nonce, as ES has done since SEC-1, which removed ES's reader of the v1 route; an EGS without that route answers 404, and the command says to upgrade EGS.",
 		"for each of 28 inputs it cannot read: missing or wrong EGS client settings in `es.json`, ES's missing client key, a root CA file that cannot be read, a root CA file without a certificate, a caller EGS refuses (403), a server name EGS's certificate does not hold, an EGS that does not listen, an EGS without the v2 trust route (404), an answer with a field ES does not read, trailing data, an answer that ends before its `Content-Length`, more than 256 KiB, a list EGS would refuse, an answer to another nonce, in another format or under sequence 0, a v1 answer, a redirect,")
+	assertContainsAll(t, "revocation runbook never-started unit", runbook,
+		"A unit that was never started (inactive with start time 0) is `not in effect`, not an error.",
+	)
 	assertContainsNone(t, "revocation runbook live trust steps", runbook,
 		"for each of 21 inputs it cannot read",
 		"for each of 26 inputs it cannot read",
@@ -16427,9 +16261,9 @@ func TestRevocationWaitCommentSaysWhatTheWaitRestsOn(t *testing.T) {
 // floor answers and leaves open in the owner document. Since backlog SEC-1 ES
 // reads the v2 route for each admission and refuses older trust while it runs.
 func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
-	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. CGS Authorization Contract")
+	contracts := compactDocSection(t, mustRead(t, ".docs/system_overview/contracts.md"), "## 8. EGS Policy Contract", "## 9. Retired contract")
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
-	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. CGS boundary")
+	boundaries := compactDocSection(t, mustRead(t, ".docs/system_overview/boundaries.md"), "## 9. EGS boundary", "## 10. Retired boundary")
 	decisions := compactText(mustRead(t, ".docs/standing_rules/workstream_decisions.md"))
 	owner := compactText(mustRead(t, operationalHandoffOwnerDoc))
 	assertContainsAll(t, "EGS v2 trust model contract", contracts,
@@ -16443,7 +16277,7 @@ func TestEGSNoncedTrustModelAndTrustFloorAreDocumented(t *testing.T) {
 		"The sequenced trust bytes of a v2 trust model are its canonical bytes without the `nonce` key.",
 		"whose nonce is not the one it sent, whose sequence is out of range",
 		"Decoding is strict: an unknown field is refused.",
-		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. -",
+		"- ES reads the trust model on the v2 route only, never on the v1 route. It asks when it starts, and does not start without a trust model it verifies. It asks again for each admission: each Prepare, each Submit and the resolution of each keyed handoff delivery decide under the answer to their own request, so a change of the lists reaches the next admission without an ES restart. Each Submit asks a second time after it has staged the run and immediately before it sends the job to Nomad, and judges the artifact and every mount again under that answer: a revocation that EGS serves while a Submit is under way refuses it with the code the first read would have given, and an answer ES refuses there refuses it with 503 `trust_model_unavailable`; either way ES registers no job with Nomad. `GET /health` asks the same way and reports the trust model loaded only when an admission would have accepted the answer. Requests for it share such reads: one is made at a time, at most four begin in a second, and each request gets the answer of one that began after the request came. -",
 		"- Trust floor: ES keeps its trust floor in its installation database (`.docs/system_overview/configuration.md`, ES, \"state\"): the highest sequence it has seen, with the digest of the lists it saw under it. Every trust read of ES is judged against the floor: the read at startup, each Prepare, both reads of each Submit, each `GET /health`, and the keyed handoff's reads. An answer under a lower sequence is refused. An answer under the floor's sequence must carry the floor's lists, and a floor that names no lists, as `es state init` and `es state restore` leave it, accepts no answer under its own sequence. An answer under a higher sequence is stored as the new floor, with its lists, before anything uses it; when the write fails, or its outcome is unknown, the answer is refused and ES reads the stored floor again before it judges the next answer. After an unknown outcome the floor read again may not be on the disk, so until a higher sequence is stored ES accepts no answer under that floor's own sequence. The floor ES reads at startup is in the same state until ES has written it again: each start writes it again before it trusts it, and a start whose write fails accepts no answer under the floor's own sequence either. ES does not start under trust older than its floor, so neither a running nor a restarted ES goes back to older trust. Each admission decides under the lists of its own answer; startup and the keyed handoff's view keep the lists they accepted. When EGS does not answer, or its answer breaks a rule of this section, the admission is refused with 503 `trust_model_unavailable` and ES logs the reason on one line. ES has no fallback, neither the v1 route nor lists it accepted earlier. ES waits for the trust model of each Prepare, each Submit and each `GET /health` at most `dependencies.execution_governance.timeout_seconds` or four fifths of `http.write_timeout_seconds`, whichever is shorter, at each of a Submit's two reads. A hung EGS therefore holds each Prepare and Submit for that wait (4 s with 5 s for both) before it is refused, and a slow EGS adds its delay to each Prepare and twice to each Submit. The write timeout runs from the moment ES has read the request headers, so a caller that sends its whole request at once receives the 503 of a hung first read, or `GET /health` its answer, before the write timeout closes the connection. A caller of Prepare whose request body arrives later than the write timeout minus that wait after its headers (1 s with 5 s for both), and within the read timeout, gets no answer while EGS hangs. A Submit as a whole ends at four fifths of the write timeout after its headers (`.docs/execution_lifecycle/contracts.md`, section 6), which ends either of its reads sooner, so its caller gets the 503 also after a late body and in a hung second read; ES has then sent Nomad no job. A Submit whose body arrives only after that end asks EGS nothing and answers `500` `submission_failed`. The keyed handoff's own trust reads, the confirmation of a delivery and the read that creates its admission view, wait for the EGS timeout only; that path has no caller yet. -",
 		"- Limits of this rule: the floor holds only while the installation database holds it. A database restored from a copy holds the floor of that copy, and a new one starts from the floor it is given, so after a loss or a restore the operator runs `es state restore` with the highest `publication.update_revision` from a record kept off the host (`.docs/system_overview/configuration.md`, ES, \"state\"). The database is the whole of `state.dir`: ES writes each floor into `es-state.sqlite3`, and syncs it (on macOS with `F_FULLFSYNC`), before it uses it, a crash can leave a write that only the `es-state.sqlite3-journal` beside it undoes, and ES refuses a folder that someone other than root or its own user could replace, through the folder or any folder above it; for ES in a container, `scripts/05_start_es.sh` checks the host's folders before every start. One ES at a time writes the database, under a lock that holds only among one kernel's processes, so `state.dir` must be on storage that only ES's host writes and that no sync tool copies. To tell local storage from shared storage, ES checks only the type of file system, of `state.dir` and of each database file, and accepts only ext4, xfs, btrfs and tmpfs, and APFS on macOS: that refuses the common shared file systems, but not a disk that two hosts mount at once or a folder that a sync tool copies between hosts, which the operator must not use. And a revocation stops no run that ES admitted before it. A Submit whose second read the old EGS answered before its restart can still send its job to Nomad until the EGS timeout plus `nomad.timeout_seconds` (together at most 60 s) after that restart, and Nomad can record the job after ES has stopped waiting, for as long as Nomad was slow or did not answer, with no limit of its own. So the revocation runbook waits two minutes after EGS's restart before it lists the runs to cancel, and lists them again after Nomad was slow, restarted or did not answer. ES's private reliable-submit path (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, \"Admission content, digest, token and view\" and \"Freshness\") also reads the v2 route, and keeps the sequence of the trust it admits under as a durable floor. -",
 		"The operator raises `publication.update_revision` by one with every change of `runtime_trust`",
@@ -16688,6 +16522,65 @@ func TestWorkflowSourcingGuardJudgesItsShapes(t *testing.T) {
 	} {
 		if got := workflowLineSources(test.line); got != test.sources {
 			t.Errorf("workflowLineSources(%q) = %v, want %v (%s)", test.line, got, test.sources, test.why)
+		}
+	}
+}
+
+// callerSPIFFEWorkloadIdentity matches the wording that called a caller a
+// "SPIFFE workload identity": ES checks the SPIFFE ID of a caller, which is
+// not the identity of a workload. White space, including a line break, may
+// stand between the words.
+var callerSPIFFEWorkloadIdentity = regexp.MustCompile(`(?i)SPIFFE\s+workload\s+identity`)
+
+// TestDocsDoNotCallACallerASPIFFEWorkloadIdentity searches every file under
+// .docs for the old wording, also when a line break stands between its words.
+func TestDocsDoNotCallACallerASPIFFEWorkloadIdentity(t *testing.T) {
+	for _, text := range []string{
+		"the caller has a SPIFFE workload identity",
+		"the caller has a Spiffe\nworkload identity",
+		"the caller has a SPIFFE\nworkload identity",
+		"the caller has a SPIFFE workload\nidentity",
+		"the caller has a SPIFFE\n\n  workload\n  identity",
+	} {
+		if !callerSPIFFEWorkloadIdentity.MatchString(text) {
+			t.Errorf("the search misses %q", text)
+		}
+	}
+	for _, text := range []string{
+		"the caller has a SPIFFE ID",
+		"the workload has a workload identity",
+		"the SPIFFE workload identities are listed",
+	} {
+		if callerSPIFFEWorkloadIdentity.MatchString(text) {
+			t.Errorf("the search refuses %q", text)
+		}
+	}
+
+	var searched []string
+	err := filepath.WalkDir(".docs", func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		path = filepath.ToSlash(path)
+		searched = append(searched, path)
+		if match := callerSPIFFEWorkloadIdentity.FindString(mustRead(t, path)); match != "" {
+			t.Errorf("%s calls a caller a SPIFFE workload identity: %q", path, match)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk .docs: %v", err)
+	}
+	for _, want := range []string{
+		".docs/execution_lifecycle/reliable_submit_operational_handoff.md",
+		".docs/system_overview/boundaries.md",
+		".docs/system_overview/contracts.md",
+	} {
+		if !slices.Contains(searched, want) {
+			t.Errorf("the search did not read %s (it read %d files)", want, len(searched))
 		}
 	}
 }

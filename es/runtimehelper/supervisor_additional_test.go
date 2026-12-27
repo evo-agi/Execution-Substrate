@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,6 +41,29 @@ func TestParseSupervisorArgsRequiresFieldsAndPreservesWorkloadArgv(t *testing.T)
 	}
 	if len(cfg.workloadArgv) != 2 || cfg.workloadArgv[0] != "--flag" || cfg.workloadArgv[1] != "arg" {
 		t.Fatalf("expected workload argv to be preserved, got %#v", cfg.workloadArgv)
+	}
+}
+
+func TestParseSupervisorArgsRefusesATimeLimitOutOfRange(t *testing.T) {
+	for value, accepted := range map[string]bool{
+		"-1": false, "0": true, "2147483647": true, "2147483648": false, "9223372037": false, "18446744075": false,
+	} {
+		cfg, err := parseSupervisorArgs([]string{
+			"--payload-archive", "/tmp/payload.tgz",
+			"--work-dir", "/execution/run/work",
+			"--result-dir", "/execution/run/result",
+			"--entrypoint", "/execution/run/work/entrypoint",
+			"--timeout-seconds", value,
+		})
+		if accepted {
+			if err != nil || fmt.Sprint(cfg.timeoutSeconds) != value {
+				t.Errorf("--timeout-seconds %s: got %d, %v", value, cfg.timeoutSeconds, err)
+			}
+			continue
+		}
+		if err == nil || err.Error() != "--timeout-seconds must be from 0 to 2147483647" {
+			t.Errorf("--timeout-seconds %s: error = %v", value, err)
+		}
 	}
 }
 

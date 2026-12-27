@@ -5898,7 +5898,7 @@ is:
 - `sudo scripts/remote_alpha_harden_ars_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-ARS config, the current source TLS material, and ARS writable state root-owned
+ARS config, the pre-hardening source TLS material, and ARS writable state root-owned
 before the slice is applied, and `ds` must still not rely on passwordless sudo
 for this path. It rewrites `ars.json`, so it holds the user identity helper's
 lock for its whole run and refuses, changing nothing, while another tool holds
@@ -6010,9 +6010,9 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - config path `/etc/execution-substrate/ars.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - ARS bind `https://127.0.0.1:8442`
-- current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/ars-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated ARS-readable TLS dir `/etc/execution-substrate/ars-tls`
 - ARS-readable server cert `/etc/execution-substrate/ars-tls/ars-server-cert.pem`
 - ARS-readable server key `/etc/execution-substrate/ars-tls/ars-server-key.pem`
@@ -6022,6 +6022,15 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - systemd unit path `/etc/systemd/system/ars.service`
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
+
+ARS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
+pre-hardening `ars.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
+paths. After that step, and on any later run, ARS reads only the dedicated
+paths under `/etc/execution-substrate/ars-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
@@ -6067,9 +6076,9 @@ The repo-owned host-local hardening command for that EGS de-root step is:
 - `sudo scripts/remote_alpha_harden_egs_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-EGS config, the current source TLS material, and the inline signer material in
-that config root-owned before the slice is applied, and `ds` must still not
-rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
+EGS config, the pre-hardening source TLS material, and the inline signer
+material in that config root-owned before the slice is applied, and `ds` must
+still not rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
 the user identity helper's lock for its whole run and refuses, changing
 nothing, while another tool holds it.
 
@@ -6220,9 +6229,9 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - config path `/etc/execution-substrate/egs.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - EGS bind `https://127.0.0.1:8443`
-- current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/egs-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated EGS-readable TLS dir `/etc/execution-substrate/egs-tls`
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
@@ -6234,6 +6243,15 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - systemd unit path `/etc/systemd/system/egs.service`
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
+
+EGS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
+pre-hardening `egs.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
+paths. After that step, and on any later run, EGS reads only the dedicated
+paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 ## Remote ES Config/TLS Ownership Prep Slice
 
@@ -6571,9 +6589,10 @@ service-user migration, and they do not claim full ES/runtime de-root.
 
 ## Remote ES Binary Deployment Surface
 
-Remote Supported-Host Alpha may now carry one bounded repo-side operator
-surface for resolving live ES/runtime-helper binary parity against the current
-repo snapshot before any writable-state or service-user mutation is attempted.
+Remote Supported-Host Alpha may now carry one repo-side operator surface that
+replaces the ES binary and its runtime helper on the host with ones built from
+this repository before any writable-state or service-user mutation is
+attempted.
 
 This surface is intentionally limited to:
 
@@ -6582,8 +6601,8 @@ This surface is intentionally limited to:
 - default non-mutating `--check-only` plus explicit `--apply` for any later
   live operator use
 - preserving the accepted ES config/TLS ownership prep bridge
-- preserving the accepted live `es.service` identity for the current host
-  slice without changing `User=`, `Group=`, or `UMask=`
+- preserving the accepted live `es.service` identity on the host without
+  changing `User=`, `Group=`, or `UMask=`
 - preserving ES public contracts, lifecycle semantics, retained-result
   semantics, `authority_handoff`, staging/results ownership, and all current
   bounded runtime compatibility edges
@@ -6591,16 +6610,16 @@ This surface is intentionally limited to:
 
 Historical note:
 
-- the earlier live-host-evidenced binary-parity apply happened before the
-  later bounded service-user migration, so those earlier apply summaries
-  honestly record `root(default)`
-- current post-migration binary refreshes must instead preserve the accepted
-  long-lived `User=es`, `Group=es`, `UMask=0027` posture and must not treat
-  that accepted service identity as drift
-- current post-migration binary refreshes must block any root-like service
-  identity instead of silently preserving it; if operators ever need to return
-  to a root-era service posture, that is a separate rollback/service-user
-  surface rather than a binary-deployment helper mode
+- the earlier live-host-evidenced binary deployment apply happened before the
+  later service-user migration, so those earlier apply summaries honestly
+  record `root(default)`
+- current binary deployments must instead preserve the accepted long-lived
+  `User=es`, `Group=es`, `UMask=0027` posture and must not treat that
+  accepted service identity as drift
+- current binary deployments must block any root-like service identity
+  instead of silently preserving it; if operators ever need to return to a
+  root-era service posture, that is a separate rollback/service-user surface
+  rather than a binary-deployment helper mode
 
 The preferred public repo-side/operator surface is:
 
@@ -7048,11 +7067,11 @@ artifacts:
 - `es-binary-deployment-apply-summary.json` when `--apply` is used
 
 Those local artifacts are deployment evidence and provenance only. They are
-not governed proof. Historical earlier-slice artifacts may preserve the then
-live `root(default)` service identity, while current post-migration artifacts
-must preserve the accepted `User=es`, `Group=es`, `UMask=0027` service
-identity instead of treating it as drift. Those artifacts still do not by
-themselves authorize writable-state or service-user mutation.
+not governed proof. Historical artifacts from earlier deployments may preserve
+the then live `root(default)` service identity, while current deployment
+artifacts must preserve the accepted `User=es`, `Group=es`, `UMask=0027`
+service identity instead of treating it as drift. Those artifacts still do
+not by themselves authorize writable-state or service-user mutation.
 
 ## Historical Remote ES Writable-State Ownership Surface — Retired
 
@@ -7602,7 +7621,9 @@ Required behavior for this helper:
   operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
   that does not exist. No other setting of the operator reaches the CLI: no
   other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
-  saved HCP session
+  saved HCP session. Once the helper has found this host's Vault at an IP
+  address, the CLI gets that address, and the name in `VAULT_TLS_SERVER_NAME`
+  to check the certificate with, because a name can have more addresses
 - when Vault runs, ask it for its status before the confirmation of
   `--execute-reset`, and refuse when no answer comes with that address and CA
   file. When another Vault still answers there once the service has stopped,
@@ -7610,10 +7631,40 @@ Required behavior for this helper:
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output. Ask the operator to be ready for the new key and token before the
-  stop, and wait for nobody between the start and the init, because anyone who
-  reaches a Vault that is not initialized can initialize it
-- stop the new Vault again when the reset ends before that init has succeeded:
-  no answer, a failed start or init, Ctrl-C
+  stop, and ask nothing between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it. Only `sudo` may
+  still ask for a password there, on a host where it does so every time
+- stop the new Vault again when the reset ends before that init has succeeded,
+  whatever ends it. A helper that was killed or suspended cannot do that, nor
+  one that lost its connection where `sudo` needs a password. So before the
+  start, in the same `sudo`, the helper gives systemd a small service that waits
+  180 seconds and then stops Vault, and takes it back after the init. It is no
+  timer, because systemd counts the time of one set with `--on-active` from zero
+  again when it reloads. A restart of the service, as after an update of a
+  library, does not begin the 180 seconds again, and systemd starts it again when
+  it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
+  fails, as it does while systemd re-executes itself. Each Vault unit has its own
+  service, for example `remote-alpha-vault-reset-guard-vault.service`. Without
+  it the helper does not start Vault. The helper asks systemd once for the name
+  of the unit, before it changes anything, and refuses without an answer
+- do the same when `--unseal-only` starts Vault, until Vault has said that it is
+  initialized. Then take back that service also when an earlier run has left it
+- let one `--execute-reset` or `--unseal-only` at a time run on the host, and
+  refuse while another one has not ended, also when that one waits for the
+  operator, is suspended or has lost its connection: it could stop Vault later,
+  or take back what stops the new Vault of the other. A run locks the folder
+  `/run/systemd/system` from its beginning to its end. Every account on the host
+  can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system`
+  shows the process
+- never end well while systemd still stops Vault, or has stopped it: say so
+  after the init, before the operator stores the key, and again as the last
+  thing, before asking for the key
+- run the init and ask for the unseal key only when the process of this host's
+  Vault unit holds the other end of a connection to the address, because another
+  Vault's certificate can come from the same CA. Look right before the unseal and
+  right after it whether that Vault has run ever since. Do not ask for the key
+  when it has not, and when it ends while the Vault CLI asks for the key, say
+  that another process may have the key
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7653,14 +7704,14 @@ Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
 
-After a lost connection, do not count on that stop. The helper can end before
-it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
-stop it at all: after a lost connection `sudo` asks for the password again,
-even when it was given shortly before. The helper also cannot stop it when it
-is killed outright (`kill -9`). A new Vault that was stopped starts again with
-the host when its service is enabled. In all of these cases, run
-`--execute-reset` again without delay, or keep Vault stopped with
-`sudo systemctl disable --now vault`.
+After an `--execute-reset` that ended before the init, run it again without
+delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The
+stopped Vault starts again with the host when its service is enabled, and with
+another unit that wants it.
+
+After an `--unseal-only` that ended early, systemd may stop Vault within 180
+seconds. Run `--unseal-only` again, which prevents that. The
+`sudo vault operator unseal` below does not.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
@@ -8940,23 +8991,42 @@ passwordless `sudo`.
 
 ## Remote Signing Key Rotation
 
-`Bounded slice rule`: gives the Remote Alpha box's AGS and EGS new signing
-keys, points EGS and ES at them, and retires ARS's index, in one step with a
-backup. Each host signs with its own keys
-(`.docs/system_overview/configuration.md`, "Signing keys"), and AGS, EGS and
-ES refuse the keys of the repository's example configurations at startup
-(`.docs/system_overview/contracts.md`, section 3B). The box was set up with
-those keys (read-only check of 2026-11-27). Until this rotation has run, the
-ES binary deployment's config checks refuse the box before they install
-anything, and AGS, EGS and ES refuse to start on binaries that have the
-check, whichever path installed them. The ES upgrade does not reach its own
-config check on the box today: on the box's shape (`https`) it runs none.
-So binaries from such a path reach the box only after this rotation; if
-they reach it first, the services stop, `check` refuses because they do not
-run, and the old binaries go back before the rotation runs. The rotation
+`Bounded slice rule`: moves the Remote Alpha box's AGS and EGS to their
+newest signing keys in the secret store, points EGS and ES at them, and
+retires ARS's index, in one step with a backup. Each host signs with its own
+keys (`.docs/system_overview/configuration.md`, "Signing keys"). The rotation
 changes only `ags.json`, `egs.json`, `es.json` and
 ARS's index file; it does not change a binary, a unit file, TLS material,
-`ars.json`, or a blob ARS stores.
+`ars.json`, a key in the store, or a blob ARS stores.
+
+The new keys come first. This command makes the next key of AGS and of EGS
+inside the store (`.docs/system_overview/secret_store.md`), where both then
+wait, unused, for the rotation:
+
+```bash
+sudo scripts/vault_setup.sh configure --new-signing-key ags --new-signing-key egs
+```
+
+A host set up before the secret store has its keys in `ags.json` and
+`egs.json` themselves (`signer.private_key_hex`). The rotation moves such a
+host to the store: it takes the keys that `configure` made there, and adds
+`secret_store` to both configs. AGS, EGS and ES that sign and verify this way
+refuse the old configs, and older ones refuse the new configs. So the new
+binaries of the three services have to be in place, without a restart, before
+`apply`, which restarts all of them. When that `apply` rolls back, it ends
+`rolled_back_unhealthy`, because the new binaries refuse the configs that it
+puts back: put the old binaries back and restart the services.
+
+After a lost or stolen unseal key, `scripts/vault_setup.sh init` makes a new
+store with new keys. AGS and EGS then name keys that it does not have. They
+cannot sign, and once they are restarted, they do not start, and neither does
+ES. For such a host `check` and `apply` have the option `--new-store`: they
+then take a key in use that is not among the keys of the store, and services
+that do not run or do not answer as ready. All else is as without it. ES no
+longer accepts what the earlier keys sign, also when somebody has a copy of
+them. A rollback puts back configs that work only with the earlier store, and
+`check` says so. When neither service signs with a key of another store,
+`--new-store` is refused.
 
 Scripts:
 
@@ -8984,15 +9054,15 @@ does it run the helper by that physical path. The helper checks the whole
 These checks are the ES upgrade wrapper's word for word (ES PR #63), and a
 test holds the two together once that wrapper carries them:
 
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh check` reads only. It
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only. It
   prints a JSON report (schema
   `execution-substrate.remote-alpha.signing-key-rotation.v1`) with each
-  config's SHA-256, owner and mode, the current AGS and EGS key IDs and
-  public keys and whether each private seed is one byte repeated, ARS's
+  config's SHA-256, owner and mode, the current AGS and EGS keys and the
+  ones that they would get, ARS's
   index and how many records it holds, the state of the `ars`, `egs`, `ags`
   and `es` units and their answers, every change `apply` would make, and the
   problems, and exits 1 with nothing changed when there is one.
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply` runs the same
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply [--new-store]` runs the same
   checks, then the steps below.
 - `sudo scripts/remote_alpha_rotate_signing_keys.sh rollback --backup-dir <dir>`
   puts a backup back.
@@ -9036,9 +9106,21 @@ not do.
   `TemporaryFileSystem=` and the like) can show its service another file
   under the same name, and that service would keep the retired key while
   the rotation said `rotated`. Mounts that show the same file, as
-  `ProtectSystem=` or `ReadOnlyPaths=` make, pass;
-- AGS's or EGS's `signer` is not exactly an Ed25519 key in lower-case hex
-  with its four fields, or AGS and EGS share a key;
+  `ProtectSystem=` or `ReadOnlyPaths=` make, pass. With `--new-store` this is
+  asked only of the units that run;
+- AGS's or EGS's `signer` is not exactly an Ed25519 key with its four
+  fields, or AGS and EGS share a key;
+- `/etc/execution-substrate/secret-store/ags.json` or `egs.json`, where
+  `configure` writes the way to the store and the service's signing keys, is
+  not such a file of root's that nobody else can write, or names a key that is
+  not finished;
+- AGS or EGS signs with a key that is not in that file, and `--new-store` is
+  not given;
+- AGS or EGS signs with a key that is in that file, and the file has another
+  name for it or another `secret_store` than the service's config, or it is the
+  last key there: there is no newer key to move to, and `check` names the
+  command that makes one. After a rotation `check` says so for both services;
+- EGS revokes the key ID that AGS would get;
 - ES's `verification` does not have exactly its four entries,
   `verification.trust_model` is not exactly EGS's algorithm, key ID and
   public key, or `provenance`, `derivation_attestation` or
@@ -9060,7 +9142,7 @@ not do.
   a rollback started in a backup folder and recorded no end, the last result
   recorded in a backup folder is `rollback_failed`, or a temporary file of
   the rotation is left next to a config or the index (see below);
-- the four units are not active, ARS and EGS do not accept connections on
+- without `--new-store`, the four units are not active, ARS and EGS do not accept connections on
   the address their configs name, or, with the operator certificate of
   `/etc/execution-substrate/healthcheck.env`, ES's `/health` and AGS's
   `/health` do not both answer as ready (HTTP 200 with `"status":
@@ -9073,21 +9155,15 @@ records again after the restarts (step 8).
 
 `apply` then:
 
-1. makes a new AGS key and a new EGS key with `/usr/bin/openssl genpkey
-   -algorithm ED25519` and `openssl pkey -pubout`, so nothing built from a
-   checkout runs as root to make them; every child process gets only `PATH`
-   and `LC_ALL`. The private key passes only through pipes. Each key is the
-   `signer` object `scripts/internal/signingkeygen` writes, with its key ID
-   (the role, a hyphen, and the first 16 hex digits of the SHA-256 of the
-   public key). Output that is not an Ed25519 key, a seed that is one byte
-   repeated, or the same key twice is refused before anything changes;
+1. takes, for AGS and for EGS, the last key of that file. The key ID is the
+   role, a hyphen, and the first 16 hex digits of the SHA-256 of the public
+   key. The rotation never sees a private key;
 2. copies the three configs, as `check` read them, into a new folder
    `/var/backups/execution-substrate-signing-keys/<UTC time>-<new AGS key ID>`
    (`0700`; copies `0600`, with each one's SHA-256, owner and mode and the
    SHA-256 of the config that will replace it in `manifest.json`). The folder
    is built under a `.incomplete-` name and gets its final name only once
-   every copy is on disk and each config still holds what `check` read. The
-   copies hold the old private keys;
+   every copy is on disk and each config still holds what `check` read;
 3. writes each config in one rename with its owner and mode kept, after
    checking once more that it still holds what `check` read, and checks the
    bytes: AGS's and EGS's new `signer`; in EGS's signer policy the new AGS
@@ -9105,14 +9181,17 @@ records again after the restarts (step 8).
    again only into an index without its old record. The blobs stay where
    they are;
 6. restarts `ars` and waits for it to accept connections, restarts `egs`
-   and waits for it the same way, then restarts `ags` and `es`. Each is a
+   and waits for it the same way, then restarts `ags` and `es`. A
+   `systemctl reset-failed` before each lets systemd start a unit that failed
+   too often before. Each is a
    restart, not a start: a start does nothing to a unit that something else
    started after step 4, and such a process may have read its files before
    they were written; ARS would then keep the retired records in memory and
    write them back. ES fetches EGS's
    trust policy and verifies it with `verification.trust_model` before it
    listens (`es/app/app.go`, `Start`), so ES answering shows that ES and the
-   new EGS key agree;
+   new EGS key agree. AGS and EGS listen only once the store has signed with
+   the key that their config names;
 7. waits up to 60 seconds for the four units to be active, ARS and EGS to
    accept connections, ES's and AGS's `/health` to answer as ready and ES's
    contract to answer 200, and then
@@ -9235,6 +9314,9 @@ section 8, "Trust floor"), so the old lists go back under a revision ES has
 not seen. A config that holds what a rollback wrote counts as the one the
 rotation replaced.
 
+The old keys stay in the store, so a rollback can sign with them. After
+`--new-store` they are only in the earlier store.
+
 After the rotation ES refuses evidence sealed with the old AGS key. The
 rotation does not re-sign it: anyone could seal evidence with a known key,
 so re-signing it would vouch for evidence that may be forged. An artifact
@@ -9242,39 +9324,43 @@ still needed is published again from its source through AGS, and prepares
 again once it is (`ags/app/signing_key_rotation_e2e_test.go`). The report's
 `ars_index_entries` counts the records this applies to.
 
-Other copies of the configs hold keys too. An ES-upgrade backup made before
-the rotation (`/var/backups/execution-substrate-es-upgrade/`) holds an
-`es.json` that trusts the published keys, and a copy of
-`/etc/execution-substrate` made by hand or by the recovery runbook holds
-whatever keys it held then: none of them is a valid rollback target after
-the rotation, and those made after it hold the box's real private keys.
-Once the rotated host has run its smoke test, delete the backup's copies of
-`ags.json` and `egs.json`, since they hold the old private keys, and treat
-any later copy of `/etc/execution-substrate` as secret. Keep the rest of the
-folder: the Revoke runbook's step 7 reads its `ars-index.json` and its
+Other copies of the configs are out of date too. An ES-upgrade backup made
+before the rotation (`/var/backups/execution-substrate-es-upgrade/`) holds an
+`es.json` that trusts the old keys, and a copy of `/etc/execution-substrate`
+made by hand or by the recovery runbook names whatever keys it named then:
+none of them is a valid rollback target after the rotation.
+
+A backup of the rotation that moved the host to the store, and every older
+one, holds private keys: its `ags.json` and `egs.json` have them. Once the
+rotated host has run its smoke test, delete those two files, and treat any
+copy of `/etc/execution-substrate` from that time as secret. Once they are
+deleted, the folder can no longer be rolled back, and `check` and `apply` read
+only a finished rotation's records (`summary.json`, `rollback-started.json`,
+`rollback.json`), not its copies.
+
+Keep the rest of the folder, of every rotation: the Revoke runbook's step 7
+reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
 records this rotation retired. Without that `ars-index.json` and `es.json`,
 a revocation of such a record lapses at the move to claims schema v2. A
 backup whose `es.json` trusts the AGS key the repository's example
-configurations published, as a host's first rotation leaves it, is the
+configurations published, as a host's first rotation left it, is the
 exception: anyone could have sealed its records, so step 7 refuses it;
-delete that folder whole. Once `ags.json` and `egs.json` are deleted, the
-folder can no longer be rolled back, and `check` and `apply` read only a
-finished rotation's records (`summary.json`, `rollback-started.json`,
-`rollback.json`), not its copies.
-Roll back only while the box runs binaries that accept the old keys: after
-binaries that refuse them are installed, a rollback puts back configs those
-binaries refuse and ends `rolled_back_unhealthy` with the services down, so
-put the old binaries back first.
+delete that folder whole.
+
+Roll back only while the box runs binaries that accept the old configs, so
+after the move to the store, put the old binaries back first: otherwise the
+rollback ends `rolled_back_unhealthy` with the services down.
 
 The tests (`scripts/remote_alpha_rotate_signing_keys_test.go`) run `check`,
 `apply` and `rollback` on a host-shaped folder holding the example
 configurations and an ARS index, with a fake `systemctl` that runs
-stand-in listeners for ARS and EGS, a fake `curl`, and an `openssl` that
-makes keys with `crypto/ed25519`: the rotated configs, checked against Go's
-Ed25519, the key ID rule and the known-key rule, and accepted by AGS's,
+stand-in listeners for ARS and EGS and a fake `curl`: the rotated configs,
+checked against the key ID rule, and accepted by AGS's,
 EGS's and ES's own `config.Load`; the retired index and its backup; the
-restart order; no private key in any output; a rollback after each failing
+restart order; a host with its keys in the configs moved to the store and
+back, with no private key in any output; what `scripts/vault_setup.sh` with a
+real Vault writes, read by the rotation; a rollback after each failing
 stop, start, restart, readiness or health check, after a stop of `ars` that
 reports success but leaves it running, after a config changed by hand while
 `apply` runs (the change is kept), after each of the four signals, and after
@@ -9361,7 +9447,6 @@ above `scripts/` of another account by the helper started on its own (as a
 normal user too, with the helper judging for another owner), and by the
 helper started on its own, a folder above `scripts/` its group can write
 and a clone reached through a symbolic link.
-One test makes the keys with the machine's own `/usr/bin/openssl`.
 `ags/app/signing_key_rotation_e2e_test.go` runs the real script against
 real ARS, EGS, AGS and ES that load the files it writes: an artifact
 published before the rotation publishes and prepares again after it, a

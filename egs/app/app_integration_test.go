@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -27,6 +28,8 @@ import (
 	"execution-substrate/egs/app"
 	"execution-substrate/egs/config"
 	"execution-substrate/egs/contract"
+	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
 func TestLoadConfigRejectsMissingFile(t *testing.T) {
@@ -144,26 +147,45 @@ func TestLoadConfigRejectsTrailingData(t *testing.T) {
 	}
 }
 
-func TestNewRejectsMismatchedSigningKeyMaterial(t *testing.T) {
+// EGS does not listen before its store has signed with the configured key.
+func TestStartNeedsAStoreThatSignsWithTheKey(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTLSFixture(t)
-	cfg := buildConfig(fixture)
-	otherPublicKey := make([]byte, ed25519.PublicKeySize)
-	if _, err := rand.Read(otherPublicKey); err != nil {
-		t.Fatalf("generate mismatched public key: %v", err)
+	start := func(cfg config.Config) error {
+		loaded, err := config.Load(writeConfig(t, cfg))
+		if err != nil {
+			t.Fatalf("load config: %v", err)
+		}
+		service, err := app.New(loaded)
+		if err != nil {
+			t.Fatalf("build the app: %v", err)
+		}
+		defer service.Shutdown(context.Background())
+		address, err := service.Start(t.Context())
+		if err != nil && (address != "" || service.Addr() != "" || service.Started()) {
+			t.Errorf("EGS listens at %q%q (started: %t) after %v", address, service.Addr(), service.Started(), err)
+		}
+		return err
 	}
-	cfg.Signer.PublicKeyHex = hex.EncodeToString(otherPublicKey)
-	cfgPath := writeConfig(t, cfg)
 
-	loaded, err := config.Load(cfgPath)
-	if err != nil {
-		t.Fatalf("load config: %v", err)
+	wrongKey := buildConfig(fixture)
+	wrongKey.Signer.PublicKeyHex = hex.EncodeToString(fixture.store.Memory.AddSigningKey("egs-signing-2"))
+	if err := start(wrongKey); err == nil || !strings.Contains(err.Error(), `check the signing key: the secret store's signature with key "egs-signing-1" does not verify under the configured public key`) {
+		t.Errorf("Start with the public key of another key: %v", err)
 	}
-
-	_, err = app.New(loaded)
-	if err == nil || !strings.Contains(err.Error(), "signer public key does not match private key") {
-		t.Fatalf("expected mismatched signer key error, got %v", err)
+	unknownKey := buildConfig(fixture)
+	unknownKey.Signer.KeyName = "ags-signing-1"
+	if err := start(unknownKey); !errors.Is(err, secretstore.ErrRefused) {
+		t.Errorf("Start with a key that EGS may not use: %v", err)
+	}
+	fixture.store.Memory.SetAvailable(false)
+	if err := start(buildConfig(fixture)); !errors.Is(err, secretstore.ErrUnavailable) {
+		t.Errorf("Start without the store: %v", err)
+	}
+	fixture.store.Memory.SetAvailable(true)
+	if err := start(buildConfig(fixture)); err != nil {
+		t.Errorf("Start once the store is back: %v", err)
 	}
 }
 
@@ -408,7 +430,7 @@ func TestHealthReturnsExpectedShape(t *testing.T) {
 	if payload.Service != "execution-governance" {
 		t.Fatalf("unexpected service name: %q", payload.Service)
 	}
-	if payload.AdditionalProperties.Readiness.Signer != "initialized" {
+	if payload.AdditionalProperties.Readiness.Signer != "ready" {
 		t.Fatalf("unexpected signer readiness: %q", payload.AdditionalProperties.Readiness.Signer)
 	}
 	if payload.AdditionalProperties.Readiness.TrustModel != "loaded" {
@@ -573,11 +595,12 @@ func buildConfig(fixture *tlsFixture) config.Config {
 			BootstrapIssuerCommonName: fixture.bootstrapCACN,
 		},
 		Signer: config.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.keyID,
-			PrivateKeyHex: fixture.privateKeyHex,
-			PublicKeyHex:  fixture.publicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.keyID,
+			KeyName:      "egs-signing-1",
+			PublicKeyHex: fixture.publicKeyHex,
 		},
+		SecretStore: fixture.store.Config(),
 		RuntimeTrust: contract.RuntimeTrustPolicy{
 			SignerPolicy: contract.SignerPolicy{
 				AllowedSigners: []string{
@@ -612,7 +635,7 @@ type tlsFixture struct {
 	bootstrapCA    *x509.Certificate
 	bootstrapCAKey *rsa.PrivateKey
 	publicKey      ed25519.PublicKey
-	privateKeyHex  string
+	store          *secretstoretest.Server
 	publicKeyHex   string
 	keyID          string
 	bootstrapCACN  string
@@ -640,10 +663,8 @@ func newTLSFixture(t *testing.T) *tlsFixture {
 		t.Fatalf("write client ca bundle: %v", err)
 	}
 
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate ed25519 keypair: %v", err)
-	}
+	store := secretstoretest.NewServer(t, "egs")
+	publicKey := store.Memory.AddSigningKey("egs-signing-1")
 
 	return &tlsFixture{
 		serverCertPath: serverCertPath,
@@ -654,7 +675,7 @@ func newTLSFixture(t *testing.T) *tlsFixture {
 		bootstrapCA:    bootstrapCA,
 		bootstrapCAKey: bootstrapCAKey,
 		publicKey:      publicKey,
-		privateKeyHex:  hex.EncodeToString(privateKey),
+		store:          store,
 		publicKeyHex:   hex.EncodeToString(publicKey),
 		keyID:          "egs-trust-model-signer",
 		bootstrapCACN:  "bootstrap-ca",

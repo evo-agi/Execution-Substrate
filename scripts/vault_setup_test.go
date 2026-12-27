@@ -876,8 +876,14 @@ func TestVaultSetupFromEmpty(t *testing.T) {
 		oldFolder, oldKey, oldConfig, oldSettings := h.dataFolder(t), h.key, h.read(t, "etc/vault/vault.hcl"), h.settings(t, "ags")
 		again := h.init(t)
 		for _, service := range []string{"ags", "egs", "es"} {
-			if !strings.Contains(again.output, "restart "+service+" if it runs") {
-				t.Errorf("nothing says that %s has to be restarted:\n%s", service, again.output)
+			// AGS and EGS name keys that this Vault does not have, so a restart
+			// alone would stop them.
+			line := "restart " + service + " if it runs: it reads its settings, its login certificate and Vault's CA only when it starts"
+			if service != "es" {
+				line += ". When it signs with a key of an earlier Vault, run `scripts/remote_alpha_rotate_signing_keys.sh apply --new-store` instead"
+			}
+			if !strings.Contains(again.output, line+"\n") {
+				t.Errorf("nothing says how %s gets to the new Vault:\n%s", service, again.output)
 			}
 		}
 		if h.key == oldKey || h.dataFolder(t) == oldFolder || h.settings(t, "ags").SigningKeys[0] == oldSettings.SigningKeys[0] {
