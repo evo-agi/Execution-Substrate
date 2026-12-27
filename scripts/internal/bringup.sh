@@ -30,7 +30,7 @@ bringup_profile() {
 managed_service_uses_container() {
   local service=$1
   case "${service}" in
-    ars|ags|egs|es|cgs)
+    ars|ags|egs|es)
       return 0
       ;;
     *)

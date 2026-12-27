@@ -115,7 +115,7 @@ func TestLocalStartRulesHostCheckArgumentsAndConfig(t *testing.T) {
 		{"no arguments", nil},
 		{"three arguments", []string{"ars", "config", "0"}},
 		{"five arguments", []string{"ars", "config", "0", "0", "extra"}},
-		{"unknown service", []string{"cgs", "config", "0", "0"}},
+		{"unknown service", []string{"other", "config", "0", "0"}},
 		{"alphabetic UID", []string{"ars", "config", "uid", "0"}},
 		{"negative UID", []string{"ars", "config", "-1", "0"}},
 		{"eleven digit UID", []string{"ars", "config", "12345678901", "0"}},

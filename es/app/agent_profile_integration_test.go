@@ -95,11 +95,13 @@ esac
 // in a container of an image pinned by digest.
 func TestAgentRunOnRealNomadAndDocker(t *testing.T) {
 	requireRuntimeIdentityCapabilities(t)
+	// The run that prints 64 MiB needs this MaxCPU. With 200 it ran for more than
+	// 45 s on a slow machine, which is as long as this test waits for a run.
 	limits := esconfig.AgentRuntimeProfileConfig{
 		Enabled:           true,
 		Image:             pinnedTestImage(t, "alpine:3.20"),
 		MaxTimeoutSeconds: 120,
-		MaxCPU:            200,
+		MaxCPU:            1500,
 		MaxMemoryMB:       128,
 		MaxProcesses:      40,
 	}

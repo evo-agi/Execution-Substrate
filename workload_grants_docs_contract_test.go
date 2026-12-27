@@ -42,7 +42,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"`spiffe://execution.internal/workload/<name>/run/<run_id>` is reserved for per-run identities. F1 registers none. Every other path under `workload/` is reserved and unused.",
 		"The shared ID `spiffe://execution.internal/workload` is retired when the identity part of F1 lands.",
 		"The caller authentication contract refuses every caller whose path is `workload` or starts with `workload/`",
-		"for ARS, AGS, EGS, CGS and ES alike, including the reserved per-run paths.",
+		"for ARS, AGS, EGS and ES alike, including the reserved per-run paths.",
 		"This part is implemented: WI-3a landed it, and the refusal ignores letter case.",
 	)
 
@@ -236,7 +236,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	assertContainsAll(t, "caller authentication workload rule", callerAuth,
 		"A caller whose path starts with the segment `workload`, in any letter case, has no caller identity, at every service.",
 		"Workload identities exist so that workloads can log in to the workload-zone Vault; they are never callers, and a later design that lets a workload call a service must change this rule explicitly.",
-		"A configured prefix whose first segment is `workload`, in any letter case, is refused at startup like any other prefix no caller could match, with its own message, and `id.conf` loading refuses a workload identity as a principal the same way.",
+		"A configured prefix whose first segment is `workload`, in any letter case, is refused at startup like any other prefix no caller could match, with its own message.",
 		"A path that only contains the word later, such as `service/workload`, or whose first segment is longer, such as `workloads`, is not affected.",
 		"The comparison ignores letter case on purpose, so no configuration can name a workload identity in another letter case. It closes letter-case variants only: a different word, such as `workloads/x` or `work-load/x`, is a different SPIFFE ID and stays a valid path.",
 	)
@@ -529,4 +529,24 @@ func TestF1StatusSentencesSayNotYetLandedOnlyWhileTrue(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A list of allowed hosts and ports limits where a run connects, not what it
+// sends, and both places that describe a run's network say so.
+func TestAllowedHostListsLimitConnectionsNotWhatARunSends(t *testing.T) {
+	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
+	assertContainsAll(t, "configuration workload grants allowed host list", configuration,
+		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
+		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
+		"Allow such a host only for runs that hold nothing secret.",
+		"ES has no such list yet (WI-4).",
+	)
+	lifecycle := mustRead(t, ".docs/execution_lifecycle/contracts.md")
+	grants := compactDocSection(t, lifecycle, "## 5B. Workload grants contract", "## 6. Submit contract")
+	assertContainsAll(t, "workload grants allowed host list", grants,
+		"- A list of allowed hosts and ports limits where a run connects, not what it sends:",
+		"a program that may talk to a site where anyone can store something, such as a code host, can send data there.",
+		"Allow such a host only for runs that hold nothing secret.",
+		"ES has no such list yet (WI-4).",
+	)
 }
