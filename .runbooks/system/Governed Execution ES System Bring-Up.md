@@ -13,9 +13,8 @@ The owner retired the Mac VM as an ES host on 2026-12-18, and no host is qualifi
 The preferred operator path on the Mac VM was:
 
 - repo-owned supported-local proof environment setup inside the guest: `scripts/72_supported_local_setup.sh setup`
-- supported-local proof wrapper for the Mac VM: `scripts/73_supported_local_proof.sh run`
-- inside that wrapper, clean supported-host qualification still happens first: `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`
-- inside that wrapper, the canonical higher-value proof workload is now the bounded runtime-identity Vault-login path through `scripts/60_execute_loop.sh`
+- clean supported-host qualification: `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up`, then `BRINGUP_PROFILE=full scripts/01_bringup.sh check`
+- the higher-value proof workload, the bounded runtime-identity Vault-login path, through `scripts/60_execute_loop.sh`
 - bounded local fallback bootstrap when the repo must manage Nomad itself: `BRINGUP_PROFILE=full scripts/01_bringup.sh up`
 - teardown of repo-managed services: `scripts/01_bringup.sh down`
 
@@ -25,9 +24,8 @@ The readiness vocabulary for that primary path is now:
 
 - `service health`: the public health surfaces for ARS, EGS, AGS, and ES are up and reporting ready
 - `prepare-ready`: service health plus successful workload-zone Vault runtime-config blob verification through ARS, including structural validation of any supplied Vault CA bundle
-- `submit-ready`: prepare-ready plus ES submit config present, Docker available, required enabled runtime-profile images present, Nomad leader present, and exactly one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- `submit-ready`: prepare-ready plus ES submit config present, Docker available, the image of an enabled `agent/v1` profile present and protected from Nomad's image cleanup, Nomad leader present, and exactly one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
 - `submit-ready` also requires Nomad to enable only the Docker driver, with its Docker plugin refusing privileged containers and allowing only ES's runtime-helper capabilities
-- for enabled local runtime-profile images, `submit-ready` also requires Nomad Docker image garbage collection to be disabled through the Docker plugin's `gc { image = false }`, because the supported-local CP normal-shell proof image is local runtime material rather than a pullable product registry image
 
 When an operator-facing script fails, it points at this runbook. Its section [What do the failures mean?](#what-do-the-failures-mean) is the troubleshooting matrix.
 
@@ -46,6 +44,8 @@ When an operator-facing script fails, it points at this runbook. Its section [Wh
 ### Required environment
 
 - one Linux host/VM for the actual slice-0 topology proof
+- Linux 5.8 or later as the host kernel (the oldest kernel whose `statx` tells
+  a path's mount ID, which the trusted-path check compares with `/proc/self/mountinfo`)
 - Docker daemon running
 - runtime CA, service certificates, and client certificates already provisioned
 - service config files prepared as JSON
@@ -62,7 +62,7 @@ That helper currently:
 - installs the base packages used by the operator path, and the pinned Nomad release from HashiCorp's archive; on a host that already has another Nomad it stops: an older one at `/usr/local/bin/nomad` is moved by `sudo scripts/remote_alpha_host_updates.sh upgrade-nomad`, and one at another place means a fresh host
 - installs the weekly update window, so that Ubuntu's daily security updates restart nothing ES needs outside it ([Host Updates](../../.docs/system_overview/remote_supported_host_alpha.md#host-updates))
 - writes the single-node `/etc/nomad.d/nomad.hcl` used for the one-host workload-zone baseline
-- disables Nomad Docker image cleanup in that config so locally built runtime-profile images survive completed allocations for repeated supported-local client runs
+- disables Nomad Docker image cleanup in that config so locally built images survive completed allocations
 - enables Docker
 - tries to enable and start the root-managed non-`-dev` `nomad.service`
 - exits nonzero if the VM still cannot qualify the supported substrate baseline
@@ -83,7 +83,7 @@ The current bounded system still assumes:
 
 - ES startup config includes `runtime_config.workload_zone_vault_config_ref.digest`
 - ARS already contains the workload-zone Vault JSON blob referenced by that digest
-- AGS and EGS sign with this host's own keys, generated on it with `scripts/internal/signingkeygen`; AGS, EGS and ES refuse the keys of the example templates
+- AGS and EGS sign with this host's own keys, which are in a Vault and made there (step 1); both refuse to start while that Vault is sealed or cannot be reached. AGS, EGS and ES refuse the keys of the example templates
 - EGS TrustModel `allowed_signers` includes the AGS signer key ID
 - ES verification keys match EGS and AGS signing keys
 - ES `workload_vault_auth.default_mode` is `vault_identity_jwt`
@@ -92,7 +92,7 @@ The current bounded system still assumes:
 - single-node loopback Nomad configs set explicit `advertise` addresses for `http`, `rpc`, and `serf`
 - Nomad configs pin the client's host network to loopback with `client { network_interface = "lo" }`, so the host works on Wi-Fi or a cable and assumes neither. ES's jobs need a host-mode network on the node: pinned to a wired port, the node has none while the cable is out and every job fails to place (`missing network`); unpinned, Nomad does not start while there is no default route. After every Nomad start, `sudo scripts/nomad_acl_setup.sh placement` checks that ES's job shapes plan with ES's token
 - the configured ES base image is available or pullable
-- any enabled `control-plane-normal-shell/v1` or `agent/v1` profile image is present in the Docker daemon used by Nomad before submit-ready is claimed
+- the image of an enabled `agent/v1` profile is present in the Docker daemon used by Nomad before submit-ready is claimed
 - Nomad Docker image cleanup is disabled for local runtime-profile image durability when that profile is enabled
 
 ## How to use it?
@@ -111,14 +111,37 @@ export ES_CONFIG="/abs/path/es.json"
 export NOMAD_CONFIG="/abs/path/nomad.hcl"
 ```
 
-Build these from the current validators and the configuration matrix in [configuration.md](../../.docs/system_overview/configuration.md). Example templates live under [.examples/config](../../.examples/config), but they are templates only: their signing keys are keys the services refuse. Generate this host's AGS and EGS keys, each into a new file only you can read, and copy each file's content into the `signer` object of `ags.json` and `egs.json`:
+Build these from the current validators and the configuration matrix in [configuration.md](../../.docs/system_overview/configuration.md). Example templates live under [.examples/config](../../.examples/config), but they are templates only: their signing keys are keys the services refuse. Give this host its own AGS and EGS keys, which a Vault makes and keeps. The launchers of step 4 run all services as you, so start the small Vault that the supported-local proof uses. It needs `vault` on your `PATH` and a free port, and listens on `127.0.0.1` only:
 
 ```bash
-go run ./scripts/internal/signingkeygen ags /abs/path/private/ags-signer.json
-go run ./scripts/internal/signingkeygen egs /abs/path/private/egs-signer.json
+export STORE_DIR="/abs/path/store"
+mkdir -m 0700 "$STORE_DIR"
+python3 -I scripts/internal/supported_local_secret_store.py "$STORE_DIR" 8206
 ```
 
-Each command prints the key's public part. Put the AGS one into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, the EGS one into `verification.trust_model`, the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`, and the same AGS `key_id` into the `signer_key_id` of every rule in the ES `admission_policy.workload_grants.rules`: ES refuses at startup a rule whose `signer_key_id` is not `verification.provenance.key_id`, and the template's rules name the template key `ags-key-1`. `ags.json` and `egs.json` now hold private keys: make each readable only by the account that runs its service (for example `chmod 0600`), since AGS and EGS refuse to start on a config that other users can read or that its group can write. Remove the two key files once the configs hold the keys. `scripts/72_supported_local_setup.sh` does all of this itself.
+Expect lines that say what was made, and exit status 0. This Vault keeps its keys in memory only. When it stops, for example at a restart of the host, they are gone. Then stop the stack, delete `$STORE_DIR`, do this step again, start ARS with an empty index (`{}`), and publish again what you need. A host that is to keep its keys needs a user of its own for each service, and the Vault of [Governed Execution ES Secret Store Setup](<Governed Execution ES Secret Store Setup.md>), whose files are in `/etc/execution-substrate/secret-store/`.
+
+Then print the `signer` and `secret_store` objects of `ags.json` and `egs.json`, and put them there:
+
+```bash
+for service in ags egs; do
+  python3 -I - "$service" "$STORE_DIR/secret-store/$service.json" <<'PY'
+import hashlib, json, sys
+
+service, path = sys.argv[1:]
+with open(path, encoding="utf-8") as file:
+    settings = json.load(file)
+key = settings["signing_keys"][-1]
+digest = hashlib.sha256(bytes.fromhex(key["public_key_hex"])).hexdigest()
+signer = {"algorithm": "ed25519", "key_id": f"{service}-{digest[:16]}", "key_name": key["name"], "public_key_hex": key["public_key_hex"]}
+print(f"{service}.json:", json.dumps({"signer": signer, "secret_store": settings["secret_store"]}, indent=2))
+PY
+done
+```
+
+Expect one JSON object for each service, with the keys `signer` and `secret_store`. Nothing in it is secret.
+
+Put `algorithm`, `key_id` and `public_key_hex` of AGS into the ES `verification` entries `provenance`, `derivation_attestation` and `workload_identity_binding`, and those of EGS into `verification.trust_model`. Put the AGS `key_id` into the EGS `runtime_trust.signer_policy.allowed_signers`, and the same AGS `key_id` into the `signer_key_id` of every rule in the ES `admission_policy.workload_grants.rules`: ES refuses at startup a rule whose `signer_key_id` is not `verification.provenance.key_id`, and the template's rules name the template key `ags-key-1`. Whoever writes `ags.json` or `egs.json` chooses the key, so make each readable only by the account that runs its service (for example `chmod 0600`): AGS and EGS refuse to start on a config that other users can read or that its group can write. `scripts/72_supported_local_setup.sh` does all of this itself.
 
 ES keeps its trust floor, the highest EGS `publication.update_revision` it has seen, in an installation database in the folder that `state.dir` in `es.json` names, and does not start without it. Make that folder once, outside the staging and results roots, owned by you with mode `0700`, in a folder that every account other than root and you cannot write: ES, and `scripts/05_start_es.sh` on the host before each start of ES's container, refuse a `state.dir` that is a symbolic link or has a folder above it that belongs to another account, that group or others can write without the sticky bit, or that is a symbolic link. Set `state.dir` to it, and make the database there before ES first starts:
 
@@ -133,19 +156,17 @@ The database is the whole folder: copy or move it only while ES is stopped, and 
 
 For the clean supported-host path, use `BRINGUP_PROFILE=prepare-only scripts/01_bringup.sh up` for the control plane and `BRINGUP_PROFILE=full scripts/01_bringup.sh check` against the already-running pre-managed Nomad endpoint.
 
-Before a configured Submit setup or supported-local proof, provide stable
+Before a configured Submit setup, provide stable
 `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID` and
 `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID` identifiers and
 `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`, a reference to an already
-provisioned key on the machine running ES. Through the proof wrapper, this is
-a guest-local path, not a Mac file to upload. The file must be in an external
-private directory outside staging, results, the replaceable proof workspace,
-and guest bootstrap/scratch cleanup scopes. The helpers validate metadata and
-lexical placement but do not read, generate, copy, repair, or qualify key bytes;
-ES startup performs its own file checks. Fresh-store example identifiers are
-placeholders. Existing retained data requires the original stable identifiers
-and key; no automatic lost-key recovery, rotation, or old-result adoption is
-provided.
+provisioned key on the machine running ES. The file must be in an external
+private directory outside staging, results, and the replaceable proof
+workspace. The helpers validate metadata and lexical placement but do not read,
+generate, copy, repair, or qualify key bytes; ES startup performs its own file
+checks. Fresh-store example identifiers are placeholders. Existing retained
+data requires the original stable identifiers and key; no automatic lost-key
+recovery, rotation, or old-result adoption is provided.
 
 ### 2. Export the TLS material for API calls and bring-up verification
 
@@ -203,21 +224,7 @@ export ES_RESOLVE="server.execution.internal:8445:127.0.0.1"
 
 ### 4. Bring up the stack
 
-Use one of the paths below: the proof wrapper for the Mac VM, the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
-
-#### On the Mac VM: the proof wrapper
-
-The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). On that VM, you did not need the earlier out-of-repo `/tmp` harnesses. The supported-local proof path was:
-
-```bash
-scripts/73_supported_local_proof.sh run
-```
-
-That repo-owned wrapper creates the canonical proof workspace under `.out/es-proof-<id>/`, packages the bounded runtime-identity Vault-login workload, removes stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, stages a fresh snapshot of the current host worktree into guest proof bootstrap scratch, invokes the guest-side `scripts/72_supported_local_setup.sh setup` from that staged snapshot, runs the supported-host qualification sequence, runs the higher-value useful credential-flow proof, and collects the resulting guest evidence back into that canonical workspace.
-
-The wrapper uses guest `/tmp/es-proof-<id>` plus `/tmp/es-proof-<id>.bootstrap` internally because Lima mounts the repo tree read-only inside the `qemu` guest and that mounted view is not the repo-owned proof source of truth. Those guest paths are proof-owned transient implementation detail: the wrapper stages a fresh repo snapshot into the bootstrap scratch before the run, cleans stale proof-owned guest scratch before a new run, and removes the current guest scratch after a successful host evidence copy. The canonical proof workspace is the host-side `.out/es-proof-<id>/`.
-
-The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on the Mac VM that test was not the canonical supported-local validation path. The supported-local closure proof there was the wrapper run above because it stages and exercises a fresh host-worktree snapshot inside the guest and records the canonical evidence under `.out/es-proof-<id>/`.
+Use one of the paths below: the supported-host qualification path where Nomad already runs as a pre-managed service, the full execution profile when the repo is to start Nomad itself, or the prepare-only profile.
 
 #### Supported-host qualification path
 
@@ -237,7 +244,6 @@ Pass only if the check reports:
 - `submit-ready-mode: natural`
 - `supported-environment: supported`
 - `nomad: drivers=docker docker_privileged=refused docker_caps=chown,dac_override,fowner,kill,setgid,setpcap,setuid tls=1.3 gossip=encrypted`
-- `runtime profile image durability: nomad docker plugin gc.image=false`
 - `submit-ready: true`
 
 Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac was the supported local reference profile for this path until 2026-12-18; no host is qualified for it now. The Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on that Mac did not qualify, because natural `cpu.totalcompute` stayed `0`.
@@ -248,8 +254,6 @@ The current guest-side helper is intentionally narrow:
 - it boots the proof-scoped real SPIRE server/agent path that backs the helper-private Workload API socket used by ES submit config
 - it seeds the bounded workload-zone Vault runtime fields used by ES, including the proof-scoped real Vault dev/test target for the current runtime-identity Vault-login workload
 - it does not broaden the slice beyond the bounded workload-vault login and one-secret-read proof
-
-For CP consumer-specific diagnosis, do not infer extra ES ownership from this helper. Use the canonical ES-side CP consumer runbook, [supported_local_cp_consumer_runbook.md](../../.docs/supported_local_cp_consumer_runbook.md).
 
 #### Full execution profile
 
@@ -262,8 +266,9 @@ scripts/01_bringup.sh up
 
 What this does:
 
+- makes `BRINGUP_DIR`, where it keeps its own state, for you only: mode 0700 and no access control list, also when the folder exists. It refuses a folder of another user, also when you are root. A folder that you name there must hold nothing else and be an absolute path that only you and root can write or replace ([configuration.md](../../.docs/system_overview/configuration.md), "Paths a service trusts"); the refusal begins with `Bring-up start refused:`. The default is `.tmp/bringup` in this repository
 - verifies Docker readiness (`docker info`)
-- regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path; that image currently bundles `ars`, `ags`, `egs`, `es`, `es-runtime-support`, and `cgs` even though the minimal operator path starts only ARS, EGS, AGS, and ES
+- regenerates `.out/Dockerfile` through `scripts/generate_control_plane_dockerfile.sh`, then rebuilds the shared service image used by the current bring-up path; that image currently bundles `ars`, `ags`, `egs`, `es`, and `es-runtime-support`; the minimal operator path starts ARS, EGS, AGS, and ES
 - proves that Docker host networking can actually reach host loopback from a container before continuing; on a user-namespace-remapped Docker daemon, Docker refuses host networking (`cannot share the host's network namespace when user namespaces are enabled`), so bring-up stops here before starting any service. Rootless Docker is untested and unsupported for bring-up
 - records the ES same-path staging proof at `${BRINGUP_DIR}/staging-invariant.json`
 - starts ARS, verifies ARS health, and verifies the configured workload-zone Vault blob through ARS; ARS runs in its container as your numeric UID and primary GID, with no supplementary groups. Before any service starts, bring-up checks ARS's storage and refuses unless:
@@ -278,7 +283,7 @@ What this does:
 - starts EGS and AGS and waits for their public health surfaces to report `"ready": true`; both run as your numeric UID and primary GID too
 - before each start of ARS, EGS, AGS and ES, the launcher checks on the host the config file and every file and folder it names, except `execution.runtime_support_binary` and `execution.spire_workload_api_socket_path`, and does not start the service when someone other than you and root could change or replace one: it or a folder above it is a symbolic link, belongs to another account, or can be written by its group or others; the sticky bit excuses only a folder above it, and not the folder of ARS's index. The refusal is one line that begins with `ARS start refused:` (or `EGS`, `AGS`, `ES`), names the file or folder and says what to do; for one of yours that is `chmod go-w`. On Ubuntu your umask is `002`, so files and folders you made and a clone of this repository are writable by your group: before the first bring-up, run `chmod go-w` on your configs, TLS files and ARS's index, and on each folder on the way to them and to your tokens, keys and storage ([configuration.md](../../.docs/system_overview/configuration.md), "Paths a service trusts")
 - ARS, EGS and AGS read their config file and every file it names in a `*_file` setting (TLS certificate, key and client CA, and for AGS its ARS client certificate, key and root CA) as you, so each must belong to you or root and be readable by your UID or your primary group; and because no service runs as root, every configured port must be 1024 or higher (the defaults are 8442 to 8445) unless your host allows unprivileged processes to bind lower ports
-- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path and provisions its access control, which writes the token file ES reads (`nomad.token_file`); this comes before ES because ES refuses to start without that token. It then waits for a leader plus exactly one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
+- starts Nomad from `NOMAD_CONFIG` as a bounded local fallback/troubleshooting path, twice. In the first start Nomad answers only bring-up, which provisions its access control and so writes the token file ES reads (`nomad.token_file`); then bring-up stops it and starts it for its clients. This comes before ES because ES refuses to start without that token. It then waits for a leader plus exactly one ready node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network
   - readiness refuses that Nomad unless it encrypts its gossip (`gossip=encrypted`). Before Nomad starts, put a keyring at `server/serf.keyring` in the `data_dir` that `NOMAD_CONFIG` names: mode `0600`, holding a JSON list with one key from `nomad operator gossip keyring generate`, for example `["<key>"]`. Nomad reads the keyring when it starts
 - starts ES and waits for its admission-oriented health surface to report `"ready": true`; without a supported-local roots profile, ES runs in its container as your numeric UID and primary GID (what `id -u` and `id -g` print), with no supplementary groups. ES refuses to start unless:
   - the configured staging and results roots are owned by your UID and your primary group; ES refuses to start with roots that have another group, whether the group was set directly, for example to a shared project group, or inherited from a setgid parent directory; the inherited case is reported as `nested staging directory ownership is unavailable`. Keep the bring-up workspace out of setgid directories whose group is not your primary group
@@ -373,16 +378,13 @@ For the full profile, `submit-ready: true` means:
 - `docker info` succeeds
 - ES submit config still includes `nomad.base_url`, `nomad.server_name`, `nomad.root_ca_file`, `nomad.server_spki_sha256`, `nomad.datacenter`, `execution.staging_root_dir`, `execution.results_root_dir`, and `execution.base_image`
 - Nomad at `nomad.base_url` (which must be `NOMAD_ADDR`) presents, over TLS 1.3, a certificate from `nomad.root_ca_file` for `nomad.server_name` whose key matches `nomad.server_spki_sha256`, with at least 14 days left
-- required enabled runtime-profile images are present according to `docker image inspect`
 - Nomad enables only the Docker driver and its Docker plugin refuses privileged containers and allows only ES's runtime-helper capabilities
-- enabled local runtime-profile images are protected from Nomad stopped-task image cleanup by the Docker plugin's `gc { image = false }`
 - the workload-zone Vault blob named by `runtime_config.workload_zone_vault_config_ref.digest` is readable through ARS and validates structurally, including any `vault_config.ca_bundle_pem` certificate material
 - the current ES same-path staging invariant has already been recorded at `${BRINGUP_DIR}/staging-invariant.json`
 
 Current limitation:
 
 - this readiness result now rejects `cpu.totalcompute=0` and Docker-unhealthy nodes, but it still does not guarantee successful placement for every workload shape; later memory, device, or other constraint failures remain possible
-- the image-durability check only covers Nomad's Docker driver cleanup. Manual `docker image rm`, Docker daemon reset, or external pruning still makes the profile image absent and must be followed by a rebuild or refresh before another submit-ready claim.
 - if the host requires `NOMAD_CLIENT_CPU_TOTAL_COMPUTE` to become schedulable, that remains bounded fallback rather than clean evidence of natural substrate support
 - the current script-managed local Nomad path also remains bounded fallback/troubleshooting even when Nomad is schedulable; the supported-environment story for this slice is still a pre-managed non-`-dev` Nomad service on the Linux host/VM plus natural schedulability
 - a pre-managed `nomad agent -dev` environment is unsupported for that support claim even if it looks healthy and exposes positive compute
@@ -404,13 +406,7 @@ For `prepare-only`, success still means:
 
 ### 6. Run a first execution
 
-After bring-up succeeds, the preferred bounded end-to-end proof on the Mac VM, the supported local reference host until 2026-12-18, was:
-
-```bash
-scripts/73_supported_local_proof.sh run
-```
-
-This path still proves the one-host Linux substrate and same-path staging contract directly, and it now makes the bounded useful credential flow the canonical higher-value governed proof on that already-qualified host. The first platform-owned runtime identity boundary remains active through the real ES -> Nomad -> Docker path: same-container supervisor/helper, helper-private SPIRE channel, fixed non-root workload launch, and helper-death/task-fatal behavior are all active in the current slice.
+After bring-up succeeds, the preferred bounded end-to-end proof is the runtime-identity Vault-login workload, run through `scripts/60_execute_loop.sh`. It proves the one-host Linux substrate and same-path staging contract directly, and the bounded useful credential flow on top of them. The first platform-owned runtime identity boundary remains active through the real ES -> Nomad -> Docker path: same-container supervisor/helper, helper-private SPIRE channel, fixed non-root workload launch, and helper-death/task-fatal behavior are all active in the current slice.
 
 For the underlying credential-flow details, use [.runbooks/execution/Governed Execution ES Submit Runtime Identity Vault Login Workload.md](../execution/Governed%20Execution%20ES%20Submit%20Runtime%20Identity%20Vault%20Login%20Workload.md).
 
@@ -422,7 +418,7 @@ On Linux, keep the supported-environment story narrow and explicit:
 - `bounded-fallback`: the current script-managed local Nomad path, or any run that needs `NOMAD_CLIENT_CPU_TOTAL_COMPUTE`
 - `unsupported`: Docker unhealthy, Nomad `DevMode=true`, no Nomad leader, no ready Docker-capable node, or `cpu.totalcompute=0` without explicit bounded override; the Ubuntu 24.04 VMware/aarch64 and Lima `vz` Ubuntu 24.04 arm64 local profiles investigated on the Mac were in this bucket
 
-The wrapper runs that workload through `scripts/60_execute_loop.sh`, the operator's one-command smoke path, which `scripts/01_bringup.sh up` also suggests after a full-profile bring-up.
+`scripts/60_execute_loop.sh` is the operator's one-command smoke path, which `scripts/01_bringup.sh up` also suggests after a full-profile bring-up.
 
 That helper drives:
 
@@ -556,6 +552,7 @@ Staging inspection guidance in this slice:
 - terminal result capture from `/execution/run/result` is separate from
   staging retention; descriptor close does not delete the run root
 - retained terminal result bundles, when present, live under `execution.results_root_dir/<run_id>/result.tar.gz` and are fetched through `GET /v1/executions/{run_id}/result`
+- treat a retained result as data from somebody else: a Git repository in it can make a person, script or editor running `git status` or `git diff`, or an editor or build tool started in the folder, run a program the workload chose outside the sandbox. Fetch commits into a clean clone or read files without Git, as [Reading a result safely](../../.docs/execution_lifecycle/contracts.md#reading-a-result-safely) describes
 - the no-staging case is limited to failure before both run assignment and exclusive run-root creation; receipt absence alone does not establish that boundary
 - the former blanket heuristic, "if publish, prepare, or submit failed before a `run_id` existed, staging is the wrong next step", is obsolete for Submit: it remains safe for publish/prepare, but a Submit without a receipt may still have crossed exclusive claim and retained sensitive staging
 - no current automatic whole-run-root reclamation path exists
@@ -572,12 +569,6 @@ The legacy surfaced label `execution failure after successful submit` remains
 an accepted alias for the execution category. The category now covers every
 observable post-submit outcome; the legacy label does not imply that only
 failed executions retain staging.
-
-## Notes
-
-- For the ES-side supported-local Control Plane consumer story, including the real CP-facing API surface, `control-plane-normal-shell/v1`, workload-visible identity/Vault/trust-material handoff, retained-result meaning, and ownership boundaries, use [supported_local_cp_consumer_runbook.md](../../.docs/supported_local_cp_consumer_runbook.md).
-
-- CGS is not required for this bring-up runbook because it is not part of the current ES hot path.
 
 ## Test Evidence
 
@@ -612,8 +603,10 @@ failed executions retain staging.
 - **2026-12-23:** the notes say what the launchers refuse before each start: a config file, or a file or folder it names, that someone other than you and root could change or replace, for example because it belongs to another account or lies below a folder that your group can write, and that `chmod go-w` repairs a file or folder of yours. Bring-up checks this for ARS before its storage check writes anything. Step 1 says that AGS and EGS also refuse a config their group can write. The launchers' check is tested against the services' own (`TestHostCheckJudgesLikeTheServices`, `TestLaunchersCheckServicePathsOnTheHost`, `TestBringupChecksARSPathsBeforeItStartsAService`). Not run end to end (PR #221).
 - **2026-12-23:** the readiness row says what ARS's readiness `interrupted` means, also when ARS was killed and its runtime record is gone, and that a registration ARS was writing when it was killed is withheld until the reboot too. `scripts/02_start_ars.sh` and `scripts/01_bringup.sh` now let an ARS container that still runs end by itself (`docker stop`) before they remove it, because an ARS killed while it syncs its storage leaves the next one with its writes stopped. Step 4's storage check now takes the lock that ARS holds while it runs before it touches the storage, and leaves the index alone while ARS's writes are stopped or when an earlier ARS did not end in order. Step 4 now also says to hand over a runtime record that another account owns, not to remove it, and to reboot the host before ARS gets another runtime directory. Tested against real Docker with a stand-in container (`TestTheScriptsLetARunningARSContainerEndByItself`, `TestServiceLaunchersContainerUser`); not run end to end. No step's commands changed (PR #227).
 - **2026-12-23:** the fresh-VM helper installs the Nomad release CI tests from HashiCorp's archive, no longer HashiCorp's apt package, and the weekly update window. Both were rehearsed on a throwaway Ubuntu 24.04 machine. No step's commands changed.
+- **2026-12-23:** Control Plane and its runtime profile are retired, so the parts of this runbook that served them left: the proof wrapper `scripts/73_supported_local_proof.sh` for the Mac VM (step 4 and step 6), and the pointers to the Control Plane consumer runbook. No other command changed; not run end to end.
 - **2026-12-24:** "What do the failures mean?" says that `scripts/40_submit.sh` and `scripts/60_execute_loop.sh` also warn that ES may have started the run when they are stopped after they sent the submit and before they reported what became of it. In a short window after `curl` ended, the second used to say invalid input there, and the first nothing. Tested with stand-ins for `curl` under bash 5.2 and 3.2.57; not run against a real ES. No step's commands changed (PR #379).
 - **2026-12-24:** "What do the failures mean?" says that `summary.json` of `scripts/60_execute_loop.sh` can also hold `output write failure`, which is only the script's own output not being writable and no category of a service. When the client helpers cannot write their own output after ES accepted a submit, they now say that the run goes on and how to follow it. They record an execution failure when the loop stops after submit without seeing how the run ended, report logs that are gone after earlier logs, and treat every 5xx `submission_failed` except `500` as possibly having started the run. Tested with stand-ins for `curl` under bash 5.2 and 3.2.57; not run against a real ES. No step's commands changed (PR #348).
 - **2026-12-24:** "What do the failures mean?" names new client refusals: a publish answer that is not a JSON object, or whose `artifact_digest` is missing or is not `sha256:` and 64 lower-case hex characters, and a submit `202` whose body cannot be read or whose `run_id` is not `run-` and 16 lower-case hex characters, which both submit scripts treat like a missing `run_id`. It also says that a refused caller certificate over TLS 1.3 can end curl with `52`, `55` or `56`, and gives the caller-certificate check for those exits. No step's commands changed.
+- **2026-12-24:** step 1 has AGS and EGS sign with keys that a Vault makes and keeps, and a new block prints what goes into `ags.json` and `egs.json`. The commands for both are tested (`TestBringUpRunbookGivesAGSAndEGSTheirKeys`). Run by hand once with one user for all: AGS and EGS started with what the block printed, as plain programs. The step has not run end to end, with the containers of step 4.
 - **2026-12-23:** the agent runtime profile, `agent/v1`: `submit-ready` also requires its image when it is enabled, and "What do the failures mean?" files `403 resource_limit_exceeded` under invalid input, `409 logs_too_large`, `409 logs_incomplete` and `409 result_too_large` under the execution outcome, and says that no grant gives such a run the network yet. The helpers' categories and next steps match. No step's commands changed; the image check is tested (`TestRuntimeProfileImageReadinessCoversTheAgentProfile`), not run end to end.
 - **2026-12-23:** "What do the failures mean?" files `409 result_incomplete` and `409 result_lost` under the execution outcome and says what to do for each. The helpers' categories and next steps match. No step's commands changed.

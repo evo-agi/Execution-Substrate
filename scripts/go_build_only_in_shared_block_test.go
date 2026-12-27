@@ -38,8 +38,6 @@ import (
 var goBuildExceptions = map[string]string{
 	"scripts/72_supported_local_setup.sh": "supported-local setup: builds es-runtime-support and runs repository helpers " +
 		"for the developer's own local Docker setup; root on the box installs nothing it builds",
-	"scripts/73_supported_local_proof.sh": "supported-local proof: builds a test binary for the developer's own local " +
-		"Docker setup; root on the box installs nothing it builds",
 	"scripts/generate_control_plane_dockerfile.sh": "prints the go build lines of a Dockerfile, which run inside the image " +
 		"build, not on a host",
 }
@@ -249,7 +247,7 @@ func TestGoBuildGuardPatterns(t *testing.T) {
 		want       bool
 	}{
 		{"x.sh", `  env GOTOOLCHAIN=local CGO_ENABLED=0 go build -o "${out}" ./cmd/es || return 1`, true},
-		{"x.sh", `go run ./scripts/internal/signingkeygen`, true},
+		{"x.sh", `go run ./scripts/internal/revocationcarryover`, true},
 		{"x.sh", `$(go install example.com/tool@latest)`, true},
 		{"x.sh", `        ["env", "GOTOOLCHAIN=local", "go", "build", "-o", out, "./cmd/es"],`, true},
 		{"x.py", `    proc = run([args.go, "build", "-trimpath", "-o", out, package])`, true},

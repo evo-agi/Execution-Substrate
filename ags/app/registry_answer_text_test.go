@@ -149,7 +149,8 @@ func startAGSWithTimeLimit(t *testing.T, fixture *tlsFixture, registryAddr strin
 			BaseURL: "https://" + registryAddr, ServerName: fixture.arsServerName,
 			ClientCertFile: fixture.agsClientCertPath, ClientKeyFile: fixture.agsClientKeyPath, RootCAFile: fixture.runtimeCAPath, TimeoutSeconds: seconds,
 		}},
-		Signer: agsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.agsKeyID, PrivateKeyHex: fixture.agsPrivateKeyHex, PublicKeyHex: fixture.agsPublicKeyHex},
+		Signer:      agsconfig.SignerConfig{Algorithm: "ed25519", KeyID: fixture.agsKeyID, KeyName: "ags-signing-1", PublicKeyHex: fixture.agsPublicKeyHex},
+		SecretStore: fixture.agsStore.Config(),
 	})
 	if err != nil {
 		t.Fatal(err)

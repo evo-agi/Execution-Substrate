@@ -106,7 +106,7 @@ func TestAgentProfileHoldsARunToTheOwnersLimits(t *testing.T) {
 			if err != nil {
 				t.Fatalf("refused: %+v", err)
 			}
-			if profile.name != "agent/v1" || profile.image != agentTestImage() || len(profile.env) != 0 {
+			if profile.name != "agent/v1" || profile.image != agentTestImage() {
 				t.Fatalf("profile = %+v", profile)
 			}
 			if profile.agent == nil || *profile.agent != test.want {
@@ -379,7 +379,7 @@ func TestAgentRunIsHandedNothingOfIdentityOrVault(t *testing.T) {
 	forbidden := []string{
 		agentTestVaultAddress, agentTestVaultMount, agentTestVaultRole, agentTestVaultAudience,
 		run.service.workloadZoneVaultConfigRef.Digest,
-		"BEGIN CERTIFICATE", "SSL_CERT_FILE", "VAULT", "vault", "EXEC_WORKLOAD", "EXEC_CODEX",
+		"BEGIN CERTIFICATE", "SSL_CERT_FILE", "VAULT", "vault", "EXEC_WORKLOAD",
 		"spire", "SPIRE", "unix://", "/execution/identity", runtimeIdentityWorkspaceRoot,
 	}
 	for _, value := range forbidden {
@@ -457,7 +457,6 @@ func TestAgentHandoffIsNotRecoveredFromAContradictoryJob(t *testing.T) {
 		"EXEC_WORKLOAD_IDENTITY_ENDPOINT",
 		"VAULT_ADDR", "VAULT_CACERT", "SSL_CERT_FILE",
 		"EXEC_WORKLOAD_VAULT_AUTH_MODE", "EXEC_WORKLOAD_VAULT_AUTH_MOUNT", "EXEC_WORKLOAD_VAULT_AUTH_ROLE", "EXEC_WORKLOAD_VAULT_JWT_AUDIENCE",
-		"EXEC_CODEX_CLI_PATH", "EXEC_CODEX_CREDENTIAL_SOURCE", "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH", "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD",
 	} {
 		// An empty value is still a variable the run has.
 		for _, value := range []string{"x", ""} {

@@ -84,14 +84,6 @@ func TestHowARunEndsIsDocumented(t *testing.T) {
 		".docs/standing_rules/execution_admission_and_custody.md": {
 			"- ES retains a result only with the supervisor's hand-back marker, which the supervisor writes after the last workload process is gone and the run's folders are handed back, however the run ended. The marker and the authenticated record say how the workload ended. An incomplete result, one whose workload did not end by itself or whose end was not recorded, is never handed out unless the request asks for it (`.docs/execution_lifecycle/contracts.md` section 9).",
 		},
-		".docs/supported_local_cp_consumer_runbook.md": {
-			"- an operator removed the run's staging folder before ES had kept a result",
-			"`identity_unavailable` is final: the endpoint has no token for any later request either, and the run ends as `identity_lost`.",
-			"look in es.log for a line about this run_id.",
-			"- the run never started, for example because it was cancelled before Nomad placed it",
-			"`result_incomplete` means that the run was stopped before it ended by itself, for example at its time limit or by a cancel, so its result may be incomplete. The message says how it ended, and `GET /v1/executions/{run_id}/result?allow_incomplete=true` returns what is there. `result_lost` means that the run is over and never handed its files back, so no result can come: if you still need the result, submit the run again.",
-			"check whether the workload wrote result files under `/execution/run/result`. For `result_incomplete` and `result_lost`, see section 8.",
-		},
 		".docs/system_overview/contracts.md": {
 			"- ES reserves `/execution/run/result` as the current bounded workload-authored terminal result directory for the `static-script` slice, then stores non-empty terminal result contents as an opaque tar.gz bundle under `execution.results_root_dir`. It does so only once the supervisor has stopped every workload process and handed the files back, and it hands out an incomplete result only to a request that asks for it (`.docs/execution_lifecycle/contracts.md`, section 9).",
 		},

@@ -31,7 +31,7 @@ var acceptedIDs = []struct {
 }{
 	{raw: "spiffe://execution.internal/operator/local", path: "operator/local"},
 	{raw: "spiffe://execution.internal/service/execution", path: "service/execution"},
-	{raw: "spiffe://execution.internal/service/control-plane/provider", path: "service/control-plane/provider"},
+	{raw: "spiffe://execution.internal/service/release-bot/provider", path: "service/release-bot/provider"},
 	{raw: "spiffe://execution.internal/workloads/codex-agent", path: "workloads/codex-agent"},
 	{raw: "spiffe://execution.internal/service/workload", path: "service/workload"},
 	{raw: "spiffe://execution.internal/a/workload/b", path: "a/workload/b"},

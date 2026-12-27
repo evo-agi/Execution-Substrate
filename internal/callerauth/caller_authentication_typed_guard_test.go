@@ -487,13 +487,13 @@ func callerIdentityTypedViolations(t *testing.T, target callerIdentityBuildTarge
 // No production package outside internal/callerauth reads the TLS state of
 // a request or an identity or issuer field of a certificate, imports the
 // callerauth test support or a go-spiffe package off the closed list, or
-// reads a peer's JWT-SVID; and the five service API packages use nothing
+// reads a peer's JWT-SVID; and the four service API packages use nothing
 // from crypto/tls.
 //
 // It also checks, by what each identifier refers to, where a caller can be
 // produced. No production package outside internal/callerauth refers to
-// CallerFromConnectionState; only the five service API packages refer to
-// NewAuthenticator, and only the four that read r.TLS to Authenticate. Only
+// CallerFromConnectionState; only the four service API packages refer to
+// NewAuthenticator, and only the three that read r.TLS to Authenticate. Only
 // ES's API (callerConnectionAPIPackages) refers to AuthenticateConnection,
 // and it does. Only ES's server setup (callerConnectionServerPackages)
 // refers to NewListener, exactly once, by calling it, and to ConnContext,
@@ -797,8 +797,8 @@ func TestCallerIdentityTypedGuardCoversTheScriptsBuildTargets(t *testing.T) {
 	}
 	// Each scan must find what the scripts build today, so that neither
 	// passes by finding nothing.
-	if foundOS["linux"] == "" || foundArch["amd64"] == "" || foundArch["arm64"] == "" {
-		t.Fatalf("the scan found GOOS %v and GOARCH %v in scripts, want at least linux, amd64 and arm64; the scan is broken", foundOS, foundArch)
+	if foundOS["linux"] == "" || foundArch["amd64"] == "" {
+		t.Fatalf("the scan found GOOS %v and GOARCH %v in scripts, want at least linux and amd64; the scan is broken", foundOS, foundArch)
 	}
 	controlPlaneArch := map[string]bool{}
 	for _, match := range regexp.MustCompile(`printf '([a-z0-9]+)\\n'`).FindAllStringSubmatch(body, -1) {

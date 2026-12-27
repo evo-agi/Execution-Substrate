@@ -200,8 +200,8 @@ PY
 
 # nomad_acl_validate_dir_placement <acl-dir> <scope>...: refuse unless
 # <acl-dir> is a clean absolute path below the root that overlaps none of the
-# given scopes (for example a proof directory a cleanup step may remove) and
-# is not under /tmp/es-proof-*. Metadata only: nothing is opened or created.
+# given scopes (for example a proof directory). Metadata only: nothing is
+# opened or created.
 nomad_acl_validate_dir_placement() {
   local acl_dir=$1
   shift
@@ -232,9 +232,6 @@ valid = clean_absolute(acl_dir) and acl_dir != "/" and not any(c.isspace() for c
 for scope in scopes:
     if not clean_absolute(scope) or scope == "/" or (valid and overlaps(acl_dir, scope)):
         valid = False
-parts = acl_dir.split("/")
-if len(parts) > 2 and parts[1] == "tmp" and parts[2].startswith("es-proof-"):
-    valid = False
 if not valid:
     raise SystemExit("nomad: the Nomad ACL token directory must be a clean absolute path outside the proof, staging, results and SPIRE socket directories")
 PY

@@ -18,13 +18,15 @@ import (
 
 	arsstore "execution-substrate/ars/store"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/secretstore/secretstoretest"
 	"execution-substrate/internal/testutil"
 )
 
 // The fixture files testdata/registry_*.json are what the AGS of trunk_dev
 // f173058 (claims schema v1) wrote into a real ARS: two artifacts of the same
 // payload, one published by operator/local and one, with another intent digest,
-// mount targets and network access, by service/control-plane. The index and
+// mount targets and network access, by service/control-plane, a caller that
+// has since been retired; the recording is signed, so its name stays. The index and
 // the blobs (each named by its SHA-256) hold claims schema v1, hence _v1;
 // registry_key.json is that AGS's public provenance key. The test writes them
 // into a fresh ARS. The v1 and v2 digests below were computed independently
@@ -42,8 +44,8 @@ const (
 	controlPlanePrinc    = "spiffe://execution.internal/service/control-plane"
 	unknownDigest        = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
-	// egsPrivateKeyMarker is EGS's private key (an Ed25519 seed) in the
-	// fixture's egs.json; no output may hold it.
+	// egsPrivateKeyMarker is a private key in an egs.json from before the
+	// secret store; no output may hold it.
 	egsPrivateKeyMarker = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
 
 	// otherVerificationKeyHex is the public key of the Ed25519 seed
@@ -77,6 +79,8 @@ type fixture struct {
 	keyHex    string
 	pki       pki
 	egs       runningEGS
+	egsStore  *secretstoretest.Server
+	egsKey    ed25519.PublicKey
 	egsPort   int // when not 0, EGS listens on this port on every start, as on the host
 	clock     uint64
 }
@@ -99,6 +103,8 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.pki = writePKI(t, filepath.Join(dir, "tls"))
 	f.installSystemctl()
+	f.egsStore = secretstoretest.NewServer(t, "egs")
+	f.egsKey = f.egsStore.Memory.AddSigningKey("egs-signing-1")
 	t.Cleanup(f.stopEGS)
 	store, err := arsstore.NewFilesystemStore(f.rootDir)
 	if err != nil {
@@ -167,7 +173,7 @@ func (f *fixture) writeESConfig(path, keyID, keyHex string) {
 		},
 		"runtime_config": map[string]any{"workload_zone_vault_config_ref": map[string]any{"digest": "sha256:" + strings.Repeat("0123456789abcdef", 4)}},
 		"verification": map[string]any{
-			"trust_model":               map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "public_key_hex": egsPublicKeyHex(f.t)},
+			"trust_model":               map[string]any{"algorithm": "ed25519", "key_id": egsSignerKeyID, "public_key_hex": hex.EncodeToString(f.egsKey)},
 			"provenance":                map[string]any{"algorithm": "ed25519", "key_id": keyID, "public_key_hex": keyHex},
 			"derivation_attestation":    otherKey,
 			"workload_identity_binding": otherKey,

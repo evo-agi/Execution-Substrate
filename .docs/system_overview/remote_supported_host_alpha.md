@@ -2,7 +2,7 @@
 
 ## Purpose And Status
 
-Remote Supported-Host Alpha 0.3 is an intermediate alpha for a Control Plane consumer running on a Mac against one remote Linux Execution Substrate host. It extends Alpha 0.2 with a fixture-driven readiness report that combines Control Plane profile diagnostics and Infrastructure Manager remote-doctor output; it does not change ES runtime semantics.
+Remote Supported-Host Alpha 0.3 is an intermediate alpha for a client on a Mac against one remote Linux Execution Substrate host. It extends Alpha 0.2 with a fixture-driven readiness report that combined Control Plane profile diagnostics, now retired with Control Plane, and Infrastructure Manager remote-doctor output; it does not change ES runtime semantics.
 
 `Temporary compatibility edge`: the v1 readiness/migration portions of this
 document are now historical evidence only. Remote Alpha existing-host ES
@@ -55,9 +55,9 @@ It is not the final commercial deployment target. Full remote Control Plane plus
 
 Status classification:
 
-- The direct CP-to-AGS/ES HTTPS+mTLS boundary is a bounded alpha acceptance posture.
+- The direct client-to-AGS/ES HTTPS+mTLS boundary is a bounded alpha acceptance posture.
 - Bridge or tunnel mode is a temporary compatibility edge for supported-local and troubleshooting lineage, not product posture.
-- The current `execution_substrate.runtime_profile` annotation, `control-plane-normal-shell/v1`, producer contract version, outcome evidence, lifecycle projection, retained-result behavior, and authority handoff remain unchanged.
+- The current `execution_substrate.runtime_profile` annotation, producer contract version, outcome evidence, lifecycle projection, retained-result behavior, and authority handoff remain unchanged.
 - ES retains every post-claim staging root. Lifecycle and result-publication
   observations never authorize automatic whole-root reclamation; that future
   capability is an ES-owned reopened seam with disk, capacity,
@@ -135,15 +135,14 @@ and SVID material. ES must not expose raw SPIRE socket access to workloads as
 public ES grammar. `EXEC_WORKLOAD_IDENTITY_ENDPOINT` remains the
 workload-facing identity endpoint contract rather than raw SPIRE socket
 access. Runtime identity and Vault handoff evidence remains non-authoritative
-and redacted. CP may consume runtime identity/Vault handoff evidence, but CP
+and redacted. A client may consume runtime identity/Vault handoff evidence, but
 does not own credential acquisition, Vault tokens, SPIRE identity issuance, or
 ES runtime handoff boundaries. IM and Maintenance Agent may report
 diagnostics/readiness/status, but do not own runtime identity or Vault
-authority. `control-plane-normal-shell/v1` and
-`execution_substrate.runtime_profile` compatibility remain preserved unless an
-explicit migration/versioning plan exists. Existing workload-auth Remote Alpha
-helpers remain bounded operator/support surfaces, not ES token brokerage or
-production Vault readiness.
+authority. The `execution_substrate.runtime_profile` annotation remains
+preserved unless an explicit migration/versioning plan exists. Existing
+workload-auth Remote Alpha helpers remain bounded operator/support surfaces,
+not ES token brokerage or production Vault readiness.
 
 Milestone 1 boundary posture matrix:
 
@@ -5052,11 +5051,12 @@ deeply for the check to read, or whose `tls.client_ca_file` is not a clean
 absolute path (ES reads a relative one from its own working directory). A
 current config the check cannot read, one that is not JSON at all included,
 blocks `rollback` and `restore` until it is fixed by hand; a missing one
-reads as empty. `apply`, `rollback` and `restore` hold the helper's lock
-(`/run/execution-substrate-remote-alpha-user-identity.lock`) from their
-first read of these files to their last write, so no `allow` or `revoke`
-lands in between; while a run of the helper holds it, they refuse and change
-nothing, and they refuse a lock file the helper refuses (one that is not a
+reads as empty. `apply`, `rollback`, `restore` and `drop-retired-profile`
+hold the helper's lock
+(`/run/execution-substrate-remote-alpha-user-identity.lock`) from their first
+read of these files to their last write, so no `allow` or `revoke` lands in
+between; while a run of the helper holds it, they refuse and change nothing,
+and they refuse a lock file the helper refuses (one that is not a
 regular file root owns, or that gives its group or other accounts any
 access). To roll an ES upgrade back on a box with user identities, revoke
 every name, run `revoke --remove-ca`, then roll back; revoked names stay
@@ -5151,8 +5151,8 @@ AGS and ES must be reachable from the Mac over the direct remote HTTPS/mTLS boun
 Requirements:
 
 - AGS and ES listeners can bind routable interfaces suitable for the remote host network.
-- AGS and ES server certificates include DNS or IP SANs matching the Control Plane profile endpoint hosts.
-- mTLS accepts the Control Plane service identity, currently `spiffe://execution.internal/service/control-plane`, through the configured caller allowlists.
+- AGS and ES server certificates include DNS or IP SANs matching the hosts clients connect to.
+- mTLS accepts the callers the configured allowlists name, such as `spiffe://execution.internal/operator/local`.
 - The same direct boundary reaches service health and governed execution surfaces:
   - ES `/health`
   - ES `GET /v1/executions:contract`
@@ -5163,11 +5163,11 @@ Requirements:
   - ES `GET /v1/executions/{run_id}/logs`
   - ES `GET /v1/executions/{run_id}/result`
   - ES `POST /v1/executions/{run_id}:cancel`
-- The producer contract remains `execution-substrate.producer-contract/v1` with `governed-execution-producer/v1` and the enabled `control-plane-normal-shell/v1` runtime profile for the CP normal-shell path.
+- The producer contract remains `execution-substrate.producer-contract/v1` with `governed-execution-producer/v1` and the enabled `static-script/default` runtime profile.
 
-## Control Plane Non-Dependencies
+## Client Non-Dependencies
 
-The remote profile and CP consumer path must not depend on:
+The remote profile and its clients must not depend on:
 
 - Nomad APIs
 - Vault APIs
@@ -5177,7 +5177,7 @@ The remote profile and CP consumer path must not depend on:
 - remote filesystem paths
 - shared Mac/remote filesystem access
 
-Those are ES/runtime/operator environment internals. CP consumes the documented AGS/ES HTTPS APIs, producer declaration, outcome evidence, lifecycle projection, retained opaque result bundle, and bounded authority handoff facts. It must not treat runtime internals as orchestration, review, checkpoint, finalization, intervention, or run-control authority.
+Those are ES/runtime/operator environment internals. A client uses the documented AGS/ES HTTPS APIs, producer declaration, outcome evidence, lifecycle projection, retained opaque result bundle, and bounded authority handoff facts. No consumer may treat runtime internals as orchestration, review, checkpoint, finalization, intervention, or run-control authority.
 
 ## Compatibility Bridge
 
@@ -5284,7 +5284,7 @@ limited to verifying:
 
 It does not prove Vault readiness, runtime-profile readiness, ES submit
 readiness, producer-contract compatibility, retained-result readiness, or live
-run compatibility for a Control Plane consumer.
+run compatibility for a client.
 
 Because the current helper starts as `0:0`, the current Remote Alpha helper
 proof registration also uses the broad root selector set `unix:uid:0` plus
@@ -5331,173 +5331,6 @@ runtime-profile readiness, not Vault readiness, not production posture, and not
 a replacement for the Milestone 3 proof. `--dry-run`/`--check-only` mode must
 skip the SPIRE JWT fetch smoke, write nothing, and print only non-secret
 diagnostic JSON.
-
-## Remote Normal-Shell Runtime Image Slice
-
-Remote Supported-Host Alpha may also record a separate host-local normal-shell
-runtime image slice before any ES services are installed or started.
-
-That slice is intentionally limited to verifying:
-
-- the current repo-derived runtime image reference for
-  `control-plane-normal-shell/v1` is present in the host Docker daemon
-- host Docker service activity plus successful `docker info`
-- host Nomad still reports at least one ready node after the image is loaded
-- a bounded minimal container smoke on the existing image proves Python, git,
-  and the configured Codex CLI path inside that image
-- the current no-real-credential Codex realization posture for this slice can
-  be proved from the bounded recipe evidence plus the bounded container smoke
-- non-secret host evidence summaries
-
-This slice does not prove ES service health, runtime-profile readiness, submit
-readiness, producer-contract compatibility, retained-result readiness, or live
-run compatibility for a Control Plane consumer.
-
-The current repo-derived values for this slice are:
-
-- image ref `execution-substrate/control-plane-normal-shell:supported-local`
-- repo-owned build recipe `scripts/remote_alpha_build_normal_shell_runtime_image.sh`
-- current configured Codex CLI path `/usr/local/bin/codex`
-- current no-real-credential realization `proof`
-
-The repo-owned build recipe for this slice is:
-
-- `sudo scripts/remote_alpha_build_normal_shell_runtime_image.sh`
-
-That wrapper pins the current Remote Alpha recipe and invokes
-`scripts/build_control_plane_normal_shell_image.sh` with the explicit repo-owned
-values:
-
-- `CONTROL_PLANE_NORMAL_SHELL_IMAGE=execution-substrate/control-plane-normal-shell:supported-local`
-- repo-owned Dockerfile `es/runtimeprofiles/control_plane_normal_shell/Dockerfile`
-  resolved under the current repo root
-- `CONTROL_PLANE_NORMAL_SHELL_CODEX_CLI_PATH=/usr/local/bin/codex`
-- `CONTROL_PLANE_NORMAL_SHELL_CODEX_REALIZATION=proof`
-
-Conflicting caller overrides for those recipe-defining variables are not part
-of this slice. The wrapper must fail fast instead of silently honoring a
-different image ref, Dockerfile, Codex CLI path, or Codex realization.
-
-The repo-owned host-local check path for this slice is:
-
-- `sudo scripts/remote_alpha_normal_shell_runtime_image_check.sh`
-
-That command is a host-local check only. It does not build or rebuild the image
-by default, does not install or start ES, AGS, ARS, or EGS, does not call ES
-`:prepare` or `:submit`, and does not change ES public contracts.
-
-For this sealed slice, the host-local checker must not accept
-`REMOTE_ALPHA_RUNTIME_IMAGE_REF`, `REMOTE_ALPHA_CODEX_CLI_PATH`,
-`REMOTE_ALPHA_BUILD_SCRIPT`, `--image-ref`, or `--codex-cli-path` as mutable
-inputs. The checker must fail fast instead of silently honoring a non-slice
-image ref, Codex CLI path, or recipe wrapper.
-
-The summary schema for that host-local record is:
-
-- `execution-substrate.remote-alpha.normal-shell-runtime-image-summary.v1`
-
-The current host-local non-secret evidence summary for this slice is:
-
-- `/var/tmp/execution-substrate-remote-alpha/normal-shell-runtime-image-summary.json`
-
-It is an ES-owned host-local audit record, not an ES lifecycle or readiness
-surface. It must not be treated as:
-
-- ES `/health`
-- ES submit readiness
-- ES service health
-- producer-contract compatibility
-- retained-result readiness
-- Control Plane run-control truth
-
-It is also not yet:
-
-- an Infrastructure Manager doctor stage payload
-- an Infrastructure Manager support-bundle section
-- a combined readiness-report input
-
-Required summary fields for
-`execution-substrate.remote-alpha.normal-shell-runtime-image-summary.v1` are:
-
-- `schema_version`
-- `checked_at`
-- `image.ref`
-- `image.present`
-- `image.image_id`
-- `image.repo_digests`
-- `image.architecture`
-- `image.os`
-- `build.expected_recipe_script`
-- `build.expected_recipe_script_present`
-- `build.expected_recipe_script_sha256`
-- `build.build_context_files`
-- `build.recipe_matches_slice`
-- `build.codex_realization`
-- `build.codex_credential_posture`
-- `build.real_codex_credentials_required_for_build`
-- `host.hostname`
-- `host.docker_service_active`
-- `host.nomad_ready`
-- `validation.image_present`
-- `validation.docker_info_ok`
-- `validation.minimal_container_run.status`
-- `validation.minimal_container_run.safe`
-- `validation.minimal_container_run.stdout_lines`
-- `validation.minimal_container_run.stderr_lines`
-- `validation.codex_realization_expected`
-- `security.ds_not_in_docker_group`
-- `security.passwordless_sudo_for_ds`
-- `security.no_real_codex_credentials_in_build_context`
-- `security.no_api_keys_or_tokens_printed`
-- `readiness_not_claimed.runtime_profile_ready`
-- `readiness_not_claimed.submit_ready`
-- `readiness_not_claimed.es_services_healthy`
-- `readiness_not_claimed.producer_contract_compatible`
-- `readiness_not_claimed.retained_result_fetch`
-
-The current status vocabulary for the summary is:
-
-- `validation.image_present`: `pass` or `fail`
-- `validation.minimal_container_run.status`: `pass`, `fail`, or
-  `not_exercised`
-- `build.recipe_matches_slice`: `true` only when the current repo snapshot
-  still carries the expected repo-owned wrapper for this slice and that wrapper
-  still pins the documented image ref, Dockerfile, Codex CLI path, and
-  realization
-- `build.codex_realization`: literal `proof` for the current repo-owned slice
-- `validation.codex_realization_expected`: `true` only when the bounded minimal
-  container smoke proves the current `proof` realization
-- `readiness_not_claimed.*`: literal `not_claimed`
-
-The summary must record only bounded safe evidence such as:
-
-- image ref plus safe image metadata
-- expected recipe-script path, presence, digest, and bounded build-context file
-  list
-- Codex realization posture
-- Docker service activity and Nomad ready-state summary
-- bounded minimal container smoke output lines for Python, git, and the Codex
-  CLI realization check
-- explicit non-claim vocabulary for readiness surfaces this slice does not
-  prove
-
-That build evidence verifies the expected repo-owned recipe for this slice in
-the current repo snapshot. It does not, by itself, prove that the current image
-was historically built through that wrapper unless separate build-time evidence
-exists.
-
-That summary and any derivative artifacts accepted as evidence for this slice
-must not persist:
-
-- OpenAI or Codex credentials
-- API keys
-- Vault tokens
-- JWT-SVIDs
-- private keys
-- PEM bodies
-- secret payloads
-- raw build logs
-- raw retained-result bundles
 
 ## Remote AGS Sealed + ARS De-root + EGS De-root Hardening Tranche
 
@@ -5881,7 +5714,7 @@ is:
 - `sudo scripts/remote_alpha_harden_ars_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-ARS config, the current source TLS material, and ARS writable state root-owned
+ARS config, the pre-hardening source TLS material, and ARS writable state root-owned
 before the slice is applied, and `ds` must still not rely on passwordless sudo
 for this path. It rewrites `ars.json`, so it holds the user identity helper's
 lock for its whole run and refuses, changing nothing, while another tool holds
@@ -5993,9 +5826,9 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - config path `/etc/execution-substrate/ars.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - ARS bind `https://127.0.0.1:8442`
-- current source server cert `/etc/execution-substrate/tls/ars-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/ars-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/ars-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/ars-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated ARS-readable TLS dir `/etc/execution-substrate/ars-tls`
 - ARS-readable server cert `/etc/execution-substrate/ars-tls/ars-server-cert.pem`
 - ARS-readable server key `/etc/execution-substrate/ars-tls/ars-server-key.pem`
@@ -6005,6 +5838,15 @@ The active repo-derived ARS service inputs for that ARS step remain:
 - systemd unit path `/etc/systemd/system/ars.service`
 - systemd drop-in dir `/etc/systemd/system/ars.service.d`
 - systemd drop-in path `/etc/systemd/system/ars.service.d/10-account.conf`
+
+ARS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_ars_service.sh` reads them when a host's
+pre-hardening `ars.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/ars-tls`, and rewrites `ars.json` to the dedicated
+paths. After that step, and on any later run, ARS reads only the dedicated
+paths under `/etc/execution-substrate/ars-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 An ARS built from the current tree also needs `storage.runtime_dir`, which
 this step neither sets nor gives a directory for; the box's ARS upgrade adds
@@ -6050,9 +5892,9 @@ The repo-owned host-local hardening command for that EGS de-root step is:
 - `sudo scripts/remote_alpha_harden_egs_service.sh`
 
 That command must be run as root because the current live Alpha posture keeps
-EGS config, the current source TLS material, and the inline signer material in
-that config root-owned before the slice is applied, and `ds` must still not
-rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
+EGS config, the pre-hardening source TLS material, and the inline signer
+material in that config root-owned before the slice is applied, and `ds` must
+still not rely on passwordless sudo for this path. It rewrites `egs.json`, so it holds
 the user identity helper's lock for its whole run and refuses, changing
 nothing, while another tool holds it.
 
@@ -6203,9 +6045,9 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - config path `/etc/execution-substrate/egs.json`
 - healthcheck env path `/etc/execution-substrate/healthcheck.env`
 - EGS bind `https://127.0.0.1:8443`
-- current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`
-- current source server key `/etc/execution-substrate/tls/egs-server-key.pem`
-- current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`
+- source server cert at the time of the hardening `/etc/execution-substrate/tls/egs-server-cert.pem`
+- source server key at the time of the hardening `/etc/execution-substrate/tls/egs-server-key.pem`
+- source client CA / runtime root CA at the time of the hardening `/etc/execution-substrate/tls/runtime-ca.pem`
 - dedicated EGS-readable TLS dir `/etc/execution-substrate/egs-tls`
 - EGS-readable server cert `/etc/execution-substrate/egs-tls/egs-server-cert.pem`
 - EGS-readable server key `/etc/execution-substrate/egs-tls/egs-server-key.pem`
@@ -6217,6 +6059,15 @@ The active repo-derived EGS service inputs for that EGS step remain:
 - systemd unit path `/etc/systemd/system/egs.service`
 - systemd drop-in dir `/etc/systemd/system/egs.service.d`
 - systemd drop-in path `/etc/systemd/system/egs.service.d/10-account.conf`
+
+EGS reads the shared paths above only until the host is hardened:
+`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's
+pre-hardening `egs.json` still names the shared TLS directory, copies them into
+`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated
+paths. After that step, and on any later run, EGS reads only the dedicated
+paths under `/etc/execution-substrate/egs-tls`. AGS keeps reading
+`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't
+remove it.
 
 ## Remote ES Config/TLS Ownership Prep Slice
 
@@ -6554,9 +6405,10 @@ service-user migration, and they do not claim full ES/runtime de-root.
 
 ## Remote ES Binary Deployment Surface
 
-Remote Supported-Host Alpha may now carry one bounded repo-side operator
-surface for resolving live ES/runtime-helper binary parity against the current
-repo snapshot before any writable-state or service-user mutation is attempted.
+Remote Supported-Host Alpha may now carry one repo-side operator surface that
+replaces the ES binary and its runtime helper on the host with ones built from
+this repository before any writable-state or service-user mutation is
+attempted.
 
 This surface is intentionally limited to:
 
@@ -6565,8 +6417,8 @@ This surface is intentionally limited to:
 - default non-mutating `--check-only` plus explicit `--apply` for any later
   live operator use
 - preserving the accepted ES config/TLS ownership prep bridge
-- preserving the accepted live `es.service` identity for the current host
-  slice without changing `User=`, `Group=`, or `UMask=`
+- preserving the accepted live `es.service` identity on the host without
+  changing `User=`, `Group=`, or `UMask=`
 - preserving ES public contracts, lifecycle semantics, retained-result
   semantics, `authority_handoff`, staging/results ownership, and all current
   bounded runtime compatibility edges
@@ -6574,16 +6426,16 @@ This surface is intentionally limited to:
 
 Historical note:
 
-- the earlier live-host-evidenced binary-parity apply happened before the
-  later bounded service-user migration, so those earlier apply summaries
-  honestly record `root(default)`
-- current post-migration binary refreshes must instead preserve the accepted
-  long-lived `User=es`, `Group=es`, `UMask=0027` posture and must not treat
-  that accepted service identity as drift
-- current post-migration binary refreshes must block any root-like service
-  identity instead of silently preserving it; if operators ever need to return
-  to a root-era service posture, that is a separate rollback/service-user
-  surface rather than a binary-deployment helper mode
+- the earlier live-host-evidenced binary deployment apply happened before the
+  later service-user migration, so those earlier apply summaries honestly
+  record `root(default)`
+- current binary deployments must instead preserve the accepted long-lived
+  `User=es`, `Group=es`, `UMask=0027` posture and must not treat that
+  accepted service identity as drift
+- current binary deployments must block any root-like service identity
+  instead of silently preserving it; if operators ever need to return to a
+  root-era service posture, that is a separate rollback/service-user surface
+  rather than a binary-deployment helper mode
 
 The preferred public repo-side/operator surface is:
 
@@ -6755,13 +6607,12 @@ the box builds nothing:
   a time, so it also misses a command assembled across lines or in
   variables, and `eval`. Review remains the check for all of those. It
   fails unless the test names the
-  script with its reason: the supported-local setup and proof scripts
-  (`scripts/72_supported_local_setup.sh`, `scripts/73_supported_local_proof.sh`),
-  which build for the developer's own local Docker setup, and
-  `scripts/generate_control_plane_dockerfile.sh`, whose `go build` lines
-  run inside the image build. A named script that builds nothing any more
-  fails it too, and each carrier of the block runs `go build` exactly once,
-  in `go_build`.
+  script with its reason: the supported-local setup script
+  (`scripts/72_supported_local_setup.sh`), which builds for the developer's own
+  local Docker setup, and `scripts/generate_control_plane_dockerfile.sh`, whose
+  `go build` lines run inside the image build. A named script that builds nothing
+  any more fails it too, and each carrier of the block runs `go build` exactly
+  once, in `go_build`.
 
 When remote staging is used through `--ssh-target`, the helper must stage only
 the minimal helper files plus the built linux/amd64 binary payloads required
@@ -7031,11 +6882,11 @@ artifacts:
 - `es-binary-deployment-apply-summary.json` when `--apply` is used
 
 Those local artifacts are deployment evidence and provenance only. They are
-not governed proof. Historical earlier-slice artifacts may preserve the then
-live `root(default)` service identity, while current post-migration artifacts
-must preserve the accepted `User=es`, `Group=es`, `UMask=0027` service
-identity instead of treating it as drift. Those artifacts still do not by
-themselves authorize writable-state or service-user mutation.
+not governed proof. Historical artifacts from earlier deployments may preserve
+the then live `root(default)` service identity, while current deployment
+artifacts must preserve the accepted `User=es`, `Group=es`, `UMask=0027`
+service identity instead of treating it as drift. Those artifacts still do
+not by themselves authorize writable-state or service-user mutation.
 
 ## Historical Remote ES Writable-State Ownership Surface — Retired
 
@@ -7500,7 +7351,7 @@ That slice is intentionally limited to verifying:
 
 This slice does not prove ES service health, runtime-profile readiness, submit
 readiness, producer-contract compatibility, retained-result readiness, or live
-run compatibility for a Control Plane consumer.
+run compatibility for a client.
 
 The current repo-derived workload-auth target for this slice remains the
 bounded helper identity path:
@@ -7746,9 +7597,8 @@ The repo-owned direct host-local check path for this slice is:
 That command is an optional owner-local host check under its own contract. The
 operator facade does not stage or invoke it and does not ingest, discover,
 aggregate, or project its summary. The direct helper is evidence only: it does
-not install ES, AGS, ARS, or EGS, build the normal-shell image, call ES
-`:prepare` or `:submit`, change ES public contracts, bootstrap workload auth,
-or make ES a Vault token broker.
+not install ES, AGS, ARS, or EGS, call ES `:prepare` or `:submit`, change ES
+public contracts, bootstrap workload auth, or make ES a Vault token broker.
 
 The summary schema for that host-local record is:
 
@@ -8696,6 +8546,10 @@ Operator interface:
   runs the same checks, then the steps below.
 - `sudo scripts/remote_alpha_upgrade_es.sh rollback --backup-dir <dir>`
   puts a backup back.
+- `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile` takes the
+  retired runtime profile `control-plane-normal-shell/v1` out of the
+  installed `es.json` ("The retired runtime profile" below). With
+  `--dry-run` it only prints what it would take out.
 
 Hand the clone and the payload to root before `check` (`chown -R root:root`)
 so that no other account can change them between the check and the run;
@@ -8710,7 +8564,7 @@ own:
 | --- | --- | --- |
 | `/etc/nomad.d/nomad.hcl` | the box's file after the lock and the host-network repair of 2026-11-24 (SHA-256 `ea333055…5163`, 1126 bytes) | that file with the `tls` block of `scripts/70_linux_setup.sh` appended |
 | `/etc/nomad.d/tls` | absent | `root:root 0755`, holding exactly `ca.pem`, `server.pem` and `server-key.pem`, which pass the setup's `nomad_tls_material_ok` |
-| `/etc/execution-substrate/es.json` | the box build's 49 key paths and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
+| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the five of the retired runtime profile may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the five of the retired runtime profile and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |
 | `es` and `es-runtime-support` | clean builds of `16cbf739` by their own Go build info | the verified payload's builds of `<commit>` |
 
 On `locked-http`, `check` reports what `apply` will change. On `https` for
@@ -8809,8 +8663,10 @@ binary deployment ("Remote ES Binary Deployment Surface").
    `placement`.
 6. writes `es.json` with `nomad.base_url` `https://127.0.0.1:4646` and
    `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256`
-   added after it, and nothing else changed, after the new ES's
-   `config.Load` accepts it; requires the retained-result key and ES's token
+   added after it, today's workload grants
+   (`.docs/system_overview/configuration.md`, `admission_policy`) added and
+   the retired runtime profile taken out, and nothing else changed, after the
+   new ES's `config.Load` accepts it; requires the retained-result key and ES's token
    file to be ES's own; then installs `es` and `es-runtime-support`
    (`root:root 0755`). Every file is replaced by one rename.
 7. starts ES and verifies: within 60 seconds ES is active, ES's and AGS's
@@ -8877,8 +8733,8 @@ five of them and then the number of the others. Before it stops anything,
 namespace to a CA that ES's client CA file holds, or the user CA to `user`,
 or that would put back a `user/` allowlist entry `es.json` no longer lists;
 no backup may hold the client CA file, so the user identity helper's binding and its CA
-must not come apart. `apply`, `rollback` and `restore` hold the helper's
-lock throughout ("ES upgrade rollback interaction" in the user identity
+must not come apart. `apply`, `rollback`, `restore` and
+`drop-retired-profile` hold the helper's lock throughout ("ES upgrade rollback interaction" in the user identity
 section). It refuses a backup of ES PR #54's upgrade
 (schema v1), which the script at `16cbf739` restores. Output that can no
 longer be written never stops either one: a terminal that hangs up sends
@@ -8914,8 +8770,46 @@ a secret from Vault fails, while the ES answers as ready. The runbook
 "Rolling ES back", says how to find out before a rollback and what the ways out
 are.
 
+### The retired runtime profile
+
+A box that an earlier upgrade moved to HTTPS still has the retired profile
+in its `es.json`: the block
+`execution.runtime_profiles.control_plane_normal_shell`, and a workload grant
+for the profile where someone wrote one. Current ES refuses such a file, so
+`drop-retired-profile` has to run before the ES binary deployment brings a
+current ES; the deployment's config check stops it otherwise.
+
+`drop-retired-profile` takes out that block, also when it is disabled, and
+every grant whose `runtime_profile` is `control-plane-normal-shell/v1`. It
+leaves the config of any other profile alone, and takes out the key
+`execution.runtime_profiles` when no other profile is in it. It adds nothing: the
+box's ES already enforces grants, so a grant that is not in the file is a
+network that the caller does not have. It keeps every other key, value and
+grant, the key order, and the file's owner, group and mode. It does not take
+the caller `service/control-plane` out of an allowlist, nor a grant that
+names that caller for another profile: the owner does both by hand.
+
+It holds the user identity helper's lock from its first read to its last
+write, copies `es.json` into a new folder
+`/var/backups/execution-substrate-es-upgrade/<UTC time>-drop-retired-profile`
+(root, 0700), replaces `es.json` in one rename, and prints what it took out
+and the folder. When there is nothing to take out it writes nothing and prints
+no folder. It refuses an `es.json` that is a link, that is not JSON, or that
+Go could read otherwise than it does. It restarts nothing. An ES from before
+the profile was retired accepts the file too, so restart ES on it before the
+deployment to see that. `restore --backup-dir <dir>` puts the old file back,
+which only such an older ES accepts; `rollback` refuses that folder, because
+it does not hold what `apply` backs up.
+
+`migrate-config`, the step of `apply` that writes the grants, changes nothing
+in an `es.json` that already reaches Nomad over HTTPS: it refuses one that
+still has the retired profile or has no workload grants.
+
+### Tests
+
 The tests (`scripts/remote_alpha_upgrade_es_test.go`,
 `scripts/remote_alpha_upgrade_es_host_test.go`,
+`scripts/remote_alpha_upgrade_es_drop_retired_profile_test.go`,
 `scripts/remote_alpha_upgrade_es_rollback_report_test.go`,
 `scripts/remote_alpha_upgrade_es_restore_outcome_test.go`,
 `scripts/remote_alpha_upgrade_es_signal_start_test.go` and
@@ -8932,7 +8826,11 @@ pipe closes; every-file and every-created-path restore attempts, failed
 paths in the result and error line, the whole `after_rollback` state on each
 `rollback_failed` case, and the rollback output kept as before; and `build`
 with a fake Go against a dirty checkout and build info that names another
-commit or a modified build.
+commit or a modified build. They run
+`drop-retired-profile` on an `es.json` with and without grants of its own and
+hold the whole file to the old one without the profile, ES's own
+`config.Load` to the result, the file's owner and mode, the backup, the lock
+and each refusal.
 `TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS` runs `check`, `apply`, the
 in-place check and `rollback` against a real Nomad agent started on the
 box's own `nomad.hcl` (with a data folder, free ports and the TLS paths under
@@ -8947,23 +8845,42 @@ passwordless `sudo`.
 
 ## Remote Signing Key Rotation
 
-`Bounded slice rule`: gives the Remote Alpha box's AGS and EGS new signing
-keys, points EGS and ES at them, and retires ARS's index, in one step with a
-backup. Each host signs with its own keys
-(`.docs/system_overview/configuration.md`, "Signing keys"), and AGS, EGS and
-ES refuse the keys of the repository's example configurations at startup
-(`.docs/system_overview/contracts.md`, section 3B). The box was set up with
-those keys (read-only check of 2026-11-27). Until this rotation has run, the
-ES binary deployment's config checks refuse the box before they install
-anything, and AGS, EGS and ES refuse to start on binaries that have the
-check, whichever path installed them. The ES upgrade does not reach its own
-config check on the box today: on the box's shape (`https`) it runs none.
-So binaries from such a path reach the box only after this rotation; if
-they reach it first, the services stop, `check` refuses because they do not
-run, and the old binaries go back before the rotation runs. The rotation
+`Bounded slice rule`: moves the Remote Alpha box's AGS and EGS to their
+newest signing keys in the secret store, points EGS and ES at them, and
+retires ARS's index, in one step with a backup. Each host signs with its own
+keys (`.docs/system_overview/configuration.md`, "Signing keys"). The rotation
 changes only `ags.json`, `egs.json`, `es.json` and
 ARS's index file; it does not change a binary, a unit file, TLS material,
-`ars.json`, or a blob ARS stores.
+`ars.json`, a key in the store, or a blob ARS stores.
+
+The new keys come first. This command makes the next key of AGS and of EGS
+inside the store (`.docs/system_overview/secret_store.md`), where both then
+wait, unused, for the rotation:
+
+```bash
+sudo scripts/vault_setup.sh configure --new-signing-key ags --new-signing-key egs
+```
+
+A host set up before the secret store has its keys in `ags.json` and
+`egs.json` themselves (`signer.private_key_hex`). The rotation moves such a
+host to the store: it takes the keys that `configure` made there, and adds
+`secret_store` to both configs. AGS, EGS and ES that sign and verify this way
+refuse the old configs, and older ones refuse the new configs. So the new
+binaries of the three services have to be in place, without a restart, before
+`apply`, which restarts all of them. When that `apply` rolls back, it ends
+`rolled_back_unhealthy`, because the new binaries refuse the configs that it
+puts back: put the old binaries back and restart the services.
+
+After a lost or stolen unseal key, `scripts/vault_setup.sh init` makes a new
+store with new keys. AGS and EGS then name keys that it does not have. They
+cannot sign, and once they are restarted, they do not start, and neither does
+ES. For such a host `check` and `apply` have the option `--new-store`: they
+then take a key in use that is not among the keys of the store, and services
+that do not run or do not answer as ready. All else is as without it. ES no
+longer accepts what the earlier keys sign, also when somebody has a copy of
+them. A rollback puts back configs that work only with the earlier store, and
+`check` says so. When neither service signs with a key of another store,
+`--new-store` is refused.
 
 Scripts:
 
@@ -8991,15 +8908,15 @@ does it run the helper by that physical path. The helper checks the whole
 These checks are the ES upgrade wrapper's word for word (ES PR #63), and a
 test holds the two together once that wrapper carries them:
 
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh check` reads only. It
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only. It
   prints a JSON report (schema
   `execution-substrate.remote-alpha.signing-key-rotation.v1`) with each
-  config's SHA-256, owner and mode, the current AGS and EGS key IDs and
-  public keys and whether each private seed is one byte repeated, ARS's
+  config's SHA-256, owner and mode, the current AGS and EGS keys and the
+  ones that they would get, ARS's
   index and how many records it holds, the state of the `ars`, `egs`, `ags`
   and `es` units and their answers, every change `apply` would make, and the
   problems, and exits 1 with nothing changed when there is one.
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply` runs the same
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh apply [--new-store]` runs the same
   checks, then the steps below.
 - `sudo scripts/remote_alpha_rotate_signing_keys.sh rollback --backup-dir <dir>`
   puts a backup back.
@@ -9043,9 +8960,21 @@ not do.
   `TemporaryFileSystem=` and the like) can show its service another file
   under the same name, and that service would keep the retired key while
   the rotation said `rotated`. Mounts that show the same file, as
-  `ProtectSystem=` or `ReadOnlyPaths=` make, pass;
-- AGS's or EGS's `signer` is not exactly an Ed25519 key in lower-case hex
-  with its four fields, or AGS and EGS share a key;
+  `ProtectSystem=` or `ReadOnlyPaths=` make, pass. With `--new-store` this is
+  asked only of the units that run;
+- AGS's or EGS's `signer` is not exactly an Ed25519 key with its four
+  fields, or AGS and EGS share a key;
+- `/etc/execution-substrate/secret-store/ags.json` or `egs.json`, where
+  `configure` writes the way to the store and the service's signing keys, is
+  not such a file of root's that nobody else can write, or names a key that is
+  not finished;
+- AGS or EGS signs with a key that is not in that file, and `--new-store` is
+  not given;
+- AGS or EGS signs with a key that is in that file, and the file has another
+  name for it or another `secret_store` than the service's config, or it is the
+  last key there: there is no newer key to move to, and `check` names the
+  command that makes one. After a rotation `check` says so for both services;
+- EGS revokes the key ID that AGS would get;
 - ES's `verification` does not have exactly its four entries,
   `verification.trust_model` is not exactly EGS's algorithm, key ID and
   public key, or `provenance`, `derivation_attestation` or
@@ -9067,7 +8996,7 @@ not do.
   a rollback started in a backup folder and recorded no end, the last result
   recorded in a backup folder is `rollback_failed`, or a temporary file of
   the rotation is left next to a config or the index (see below);
-- the four units are not active, ARS and EGS do not accept connections on
+- without `--new-store`, the four units are not active, ARS and EGS do not accept connections on
   the address their configs name, or, with the operator certificate of
   `/etc/execution-substrate/healthcheck.env`, ES's `/health` and AGS's
   `/health` do not both answer as ready (HTTP 200 with `"status":
@@ -9080,21 +9009,15 @@ records again after the restarts (step 8).
 
 `apply` then:
 
-1. makes a new AGS key and a new EGS key with `/usr/bin/openssl genpkey
-   -algorithm ED25519` and `openssl pkey -pubout`, so nothing built from a
-   checkout runs as root to make them; every child process gets only `PATH`
-   and `LC_ALL`. The private key passes only through pipes. Each key is the
-   `signer` object `scripts/internal/signingkeygen` writes, with its key ID
-   (the role, a hyphen, and the first 16 hex digits of the SHA-256 of the
-   public key). Output that is not an Ed25519 key, a seed that is one byte
-   repeated, or the same key twice is refused before anything changes;
+1. takes, for AGS and for EGS, the last key of that file. The key ID is the
+   role, a hyphen, and the first 16 hex digits of the SHA-256 of the public
+   key. The rotation never sees a private key;
 2. copies the three configs, as `check` read them, into a new folder
    `/var/backups/execution-substrate-signing-keys/<UTC time>-<new AGS key ID>`
    (`0700`; copies `0600`, with each one's SHA-256, owner and mode and the
    SHA-256 of the config that will replace it in `manifest.json`). The folder
    is built under a `.incomplete-` name and gets its final name only once
-   every copy is on disk and each config still holds what `check` read. The
-   copies hold the old private keys;
+   every copy is on disk and each config still holds what `check` read;
 3. writes each config in one rename with its owner and mode kept, after
    checking once more that it still holds what `check` read, and checks the
    bytes: AGS's and EGS's new `signer`; in EGS's signer policy the new AGS
@@ -9112,14 +9035,17 @@ records again after the restarts (step 8).
    again only into an index without its old record. The blobs stay where
    they are;
 6. restarts `ars` and waits for it to accept connections, restarts `egs`
-   and waits for it the same way, then restarts `ags` and `es`. Each is a
+   and waits for it the same way, then restarts `ags` and `es`. A
+   `systemctl reset-failed` before each lets systemd start a unit that failed
+   too often before. Each is a
    restart, not a start: a start does nothing to a unit that something else
    started after step 4, and such a process may have read its files before
    they were written; ARS would then keep the retired records in memory and
    write them back. ES fetches EGS's
    trust policy and verifies it with `verification.trust_model` before it
    listens (`es/app/app.go`, `Start`), so ES answering shows that ES and the
-   new EGS key agree;
+   new EGS key agree. AGS and EGS listen only once the store has signed with
+   the key that their config names;
 7. waits up to 60 seconds for the four units to be active, ARS and EGS to
    accept connections, ES's and AGS's `/health` to answer as ready and ES's
    contract to answer 200, and then
@@ -9242,6 +9168,9 @@ section 8, "Trust floor"), so the old lists go back under a revision ES has
 not seen. A config that holds what a rollback wrote counts as the one the
 rotation replaced.
 
+The old keys stay in the store, so a rollback can sign with them. After
+`--new-store` they are only in the earlier store.
+
 After the rotation ES refuses evidence sealed with the old AGS key. The
 rotation does not re-sign it: anyone could seal evidence with a known key,
 so re-signing it would vouch for evidence that may be forged. An artifact
@@ -9249,39 +9178,43 @@ still needed is published again from its source through AGS, and prepares
 again once it is (`ags/app/signing_key_rotation_e2e_test.go`). The report's
 `ars_index_entries` counts the records this applies to.
 
-Other copies of the configs hold keys too. An ES-upgrade backup made before
-the rotation (`/var/backups/execution-substrate-es-upgrade/`) holds an
-`es.json` that trusts the published keys, and a copy of
-`/etc/execution-substrate` made by hand or by the recovery runbook holds
-whatever keys it held then: none of them is a valid rollback target after
-the rotation, and those made after it hold the box's real private keys.
-Once the rotated host has run its smoke test, delete the backup's copies of
-`ags.json` and `egs.json`, since they hold the old private keys, and treat
-any later copy of `/etc/execution-substrate` as secret. Keep the rest of the
-folder: the Revoke runbook's step 7 reads its `ars-index.json` and its
+Other copies of the configs are out of date too. An ES-upgrade backup made
+before the rotation (`/var/backups/execution-substrate-es-upgrade/`) holds an
+`es.json` that trusts the old keys, and a copy of `/etc/execution-substrate`
+made by hand or by the recovery runbook names whatever keys it named then:
+none of them is a valid rollback target after the rotation.
+
+A backup of the rotation that moved the host to the store, and every older
+one, holds private keys: its `ags.json` and `egs.json` have them. Once the
+rotated host has run its smoke test, delete those two files, and treat any
+copy of `/etc/execution-substrate` from that time as secret. Once they are
+deleted, the folder can no longer be rolled back, and `check` and `apply` read
+only a finished rotation's records (`summary.json`, `rollback-started.json`,
+`rollback.json`), not its copies.
+
+Keep the rest of the folder, of every rotation: the Revoke runbook's step 7
+reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
 records this rotation retired. Without that `ars-index.json` and `es.json`,
 a revocation of such a record lapses at the move to claims schema v2. A
 backup whose `es.json` trusts the AGS key the repository's example
-configurations published, as a host's first rotation leaves it, is the
+configurations published, as a host's first rotation left it, is the
 exception: anyone could have sealed its records, so step 7 refuses it;
-delete that folder whole. Once `ags.json` and `egs.json` are deleted, the
-folder can no longer be rolled back, and `check` and `apply` read only a
-finished rotation's records (`summary.json`, `rollback-started.json`,
-`rollback.json`), not its copies.
-Roll back only while the box runs binaries that accept the old keys: after
-binaries that refuse them are installed, a rollback puts back configs those
-binaries refuse and ends `rolled_back_unhealthy` with the services down, so
-put the old binaries back first.
+delete that folder whole.
+
+Roll back only while the box runs binaries that accept the old configs, so
+after the move to the store, put the old binaries back first: otherwise the
+rollback ends `rolled_back_unhealthy` with the services down.
 
 The tests (`scripts/remote_alpha_rotate_signing_keys_test.go`) run `check`,
 `apply` and `rollback` on a host-shaped folder holding the example
 configurations and an ARS index, with a fake `systemctl` that runs
-stand-in listeners for ARS and EGS, a fake `curl`, and an `openssl` that
-makes keys with `crypto/ed25519`: the rotated configs, checked against Go's
-Ed25519, the key ID rule and the known-key rule, and accepted by AGS's,
+stand-in listeners for ARS and EGS and a fake `curl`: the rotated configs,
+checked against the key ID rule, and accepted by AGS's,
 EGS's and ES's own `config.Load`; the retired index and its backup; the
-restart order; no private key in any output; a rollback after each failing
+restart order; a host with its keys in the configs moved to the store and
+back, with no private key in any output; what `scripts/vault_setup.sh` with a
+real Vault writes, read by the rotation; a rollback after each failing
 stop, start, restart, readiness or health check, after a stop of `ars` that
 reports success but leaves it running, after a config changed by hand while
 `apply` runs (the change is kept), after each of the four signals, and after
@@ -9368,7 +9301,6 @@ above `scripts/` of another account by the helper started on its own (as a
 normal user too, with the helper judging for another owner), and by the
 helper started on its own, a folder above `scripts/` its group can write
 and a clone reached through a symbolic link.
-One test makes the keys with the machine's own `/usr/bin/openssl`.
 `ags/app/signing_key_rotation_e2e_test.go` runs the real script against
 real ARS, EGS, AGS and ES that load the files it writes: an artifact
 published before the rotation publishes and prepares again after it, a
@@ -10004,7 +9936,7 @@ Linux Recovery runbook's topology check must accept `operator/local` in
 The tests of what the three services share
 (`scripts/remote_alpha_upgrade_service_test.go`) run AGS's `check`,
 `apply` and `rollback` on a host-shaped folder holding the box's
-`ags.json` (the example config with `operator`, `service/control-plane`
+`ags.json` (the example config with `operator`, `service/release-bot`
 and a key of its own) and an AGS binary that carries only Go build info,
 with the rotation's fake `systemctl`, a fake `curl`, and a payload whose
 `agsconfigcheck` is the real one built from the checkout: `check` reporting

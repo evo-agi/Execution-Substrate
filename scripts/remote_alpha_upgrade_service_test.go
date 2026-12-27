@@ -120,40 +120,38 @@ type agsHost struct {
 	state   string
 	payload string
 	checker string // the real config checker, built for this machine
-	seedHex string // the config's private key, which no output may show; "" for ARS, which has none
+	seedHex string // a private key in the config, which no output may show; none in most tests
 	env     []string
 }
 
 // agsBoxConfig is ags.json as stage 0 (box run 45) found it: the example
-// config's shape, the allowlist ["operator", "service/control-plane"], and
-// a signing key of its own (AGS refuses the example's).
-func agsBoxConfig(t *testing.T) ([]byte, string) {
+// config's shape, the allowlist ["operator", "service/release-bot"], and
+// a signing key of its own (AGS refuses the example's). The key is in the
+// secret store by now.
+func agsBoxConfig(t *testing.T) []byte {
 	t.Helper()
 	var doc map[string]any
-	if err := json.Unmarshal([]byte(mustRead(t, repoPath(".examples/config/ags.operator_and_control_plane.json"))), &doc); err != nil {
+	if err := json.Unmarshal([]byte(mustRead(t, repoPath(".examples/config/ags.json"))), &doc); err != nil {
 		t.Fatal(err)
 	}
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(public)
-	seedHex := hex.EncodeToString(private.Seed())
 	doc["signer"] = map[string]any{"algorithm": "ed25519", "key_id": "ags-" + hex.EncodeToString(sum[:8]),
-		"private_key_hex": seedHex, "public_key_hex": hex.EncodeToString(public)}
-	doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", "service/control-plane"}}
+		"key_name": "ags-signing-1", "public_key_hex": hex.EncodeToString(public)}
+	doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", "service/release-bot"}}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return append(data, '\n'), seedHex
+	return append(data, '\n')
 }
 
 func newAGSHost(t *testing.T, checker string) *agsHost {
 	t.Helper()
-	config, seedHex := agsBoxConfig(t)
-	h := newServiceHost(t, "ags", checker, config, boxAGSBuild, newAGSBuild)
-	h.seedHex = seedHex
+	h := newServiceHost(t, "ags", checker, agsBoxConfig(t), boxAGSBuild, newAGSBuild)
 	h.tool("systemctl", fmt.Sprintf(rotationFakeSystemctl, h.state, h.root))
 	h.tool("curl", fmt.Sprintf(agsUpgradeFakeCurl, h.state))
 	return h
@@ -959,11 +957,11 @@ func TestAGSUpgradeApplyInstallsTheBuildAndMovesTheEntry(t *testing.T) {
 	if mode := fileMode(t, h.path(agsUpgradeConfig)); mode != 0o640 {
 		t.Fatalf("ags.json mode %v", mode)
 	}
-	if got := fmt.Sprint(allowlistOf(t, newConfig)); got != "[operator/local service/control-plane]" {
+	if got := fmt.Sprint(allowlistOf(t, newConfig)); got != "[operator/local service/release-bot]" {
 		t.Fatalf("allowlist %s", got)
 	}
 	want := agsConfigDoc(t, oldConfig)
-	want["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/control-plane"}}
+	want["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator/local", "service/release-bot"}}
 	if got := agsConfigDoc(t, newConfig); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ags.json changed beyond the allowlist:\n%v\nwant\n%v", got, want)
 	}
@@ -1059,7 +1057,7 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 		if !os.SameFile(before, after) {
 			t.Fatalf("apply replaced a binary it had no reason to change")
 		}
-		if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/control-plane]" {
+		if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/release-bot]" {
 			t.Fatalf("allowlist %s", got)
 		}
 	})
@@ -1087,7 +1085,7 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 
 		h := newAGSHost(t, checker)
 		doc := agsConfigDoc(t, h.read(agsUpgradeConfig))
-		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", "service/control-plane", "operator/local"}}
+		doc["authorization"] = map[string]any{"allowed_spiffe_path_prefixes": []any{"operator", "service/release-bot", "operator/local"}}
 		data, _ := json.MarshalIndent(doc, "", "  ")
 		h.write(agsUpgradeConfig, append(data, '\n'), 0o640)
 		report := h.requireCheck("ready")
@@ -1095,7 +1093,7 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 			t.Fatalf("changes %s", got)
 		}
 		h.upgrade()
-		if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/control-plane]" {
+		if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/release-bot]" {
 			t.Fatalf("allowlist %s", got)
 		}
 	})
@@ -1117,7 +1115,7 @@ func TestAGSUpgradeAppliesOnlyWhatDiffers(t *testing.T) {
 
 		h := newAGSHost(t, checker)
 		h.write(agsUpgradeBinary, newAGSBuild, 0o755)
-		setAllowlist(t, h, "operator/local", "service/control-plane", "service/control-plane")
+		setAllowlist(t, h, "operator/local", "service/release-bot", "service/release-bot")
 		h.requireCheck("nothing to do")
 	})
 
@@ -1245,7 +1243,7 @@ func TestAGSUpgradeRollback(t *testing.T) {
 		h := newAGSHost(t, checker)
 		h.upgrade()
 		dir := h.onlyBackup()
-		changed := bytes.Replace(h.read(agsUpgradeConfig), []byte(`"service/control-plane"`), []byte(`"service/control-plane",
+		changed := bytes.Replace(h.read(agsUpgradeConfig), []byte(`"service/release-bot"`), []byte(`"service/release-bot",
       "user/claude"`), 1)
 		h.write(agsUpgradeConfig, changed, 0o640)
 		before := h.tree()
@@ -1378,7 +1376,7 @@ func TestAGSUpgradeApplyLooksAgainBeforeEachChange(t *testing.T) {
 		return []string{"apply", "--payload", h.payload, "--commit", agsUpgradeCommit}
 	}
 	editByHand := func(h *agsHost) []byte {
-		edited := bytes.Replace(h.read(agsUpgradeConfig), []byte(`"service/control-plane"`), []byte(`"service/control-plane",
+		edited := bytes.Replace(h.read(agsUpgradeConfig), []byte(`"service/release-bot"`), []byte(`"service/release-bot",
       "service/by-hand"`), 1)
 		h.write(agsUpgradeConfig, edited, 0o640)
 		return edited
@@ -1615,7 +1613,7 @@ func TestAGSUpgradeAfterAKill(t *testing.T) {
 				if !bytes.Equal(h.read(agsUpgradeBinary), boxAGSBuild) {
 					t.Fatalf("a kill as the binary was written left another binary")
 				}
-				if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/control-plane]" {
+				if got := fmt.Sprint(allowlistOf(t, h.read(agsUpgradeConfig))); got != "[operator/local service/release-bot]" {
 					t.Fatalf("a kill as the binary was written left the allowlist %s: ags.json was not written first", got)
 				}
 			}
@@ -1799,6 +1797,16 @@ func TestAGSUpgradeCheckRefuses(t *testing.T) {
 			h.write(agsUpgradeConfig, h.read(agsUpgradeConfig), 0o644)
 			return nil
 		}, "/etc/execution-substrate/ags.json is not a file root:ags 0640 with one link"},
+		{"ags.json holds the private key, as before AGS signed through the secret store", func(t *testing.T, h *agsHost) []string {
+			h.seedHex = strings.Repeat("5a", 32)
+			editConfig(t, h, func(doc map[string]any) {
+				delete(doc, "secret_store")
+				signer := doc["signer"].(map[string]any)
+				delete(signer, "key_name")
+				signer["private_key_hex"] = h.seedHex
+			})
+			return nil
+		}, "AGS at the payload's commit would refuse the ags.json apply would write: ags config refused: decode config: json: unknown field"},
 		{"ags.json is a symbolic link", func(t *testing.T, h *agsHost) []string {
 			moved := h.path("etc/execution-substrate/ags.real.json")
 			if err := os.Rename(h.path(agsUpgradeConfig), moved); err != nil {

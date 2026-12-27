@@ -368,8 +368,8 @@ var (
 		"NPM_CONFIG_",
 		// the scheduler's own task variables;
 		"NOMAD_",
-		// the agent CLI the control-plane image installs: its configuration
-		// directory, and the address it sends requests and its credential to;
+		// the Codex CLI and OpenAI clients: the configuration directory, and
+		// the address requests and the credential go to;
 		"CODEX_",
 		"OPENAI_",
 		// Python's package installer and test runner;

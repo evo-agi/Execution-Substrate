@@ -404,7 +404,7 @@ func TestAdmissionPolicyEnforcementSuppliesOnlyRequiredInputs(t *testing.T) {
 			request := PrepareRequest{Invocation: ArtifactInvocation{
 				Argv:           []string{"run"},
 				ArtifactDigest: fixture.discovery.Artifact.ArtifactDigest,
-				Annotations:    map[string]string{runtimeProfileAnnotationKey: " " + runtimeProfileControlPlaneNormalShell + "\t"},
+				Annotations:    map[string]string{runtimeProfileAnnotationKey: " future-runtime/v1\t"},
 			}}
 			artifact := preparedArtifact{
 				payloadDigest:  fixture.discovery.Payload.Digest,
@@ -430,7 +430,7 @@ func TestAdmissionPolicyEnforcementSuppliesOnlyRequiredInputs(t *testing.T) {
 			got := recorder.contexts[0]
 			if got.InvocationArgv[0] != "run" || got.ArtifactDigest != fixture.discovery.Artifact.ArtifactDigest ||
 				got.PayloadDigest != fixture.discovery.Payload.Digest || got.PayloadByteCount != test.byteCount ||
-				got.ArtifactType != "static-script" || got.RuntimeProfileName != runtimeProfileControlPlaneNormalShell ||
+				got.ArtifactType != "static-script" || got.RuntimeProfileName != "future-runtime/v1" ||
 				got.TargetPlatform != "docker" || !got.NetworkAccess ||
 				got.StaticScriptPayloadText != test.text || got.StaticScriptPayloadTextPresent != test.present {
 				t.Fatalf("policy context = %+v", got)

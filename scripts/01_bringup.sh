@@ -25,7 +25,9 @@ Usage:
 
 Environment:
   BRINGUP_PROFILE=full|prepare-only   default: full
-  BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root
+  BRINGUP_DIR=/abs/path               default: .tmp/bringup under repo root; up refuses one of
+                                      another user, or that someone other than root and you can
+                                      write or replace, and makes it yours only (mode 0700)
   READY_TIMEOUT_SECONDS=30            readiness wait timeout per dependency; ARS's starts
                                       once its launcher's storage check has passed
 
@@ -63,6 +65,7 @@ Notes:
   full-profile up starts Nomad before ES: NOMAD_CONFIG must enable ACLs, and bring-up bootstraps
   them once (management token in BRINGUP_DIR/nomad-acl/management-token, owner only) and writes
   ES's token before ES starts, because ES refuses to start without it
+  it does this in a start of its own, in which Nomad answers only bring-up, and then starts Nomad again
   full-profile up's Nomad must encrypt its gossip: before it starts, put a keyring (mode 0600, a
   JSON list holding one key from nomad operator gossip keyring generate) at server/serf.keyring
   in the data_dir that NOMAD_CONFIG names
@@ -147,9 +150,13 @@ require_bringup_check_env() {
 # Managed-local Nomad enforces ACLs like every supported Nomad. Bring-up
 # bootstraps them once, keeps the management token under BRINGUP_DIR (owner
 # only), writes ES's client token where es.json's nomad.token_file names it,
-# and reads Nomad with a read-only observer token.
+# and reads Nomad with a read-only observer token. It does so in a start of
+# its own, in which Nomad answers only bring-up, and stops that Nomad; cmd_up
+# then starts Nomad for everybody.
 provision_bringup_nomad_acl() {
   local acl_dir
+  local provisioning_dir="${BRINGUP_DIR}/nomad-provisioning"
+  local refused=0
   local es_token_file
   local es_owner
 
@@ -160,19 +167,40 @@ provision_bringup_nomad_acl() {
   else
     es_owner="$(control_plane_operator_user ES)" || return 1
   fi
-  # The mode set below is the last folder's alone. ES refuses a folder above
-  # its token that its group or others can write.
-  (umask g-w,o-w && mkdir -p "${acl_dir}") || return 1
-  chmod 0700 "${acl_dir}"
+  private_folder "${acl_dir}" || return 1
   if [[ ! -d "$(dirname "${es_token_file}")" ]]; then
-    (umask g-w,o-w && mkdir -p -m 0700 "$(dirname "${es_token_file}")") || return 1
+    private_folder "$(dirname "${es_token_file}")" || return 1
   fi
-  wait_for_nomad_leader "${READY_TIMEOUT_SECONDS}" || return 1
+  # A later config file cannot turn this setting off again, and with it Nomad
+  # also takes RPC without TLS. Nomad reads its name in any letter case, and with
+  # characters written by their numbers (\x5f, \137, \u005f, \U0000005f).
+  # wait_for_nomad_ready refuses it too, but only after this start.
+  if LC_ALL=C grep -qsi 'rpc_upgrade_mode' "${NOMAD_CONFIG}"; then
+    echo "nomad: remove rpc_upgrade_mode from ${NOMAD_CONFIG} and rerun" >&2
+    return 1
+  fi
+  if LC_ALL=C grep -qsi '\\[0-7xu]' "${NOMAD_CONFIG}"; then
+    echo "nomad: ${NOMAD_CONFIG} writes a character by its number, such as \\x5f; write the character itself and rerun" >&2
+    return 1
+  fi
+  write_nomad_provisioning_files "${provisioning_dir}" || return 1
+  NOMAD_PROVISIONING_CONFIG="${provisioning_dir}/nomad.json" start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
+  wait_for_nomad_leader "${READY_TIMEOUT_SECONDS}" \
+    --cert "${provisioning_dir}/client.pem" --key "${provisioning_dir}/client-key.pem" || return 1
+  # The Nomad started above refuses a client without a certificate. One that
+  # answers it, or lets it wait (curl's 28), was already running there.
+  nomad_curl --silent --output /dev/null "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null || refused=$?
+  if ((refused == 0 || refused == 28)); then
+    echo "nomad: another Nomad already answers at ${NOMAD_ADDR}; stop it and rerun" >&2
+    return 1
+  fi
   # This profile started Nomad itself, as the current user.
   if ! python3 -I "$(nomad_acl_tool)" provision \
     --addr "${NOMAD_ADDR}" \
     --ca-file "${NOMAD_CACERT}" \
     --nomad-uid "$(id -u)" \
+    --client-cert "${provisioning_dir}/client.pem" \
+    --client-key "${provisioning_dir}/client-key.pem" \
     --management-token-file "${acl_dir}/management-token" \
     --es-token-file "${es_token_file}" \
     --es-token-owner "${es_owner}" \
@@ -181,6 +209,8 @@ provision_bringup_nomad_acl() {
     echo "nomad: ACL provisioning failed; if this Nomad's data directory was reset, remove ${acl_dir} and rerun" >&2
     return 1
   fi
+  stop_managed_service "nomad"
+  rm -rf "${provisioning_dir}"
   export NOMAD_TOKEN_FILE="${NOMAD_TOKEN_FILE:-${acl_dir}/observer-token}"
 }
 
@@ -201,7 +231,7 @@ start_managed_service() {
     echo "${service} is already running under ${pid_file}" >&2
     return 1
   fi
-  rm -f "${pid_file}"
+  new_private_file "${pid_file}" && new_private_file "${log_file}" || return 1
 
   echo "==> starting ${service}"
   echo "logs: ${log_file}"
@@ -315,7 +345,7 @@ cmd_up() {
   local ars_container_user
   ars_container_user="$(control_plane_operator_user ARS)"
 
-  mkdir -p "${PIDS_DIR}" "${LOGS_DIR}"
+  make_bringup_dir
   check_docker_ready
   ensure_control_plane_image "${LOGS_DIR}/control-plane-image-build.log"
   probe_control_plane_host_loopback
@@ -337,11 +367,11 @@ cmd_up() {
   start_managed_service "ags" "${SCRIPT_DIR}/04_start_ags.sh"
   wait_for_service_ready "artifact-governance" "${AGS_URL}" "$(resolve_value AGS_RESOLVE)" "${READY_TIMEOUT_SECONDS}"
 
-  # ES loads its Nomad token at startup, so in the full profile Nomad starts,
-  # and its ACLs are provisioned, before ES.
+  # ES loads its Nomad token at startup, so in the full profile Nomad's ACLs
+  # are provisioned, and Nomad starts, before ES.
   if [[ "${PROFILE}" == "full" ]]; then
-    start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
     provision_bringup_nomad_acl
+    start_managed_service "nomad" "${SCRIPT_DIR}/06_start_nomad.sh"
     wait_for_nomad_ready "${READY_TIMEOUT_SECONDS}"
   fi
 

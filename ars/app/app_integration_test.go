@@ -165,7 +165,7 @@ func TestTheRefusalOfTheRuntimeDirectorySaysToRebootFirst(t *testing.T) {
 	}{
 		"missing": {func(above string, cfg config.Config) error {
 			return os.Remove(cfg.Storage.RuntimeDir)
-		}, "check storage.runtime_dir: lstat {dir}: no such file or directory" + advice},
+		}, "check storage.runtime_dir: look at {dir}: no such file or directory" + advice},
 		"its group can write it": {func(above string, cfg config.Config) error {
 			return os.Chmod(cfg.Storage.RuntimeDir, 0o770)
 		}, "storage.runtime_dir {dir} has mode 0770: remove its group and other write permission (chmod go-w)" + advice},

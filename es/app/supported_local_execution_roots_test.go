@@ -105,7 +105,6 @@ func newFullReadinessFixture(t *testing.T) *fullReadinessFixture {
 			"staging_root_dir": filepath.Join(proof, "es-staging"), "results_root_dir": filepath.Join(proof, "es-results"),
 			"base_image": "fixture-base:local", "runtime_support_binary": filepath.Join(proof, "runtime-support"),
 			"spire_workload_api_socket_path": socketPath,
-			"runtime_profiles":               map[string]any{"control_plane_normal_shell": map[string]any{"enabled": true, "image": "fixture-runtime:local"}},
 		},
 	})
 	if err != nil {
@@ -196,17 +195,15 @@ fi
 		"docker": `#!/bin/sh
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "info ") exit 0 ;;
-  "image inspect") [ "${ROOT_IMAGE_PRESENT:-1}" = 1 ] && exit 0; exit 83 ;;
+  "info ") [ "${ROOT_DOCKER_READY:-1}" = 1 ] && exit 0; exit 83 ;;
 esac
 printf 'unexpected docker operation\n' >> "$ROOT_EVENTS"
 exit 97
 `,
-		"sudo":    "#!/bin/sh\nprintf 'unexpected sudo\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"nomad":   "#!/bin/sh\nprintf 'unexpected nomad\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"limactl": "#!/bin/sh\nprintf 'unexpected limactl\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"vault":   "#!/bin/sh\nprintf 'unexpected vault\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"ssh":     "#!/bin/sh\nprintf 'unexpected ssh\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"sudo":  "#!/bin/sh\nprintf 'unexpected sudo\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"nomad": "#!/bin/sh\nprintf 'unexpected nomad\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"vault": "#!/bin/sh\nprintf 'unexpected vault\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"ssh":   "#!/bin/sh\nprintf 'unexpected ssh\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
 			t.Fatal(err)
@@ -404,7 +401,7 @@ func TestSupportedLocalFullReadinessActualEntrypoints(t *testing.T) {
 			output, err := f.runScript(script, args)
 			if err != nil || !strings.Contains(output, "submit-ready: true") ||
 				strings.Count(f.eventText(), "root-check check\n") != 1 ||
-				!strings.Contains(f.eventText(), "docker image inspect fixture-runtime:local") {
+				strings.Count(f.eventText(), "docker ") != 1 || !strings.Contains(f.eventText(), "docker info\n") {
 				t.Fatalf("full entrypoint did not complete synthetic readiness: %v %q events=%q", err, output, f.eventText())
 			}
 			f.assertNoReadinessMutation()
@@ -507,11 +504,11 @@ func TestSupportedLocalFullReadinessChecksNomadsPinnedIdentity(t *testing.T) {
 
 func TestSupportedLocalFullReadinessStillChecksSubmitPrerequisites(t *testing.T) {
 	f := newFullReadinessFixture(t)
-	output, err := f.runScript("10_health_check.sh", nil, "ROOT_IMAGE_PRESENT=0")
-	if err == nil || !strings.Contains(output, "runtime profile image: missing") ||
+	output, err := f.runScript("10_health_check.sh", nil, "ROOT_DOCKER_READY=0")
+	if err == nil || !strings.Contains(output, "docker: docker info failed") ||
 		strings.Contains(output, "submit-ready: true") || strings.Count(f.eventText(), "root-check check\n") != 1 ||
-		!strings.Contains(f.eventText(), "docker image inspect fixture-runtime:local") {
-		t.Fatalf("downstream image refusal was bypassed: %v %q events=%q", err, output, f.eventText())
+		!strings.Contains(f.eventText(), "docker info\n") {
+		t.Fatalf("downstream Docker refusal was bypassed: %v %q events=%q", err, output, f.eventText())
 	}
 	f.assertNoReadinessMutation()
 }
@@ -535,14 +532,13 @@ sudo() {
 docker() { printf 'unexpected docker\n' >> "$ROOT_EVENTS"; return 97; }
 nomad() { printf 'unexpected nomad\n' >> "$ROOT_EVENTS"; return 97; }
 vault() { printf 'unexpected vault\n' >> "$ROOT_EVENTS"; return 97; }
-limactl() { printf 'unexpected limactl\n' >> "$ROOT_EVENTS"; return 97; }
 curl() { printf 'unexpected curl\n' >> "$ROOT_EVENTS"; return 97; }
 nomad_acl_state_check() { :; }
 observe_supported_local_nomad_server_key() { :; }
 ss() { printf 'unexpected ss\n' >> "$ROOT_EVENTS"; return 97; }
 stop_background_process() { :; }
 stop_vault_dev_listener() { :; }
-build_codex_runtime_profile_image() { printf 'unexpected build\n' >> "$ROOT_EVENTS"; return 97; }
+prepare_runtime_support_binary() { printf 'unexpected build\n' >> "$ROOT_EVENTS"; return 97; }
 setup`
 	output, err := auditScriptSource(t, script, body,
 		"EXECUTION_SUBSTRATE_REPO_ROOT="+repo,
@@ -554,7 +550,6 @@ setup`
 		"SUPPORTED_LOCAL_VAULT_PUBLIC_HOST=127.0.0.1",
 		"SUPPORTED_LOCAL_VAULT_ROOT_TOKEN=synthetic-token",
 		"SUPPORTED_LOCAL_VAULT_SECRET_VALUE=synthetic-value",
-		"SUPPORTED_LOCAL_CODEX_CREDENTIAL_VALUE=synthetic-value",
 		"SUPPORTED_LOCAL_NOMAD_CACERT="+writeUnusedNomadCACertFile(workspace),
 		"ROOT_EVENTS="+events,
 	)
@@ -765,7 +760,7 @@ verify_es_staging_invariant "$ROOT_CONFIG"`
 	}
 }
 
-func TestSupportedLocalExecutionRootSetupAndProofOrdering(t *testing.T) {
+func TestSupportedLocalExecutionRootSetupOrdering(t *testing.T) {
 	repo := executionPlatformRepoRoot(t)
 	setupBytes, err := os.ReadFile(filepath.Join(repo, "scripts", "72_supported_local_setup.sh"))
 	if err != nil {
@@ -792,7 +787,7 @@ func TestSupportedLocalExecutionRootSetupAndProofOrdering(t *testing.T) {
 	preflight := strings.Index(setup, "preflight_supported_local_setup_execution_roots\n")
 	fresh := strings.Index(setup, `mkdir -- "${PROOF_DIR}"`)
 	provision := strings.Index(setup, "  provision_supported_local_execution_roots\n")
-	build := strings.Index(setup, "  build_codex_runtime_profile_image\n")
+	build := strings.Index(setup, "  prepare_runtime_support_binary\n")
 	if preflight < 0 || fresh < preflight || provision < fresh || build < provision {
 		t.Fatalf("setup privilege/fresh-root/provision/build ordering changed")
 	}
@@ -800,26 +795,6 @@ func TestSupportedLocalExecutionRootSetupAndProofOrdering(t *testing.T) {
 	emitted := strings.Index(setup, `  write_supported_local_execution_root_evidence "${PROOF_DIR}"`)
 	if checked < build || emitted < checked {
 		t.Fatal("safe setup projection is not after root/config check")
-	}
-
-	proofBytes, err := os.ReadFile(filepath.Join(repo, "scripts", "73_supported_local_proof.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof := string(proofBytes)
-	bootstrapStart := strings.Index(proof, "prepare_guest_bootstrap_dir() {")
-	bootstrapEnd := strings.Index(proof, "copy_repo_snapshot_to_guest() {")
-	if bootstrapStart < 0 || bootstrapEnd <= bootstrapStart {
-		t.Fatal("proof bootstrap function missing")
-	}
-	bootstrap := proof[bootstrapStart:bootstrapEnd]
-	if strings.Contains(bootstrap, `"${GUEST_PROOF_DIR}" "$(dirname`) {
-		t.Fatal("proof bootstrap still precreates the fresh setup root")
-	}
-	if !strings.Contains(proof, `"${GUEST_BOOTSTRAP_DIR}/guest-repo-snapshot.sha256"`) ||
-		!strings.Contains(proof, `cp -- "${GUEST_BOOTSTRAP_DIR}/guest-repo-snapshot.sha256"`) ||
-		strings.Index(proof, "run_phase guest-setup setup_guest_environment") >= strings.Index(proof, "run_phase input-transfer copy_inputs_to_guest") {
-		t.Fatal("snapshot metadata transfer is not after exclusive setup")
 	}
 }
 
@@ -857,66 +832,6 @@ func TestSupportedLocalExecutionRootFixedSafeEvidence(t *testing.T) {
 		"EXECUTION_SUBSTRATE_REPO_ROOT="+repo, "ROOT_PROOF="+proof); err == nil ||
 		string(output) != "supported-local execution roots invalid\n" {
 		t.Fatalf("existing safe projection was adopted or disclosed: err=%v output=%q", err, output)
-	}
-}
-
-func TestSupportedLocalProofStagingPresenceMetadataOnly(t *testing.T) {
-	repo := executionPlatformRepoRoot(t)
-	body, err := os.ReadFile(filepath.Join(repo, "scripts", "73_supported_local_proof.sh"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(body)
-	startMarker := "staging_state=\"$(python3 -I - <<'PY' \"$GUEST_PROOF_DIR/es.json\" \"${run_id}\"\n"
-	start := strings.Index(text, startMarker)
-	if start < 0 {
-		t.Fatal("source-owned metadata staging observation missing")
-	}
-	start += len(startMarker)
-	end := strings.Index(text[start:], "\nPY\n)\"")
-	if end < 0 {
-		t.Fatal("source-owned staging observation delimiter missing")
-	}
-	pythonBody := text[start : start+end]
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof := t.TempDir()
-	staging := filepath.Join(proof, "es-staging")
-	if err := os.Mkdir(staging, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	config := filepath.Join(proof, "es.json")
-	data, _ := json.Marshal(map[string]any{"execution": map[string]any{"staging_root_dir": staging}})
-	if err := os.WriteFile(config, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runID := "run-0123456789abcdef"
-	run := func() (string, error) {
-		command := exec.Command(python, "-B", "-c", pythonBody, config, runID)
-		command.Env = auditControlledScriptEnv(t, "TMPDIR="+t.TempDir(), "PYTHONDONTWRITEBYTECODE=1")
-		result, err := command.CombinedOutput()
-		return string(result), err
-	}
-	if output, err := run(); err != nil || output != "absent\n" {
-		t.Fatalf("missing run directory misreported: err=%v output=%q", err, output)
-	}
-	runRoot := filepath.Join(staging, runID)
-	if err := os.Mkdir(runRoot, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if output, err := run(); err != nil || output != "present\n" {
-		t.Fatalf("private run directory was not observed by metadata: err=%v output=%q", err, output)
-	}
-	if err := os.Chmod(staging, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(staging, 0o755) })
-	if os.Geteuid() != 0 {
-		if output, err := run(); err == nil || output != "proof staging observation invalid\n" {
-			t.Fatalf("access refusal was reported as absence: err=%v output=%q", err, output)
-		}
 	}
 }
 
@@ -964,13 +879,12 @@ if [ "$1 $2 $3 $4 $5" = "-I -X utf8 -m http.server" ]; then
 fi
 exec "$ROOT_REAL_PYTHON" "$@"
 `,
-		"sleep":   "#!/bin/sh\nexit 0\n",
-		"sudo":    "#!/bin/sh\nprintf 'unexpected sudo\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"nomad":   "#!/bin/sh\nprintf 'unexpected nomad\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"vault":   "#!/bin/sh\nprintf 'unexpected vault\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"limactl": "#!/bin/sh\nprintf 'unexpected limactl\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"ss":      "#!/bin/sh\nprintf 'unexpected ss\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
-		"curl":    "#!/bin/sh\nprintf 'unexpected curl\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"sleep": "#!/bin/sh\nexit 0\n",
+		"sudo":  "#!/bin/sh\nprintf 'unexpected sudo\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"nomad": "#!/bin/sh\nprintf 'unexpected nomad\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"vault": "#!/bin/sh\nprintf 'unexpected vault\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"ss":    "#!/bin/sh\nprintf 'unexpected ss\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
+		"curl":  "#!/bin/sh\nprintf 'unexpected curl\\n' >> \"$ROOT_EVENTS\"\nexit 97\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
 			t.Fatal(err)

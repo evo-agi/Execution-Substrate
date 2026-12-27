@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -376,20 +377,27 @@ exit 7
 // for a workload that ended with 0 and for one that it stopped itself, because
 // it lost Docker for a moment: failed, exit code 0, out of memory. ES must tell
 // them apart.
+//
+// Nomad then has Docker kill the container right after the stop signal, so
+// either of the two can end the run. The proxy decides which one it is.
 func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 	const killedLine = "the child ended with 137"
+	const cutOff = "echo cut off > /execution/run/result/how\nexec sleep 300\n"
 	for _, test := range []struct {
-		name      string
-		then      string // what the workload does after it lost a process
-		interrupt bool
-		wantExit  int
+		name     string
+		then     string // what the workload does after it lost a process
+		stopWith string // how Docker stops the container, if Nomad loses Docker
+		wantOver bool
+		wantExit int
 	}{
 		// The pause lets Docker hear of the killed process before the end.
-		{"the workload ended with 0", "sleep 2\necho well > /execution/run/result/how\nexit 0\n", false, 0},
-		{"Nomad lost Docker for a moment", "echo cut off > /execution/run/result/how\nexec sleep 300\n", true, 143},
+		{"the workload ended with 0", "sleep 2\necho well > /execution/run/result/how\nexit 0\n", "", true, 0},
+		{"Nomad lost Docker for a moment and the run ended in time", cutOff, "t=20", true, 143},
+		{"Nomad lost Docker for a moment and the run was killed", cutOff, "signal=SIGKILL", false, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			proxy := startDockerProxy(t)
+			proxy.stopWith = test.stopWith
 			stack := startRuntimeIdentitySubmitStackWithOptions(t, submitStackOptions{nomadDockerHost: "unix://" + proxy.path})
 			publishSubmitArtifactArchive(t, stack, buildArchiveFromScript(t, "#!/bin/sh\ntail /dev/zero\necho the child ended with $?\n"+test.then))
 			submitted := submitExecution(t, stack, 30, 128)
@@ -397,7 +405,7 @@ func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 			t.Cleanup(func() { removeRunContainers(t, stack.nomad, jobID) })
 			first := stack.nomad.waitForLatestAllocation(t, jobID)
 			stack.nomad.waitForAllocationLogsContaining(t, first.ID, killedLine, 20*time.Second)
-			if test.interrupt {
+			if test.stopWith != "" {
 				time.Sleep(2 * time.Second)
 				proxy.interrupt()
 			}
@@ -409,6 +417,15 @@ func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 			}
 			if !task.Failed || task.exitCode() != 0 || !killedForMemory {
 				t.Fatalf("Nomad no longer says that the task failed with exit code 0 and out of memory: look again at how ES tells this case: %+v", task)
+			}
+			if !test.wantOver {
+				waitUntilContainerRunsNoMore(t, "task-"+first.ID)
+				record := filepath.Join(stack.rootDir, "es-stage", submitted.RunID, "run", "platform", runend.FileName)
+				if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("a supervisor that was killed left a record of the run's end: %v", err)
+				}
+				assertExecutionIsNotOver(t, stack, submitted.RunID)
+				return
 			}
 			status := fetchExecutionStatus(t, stack, submitted.RunID)
 			for deadline := time.Now().Add(20 * time.Second); !status.Terminal && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
@@ -545,6 +562,25 @@ func waitForContainerState(t *testing.T, container string, want string) {
 	}
 }
 
+// waitUntilContainerRunsNoMore returns once the container has ended, also when
+// Nomad has removed it since.
+func waitUntilContainerRunsNoMore(t *testing.T, container string) {
+	t.Helper()
+
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		running, err := exec.Command("docker", "ps", "--quiet", "--filter", "name=^"+container+"$").CombinedOutput()
+		if err != nil {
+			t.Fatalf("list container %s: %v output=%s", container, err, running)
+		}
+		if len(running) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the workload's container %s still runs", container)
+		}
+	}
+}
+
 // setNodeEligibility tells Nomad whether it may place anything on its one node.
 func setNodeEligibility(t *testing.T, nomad *nomadHarness, eligibility string) {
 	t.Helper()
@@ -577,6 +613,8 @@ type dockerProxy struct {
 	onceStarted func(proxy *dockerProxy)
 	// noImages makes Docker have no image and get none.
 	noImages atomic.Bool
+	// stopWith replaces the options of each request to stop a container.
+	stopWith string
 	mu       sync.Mutex
 	gone     bool
 	open     []net.Conn
@@ -661,6 +699,9 @@ func (proxy *dockerProxy) answerItself(w http.ResponseWriter, r *http.Request) b
 	case <-proxy.missed:
 		missed = true
 	default:
+	}
+	if action == "stop" && proxy.stopWith != "" {
+		r.URL.RawQuery = proxy.stopWith
 	}
 	switch {
 	case proxy.noImages.Load() && strings.Contains(r.URL.Path, "/images/"):
