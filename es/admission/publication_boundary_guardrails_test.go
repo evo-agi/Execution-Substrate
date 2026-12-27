@@ -865,34 +865,6 @@ func TestESImplementationExcludesControlPlaneGrammar(t *testing.T) {
 	}, nil)
 }
 
-func TestControlPlaneNormalShellProfileStillResolves(t *testing.T) {
-	if runtimeProfileAnnotationKey != "execution_substrate.runtime_profile" {
-		t.Fatalf("runtime profile annotation compatibility key changed to %q", runtimeProfileAnnotationKey)
-	}
-	if runtimeProfileControlPlaneNormalShell != "control-plane-normal-shell/v1" {
-		t.Fatalf("control-plane normal-shell profile compatibility name changed to %q", runtimeProfileControlPlaneNormalShell)
-	}
-
-	profile, err := resolveExecutionRuntimeProfile(controlPlaneNormalShellProfileExecutionConfig(), PrepareRequest{
-		Invocation: ArtifactInvocation{
-			Annotations: map[string]string{
-				runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell,
-			},
-		},
-	}, preparedArtifact{
-		manifest: Manifest{
-			ArtifactType: "static-script",
-		},
-		networkAccess: true,
-	})
-	if err != nil {
-		t.Fatalf("expected existing control-plane normal-shell profile to resolve, got %+v", err)
-	}
-	if profile.name != runtimeProfileControlPlaneNormalShell {
-		t.Fatalf("expected profile %q, got %+v", runtimeProfileControlPlaneNormalShell, profile)
-	}
-}
-
 func signedAdmissionEvidence(t *testing.T, fixture preparedArtifactFixture, mutate func(*evidence.ArtifactEvidence)) evidence.ArtifactEvidence {
 	t.Helper()
 

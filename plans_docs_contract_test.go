@@ -550,9 +550,8 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"The strict legacy decoder rejects a structural `reliable_submit` body, even when a schema string alone is supplied.",
 			"mode defaults to async, timeout to zero, and omitted CPU/memory to 10/128.",
 		}},
-		{standingAdmissionRulesPath, "Review-09 proof-artifact collection", []string{
-			"The selected repair collects only explicitly classified top-level proof evidence, records a deterministic relative-path and SHA-256 manifest, uses a private `0700` host proof directory",
-			"The proof collector is evidence projection, not ES, Nomad, Vault, SPIRE, result-auth, or cleanup authority.",
+		{standingAdmissionRulesPath, "Supported-local proof wrapper, retired", []string{
+			"so it collects only named, classified evidence files and never the workspace.",
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
 			"Submit registration and projected-allocation list JSON use the existing 256 KiB transport boundary and one compatible JSON document",
@@ -693,12 +692,12 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingWorkstreamsPath, "Workstream D planning direction", []string{
 			"## Workstream D decision record Current bounded planning direction:",
-			"Treat `id.conf` as current-CGS-v1 compatibility/config residue rather than as final repo-wide policy language.",
+			"Treat EGS `publication.version` as service-owned publication metadata, not transport/schema/API versioning.",
 		}},
 		{standingWorkstreamsPath, "Workstream E trust material, exclusions and guardrails", []string{
 			"Current docs/tests-only decision status for E0:",
 			"Optional workload-zone Vault CA trust material remains standard non-secret TLS/env-based trust configuration only.",
-			"E0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles,",
+			"E0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ES retained bundles,",
 			"and CP review/approval/checkpoint/finalization state outside runtime-config authority.",
 			"Workstream E guardrail status:",
 			"E0 and E1 are sufficient guardrails before Workstream F planning.",
@@ -722,16 +721,14 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"no supplemental groups that collapse the helper/workload boundary",
 			"That runtime narrowing is part of the claim-preserving slice boundary, not an accidental compatibility gap.",
 		}},
-		{standingWorkstreamsPath, "Workstream F credential flow, normal-shell profile and supported host", []string{
+		{standingWorkstreamsPath, "Workstream F credential flow and supported host", []string{
 			"Useful credential flow is now proved on top of slice `1A` and slice `1B`:",
 			"the slice still avoids platform-owned Vault token brokerage",
-			"The bounded `control-plane-normal-shell/v1` runtime profile builds on that same identity boundary:",
-			"the proof intentionally does not prove real upstream Codex service behavior because this repo cannot own a non-sensitive production Codex credential or external Codex service availability",
 			"The supported-host follow-through after that credential-flow proof is now landed in bounded form:",
 			"distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks",
 		}},
 		{standingWorkstreamsPath, "Workstream F F0 exclusions", []string{
-			"F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs,",
+			"F0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, runtime-config refs,",
 			"and CP review/approval/checkpoint/finalization state outside runtime-identity and credential authority.",
 		}},
 	} {

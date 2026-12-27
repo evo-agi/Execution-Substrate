@@ -22,8 +22,8 @@ func mustID(t *testing.T, path string) callerauth.SPIFFEID {
 // PR 27 red-team's R6 table.
 var validPrefixes = []string{
 	"operator/local",
-	"service/control-plane",
-	"service/control-plane/provider",
+	"service/release-bot",
+	"service/release-bot/provider",
 	"service/artifact-governance",
 	"Service/Execution",
 	"a/b",
@@ -125,7 +125,7 @@ func TestValidatePrefixRefusesOneSegmentPrefixes(t *testing.T) {
 
 func TestValidatePrefixesNamesTheFieldAndTheEntry(t *testing.T) {
 	const field = "authorization.allowed_spiffe_path_prefixes"
-	if err := callerallowlist.ValidatePrefixes(field, []string{"operator/local", "service/control-plane"}); err != nil {
+	if err := callerallowlist.ValidatePrefixes(field, []string{"operator/local", "service/release-bot"}); err != nil {
 		t.Fatalf("valid allowlist: %v", err)
 	}
 	for _, prefixes := range [][]string{nil, {}} {
@@ -152,14 +152,14 @@ func TestMatchesIsExactOrBelowAValidPrefix(t *testing.T) {
 		{"operator/local", "operator/local", true},
 		{"operator/local/a", "operator/local", true},
 		{"operator/local/a/b", "operator/local", true},
-		{"service/control-plane/provider", "service/control-plane", true},
+		{"service/release-bot/provider", "service/release-bot", true},
 		{"operator/local-evil", "operator/local", false},
 		{"operator/locala", "operator/local", false},
 		{"operator", "operator/local", false},
 		{"operator/loca", "operator/local", false},
 		{"Operator/Local", "operator/local", false},
 		{"x/operator/local/a", "operator/local", false},
-		{"service/deployment", "service/control-plane", false},
+		{"service/deployment", "service/release-bot", false},
 		// A prefix that fails ValidatePrefix matches nothing, not even the
 		// path it spells after trimming or the paths below it.
 		{"service/execution", "service", false},
@@ -180,11 +180,11 @@ func TestMatchesIsExactOrBelowAValidPrefix(t *testing.T) {
 }
 
 func TestMatchesAnyNeedsOneMatchingPrefix(t *testing.T) {
-	id := mustID(t, "service/control-plane/provider")
-	if !callerallowlist.MatchesAny(id, []string{"operator/local", "service/control-plane"}) {
+	id := mustID(t, "service/release-bot/provider")
+	if !callerallowlist.MatchesAny(id, []string{"operator/local", "service/release-bot"}) {
 		t.Errorf("MatchesAny missed the second prefix")
 	}
-	if callerallowlist.MatchesAny(id, []string{"operator/local", "service", "service/control-plane/"}) {
+	if callerallowlist.MatchesAny(id, []string{"operator/local", "service", "service/release-bot/"}) {
 		t.Errorf("MatchesAny matched no valid prefix")
 	}
 	if callerallowlist.MatchesAny(id, nil) {
@@ -210,7 +210,7 @@ func FuzzPrefixRule(f *testing.F) {
 	for _, seed := range append(append(append([]string{}, validPrefixes...), notCanonicalPrefixes...), tooBroadPrefixes...) {
 		f.Add(seed)
 	}
-	probes := []string{"operator/local", "operator/local/a", "service/control-plane", "service/execution", "a/b", "a/b/c"}
+	probes := []string{"operator/local", "operator/local/a", "service/release-bot", "service/execution", "a/b", "a/b/c"}
 	f.Fuzz(func(t *testing.T, prefix string) {
 		id, parseErr := callerauth.ParseSPIFFEID("spiffe://" + callerauth.TrustDomain + "/" + prefix)
 		wantValid := parseErr == nil && id.Path() == prefix && strings.Count(prefix, "/") >= 1

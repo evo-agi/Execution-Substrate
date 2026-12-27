@@ -3,13 +3,13 @@ package publish
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,13 +26,29 @@ import (
 	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/observability"
+	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
+
+// newTestSigner returns a signer with a new key in a store in memory.
+func newTestSigner(t *testing.T, keyID string) (ed25519.PublicKey, sign.Signer) {
+	t.Helper()
+	store := secretstoretest.NewMemory()
+	publicKey := store.AddSigningKey("ags-signing-1")
+	signer, err := sign.NewStoreSigner(store, keyID, "ags-signing-1", publicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return publicKey, signer
+}
 
 type failingSigner struct{ err error }
 
-func (f failingSigner) SignDetached([]byte) (string, error) { return "", f.err }
-func (failingSigner) Algorithm() string                     { return "ed25519" }
-func (failingSigner) KeyID() string                         { return "ags-test-signer" }
+func (f failingSigner) Check(context.Context) error                          { return f.err }
+func (f failingSigner) SignDetached(context.Context, []byte) (string, error) { return "", f.err }
+func (failingSigner) Algorithm() string                                      { return "ed25519" }
+func (failingSigner) KeyID() string                                          { return "ags-test-signer" }
 
 type failingTransport struct{}
 
@@ -88,13 +104,7 @@ func publishCaptured(
 	}))
 	t.Cleanup(registry.Close)
 	if signer == nil {
-		publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if signer, err = sign.NewEd25519Signer("ags-test-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey)); err != nil {
-			t.Fatal(err)
-		}
+		_, signer = newTestSigner(t, "ags-test-signer")
 	}
 	baseURL, err := url.Parse(registry.URL)
 	if err != nil {
@@ -113,14 +123,7 @@ func publishWithHandler(t *testing.T, handler http.Handler) (PublishResult, *Err
 	t.Helper()
 	registry := httptest.NewServer(handler)
 	t.Cleanup(registry.Close)
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := sign.NewEd25519Signer("ags-test-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, signer := newTestSigner(t, "ags-test-signer")
 	baseURL, err := url.Parse(registry.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -356,24 +359,43 @@ func TestPublishTrimsKeyFieldsOutOfRecords(t *testing.T) {
 	}
 }
 
-// A signing failure is 500 publish_failed and uploads nothing.
-func TestPublishReportsSigningFailureAs500PublishFailed(t *testing.T) {
-	capture, publishErr := publishCaptured(
-		t,
-		operatorTestCaller(),
-		validPublishRequest(),
-		failingSigner{errors.New("signer down")},
-		http.StatusCreated,
-		http.StatusCreated,
-	)
-	if publishErr == nil ||
-		publishErr.Status != http.StatusInternalServerError ||
-		publishErr.Code != "publish_failed" ||
-		publishErr.Error() != publishErr.Message {
-		t.Fatalf("Publish = %+v, want 500 publish_failed", publishErr)
+// Without a signature AGS uploads nothing. The caller learns whether another
+// try can work, and the reason goes into AGS's log only.
+func TestPublishWithoutASignature(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want Error
+	}{
+		{"the store is away", fmt.Errorf("%w: it is sealed", secretstore.ErrUnavailable), Error{http.StatusServiceUnavailable, "secret_store_unavailable", "AGS got no signature, because the secret store is not available; publish again once it is"}},
+		{"the store refuses", fmt.Errorf("%w: role ags", secretstore.ErrRefused), Error{http.StatusInternalServerError, "publish_failed", "AGS cannot sign the artifact evidence; its operator finds the reason in the signing_failure line of AGS's log"}},
+		{"another key", errors.New("does not verify"), Error{http.StatusInternalServerError, "publish_failed", "AGS cannot sign the artifact evidence; its operator finds the reason in the signing_failure line of AGS's log"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := captureLog(t)
+			capture, publishErr := publishCaptured(t, operatorTestCaller(), validPublishRequest(), failingSigner{tc.err}, http.StatusCreated, http.StatusCreated)
+			if publishErr == nil || *publishErr != tc.want {
+				t.Errorf("Publish = %+v, want %+v", publishErr, tc.want)
+			}
+			if capture.calls != 0 {
+				t.Errorf("a publish without a signature made %d registry calls", capture.calls)
+			}
+			want := `{"event":"signing_failure","service":"artifact-governance","dependency":"secret-store","error":"` + tc.err.Error() + `"}`
+			if got := logged.String(); strings.Count(got, want) != 1 {
+				t.Errorf("AGS logged %q, want one line %s", got, want)
+			}
+		})
 	}
-	if capture.calls != 0 {
-		t.Fatalf("a failed signing made %d registry calls", capture.calls)
+}
+
+// The log line carries the inbound request's trace ID, so the operator can
+// match it to AGS's inbound_request_complete event.
+func TestSigningFailureEventCarriesTheTrace(t *testing.T) {
+	logged := captureLog(t)
+	signingFailed(observability.WithTraceContext(t.Context(), observability.TraceContext{TraceID: "0123456789abcdef0123456789abcdef", RequestID: "0123456789abcdef"}), errors.New("no signature"))
+	want := `{"event":"signing_failure","trace_id":"0123456789abcdef0123456789abcdef","request_id":"0123456789abcdef","service":"artifact-governance","dependency":"secret-store","error":"no signature"}` + "\n"
+	if got := logged.String(); !strings.HasSuffix(got, " "+want) || strings.Count(got, "\n") != 1 {
+		t.Errorf("AGS logged %q, want one line that ends with %s", got, want)
 	}
 }
 
@@ -428,8 +450,8 @@ func TestHealthReportsEachFieldWhenReadyOrNot(t *testing.T) {
 			failingSigner{},
 			HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: true},
 		},
-		{"registry ready, signer not ready", transport(http.StatusOK), nil, HealthSnapshot{ArtifactRegistryHealthy: true, SignerReady: false}},
-		{"neither ready", transport(http.StatusServiceUnavailable), nil, HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: false}},
+		{"registry ready, signer not ready", transport(http.StatusOK), failingSigner{errors.New("sealed")}, HealthSnapshot{ArtifactRegistryHealthy: true, SignerReady: false}},
+		{"neither ready", transport(http.StatusServiceUnavailable), failingSigner{errors.New("sealed")}, HealthSnapshot{ArtifactRegistryHealthy: false, SignerReady: false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := Service{
@@ -603,10 +625,7 @@ func writeTestClientCertificate(t *testing.T) (certFile, keyFile string) {
 
 func testServiceConfig(t *testing.T, certFile, keyFile string) config.Config {
 	t.Helper()
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := secretstoretest.NewServer(t, "ags")
 	return config.Config{
 		HTTP: config.HTTPConfig{
 			BindAddress:            "127.0.0.1",
@@ -631,11 +650,12 @@ func testServiceConfig(t *testing.T, certFile, keyFile string) config.Config {
 			TimeoutSeconds: 7,
 		}},
 		Signer: config.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         "ags-test-signer",
-			PrivateKeyHex: hex.EncodeToString(privateKey.Seed()),
-			PublicKeyHex:  hex.EncodeToString(publicKey),
+			Algorithm:    "ed25519",
+			KeyID:        " ags-test-signer ",
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: hex.EncodeToString(store.Memory.AddSigningKey("ags-signing-1")),
 		},
+		SecretStore: store.Config(),
 	}
 }
 
@@ -651,9 +671,11 @@ func TestNewServiceBuildsItsRegistryClientAndRefusesBadSetup(t *testing.T) {
 	if service.arsClient.client.Timeout != 7*time.Second ||
 		tlsConfig.MinVersion != tls.VersionTLS12 ||
 		tlsConfig.ServerName != "server.ars.test" ||
-		len(tlsConfig.Certificates) != 1 ||
-		service.signer == nil {
-		t.Fatalf("timeout %v, TLS %+v, signer %v", service.arsClient.client.Timeout, tlsConfig, service.signer)
+		len(tlsConfig.Certificates) != 1 {
+		t.Fatalf("timeout %v, TLS %+v", service.arsClient.client.Timeout, tlsConfig)
+	}
+	if err := service.CheckSigner(t.Context()); err != nil || service.signer.KeyID() != "ags-test-signer" {
+		t.Fatalf("CheckSigner = %v, key ID %q", err, service.signer.KeyID())
 	}
 	rootPEM, err := os.ReadFile(certFile)
 	if err != nil {
@@ -695,12 +717,8 @@ func TestNewServiceBuildsItsRegistryClientAndRefusesBadSetup(t *testing.T) {
 			}
 			c.Dependencies.ArtifactRegistry.RootCAFile = path
 		}},
-		{"mismatched signer keys", "does not match private key", func(c *config.Config) {
-			_, other, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c.Signer.PublicKeyHex = hex.EncodeToString(other.Public().(ed25519.PublicKey))
+		{"missing login key", "open secret_store.client_key_file", func(c *config.Config) {
+			c.SecretStore.ClientKeyFile = filepath.Join(t.TempDir(), "missing.pem")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1116,7 +1134,7 @@ func TestBuildArtifactEvidenceReturnsTheCanonicalBytesError(t *testing.T) {
 			editedRequest := request
 			tc.edit(&editedMetadata, &editedRequest)
 			service := Service{}
-			record, err := service.buildArtifactEvidence(identity, manifest, editedMetadata, editedRequest, invoker)
+			record, err := service.buildArtifactEvidence(context.Background(), identity, manifest, editedMetadata, editedRequest, invoker)
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("buildArtifactEvidence() = %v, want %q", err, tc.want)
 			}

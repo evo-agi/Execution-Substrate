@@ -22,7 +22,7 @@ var revocationScopeSentences = []string{
 	"Step 8 stops a publisher from doing that.",
 	"No route or tool lists what a publisher has published, so step 2 can revoke only the copies whose artifact digests you know: those in the publisher's publish responses, and those that step 5's listing prints for runs already sent to Nomad, with each run's submitter.",
 	"If a copy you cannot find must not run, revoking the AGS signer is today's only complete stop: it stops every artifact at once.",
-	"- To stop a publisher in step 8: its SPIFFE path, such as `service/control-plane`.",
+	"- To stop a publisher in step 8: its SPIFFE path, such as `user/alice`.",
 	"Each command below prints only the revocation lists, the allowed signers, a key ID, the problems it finds in those lists, a run's status, run ID and artifact digest, or AGS's publish allowlist.",
 	"### 8. Stop a publisher",
 	"A revoked artifact's publisher can publish the same bytes again as a new artifact (\"What is it?\").",
@@ -31,8 +31,8 @@ var revocationScopeSentences = []string{
 	"For a `user/<name>` caller, revoke the name with step 9 of [.runbooks/system/Governed Execution ES Remote Alpha User Identity.md](Governed%20Execution%20ES%20Remote%20Alpha%20User%20Identity.md) instead of this step: it removes every entry for the name from both allowlists and restarts AGS and ES.",
 	"For any other caller, remove its entries with the blocks below.",
 	"AGS reads `ags.json` only when it starts, so it keeps accepting the caller's publish requests until `ags.service` restarts.",
-	"`ags.json` holds AGS's private signing key (`signer.private_key_hex`), and whoever has that key can sign any artifact ES admits: do not open `ags.json` in an editor, with `sudo -e` or with `cat`.",
-	"The blocks print only the allowlist.",
+	"Do not change `ags.json` in an editor: whoever writes it chooses the key that AGS signs with, and the blocks below change the allowlist and nothing else.",
+	"They print only the allowlist.",
 	"From the Mac, open a root shell on the box with `ssh -t <box> sudo -i`, and in it hold the lock that every tool which writes `ags.json` holds, so that none of them changes the file until you are done:",
 	"This is the command of step 6 of the User Identity runbook (\"Network access\"), which says what `umask 077` and `-o` do: it opens a shell that holds the lock until you leave it.",
 	"Run the next two blocks in that shell.",
@@ -69,7 +69,7 @@ var revocationScopeSentences = []string{
 // ags/config/revocation_runbook_step8_test.go.
 var revocationStep8Lines = []string{
 	"(umask 077 && exec flock -n -o /run/execution-substrate-remote-alpha-user-identity.lock bash)",
-	"CALLER='<caller path, such as service/control-plane>'",
+	"CALLER='<caller path, such as user/alice>'",
 	`python3 -I - /etc/execution-substrate/ags.json "$CALLER" <<'PY'`,
 	"systemctl restart ags.service",
 	"sleep 5",
@@ -179,7 +179,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 			t.Errorf("the check of step 8's paragraphs misses %s added to step 8", name)
 		}
 	}
-	if !strings.Contains(step8, "with `sudo -e` or with `cat`") {
+	if !strings.Contains(step8, "Do not change `ags.json` in an editor") {
 		t.Errorf("step 8 lost its warning about ags.json")
 	}
 

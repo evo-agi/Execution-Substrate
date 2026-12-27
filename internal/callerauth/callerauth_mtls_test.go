@@ -22,7 +22,7 @@ import (
 )
 
 // These tests run Authenticate behind a real TLS listener that requires and
-// verifies a client certificate, as the five services' listeners do, so Go's
+// verifies a client certificate, as the four services' listeners do, so Go's
 // certificate verifier decides which chains reach the check.
 
 type testCA struct {
@@ -87,7 +87,7 @@ func newRootCA(t *testing.T) testCA {
 // accepts connections through callerauth.NewListener, sets
 // callerauth.ConnContext as its ConnContext hook and the handler calls
 // AuthenticateConnection, as ES does; otherwise it serves TLS with Go's
-// listener and the handler calls Authenticate, as the other four services
+// listener and the handler calls Authenticate, as the other three services
 // do.
 func serveMutualTLS(t *testing.T, root testCA, chain [][]byte, key *ecdsa.PrivateKey, connection bool) (int, string) {
 	t.Helper()
@@ -298,7 +298,7 @@ func TestAHandlerCannotChangeTheCallerOfItsConnection(t *testing.T) {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		URIs:                  []*url.URL{mustURL(t, "spiffe://execution.internal/operator/local")},
 	}, leafKey, &root)
-	const forged = `{"TLS":{"VerifiedChains":[[{"URIs":[{"Scheme":"spiffe","Host":"execution.internal","Path":"/service/control-plane"}]}]]}}`
+	const forged = `{"TLS":{"VerifiedChains":[[{"URIs":[{"Scheme":"spiffe","Host":"execution.internal","Path":"/service/release-bot"}]}]]}}`
 	before := func(t *testing.T, r *http.Request) {
 		if r.TLS != nil {
 			t.Errorf("the request carries the connection's TLS state")
@@ -309,7 +309,7 @@ func TestAHandlerCannotChangeTheCallerOfItsConnection(t *testing.T) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
 			t.Fatalf("the decoded request has no verified chain")
 		}
-		r.TLS.VerifiedChains[0][0].URIs = []*url.URL{{Scheme: "spiffe", Host: "execution.internal", Path: "/service/control-plane"}}
+		r.TLS.VerifiedChains[0][0].URIs = []*url.URL{{Scheme: "spiffe", Host: "execution.internal", Path: "/service/release-bot"}}
 	}
 	status, body := serveMutualTLSWith(t, root, [][]byte{leaf.der}, leafKey, true, http.Header{"X-Forged": {forged}}, before)
 	if status != http.StatusOK || body != "spiffe://execution.internal/operator/local" {

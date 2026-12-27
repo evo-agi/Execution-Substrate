@@ -76,10 +76,9 @@ lifecycle without creating a parallel lifecycle store. The current
 `EXEC_WORKLOAD_IDENTITY_ENDPOINT` is workload-visible discovery of the
 supervisor/helper JWT endpoint; SPIRE issues JWT-SVIDs and Vault owns subsequent
 workload token/secret/lease issuance. The proposed observer/receiver endpoint
-is separate and absent. `control-plane-normal-shell/v1` and its selection
-annotation remain a **Temporary compatibility edge** with the reason, scope,
-and removal condition in the existing lifecycle contracts. No Stage A file
-changes that behavior.
+is separate and absent. The runtime-profile selection annotation remains a
+**Temporary compatibility edge** with the reason, scope, and removal condition
+in the existing lifecycle contracts. No Stage A file changes that behavior.
 
 The target receiver journal is proposed evidence custody. `SOURCE_JOURNAL.log`
 would be the source of committed observation evidence; `SOURCE_STATE.json`

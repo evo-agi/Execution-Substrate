@@ -204,7 +204,6 @@ func TestAgentProfileLaneRefusalFollowsWhatTheLaneReaches(t *testing.T) {
 		{WorkloadGrantRuntimeProfileAgent, true, true},
 		{WorkloadGrantRuntimeProfileAgent, false, false},
 		{WorkloadGrantRuntimeProfileDefault, true, false},
-		{WorkloadGrantRuntimeProfileControlPlaneNormalShell, true, false},
 	} {
 		err := validateRuntimeProfileMayUseLane("rules[0]", tc.profile, tc.reaches)
 		if (err != nil) != tc.refused {
