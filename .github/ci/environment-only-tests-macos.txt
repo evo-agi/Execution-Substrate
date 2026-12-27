@@ -119,6 +119,9 @@ execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReada
 execution-substrate/scripts TestRemoteAlphaUpgradeESHealthAfterRestoreNeedsReadableState/rollback_exits_1_when_the_health_answers_cannot_be_read_before_they_are_ready
 execution-substrate/scripts TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged/rollback_by_hand_prints_and_acts_as_before
 execution-substrate/scripts TestRemoteAlphaUpgradeESGoodRollbackOutputIsUnchanged/apply_records_the_same_good_rollback
+# The same apply, on a host whose SPIRE is switched off. The other subtests of
+# this test pass.
+execution-substrate/scripts TestRemoteAlphaUpgradeESWithSPIRESwitchedOff/apply_and_rollback_with_SPIRE_switched_off
 # Tests of what a restore reports. Each row needs the same apply, so each of
 # these tests is listed whole.
 execution-substrate/scripts TestRemoteAlphaUpgradeESPartialServiceStateIsNotHealthy
