@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,6 +180,52 @@ func TestESPreparesTheLongestEvidenceAGSPublishes(t *testing.T) {
 	}
 	if after := countBlobs(t, stack.rootDir); after != blobs {
 		t.Fatalf("a refused publish left %d blobs in ARS", after-blobs)
+	}
+}
+
+// Through AGS's publish route: an output_id of 256 bytes is published and one
+// of 257 bytes is refused with 400 invalid_request, the exact JSON body and
+// no call to the registry, counting bytes rather than letters.
+func TestPublishRefusesAnOutputIDLongerThan256Bytes(t *testing.T) {
+	const wantAnswer = `{"success":false,"error":"admission.derivation.output_id is longer than 256 bytes: ` +
+		`publish the artifact with a shorter output_id","code":"invalid_request"}` + "\n"
+	fixture := newTLSFixture(t)
+	registry := startScriptedRegistry(t, fixture)
+	ags := startAGSWithTimeLimit(t, fixture, registry.addr, 60)
+	var calls atomic.Int64
+	registry.set(func(request *http.Request, conn net.Conn) {
+		calls.Add(1)
+		writeRaw(conn, rawAnswer("201 Created", "", ""))
+	})
+	template := &publishedStack{intentDigest: labeledDigest("aa"), derivationSpecDigest: labeledDigest("bb")}
+	for _, test := range []struct {
+		name     string
+		outputID string
+		accepted bool
+	}{
+		{name: "256 bytes", outputID: strings.Repeat("o", 256), accepted: true},
+		{name: "257 bytes", outputID: strings.Repeat("o", 257)},
+		{name: "256 bytes in half as many letters", outputID: strings.Repeat("é", 128), accepted: true},
+		{name: "257 bytes in fewer letters", outputID: strings.Repeat("é", 128) + "o"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			template.outputID = test.outputID
+			before := calls.Load()
+			status, answer := postPublish(t, fixture, ags.Addr(), mustMarshalJSON(t, buildPublishRequestBody(t, template)))
+			if test.accepted {
+				if status != http.StatusOK || calls.Load() != before+6 {
+					t.Fatalf("an output_id of %d bytes answered %d %s with %d registry calls", len(test.outputID), status, answer, calls.Load()-before)
+				}
+				return
+			}
+			t.Logf("a publish with an output_id of %d bytes answered %d %s", len(test.outputID), status, answer)
+			if status != http.StatusBadRequest || answer != wantAnswer {
+				t.Fatalf("an output_id of %d bytes answered %d %q, want %d %q", len(test.outputID), status, answer, http.StatusBadRequest, wantAnswer)
+			}
+			if got := calls.Load(); got != before {
+				t.Fatalf("a refused publish made %d registry calls", got-before)
+			}
+		})
 	}
 }
 

@@ -14,6 +14,13 @@ type DerivationAuthorization struct {
 	OutputID             string `json:"output_id"`
 }
 
+// MaxOutputIDBytes bounds a derivation's output_id. Nomad puts job meta in
+// the environment of the run's processes, so without a bound a run whose
+// output ID is longer than Linux takes there would be registered and never
+// start. AGS refuses a publish with a longer output_id, and ES refuses a run
+// request with one.
+const MaxOutputIDBytes = 256
+
 type canonicalAuthorizationClaims struct {
 	Derivation canonicalDerivationAuthorization `json:"derivation"`
 }

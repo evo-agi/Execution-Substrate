@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"execution-substrate/es/admission/internal/grantcaller"
+	"execution-substrate/internal/contracts/evidence"
 )
 
 var errPrivateReplayInvalidDelivery = errors.New("private replay: invalid synthetic delivery")
@@ -137,7 +138,7 @@ func parsePrivateReplayDelivery(raw []byte, caller syntheticCallerFact) (private
 	if intent.derivationDigest, ok = privateRequiredString(invocation, "derivation_spec_digest", 256); !ok || intent.derivationDigest == "" {
 		return privateReplayDelivery{}, errPrivateReplayInvalidDelivery
 	}
-	if intent.outputID, ok = privateRequiredString(invocation, "output_id", maxOutputIDBytes); !ok || intent.outputID == "" {
+	if intent.outputID, ok = privateRequiredString(invocation, "output_id", evidence.MaxOutputIDBytes); !ok || intent.outputID == "" {
 		return privateReplayDelivery{}, errPrivateReplayInvalidDelivery
 	}
 	if intent.mode, ok = privateOptionalString(outer, "mode", 32); !ok {

@@ -222,6 +222,44 @@ func TestPublishRefusesInvalidRequestsAndCallers(t *testing.T) {
 	}
 }
 
+// AGS refuses a publish request whose output ID is longer than 256 bytes,
+// before it contacts the registry, and counts bytes rather than letters.
+func TestPublishLimitsTheOutputID(t *testing.T) {
+	const tooLong = "admission.derivation.output_id is longer than 256 bytes: publish the artifact with a shorter output_id"
+	for _, test := range []struct {
+		name     string
+		outputID string
+		want     string
+	}{
+		{name: "256 bytes", outputID: strings.Repeat("o", 256)},
+		{name: "257 bytes", outputID: strings.Repeat("o", 257), want: tooLong},
+		{name: "256 bytes in half as many letters", outputID: strings.Repeat("é", 128)},
+		{name: "257 bytes in fewer letters", outputID: strings.Repeat("é", 128) + "o", want: tooLong},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := validPublishRequest()
+			request.Admission.Derivation.OutputID = test.outputID
+			capture, publishErr := publishCaptured(t, operatorTestCaller(), request, nil, http.StatusCreated, http.StatusCreated)
+			if test.want == "" {
+				if publishErr != nil || !capture.result.Published || capture.registerCalls != 1 {
+					t.Fatalf("Publish = %+v, %+v, want published", capture.result, publishErr)
+				}
+				return
+			}
+			t.Logf("Publish refused an output_id of %d bytes: %+v", len(test.outputID), publishErr)
+			if publishErr == nil ||
+				publishErr.Status != http.StatusBadRequest ||
+				publishErr.Code != "invalid_request" ||
+				publishErr.Message != test.want {
+				t.Fatalf("Publish = %+v, want 400 invalid_request %q", publishErr, test.want)
+			}
+			if capture.calls != 0 {
+				t.Fatalf("a refused publish made %d registry calls", capture.calls)
+			}
+		})
+	}
+}
+
 // Every request field reaches the records, and blobs upload under their digests.
 func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	request := validPublishRequest()

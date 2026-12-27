@@ -91,7 +91,16 @@ Structured logs for those events should include only the minimal correlation and
 
 Additional bounded fields may be included only if they remain operational and non-sensitive.
 
-AGS logs one more event at its outbound boundary to ARS: `artifact_registry_failure`, when an upload or registration failed and AGS answered its caller `503 artifact_registry_unavailable` without ARS's details (`.docs/system_overview/contracts.md`, section 5). Besides `trace_id`, `request_id`, `service`, `dependency` and the step, it carries ARS's HTTP status, the `error` and `digest` fields of ARS's JSON answer when AGS read it whole, and the number of answer bytes AGS read, or the transport error; each text field is cut at 512 bytes. It does not carry ARS's answer.
+AGS logs one more event at its outbound boundary to ARS: `artifact_registry_failure`,
+when an upload or registration failed and AGS answered its caller
+`503 artifact_registry_unavailable` without ARS's details
+(`.docs/system_overview/contracts.md`, section 5). Besides `trace_id`,
+`request_id`, `service`, `dependency` and the step, it carries ARS's HTTP status,
+the `error` and `digest` fields of ARS's JSON answer when AGS read it whole, and
+the number of answer bytes AGS read, or the transport error, and when AGS's own
+time was over it says so in `error`, also when AGS had not asked ARS at all
+because the request itself took the time; each text field is cut at 512 bytes.
+It does not carry ARS's answer.
 
 ARS logs one more event at its blob boundary: the JSON event `blob_store_failure`, when a blob request (`HEAD /v1/blobs/{digest}`, `PUT /v1/blobs/{digest}`, `GET /v1/blobs/{digest}:bytes` or `GET /v1/blobs/{digest}:json`) is answered `500` because its blob store failed, also when the blob is damaged (`store.BlobCorruptError`). The event carries `event`, `service`, `operation` (`read`, `exists` or `upload`), `digest` and the store's `error`, and nothing else: no blob bytes and nothing from the request's headers. The caller's answer is unchanged. An answer that the store explains itself (a blob not found, a digest that is not valid or does not match the uploaded bytes, or a body larger than the limit) gets no new line.
 
