@@ -226,9 +226,7 @@ func executableIn(name string, dirs []string) string {
 
 func writeExecutable(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, path, []byte(content), 0o755)
 }
 
 // fakeCommand writes a stand-in for the carry-over command that prints the

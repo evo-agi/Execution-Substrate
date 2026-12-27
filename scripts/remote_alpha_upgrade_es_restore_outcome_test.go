@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 const upgradeRestoredLine = "files restored from "
@@ -21,9 +23,7 @@ func wrapSystemctlForPartialAnswer(t *testing.T, h *upgradeHost, actions string)
 	body := "#!/usr/bin/env bash\nset -u\n" +
 		"if [[ -e \"$FAKE_STATE/services-cut-short\" && \"$1\" == is-active && $# -gt 2 ]]; then\n" + actions + "\nfi\n" +
 		"exec \"$(dirname \"$0\")/systemctl-original\" \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(h.bin, "systemctl"), []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, filepath.Join(h.bin, "systemctl"), []byte(body), 0o755)
 }
 
 // eventTexts returns the events of a report of apply, in order.
@@ -544,9 +544,7 @@ if [[ "${@: -1}" == %q ]] && (( left > 0 )); then
 fi
 exec "$(dirname "$0")/curl-original" "$@"
 `, tc.url, tc.marker, tc.marker)
-			if err := os.WriteFile(filepath.Join(h.bin, "curl"), []byte(body), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testutil.WriteExecutable(t, filepath.Join(h.bin, "curl"), []byte(body), 0o755)
 			stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
 			if code != 0 {
 				t.Fatalf("rollback exited %d, want 0: a later answer was good\nstdout %s\nstderr %s", code, stdout, stderr)

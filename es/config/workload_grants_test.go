@@ -180,7 +180,7 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 		"long type": {func(g *WorkloadGrantsConfig) {
 			g.Rules[0].ArtifactType = strings.Repeat("a", maxWorkloadGrantMatchValueBytes+1)
 		}, "artifact_type must not exceed"},
-		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, "runtime_profile must be"},
+		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, `runtime_profile must be "static-script/default" or "agent/v1"`},
 		"retired profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "control-plane-normal-shell/v1" }, "runtime_profile must be"},
 		"profile case":        {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "Static-Script/Default" }, "runtime_profile must be"},
 		"empty profile":       {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "" }, "runtime_profile must be"},

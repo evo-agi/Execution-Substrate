@@ -25,6 +25,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 // realVault is a Vault server started for one test the way the Remote Alpha
@@ -331,9 +333,7 @@ func TestRemoteAlphaVaultWorkloadAuthBootstrapUnsealKeyWithRealVault(t *testing.
 	}
 	setupFakeBootstrapSpireServerWithBundle(t, fakeBin, fakeSpireJWTValidationBundle(bundleKey))
 	reload := filepath.Join(dir, "reload-vault")
-	if err := os.WriteFile(reload, []byte(fmt.Sprintf("#!/bin/sh\nexec kill -HUP %d\n", v.pid)), 0o755); err != nil {
-		t.Fatalf("write reload: %v", err)
-	}
+	testutil.WriteExecutable(t, reload, []byte(fmt.Sprintf("#!/bin/sh\nexec kill -HUP %d\n", v.pid)), 0o755)
 	configPath := filepath.Join(dir, "workload-zone-vault-config.json")
 	writeWorkloadZoneConfig(t, configPath, v.address, "jwt", "service_execution", "vault", v.caPEM)
 
@@ -549,9 +549,7 @@ if [ "$n" = "%[3]d" ]; then sleep 1; kill -%[4]s "$PPID"; sleep 2; fi
 exit 0
 `, counter, v.pid, tc.reload, tc.signal)
 			reload := filepath.Join(caseDir, "reload-vault")
-			if err := os.WriteFile(reload, []byte(script), 0o755); err != nil {
-				t.Fatalf("write reload: %v", err)
-			}
+			testutil.WriteExecutable(t, reload, []byte(script), 0o755)
 			summaryPath := filepath.Join(caseDir, "run", "summary.json")
 			env := envWithPath(fakeBin,
 				"REMOTE_ALPHA_BOOTSTRAP_WORKLOAD_ZONE_CONFIG_PATH="+configPath,

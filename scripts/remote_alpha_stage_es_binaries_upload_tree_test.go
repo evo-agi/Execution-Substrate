@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 func TestRemoteAlphaStageESBinariesLocalUploadTreeStopsAtTheFirstFailedStep(t *testing.T) {
@@ -250,9 +252,7 @@ func newDeployScriptsRepo(t *testing.T) (*agsBuildRepo, map[string][]byte) {
 	} {
 		data := []byte(mustRead(t, repoPath(name)))
 		path := filepath.Join(r.repo, filepath.FromSlash(name))
-		if err := os.WriteFile(path, data, mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, path, data, mode)
 		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
 		}

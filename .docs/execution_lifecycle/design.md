@@ -288,7 +288,10 @@ This is intentionally not a general output platform. It does not create callback
   success, failure, cancellation, loss, ambiguity, unknown provider evidence,
   and result-publication success, absence, conflict, or failure grant no
   staging deletion authority, and the current slice attempts no whole-run-root
-  cleanup.
+  cleanup. One exception is accepted and not implemented: the
+  [run record](run_record.md), section 9, deletes a finished run's own output
+  there once the time that the owner set for it is over, or when the owner trims
+  the record.
 - Retained result bundles are ES-owned opaque output artifacts, not durable lifecycle records or orchestration state.
 
 ## 7. Bounded slice rules
@@ -298,6 +301,7 @@ This is intentionally not a general output platform. It does not create callback
 - `POST /v1/executions:prepare` is active today as a bounded milestone/public slice surface.
 - `GET /v1/executions:contract` is active today as a bounded producer-side compatibility declaration, not as a broad capability registry.
 - Submission is currently async-only.
+- `agent/v1` is one explicit opt-in runtime-profile overlay on the current `static-script` package/runtime path, for a program its owner does not fully trust. It exists to run one agent inside limits the owner sets, cut off from the workload-zone Vault and, until WI-4, from every network (contracts.md section 6, agent runtime profile). The profile is a separate name rather than a stricter default because the default profile serves callers whose runs need an identity and carry no owner limits.
 - The `execution_substrate.runtime_profile` annotation remains preserved
   unless an explicit migration/versioning plan exists.
 - A run's workload starts at most once. Nomad can start the run's container again without asking ES, so the runtime supervisor, not the job's restart settings, enforces this ([contracts](contracts.md) section 12A).
@@ -328,6 +332,11 @@ These rules are active today, but they should be treated as scoped slice design 
 - No ES-owned checkpoint, review, or terminal-finalization model
 
 These absences are part of the current design shape, not missing implementation work.
+
+One exception is accepted and not implemented: the [run record](run_record.md).
+ES keeps one record for each run that it admits, and looks after the open ones
+in one read-only pass. It is no lifecycle-state store, and the pass repairs,
+retries and schedules nothing.
 
 Selected for the reliable keyed path, not implemented yet
 ([submit and recovery](submit_idempotency_correlation_and_recovery.md) section
@@ -486,7 +495,9 @@ Job lookup remains unbounded but one-document because no rule bounds
 Nomad's echo of the job: caller-environment aggregates are bounded by the
 256 KiB `:prepare` and `:submit` request body, but the echo also carries ES's
 own job fields and environment entries. Successful authenticated public Logs
-remain unbounded opaque workload bytes. The private
+are opaque workload bytes of at most 64 MiB. A longer log, or an incomplete one
+of a run that has ended, is refused unless the caller allows it, and is then
+marked as incomplete (contracts.md section 8). The private
 `preparedAdmission` aggregate gains fixed ordinary-formatting redaction and
 ordinary `{}` JSON. The rejected 2.9 MB position-indexed B2 guard is not
 accepted assurance. Its replacement is behavior-first, uses only local
@@ -606,6 +617,7 @@ ES currently reserves and/or stages these runtime areas as part of submission:
 
 Design-level meaning:
 
+- A run on `agent/v1` has none of this interaction: ES hands it no endpoint, no workload-vault metadata and no trust material, and its handoff fact says so.
 - ES injects the canonical endpoint-discovery environment convention, currently retains a temporary legacy alias, and backs the discovered endpoint with an ES-owned runtime subtree.
 - Runtime identity and workload credential handoff remain non-secret and
   workload-side; ES must not become a Vault token broker or Codex credential

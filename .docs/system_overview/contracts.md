@@ -145,7 +145,7 @@ Workstream A decision explicitly classifies it that way.
 ### Purpose
 
 Define once what "authenticated SPIFFE caller identity" means for every
-current service boundary: ARS, AGS, EGS, CGS, and ES. Authentication answers
+current service boundary: ARS, AGS, EGS, and ES. Authentication answers
 who is calling. Authorization, which authenticated callers may use which
 route, stays with each service and is described in that service's section.
 
@@ -154,7 +154,7 @@ route, stays with each service and is described in that service's section.
 - Callers present an X.509 client certificate on a mutual-TLS connection.
   Each service's TLS listener requires a client certificate that verifies
   against that service's configured client CA bundle, including on `/health`.
-- ARS, AGS, EGS, CGS, and ES authenticate the caller of every route that
+- ARS, AGS, EGS, and ES authenticate the caller of every route that
   checks a caller with the one shared package `internal/callerauth`. No
   service keeps its own copy of these rules.
 - ES reads the caller from the TLS connection its server accepted: its
@@ -164,7 +164,7 @@ route, stays with each service and is described in that service's section.
   verified chains), hands the connection's TLS state to no other code and
   keeps the connection with its requests (the `http.Server` ConnContext
   hook); its API reads the caller from that connection, never from the
-  request, which carries no TLS state. ARS, AGS, EGS, and CGS read it from
+  request, which carries no TLS state. ARS, AGS, and EGS read it from
   the TLS state Go's TLS server records on the request. The rules below are
   the same on both paths.
 
@@ -261,7 +261,7 @@ route, stays with each service and is described in that service's section.
   bindings of one CA, and two bindings whose namespaces are equal or one
   lies within the other, and names the entry. Startup does not check that a bound CA is in the client
   CA bundle: a binding whose CA is absent leaves its namespace with no CA
-  that can vouch for it. ARS, EGS, and CGS have no such field and their
+  that can vouch for it. ARS and EGS have no such field and their
   client CA bundles must not hold a bound CA. On the Remote Alpha box,
   `scripts/remote_alpha_user_identity.sh` writes the one binding, `user` to
   the user CA, with every `allow`, and removes it with `revoke --remove-ca`
@@ -270,8 +270,8 @@ route, stays with each service and is described in that service's section.
 - After authentication, services authorize the canonical identity only: the
   path after `spiffe://execution.internal/` for path-prefix and exact-path
   allowlists, and the full canonical SPIFFE ID where a service compares
-  whole identities (AGS publication caller binding, CGS caller/workload
-  match). A path that is not in canonical form never reaches authorization.
+  whole identities (AGS publication caller binding).
+  A path that is not in canonical form never reaches authorization.
 - ARS, AGS, and ES read a request body only after they have authenticated the
   caller and authorized it for the route. A refused caller gets its `401` or
   `403` before the service reads any of its body, so a caller that may not use
@@ -290,8 +290,7 @@ route, stays with each service and is described in that service's section.
   not `operator/local-evil`. A prefix that fails the rule matches nothing.
 - A configured prefix whose first segment is `workload`, in any letter case,
   is refused at startup like any other prefix no caller could match, with
-  its own message, and `id.conf` loading refuses a workload identity as a
-  principal the same way.
+  its own message.
 
 ### Ownership boundary
 
@@ -305,8 +304,7 @@ route, stays with each service and is described in that service's section.
   and no route: which prefixes each of those services configures, and which
   routes they open, stay with that service.
 - Each service owns its authorization: ARS read prefixes and its writer
-  path, AGS and ES configured prefixes, EGS's fixed caller list, and CGS's
-  caller/workload match plus `id.conf`.
+  path, AGS and ES configured prefixes, and EGS's fixed caller list.
 
 ### Temporary compatibility edges
 
@@ -344,12 +342,9 @@ whose private half is public, or that needs none, proves nothing.
   at startup, and ES refuses one as any `verification` key at startup, all
   through the one shared package `internal/knownkeys`. No service keeps its
   own copy of the rule.
-- `scripts/internal/signingkeygen` generates each host's own AGS and EGS
-  keys, and `scripts/72_supported_local_setup.sh` uses it for every
-  supported-local install (`configuration.md`, "Signing keys").
-  `scripts/remote_alpha_rotate_signing_keys.sh` gives the Remote Alpha box
-  new keys of the same form (`remote_supported_host_alpha.md`, "Remote
-  Signing Key Rotation").
+- `scripts/vault_setup.sh` makes each host's own AGS and EGS keys inside the
+  host's secret store, and `scripts/72_supported_local_setup.sh` does the same
+  for every supported-local install (`configuration.md`, "Signing keys").
 
 ### Public surface
 
@@ -380,16 +375,12 @@ whose private half is public, or that needs none, proves nothing.
   placeholder of zeros is refused like a known key. A test derives the eight
   points from the curve and checks the list against every encoding of them
   under which a signature made without a key verifies.
-- AGS and EGS refuse a 64-byte `signer.private_key_hex` whose second half is
-  not the public key of its first half. Its signatures verify under no key,
-  and they would give the seed away once the same bytes were signed again
-  under the right public key.
 - AGS and EGS refuse a configuration file that other users can read or
-  write, or that is not a regular file, since it holds the private key: the
-  check is on the opened file.
-- AGS and EGS check the public key derived from `signer.private_key_hex`
-  (a 32-byte seed, or a 64-byte private key, whose seed and public half are
-  both checked) and `signer.public_key_hex`. ES checks the `public_key_hex`
+  write, or that is not a regular file, since whoever writes it chooses the
+  key: the check is on the opened file.
+- AGS and EGS check `signer.public_key_hex`, and use no signature that does
+  not verify under it (`secret_store.md`, section 3), so neither can sign with
+  a known key. ES checks the `public_key_hex`
   of `verification.trust_model`, `verification.provenance`,
   `verification.derivation_attestation` and
   `verification.workload_identity_binding`.
@@ -398,9 +389,10 @@ whose private half is public, or that needs none, proves nothing.
   `scripts/internal/esconfigcheck` is one. A host still on known keys is
   stopped by AGS, EGS and ES refusing to start on binaries that have the
   check, whichever path installed them.
-- Outside Go test files, every value given to a signer or verification key
-  field (`private_key_hex`, `public_key_hex`) in the repository is a known
-  key, so no configuration it ships or a script writes can give a real
+- Outside Go test files, every value given to a public key field
+  (`public_key_hex`) in the repository is a known
+  key, and there is no value for a private one (`private_key_hex`), so no
+  configuration it ships or a script writes can give a real
   install a key a service accepts. A test in `internal/knownkeys` scans the
   repository for values given to those fields, and another loads each
   example configuration: refused as it is, with exactly the known-key error,
@@ -423,11 +415,10 @@ whose private half is public, or that needs none, proves nothing.
 
 `Reopened redesign seam`
 
-- Private signer keys are held inline in the AGS and EGS configuration
-  files, protected by the file's owner and mode. The secret store contract
-  (section 3C) replaces that: the keys move into a store that signs. AGS and
-  EGS do not use it yet. Key rotation as a service operation rather than a
-  configuration change is not designed.
+- The signing keys of AGS and EGS are in the secret store (section 3C), which
+  signs with them. A configuration file names a key and has its public half.
+  Key rotation as a service operation rather than a configuration change is
+  not designed.
 
 ## 3C. Secret Store Contract
 
@@ -435,8 +426,8 @@ whose private half is public, or that needs none, proves nothing.
 
 The services reach the secrets that they do not keep themselves through one
 interface, `internal/secretstore`: read a secret by its name, and have a
-message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. No service uses the interface
-yet. The contract is on its own page,
+message signed by a key that no service can read. The store is Vault, and only `internal/secretstore/vault` knows that. AGS and
+EGS sign through the interface; ES does not use it yet. The contract is on its own page,
 [secret store](secret_store.md): what belongs in the store, the interface, the
 `secret_store` configuration group, how a service behaves when the store fails,
 and what Vault has to provide.
@@ -475,7 +466,7 @@ The authoritative E0 runtime-config ownership decision lives in
 - ES consumes the typed `WorkloadZoneVaultConfig` derived from that blob rather than owning ad hoc local parsing of the blob shape.
 - ARS remains the blob storage and read authority after the digest is known.
 - Runtime-config semantics are owned by the runtime-config contract surface,
-  not by ARS blob mechanics, ES startup placement, CGS, EGS publication
+  not by ARS blob mechanics, ES startup placement, EGS publication
   metadata, IM profiles, support bundles, or CP orchestration.
 - Runtime-config does not broker Vault tokens, JWT-SVIDs, secret payloads,
   leases, Codex credential material, or runtime identity handoff.
@@ -590,6 +581,7 @@ Current response shape:
   - registration is now discovery-centered rather than tuple-centered, with optional secondary descriptor support
 - When ARS refuses the registration because its index already holds the same `artifact_digest` with a different discovery or descriptor record (`409` with `error` `artifact already registered with different digests` and that `artifact_digest`; the one definition is `ars/contract.ArtifactAlreadyRegisteredError`), AGS answers `409` with code `artifact_fact_conflict` and a message naming the artifact digest. Because the digest names the publisher, only the same publisher's earlier publication of the same payload, artifact type and intent can conflict; a variant needs its own intent digest. ARS's other `409` answers to the registration (a referenced blob missing, not matching its digest, or not JSON) are storage failures, and they and every other registration or upload failure answer `503` with code `artifact_registry_unavailable`. AGS uploads the five blobs before it registers, so after a refused registration the blobs it uploaded stay in ARS unregistered: ARS serves no artifact route for them, and blob routes serve them by digest as for any blob.
 - The `503` `artifact_registry_unavailable` message names the step that failed (the upload of blob `<digest>`, or the registration of discovery record `<digest>`) and either ARS's HTTP status or that ARS did not answer, and tells the caller to publish again once ARS is healthy or reachable. It never carries ARS's answer body or the transport error, which can name ARS's address and its internals. For the operator, AGS logs one JSON event `artifact_registry_failure` with the inbound request's `trace_id` and `request_id` and the step, and either ARS's status, the `error` and `digest` fields of ARS's JSON answer and the answer's size, or the transport error (`.docs/system_overview/observability.md`, section 3). It never logs the answer itself.
+- AGS has the evidence signed before it uploads anything, so a publish without a signature leaves nothing in ARS. When the secret store (section 3C) is not available or does not answer in time, AGS answers `503` with code `secret_store_unavailable`, and the same request can work once the store is available. When the store refuses, or its signature does not verify under the public key in AGS's configuration, AGS answers `500` with code `publish_failed`, and another try works only after the operator has put that right. Neither message says anything else about the store. For the operator, AGS logs one JSON event `signing_failure` with the reason (`.docs/system_overview/observability.md`, section 3).
 - AGS reads at most 64 KiB of any ARS answer body, and one byte more to tell whether the answer is longer. It does not read the fields of a refusal that is longer, so it neither answers `409` for one nor logs its `error` and `digest`, and ARS's health answer counts as healthy only when it is no longer and holds one JSON document with nothing after it but white space.
 - AGS accepts a publish request of at most 45,005,484 bytes (`ags/publish.MaxRequestBytes`): room for a payload of 32 MiB in base64, 256 KiB for its `artifact`, `publication` and `admission`, and 4 KiB for their keys and the white space around them. It refuses a longer request with `413` and code `request_too_large` before it decodes it, having read none of the body when the request declares a longer `Content-Length`, and otherwise at most one byte past the limit. Of a refused body that declares no length, Go's HTTP server may then read and discard up to 524,289 more bytes (2 × 256 KiB + 1); it reads no more than that, and closes the connection if the body is longer.
 - AGS refuses a publish request whose `artifact`, `publication` and `admission` are together longer than 262,144 bytes (256 KiB, `ags/publish.MaxMetadataBytes`) as sent, white space inside them included, with `413 request_too_large`, before it decodes any of them, so it builds no list in them (policy decisions, environment variables, capabilities, mount targets) from more than 256 KiB. It decodes the three parts as strictly as the request: it refuses an unknown field, anything after the request's one JSON document, and a request that names one of its four parts twice. What one request makes AGS allocate is then a small multiple of the request limit, whatever the request holds; a test holds it to six times the limit for the largest payload and for a request filled with empty policy decisions or empty environment variable names. AGS does not bound how many requests it serves at once, and their costs add up.
@@ -672,7 +664,7 @@ Current registration record is discovery-centered:
 - `GET /v1/blobs/{digest}:bytes` and `GET /v1/blobs/{digest}:json` both re-read and re-verify blob integrity on the read path.
 - `GET /v1/blobs/{digest}:json` additionally requires the blob bytes to be valid JSON.
 - When a blob request (`HEAD /v1/blobs/{digest}`, `PUT /v1/blobs/{digest}`, `GET /v1/blobs/{digest}:bytes` or `GET /v1/blobs/{digest}:json`) is answered `500` because its blob store failed, ARS logs one `blob_store_failure` JSON event with the operation (`read`, `exists` or `upload`), the digest and the store's error, also for a damaged blob (`store.BlobCorruptError`). The answer to the caller stays the same, and the line carries no blob bytes and nothing from the request's headers. An answer that the store explains itself (a blob not found, a digest that is not valid or does not match the uploaded bytes, or a body larger than the limit) gets no new line (`.docs/system_overview/observability.md`, section 3).
-- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when that registration's own sync failed or was interrupted, only once ARS starts after a reboot of the host (the sync rule above).
+- Artifact reads become visible only after successful registration, or, for a registration ARS answered with `500` after a failed sync or did not answer because it ended first, when its index reached the disk and ARS starts again; when any sync failed or was interrupted while that registration was being written, only once ARS starts after a reboot of the host (the sync rule above).
 - ARS serves the registered discovery record as the first-class artifact discoverability surface at `/v1/artifacts/{artifact_digest}/discovery`.
 - ARS requires `discovery_digest` for artifact registration.
 - `descriptor_digest` is optional secondary support data for descriptor and manifest reads.
@@ -818,7 +810,7 @@ Stable semantic contracts for the ES Admission And Runtime Boundary Realignment 
   bounded runtime identity/workload credential handoff boundaries.
 - ES owns final admission policy for ES-bound executions. ES Admission Policy
   Layer v0 is a small local policy-evaluation seam in the shared
-  `:prepare`/`:submit` admission path, not a CGS/EGS policy-language
+  `:prepare`/`:submit` admission path, not a policy-language
   redesign, OPA/Rego surface, DSL, customer regex configuration, signed
   policy-bundle system, external policy service, or durable policy-decision
   store. The
@@ -956,7 +948,8 @@ starts a program with.
 Current runtime-profile annotation:
 
 - `execution_substrate.runtime_profile`
-  - omitted or empty: `static-script/default`, the one runtime profile ES has
+  - omitted or empty: the default, `static-script/default`
+  - `agent/v1`: opt in to the agent runtime profile
   - any other value: refused as `unsupported_runtime_profile`
 
 Current lifecycle lookup policy:
@@ -1054,7 +1047,7 @@ Current successful response shapes:
   - `static-script` artifacts
   - Docker target platform when a target platform is present
   - no required runtime capabilities
-- ES has one runtime profile, `static-script/default`. The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.
+- ES has two runtime profiles: `static-script/default` and, where the owner enables it, `agent/v1`. The bounded `control-plane-normal-shell/v1` profile is retired, and ES refuses a request that names it.
 - Successful submit returns the bounded `authority_handoff` read fact assembled from the same selected runtime profile, runtime identity handoff, workload-vault plan, and workload-zone Vault config reference ES hands to the submitted runtime.
 - `authority_handoff.runtime_config_refs` is non-secret handoff evidence only,
   not runtime-config authority or live credential truth.
@@ -1106,8 +1099,11 @@ Current successful response shapes:
   that echo: caller-environment aggregates are bounded by the 256 KiB
   `:prepare` and `:submit` request body, but the echo also carries ES's own
   job fields and environment entries. Successful authenticated public Logs
-  likewise remain unbounded byte-identical opaque workload output. B2 does not
-  select a universal control-response or workload-output size policy.
+  are opaque workload output of at most 64 MiB, the bytes Nomad holds. ES
+  refuses a longer log with `409 logs_too_large` and an incomplete one with
+  `409 logs_incomplete`, unless the request has `allow_incomplete=true`
+  (`.docs/execution_lifecycle/contracts.md`, section 8). ES selects no
+  universal control-response size policy.
 - `preparedAdmission` is a private fixed-redacted aggregate under ordinary
   formatting and formatted standard-library logging and remains `{}` under
   ordinary JSON. This bounded structural defense does not cover reflection,
@@ -1157,7 +1153,11 @@ Current successful response shapes:
   result-publication failure. Closing held descriptors does not delete it.
 - Authenticated result capture is separate from retained staging. Retention
   increases disk use and sensitive-material residence; no TTL, garbage
-  collector, operator deletion authority, or reclamation policy is selected.
+  collector, operator deletion authority, or reclamation policy is selected. One
+  exception is accepted and not implemented: the
+  [run record](../execution_lifecycle/run_record.md), section 9, deletes a
+  finished run's own output there once the time that the owner set for it
+  is over, or when the owner trims the record.
 - Lifecycle is Nomad-backed only:
   - ES does not persist run state
   - ES resolves status, logs, result readiness when no retained bundle exists, and cancel through Nomad
@@ -1279,6 +1279,14 @@ Its signed `trust_model` shape:
 - EGS authorizes the v2 route exactly as it authorizes
   `GET /v1/trust-model`, signs with the same key, and builds the answer
   from the same configuration at each request.
+- On both routes EGS answers without a trust model when it gets no signature:
+  `503` when the secret store (section 3C) is not available or does not answer
+  in time, and `500` when the store refuses or its signature does not verify
+  under the public key in EGS's configuration. The JSON body has one field,
+  `error`, which says whether another try can work and nothing else about the
+  store. EGS logs the reason as one JSON event `signing_failure`
+  (`.docs/system_overview/observability.md`, section 3). ES takes neither for
+  a trust model.
 - Its canonical bytes are compact JSON with the keys `format`, `nonce`,
   `runtime_trust` and `sequence` in that order, where `runtime_trust` is
   byte for byte the v1 payload's canonical bytes. EGS signs the statement of
@@ -1303,7 +1311,9 @@ Its signed `trust_model` shape:
   given, and an answer ES refuses there refuses it with 503
   `trust_model_unavailable`; either way ES registers no job with Nomad.
   `GET /health` asks the same way and reports the trust model loaded only
-  when an admission would have accepted the answer.
+  when an admission would have accepted the answer. Requests for it share such
+  reads: one is made at a time, at most four begin in a second, and each
+  request gets the answer of one that began after the request came.
 - Trust floor: ES keeps its trust floor in its installation database
   (`.docs/system_overview/configuration.md`, ES, "state"): the highest
   sequence it has seen, with the digest of the lists it saw under it. Every
@@ -1398,8 +1408,8 @@ Its signed `trust_model` shape:
 - The signed `runtime_trust` payload is intentionally limited to signer and
   artifact trust policy. It does not carry authorization decisions, runtime
   auth-plan material, or ES runtime handoff facts.
-- D1b does not expand this EGS surface. EGS remains signer/artifact
-  runtime-trust publication plus separate EGS-owned publication metadata only.
+- EGS remains signer/artifact runtime-trust publication plus separate EGS-owned
+  publication metadata only.
 - D1c is design-only and docs/tests-only. It does not implement EGS v2 or
   change the current `GET /v1/trust-model` route, wrapper, signed
   `runtime_trust` payload shape, or signing behavior.
@@ -1427,7 +1437,7 @@ Its signed `trust_model` shape:
   - compatibility routing or API version
   - non-authoritative service metadata
 - That future wrapper must not carry:
-  - CGS authorization decisions
+  - authorization decisions
   - Control Plane review/approval/checkpoint/finalization semantics
   - runtime auth plans
   - Vault token material
@@ -1466,167 +1476,9 @@ Its signed `trust_model` shape:
 - The current runtime-trust form and response wrapper are explicitly reopened in `PLANS.md`.
 - The current EGS surface is live, but its exact payload and wrapper shape must not be treated as frozen architecture.
 
-## 9. CGS Authorization Contract
+## 9. Retired contract
 
-### Purpose
-
-Provide a direct authorize-only decision boundary for credential-related
-access.
-
-### Current producers / consumers
-
-- Callers invoke CGS directly with their own authenticated SPIFFE identity.
-- The caller identity must match `workload.workload_identity_id`.
-- ES is not a current CGS consumer in the active ES hot path.
-
-### Public surface
-
-`Observed current contract`
-
-- `POST /v1/credential/authorize`
-
-Current request shape:
-
-- `workload`
-- `requested_capabilities`
-
-Current response shape:
-
-- `allowed`
-- `request_id`
-- `decision_id`
-- `decision` on allow
-- `audit`
-- optional `reason` on deny
-
-### Current invariants
-
-`Current invariant`
-
-- CGS exposes only `POST /v1/credential/authorize` in the current Go contract.
-- CGS requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A. A caller identity from any trust domain other than `execution.internal` is refused with `401` before policy evaluation.
-- The authenticated caller identity must equal `workload.workload_identity_id`.
-- CGS is a direct authorize-only boundary. The current request/response surface
-  does not carry runtime auth-plan fields, credential material, Vault token
-  material, JWT-SVID material, or ES runtime handoff facts.
-- CGS currently depends only on:
-  - `workload.type`
-  - `workload.workload_identity_id`
-- Removed location-convenience fields such as `module_path`, `file_path`, and `service_name` are not part of the active request contract.
-- `requested_capabilities` currently allows only `vault:read`.
-- `id.conf` is loaded at startup, parsed into explicit subject records, and used to:
-  - validate workload principals
-  - derive subject IDs from explicit policy records
-  - evaluate allow or deny decisions
-- The current supported `id.conf` grammar is:
-  - `subject "<id>" {`
-  - `type: "service" | "script"`
-  - `principal: "spiffe://..."`
-  - `role: "<role>"`
-  - `}`
-- A `principal` must be a SPIFFE ID that the caller authentication contract
-  in section 3A accepts, written exactly in that form. `id.conf` loading
-  refuses any other principal, because no authenticated caller could ever
-  match it.
-- The repo now carries a minimal checked-in baseline at `cgs/policy/id.conf`.
-  - It is grounded in current Go-repo tests/examples only.
-  - It must not be mistaken for a complete production policy file or final long-term policy grammar.
-- `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path`
-  remain local to current CGS v1 evaluation only. They are not a shared
-  policy language, not ES admission policy truth, not EGS trust truth, not
-  Control Plane review/approval/checkpoint/finalization policy truth, and not
-  Infrastructure Manager readiness/profile/support-bundle authority truth.
-- `policy.id_conf_path` remains a CGS-local configuration pointer for current
-  v1 only. It is not a repo-wide policy registry.
-- `id.conf` must not move into runtime-config ownership before Workstream E
-  and must not fold into runtime-identity handoff before Workstream F.
-- Allow and deny both return `200` in the current boundary.
-- Allow responses currently return:
-  - `role`
-  - optional decision constraints
-- Current authorize responses include no secret material and no runtime auth-plan payload.
-- `audit.policy_version` inside `audit` is CGS audit/evaluation metadata. It
-  is not transport, schema, or API versioning for the current authorize
-  surface.
-
-### Ownership boundary
-
-- CGS owns the current direct authorize-only decision surface only.
-- CGS does not own artifact publication, EGS runtime-trust publication, scheduler state, or the current ES admission path.
-
-### Temporary compatibility edges
-
-`Temporary compatibility edge`
-
-- The current request/response shape is the live CGS v1 compatibility surface.
-- `audit.policy_version` is audit/evaluation metadata, not transport/schema/API versioning.
-- `id.conf` remains current-CGS-v1 compatibility/config residue even while it is active today.
-- `id.conf` is an active local policy input and current authorize-shape
-  dependency, but it should not be mistaken for a permanent repo-wide policy
-  architecture just because it is currently in use.
-- The checked-in `cgs/policy/id.conf` baseline is implementation/config
-  residue, not future product policy architecture.
-- Semantic expansion of the CGS authorize surface requires explicit versioning before implementation; do not widen the current v1 surface in place.
-
-### D1b design-only future versioned boundary
-
-- D1b is design-only and docs/tests-only. It does not implement CGS v2 or
-  change the current `POST /v1/credential/authorize` route, DTO, wire shape,
-  or `id.conf` evaluation behavior.
-- The current `POST /v1/credential/authorize` request/response shape therefore
-  remains the live CGS v1 compatibility surface until an explicitly versioned
-  replacement exists.
-- If a future CGS v2 authorize contract is implemented, it must be explicitly
-  versioned before behavior changes land.
-- The allowed design-level shape of a future CGS v2 authorization fact is
-  limited to:
-  - allow/deny result
-  - opaque decision reference
-  - expiry or another bounded freshness indicator if justified
-  - audit/evaluation metadata that remains non-authoritative outside CGS
-- That future versioned fact must not carry:
-  - runtime auth plans
-  - Vault token material
-  - JWT-SVIDs
-  - credential payloads
-  - scheduler facts
-  - ES lifecycle/admission facts
-  - runtime-config refs
-  - workload-zone Vault ownership facts
-  - identity-handoff facts
-  - Control Plane review/approval/checkpoint/finalization semantics
-- ES remains a non-consumer in D1b. Any later ES consumption of a CGS fact
-  remains hypothetical and must be version-gated separately.
-- D1b does not expand EGS beyond signer/artifact runtime-trust publication and
-  does not settle Workstream E runtime-config ownership or Workstream F
-  runtime-identity handoff.
-
-### D1d design-only policy-input seam
-
-- D1d is design-only and docs/tests-only. It does not change current
-  `POST /v1/credential/authorize` behavior, does not implement CGS v2, and
-  does not change the current `id.conf` grammar, `policy.id_conf_path`, or
-  checked-in `cgs/policy/id.conf` baseline.
-- `id.conf`, the current CGS v1 subject grammar, and `policy.id_conf_path`
-  remain current-CGS-v1 compatibility/config residue local to current CGS v1
-  evaluation only.
-- They are not a shared policy language, not ES admission policy truth, not
-  EGS trust truth, not Control Plane
-  review/approval/checkpoint/finalization policy truth, and not
-  Infrastructure Manager readiness/profile/support-bundle authority truth.
-- `policy.id_conf_path` remains a CGS-local current-v1 configuration pointer,
-  not a repo-wide policy registry.
-- `id.conf` must not be moved into runtime-config ownership before Workstream
-  E or folded into runtime-identity handoff before Workstream F.
-- Future policy-input redesign requires explicit Workstream D follow-up and,
-  if it changes CGS semantics, a versioned CGS contract.
-
-### Reopened seams
-
-- None. CGS is retired ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)), so its authorize DTO and `id.conf` policy-input model are not reopened: they go with CGS.
-- CGS remains live today, but its current wire and policy-input shape must not
-  be treated as the final core authorization contract or final policy
-  architecture.
+This section held the contract of CGS, which is retired and removed ([Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)). The number stays unused, so that references to the later sections keep their meaning.
 
 ## 10. Runtime Identity Handoff Contract
 
@@ -1726,6 +1578,10 @@ Current runtime rules:
 `Current invariant`
 
 - Runtime identity handoff is currently ES-selected and platform-delivered.
+- A run on the agent runtime profile, `agent/v1`, gets no runtime identity
+  handoff: no endpoint, no helper, no SPIRE channel and no workload-zone Vault
+  settings (`.docs/execution_lifecycle/contracts.md`, section 6). The other
+  invariants here are about every other run.
 - ES owns handoff selection, env injection, reserved path layout, mounts, and
   Nomad job construction for the current slice.
 - ES reserves the runtime-identity workspace and validates that caller mount targets do not overlap it.
@@ -1742,9 +1598,7 @@ Current runtime rules:
   storage/read mechanics, digest-only runtime-config refs, and
   `workload_vault_auth.default_mode` are not runtime-identity or credential
   authority.
-- CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, CGS v1/v2 design docs, EGS
-  `publication.version`, EGS unsigned publication metadata, and AGS
+- EGS `publication.version`, EGS unsigned publication metadata, and AGS
   `policy_decisions` are not runtime-identity or credential authority.
 - Retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles,
   support bundles, logs, traces, reports, `.out` artifacts, and CP
@@ -1806,7 +1660,6 @@ The following active edges are compatibility-heavy enough to keep in one place:
 - `ES` currently uses `/v1/executions:prepare` as an active milestone surface rather than a declared long-term public execution API.
 - `internal/contracts/evidence` now separates signed `claims` content from the `seal` envelope, but the package still remains the active shared artifact kernel and therefore still concentrates substantial cross-service meaning.
 - `ES` currently uses `/execution/staged`, `/execution/run`, `EXEC_WORKLOAD_IDENTITY_ENDPOINT`, and the current ES-owned runtime-identity backing layout as active runtime conventions.
-- `CGS` currently uses `id.conf` as a local policy input format.
 
 ## 12. Reopened Redesign Seams
 
@@ -1821,7 +1674,7 @@ The following cross-service seams are active today and explicitly not fixed arch
 - The EGS runtime-trust form and response wrapper.
 - The ES/runtime identity handoff surface, including reserved path conventions.
 - The runtime-profile selection vocabulary and whether it remains annotation based.
-- Signing-key custody: AGS and EGS hold their private keys inline in their configuration files, and rotating a key is a configuration change (section 3B).
+- Signing-key rotation: AGS and EGS name one key of the secret store each in their configuration files, so moving to another key is a configuration change and a restart (section 3B).
 
 This section is not a proposal for replacements. It exists to prevent future readers from preserving the current choreography by accident.
 

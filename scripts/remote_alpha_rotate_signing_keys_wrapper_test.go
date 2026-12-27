@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // The rotation runs as root and handles every signing key on the box, so
@@ -55,9 +57,7 @@ func newRotationClone(t *testing.T) *rotationClone {
 	// through; the stand-in answers as for units it does not know, so a
 	// passing case does not depend on the machine (macOS has no systemctl).
 	stub := filepath.Join(c.bin, "systemctl")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, stub, []byte("#!/bin/sh\nexit 3\n"), 0o755)
 	c.chmod(stub, 0o755)
 	for _, dir := range []string{c.root, c.scripts, filepath.Join(c.scripts, "internal")} {
 		if err := os.Mkdir(dir, 0o755); err != nil {
@@ -72,9 +72,7 @@ func newRotationClone(t *testing.T) *rotationClone {
 			t.Fatal(err)
 		}
 		dst := filepath.Join(c.root, filepath.FromSlash(rel))
-		if err := os.WriteFile(dst, data, mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, dst, data, mode)
 		c.chmod(dst, mode)
 	}
 	return c

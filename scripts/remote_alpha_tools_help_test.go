@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // A Remote Alpha tool asked for --help (or -h) prints its usage on stdout
@@ -21,9 +23,8 @@ func TestRemoteAlphaToolsHelpExitsZeroForANormalUser(t *testing.T) {
 	// id -u answers 1000 whoever runs the tests, so root runs check the
 	// normal user's path too.
 	fakeBin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(fakeBin, "id"), []byte("#!/bin/sh\nif [ \"$1\" = \"-u\" ] && [ $# -eq 1 ]; then echo 1000; exit 0; fi\nexec /usr/bin/id \"$@\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, filepath.Join(fakeBin, "id"),
+		[]byte("#!/bin/sh\nif [ \"$1\" = \"-u\" ] && [ $# -eq 1 ]; then echo 1000; exit 0; fi\nexec /usr/bin/id \"$@\"\n"), 0o755)
 	toolCalls := filepath.Join(t.TempDir(), "tool-calls.log")
 	for _, name := range []string{"ssh", "scp", "go"} {
 		writeExecutable(t, fakeBin, name, fmt.Sprintf("#!/bin/sh\nprintf '%%s %%s\\n' %q \"$*\" >> %q\nexit 0\n", name, toolCalls))

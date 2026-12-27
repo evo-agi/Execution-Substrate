@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -44,7 +45,66 @@ var BringupChecksRulesStandIns = struct {
 	sync.Mutex
 	dir   string
 	files map[string]string
+	users int
 }{files: map[string]string{}}
+
+// BringupChecksRulesUseSharedStandIns registers one user of the shared
+// stand-in folder and removes the folder after its last user.
+func BringupChecksRulesUseSharedStandIns(t *testing.T) {
+	t.Helper()
+	BringupChecksRulesStandIns.Lock()
+	BringupChecksRulesStandIns.users++
+	BringupChecksRulesStandIns.Unlock()
+	t.Cleanup(func() {
+		BringupChecksRulesStandIns.Lock()
+		defer BringupChecksRulesStandIns.Unlock()
+		BringupChecksRulesStandIns.users--
+		if BringupChecksRulesStandIns.users > 0 {
+			return
+		}
+		dir := BringupChecksRulesStandIns.dir
+		BringupChecksRulesStandIns.dir = ""
+		BringupChecksRulesStandIns.files = map[string]string{}
+		if dir == "" {
+			return
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove shared stand-in folder %s: %v", dir, err)
+		}
+	})
+}
+
+func TestBringupChecksRulesSharedStandInsFolderIsRemoved(t *testing.T) {
+	temp := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	const runPattern = "^(TestBringupChecksRulesCheckDockerReady|TestBringupChecksRulesRuntimeProfileImages)$"
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run", runPattern, "-test.count=1")
+	command.Dir = executionSubstrateRepoRoot
+	environ := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "TMPDIR=") {
+			continue
+		}
+		environ = append(environ, entry)
+	}
+	command.Env = append(environ, "TMPDIR="+temp)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shared stand-in test run failed: %v\n%s", err, output)
+	}
+	entries, err := os.ReadDir(temp)
+	if err != nil {
+		t.Fatalf("read temporary folder: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("temporary folder still holds %v", names)
+	}
+}
 
 const BringupChecksRulesStandInDispatcher = `set -u
 name="${0##*/}"
@@ -73,6 +133,9 @@ func BringupChecksRulesSharedDispatcher(t *testing.T) string {
 	t.Helper()
 	BringupChecksRulesStandIns.Lock()
 	defer BringupChecksRulesStandIns.Unlock()
+	if BringupChecksRulesStandIns.users == 0 {
+		t.Fatal("call BringupChecksRulesUseSharedStandIns(t) at the start of the test")
+	}
 	if BringupChecksRulesStandIns.dir == "" {
 		dir, err := os.MkdirTemp("", "bcr-standins-")
 		if err != nil {
@@ -95,6 +158,9 @@ func BringupChecksRulesSharedData(t *testing.T, content string) string {
 	t.Helper()
 	BringupChecksRulesStandIns.Lock()
 	defer BringupChecksRulesStandIns.Unlock()
+	if BringupChecksRulesStandIns.users == 0 {
+		t.Fatal("call BringupChecksRulesUseSharedStandIns(t) at the start of the test")
+	}
 	key := "data:" + content
 	if path, ok := BringupChecksRulesStandIns.files[key]; ok {
 		return path
@@ -114,10 +180,6 @@ func BringupChecksRulesMktempStandIn(t *testing.T) string {
 		t.Fatalf("find mktemp: %v", err)
 	}
 	return "#!/bin/bash\nexec " + real + " \"${BCR_MKTEMP_TEMPLATE:?}\"\n"
-}
-
-func BringupChecksRulesPathString(path string) string {
-	return path
 }
 
 func BringupChecksRulesExecute(t *testing.T, script string, env map[string]string, bins map[string]string, args ...string) BringupChecksRulesRun {
@@ -474,7 +536,7 @@ printf 'root=%s\n' "$(bringup_repo_root)"
 printf 'profile_default=%s\n' "$(bringup_profile)"
 printf 'profile_empty=%s\n' "$(BRINGUP_PROFILE= bringup_profile)"
 printf 'profile_explicit=%s\n' "$(BRINGUP_PROFILE=prepare-only bringup_profile)"
-for service in ars ags egs es cgs other; do
+for service in ars ags egs es other; do
   if managed_service_uses_container "$service"; then
     printf 'container_%s=yes\n' "$service"
   else
@@ -496,7 +558,6 @@ printf 'resolve_unset=[%s]\n' "$(resolve_value ARS_RESOLVE)"
 		"container_ags=yes",
 		"container_egs=yes",
 		"container_es=yes",
-		"container_cgs=yes",
 		"container_other=no",
 		"section=[\n==> service health]",
 		"resolve_set=host:443:127.0.0.1",
@@ -1112,6 +1173,7 @@ func TestBringupChecksRulesCurlTLSStatusFile(t *testing.T) {
 }
 
 func TestBringupChecksRulesCurlTLSGetToFile(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	body := []byte("healthy body\n")
 	bodyFile := filepath.Join(dir, "body")
@@ -1228,6 +1290,7 @@ func BringupChecksRulesRunServiceReady(t *testing.T, env map[string]string, url 
 }
 
 func TestBringupChecksRulesCheckServiceReadyOnce(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	caFile := filepath.Join(dir, "ca.pem")
 	nomadCA := filepath.Join(dir, "nomad-ca.pem")
@@ -1368,6 +1431,7 @@ exit 0
 `
 
 func TestBringupChecksRulesWaitForServiceReady(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	caFile := filepath.Join(dir, "ca.pem")
 	callerCert := filepath.Join(dir, "caller-cert.pem")
@@ -1627,6 +1691,7 @@ func BringupChecksRulesNomadDetailHandler(counter *atomic.Int64) http.HandlerFun
 }
 
 func TestBringupChecksRulesWaitForNomadReady(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	material := BringupChecksRulesNewTLSMaterial(t)
 	var detailRequests atomic.Int64
 	serverURL := BringupChecksRulesStartTLSServer(t, BringupChecksRulesNomadDetailHandler(&detailRequests), material, 0)
@@ -1683,6 +1748,7 @@ func TestBringupChecksRulesWaitForNomadReady(t *testing.T) {
 }
 
 func TestBringupChecksRulesWaitForNomadLeader(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	material := BringupChecksRulesNewTLSMaterial(t)
 	t.Run("default timeout accepts a quoted leader", func(t *testing.T) {
 		env, bins, dir := BringupChecksRulesNewNomadFixture(t, "https://nomad.example:4646", material)
@@ -2135,6 +2201,7 @@ func BringupChecksRulesNomadLogURLs(t *testing.T, path string) []string {
 }
 
 func TestBringupChecksRulesCheckNomadReadyOnce(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	material := BringupChecksRulesNewTLSMaterial(t)
 	var detailRequests atomic.Int64
 	serverURL := BringupChecksRulesStartTLSServer(t, BringupChecksRulesNomadDetailHandler(&detailRequests), material, 0)
@@ -2241,6 +2308,7 @@ exit "${BCR_DOCKER_EXIT:-0}"
 `
 
 func TestBringupChecksRulesCheckDockerReady(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	dir := t.TempDir()
 	t.Run("success", func(t *testing.T) {
 		logFile := filepath.Join(dir, "docker-ok.log")
@@ -2266,6 +2334,262 @@ func TestBringupChecksRulesCheckDockerReady(t *testing.T) {
 		if run.stdout != "" {
 			t.Fatalf("docker failure wrote stdout %q", run.stdout)
 		}
+	})
+}
+
+func BringupChecksRulesProfileConfig(t *testing.T, execution any) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "es.json")
+	payload := map[string]any{"execution": execution}
+	BringupChecksRulesWriteJSON(t, path, payload)
+	return path
+}
+
+func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
+	dir := t.TempDir()
+	t.Run("extracts trimmed image of enabled profile", func(t *testing.T) {
+		path := BringupChecksRulesProfileConfig(t, map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{"enabled": true, "image": "  image:tag  "},
+			},
+		})
+		run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
+		BringupChecksRulesRequireSuccess(t, run)
+		if run.stdout != "agent image:tag\n" || run.stderr != "" {
+			t.Fatalf("profile image output %q / %q", run.stdout, run.stderr)
+		}
+	})
+	t.Run("disabled or non-boolean enabled yields no image", func(t *testing.T) {
+		for _, profile := range []map[string]any{
+			{"enabled": false, "image": "image:tag"},
+			{"enabled": "true", "image": "image:tag"},
+			{"enabled": 1, "image": "image:tag"},
+		} {
+			path := BringupChecksRulesProfileConfig(t, map[string]any{
+				"runtime_profiles": map[string]any{"agent": profile},
+			})
+			run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
+			BringupChecksRulesRequireSuccess(t, run)
+			if run.stdout != "" {
+				t.Fatalf("profile %v printed %q, want nothing", profile, run.stdout)
+			}
+		}
+	})
+	t.Run("enabled profile without usable image is refused", func(t *testing.T) {
+		for _, image := range []any{nil, "", "   ", 7} {
+			profile := map[string]any{"enabled": true}
+			if image != nil {
+				profile["image"] = image
+			}
+			path := BringupChecksRulesProfileConfig(t, map[string]any{
+				"runtime_profiles": map[string]any{"agent": profile},
+			})
+			run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
+			BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.agent.image")
+		}
+	})
+	t.Run("missing execution block yields no image", func(t *testing.T) {
+		path := BringupChecksRulesProfileConfig(t, map[string]any{})
+		run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
+		BringupChecksRulesRequireSuccess(t, run)
+		if run.stdout != "" {
+			t.Fatalf("empty execution printed %q", run.stdout)
+		}
+	})
+	t.Run("docker readiness requires enabled image in daemon", func(t *testing.T) {
+		path := BringupChecksRulesProfileConfig(t, map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{"enabled": true, "image": "image:tag"},
+			},
+		})
+		logFile := filepath.Join(dir, "docker-present.log")
+		env := map[string]string{"BCR_DOCKER_LOG": logFile, "BCR_DOCKER_EXIT": "0"}
+		run := BringupChecksRulesCall(t, "check_runtime_profile_images_once", []string{path}, env, map[string]string{"docker": BringupChecksRulesDockerStandIn})
+		BringupChecksRulesRequireSuccess(t, run)
+		if !strings.Contains(run.stdout, "runtime profile image: image:tag present") {
+			t.Fatalf("present image output %q", run.stdout)
+		}
+		log, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read docker log: %v", err)
+		}
+		if strings.TrimSpace(string(log)) != "image inspect image:tag" {
+			t.Fatalf("docker calls %q, want image inspect image:tag", log)
+		}
+	})
+	t.Run("missing enabled image is refused", func(t *testing.T) {
+		path := BringupChecksRulesProfileConfig(t, map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{"enabled": true, "image": "image:tag"},
+			},
+		})
+		logFile := filepath.Join(dir, "docker-missing.log")
+		env := map[string]string{"BCR_DOCKER_LOG": logFile, "BCR_DOCKER_EXIT": "1"}
+		run := BringupChecksRulesCall(t, "check_runtime_profile_images_once", []string{path}, env, map[string]string{"docker": BringupChecksRulesDockerStandIn})
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing image:tag (execution.runtime_profiles.agent.image)")
+		if run.stdout != "" {
+			t.Fatalf("missing image wrote stdout %q", run.stdout)
+		}
+		log, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read docker log: %v", err)
+		}
+		if strings.TrimSpace(string(log)) != "image inspect image:tag" {
+			t.Fatalf("missing image docker calls %q, want image inspect image:tag", log)
+		}
+	})
+	t.Run("invalid config is refused and calls no docker", func(t *testing.T) {
+		path := BringupChecksRulesProfileConfig(t, map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{"enabled": true},
+			},
+		})
+		logFile := filepath.Join(dir, "docker-invalid.log")
+		env := map[string]string{"BCR_DOCKER_LOG": logFile, "BCR_DOCKER_EXIT": "0"}
+		run := BringupChecksRulesCall(t, "check_runtime_profile_images_once", []string{path}, env, map[string]string{"docker": BringupChecksRulesDockerStandIn})
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.agent.image")
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			t.Fatalf("invalid config called docker: %v", err)
+		}
+	})
+	t.Run("no enabled profile checks no image", func(t *testing.T) {
+		path := BringupChecksRulesProfileConfig(t, map[string]any{})
+		logFile := filepath.Join(dir, "docker-none.log")
+		env := map[string]string{"BCR_DOCKER_LOG": logFile, "BCR_DOCKER_EXIT": "0"}
+		run := BringupChecksRulesCall(t, "check_runtime_profile_images_once", []string{path}, env, map[string]string{"docker": BringupChecksRulesDockerStandIn})
+		BringupChecksRulesRequireSuccess(t, run)
+		if run.stdout != "runtime profile images: none enabled\n" {
+			t.Fatalf("no images output %q", run.stdout)
+		}
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			t.Fatalf("no images called docker: %v", err)
+		}
+	})
+}
+
+func BringupChecksRulesWriteAgentSelf(t *testing.T, payload string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "agent-self.json")
+	writeFile(t, path, []byte(payload), 0o600)
+	return path
+}
+
+func BringupChecksRulesRunGCPolicy(t *testing.T, profilePath string, env map[string]string) BringupChecksRulesRun {
+	t.Helper()
+	bins := map[string]string{"curl": BringupChecksRulesCurlStandIn}
+	return BringupChecksRulesCall(t, "check_runtime_profile_image_gc_policy_once", []string{profilePath}, env, bins)
+}
+
+func BringupChecksRulesGCPolicyEnv(t *testing.T, agentSelfPath string, logFile string) map[string]string {
+	t.Helper()
+	material := BringupChecksRulesNewTLSMaterial(t)
+	tokenPath := filepath.Join(t.TempDir(), "observer-token")
+	writeFile(t, tokenPath, []byte(BringupChecksRulesObserverToken+"\n"), 0o600)
+	return map[string]string{
+		"NOMAD_ADDR":       "https://nomad.example:4646",
+		"NOMAD_CACERT":     material.caFile,
+		"NOMAD_TOKEN_FILE": tokenPath,
+		"BCR_BODY_FILE":    agentSelfPath,
+		"BCR_LOG":          logFile,
+		"BCR_HTTP_STATUS":  "200",
+	}
+}
+
+func TestBringupChecksRulesRuntimeProfileGCDurability(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
+	profilePath := BringupChecksRulesProfileConfig(t, map[string]any{
+		"runtime_profiles": map[string]any{
+			"agent": map[string]any{"enabled": true, "image": "image:tag"},
+		},
+	})
+	agent := func(plugins string) string {
+		return `{"config":{"Plugins":` + plugins + `}}`
+	}
+	t.Run("accepts Nomad 2.1 and 2.0 gc image false", func(t *testing.T) {
+		for _, plugins := range []string{
+			`[{"Name":"docker","Config":{"gc":{"image":false}}}]`,
+			`[{"Name":"docker","Config":{"gc":[{"image":false}]}}]`,
+		} {
+			path := BringupChecksRulesWriteAgentSelf(t, agent(plugins))
+			logFile := filepath.Join(t.TempDir(), "curl.log")
+			env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
+			run := BringupChecksRulesRunGCPolicy(t, profilePath, env)
+			BringupChecksRulesRequireSuccess(t, run)
+			if run.stdout != "runtime profile image durability: nomad docker plugin gc.image=false\n" {
+				t.Fatalf("gc policy output %q", run.stdout)
+			}
+			BringupChecksRulesRequireEmptyDir(t, run.temp)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		plugins string
+	}{
+		{"gc image true", `[{"Name":"docker","Config":{"gc":{"image":true}}}]`},
+		{"gc image missing", `[{"Name":"docker","Config":{"gc":{}}}]`},
+		{"gc image zero", `[{"Name":"docker","Config":{"gc":{"image":0}}}]`},
+		{"two gc blocks", `[{"Name":"docker","Config":{"gc":[{"image":false},{"image":true}]}}]`},
+		{"empty gc list", `[{"Name":"docker","Config":{"gc":[]}}]`},
+		{"two docker plugins", `[{"Name":"docker","Config":{"gc":{"image":false}}},{"Name":"docker","Config":{"gc":{"image":true}}}]`},
+		{"non-dict plugin", `["docker"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := BringupChecksRulesWriteAgentSelf(t, agent(tc.plugins))
+			logFile := filepath.Join(t.TempDir(), "curl.log")
+			env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
+			run := BringupChecksRulesRunGCPolicy(t, profilePath, env)
+			refusal := "runtime profile image durability: missing nomad docker plugin setting " +
+				"gc.image = false for enabled runtime profile image(s): image:tag"
+			BringupChecksRulesRequireRefusal(t, run, refusal)
+			if strings.Contains(run.stderr, "Traceback") {
+				t.Fatalf("gc refusal printed a traceback:\n%s", run.stderr)
+			}
+			BringupChecksRulesRequireEmptyDir(t, run.temp)
+		})
+	}
+	t.Run("invalid config is refused and calls no Nomad", func(t *testing.T) {
+		badProfile := BringupChecksRulesProfileConfig(t, map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{"enabled": true},
+			},
+		})
+		path := BringupChecksRulesWriteAgentSelf(t, agent(`[{"Name":"docker","Config":{"gc":{"image":false}}}]`))
+		logFile := filepath.Join(t.TempDir(), "curl.log")
+		env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
+		run := BringupChecksRulesRunGCPolicy(t, badProfile, env)
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.agent.image")
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			t.Fatalf("invalid config called Nomad: %v", err)
+		}
+	})
+	t.Run("no enabled image checks no Nomad", func(t *testing.T) {
+		noneProfile := BringupChecksRulesProfileConfig(t, map[string]any{})
+		path := BringupChecksRulesWriteAgentSelf(t, agent(`[]`))
+		logFile := filepath.Join(t.TempDir(), "curl.log")
+		env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
+		run := BringupChecksRulesRunGCPolicy(t, noneProfile, env)
+		BringupChecksRulesRequireSuccess(t, run)
+		if run.stdout != "runtime profile image durability: no enabled runtime-profile images\n" {
+			t.Fatalf("no images output %q", run.stdout)
+		}
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			t.Fatalf("no images called Nomad: %v", err)
+		}
+	})
+	t.Run("agent self request failure", func(t *testing.T) {
+		path := BringupChecksRulesWriteAgentSelf(t, agent(`[]`))
+		logFile := filepath.Join(t.TempDir(), "curl.log")
+		env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
+		env["BCR_CURL_EXIT"] = "22"
+		run := BringupChecksRulesRunGCPolicy(t, profilePath, env)
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image durability: nomad agent self request failed for https://nomad.example:4646/v1/agent/self")
+		BringupChecksRulesRequireEmptyDir(t, run.temp)
+	})
+	t.Run("image names are trimmed in the refusal", func(t *testing.T) {
+		path := BringupChecksRulesWriteAgentSelf(t, agent(`[{"Name":"docker","Config":{"gc":{"image":true}}}]`))
+		run := BringupChecksRulesCall(t, "runtime_profile_image_gc_policy_summary", []string{path, "agent  img \n"}, nil, nil)
+		BringupChecksRulesRequireRefusal(t, run, "image(s): img\n")
 	})
 }
 
@@ -2728,8 +3052,8 @@ func TestBringupChecksRulesSubmitConfigSummary(t *testing.T) {
 			t.Skip("root can write to a 0555 folder")
 		}
 		f := BringupChecksRulesNewSubmitFixture(t)
-		staging := BringupChecksRulesPathString(f.staging)
-		results := BringupChecksRulesPathString(f.results)
+		staging := f.staging
+		results := f.results
 		path := BringupChecksRulesWriteSubmitConfig(t, f, "", nil)
 		t.Cleanup(func() {
 			_ = os.Chmod(staging, 0o755)
@@ -3068,6 +3392,7 @@ func (f *BringupChecksRulesVaultFixture) BringupChecksRulesEnv(status string) ma
 }
 
 func TestBringupChecksRulesCheckWorkloadZoneVaultBlob(t *testing.T) {
+	BringupChecksRulesUseSharedStandIns(t)
 	validBlob := []byte(`{"vault_config":{"address":"https://vault.example:8200","auth_mount":"jwt","auth_role":"r","jwt_audience":"v"}}`)
 	resolve := "ars.example:8443:127.0.0.1"
 	bins := map[string]string{"curl": BringupChecksRulesCurlStandIn}

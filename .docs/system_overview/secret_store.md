@@ -13,12 +13,11 @@ All services reach the store through one Go interface,
 knows that the store is HashiCorp Vault. So another store can take Vault's
 place without a change to a service.
 
-**Status.** The interface, the Vault client and their tests exist. No service
-uses them yet: AGS and EGS still read their signing keys from their
-configuration files ([Signing keys](configuration.md#signing-keys)), and ES
-its Nomad token and result key from files. Each moves in its own change, which
-updates this paragraph. `scripts/vault_setup.sh` sets Vault up for this
-contract (section 7). No supported setup of a host runs it yet.
+**Status.** AGS and EGS sign through the store
+([Signing keys](configuration.md#signing-keys)). ES still reads its Nomad token
+and result key from files. They move in a change of their own, which updates
+this paragraph. `scripts/vault_setup.sh` sets Vault up for this contract
+(section 7).
 
 This contract is about the secrets of the services. It is not about workloads:
 a run never reaches this store, and what a workload gets from Vault is
@@ -80,7 +79,7 @@ kind of document it is about and holds the document's SHA-256. So the message
 stays short however long the document is, and a store whose keys sign only short
 messages will do, such as AWS KMS with at most 4,096 bytes. AGS and EGS sign
 the statements of the [contracts](contracts.md), section 3, "Signed
-statements", still with the keys in their configuration files.
+statements".
 
 **Signatures are checked.** A service does not call `Sign` itself. It uses the
 interface's signer, which is made for one key name and one public key. The
@@ -138,6 +137,15 @@ other users: they can neither read nor write it.
   secret needs a restart of the service.
 - Each signature asks the store. While the store is unavailable, what needs a
   signature fails, and what does not goes on.
+- A caller gets that answer also when the store says nothing. A service waits
+  for a signature only as long as it can still answer: four fifths of the time
+  that `http.write_timeout_seconds` leaves for the request, also when
+  `timeout_seconds` is longer.
+- `GET /health` of AGS and EGS has the signer check its key, but not once for
+  each request. One check is made at a time, and at most four begin in a
+  second. All requests that came since the last one began share the next. So
+  health requests cannot fill the store with work, and each answer comes from a
+  check that began after its request came.
 - The service logs each request to the store like every other outgoing request
   ([observability](observability.md)), with the name of the secret or key and
   without any value.
@@ -223,7 +231,8 @@ operator are in the runbook
   or the terminal is lost, the host gets back the Vault it had. The key is not
   printed to the output, logged, written to a file or put on a command line,
   and it is asked for at a terminal only. Without it, everything in that Vault
-  is lost: the services then need new signing keys from a new `init`.
+  is lost: the services then need new signing keys from a new `init`, and
+  the key rotation moves them there with `--new-store`.
 - **No root token is kept.** `configure` has Vault make one from the unseal
   key. At its end it revokes that token, and at its start every other token
   that Vault has stored. When new ones have come since then, it says so and
@@ -336,6 +345,8 @@ operator are in the runbook
 - **Settings.** `<service>.json` in the second folder holds the group
   `secret_store` for the service's configuration, and the names and public keys
   of its signing keys. It holds nothing secret, and no service reads it.
+  The key rotation of a host does
+  ([Remote Signing Key Rotation](remote_supported_host_alpha.md#remote-signing-key-rotation)).
 - **The settings are the record of the signing keys.** `configure` stops when
   Vault no longer has a key that they name, or has another one under its name,
   and it does not take over a key that they do not name. When the file is missing
@@ -344,10 +355,15 @@ operator are in the runbook
 - **After a stolen unseal key only a new Vault helps.** Whoever had the key may
   have a copy of the signing keys. They may also have a batch token that they
   made for themselves: Vault stores no such token, so `configure` cannot list or
-  revoke it. `init` makes a new Vault with new signing keys. A secret that ES
-  reads has to be replaced where it was made.
+  revoke it. `init` makes a new Vault with new signing keys. AGS and EGS still
+  name the old ones then, and cannot sign. `apply --new-store` of the key
+  rotation
+  ([Remote Signing Key Rotation](remote_supported_host_alpha.md#remote-signing-key-rotation))
+  moves them to the new keys, and ES no longer accepts what the old ones sign.
+  A secret that ES reads has to be replaced where it was made.
 - **An earlier Vault** on the host is stopped, and neither its data nor its
-  configuration is deleted.
+  configuration is deleted. A service that signs through it cannot sign any
+  more, and does not start.
 - **Runs lose their Vault.** An ES whose `es.json` has the setting
   `workload_vault_auth` gives its runs a login for the earlier Vault. The new
   one has no login method, role or secret for runs, and no run can reach

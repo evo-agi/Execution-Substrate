@@ -82,8 +82,12 @@ exit 2
       echo `+serviceDropinPID+`
       exit 0
     fi
-    if [ "$4" = DropInPaths ]; then
+    if [ "$service" = -p ]; then
+      echo /nonexistent/units
       exit 0
+    fi
+    if [ "$4" = Names ]; then
+      printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
       egs.service)
@@ -158,7 +162,7 @@ done
 case "$url" in
   https://127.0.0.1:8443/health)
     cat <<'EOF'
-{"status":"healthy","ready":true,"service":"execution-governance","additional_properties":{"readiness":{"signer":"initialized","trust_model":"loaded"}}}
+{"status":"healthy","ready":true,"service":"execution-governance","additional_properties":{"readiness":{"signer":"ready","trust_model":"loaded"}}}
 EOF
     ;;
   https://10.0.0.10:8444/health)

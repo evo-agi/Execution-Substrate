@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -13,19 +14,19 @@ import (
 	"time"
 
 	"execution-substrate/internal/callerauth"
+	"execution-substrate/internal/secretstore/storeconfig"
 )
 
-func testEd25519Key() ed25519.PrivateKey {
+func testPublicKeyHex() string {
 	seed := make([]byte, ed25519.SeedSize)
 	for i := range seed {
 		seed[i] = byte(i + 1)
 	}
-	return ed25519.NewKeyFromSeed(seed)
+	return hex.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
 }
 
 func validTestConfig(t *testing.T) Config {
 	t.Helper()
-	key := testEd25519Key()
 	return Config{
 		HTTP:          HTTPConfig{BindAddress: "127.0.0.1", Port: 8444, ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
 		TLS:           TLSConfig{CertFile: "/etc/ags/tls/server.pem", KeyFile: "/etc/ags/tls/server-key.pem", ClientCAFile: "/etc/ags/tls/client-ca.pem"},
@@ -39,14 +40,12 @@ func validTestConfig(t *testing.T) Config {
 			RootCAFile:     "/etc/ags/tls/runtime-ca.pem",
 			TimeoutSeconds: 5,
 		}},
-		Signer: SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         "ags-artifact-fact-signer",
-			PrivateKeyHex: hex.EncodeToString(key.Seed()),
-			PublicKeyHex:  hex.EncodeToString(key.Public().(ed25519.PublicKey)),
-		},
+		Signer:      SignerConfig{Algorithm: "ed25519", KeyID: "ags-artifact-fact-signer", KeyName: "ags-signing-1", PublicKeyHex: testPublicKeyHex()},
+		SecretStore: testSecretStore,
 	}
 }
+
+var testSecretStore = storeconfig.Config{Type: "vault", BaseURL: "https://127.0.0.1:8200", ServerName: "127.0.0.1", RootCAFile: "/etc/ags/store/vault-ca.pem", ClientCertFile: "/etc/ags/store/ags.pem", ClientKeyFile: "/etc/ags/store/ags-key.pem", Role: "ags", TimeoutSeconds: 9}
 
 // The limit for the http timeouts has its test in internal/timeoutlimit.
 func TestRegistryTimeoutIsAtMostOneHour(t *testing.T) {
@@ -134,20 +133,15 @@ func TestValidateChecksEverySettingAndItsBoundaries(t *testing.T) {
 		},
 		{"wrong signer algorithm", func(c *Config) { c.Signer.Algorithm = "ed448" }, "signer.algorithm must be ed25519"},
 		{"upper-case signer algorithm", func(c *Config) { c.Signer.Algorithm = "ED25519" }, "signer.algorithm must be ed25519"},
-		{"padded signer algorithm and keys", func(c *Config) {
+		{"padded signer algorithm and key", func(c *Config) {
 			c.Signer.Algorithm = " ed25519 "
-			c.Signer.PrivateKeyHex = " " + c.Signer.PrivateKeyHex + "\n"
 			c.Signer.PublicKeyHex = "\t" + c.Signer.PublicKeyHex + " "
 		}, ""},
 		{"blank key id", func(c *Config) { c.Signer.KeyID = blank }, "signer.key_id is required"},
-		{"blank private key", func(c *Config) { c.Signer.PrivateKeyHex = blank }, "signer.private_key_hex is required"},
-		{"private key not hex", func(c *Config) { c.Signer.PrivateKeyHex = "zz" }, "signer.private_key_hex must be valid hex"},
-		{
-			"private key of 33 bytes",
-			func(c *Config) { c.Signer.PrivateKeyHex = strings.Repeat("00", 33) },
-			"signer.private_key_hex must be a 32-byte seed or 64-byte private key",
-		},
-		{"64-byte private key", func(c *Config) { c.Signer.PrivateKeyHex = hex.EncodeToString(testEd25519Key()) }, ""},
+		{"no key name", func(c *Config) { c.Signer.KeyName = "" }, `signer.key_name "" is not 1 to 63 lower-case letters`},
+		{"a path as key name", func(c *Config) { c.Signer.KeyName = "../egs-signing-1" }, `signer.key_name "../egs-signing-1" is not`},
+		{"no secret store", func(c *Config) { c.SecretStore = storeconfig.Config{} }, `secret_store.type must be "vault"`},
+		{"no login key", func(c *Config) { c.SecretStore.ClientKeyFile = "" }, "secret_store.client_key_file must be an absolute path"},
 		{"blank public key", func(c *Config) { c.Signer.PublicKeyHex = blank }, "signer.public_key_hex is required"},
 		{"public key not hex", func(c *Config) { c.Signer.PublicKeyHex = "zz" }, "signer.public_key_hex must be valid hex"},
 		{
@@ -213,6 +207,7 @@ func TestLoadChecksItsInputAndValidation(t *testing.T) {
 		{"missing file", filepath.Join(t.TempDir(), "missing.json"), "open config"},
 		{"trailing data", write("trailing.json", append(append([]byte{}, encoded...), []byte("{}")...)), "trailing data"},
 		{"invalid field", write("invalid.json", invalidJSON), "http.port must be between 0 and 65535"},
+		{"a private key", write("private.json", bytes.Replace(encoded, []byte(`"key_name":`), []byte(`"private_key_hex":"00","key_name":`), 1)), `unknown field "private_key_hex"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Load(tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -224,7 +219,6 @@ func TestLoadChecksItsInputAndValidation(t *testing.T) {
 
 // Load maps every JSON field from text, with distinct values, into its field.
 func TestLoadMapsEveryJSONField(t *testing.T) {
-	key := testEd25519Key()
 	issuerDigest := strings.Repeat("ab", 32)
 	text := fmt.Sprintf(`{
   "http": {
@@ -261,10 +255,20 @@ func TestLoadMapsEveryJSONField(t *testing.T) {
   "signer": {
     "algorithm": "ed25519",
     "key_id": "ags-artifact-fact-signer",
-    "private_key_hex": %q,
+    "key_name": "ags-signing-1",
     "public_key_hex": %q
+  },
+  "secret_store": {
+    "type": "vault",
+    "base_url": "https://127.0.0.1:8200",
+    "server_name": "127.0.0.1",
+    "root_ca_file": "/etc/ags/store/vault-ca.pem",
+    "client_cert_file": "/etc/ags/store/ags.pem",
+    "client_key_file": "/etc/ags/store/ags-key.pem",
+    "role": "ags",
+    "timeout_seconds": 9
   }
-}`, issuerDigest, hex.EncodeToString(key.Seed()), hex.EncodeToString(key.Public().(ed25519.PublicKey)))
+}`, issuerDigest, testPublicKeyHex())
 	path := filepath.Join(t.TempDir(), "ags.json")
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
@@ -303,12 +307,8 @@ func TestLoadMapsEveryJSONField(t *testing.T) {
 			RootCAFile:     "/etc/ags/tls/runtime-ca.pem",
 			TimeoutSeconds: 8,
 		}},
-		Signer: SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         "ags-artifact-fact-signer",
-			PrivateKeyHex: hex.EncodeToString(key.Seed()),
-			PublicKeyHex:  hex.EncodeToString(key.Public().(ed25519.PublicKey)),
-		},
+		Signer:      SignerConfig{Algorithm: "ed25519", KeyID: "ags-artifact-fact-signer", KeyName: "ags-signing-1", PublicKeyHex: testPublicKeyHex()},
+		SecretStore: testSecretStore,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load = %+v, want %+v", got, want)
@@ -477,42 +477,6 @@ func TestValidateRejectsAnEntryOfTheAuthorizationAllowlist(t *testing.T) {
 				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
 			}
 			t.Logf("Validate refused the authorization allowlist: %v", err)
-		})
-	}
-}
-
-// A private key whose seed repeats one byte is refused beside a new public
-// key, which the public key check accepts. A new pair is accepted as control.
-func TestValidateRefusesAKnownPrivateKeyBesideANewPublicKey(t *testing.T) {
-	control := validTestConfig(t)
-	if err := control.Validate(); err != nil {
-		t.Fatalf("control new key pair refused: %v", err)
-	}
-	for _, tc := range []struct {
-		name     string
-		seedByte string
-		want     string
-	}{
-		{
-			name:     "repeated 0x11 seed",
-			seedByte: "11",
-			want:     "signer.private_key_hex is a known key: its private seed is the byte 0x11 repeated",
-		},
-		{
-			name:     "repeated 0x33 seed",
-			seedByte: "33",
-			want:     "signer.private_key_hex is a known key: its private seed is the byte 0x33 repeated",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := validTestConfig(t)
-			cfg.Signer.PrivateKeyHex = strings.Repeat(tc.seedByte, ed25519.SeedSize)
-			cfg.Signer.PublicKeyHex = control.Signer.PublicKeyHex
-			err := cfg.Validate()
-			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
-				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
-			}
-			t.Logf("Validate refused the known private key: %v", err)
 		})
 	}
 }

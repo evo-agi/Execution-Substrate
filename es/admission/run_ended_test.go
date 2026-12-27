@@ -179,6 +179,7 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 				if err := custody.close(); err != nil {
 					t.Fatal(err)
 				}
+				leaveStdoutRecord(t, service.cfg.Execution.StagingRootDir, locator.RunID, didTheWork, "logs of "+didTheWork)
 				job := tc.job
 				if job == "" {
 					job = "dead"

@@ -131,11 +131,12 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			BootstrapIssuerCommonName: fixture.bootstrapCACN,
 		},
 		Signer: egsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.egsKeyID,
-			PrivateKeyHex: fixture.egsPrivateKeyHex,
-			PublicKeyHex:  fixture.egsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.egsKeyID,
+			KeyName:      "egs-signing-1",
+			PublicKeyHex: fixture.egsPublicKeyHex,
 		},
+		SecretStore: fixture.egsStore.Config(),
 		RuntimeTrust: egscontract.RuntimeTrustPolicy{
 			SignerPolicy: egscontract.SignerPolicy{
 				AllowedSigners: []string{fixture.agsKeyID},
@@ -181,11 +182,12 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			},
 		},
 		Signer: agsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.agsKeyID,
-			PrivateKeyHex: fixture.agsPrivateKeyHex,
-			PublicKeyHex:  fixture.agsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.agsKeyID,
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: fixture.agsPublicKeyHex,
 		},
+		SecretStore: fixture.agsStore.Config(),
 	}
 
 	// Bring-up starts this Nomad from NOMAD_CONFIG, with the TLS material
@@ -544,10 +546,8 @@ func TestGenerateControlPlaneDockerfile(t *testing.T) {
 		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 		"COPY go.sum ./",
-		"COPY cgs ./cgs",
 		"COPY internal ./internal",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o /out/ars ./cmd/ars",
-		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o /out/cgs ./cmd/cgs",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o /out/es-runtime-support ./cmd/es-runtime-support",
 		"COPY --from=build /out/es /usr/local/bin/es",
 		"COPY --from=build /out/es-runtime-support /usr/local/bin/es-runtime-support",
@@ -631,6 +631,259 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 	}
 	if !strings.Contains(string(output), "submit-ready: skipped (BRINGUP_PROFILE=prepare-only)") {
 		t.Fatalf("expected submit-ready skip output, got %s", string(output))
+	}
+}
+
+func TestRuntimeProfileImageReadinessRejectsMissingEnabledProfileImage(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then\n  printf 'missing image: %s\\n' \"$3\" >&2\n  exit 1\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
+	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
+		t.Fatalf("chmod fake docker: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_images_once "$ES_CONFIG"`)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"ES_CONFIG="+esConfigPath,
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected missing runtime profile image to fail, got output=%s", string(output))
+	}
+	text := string(output)
+	if !strings.Contains(text, "runtime profile image: missing registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected missing runtime profile image output, got %s", text)
+	}
+	if !strings.Contains(text, "execution.runtime_profiles.agent.image") {
+		t.Fatalf("expected config field in missing runtime profile image output, got %s", text)
+	}
+}
+
+func TestRuntimeProfileImageReadinessAcceptsPresentEnabledProfileImage(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ] && [ \"$3\" = registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]; then\n  exit 0\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
+	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
+		t.Fatalf("chmod fake docker: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_images_once "$ES_CONFIG"`)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"ES_CONFIG="+esConfigPath,
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected present runtime profile image to pass: %v output=%s", err, string(output))
+	}
+	if !strings.Contains(string(output), "runtime profile image: registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa present") {
+		t.Fatalf("expected present runtime profile image output, got %s", string(output))
+	}
+}
+
+func TestRuntimeProfileImageReadinessRequiresNomadDockerImageCleanupDisabled(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte(`#!/bin/sh
+printf '%s\n' '{"config":{"Client":{"Options":{"docker.cleanup.image":"false"}},"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":true}}}]}}'
+`))
+	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
+		t.Fatalf("chmod fake curl: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_image_gc_policy_once "$ES_CONFIG"`)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"ES_CONFIG="+esConfigPath,
+		"NOMAD_ADDR=https://127.0.0.1:4646",
+		"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+		"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected missing nomad docker image cleanup guardrail to fail, got output=%s", string(output))
+	}
+	text := string(output)
+	if !strings.Contains(text, "runtime profile image durability: missing nomad docker plugin setting gc.image = false") {
+		t.Fatalf("expected missing docker cleanup guardrail output, got %s", text)
+	}
+	if !strings.Contains(text, "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected enabled runtime profile image in output, got %s", text)
+	}
+}
+
+func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	tokenFile := writeFakeNomadObserverTokenFile(t, rootDir)
+	// Nomad 2.1 reports the plugin's gc block as an object, Nomad 2.0 as a
+	// list holding one object; both shapes pass.
+	for name, agentSelf := range map[string]string{
+		"object (Nomad 2.1)":           `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":false}}}]}}`,
+		"one-element list (Nomad 2.0)": `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":[{"enabled":true}],"gc":[{"image":false}]}}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte("#!/bin/sh\nprintf '%s\\n' '"+agentSelf+"'\n"))
+			if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
+				t.Fatalf("chmod fake curl: %v", err)
+			}
+
+			cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_image_gc_policy_once "$ES_CONFIG"`)
+			cmd.Dir = repoRoot
+			cmd.Env = append(os.Environ(),
+				"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"ES_CONFIG="+esConfigPath,
+				"NOMAD_ADDR=https://127.0.0.1:4646",
+				"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+				"NOMAD_TOKEN_FILE="+tokenFile,
+			)
+
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected disabled nomad docker image cleanup guardrail to pass: %v output=%s", err, string(output))
+			}
+			if !strings.Contains(string(output), "runtime profile image durability: nomad docker plugin gc.image=false") {
+				t.Fatalf("expected docker cleanup guardrail output, got %s", string(output))
+			}
+		})
+	}
+}
+
+// Only the image of a profile that is switched on is checked, and each message
+// names the setting it is about.
+func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	check := func(t *testing.T, function string, agent map[string]any, presentImage string) (string, error) {
+		t.Helper()
+		rootDir := t.TempDir()
+		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
+			"execution": map[string]any{"runtime_profiles": map[string]any{
+				"agent": agent,
+			}},
+		})
+		fakeBinDir := filepath.Join(rootDir, "bin")
+		if err := os.Mkdir(fakeBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"docker": "#!/bin/sh\n[ \"$1 $2\" = \"image inspect\" ] || exit 64\n[ \"$3\" = \"" + presentImage + "\" ]\n",
+			"curl":   "#!/bin/sh\nprintf '%s\\n' '{\"config\":{\"Plugins\":[{\"Name\":\"docker\",\"Config\":{\"gc\":{\"image\":true}}}]}}'\n",
+		} {
+			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; "$CHECK" "$ES_CONFIG"`)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(),
+			"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"CHECK="+function,
+			"ES_CONFIG="+esConfigPath,
+			"NOMAD_ADDR=https://127.0.0.1:4646",
+			"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+			"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+		)
+		output, err := cmd.CombinedOutput()
+		return string(output), err
+	}
+
+	enabled := map[string]any{"enabled": true, "image": agentImage}
+	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage)
+	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") {
+		t.Fatalf("image present: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", enabled, "none")
+	if err == nil || !strings.Contains(output, "missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
+		t.Fatalf("agent image missing: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage)
+	if err == nil || !strings.Contains(output, "missing execution.runtime_profiles.agent.image") {
+		t.Fatalf("agent profile without an image: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": false, "image": agentImage}, "none")
+	if err != nil || strings.Contains(output, agentImage) {
+		t.Fatalf("agent profile switched off: %v %s", err, output)
+	}
+
+	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage)
+	if err == nil || !strings.Contains(output, agentImage) || strings.Contains(output, "agent "+agentImage) {
+		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
 	}
 }
 

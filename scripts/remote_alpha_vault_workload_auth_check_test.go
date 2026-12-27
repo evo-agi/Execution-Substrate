@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 const (
@@ -202,9 +204,7 @@ func buildJWTWithIssuer(t *testing.T, subject string, audience []string, issuer 
 func writeExecutable(t *testing.T, dir, name, content string) {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
+	testutil.WriteExecutable(t, path, []byte(content), 0o755)
 }
 
 func startFakeVault(t *testing.T, jwt string, loginFail bool, proofPath string, runtimeSecretPath string, runtimeSecretField string) (*httptest.Server, *fakeVaultServer, string) {

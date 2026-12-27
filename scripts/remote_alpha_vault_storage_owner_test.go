@@ -446,7 +446,7 @@ func TestRemoteAlphaVaultMigrationEndsOnASignalOnceVaultRuns(t *testing.T) {
 			t.Parallel()
 			f := newVaultMigrationFixture(t)
 			f.mustBeReady(t)
-			if err := os.WriteFile(f.summary, []byte("{}\n"), 0o600); err != nil {
+			if err := os.WriteFile(f.summary, []byte(`{"schema_version": "execution-substrate.remote-alpha.vault-service-user-migration-summary.v1"}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			vaultSystemctlFirst(t, f.fakeBin, "if [ \"$1\" = stop ]; then kill -"+signal+" $PPID; fi")

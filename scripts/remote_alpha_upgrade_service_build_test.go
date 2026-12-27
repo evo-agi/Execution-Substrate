@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // The service upgrade's build runs as the user who builds, on the box, and its
@@ -134,7 +136,7 @@ func agsUpgradeFakeGo(args []string) int {
 			"build\t-buildmode=exe\nbuild\t-compiler=gc\nbuild\t-trimpath=true\nbuild\tCGO_ENABLED=0\nbuild\tGOARCH=amd64\nbuild\tGOOS=linux\n"+
 			"build\tGOAMD64=v1\n"+string(extra)+"build\tvcs=git\nbuild\tvcs.revision="+os.Getenv("FAKE_REVISION")+"\n"+
 			"build\tvcs.time=2026-12-04T00:00:00Z\nbuild\tvcs.modified="+os.Getenv("FAKE_MODIFIED")+"\n")
-		if err := os.WriteFile(out, blob, 0o755); err != nil {
+		if err := testutil.WriteExecutableOrError(out, blob, 0o755); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -243,9 +245,7 @@ func (r *agsBuildRepo) fakeGo(version, revision, modified string) string {
 	path := filepath.Join(r.state, "go")
 	script := fmt.Sprintf("#!/bin/bash\nenv > %q\numask > %q\nls -A \"$HOME\" > %q 2>&1\nexport %s=1 FAKE_GO_STATE=%q FAKE_GOVERSION=%q FAKE_REVISION=%q FAKE_MODIFIED=%q FAKE_GOROOT=%q\nexec %q \"$@\"\n",
 		filepath.Join(r.state, "go-env"), filepath.Join(r.state, "go-umask"), filepath.Join(r.state, "go-home"), agsUpgradeFakeGoEnv, r.state, version, revision, modified, filepath.Join(r.state, "goroot"), self)
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		r.t.Fatal(err)
-	}
+	testutil.WriteExecutable(r.t, path, []byte(script), 0o755)
 	if err := os.Chmod(path, 0o755); err != nil {
 		r.t.Fatal(err)
 	}
@@ -574,9 +574,7 @@ func callerGit(t *testing.T) (dir, ran string) {
 	dir = t.TempDir()
 	ran = filepath.Join(t.TempDir(), "git-ran")
 	path := filepath.Join(dir, "git")
-	if err := os.WriteFile(path, []byte(fmt.Sprintf("#!/bin/sh\n: > %q\nexit 1\n", ran)), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, path, []byte(fmt.Sprintf("#!/bin/sh\n: > %q\nexit 1\n", ran)), 0o755)
 	if err := os.Chmod(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1104,9 +1102,7 @@ func newAGSClone(t *testing.T) *agsClone {
 	c.wrapper = filepath.Join(c.scripts, "remote_alpha_upgrade_service.sh")
 	c.helper = filepath.Join(c.scripts, "internal", "remote_alpha_upgrade_service.py")
 	stub := filepath.Join(c.bin, "systemctl")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, stub, []byte("#!/bin/sh\nexit 3\n"), 0o755)
 	for _, dir := range []string{filepath.Dir(c.scripts), c.scripts, filepath.Join(c.scripts, "internal")} {
 		if err := os.Mkdir(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -1120,9 +1116,7 @@ func newAGSClone(t *testing.T) *agsClone {
 		if dst == c.wrapper {
 			mode = 0o755
 		}
-		if err := os.WriteFile(dst, []byte(mustRead(t, repoPath(src))), mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, dst, []byte(mustRead(t, repoPath(src))), mode)
 		if err := os.Chmod(dst, mode); err != nil {
 			t.Fatal(err)
 		}

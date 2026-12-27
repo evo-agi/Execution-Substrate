@@ -14,14 +14,14 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 func agsRuleChecker(t *testing.T) string {
 	t.Helper()
 	checker := filepath.Join(t.TempDir(), "agsconfigcheck")
-	if err := os.WriteFile(checker, []byte("#!/bin/sh\necho ags config accepted\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, checker, []byte("#!/bin/sh\necho ags config accepted\n"), 0o755)
 	return checker
 }
 
@@ -443,9 +443,7 @@ func TestAGSUpgradeExecStartAndHealthRules(t *testing.T) {
 		t.Parallel()
 		h := newAGSRuleHost(t)
 		curl := filepath.Join(h.bin, "curl")
-		if err := os.WriteFile(curl, []byte("#!/bin/sh\necho 'fake curl: certificate verify failed' >&2\nprintf '\\n000'\nexit 7\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, curl, []byte("#!/bin/sh\necho 'fake curl: certificate verify failed' >&2\nprintf '\\n000'\nexit 7\n"), 0o755)
 		before := h.tree()
 		report, _, code := h.check()
 		if code != 1 {

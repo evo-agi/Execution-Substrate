@@ -85,8 +85,15 @@ exit 2
       echo `+serviceDropinPID+`
       exit 0
     fi
-    if [ "$4" = BoundBy ] || [ "$4" = DropInPaths ]; then
+    if [ "$4" = BoundBy ]; then
       exit 0
+    fi
+    if [ "$service" = -p ]; then
+      echo /nonexistent/units
+      exit 0
+    fi
+    if [ "$4" = Names ]; then
+      printf 'Names=%%s\nDropInPaths=\n' "$service"
     fi
     case "$service" in
       ars.service)

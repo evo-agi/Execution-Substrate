@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"execution-substrate/internal/testutil"
 )
 
 func TestRemoteAlphaResetDisposableVaultStaticSafety(t *testing.T) {
@@ -177,9 +179,7 @@ func resetHelperCheckout(t *testing.T) string {
 		filepath.Join(scripts, "remote_alpha_vault_workload_auth_check.sh"):             "#!/bin/sh\necho checker ran\n",
 		filepath.Join(scripts, "internal", "remote_alpha_vault_workload_auth_check.sh"): "true\n",
 	} {
-		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, path, []byte(content), 0o755)
 		if err := os.Chmod(path, 0o755); err != nil {
 			t.Fatal(err)
 		}

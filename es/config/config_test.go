@@ -1603,8 +1603,8 @@ func TestLoadRefusesTheRetiredRuntimeProfileBlock(t *testing.T) {
 				"credential_vault_secret_field": "api_key",
 			}}
 		})
-		if err == nil || !strings.Contains(err.Error(), "unknown field") {
-			t.Errorf("enabled=%t: Load error = %v, want an unknown field refusal", enabled, err)
+		if err == nil || !strings.Contains(err.Error(), `unknown field "control_plane_normal_shell"`) {
+			t.Errorf("enabled=%t: Load error = %v, want an unknown field refusal that names the block", enabled, err)
 		}
 	}
 }
