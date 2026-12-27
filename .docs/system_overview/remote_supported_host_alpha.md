@@ -9708,9 +9708,10 @@ the key order is kept. A config that needs no change is not written at all.
 - an upgrade or a rollback of the service did not finish, or a temporary file
   of one is left next to a file it writes, as for the rotation;
 - ARS recorded a failed sync since the host started: `/run/ars/ars-sync-state`
-  holds anything but 4096 spaces (a missing or an empty record is none). Such
-  an ARS must not write before the host reboots, and an older build does not
-  read the record. This refuses AGS and EGS too: a run for EGS can start ES,
+  holds a failed or interrupted sync (4096 spaces, or a clean record carrying
+  its run ID, is none; a missing or an empty record is none too). Such an ARS
+  must not write before the host reboots, and an older build does not read the
+  record. This refuses AGS and EGS too: a run for EGS can start ES,
   and with it ARS, which ES requires, and none of the three is changed on a
   host that has to reboot first. Reboot the host first. An ARS that writes
   names each sync in the record too, while the sync runs. So the upgrade reads
@@ -9739,17 +9740,19 @@ the key order is kept. A config that needs no change is not written at all.
   look, unless there is none, since no ARS starts then;
 - ARS did not end in order since the host started, and its record is gone.
   While ARS runs it keeps a run mark, `.ars-running`, in `storage.root_dir`,
-  which names the boot and the record. An ARS that ends in order removes it,
-  and one that is killed leaves it. A sync that ARS is killed in leaves no
-  marker, so then only the record tells, and when that is missing or empty, or
-  the mark names another one than `/run/ars/ars-sync-state`, a sync may have
-  failed unseen. This refuses AGS and EGS too. A mark of an earlier boot is
-  none, and so is an empty one, which only a power cut leaves. One that names
-  no boot counts when the record is gone, as does any on a host that does not
-  name its own boot; one that cannot be read, that names no record, or that is
-  not ARS's own by its owner or mode, as for the markers, counts whatever the
-  record holds. Reboot the host, and remove such a mark then. An ARS that is
-  older than the run mark leaves none;
+  which names the boot, the record and the run ID that record carries. An ARS
+  that ends in order removes it, and one that is killed leaves it. A sync that
+  ARS is killed in leaves no marker, so then only the record tells, and when
+  that is missing or empty, does not carry the run ID the mark names, or the
+  mark names another one than `/run/ars/ars-sync-state`, a sync may have failed
+  unseen. This refuses AGS and EGS too. A mark of an earlier boot is none, and
+  so is an empty one, which only a power cut leaves. One that names no boot
+  counts when the record is gone, as does any on a host that does not name its
+  own boot; one that cannot be read, that names no record, or that is not
+  ARS's own by its owner or mode, as for the markers, counts whatever the
+  record holds. A mark of an earlier version, without a run ID, goes by the
+  earlier rule, whatever the record holds. Reboot the host, and remove such a
+  mark then. An ARS that is older than the run mark leaves none;
 - a rollback of ARS keeps it stopped until the host reboots (below), whatever
   the record says. This refuses AGS and EGS too.
 
@@ -9857,11 +9860,17 @@ file changes, so that systemd, which starts a service again when it ends by
 itself, starts no older build. Only then does it read ARS's record of a failed
 sync and look for its markers and its run mark (above), since a sync can fail
 as late as ARS's own stop, or that stop can kill ARS in one, and an older
-build does not read the record. When the record was there before the stop, and
-after it is gone, empty or another file, that counts as a failed sync too,
-because one may have failed unseen: when another drop-in sets
-`RuntimeDirectoryPreserve=no`, which `check`, `apply` and `rollback` refuse
-when they begin, systemd removes `/run/ars` with ARS.
+build does not read the record. A new ARS that is killed leaves a runtime
+record with its run ID, which an earlier version of ARS takes for a failed sync
+of this boot and keeps its writes stopped until the host reboots; that is safe
+and stays so. When a rollback finds a clean runtime record with its run ID
+after stopping ARS, it keeps ARS stopped until the host reboots before
+restoring a file, since the build it goes back to may be one without run IDs.
+When the record was there before the stop, and after it is gone, empty or
+another file, that counts as a failed sync too, because one may have failed
+unseen: when another drop-in sets `RuntimeDirectoryPreserve=no`, which `check`,
+`apply` and `rollback` refuse when they begin, systemd removes `/run/ars` with
+ARS.
 
 Someone can start ARS again after that stop, while the newer binary is still
 there, and a sync can fail in it. So once the binary is back, and before
@@ -9914,7 +9923,7 @@ The result, in the report and in the last line, is one of:
 | `upgraded` | the service runs the payload's build and is ready, and so is each service that asks it and was ready before |
 | `rolled_back` | the files are back, the service is ready, and so is each service that asks it and was ready before; each other one that ran before runs |
 | `rolled_back_unhealthy` | the files are back, but the restart failed, or the service, or one that asks it, is not as it must be for `rolled_back`; or an ARS that keeps the record of a failed sync has recorded one |
-| `rolled_back_reboot` | ARS only: the files are back and systemd starts neither ARS nor ES before the host reboots, because a sync of ARS failed or may have; reboot the host, and start or roll back nothing before |
+| `rolled_back_reboot` | ARS only: the files are back and systemd starts neither ARS nor ES before the host reboots, because a sync of ARS failed or may have, or because the build it goes back to may be one without run IDs and ARS left a clean record with its run ID; reboot the host, and start or roll back nothing before |
 | `rollback_failed` | a file could not be put back, systemd could not read the unit's files or stop ARS, the service sees other files, or a file no longer holds its copy; the service, and those that ask it, may be down |
 
 `apply` exits 1 on any but the first, and `rollback` on any but `rolled_back`.

@@ -52,6 +52,7 @@ const (
 	upgradeReadsAnUndatedMark = "ARS may not have ended in order, and /storage/.ars-running, which it leaves then, does not tell in which boot "
 	upgradeReadsAnotherRecord = "/storage/.ars-running says that ARS keeps its record of its syncs in /run/gone/ars-sync-state, not in "
 	upgradeReadsNoRunMark     = "ARS runs without a run mark "
+	upgradeReadsAnotherRunID  = "ARS did not end in order (/storage/.ars-running is there), and /run/ars/ars-sync-state does not carry the run ID "
 )
 
 // serviceUpgradeStorage shows the upgrade ARS's storage as it is now: an

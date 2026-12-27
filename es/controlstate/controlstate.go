@@ -69,8 +69,8 @@ type Store interface {
 	// Once it returns nil, the value and digest this process read are on the
 	// disk, whatever an earlier write of unknown outcome left there: ES
 	// confirms the floor this way at start, before it trusts it. ErrStale
-	// says the revision moved, and ErrCommitUnknown that the write may or may
-	// not have been stored.
+	// says the revision moved or the floor has no row, and ErrCommitUnknown
+	// that the write may or may not have been stored.
 	ConfirmFloor(ctx context.Context, name FloorName, expectedRevision int64) (Floor, error)
 	// Close releases the database and its lock.
 	Close() error
@@ -84,7 +84,8 @@ var (
 	ErrExists = errors.New("the installation database already exists")
 	// ErrHeld: another process has the installation database open.
 	ErrHeld = errors.New("another process has the installation database open")
-	// ErrStale: the floor's revision is not the one the caller expected.
+	// ErrStale: the floor's revision is not the one the caller expected, or
+	// the floor has no row.
 	ErrStale = errors.New("the floor changed since it was read")
 	// ErrNotHigher: the value is not higher than the stored floor.
 	ErrNotHigher = errors.New("the value is not higher than the stored floor")

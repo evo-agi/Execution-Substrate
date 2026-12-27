@@ -25,7 +25,11 @@ func TestLaunchersCheckServicePathsOnTheHost(t *testing.T) {
 		// folders are the config's folders that hold state.
 		folders []string
 	}{
-		{"ars", "02_start_ars.sh", "ARS", "docker image\ndocker stop\ndocker rm\n", []string{"storage.root_dir", "storage.runtime_dir"}},
+		{
+			name: "ars", script: "02_start_ars.sh", label: "ARS",
+			before:  "docker image\ndocker stop\ndocker rm\ndocker container\ndocker container\n",
+			folders: []string{"storage.root_dir", "storage.runtime_dir"},
+		},
 		{"egs", "03_start_egs.sh", "EGS", "docker image\n", nil},
 		{"ags", "04_start_ags.sh", "AGS", "docker image\n", nil},
 		{"es", "05_start_es.sh", "ES", "docker image\n", []string{"state.dir", "execution.staging_root_dir", "execution.results_root_dir"}},
@@ -93,6 +97,8 @@ func TestLaunchersCheckServicePathsOnTheHost(t *testing.T) {
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
   "image inspect"|"rm -f"|"run --rm") exit 0 ;;
+  "container inspect") exit 1 ;;
+  "container ls") exit 0 ;;
 esac
 exit 97
 `), 0o700); err != nil {
@@ -117,7 +123,7 @@ exit 97
 				}
 				_, passedErr := os.Stat(passed)
 				if loose == "" {
-					want := service.before + "docker rm\ndocker run\n"
+					want := service.before + "docker rm\ndocker container\ndocker container\ndocker run\n"
 					if service.name == "ars" {
 						// ARS's launcher stops and removes the old container
 						// before its storage check, which checks the paths and then

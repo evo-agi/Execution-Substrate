@@ -32,6 +32,11 @@ ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/contr
 # above its files are checked here, at every start.
 verify_service_paths_on_host egs "${EGS_CONFIG}" "${CONTAINER_USER%%:*}"
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+wait_status=0
+wait_for_container_gone "${CONTAINER_NAME}" || wait_status=$?
+if (( wait_status == 1 )); then
+  exit 1
+fi
 
 while IFS= read -r spec; do
   [[ -n "${spec}" ]] || continue

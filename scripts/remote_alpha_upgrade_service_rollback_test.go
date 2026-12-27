@@ -804,6 +804,9 @@ while True:
 const (
 	arsFailedSyncRecord  = `{"boot_id":"x"}`
 	arsFailedSyncProblem = "ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots"
+	arsCleanRunIDProblem = "ARS left a clean record with its run ID in /run/ars/ars-sync-state, which a build without run IDs " +
+		"takes for a failed sync, so ARS must not write again before the host reboots"
+	arsCleanRunIDRecordID = "0123456789abcdef0123456789abcdef"
 )
 
 // startES starts ES as an operator or another tool would.
@@ -1236,6 +1239,68 @@ func TestARSUpgradeRollbackReadsASyncUnderWay(t *testing.T) {
 			t.Fatalf("rollback: exit %d\n%s", code, out)
 		}
 	})
+}
+
+// A rollback that stops ARS can find a clean runtime record carrying a run
+// ID, as when ARS was killed between removing its run mark and emptying the
+// record. An older build takes that record for a failed sync and keeps its
+// writes stopped until the reboot, and the script cannot tell whether the
+// build it goes back to has run IDs. So before it restores a file it keeps
+// ARS stopped until the host reboots. A blank record lets the rollback go on.
+func TestARSUpgradeRollbackCleanRunIDRecordNeedsTheReboot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, record string
+		reboot       bool
+	}{
+		{"a clean record with a run ID refuses", cleanRecord(arsCleanRunIDRecordID, thisBoot), true},
+		{"a blank record goes on", strings.Repeat(" ", 4096), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newARSHost(t, buildConfigCheck(t, "arsconfigcheck"))
+			oldConfig := h.read(h.config())
+			h.upgrade()
+			dir := h.onlyBackup()
+			h.mark("sync-fails-at-stop", tc.record)
+			report, stderr, code := h.rollback(dir)
+			if !tc.reboot {
+				if code != 0 || report["result"] != "rolled_back" || h.there(arsHold) {
+					t.Fatalf("rollback: exit %d result %v\n%s", code, report["result"], stderr)
+				}
+				h.requireOldARS(oldConfig)
+				return
+			}
+			if code != 1 || report["result"] != "rolled_back_reboot" || report["failed_sync"] != arsCleanRunIDProblem ||
+				!h.there(arsHold) || h.runs("ars") || h.runs("es") {
+				t.Fatalf("rollback: exit %d result %v failed_sync %v hold %v ARS runs %v ES runs %v\n%s",
+					code, report["result"], report["failed_sync"], h.there(arsHold), h.runs("ars"), h.runs("es"), stderr)
+			}
+			if !strings.HasSuffix(stderr, "\nremote alpha ARS upgrade: rollback result rolled_back_reboot: "+arsCleanRunIDProblem+
+				"; ars stays stopped until then (/"+arsHold+"): reboot the host now\n") {
+				t.Fatalf("rollback: exit %d\n%s", code, stderr)
+			}
+			if !bytes.Equal(h.read(h.binary()), boxARSBuild) || !bytes.Equal(h.read(h.config()), oldConfig) || h.there(arsUpgradeDropIn) {
+				t.Fatal("the rollback did not put the files back under the hold")
+			}
+			steps := stepNames(report["rollback_steps"])
+			keep, restore := -1, -1
+			for i, step := range steps {
+				if step == "keep ars stopped until the host reboots: done" {
+					keep = i
+				}
+				if strings.HasPrefix(step, "restore /usr/local/lib/execution-substrate/bin/ars:") {
+					restore = i
+				}
+			}
+			if keep < 0 || restore < 0 || keep > restore {
+				t.Fatalf("rollback steps %q, want keeping ARS stopped before restoring its binary", steps)
+			}
+			h.reboot()
+			h.startES()
+			h.requireOldARS(oldConfig)
+		})
+	}
 }
 
 // Red-team finding RT-11. ARS overwrites its record in place, so a read that

@@ -97,6 +97,52 @@ print(re.sub(r"[^A-Za-z0-9_.-]+", "-", name))
 PY
 }
 
+# wait_for_container_gone waits until Docker no longer has a container with
+# this name. It reads the clock only between Docker calls, so a docker command
+# that hangs is not ended after 30 seconds; between them it waits up to 30
+# seconds of elapsed time, counting slow docker calls and not only the pauses
+# between them. A container started with --rm stays in the way while Docker
+# removes it: docker stop returns when its program has ended, docker rm -f
+# fails while that removal is under way already, and docker run --name fails
+# with "the container name is already in use" until the container is gone.
+# When docker container inspect fails, Docker is asked once whether the exact
+# name is still there: an answer without the container means it is gone, and
+# no answer prints one line on standard error and returns 2. A container still
+# there after the wait prints one line and returns 1. Without a docker command
+# it returns 0, as before.
+wait_for_container_gone() {
+  local container_name=$1
+  local waited=0
+  local started="${SECONDS}"
+  local listing
+
+  if ! command -v docker >/dev/null 2>&1; then
+    return 0
+  fi
+  while true; do
+    if ! docker container inspect "${container_name}" >/dev/null 2>&1; then
+      if ! listing="$(docker container ls -a --filter "name=^/${container_name}$" --format '{{.Names}}' 2>/dev/null)"; then
+        echo "Docker did not answer, so it is not known whether the container ${container_name} is gone;" \
+          "check that Docker is reachable and run the command again" >&2
+        return 2
+      fi
+      case $'\n'"${listing}"$'\n' in
+        *$'\n'"${container_name}"$'\n'*)
+          ;;
+        *)
+          return 0
+          ;;
+      esac
+    fi
+    if (( waited >= 120 || SECONDS - started >= 30 )); then
+      echo "container ${container_name} still exists after waiting for it to be removed; remove it with: docker rm -f ${container_name}" >&2
+      return 1
+    fi
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+}
+
 ensure_control_plane_image() {
   local log_file=$1
   local image
@@ -575,15 +621,36 @@ remove_walk_files
 exec 3>&-
 rm -f -- "$list"
 list=
-# A runtime record that is neither empty nor the 4096 spaces ARS fills it with,
-# or a marker of a failed sync, starts ARS with its writes stopped, unless the
-# host rebooted since. So can the run mark of an ARS that did not end in order.
-# Such an ARS never writes the index and serves the one it finds, so the check
-# leaves the index alone. Otherwise ARS writes it again when it starts.
-record_size=$(wc -c < "$runtime/ars-sync-state") && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c) || exit 1
+# A runtime record that is neither empty nor the 4096 spaces an earlier version
+# filled it with, nor a clean record carrying its run ID, or a marker of a
+# failed sync, starts ARS with its writes stopped, unless the host rebooted
+# since. So can the run mark of an ARS that did not end in order. Such an ARS
+# never writes the index and serves the one it finds, so the check leaves the
+# index alone. Otherwise ARS writes it again when it starts.
+record_size=$(wc -c < "$runtime/ars-sync-state" | tr -d ' ') && record_text=$(tr -d ' ' < "$runtime/ars-sync-state" | wc -c | tr -d ' ') || exit 1
 case $record_size:$record_text in
   0:0 | 4096:0) ;;
-  *) exit 0 ;;
+  *)
+    [ "$record_size" -eq 4096 ] || exit 0
+    record_json=$(tr -d ' ' < "$runtime/ars-sync-state") || exit 1
+    prefix='{"id":"'
+    suffix='","boot_id":"'
+    case $record_json in
+      "$prefix"*"$suffix"*'"}') ;;
+      *) exit 0 ;;
+    esac
+    rest=${record_json#"$prefix"}
+    id=${rest%%"$suffix"*}
+    rest=${rest#*"$suffix"}
+    boot=${rest%??}
+    [ ${#id} -eq 32 ] || exit 0
+    case $id in
+      *[!0-9a-f]*) exit 0 ;;
+    esac
+    case $boot in
+      *[!0-9a-f-]*) exit 0 ;;
+    esac
+    ;;
 esac
 for e in "$root/.ars-sync-failed" "$dir/.ars-sync-failed" "$root/.ars-running"; do
   [ ! -e "$e" ] || exit 0

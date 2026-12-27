@@ -82,8 +82,16 @@ func onRecordWrite(n int, matches func(page []byte) bool, act func(write func([]
 	}
 }
 
-func isMark(page []byte) bool    { return bytes.Contains(page, []byte(`"sync_under_way":`)) }
-func isBlank(page []byte) bool   { return bytes.Equal(page, blankRuntimeRecord()) }
+func isMark(page []byte) bool { return bytes.Contains(page, []byte(`"sync_under_way":`)) }
+
+func isBlank(page []byte) bool {
+	if bytes.Equal(page, blankRuntimeRecord()) {
+		return true
+	}
+	var marker syncFailureMarker
+	return json.Unmarshal(page, &marker) == nil && marker.clean()
+}
+
 func isFailure(page []byte) bool { return !isMark(page) && !isBlank(page) }
 
 var killPoints = map[string]killPoint{
@@ -358,7 +366,7 @@ func TestEverySyncIsMarkedWhileItRuns(t *testing.T) {
 			t.Fatalf("%s: marks = %+v, want %d", name, marks, c.syncs)
 		}
 		for i, mark := range marks {
-			want := syncFailureMarker{BootID: bootA, SyncUnderWay: (*syncs)[i].name, FailedRegistration: c.registration}
+			want := syncFailureMarker{ID: recordRunID, BootID: bootA, SyncUnderWay: (*syncs)[i].name, FailedRegistration: c.registration}
 			if mark != want {
 				t.Fatalf("%s: mark of sync %d = %+v, want %+v", name, i+1, mark, want)
 			}
@@ -478,6 +486,9 @@ func TestARuntimeRecordCutShortAtAnyByteIsNotTakenForClean(t *testing.T) {
 			t.Fatal(err)
 		}
 		path := writeRuntimeRecordAt(t, runtimeDir, record)
+		if err := os.Remove(filepath.Join(storageRoot, runMarkName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
 		if err := restartARS(t, runtimeDir, storageRoot); err != nil {
 			t.Fatal(err)
 		}
@@ -899,5 +910,167 @@ func firstOf(channel <-chan error) error {
 		return err
 	default:
 		return nil
+	}
+}
+
+// The runtime record carries ARS's run ID at every byte of an overwrite in
+// place, and a cut write with a run ID stops or clears writes by the rules:
+// a clean record writes again, a record cut short after its boot ID is
+// cleared by a reboot, one cut before it only by the operator, and the
+// registration the record names is withheld while writes are stopped. Every
+// write of one ARS process starts with the same run ID and boot ID, so the
+// start is whole at every byte of an overwrite over a record of the same
+// process; over the 4096 spaces of an orderly end it is not, and the stop
+// follows the bytes there.
+func TestTheRunIDIsInTheRuntimeRecordAtEveryByteOfACutWrite(t *testing.T) {
+	const (
+		clean      = "clean"
+		byReboot   = "by a reboot"
+		byOperator = "by the operator after a reboot"
+	)
+	const runID = "0123456789abcdef0123456789abcdef"
+	const laterBoot = "f0e1d2c3-b4a5-9687-7869-5a4b3c2d1e0f"
+	registration := "sha256:" + strings.Repeat("0123456789abcdef", 4)
+	useBootID(t, bootA)
+	captureLog(t)
+	clearSyncFailure(t)
+	cleanPage := cleanRuntimeRecord(runID, bootA)
+	markPage := runtimeRecordPage(syncFailureMarker{
+		ID: runID, BootID: bootA, SyncUnderWay: "/index", FailedRegistration: registration,
+	})
+	failurePage := runtimeRecordPage(syncFailureMarker{
+		ID: runID, BootID: bootA, Error: "sync /index: input/output error", FailedRegistration: registration,
+	})
+	blankPage := blankRuntimeRecord()
+	basePrefix := []byte(`{"id":"` + runID + `","boot_id":"` + bootA + `"`)
+	baseLen := len(basePrefix)
+	namedLen := len(`{"id":"` + runID + `","boot_id":"` + bootA + `","failed_registration":"` + registration + `"`)
+	cleanLen := len(bytes.TrimRight(cleanPage, " "))
+	markLen := len(bytes.TrimRight(markPage, " "))
+	trimmed := func(page []byte) int { return len(bytes.TrimRight(page, " ")) }
+	for name, c := range map[string]struct {
+		before, after []byte
+		sameProcess   bool
+		runMark       bool
+		want          func(cut int) string
+		withheld      func(cut int) bool
+	}{
+		"the mark over a clean record": {cleanPage, markPage, true, true,
+			func(cut int) string {
+				if cut <= baseLen {
+					return clean
+				}
+				return byReboot
+			},
+			func(cut int) bool { return cut >= namedLen },
+		},
+		"the failure over a mark": {markPage, failurePage, true, true,
+			func(int) string { return byReboot },
+			func(int) bool { return true },
+		},
+		"the failure over a clean record": {cleanPage, failurePage, true, true,
+			func(cut int) string {
+				if cut <= baseLen {
+					return clean
+				}
+				return byReboot
+			},
+			func(cut int) bool { return cut >= namedLen },
+		},
+		"the clean record over a mark": {markPage, cleanPage, true, true,
+			func(cut int) string {
+				if cut >= markLen {
+					return clean
+				}
+				return byReboot
+			},
+			func(cut int) bool { return cut <= baseLen },
+		},
+		"the 4096 spaces over a clean record": {cleanPage, blankPage, false, false,
+			func(cut int) string {
+				if cut == 0 || cut >= cleanLen {
+					return clean
+				}
+				return byOperator
+			},
+			func(int) bool { return false },
+		},
+		"the clean record over 4096 spaces": {blankPage, cleanPage, false, false,
+			func(cut int) string {
+				switch {
+				case cut == 0 || cut >= cleanLen:
+					return clean
+				case cut == baseLen:
+					return byReboot
+				default:
+					return byOperator
+				}
+			},
+			func(int) bool { return false },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runtimeDir, storageRoot := filepath.Join(t.TempDir(), "runtime"), t.TempDir()
+			start := func(hostBoot string, record []byte) (refusal error, kept bool) {
+				t.Helper()
+				if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				path := writeRuntimeRecordAt(t, runtimeDir, record)
+				markPath := filepath.Join(storageRoot, runMarkName)
+				if c.runMark {
+					writeRunMarkWithIDAt(t, storageRoot, bootA, path, runID)
+				} else if err := os.Remove(markPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				useBootID(t, hostBoot)
+				if err := restartARS(t, runtimeDir, storageRoot); err != nil {
+					t.Fatal(err)
+				}
+				after, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return SyncFailure(), bytes.Equal(after, record)
+			}
+			for cut := 0; cut <= max(trimmed(c.before), trimmed(c.after)); cut++ {
+				record := append(append([]byte(nil), c.after[:cut]...), c.before[cut:]...)
+				if c.sameProcess && !bytes.HasPrefix(record, basePrefix) {
+					t.Fatalf("%d bytes written: record = %q, want the run ID %s and boot ID %s whole",
+						cut, record[:min(len(record), baseLen+32)], runID, bootA)
+				}
+				want := c.want(cut)
+				refusal, kept := start(bootA, record)
+				if (want == clean) != (refusal == nil) {
+					t.Fatalf("%s, %d bytes written: SyncFailure() = %v, want %s", name, cut, refusal, want)
+				}
+				if want != clean && !kept {
+					t.Fatalf("%s, %d bytes written: the record was not kept, want %s", name, cut, want)
+				}
+				if want != clean && !json.Valid(bytes.TrimRight(record, " ")) && bytes.HasPrefix(record, basePrefix) {
+					var interrupted EarlierSyncInterruptedError
+					if !errors.As(refusal, &interrupted) || interrupted.LostRecord != "" || interrupted.Path != "" {
+						t.Fatalf("%s, %d bytes written: SyncFailure() = %v, want the stop of a sync a cut-short record marks under way",
+							name, cut, refusal)
+					}
+				}
+				wantWithheld := c.withheld(cut)
+				if gotWithheld := reflect.DeepEqual(WithheldRegistrations(), []string{registration}); gotWithheld != wantWithheld {
+					t.Fatalf("%s, %d bytes written: withheld %v, want %s withheld: %v",
+						name, cut, WithheldRegistrations(), registration, wantWithheld)
+				}
+				refusal, _ = start(laterBoot, record)
+				switch want {
+				case clean, byReboot:
+					if refusal != nil {
+						t.Fatalf("%s, %d bytes written: SyncFailure() after a reboot = %v, want none", name, cut, refusal)
+					}
+				case byOperator:
+					if refusal == nil {
+						t.Fatalf("%s, %d bytes written: SyncFailure() after a reboot = nil, want the stop still there", name, cut)
+					}
+				}
+			}
+		})
 	}
 }

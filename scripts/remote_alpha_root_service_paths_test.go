@@ -10,6 +10,7 @@ package scripts_test
 // see owners change.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type rootPathOwner struct {
@@ -1560,4 +1562,71 @@ func TestRemoteAlphaVaultServiceUserMigrationKeepsWorkingOnceVaultRunsAsVault(t 
 			t.Errorf("the new storage directory is %d:%d %04o, want %d:%d 0750", uid, gid, mode, f.owner.uid, f.owner.gid)
 		}
 	})
+}
+
+// TestARSStorageProbeRewritesTheIndexForACleanRunIDRecord runs the runtime
+// record check of control_plane.sh's ARS storage probe on a record of each
+// shape: a clean record of either version lets the check rewrite the index,
+// and a failed record, a malformed run ID or a record of another size leaves
+// it alone.
+func TestARSStorageProbeRewritesTheIndexForACleanRunIDRecord(t *testing.T) {
+	t.Parallel()
+	scriptText := mustRead(t, repoPath("scripts/internal/control_plane.sh"))
+	const blockStart = `record_size=$(wc -c < "$runtime/ars-sync-state"`
+	const blockEnd = "\nfor e in \"$root/.ars-sync-failed\""
+	start := strings.Index(scriptText, blockStart)
+	if start < 0 {
+		t.Fatal("control_plane.sh has no runtime record check")
+	}
+	length := strings.Index(scriptText[start:], blockEnd)
+	if length < 0 {
+		t.Fatal("control_plane.sh has no end of the runtime record check")
+	}
+	probe := "set -u\nruntime=$1\n" + scriptText[start:start+length] + "\necho PASS\n"
+	const runID = "0123456789abcdef0123456789abcdef"
+	const bootID = "0b1c2d3e-4f50-4a61-8b72-9c83ad94be05"
+	padded := func(text string) []byte {
+		record := []byte(strings.Repeat(" ", 4096))
+		copy(record, text)
+		return record
+	}
+	for _, tc := range []struct {
+		name   string
+		record []byte
+		clean  bool
+	}{
+		{"empty", nil, true},
+		{"4096 spaces", []byte(strings.Repeat(" ", 4096)), true},
+		{"a clean record", padded(`{"id":"` + runID + `","boot_id":"` + bootID + `"}`), true},
+		{"a clean record without a boot ID", padded(`{"id":"` + runID + `","boot_id":""}`), true},
+		{"a clean record of another ARS", padded(`{"id":"fedcba9876543210fedcba9876543210","boot_id":"` + bootID + `"}`), true},
+		{"a clean record of another size", append(padded(`{"id":"`+runID+`","boot_id":"`+bootID+`"}`), ' '), false},
+		{"a short run ID", padded(`{"id":"0123456789abcdef0123456789abcde","boot_id":"` + bootID + `"}`), false},
+		{"a run ID that is not hexadecimal", padded(`{"id":"0123456789abcdef0123456789abcdeZ","boot_id":"` + bootID + `"}`), false},
+		{"a boot ID with another byte", padded(`{"id":"` + runID + `","boot_id":"` + bootID + `!"}`), false},
+		{"a record with an error", padded(`{"id":"` + runID + `","boot_id":"` + bootID + `","error":"x"}`), false},
+		{"an older failed record", padded(`{"boot_id":"` + bootID + `","error":"sync x: input/output error"}`), false},
+		{"a JSON list", padded("[]"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runtimeDir := t.TempDir()
+			recordPath := filepath.Join(runtimeDir, "ars-sync-state")
+			if err := os.WriteFile(recordPath, tc.record, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", probe, "check", runtimeDir)
+			cmd.Dir = t.TempDir()
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("the runtime record check failed: %v\n%s", err, out)
+			}
+			rewrites := string(out) == "PASS\n"
+			if rewrites != tc.clean {
+				t.Fatalf("the runtime record check rewrites the index %v, want %v for %q", rewrites, tc.clean, tc.record)
+			}
+		})
+	}
 }

@@ -71,7 +71,7 @@ func clearSyncFailure(t *testing.T) {
 	forgetRecords := func() {
 		firstSyncFailure.Store(nil)
 		markerDirs, runMarkPath = nil, ""
-		recordBootID, pendingRegistration, withheldRegistrations = "", "", nil
+		recordBootID, recordRunID, pendingRegistration, withheldRegistrations = "", "", "", nil
 		if runtimeRecord != nil {
 			_ = runtimeRecord.Close()
 		}
@@ -137,6 +137,9 @@ func readRuntimeRecord(t *testing.T, dir string) (syncFailureMarker, bool) {
 	var marker syncFailureMarker
 	if err := json.Unmarshal(data, &marker); err != nil {
 		t.Fatalf("runtime record in %s: %v", dir, err)
+	}
+	if marker.clean() {
+		return marker, false
 	}
 	return marker, true
 }
@@ -688,6 +691,326 @@ func TestARetriedUploadAfterAFailedDirectorySyncIsNotReportedStored(t *testing.T
 	}
 }
 
+func writeDamagedBlobAt(t *testing.T, root string, digest string, damaged []byte) string {
+	t.Helper()
+	blobPath, err := ResolvePath(root, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(blobPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blobPath, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return blobPath
+}
+
+func requireDamagedBlobReplacedEvent(t *testing.T, logged string, digest string, actualDigest string) {
+	t.Helper()
+	want := `{"event":"damaged_blob_replaced","service":"artifact-registry","digest":"` + digest +
+		`","actual_digest":"` + actualDigest + `"}` + "\n"
+	if logged != want {
+		t.Fatalf("log = %q, want only %q", logged, want)
+	}
+}
+
+// A stored blob whose bytes no longer match its digest is replaced by
+// uploading the right bytes again: ARS writes a new file into its place with
+// the same syncs as a sound stored blob, returns the existing-blob answer, and
+// logs the replacement only after the new file is in place.
+func TestFilesystemStoreReplacesADamagedBlobAndLogsItAfterTheNewFileIsInPlace(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	blobStore, err := NewFilesystemStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("the right blob bytes, not a prefix of any digest\n")
+	digest := DigestBytes(data)
+	damaged := []byte("the damaged bytes that were there before the upload\n")
+	damagedDigest := DigestBytes(damaged)
+	blobPath := writeDamagedBlobAt(t, root, digest, damaged)
+	damagedInfo, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := blobStore.Read(digest)
+	var corrupt BlobCorruptError
+	if !errors.As(err, &corrupt) || before != nil || corrupt.Digest != digest || corrupt.Actual != damagedDigest {
+		t.Fatalf("Read before replacement = %q, %v, want BlobCorruptError with %s and %s", before, err, digest, damagedDigest)
+	}
+
+	logged := captureLog(t)
+	var records []syncRecord
+	previous := syncFile
+	t.Cleanup(func() { syncFile = previous })
+	syncFile = func(f *os.File) error {
+		if logged.Len() != 0 {
+			t.Fatalf("ARS logged %q during a sync, before the new file was in place", logged.String())
+		}
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		final := absent
+		if content, err := os.ReadFile(blobPath); err == nil {
+			final = string(content)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		records = append(records, syncRecord{name: filepath.Clean(f.Name()), isDir: info.IsDir(), final: final})
+		return f.Sync()
+	}
+
+	created, err := blobStore.Write(digest, data)
+	if err != nil || created {
+		t.Fatalf("Write = %v, %v, want the damaged blob replaced as an existing blob", created, err)
+	}
+	requireDamagedBlobReplacedEvent(t, logged.String(), digest, damagedDigest)
+
+	shard := filepath.Dir(blobPath)
+	if len(records) != 5 {
+		t.Fatalf("syncs = %+v, want a new file, then four directories up to %s", records, root)
+	}
+	requireTemporaryFileRecord(t, records[0], shard, ".ars-upload-", string(damaged))
+	wantDirs := []syncRecord{
+		dirRecord(shard, string(data)),
+		dirRecord(filepath.Dir(shard), string(data)),
+		dirRecord(filepath.Join(root, "sha256"), string(data)),
+		dirRecord(root, string(data)),
+	}
+	if got := records[1:]; !reflect.DeepEqual(got, wantDirs) {
+		t.Fatalf("directory syncs = %+v, want %+v", got, wantDirs)
+	}
+	repairedInfo, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(damagedInfo, repairedInfo) {
+		t.Fatal("the repaired blob is the same file as the damaged one, want a new file renamed into place")
+	}
+	got, err := blobStore.Read(digest)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("Read after replacement = %q, %v, want the uploaded bytes", got, err)
+	}
+	requireNoTemporaryFiles(t, shard, ".ars-upload-")
+
+	logged.Reset()
+	created, err = blobStore.Write(digest, data)
+	if err != nil || created {
+		t.Fatalf("Write of the sound blob = %v, %v, want the existing-blob answer", created, err)
+	}
+	if logged.Len() != 0 {
+		t.Fatalf("log for the sound blob rewrite = %q, want no damaged blob replacement event", logged.String())
+	}
+}
+
+// Bytes that do not have the requested digest are refused before ARS looks at
+// the stored file, even when that file is a link that its path check refuses.
+func TestFilesystemStoreRefusesWrongBytesBeforeLookingAtADamagedBlob(t *testing.T) {
+	for _, onLink := range []bool{false, true} {
+		name := "damaged regular file"
+		if onLink {
+			name = "link in place of the blob"
+		}
+		t.Run(name, func(t *testing.T) {
+			clearSyncFailure(t)
+			root := t.TempDir()
+			blobStore, err := NewFilesystemStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := []byte("the right bytes for the requested digest\n")
+			digest := DigestBytes(data)
+			damaged := []byte("damaged bytes that are there\n")
+			blobPath := writeDamagedBlobAt(t, root, digest, damaged)
+			aside := blobPath + "-aside"
+			if onLink {
+				if err := os.Rename(blobPath, aside); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(aside, blobPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wrong := []byte("bytes that have another digest\n")
+			wrongDigest := DigestBytes(wrong)
+			records := recordSyncs(t, blobPath, nil)
+			logged := captureLog(t)
+
+			created, err := blobStore.Write(digest, wrong)
+			var mismatch BlobDigestMismatchError
+			if !errors.As(err, &mismatch) || created || mismatch.Digest != digest || mismatch.Actual != wrongDigest {
+				t.Fatalf("Write with bytes of another digest = %v, %v, want BlobDigestMismatchError", created, err)
+			}
+			if logged.Len() != 0 {
+				t.Fatalf("log = %q, want no damaged blob replacement event", logged.String())
+			}
+			if len(*records) != 0 {
+				t.Fatalf("syncs = %+v, want none", *records)
+			}
+			if onLink {
+				target, err := os.Readlink(blobPath)
+				if err != nil || target != aside {
+					t.Fatalf("link at the blob path = %q, %v, want it unchanged to %q", target, err, aside)
+				}
+			}
+			keptPath := blobPath
+			if onLink {
+				keptPath = aside
+			}
+			content, err := os.ReadFile(keptPath)
+			if err != nil || !bytes.Equal(content, damaged) {
+				t.Fatalf("stored bytes after the refusal = %q, %v, want the damaged bytes", content, err)
+			}
+		})
+	}
+}
+
+// A failed replacement leaves the damaged file as it was and logs no
+// replacement; after the failure stopped ARS's writes, a later upload of the
+// right bytes still replaces nothing and logs no replacement.
+func TestFilesystemStoreAFailedDamagedBlobReplacementLeavesTheDamagedFile(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	blobStore, err := NewFilesystemStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("the right bytes after the damage\n")
+	digest := DigestBytes(data)
+	damaged := []byte("damaged bytes before the failed upload\n")
+	damagedDigest := DigestBytes(damaged)
+	blobPath := writeDamagedBlobAt(t, root, digest, damaged)
+	records := recordSyncs(t, blobPath, func(name string, isDir bool) bool { return !isDir })
+	logged := captureLog(t)
+
+	created, err := blobStore.Write(digest, data)
+	if err == nil || created || !strings.Contains(err.Error(), "synthetic sync failure") {
+		t.Fatalf("Write with a failed file sync = %v, %v, want the failed sync", created, err)
+	}
+	content, err := os.ReadFile(blobPath)
+	if err != nil || !bytes.Equal(content, damaged) {
+		t.Fatalf("blob file after the failed replacement = %q, %v, want the damaged bytes kept", content, err)
+	}
+	before, err := blobStore.Read(digest)
+	var corrupt BlobCorruptError
+	if !errors.As(err, &corrupt) || before != nil || corrupt.Digest != digest || corrupt.Actual != damagedDigest {
+		t.Fatalf("Read after the failed replacement = %q, %v, want BlobCorruptError", before, err)
+	}
+	if strings.Contains(logged.String(), "damaged_blob_replaced") {
+		t.Fatalf("log = %q, want no damaged blob replacement event", logged.String())
+	}
+	requireNoTemporaryFiles(t, filepath.Dir(blobPath), ".ars-upload-")
+
+	logged.Reset()
+	syncsBefore := len(*records)
+	var refusal EarlierSyncFailedError
+	created, err = blobStore.Write(digest, data)
+	if created || !errors.As(err, &refusal) {
+		t.Fatalf("Write after the stop = %v, %v, want the refusal", created, err)
+	}
+	if len(*records) != syncsBefore {
+		t.Fatalf("syncs after the stop = %+v, want none", (*records)[syncsBefore:])
+	}
+	content, err = os.ReadFile(blobPath)
+	if err != nil || !bytes.Equal(content, damaged) {
+		t.Fatalf("blob file after the stopped upload = %q, %v, want the damaged bytes kept", content, err)
+	}
+	if logged.Len() != 0 {
+		t.Fatalf("log after the stopped upload = %q, want none", logged.String())
+	}
+}
+
+// A damaged blob replacement whose directory sync fails keeps the new file
+// that was renamed into place, as a sound stored blob's rewrite does, and is
+// answered with the failure.
+func TestFilesystemStoreADamagedBlobReplacementWithAFailedDirectorySyncKeepsTheNewFile(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	blobStore, err := NewFilesystemStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("the right bytes that reached the path\n")
+	digest := DigestBytes(data)
+	damaged := []byte("damaged bytes that were replaced\n")
+	blobPath := writeDamagedBlobAt(t, root, digest, damaged)
+	shard := filepath.Dir(blobPath)
+	recordSyncs(t, blobPath, func(name string, isDir bool) bool {
+		return isDir && filepath.Clean(name) == shard
+	})
+	logged := captureLog(t)
+
+	created, err := blobStore.Write(digest, data)
+	if err == nil || created || !strings.Contains(err.Error(), "synthetic sync failure") {
+		t.Fatalf("Write with a failed directory sync = %v, %v, want the failed sync", created, err)
+	}
+	content, err := os.ReadFile(blobPath)
+	if err != nil || !bytes.Equal(content, data) {
+		t.Fatalf("blob file after the failed directory sync = %q, %v, want the new bytes in place", content, err)
+	}
+	got, err := blobStore.Read(digest)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("Read after the failed directory sync = %q, %v, want the new bytes", got, err)
+	}
+	if strings.Contains(logged.String(), "damaged_blob_replaced") {
+		t.Fatalf("log = %q, want no damaged blob replacement event for the failed upload", logged.String())
+	}
+}
+
+// Two uploads of the same digest at once over a damaged blob both end well,
+// and the file holds the uploaded bytes afterwards.
+func TestFilesystemStoreConcurrentUploadsReplaceADamagedBlob(t *testing.T) {
+	clearSyncFailure(t)
+	root := t.TempDir()
+	blobStore, err := NewFilesystemStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("concurrently uploaded blob bytes\n")
+	digest := DigestBytes(data)
+	damaged := []byte("damaged bytes before the concurrent uploads\n")
+	blobPath := writeDamagedBlobAt(t, root, digest, damaged)
+	captureLog(t)
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.WriteFile(blobPath, damaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		type result struct {
+			created bool
+			err     error
+		}
+		start := make(chan struct{})
+		results := make(chan result, 2)
+		var group sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			group.Add(1)
+			go func() {
+				defer group.Done()
+				<-start
+				created, err := blobStore.Write(digest, data)
+				results <- result{created: created, err: err}
+			}()
+		}
+		close(start)
+		group.Wait()
+		close(results)
+		for res := range results {
+			if res.err != nil || res.created {
+				t.Fatalf("attempt %d: concurrent Write = %v, %v, want the existing-blob answer", attempt, res.created, res.err)
+			}
+		}
+		got, err := blobStore.Read(digest)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("attempt %d: Read after concurrent uploads = %q, %v, want the uploaded bytes", attempt, got, err)
+		}
+		requireNoTemporaryFiles(t, filepath.Dir(blobPath), ".ars-upload-")
+	}
+}
+
 // writeMarkerAt writes a marker with bootID and a failed sync of dir into
 // dir, as an ARS process would have.
 func writeMarkerAt(t *testing.T, dir, bootID string) string {
@@ -932,8 +1255,8 @@ func TestTheRuntimeRecordAloneKeepsWritesStopped(t *testing.T) {
 // leaves a failed sync that no record names. A restart in the same boot is
 // stopped all the same where the record is missing, by the run mark that the
 // failed process left. Where someone put another record in its place that
-// looks filled by ARS, the restart writes again: ARS cannot tell it from the
-// lost one.
+// looks filled by ARS, the run mark still stops the restart: the record it
+// names held another run ID, or none.
 func TestAFailureNothingRecordedStopsARestartUnlessTheRecordWasReplaced(t *testing.T) {
 	useBootID(t, bootA)
 	remove := func(t *testing.T, recordPath string) {
@@ -953,9 +1276,9 @@ func TestAFailureNothingRecordedStopsARestartUnlessTheRecordWasReplaced(t *testi
 		stops      bool
 	}{
 		"removed before the sync":  {remove, false, true},
-		"replaced before the sync": {replace, false, false},
+		"replaced before the sync": {replace, false, true},
 		"removed during the sync":  {remove, true, true},
-		"replaced during the sync": {replace, true, false},
+		"replaced during the sync": {replace, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runtimeDir, storageRoot := t.TempDir(), t.TempDir()
@@ -995,12 +1318,6 @@ func TestAFailureNothingRecordedStopsARestartUnlessTheRecordWasReplaced(t *testi
 			}
 			if err := restartARS(t, runtimeDir, storageRoot); err != nil {
 				t.Fatal(err)
-			}
-			if !c.stops {
-				if err := SyncFailure(); err != nil {
-					t.Fatalf("SyncFailure() after a restart = %v; this test pins that nothing holds the stop then", err)
-				}
-				return
 			}
 			var lost EarlierSyncInterruptedError
 			if err := SyncFailure(); !errors.As(err, &lost) || lost.LostRecord != recordPath {
@@ -1347,10 +1664,11 @@ func TestARuntimeRecordThatIsNotARSsKeepsWritesStopped(t *testing.T) {
 		content []byte
 		reason  string
 	}{
-		"short":    {[]byte("x"), " is not a record ARS wrote"},
-		"long":     {long, " is not a record ARS wrote"},
-		"not JSON": {notJSON, " is not a marker ARS wrote"},
-		"unpadded": {unpadded, " is not a record ARS wrote"},
+		"short":      {[]byte("x"), " is not a record ARS wrote"},
+		"long":       {long, " is not a record ARS wrote"},
+		"not JSON":   {notJSON, " is not a marker ARS wrote"},
+		"bad run ID": {runtimeRecordPage(syncFailureMarker{ID: "not-hex", BootID: bootA, Error: "e"}), " is not a marker ARS wrote"},
+		"unpadded":   {unpadded, " is not a record ARS wrote"},
 	} {
 		content := c.content
 		runtimeDir := t.TempDir()

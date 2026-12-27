@@ -436,7 +436,7 @@ provision_supported_local_execution_roots() {
 umask "$2"
 setup
 `
-	for umask, mode := range map[string]os.FileMode{"000": 0o755, "002": 0o755, "022": 0o755, "077": 0o700} {
+	for _, umask := range []string{"000", "002", "022", "077"} {
 		t.Run("umask "+umask, func(t *testing.T) {
 			proof := filepath.Join(clientPrivateTempDir(t), "proof")
 			command := exec.Command("/bin/bash", "-c", setup, "bash", repoPath("scripts/72_supported_local_setup.sh"), umask)
@@ -454,8 +454,8 @@ setup
 			for _, folder := range []string{proof, string(base)} {
 				if info, err := os.Stat(folder); err != nil {
 					t.Fatalf("the setup did not make %s: %v", folder, err)
-				} else if info.Mode() != os.ModeDir|mode {
-					t.Errorf("%s has mode %v, want %v", folder, info.Mode(), os.ModeDir|mode)
+				} else if info.Mode() != os.ModeDir|0o700 {
+					t.Errorf("%s has mode %v, want %v", folder, info.Mode(), os.ModeDir|0o700)
 				}
 			}
 			if output, err := runClientFailuresFunction(t, "client_make_output_folder_or_die", "test", string(base), "run"); err != nil {
@@ -597,7 +597,7 @@ func TestClientOutputFolderDocs(t *testing.T) {
 		compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"- two of these helpers keep their output in a folder that each run makes new, with mode `0700`: `scripts/60_execute_loop.sh` makes `execution-loop-*` in `$TMPDIR` (or `/tmp`), and `scripts/70_diagnostics.sh` makes `client-diagnostics-*` in `$TMPDIR` (or `/tmp`).",
 		"With `WORKDIR_BASE`, and with `--output-dir` or `DIAGNOSTICS_OUTPUT_DIR`, they make it in the folder named there, which they make with mode `0700` when it is missing.",
-		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes its proof folder, and in it the `WORKDIR_BASE` that its `env.sh` names, so that only their owner can write them; a folder above the proof folder keeps its mode.",
+		"They refuse that folder, or `$TMPDIR`, before their first request when it or a folder above it belongs to an account other than the caller, root or the user who ran sudo, or can be written by its group or by others and is not sticky. With umask `002`, as on Ubuntu, a folder that the caller made is writable by its group: `chmod go-w` on it is enough. `scripts/72_supported_local_setup.sh` makes its proof folder, and in it the `WORKDIR_BASE` that its `env.sh` names, with mode `0700` whatever the caller's umask, so that only their owner can enter or write them; a folder above the proof folder keeps its mode.",
 		"They print the new folder's real path as `workdir=` and `bundle_dir=`.",
 	)
 	for _, tool := range clientOutputFolders {

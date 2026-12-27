@@ -222,12 +222,20 @@ func (l arsProcessLayout) record(t *testing.T) string {
 	return strings.TrimRight(string(data), " ")
 }
 
+// arsRunIDPattern is the form of the run ID that ARS writes into its run mark
+// and its runtime record.
+var arsRunIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
 // requireOrderlyEnd checks that nothing is left of an ARS that ended in
 // order: neither a mark in its runtime record nor its run mark.
 func (l arsProcessLayout) requireOrderlyEnd(t *testing.T) {
 	t.Helper()
-	if record := l.record(t); record != "" {
-		t.Fatalf("runtime record after an orderly end = %q, want it empty", record)
+	raw, err := os.ReadFile(l.recordPath)
+	if err != nil {
+		t.Fatalf("runtime record after an orderly end: %v", err)
+	}
+	if len(raw) != 4096 || len(bytes.TrimRight(raw, " ")) != 0 {
+		t.Fatalf("runtime record after an orderly end = %q, want 4096 spaces", raw)
 	}
 	if _, err := os.Lstat(l.runMarkPath); !os.IsNotExist(err) {
 		t.Fatalf("the run mark is still there after an orderly end (%v)", err)
@@ -235,12 +243,36 @@ func (l arsProcessLayout) requireOrderlyEnd(t *testing.T) {
 }
 
 // requireRunMark checks that the run mark of an ARS that runs, or that did
-// not end in order, names its boot and its runtime record.
+// not end in order, names its boot, its runtime record and the run ID that
+// record carries.
 func (l arsProcessLayout) requireRunMark(t *testing.T) {
 	t.Helper()
-	want := `{"boot_id":"` + hostBootID() + `","runtime_record":"` + l.recordPath + `"}`
-	if data, err := os.ReadFile(l.runMarkPath); err != nil || string(data) != want {
-		t.Fatalf("run mark = %q, %v, want %q", data, err, want)
+	data, err := os.ReadFile(l.runMarkPath)
+	if err != nil {
+		t.Fatalf("run mark: %v", err)
+	}
+	var mark struct {
+		ID            string `json:"id"`
+		BootID        string `json:"boot_id"`
+		RuntimeRecord string `json:"runtime_record"`
+	}
+	if err := json.Unmarshal(data, &mark); err != nil {
+		t.Fatalf("run mark = %q: %v", data, err)
+	}
+	if !arsRunIDPattern.MatchString(mark.ID) {
+		t.Fatalf("run mark = %q, want a run ID in ARS's form", data)
+	}
+	if mark.BootID != hostBootID() || mark.RuntimeRecord != l.recordPath {
+		t.Fatalf("run mark = %q, want boot %q and record %q", data, hostBootID(), l.recordPath)
+	}
+	var record struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(l.record(t)), &record); err != nil {
+		t.Fatalf("runtime record beside the run mark: %v", err)
+	}
+	if record.ID != mark.ID {
+		t.Fatalf("run mark names run ID %s and runtime record holds %s", mark.ID, record.ID)
 	}
 }
 
@@ -525,6 +557,25 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		})
 	}
 
+	t.Run("a runtime record it cannot empty at an orderly end", func(t *testing.T) {
+		l := newARSProcessLayout(t, binary, 1)
+		process := l.start(t)
+		process.address(t)
+		if err := os.Remove(l.recordPath); err != nil {
+			t.Fatal(err)
+		}
+		process.signal(t, syscall.SIGTERM)
+		process.requireExit(t, 0)
+		wantPrefix := "ARS could not empty its runtime record ("
+		wantSuffix := "); an earlier version of ARS keeps its writes stopped until the host reboots\n"
+		if got := process.log.String(); !strings.Contains(got, wantPrefix) || !strings.Contains(got, wantSuffix) {
+			t.Fatalf("log = %q, want %q ... %q", got, wantPrefix, wantSuffix)
+		}
+		if _, err := os.Lstat(l.runMarkPath); !os.IsNotExist(err) {
+			t.Fatalf("the run mark is still there after the record could not be emptied (%v)", err)
+		}
+	})
+
 	t.Run("SIGKILL while no sync is under way", func(t *testing.T) {
 		if hostBootID() == "" {
 			t.Skip("this host has no boot ID that ARS can read")
@@ -543,6 +594,10 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 		}
 		next.signal(t, syscall.SIGKILL)
 		<-next.exited
+		killedMark, readErr := os.ReadFile(l.runMarkPath)
+		if readErr != nil {
+			t.Fatalf("run mark that the killed ARS left: %v", readErr)
+		}
 
 		// Without the record, ARS cannot know that no sync was under way.
 		if err := os.Remove(l.recordPath); err != nil {
@@ -566,7 +621,20 @@ func TestHowTheARSProgramEndsDecidesWhetherItsMarkStays(t *testing.T) {
 			}
 			next.signal(t, syscall.SIGTERM)
 			next.requireExit(t, 0)
-			l.requireRunMark(t)
+			record, err := os.ReadFile(l.recordPath)
+			if err != nil {
+				t.Fatalf("start %d: runtime record: %v", start, err)
+			}
+			if len(record) != 0 {
+				t.Fatalf("start %d: runtime record holds %d bytes, want 0", start, len(record))
+			}
+			gotMark, err := os.ReadFile(l.runMarkPath)
+			if err != nil {
+				t.Fatalf("start %d: run mark: %v", start, err)
+			}
+			if !bytes.Equal(gotMark, killedMark) {
+				t.Fatalf("start %d: run mark = %q, want the killed ARS's mark %q", start, gotMark, killedMark)
+			}
 		}
 	})
 

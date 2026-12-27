@@ -89,7 +89,20 @@ managed_pid() {
 
 pid_is_running() {
   local pid=$1
-  [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null
+  local kill_error
+
+  PID_IS_RUNNING_DENIED=""
+  [[ -n "${pid}" ]] || return 1
+  if kill_error="$(LC_ALL=C kill -0 "${pid}" 2>&1)"; then
+    return 0
+  fi
+  case "${kill_error}" in
+    *"not permitted"*)
+      PID_IS_RUNNING_DENIED="1"
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 require_bringup_common_env() {
@@ -198,7 +211,12 @@ start_managed_service() {
 
   pid="$(managed_pid "${service}")"
   if pid_is_running "${pid}"; then
-    echo "${service} is already running under ${pid_file}" >&2
+    if [[ "${PID_IS_RUNNING_DENIED:-}" == "1" ]]; then
+      echo "cannot start ${service}: pid ${pid} belongs to another user; if it is the service, run scripts/01_bringup.sh down as that user," \
+        "and if it isn't, remove ${pid_file}" >&2
+    else
+      echo "${service} is already running under ${pid_file}" >&2
+    fi
     return 1
   fi
   rm -f "${pid_file}"
@@ -243,29 +261,76 @@ wait_for_ars_storage_check() {
   echo "ARS launcher storage check passed"
 }
 
+remove_managed_pid_file() {
+  local service=$1
+  local pid_file=$2
+
+  if ! rm -f "${pid_file}" 2>/dev/null; then
+    echo "cannot remove the pid file ${pid_file} for ${service}; check ${PIDS_DIR} and run scripts/01_bringup.sh down again" >&2
+    return 1
+  fi
+}
+
 stop_managed_service() {
   local service=$1
   local pid_file
   local pid
   local waited=0
+  local wait_seconds=10
   local container_name=""
+  local docker_stop_status=0
 
-  pid_file="$(pid_file_for "${service}")"
-  pid="$(managed_pid "${service}")"
-  if managed_service_uses_container "${service}" && declare -f control_plane_container_name >/dev/null 2>&1; then
-    container_name="$(control_plane_container_name "${service}")"
+  if ! pid_file="$(pid_file_for "${service}" 2>/dev/null)"; then
+    echo "cannot find the pid file for ${service}; check BRINGUP_DIR and run scripts/01_bringup.sh down again" >&2
+    return 1
   fi
+  if [[ -e "${pid_file}" ]]; then
+    BRINGUP_DOWN_SAW_PID_FILE=1
+  fi
+  if ! pid="$(managed_pid "${service}" 2>/dev/null)"; then
+    echo "cannot read the pid file ${pid_file} for ${service}; check its permissions and run scripts/01_bringup.sh down again" >&2
+    return 1
+  fi
+  if managed_service_uses_container "${service}" && declare -f control_plane_container_name >/dev/null 2>&1; then
+    if ! container_name="$(control_plane_container_name "${service}" 2>/dev/null)" || [[ -z "${container_name}" ]]; then
+      echo "cannot determine the container name for ${service}; check that python3 -I works and run scripts/01_bringup.sh down again" >&2
+      return 1
+    fi
+  fi
+  if [[ "${service}" == "ars" ]]; then
+    wait_seconds=60
+  fi
+  PID_IS_RUNNING_DENIED=""
   if ! pid_is_running "${pid}"; then
     if [[ -n "${container_name}" ]]; then
       # The launcher is gone but its container may still run. docker stop lets
       # the service end by itself, as the signal below does through a launcher
       # that still runs: an ARS killed while it syncs its storage leaves the
       # next one with its writes stopped until the host reboots.
-      docker stop "${container_name}" >/dev/null 2>&1 || true
+      if [[ "${service}" == "ars" ]]; then
+        # ARS makes four syncs when it starts and an orderly stop waits for the
+        # one under way, so on a slow disk they can take longer than the 10 s
+        # docker stop waits by default; docker stop returns as soon as the
+        # container has ended.
+        docker stop -t 60 "${container_name}" >/dev/null 2>&1 || docker_stop_status=$?
+      else
+        docker stop "${container_name}" >/dev/null 2>&1 || docker_stop_status=$?
+      fi
+      if (( docker_stop_status == 0 )); then
+        BRINGUP_DOWN_STOPPED_CONTAINER=1
+      fi
       docker rm -f "${container_name}" >/dev/null 2>&1 || true
     fi
-    rm -f "${pid_file}"
+    remove_managed_pid_file "${service}" "${pid_file}" || return 1
+    if [[ -n "${container_name}" ]]; then
+      wait_for_container_gone "${container_name}" || return 1
+    fi
     return 0
+  fi
+  if [[ "${PID_IS_RUNNING_DENIED:-}" == "1" ]]; then
+    echo "cannot stop ${service}: pid ${pid} belongs to another user; if it is the service, run scripts/01_bringup.sh down as that user," \
+      "and if it isn't, remove ${pid_file}" >&2
+    return 1
   fi
 
   echo "==> stopping ${service} (pid ${pid})"
@@ -273,7 +338,7 @@ stop_managed_service() {
     pkill -TERM -P "${pid}" >/dev/null 2>&1 || true
   fi
   kill "${pid}" >/dev/null 2>&1 || true
-  while pid_is_running "${pid}" && (( waited < 10 )); do
+  while pid_is_running "${pid}" && (( waited < wait_seconds )); do
     sleep 1
     waited=$((waited + 1))
   done
@@ -286,14 +351,21 @@ stop_managed_service() {
   if [[ -n "${container_name}" ]]; then
     docker rm -f "${container_name}" >/dev/null 2>&1 || true
   fi
-  rm -f "${pid_file}"
+  remove_managed_pid_file "${service}" "${pid_file}" || return 1
+  if [[ -n "${container_name}" ]]; then
+    wait_for_container_gone "${container_name}" || return 1
+  fi
 }
 
 stop_started_services_on_failure() {
   local index
+  local status=0
   for ((index=${#STARTED_SERVICES[@]} - 1; index >= 0; index--)); do
-    stop_managed_service "${STARTED_SERVICES[index]}"
+    if ! stop_managed_service "${STARTED_SERVICES[index]}"; then
+      status=1
+    fi
   done
+  return "${status}"
 }
 
 handle_failure() {
@@ -383,10 +455,26 @@ cmd_check() {
 
 cmd_down() {
   local service
+  local status=0
+
+  BRINGUP_DOWN_SAW_PID_FILE=0
+  BRINGUP_DOWN_STOPPED_CONTAINER=0
   for service in nomad es ags egs ars; do
-    stop_managed_service "${service}"
+    if ! stop_managed_service "${service}"; then
+      status=1
+    fi
   done
-  echo "bring-up processes stopped"
+  if (( status == 0 )); then
+    if (( BRINGUP_DOWN_SAW_PID_FILE == 0 && BRINGUP_DOWN_STOPPED_CONTAINER == 0 )); then
+      echo "nothing to stop under ${BRINGUP_DIR}: no pid file and no container;" \
+        "if the services were started with another BRINGUP_DIR, run down with that one"
+    else
+      echo "bring-up processes stopped"
+    fi
+  else
+    echo "not all bring-up processes stopped" >&2
+  fi
+  return "${status}"
 }
 
 validate_bringup_profile

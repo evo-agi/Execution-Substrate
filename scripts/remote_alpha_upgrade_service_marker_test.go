@@ -59,6 +59,32 @@ func runMark(boot, record string) string {
 	return `{"boot_id":"` + boot + `","runtime_record":"` + record + `"}`
 }
 
+// runMarkWithID is the run mark of this ARS version, with the run ID it
+// writes into its runtime record too.
+func runMarkWithID(boot, record, id string) string {
+	return `{"id":"` + id + `","boot_id":"` + boot + `","runtime_record":"` + record + `"}`
+}
+
+// cleanRecord is the clean runtime record of this ARS version, padded to its
+// 4096 bytes.
+func cleanRecord(id, boot string) string {
+	return fmt.Sprintf("%-4096s", `{"id":"`+id+`","boot_id":"`+boot+`"}`)
+}
+
+// otherRunIDProblem is the upgrade's refusal of a run mark whose run ID its
+// record does not carry.
+func otherRunIDProblem(id string) string {
+	return "ARS did not end in order (" + arsRunMark + " is there), and /" + arsRuntimeRecord + " does not carry the run ID " + arsRunMark +
+		" names (" + id + "), so a sync may have failed unseen, and ARS must not write again before the host reboots"
+}
+
+// invalidRunIDProblem is the upgrade's refusal of a run mark whose run ID is
+// not hexadecimal text of 16 bytes.
+func invalidRunIDProblem() string {
+	return "ARS may not have ended in order, and " + arsRunMark + ", which it leaves then, is not a run mark ARS wrote, so ARS must " +
+		"not write again before the host reboots and that file is removed after it"
+}
+
 const (
 	lostRecordProblem = "ARS did not end in order (" + arsRunMark + " is there), and /" + arsRuntimeRecord + " is gone, so a sync may have " +
 		"failed unseen, and ARS must not write again before the host reboots"
@@ -462,6 +488,8 @@ func TestServiceUpgradeWhichRunMarksCount(t *testing.T) {
 	checker := buildConfigCheck(t, "egsconfigcheck")
 	blank := strings.Repeat(" ", 4096)
 	const record, other = "/" + arsRuntimeRecord, "/run/other/ars-sync-state"
+	const runA, runB = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	failedWithID := fmt.Sprintf("%-4096s", `{"id":"`+runA+`","boot_id":"`+thisBoot+`","error":"sync /x: input/output error"}`)
 	for _, tc := range []struct {
 		name, mark, record string // record is "-" for none
 		mode               os.FileMode
@@ -469,6 +497,36 @@ func TestServiceUpgradeWhichRunMarksCount(t *testing.T) {
 		want               string
 	}{
 		{"of this boot, and its record is there", runMark(thisBoot, record), blank, 0o600, thisBoot, ""},
+		{"with its own run ID in the record", runMarkWithID(thisBoot, record, runA), cleanRecord(runA, thisBoot), 0o600, thisBoot, ""},
+		{"with another run ID in the record", runMarkWithID(thisBoot, record, runA), cleanRecord(runB, thisBoot), 0o600, thisBoot, otherRunIDProblem(runA)},
+		{"with an earlier version's blank record and its run ID", runMarkWithID(thisBoot, record, runA), blank, 0o600, thisBoot, otherRunIDProblem(runA)},
+		{"with an earlier version's failed record and its run ID", runMarkWithID(thisBoot, record, runA),
+			fmt.Sprintf("%-4096s", `{"boot_id":"`+thisBoot+`","error":"sync x: input/output error"}`), 0o600, thisBoot, otherRunIDProblem(runA)},
+		{"with another record, its run ID and a local failed record", runMarkWithID(thisBoot, other, runA), failedWithID, 0o600, thisBoot, otherRecordProblem},
+		{"with a clean record with its failed registration", runMarkWithID(thisBoot, record, runA),
+			fmt.Sprintf("%-4096s", `{"id":"`+runA+`","boot_id":"`+thisBoot+`","failed_registration":"sha256:`+strings.Repeat("0", 64)+`"}`), 0o600, thisBoot,
+			"ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots"},
+		{"with a record whose run ID is a number", runMarkWithID(thisBoot, record, runA),
+			fmt.Sprintf("%-4096s", `{"id":123,"boot_id":"`+thisBoot+`"}`), 0o600, thisBoot, otherRunIDProblem(runA)},
+		{"with a run ID that is a number", `{"id":123,"boot_id":"` + thisBoot + `","runtime_record":"` + record + `"}`, blank, 0o600, thisBoot,
+			invalidRunIDProblem()},
+		{"with a record that is a list and its run ID", runMarkWithID(thisBoot, record, runA),
+			fmt.Sprintf("%-4096s", "[]"), 0o600, thisBoot, otherRunIDProblem(runA)},
+		{"with its run ID and its failed record", runMarkWithID(thisBoot, record, runA), failedWithID, 0o600, thisBoot,
+			"ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots"},
+		{"with its run ID and another record", runMarkWithID(thisBoot, other, runA), blank, 0o600, thisBoot, otherRecordProblem},
+		{"with a run ID of another form", runMarkWithID(thisBoot, record, "not-hex"), blank, 0o600, thisBoot, invalidRunIDProblem()},
+		{"with a run ID of another form and a failed record", runMarkWithID(thisBoot, record, "not-hex"), failedWithID, 0o600, thisBoot,
+			"ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots"},
+		{"an earlier boot's mark with its run ID and another failed record", runMarkWithID(earlierBoot, record, runA),
+			fmt.Sprintf("%-4096s", `{"id":"`+runB+`","boot_id":"`+thisBoot+`","error":"sync x: input/output error"}`), 0o600, thisBoot,
+			"ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots"},
+		{"with an empty run ID, as an earlier mark", runMarkWithID(thisBoot, record, ""), blank, 0o600, thisBoot, ""},
+		{"with no record and its run ID", runMarkWithID(thisBoot, record, runA), "-", 0o600, thisBoot, lostRecordProblem},
+		{"with an empty record and its run ID", runMarkWithID(thisBoot, record, runA), "", 0o600, thisBoot, lostRecordProblem},
+		{"an earlier mark with a record carrying a run ID", runMark(thisBoot, record), cleanRecord(runA, thisBoot), 0o600, thisBoot, ""},
+		{"an earlier mark with a failed record carrying a run ID", runMark(thisBoot, record), failedWithID, 0o600, thisBoot,
+			"ARS recorded a failed sync in /run/ars/ars-sync-state and must not write again before the host reboots"},
 		{"of this boot, and its record is gone", runMark(thisBoot, record), "-", 0o600, thisBoot, lostRecordProblem},
 		{"of this boot, and its record is empty", runMark(thisBoot, record), "", 0o600, thisBoot, lostRecordProblem},
 		{"of this boot, with another record", runMark(thisBoot, other), blank, 0o600, thisBoot, otherRecordProblem},
@@ -585,6 +643,7 @@ func TestServiceUpgradeKnowsHowARSRecordsAFailedSync(t *testing.T) {
 		{`^SYNC_UNDER_WAY = "(.*)"$`, "^\\s*SyncUnderWay\\s+string `json:\"([a-z_]+),omitempty\"`$"},
 		{`^RUN_MARK = "(.*)"$`, `^\s*(?:const )?runMarkName\s*= "(.*)"$`},
 		{`^RUN_MARK_RECORD = "(.*)"$`, "^\\s*\\w+\\s+string `json:\"(runtime_record)\"`$"},
+		{`^RUN_ID = "(.*)"$`, "^\\s*ID\\s+string `json:\"([a-z_]+),omitempty\"`$"},
 		{`^    left_in = content\.get\("(.*)"\)$`, "^\\s*BootID\\s+string `json:\"([a-z_]+)\"`$"},
 	} {
 		if got, want := value(upgrade, same.upgrade), value(durable, same.durable); got != want {

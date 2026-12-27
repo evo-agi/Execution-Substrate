@@ -347,6 +347,12 @@ prepare_spire_distribution "$SUPPORTED_LOCAL_PROOF_DIR/downloads/spire.tar.gz" "
 				t.Fatalf("pinned SPIRE distribution did not install %s: %v %q", name, err, data)
 			}
 		}
+		for _, name := range []string{"downloads", "spire", "spire/dist"} {
+			info, err := os.Lstat(filepath.Join(r.proof, name))
+			if err != nil || !info.IsDir() || info.Mode() != os.ModeDir|0o700 {
+				t.Fatalf("%s = %v (err=%v), want a directory of mode 0700", name, info, err)
+			}
+		}
 	})
 
 	// cp copies faithfully and then changes the prebuilt file, as a source
