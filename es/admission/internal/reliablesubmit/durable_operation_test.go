@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"testing"
 )
 
@@ -242,6 +243,30 @@ func TestDurableLatestOperationDescriptorValidationAndComparison(t *testing.T) {
 	if compareDurableLatestOperation(legacy, complete) != durableOperationReplayUnavailable {
 		t.Fatalf("legacy same-mutation descriptor did not fail closed as unavailable")
 	}
+}
+
+func TestDurableLatestOperationDescriptorEqualCoversEveryField(t *testing.T) {
+	f := newDurableFixture(t)
+	base := mustDurableOperationDescriptor(t, f.mutation)
+	rows := map[string]func(*durableLatestOperationDescriptor){
+		"mutation": func(d *durableLatestOperationDescriptor) { d.mutation = f.nextMut },
+		"kind":     func(d *durableLatestOperationDescriptor) { d.kind = durableOperationAssignRun },
+		"binding":  func(d *durableLatestOperationDescriptor) { d.binding.value[0] ^= 1 },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableLatestOperationDescriptor{}),
+		func(a, b durableLatestOperationDescriptor) bool { return a.equal(b) },
+		func(v durableLatestOperationDescriptor) durableLatestOperationDescriptor { return v.clone() }, base, rows)
+}
+
+func TestDurableOperationInputBindingEqualCoversEveryField(t *testing.T) {
+	base := durableOperationInputBinding{value: [durableOperationInputBindingLength]byte{1, 2, 3}, valid: true}
+	rows := map[string]func(*durableOperationInputBinding){
+		"value": func(b *durableOperationInputBinding) { b.value[0] ^= 1 },
+		"valid": func(b *durableOperationInputBinding) { b.valid = false },
+	}
+	requireEqualFieldRows(t, reflect.TypeOf(durableOperationInputBinding{}),
+		func(a, b durableOperationInputBinding) bool { return a.equal(b) },
+		func(v durableOperationInputBinding) durableOperationInputBinding { return v.clone() }, base, rows)
 }
 
 func TestDurableOperationFormattingDoesNotExposeRawInput(t *testing.T) {

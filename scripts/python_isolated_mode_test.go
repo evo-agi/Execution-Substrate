@@ -311,3 +311,45 @@ func TestScriptsPythonIsolatedModeCheckFindsEachForm(t *testing.T) {
 		}
 	}
 }
+
+// The service launcher reads paths from configs that the Go services read as
+// UTF-8, so every Python run in it is in UTF-8 mode, whatever the host's
+// locale: in the locale's own encoding it could check, make or mount another
+// folder than the one the service opens.
+func TestServiceLauncherRunsPythonInUTF8Mode(t *testing.T) {
+	const path = "scripts/internal/control_plane.sh"
+	raw, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, filepath.FromSlash(path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, others := pythonRunsOutsideUTF8Mode(string(raw))
+	if runs == 0 {
+		t.Fatalf("%s runs no Python; the check reads nothing", path)
+	}
+	for _, line := range others {
+		t.Errorf("%s:%d runs Python without -I -X utf8", path, line)
+	}
+	for _, source := range []string{"python3 -I - <<'PY'", "python3 -I -X utf8x -", "python3 -X utf8 -I -", "if ! python3 -I \"$helper\"; then", "python3 -I -X utf8 - && python3 -I -"} {
+		if _, others := pythonRunsOutsideUTF8Mode(source); len(others) != 1 {
+			t.Errorf("the check accepts %q", source)
+		}
+	}
+}
+
+// pythonRunsOutsideUTF8Mode counts the words python, python3 and python3.N
+// outside comments and returns the lines where one is not followed by
+// -I -X utf8.
+func pythonRunsOutsideUTF8Mode(text string) (runs int, others []int) {
+	for i, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		for _, word := range pythonWords(line) {
+			runs++
+			if !strings.HasPrefix(line[word[1]:], " -I -X utf8 ") {
+				others = append(others, i+1)
+			}
+		}
+	}
+	return runs, others
+}

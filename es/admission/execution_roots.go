@@ -602,7 +602,7 @@ func (roots *qualifiedExecutionRoots) probeStagedEntries(nestedFD int, owner exe
 }
 
 // probeStagedFile creates a regular file the way staging writes one
-// (stagingCustody.writeFileWithHookAndParentMode) and holds it to staging's
+// (stagingCustody.createFile) and holds it to staging's
 // checks.
 func probeStagedFile(parentFD int, mode os.FileMode, owner executionPlatformStateOwner, stagingDevice uint64) error {
 	fd, err := platformOpenAtNoFollow(parentFD, fmt.Sprintf("file-%04o", uint32(mode)), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL, uint32(mode.Perm()), true)

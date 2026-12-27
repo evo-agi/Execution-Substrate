@@ -147,13 +147,10 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 			addRetiredRuntimeProfile(doc)
 			addTwins(doc)
 		}, []string{droppedConfig, droppedGrants}, "runtime_profile must be"},
-		{"another profile's config", func(_ *testing.T, doc map[string]any) {
-			doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{"another": map[string]any{"enabled": true}}
-		}, func(doc map[string]any) {
-			another := doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["another"]
+		{"the agent profile's config", func(_ *testing.T, doc map[string]any) { addAgentRuntimeProfile(doc) }, func(doc map[string]any) {
 			addRetiredRuntimeProfile(doc)
-			doc["execution"].(map[string]any)["runtime_profiles"].(map[string]any)["another"] = another
-		}, []string{droppedConfig}, `unknown field "another"`},
+			addAgentRuntimeProfile(doc)
+		}, []string{droppedConfig}, ""},
 		{"all an earlier upgrade left", grantsFor("operator/local", "service/control-plane"), func(doc map[string]any) {
 			addRetiredRuntimeProfile(doc)
 			addTwins(doc)
@@ -235,6 +232,45 @@ func TestRemoteAlphaUpgradeESDropRetiredSettingsOnlyRemoves(t *testing.T) {
 			if got := mustRead(t, h.path(dropSettingsESConfig)); got != old {
 				t.Errorf("es.json after the restore:\n%s\nwant\n%s", got, old)
 			}
+		})
+	}
+}
+
+// addAgentRuntimeProfile adds the agent profile's config, as an owner enables
+// it, beside the config of the profiles doc has.
+func addAgentRuntimeProfile(doc map[string]any) {
+	execution := doc["execution"].(map[string]any)
+	if execution["runtime_profiles"] == nil {
+		execution["runtime_profiles"] = map[string]any{}
+	}
+	execution["runtime_profiles"].(map[string]any)["agent"] = map[string]any{
+		"enabled":             true,
+		"image":               "registry.example/agent@sha256:" + strings.Repeat("a", 64),
+		"max_timeout_seconds": 900,
+		"max_cpu":             1500,
+		"max_memory_mb":       2048,
+		"max_processes":       300,
+	}
+}
+
+// A file with nothing retired stays as it is, whatever its block of runtime
+// profiles holds.
+func TestRemoteAlphaUpgradeESDropRetiredSettingsLeavesOtherRuntimeProfilesAlone(t *testing.T) {
+	for name, edit := range map[string]func(map[string]any){
+		"no block":          func(map[string]any) {},
+		"an empty block":    func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = map[string]any{} },
+		"a null block":      func(doc map[string]any) { doc["execution"].(map[string]any)["runtime_profiles"] = nil },
+		"the agent profile": addAgentRuntimeProfile,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := httpsBoxESConfig(t)
+			edit(doc)
+			h := dropSettingsHost(t, jsonText(t, doc))
+			before := h.snapshot()
+			if report := dropSettings(t, h); len(report.Changes) != 0 || report.BackupDir != "" {
+				t.Errorf("reported %+v, want no change and no backup", report)
+			}
+			assertRestored(t, before, h.snapshot())
 		})
 	}
 }

@@ -176,7 +176,7 @@ func TestLinuxSetupTakesNomadFoldersBackWithoutAnACL(t *testing.T) {
 		requireFileMode(t, folder, mode)
 	}
 	nomadHCL := filepath.Join(config, "nomad.hcl")
-	requireRegularFile(t, nomadHCL, renderedNomadConfig(t, data, config)+"\n", 0o640)
+	requireRegularFile(t, nomadHCL, firstStartNomadConfig(t, data, config)+"\n", 0o640)
 	requireNoACL(t, nomadHCL)
 	if logged, err := os.ReadFile(chmodLog); err != nil || string(logged) != "640\n" {
 		t.Fatalf("the new nomad.hcl was created with mode %q before chmod (%v), want one chmod of a 0640 file", logged, err)

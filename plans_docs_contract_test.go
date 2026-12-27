@@ -62,6 +62,7 @@ const standingStep4BaseCommit = "0b9278ca74404b46b5e9f0e1701874b52687f5e8"
 
 const (
 	supportedLocalRootsHeading = "## Supported-local execution roots and launcher users"
+	servicePathsHeading        = "## Paths the services trust"
 	raHardeningHeading         = "## Remote Alpha Hardening History and Current Retirement"
 	milestone1Heading          = "## Milestone 1: Least-Privilege Runtime/Security Boundary Closeout"
 	raESConfigTLSPrepHeading   = "## Current Remote Alpha ES Config/TLS Ownership Prep Slice"
@@ -462,7 +463,7 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 		},
 		{
 			standingHostRuntimePath,
-			[]string{supportedLocalRootsHeading, raHardeningHeading, milestone1Heading, raESConfigTLSPrepHeading, raHostNetworkHeading},
+			[]string{supportedLocalRootsHeading, servicePathsHeading, raHardeningHeading, milestone1Heading, raESConfigTLSPrepHeading, raHostNetworkHeading},
 			[][2]string{
 				{"## Document Scope And Current Implementation", "#supported-local-execution-roots-and-launcher-users)"},
 				{"## Host And Runtime Boundary Rules", ")"},
@@ -524,8 +525,8 @@ func TestStandingRulesKeepPlansAuthority(t *testing.T) {
 			t.Errorf("the PLANS.md section \"## Host And Runtime Boundary Rules\" does not link the %s section %q as %s", standingHostRuntimePath, title, link)
 		}
 	}
-	if hostSections != 4 {
-		t.Errorf("%s has %d sections after the named slice rules, want 4", standingHostRuntimePath, hostSections)
+	if hostSections != 5 {
+		t.Errorf("%s has %d sections after the named slice rules, want 5", standingHostRuntimePath, hostSections)
 	}
 }
 
@@ -553,7 +554,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"so it collects only named, classified evidence files and never the workspace.",
 		}},
 		{standingAdmissionRulesPath, "B2 provider response limits", []string{
-			"Submit registration, projected-allocation list, and allocation-detail JSON use the existing 256 KiB transport boundary and one compatible JSON document",
+			"Submit registration and projected-allocation list JSON use the existing 256 KiB transport boundary and one compatible JSON document",
 			"Successful authenticated public Logs are opaque workload-output bytes of at most 64 MiB, the limit of `.docs/execution_lifecycle/contracts.md` section 8, and are not structured provider JSON. B2 selects no universal provider-response limit.",
 		}},
 		{standingAdmissionRulesPath, "B2 preparedAdmission redaction and assurance", []string{
@@ -618,7 +619,8 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingHostRuntimePath, "Hardening tranche: ES de-root limits", []string{
 			"ES config/TLS prep is applied and productized for the live host.",
-			"Archived v1 files may record that an earlier host had prepared ES writable roots, ran `es.service` as `User=es`, `Group=es`, `UMask=0027`, and passed bounded checks.",
+			"A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`. The ES upgrade refuses a host where the service runs as another user. Archived v1 files may record that an earlier host had prepared ES writable roots and passed bounded checks.",
+			"Those records are no proof that a given host is ready and give no permission to change a host. The retired routes cannot refresh them.",
 			"This tranche does not claim full ES/runtime de-root.",
 		}},
 		{standingHostRuntimePath, "Hardening tranche: retired planner and preserved boundaries", []string{
@@ -632,10 +634,13 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"This tranche may carry one disposable Remote Alpha Vault reset/rebootstrap operator script for the sealed-and-unrecoverable Shamir-key case.",
 			"The same helper may provide a non-destructive `--unseal-only` path for the case where the operator still has the Shamir unseal key;",
 		}},
-		{standingHostRuntimePath, "Milestone 1 name, archived service-user record and preserved boundaries", []string{
+		{standingHostRuntimePath, "Milestone 1 name, current ES service posture and preserved boundaries", []string{
 			"`Bounded slice rule`: Milestone 1 is named `least-privilege runtime/security boundary closeout`.",
-			"Archived v1 evidence records a prior long-lived `es.service` service-user change to `User=es`, `Group=es`, `UMask=0027`. That historical record is not a current invariant, current readiness proof, or migration authority.",
+			"A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`. The ES upgrade refuses a host where the service runs as another user. Archived v1 records cover the prior long-lived `es.service` service-user change to `User=es`, `Group=es`, `UMask=0027`. They are no proof that a given host is ready. They give no permission to change a host, and the retired routes cannot refresh them.",
 			"Milestone 1 preserves these current boundaries:",
+		}},
+		{".docs/system_overview/remote_supported_host_alpha.md", "Milestone 1 boundary reading ES service posture", []string{
+			"A supported host runs `es.service` as `User=es`, `Group=es`, `UMask=0027`. The ES upgrade refuses a host where the service runs as another user. Archived v1 evidence records bounded checks from an earlier hardening exercise. Those records are no proof that a given host is ready.",
 		}},
 		{standingHostRuntimePath, "Milestone 1 posture matrix", []string{
 			"| Surface | Posture | Rationale | Current evidence | Removal condition | Explicit non-claim | | --- | --- | --- | --- | --- | --- |",
@@ -683,7 +688,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 		}},
 		{standingWorkstreamsPath, "Workstream D planning direction", []string{
 			"## Workstream D decision record Current bounded planning direction:",
-			"Treat `id.conf` as current-CGS-v1 compatibility/config residue rather than as final repo-wide policy language.",
+			"Treat EGS `publication.version` as service-owned publication metadata, not transport/schema/API versioning.",
 		}},
 		{standingWorkstreamsPath, "Workstream F planning direction", []string{
 			"## Workstream F decision record No run has a workload identity today: the one that all runs shared is gone (F1 below, WI-3b). The runtime helper, its endpoint and the decisions on them in this record are what WI-3e builds on.",
@@ -712,7 +717,7 @@ func TestStandingRulesPinEachOtherwiseUncheckedRule(t *testing.T) {
 			"distinguish supported, bounded-fallback, and unsupported substrate states in operator output and runbooks",
 		}},
 		{standingWorkstreamsPath, "Workstream F F0 exclusions", []string{
-			"F0 keeps CGS authorize output, `id.conf`, `policy.id_conf_path`, `audit.policy_version`, CGS v1/v2 design docs,",
+			"F0 keeps EGS `publication.version`, EGS unsigned publication metadata, AGS `policy_decisions`, ARS blob mechanics, ES retained bundles,",
 			"and CP review/approval/checkpoint/finalization state outside runtime-identity and credential authority.",
 		}},
 	} {

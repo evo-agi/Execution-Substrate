@@ -1,6 +1,7 @@
 package admission
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -145,20 +146,12 @@ func (l executionPackageLayout) mountStageDir(index int) string {
 	return filepath.Join(l.mountsStageRootDir, fmt.Sprintf("%02d", index))
 }
 
-func (l executionPackageLayout) mountArchivePath(index int) string {
-	return filepath.Join(l.mountStageDir(index), executionPayloadArchiveName)
-}
-
 func (l executionPackageLayout) mountContentsDir(index int) string {
 	return filepath.Join(l.mountStageDir(index), "contents")
 }
 
 func (l executionPackageLayout) stageCapturedRuntimeSupportBinary(custody *stagingCustody, content []byte) error {
 	return custody.writeFile(executionRunStageDirName+"/platform/"+executionRuntimeSupportName, content, stableStageExecFileMode)
-}
-
-func pathJoin(elements ...string) string {
-	return filepath.ToSlash(filepath.Join(elements...))
 }
 
 func (l executionPackageLayout) runtimeMountSpecs(stagedMounts []stagedRuntimeMount) []any {
@@ -187,7 +180,7 @@ func (l executionPackageLayout) runtimeMountSpecs(stagedMounts []stagedRuntimeMo
 	return mounts
 }
 
-func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
+func materializeExecutionInputs(ctx context.Context, custody *stagingCustody, run resolvedRunProjection, material resolvedExecutionMaterial) (stagedExecutionInputs, *Error) {
 	stage := stagedExecutionInputs{layout: run.layout}
 	if err := stage.layout.stagePayload(custody, material.payloadBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
@@ -195,7 +188,7 @@ func materializeExecutionInputs(custody *stagingCustody, run resolvedRunProjecti
 	if err := stage.layout.stageCapturedRuntimeSupportBinary(custody, material.runtimeSupportBytes); err != nil {
 		return stagedExecutionInputs{}, &Error{Status: http.StatusInternalServerError, Code: codeSubmissionFailed, Message: "stage artifact payload failed"}
 	}
-	mounts, mountErr := materializeValidatedRuntimeMounts(custody, stage.layout, run.mounts, material.mounts)
+	mounts, mountErr := materializeValidatedRuntimeMounts(ctx, custody, stage.layout, run.mounts, material.mounts)
 	if mountErr != nil {
 		return stagedExecutionInputs{}, mountErr
 	}

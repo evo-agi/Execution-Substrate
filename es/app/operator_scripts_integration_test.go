@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -105,11 +106,12 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			BootstrapIssuerCommonName: fixture.bootstrapCACN,
 		},
 		Signer: egsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.egsKeyID,
-			PrivateKeyHex: fixture.egsPrivateKeyHex,
-			PublicKeyHex:  fixture.egsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.egsKeyID,
+			KeyName:      "egs-signing-1",
+			PublicKeyHex: fixture.egsPublicKeyHex,
 		},
+		SecretStore: fixture.egsStore.Config(),
 		RuntimeTrust: egscontract.RuntimeTrustPolicy{
 			SignerPolicy: egscontract.SignerPolicy{
 				AllowedSigners: []string{fixture.agsKeyID},
@@ -155,11 +157,12 @@ func TestBringupScriptUpCheckDownFullProfile(t *testing.T) {
 			},
 		},
 		Signer: agsconfig.SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         fixture.agsKeyID,
-			PrivateKeyHex: fixture.agsPrivateKeyHex,
-			PublicKeyHex:  fixture.agsPublicKeyHex,
+			Algorithm:    "ed25519",
+			KeyID:        fixture.agsKeyID,
+			KeyName:      "ags-signing-1",
+			PublicKeyHex: fixture.agsPublicKeyHex,
 		},
+		SecretStore: fixture.agsStore.Config(),
 	}
 
 	// Bring-up starts this Nomad from NOMAD_CONFIG, with the TLS material
@@ -471,10 +474,8 @@ func TestGenerateControlPlaneDockerfile(t *testing.T) {
 		"FROM golang:1.26.12-alpine3.24 AS build",
 		"ENV GOTOOLCHAIN=local",
 		"COPY go.sum ./",
-		"COPY cgs ./cgs",
 		"COPY internal ./internal",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o /out/ars ./cmd/ars",
-		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o /out/cgs ./cmd/cgs",
 		"CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -o /out/es-runtime-support ./cmd/es-runtime-support",
 		"COPY --from=build /out/es /usr/local/bin/es",
 		"COPY --from=build /out/es-runtime-support /usr/local/bin/es-runtime-support",
@@ -546,26 +547,213 @@ func TestHealthCheckScriptPrepareOnlyReportsSubmitSkipped(t *testing.T) {
 	}
 }
 
-// The image of an enabled agent profile must be in Docker, and Nomad must not
-// delete it once no run uses it.
+func TestRuntimeProfileImageReadinessRejectsMissingEnabledProfileImage(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then\n  printf 'missing image: %s\\n' \"$3\" >&2\n  exit 1\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
+	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
+		t.Fatalf("chmod fake docker: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_images_once "$ES_CONFIG"`)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"ES_CONFIG="+esConfigPath,
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected missing runtime profile image to fail, got output=%s", string(output))
+	}
+	text := string(output)
+	if !strings.Contains(text, "runtime profile image: missing registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected missing runtime profile image output, got %s", text)
+	}
+	if !strings.Contains(text, "execution.runtime_profiles.agent.image") {
+		t.Fatalf("expected config field in missing runtime profile image output, got %s", text)
+	}
+}
+
+func TestRuntimeProfileImageReadinessAcceptsPresentEnabledProfileImage(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ] && [ \"$3\" = registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]; then\n  exit 0\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
+	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
+		t.Fatalf("chmod fake docker: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_images_once "$ES_CONFIG"`)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"ES_CONFIG="+esConfigPath,
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected present runtime profile image to pass: %v output=%s", err, string(output))
+	}
+	if !strings.Contains(string(output), "runtime profile image: registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa present") {
+		t.Fatalf("expected present runtime profile image output, got %s", string(output))
+	}
+}
+
+func TestRuntimeProfileImageReadinessRequiresNomadDockerImageCleanupDisabled(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte(`#!/bin/sh
+printf '%s\n' '{"config":{"Client":{"Options":{"docker.cleanup.image":"false"}},"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":true}}}]}}'
+`))
+	if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
+		t.Fatalf("chmod fake curl: %v", err)
+	}
+
+	cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_image_gc_policy_once "$ES_CONFIG"`)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(),
+		"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"ES_CONFIG="+esConfigPath,
+		"NOMAD_ADDR=https://127.0.0.1:4646",
+		"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+		"NOMAD_TOKEN_FILE="+writeFakeNomadObserverTokenFile(t, rootDir),
+	)
+
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected missing nomad docker image cleanup guardrail to fail, got output=%s", string(output))
+	}
+	text := string(output)
+	if !strings.Contains(text, "runtime profile image durability: missing nomad docker plugin setting gc.image = false") {
+		t.Fatalf("expected missing docker cleanup guardrail output, got %s", text)
+	}
+	if !strings.Contains(text, "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+		t.Fatalf("expected enabled runtime profile image in output, got %s", text)
+	}
+}
+
+func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *testing.T) {
+	repoRoot := executionPlatformRepoRoot(t)
+	rootDir := t.TempDir()
+
+	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
+		"execution": map[string]any{
+			"runtime_profiles": map[string]any{
+				"agent": map[string]any{
+					"enabled": true,
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				},
+			},
+		},
+	})
+
+	fakeBinDir := filepath.Join(rootDir, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake bin dir: %v", err)
+	}
+	tokenFile := writeFakeNomadObserverTokenFile(t, rootDir)
+	// Nomad 2.1 reports the plugin's gc block as an object, Nomad 2.0 as a
+	// list holding one object; both shapes pass.
+	for name, agentSelf := range map[string]string{
+		"object (Nomad 2.1)":           `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":false}}}]}}`,
+		"one-element list (Nomad 2.0)": `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":[{"enabled":true}],"gc":[{"image":false}]}}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeCurlPath := writeBytesFile(t, fakeBinDir, "curl", []byte("#!/bin/sh\nprintf '%s\\n' '"+agentSelf+"'\n"))
+			if err := os.Chmod(fakeCurlPath, 0o755); err != nil {
+				t.Fatalf("chmod fake curl: %v", err)
+			}
+
+			cmd := exec.Command("bash", "-c", `source scripts/internal/bringup.sh; check_runtime_profile_image_gc_policy_once "$ES_CONFIG"`)
+			cmd.Dir = repoRoot
+			cmd.Env = append(os.Environ(),
+				"PATH="+fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"ES_CONFIG="+esConfigPath,
+				"NOMAD_ADDR=https://127.0.0.1:4646",
+				"NOMAD_CACERT="+writeUnusedNomadCACertFile(rootDir),
+				"NOMAD_TOKEN_FILE="+tokenFile,
+			)
+
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("expected disabled nomad docker image cleanup guardrail to pass: %v output=%s", err, string(output))
+			}
+			if !strings.Contains(string(output), "runtime profile image durability: nomad docker plugin gc.image=false") {
+				t.Fatalf("expected docker cleanup guardrail output, got %s", string(output))
+			}
+		})
+	}
+}
+
+// Only the image of a profile that is switched on is checked, and each message
+// names the setting it is about.
 func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	const deletesImages = `{"config":{"Plugins":[{"Name":"docker","Config":{"gc":{"image":true}}}]}}`
 
-	check := func(t *testing.T, function string, agent map[string]any, presentImage, agentSelf string) (string, error) {
+	check := func(t *testing.T, function string, agent map[string]any, presentImage string) (string, error) {
 		t.Helper()
 		rootDir := t.TempDir()
 		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
-			"execution": map[string]any{"runtime_profiles": map[string]any{"agent": agent}},
+			"execution": map[string]any{"runtime_profiles": map[string]any{
+				"agent": agent,
+			}},
 		})
 		fakeBinDir := filepath.Join(rootDir, "bin")
 		if err := os.Mkdir(fakeBinDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		for name, body := range map[string]string{
-			"docker": "#!/bin/sh\n[ \"$1 $2 $3\" = \"image inspect " + presentImage + "\" ]\n",
-			"curl":   "#!/bin/sh\nprintf '%s\\n' '" + agentSelf + "'\n",
+			"docker": "#!/bin/sh\n[ \"$1 $2\" = \"image inspect\" ] || exit 64\n[ \"$3\" = \"" + presentImage + "\" ]\n",
+			"curl":   "#!/bin/sh\nprintf '%s\\n' '{\"config\":{\"Plugins\":[{\"Name\":\"docker\",\"Config\":{\"gc\":{\"image\":true}}}]}}'\n",
 		} {
 			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
 				t.Fatal(err)
@@ -586,49 +774,52 @@ func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 	}
 
 	enabled := map[string]any{"enabled": true, "image": agentImage}
-	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage, deletesImages)
+	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage)
 	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") {
 		t.Fatalf("image present: %v %s", err, output)
 	}
 
-	output, err = check(t, "check_runtime_profile_images_once", enabled, "none", deletesImages)
-	if err == nil || !strings.Contains(output, "runtime profile image: missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
-		t.Fatalf("image missing: %v %s", err, output)
+	output, err = check(t, "check_runtime_profile_images_once", enabled, "none")
+	if err == nil || !strings.Contains(output, "missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
+		t.Fatalf("agent image missing: %v %s", err, output)
 	}
 
-	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage, deletesImages)
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage)
 	if err == nil || !strings.Contains(output, "missing execution.runtime_profiles.agent.image") {
 		t.Fatalf("agent profile without an image: %v %s", err, output)
 	}
 
-	for _, function := range []string{"check_runtime_profile_images_once", "check_runtime_profile_image_gc_policy_once"} {
-		output, err = check(t, function, map[string]any{"enabled": false, "image": agentImage}, "none", deletesImages)
-		if err != nil || strings.Contains(output, agentImage) {
-			t.Fatalf("%s with the agent profile switched off: %v %s", function, err, output)
-		}
+	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": false, "image": agentImage}, "none")
+	if err != nil || strings.Contains(output, agentImage) {
+		t.Fatalf("agent profile switched off: %v %s", err, output)
 	}
 
-	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage, deletesImages)
-	if err == nil || !strings.Contains(output, "runtime profile image durability: missing nomad docker plugin setting gc.image = false for enabled runtime profile image(s): "+agentImage+"\n") {
+	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage)
+	if err == nil || !strings.Contains(output, agentImage) || strings.Contains(output, "agent "+agentImage) {
 		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
 	}
-	// Nomad 2.1 reports the plugin's gc block as an object, Nomad 2.0 as a
-	// list holding one object; both shapes pass.
-	for name, agentSelf := range map[string]string{
-		"object (Nomad 2.1)":           `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":{"enabled":true},"gc":{"image":false}}}]}}`,
-		"one-element list (Nomad 2.0)": `{"config":{"Plugins":[{"Name":"docker","Config":{"volumes":[{"enabled":true}],"gc":[{"image":false}]}}]}}`,
-	} {
-		output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage, agentSelf)
-		if err != nil || !strings.Contains(output, "runtime profile image durability: nomad docker plugin gc.image=false") {
-			t.Fatalf("%s: Nomad keeps unused images: %v %s", name, err, output)
-		}
-	}
+}
+
+type fakeNomadHealthCheckOptions struct {
+	devMode        bool
+	nodeNetworks   []map[string]any
+	nodesBody      string
+	detailRequests *atomic.Int64
 }
 
 // runFullHealthCheckAgainstFakeNomad runs scripts/10_health_check.sh in the
 // full profile against real control-plane services and a fake pre-managed,
 // ACL-enforcing Nomad whose one ready node has the given networks.
 func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks []map[string]any) (string, error) {
+	t.Helper()
+	return runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+		devMode:      devMode,
+		nodeNetworks: nodeNetworks,
+		nodesBody:    `[{"ID":"node-1","Name":"fake-node","Status":"ready"}]`,
+	})
+}
+
+func runFullHealthCheckAgainstFakeNomadOptions(t *testing.T, options fakeNomadHealthCheckOptions) (string, error) {
 	t.Helper()
 	stack := startSubmitStackWithoutNomad(t)
 
@@ -663,6 +854,9 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 
 	nomadServer, nomadTLS := startNomadTLSStandIn(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/v1/node/") && options.detailRequests != nil {
+			options.detailRequests.Add(1)
+		}
 		switch r.URL.Path {
 		case "/v1/status/leader":
 			_ = json.NewEncoder(w).Encode("127.0.0.1:4647")
@@ -675,7 +869,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 		case "/v1/agent/self":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"config": map[string]any{
-					"DevMode":    devMode,
+					"DevMode":    options.devMode,
 					"Datacenter": "dc1",
 					"Server":     map[string]any{"Enabled": true},
 					"Client":     map[string]any{"Enabled": true, "Options": map[string]any{"driver.allowlist": "docker"}},
@@ -685,9 +879,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 				"stats": supportedNomadAgentStats(),
 			})
 		case "/v1/nodes":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"ID": "node-1", "Name": "fake-node", "Status": "ready"},
-			})
+			_, _ = io.WriteString(w, options.nodesBody)
 		case "/v1/node/node-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Attributes": map[string]any{
@@ -699,7 +891,7 @@ func runFullHealthCheckAgainstFakeNomad(t *testing.T, devMode bool, nodeNetworks
 						"HealthDescription": "Healthy",
 					},
 				},
-				"NodeResources": map[string]any{"Networks": nodeNetworks},
+				"NodeResources": map[string]any{"Networks": options.nodeNetworks},
 			})
 		default:
 			http.NotFound(w, r)
@@ -807,6 +999,102 @@ func TestHealthCheckScriptRejectsNomadNodeWithoutHostNetwork(t *testing.T) {
 	}
 	if strings.Contains(text, "supported-environment: supported") || strings.Contains(text, "agent is running in -dev mode") {
 		t.Fatalf("unexpected readiness output for a node without a host network: %s", text)
+	}
+}
+
+// ES supports one Nomad client node: its jobs mount folders of the host ES
+// prepared and name no node, so a second ready node could receive a run where
+// those folders do not exist. Readiness refuses more than one ready node
+// before it inspects node detail.
+func TestHealthCheckScriptRefusesMoreThanOneReadyNomadNode(t *testing.T) {
+	var detailRequests atomic.Int64
+	text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+		nodeNetworks: fakeNomadLoopbackHostNetworks,
+		nodesBody: `[{"ID":"node-1","Name":"fake-node","Status":"ready"},` +
+			`{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+		detailRequests: &detailRequests,
+	})
+	if err == nil {
+		t.Fatalf("expected full health check to reject two ready Nomad nodes, got output=%s", text)
+	}
+	if want := "nomad: 2 ready client nodes (fake-node, second-node); ES supports exactly one: stop the others"; !strings.Contains(text, want) {
+		t.Fatalf("expected %q in the health check output, got %s", want, text)
+	}
+	if got := detailRequests.Load(); got != 0 {
+		t.Fatalf("readiness made %d node detail requests before refusing two ready nodes, want 0", got)
+	}
+	if strings.Contains(text, "supported-environment: supported") {
+		t.Fatalf("unexpected readiness success for two ready nodes: %s", text)
+	}
+}
+
+// One ready node beside a node that is not ready is accepted, and readiness
+// inspects only the ready node's detail.
+func TestHealthCheckScriptAcceptsOneReadyNomadNodeBesideOneDown(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		otherNode string
+	}{
+		{"down node", `{"ID":"node-2","Name":"second-node","Status":"down"}`},
+		{"node with a non-string status", `{"ID":"node-2","Name":"second-node","Status":1}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var detailRequests atomic.Int64
+			text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+				nodeNetworks:   fakeNomadLoopbackHostNetworks,
+				nodesBody:      `[{"ID":"node-1","Name":"fake-node","Status":"ready"},` + test.otherNode + `]`,
+				detailRequests: &detailRequests,
+			})
+			if err != nil {
+				t.Fatalf("full health check with one ready node beside a %s failed: %v output=%s", test.name, err, text)
+			}
+			if want := "nomad: leader=127.0.0.1:4647 mode=non-dev ready_nodes=1 schedulable_nodes=1 fake-node:cpu.totalcompute=4000"; !strings.Contains(text, want) {
+				t.Fatalf("expected %q in the health check output, got %s", want, text)
+			}
+			if got := detailRequests.Load(); got != 1 {
+				t.Fatalf("readiness made %d node detail requests, want 1 for the ready node", got)
+			}
+			if !strings.Contains(text, "supported-environment: supported") {
+				t.Fatalf("expected supported environment output for one ready node, got %s", text)
+			}
+		})
+	}
+}
+
+// A node list that is empty, cannot be parsed or has the wrong type is
+// refused, and only nodes whose status is ready count (and name other ready
+// nodes by their ID when their name is missing or not a string).
+func TestHealthCheckScriptRefusesMalformedNomadNodeList(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		nodesBody string
+		want      string
+	}{
+		{"empty answer", "", "nomad: the node list could not be read"},
+		{"unparseable answer", "{not json", "nomad: the node list could not be read"},
+		{"node list is not a JSON list", "{}", "nomad: the node list is not a JSON list of objects"},
+		{"node list is null", "null", "nomad: the node list is not a JSON list of objects"},
+		{"node entry is not an object", `["ready"]`, "nomad: the node list is not a JSON list of objects"},
+		{"empty node list", `[]`, "nomad: no ready client nodes"},
+		{"ready nodes with missing or non-string names fall back to IDs",
+			`[{"ID":"node-1","Name":7,"Status":"ready"},{"ID":"node-2","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (node-1, node-2); ES supports exactly one: stop the others"},
+		{"ready node with no usable name or ID is unknown",
+			`[{"Status":"ready"},{"ID":"node-2","Name":"second-node","Status":"ready"}]`,
+			"nomad: 2 ready client nodes (unknown, second-node); ES supports exactly one: stop the others"},
+		{"ready node with a non-string ID is refused as missing an ID",
+			`[{"ID":7,"Name":"fake-node","Status":"ready"}]`,
+			"nomad: fake-node=missing-id"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			text, err := runFullHealthCheckAgainstFakeNomadOptions(t, fakeNomadHealthCheckOptions{
+				nodeNetworks: fakeNomadLoopbackHostNetworks,
+				nodesBody:    test.nodesBody,
+			})
+			if err == nil || !strings.Contains(text, test.want) {
+				t.Fatalf("health check with %s: %v output=%s", test.name, err, text)
+			}
+		})
 	}
 }
 
@@ -2312,10 +2600,10 @@ func linuxSetupFakeSudo(args []string, stdin io.Reader, stdout io.Writer, stderr
 	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "update"}) {
 		return linuxSetupFakeRecord("sudo apt-get update", stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "docker.io"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "ca-certificates", "curl", "git", "gnupg", "jq", "lsb-release", "openssh-client", "openssl", "python3", "software-properties-common", "unzip", "needrestart", "unattended-upgrades", "docker.io"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
-	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "nomad"}) {
+	if linuxSetupFakeArgsEqual(args, []string{"apt-get", "install", "-y", "vault"}) {
 		return linuxSetupFakeRecord("sudo "+strings.Join(args, " "), stderr)
 	}
 	if linuxSetupFakeArgsEqual(args, []string{"rm", "-rf", "/usr/local/go"}) {
@@ -3257,7 +3545,7 @@ printf 'unexpected go invocation: %s\n' "$*" >&2
 exit 64
 `)
 	}
-	for _, name := range []string{"openssl", "python3", "curl", "docker", "nomad"} {
+	for _, name := range []string{"openssl", "python3", "curl", "vault", "docker", "nomad"} {
 		writeOperatorTestExecutable(t, fakeBinDir, name, "#!/usr/bin/env bash\nprintf '"+name+" %s\\n' \"$*\" >> \"${SUPPORTED_LOCAL_FAKE_LEDGER:?}\"\nprintf 'unexpected "+name+" invocation: %s\\n' \"$*\" >&2\nexit 64\n")
 	}
 	if goVersion == "" {
@@ -3569,22 +3857,6 @@ func requireBringupCapabilities(t *testing.T) {
 	if err != nil || !strings.Contains(string(output), "bringup-host-loopback-ok") {
 		t.Skipf("slice 0 bringup requires Docker host networking that preserves host loopback; err=%v output=%s", err, string(output))
 	}
-}
-
-func executionLoopRunIDFromOutput(t *testing.T, output string) string {
-	t.Helper()
-
-	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(line, "execution: success run_id=") {
-			pieces := strings.Split(line, "run_id=")
-			if len(pieces) < 2 {
-				continue
-			}
-			return strings.Fields(pieces[1])[0]
-		}
-	}
-	t.Fatalf("expected execute-loop run_id in output, got %s", output)
-	return ""
 }
 
 func readExecutionLoopResultFromWorkdirBase(t *testing.T, workdirBase string) executionLoopResult {

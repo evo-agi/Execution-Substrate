@@ -48,7 +48,10 @@ admission-local pure Go model and tests in
 `es/admission/internal/reliablesubmit`. The current source-bearing persistence
 tranche extends that same private package with a backend-neutral claim-store
 port, durable semantic service, private durable-record codec, shared backend
-conformance tests, and a same-package SQLite implementation. The package remains
+conformance tests, and a same-package SQLite implementation. That port carries
+claims, replay-key use, progress writes, operational admission, operational
+writer turns, operational expiry and replay-object allocation; SQLite remains
+its only implementation. The package remains
 transport-neutral, unwired from submit, and unavailable through public runtime
 surfaces. It models opaque caller/key, effective-plan binding, phase, replay,
 disclosure, durable uniqueness, revision/CAS, and provider-effect ordering
@@ -342,17 +345,20 @@ bodies, dependency JSON and admission-policy payloads are each limited to
 per-mount compressed transport and extracted regular-file bodies to 8 MiB,
 with 32 MiB aggregate limits for each; complete decompressed tar streams to
 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes;
-and runtime support to one stable no-follow regular file of at most 32 MiB.
-These are per-submission limits, not a global
-capacity or concurrency guarantee. Configured staging and results roots require
-component-wise no-symlink qualification, distinct non-overlapping backing
+all mounts together to 4,096 files and folders, and each path in a mount
+archive to 64 names of at most 255 bytes; and runtime support to one stable
+no-follow regular file of at most 32 MiB. These are per-submission limits, not
+a global capacity or concurrency guarantee. Configured staging and results
+roots require component-wise no-symlink qualification, distinct non-overlapping backing
 objects, and startup behavioral capability checks when Submit is configured.
 A genuinely Submit-disabled service does not acquire run or staging effects.
 `BRINGUP_PROFILE=prepare-only` skips submit readiness and run effects, but the
 canonical generated service remains Submit-configured and still performs key
 loading and root capability qualification before listening.
 Root claim refuses every pre-existing object and never chowns, chmods, adopts,
-recurses through or deletes it. Two missing roots under the same deepest
+recurses through or deletes it; the private keyed handoff's claim of a stopped
+attempt's root is the one exception
+(`../execution_lifecycle/reliable_submit_operational_handoff.md`, section 5). Two missing roots under the same deepest
 existing lookup context reject before provisioning; roots with provably
 disjoint existing parents may be created one component at a time with the pair
 requalified after each creation. Cleanup may remove only an exact object whose
@@ -536,6 +542,15 @@ by themselves prove the later Nomad/Docker host mount, and captured in-memory
 bytes are not durable replay custody. Image tags do not prove immutable image
 content. One Nomad registration per unkeyed Submit does not deduplicate retries.
 
+One narrow exception is accepted and not implemented, to this rule and to every
+page that repeats it: once the time that the owner set for a finished run's
+output is over, or when the owner trims the record of that run, ES deletes the
+run's own output in the staging folder: its result files, and the log and the
+list of those files that ES's supervisor left. The conditions are those of the
+[run record](../execution_lifecycle/run_record.md), section 9. The right to
+delete comes from the owner, who set the time or trims the record, not from the
+end of the run or from its output. Everything else of a run root stays retained.
+
 **Acceptance boundaries selected on 2026-11-13:** the development-qualified
 source foundation above is an evidence disposition for the exact authenticated
 implementation and selected observations. It is not final product acceptance,
@@ -655,8 +670,8 @@ are not public or ordinary-log diagnostics. The three governed result-retention
 calls emit only `es result retention failed run_id=%s` with the validated public
 run ID.
 
-Submit registration, projected-allocation list, and allocation-detail JSON use
-the existing 256 KiB transport boundary and one compatible JSON document;
+Submit registration and projected-allocation list JSON use the existing 256 KiB
+transport boundary and one compatible JSON document;
 unknown provider fields remain accepted. `fetchJob` remains explicitly
 unbounded but one-document because Nomad job summaries echo `Task.Env` and the
 rest of the job, and no rule bounds that echo: caller-environment aggregates
@@ -708,9 +723,13 @@ edge-segment bytes plus expected nodes, and validation uses the expected tree
 plus one fixed read batch. Each observation is processed immediately and
 validation stops after at most the expected-child count plus one observed
 entry, so it never materializes or sorts the complete untrusted directory
-inventory. These are structural bounds, not exact Go heap, allocator, stack,
+inventory. The validation opens each directory from its held parent, never
+again from the root, so its work is linear in the staged objects however deep
+they are, and it holds one descriptor for each level of its current path. These
+are structural bounds, not exact Go heap, allocator, stack,
 descriptor, RSS, or secure-erasure claims. Each expected object's no-follow
-identity and policy is revalidated.
+identity and policy is revalidated, and each directory is checked once more
+after everything below it.
 Missing, replaced, malformed, duplicate, or unexpected descendants fail before
 Nomad without disclosing an unexpected child name.
 Regular expected children require link count exactly one; expected directories
@@ -734,15 +753,30 @@ following bounded slice rules without beginning the later semantic-plan repair:
   The complete decompressed tar stream is additionally bounded to 16 MiB per
   mount and 64 MiB aggregate before `archive/tar` parsing so headers, PAX/GNU
   extension records, names, padding, bodies, end records, and trailing
-  decompressed bytes share one budget. There is no separate ES 4096-entry or
-  4096-byte-name rule.
+  decompressed bytes share one budget.
+- All mounts of a request together hold at most 4,096 files and folders,
+  counting folders that only a path names, and an entry that names a folder
+  again once more. A path in a mount archive has at most 64 names of at most
+  255 bytes. A change to this work keeps staging and handoff validation linear
+  in the files and folders, and bounds any new cost that grows with depth.
+- A mount target is at most 1,024 bytes long, in names of at most 255 bytes.
+  One `argv` element, and one environment key with its equals sign and value,
+  is at most 131,071 bytes, the most Linux starts a program with.
+- ES stops staging and checking once a Submit has ended, and then starts no run.
+  A Submit ends when its caller leaves or sends more on the connection, and at
+  four fifths of `http.write_timeout_seconds`, so ES sends no run to Nomad once
+  it can tell that the caller will not get the answer.
+- `invocation.output_id` is at most 256 bytes long.
 - Runtime-support capture is limited to one stable no-follow regular file of at
   most 32 MiB.
 - Configured staging and results roots are qualified component-by-component
   without symlink traversal. Submit exclusively creates the descriptor-held
   run-root name and refuses every pre-existing object type. It never adopts,
   mutates, quarantines, renames, or recursively deletes a pre-existing run
-  root. General residue discovery and cleanup scanning remain prohibited. The
+  root. Only the private keyed handoff reuses one: it completes in place the
+  locked root that a stopped attempt at the same run left
+  (`../execution_lifecycle/reliable_submit_operational_handoff.md`, section
+  5). General residue discovery and cleanup scanning remain prohibited. The
   sole enumeration exception is the bounded operation-local direct-child
   completeness check immediately before handoff; it neither follows nor
   changes an unexpected entry.
@@ -751,7 +785,7 @@ following bounded slice rules without beginning the later semantic-plan repair:
   registration, successful registration, every terminal lifecycle state, and
   every result-publication outcome. Descriptor-close errors do not replace a
   primary failure or convert an accepted registration into a public failure.
-- `openStagingTree` may reopen a retained root read-only solely for result
+- `openStagingTreeFromQualifiedRoot` may reopen a retained root read-only solely for result
   packaging. Its handle exposes verification, read-only directory opening, and
   descriptor closure only; it grants no mutation, deletion, adoption, cleanup,
   quarantine, lifecycle, or reclamation authority.
@@ -762,7 +796,9 @@ following bounded slice rules without beginning the later semantic-plan repair:
 - Retained staging increases disk use, sensitive-material residence, capacity
   pressure, and operator burden. Automatic whole-run-root reclamation is not
   implemented; future reclamation requires a separately governed ES-owned
-  design and cannot be inferred from lifecycle or retained-result facts.
+  design and cannot be inferred from lifecycle or retained-result facts. The one
+  accepted exception, not implemented, is a finished run's own output
+  ([run record](../execution_lifecycle/run_record.md), section 9).
 - Retained-result publication constructs, validates, normalizes, and syncs a
   complete temporary bundle, then publishes it with the existing platform
   no-replace rename primitive. A conflict is idempotent success only after the
@@ -888,10 +924,11 @@ compressed byte-radix ledger. Labels are substring views into retained
 normalized entry names, branching is byte-keyed, ancestry is recognized only
 at `/` boundaries, and commit follows all fallible per-entry work. It retains
 existing namespace/error precedence and the 16/64-MiB complete decompressed-
-stream budgets without adding an ES name or entry cap. Reachable PAX/GNU and
+stream budgets, and counts the files and folders each name creates for the
+4,096 limit above. Reachable PAX/GNU and
 32,768-header EOF cases exercise production probe/commit counters. The pinned
 `archive/tar` implementation's 1-MiB hidden special-file processing ceiling is
-dependency behavior, not an ES resolved-name or entry-count policy.
+dependency behavior; ES's own limits on names and entries are lower.
 
 **App-fixture migration and local revalidation scope.** The positive app
 integration stack closes its test-fixture `Temporary compatibility edge` by
@@ -966,4 +1003,7 @@ no-key submit compatibility path, Nomad lifecycle authority, and the
 prohibition on a broad ES lifecycle store. The record of ES's admission
 decisions that the
 [Workstream D decision record](workstream_decisions.md#workstream-d-decision-record)
-accepts is not such a store: it says what ES decided, not what a run did.
+accepts is not such a store: it says what ES decided, not what a run did. The
+[run record](../execution_lifecycle/run_record.md), accepted and not implemented,
+does say what a run did. It is a narrow exception to that prohibition: it holds
+how a run began and how it ended, and no state in between.

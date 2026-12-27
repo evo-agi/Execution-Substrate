@@ -2,17 +2,13 @@ package publish
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 
-	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
 )
@@ -49,14 +45,7 @@ func publishAgainstRegistry(t *testing.T, blobStatus int, registerStatus int, re
 
 func publishToRegistryURL(t *testing.T, registryURL string, client *http.Client) (*Error, string) {
 	t.Helper()
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := sign.NewEd25519Signer("ags-artifact-fact-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, signer := newTestSigner(t, "ags-artifact-fact-signer")
 	baseURL, err := url.Parse(registryURL)
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +139,7 @@ func TestRegistrationBlobFailuresAreNotArtifactConflicts(t *testing.T) {
 		"referenced blob is not valid JSON": `{"error":"referenced blob is not valid JSON","artifact_digest":"` + artifactDigest + `","digest":"` + blob + `"}`,
 		"already registered, other digest":  alreadyRegisteredAnswer(testLabeledDigest("dd")),
 		"already registered, no digest":     `{"error":"artifact already registered with different digests"}`,
+		"already registered, bad digest":    `{"error":"artifact already registered with different digests","artifact_digest":"` + artifactDigest + `","digest":5}`,
 		"other spelling":                    `{"error":"Artifact already registered with different digests","artifact_digest":"` + artifactDigest + `"}`,
 		"empty body":                        ``,
 		"not JSON":                          `artifact already registered with different digests ` + artifactDigest,
@@ -158,7 +148,7 @@ func TestRegistrationBlobFailuresAreNotArtifactConflicts(t *testing.T) {
 		if derived != artifactDigest {
 			t.Fatalf("the publish derived %s, want %s", derived, artifactDigest)
 		}
-		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != codeDependencyError {
+		if publishErr == nil || publishErr.Status != http.StatusServiceUnavailable || publishErr.Code != "artifact_registry_unavailable" {
 			t.Fatalf("%s: got %+v, want 503 artifact_registry_unavailable", name, publishErr)
 		}
 		requireRegistryRefusalMessage(t, publishErr.Message, http.StatusConflict, "the registration of discovery record sha256:", body)

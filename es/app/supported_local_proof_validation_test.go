@@ -10,14 +10,16 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 // This runs scripts/72_supported_local_setup.sh on Linux against a real Nomad.
-// Setup starts no SPIRE and no Vault: no run has an identity.
+// Setup starts no SPIRE, and no Vault but the services' secret store: no run
+// has an identity.
 func TestSupportedLocalSetupScriptPreparesAHost(t *testing.T) {
-	for _, name := range []string{"go", "openssl", "python3", "curl"} {
+	for _, name := range []string{"go", "openssl", "python3", "curl", "vault"} {
 		if _, err := exec.LookPath(name); err != nil {
 			t.Skipf("supported-local setup validation requires %s: %v", name, err)
 		}
@@ -95,6 +97,14 @@ func TestSupportedLocalSetupScriptPreparesAHost(t *testing.T) {
 		"SUPPORTED_LOCAL_NOMAD_USER="+nomadUser.Username,
 		"SUPPORTED_LOCAL_NOMAD_ACL_DIR="+nomadACLDir,
 	)
+	// Setup starts the Vault that is the services' secret store in the
+	// background and leaves it running. The cleanup is registered before setup
+	// runs, so that a setup that fails after it started it does not leave it
+	// holding its port for the next run. A process that setup never started has
+	// no PID file.
+	t.Cleanup(func() {
+		stopProcessFromPIDFile(t, filepath.Join(proofDir, "secret-store.pid"))
+	})
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("run supported-local setup: %v output=%s", err, string(output))
@@ -199,4 +209,25 @@ func writeFakeCommand(t *testing.T, path string) {
 	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("write fake command %s: %v", path, err)
 	}
+}
+
+func stopProcessFromPIDFile(t *testing.T, pidPath string) {
+	t.Helper()
+
+	pidBytes, err := os.ReadFile(pidPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		t.Fatalf("read pid file %s: %v", pidPath, err)
+	}
+	pidValue, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatalf("parse pid file %s: %v", pidPath, err)
+	}
+	process, err := os.FindProcess(pidValue)
+	if err != nil {
+		t.Fatalf("find process %d: %v", pidValue, err)
+	}
+	_ = process.Kill()
 }

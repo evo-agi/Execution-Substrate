@@ -36,15 +36,26 @@ func TestESLauncherContainerUser(t *testing.T) {
 	// The generic path asks id for the effective UID, then the primary GID,
 	// before the image check, root creation and container calls.
 	const idCalls = "id -u\nid -g\n"
-	// The host check of state.dir gets the UID ES runs as: the caller's on
-	// the generic path, root's under the profile.
+	// The host check of ES's paths gets the UID ES runs as: the caller's on
+	// the generic path, root's under the profile, where it also runs as root
+	// when sudo asks for no password. It always gets the launcher's own UID.
+	launcher := " " + strconv.Itoa(os.Geteuid())
+	profileEvents := func(sudo string) string {
+		if os.Geteuid() == 0 {
+			sudo = ""
+		}
+		return "docker image\nroot-check check\n" + sudo + "paths-check 0" + launcher + "\ndocker rm\ndocker run\n"
+	}
 	genericEvents := func(uid string) string {
-		return idCalls + "docker image\nstate-check " + uid + "\ndocker rm\ndocker run\n"
+		return idCalls + "docker image\npaths-check " + uid + launcher + "\ndocker rm\ndocker run\n"
 	}
 
 	for _, test := range []struct {
 		name    string
 		profile bool
+		// sudoRefused makes the fake sudo ask for a password, which -n
+		// turns into a failure.
+		sudoRefused bool
 		// idMode selects the fake id's answers: "real" runs the host's id,
 		// "fake" prints fakeUID and fakeGID, "fail" exits 1.
 		idMode     string
@@ -58,7 +69,8 @@ func TestESLauncherContainerUser(t *testing.T) {
 	}{
 		{name: "generic path with the caller's IDs", idMode: "real", wantUser: callerUser, wantEvents: genericEvents(strconv.Itoa(os.Getuid()))},
 		{name: "generic path with a UID different from the GID", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: genericEvents("4242")},
-		{name: "service-root-v1 profile", profile: true, idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: "docker image\nroot-check check\nstate-check 0\ndocker rm\ndocker run\n"},
+		{name: "service-root-v1 profile", profile: true, idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: profileEvents("sudo true\nsudo python3\n")},
+		{name: "service-root-v1 profile without passwordless sudo", profile: true, sudoRefused: true, idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: profileEvents("sudo true\n")},
 		{name: "empty UID refused", idMode: "fake", fakeGID: "4343", wantEvents: idCalls, refusal: "id -u and id -g must print numeric IDs, got '' and 4343"},
 		{name: "user name with a digit refused", idMode: "fake", fakeUID: "staff1", fakeGID: "4343", wantEvents: idCalls, refusal: "id -u and id -g must print numeric IDs, got staff1 and 4343"},
 		{name: "group name with a digit refused", idMode: "fake", fakeUID: "4242", fakeGID: "staff1", wantEvents: idCalls, refusal: "id -u and id -g must print numeric IDs, got 4242 and staff1"},
@@ -102,9 +114,10 @@ func TestESLauncherContainerUser(t *testing.T) {
 			// answers only -u and -g; anything else fails with exit 96. The
 			// fake Python passes the profile's static root check, which needs
 			// 0:0 roots that a non-root test cannot create, and the host check
-			// of state.dir, which TestESLauncherChecksStateDirOnTheHost runs
-			// for real, recording the UID it gets; it runs everything else
-			// with the real interpreter.
+			// of ES's paths, which TestESLauncherChecksStateDirOnTheHost and
+			// TestLaunchersCheckServicePathsOnTheHost run for real, recording
+			// the UIDs it gets; it runs everything else with the real
+			// interpreter. The fake sudo runs its command as the caller.
 			for name, body := range map[string]string{
 				"id": `#!/bin/sh
 printf 'id %s\n' "$*" >> "$LAUNCHER_EVENTS"
@@ -128,16 +141,23 @@ esac
 exit 97
 `,
 				"python3": `#!/bin/sh
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$LAUNCHER_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
-  printf 'root-check %s\n' "$3" >> "$LAUNCHER_EVENTS"
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$LAUNCHER_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
+  printf 'root-check %s\n' "$5" >> "$LAUNCHER_EVENTS"
   exit 0
 fi
-if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$LAUNCHER_REPO/scripts/internal/es_state_dir_host_check.py" ]; then
-  [ "$#" -eq 6 ] && [ "$5" = "$ES_CONFIG" ] || exit 95
-  printf 'state-check %s\n' "$6" >> "$LAUNCHER_EVENTS"
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$LAUNCHER_REPO/scripts/internal/service_paths_host_check.py" ]; then
+  [ "$#" -eq 8 ] && [ "$5" = es ] && [ "$6" = "$ES_CONFIG" ] || exit 95
+  printf 'paths-check %s %s\n' "$7" "$8" >> "$LAUNCHER_EVENTS"
   exit 0
 fi
 exec "$LAUNCHER_REAL_PYTHON" "$@"
+`,
+				"sudo": `#!/bin/sh
+[ "${1:-}" = -n ] || exit 94
+shift
+printf 'sudo %s\n' "$1" >> "$LAUNCHER_EVENTS"
+[ -z "$LAUNCHER_SUDO_REFUSED" ] || exit 1
+exec "$@"
 `,
 			} {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o700); err != nil {
@@ -153,6 +173,7 @@ exec "$LAUNCHER_REAL_PYTHON" "$@"
 				"LAUNCHER_REAL_ID=" + realID, "LAUNCHER_ID_MODE=" + test.idMode,
 				"LAUNCHER_FAKE_UID=" + test.fakeUID, "LAUNCHER_FAKE_GID=" + test.fakeGID,
 				"ES_CONFIG=" + config,
+				"LAUNCHER_SUDO_REFUSED=" + map[bool]string{true: "1"}[test.sudoRefused],
 				"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
 				"CONTROL_PLANE_IMAGE=execution-substrate/control-plane:supported-local",
 				"CONTROL_PLANE_IMAGE_BUILD=never", "CONTROL_PLANE_TARGETARCH=amd64",

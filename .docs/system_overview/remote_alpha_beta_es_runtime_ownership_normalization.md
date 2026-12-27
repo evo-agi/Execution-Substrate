@@ -25,7 +25,11 @@ successful, absent, conflicting, or failed.
 Automatic whole-run-root reclamation is not implemented. Governed staging
 reclamation is an ES-owned `Reopened redesign seam`. It must address disk and
 capacity pressure, sensitive-material residence, and operator burden without
-deriving deletion authority from lifecycle or result facts.
+deriving deletion authority from lifecycle or result facts. One exception is
+accepted and not implemented: the
+[run record](../execution_lifecycle/run_record.md), section 9, deletes a finished
+run's own output there once the time that the owner set for it is over, or
+when the owner trims the record.
 
 ## Historical v1 treatment
 
@@ -81,7 +85,7 @@ or any future reclamation decision.
 | --- | --- | --- | --- |
 | `run/platform` | ES-owned platform subtree; the companion could widen only the traversal/readability needed for the fixed workload to reach `run/work` and read non-secret trust files. | Restore restrictive ES-owned modes; never make the subtree workload-writable. | The ownership and helper-private rationale remains useful. No state here authorizes staging deletion. |
 | `run/work` | Companion-created transient tree owned by workload `10000:10000` after archive sanitization. | Normalize to a stable numeric owner for bounded diagnostics. | Runtime behavior remains distinct from long-lived ES privilege. The whole run root is retained on every outcome. |
-| `run/result` | Workload-writable result subtree, owner-writable and not world-writable. | Normalize allowed regular files/directories so ES can package opaque results fail-closed. | `openStagingTree` may read the retained tree for packaging only. Result success or failure cannot clean the run root. |
+| `run/result` | Workload-writable result subtree, owner-writable and not world-writable. | Normalize allowed regular files/directories so ES can package opaque results fail-closed. | `openStagingTreeFromQualifiedRoot` may read the retained tree for packaging only. Result success or failure cannot clean the run root. |
 | Retained result bundle | Absent during the task. | ES publishes an owner/mode-normalized opaque bundle under the separate results root with no-replace semantics. | Active result storage remains separate from staging and confers no staging mutation authority. |
 | Ownership-normalization marker | Helper-private evidence under `run/platform`, not workload-authored lifecycle truth. | A validator could combine marker shape with direct filesystem checks; the marker alone was never sufficient. | Archived v1 projections expose only schema, bytes, digest, historical-only, and `authority: none`. An internal marker may be read under existing result validation but cannot authorize cleanup. |
 

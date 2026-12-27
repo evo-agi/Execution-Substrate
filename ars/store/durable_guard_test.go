@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -34,13 +35,21 @@ var osFileWriters = map[string]bool{
 	"NewFile": true, "OpenRoot": true, "OpenInRoot": true, "CopyFS": true,
 }
 
+// durableWriteSyscallNames are the names of package syscall that the file at
+// durableWriteFile may use, and no others: O_NOFOLLOW opens the runtime record
+// without following a link, and the rest take its exclusive lock. None of
+// them creates, writes or renames a file.
+var durableWriteSyscallNames = map[string]bool{
+	"O_NOFOLLOW": true, "Flock": true, "LOCK_EX": true, "LOCK_NB": true, "EWOULDBLOCK": true,
+}
+
 // durableWriteViolations returns, for one Go source file, every way it could
 // write a file without WriteFileAtomically: a use of one of osFileWriters,
 // also through an import alias or as a function value; a dot import of os,
 // which hides those uses; any import of io/ioutil, whose WriteFile and
 // TempFile write files; and any use of syscall or golang.org/x/sys/unix other
 // than a signal constant (SIG...), which reach the system calls directly.
-// A file at durableWriteFile may use os's writers.
+// A file at durableWriteFile may use os's writers and durableWriteSyscallNames.
 func durableWriteViolations(t *testing.T, rel string, src []byte) []string {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), rel, src, parser.SkipObjectResolution)
@@ -92,9 +101,7 @@ func durableWriteViolations(t *testing.T, rel string, src []byte) []string {
 		if osNames[ident.Name] && osFileWriters[selector.Sel.Name] && rel != durableWriteFile {
 			violations = append(violations, rel+": uses os."+selector.Sel.Name)
 		}
-		// durable.go may name syscall.O_NOFOLLOW, which opens the runtime
-		// record without following a link; nothing else of syscall.
-		if importPath, ok := rawNames[ident.Name]; ok && !strings.HasPrefix(selector.Sel.Name, "SIG") && !(rel == durableWriteFile && importPath == "syscall" && selector.Sel.Name == "O_NOFOLLOW") {
+		if importPath, ok := rawNames[ident.Name]; ok && !strings.HasPrefix(selector.Sel.Name, "SIG") && !(rel == durableWriteFile && importPath == "syscall" && durableWriteSyscallNames[selector.Sel.Name]) {
 			violations = append(violations, rel+": uses "+importPath+"."+selector.Sel.Name)
 		}
 		return true
@@ -116,8 +123,8 @@ func durableGuardRepoRoot(t *testing.T) string {
 // ARS write path can skip its syncs. The rule reads source text, so it pins
 // the ordinary ways to write a file from Go; a write inside a package outside
 // ars/ that ARS calls is not checked (today ARS imports only internal/callerauth,
-// internal/callerallowlist, internal/httpx and internal/observability, and none
-// writes files).
+// internal/callerallowlist, internal/httpx, internal/observability and
+// internal/pathtrust, and none writes files).
 func TestEveryARSWriteGoesThroughTheDurableWriter(t *testing.T) {
 	root := durableGuardRepoRoot(t)
 	var files []string
@@ -209,16 +216,35 @@ func TestDurableWriteGuardRefusesTheWaysAroundIt(t *testing.T) {
 	if got := durableWriteViolations(t, durableWriteFile, []byte(allowed)); len(got) != 0 {
 		t.Errorf("the guard refused os.Rename or syscall.O_NOFOLLOW in %s: %v", durableWriteFile, got)
 	}
-	// The one syscall name durable.go may use is that name, from syscall,
-	// in durable.go.
-	for name, c := range map[string]struct{ file, src string }{
-		"O_NOFOLLOW elsewhere": {"ars/store/elsewhere.go", "package p\nimport \"syscall\"\nvar flag = syscall.O_NOFOLLOW\n"},
-		"another syscall name": {durableWriteFile, "package store\nimport \"syscall\"\nfunc f() { _ = syscall.Rename(\"x\", \"y\") }\n"},
-		"O_NOFOLLOW from unix": {durableWriteFile, "package store\nimport \"golang.org/x/sys/unix\"\nvar flag = unix.O_NOFOLLOW\n"},
-		"another O_ name":      {durableWriteFile, "package store\nimport \"syscall\"\nvar flag = syscall.O_TRUNC\n"},
+	// Each syscall name durable.go may use is accepted from syscall, in
+	// durable.go only, and durable.go uses it: no exemption is left over.
+	durable, err := os.ReadFile(filepath.Join(durableGuardRepoRoot(t), filepath.FromSlash(durableWriteFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range durableWriteSyscallNames {
+		fromSyscall := []byte("package p\nimport \"syscall\"\nvar used = syscall." + name + "\n")
+		if got := durableWriteViolations(t, durableWriteFile, fromSyscall); len(got) != 0 {
+			t.Errorf("the guard refused syscall.%s in %s: %v", name, durableWriteFile, got)
+		}
+		if got := durableWriteViolations(t, "ars/store/elsewhere.go", fromSyscall); len(got) != 1 {
+			t.Errorf("syscall.%s outside %s: the guard found %v, want exactly one refusal", name, durableWriteFile, got)
+		}
+		fromUnix := []byte("package store\nimport \"golang.org/x/sys/unix\"\nvar used = unix." + name + "\n")
+		if got := durableWriteViolations(t, durableWriteFile, fromUnix); len(got) != 1 {
+			t.Errorf("unix.%s in %s: the guard found %v, want exactly one refusal", name, durableWriteFile, got)
+		}
+		if !regexp.MustCompile(`\bsyscall\.` + name + `\b`).Match(durable) {
+			t.Errorf("%s does not use syscall.%s; remove it from durableWriteSyscallNames", durableWriteFile, name)
+		}
+	}
+	for name, src := range map[string]string{
+		"another syscall name": "package store\nimport \"syscall\"\nfunc f() { _ = syscall.Rename(\"x\", \"y\") }\n",
+		"another O_ name":      "package store\nimport \"syscall\"\nvar flag = syscall.O_TRUNC\n",
+		"another lock call":    "package store\nimport \"syscall\"\nfunc f() error { return syscall.FcntlFlock(3, 0, nil) }\n",
 	} {
-		if got := durableWriteViolations(t, c.file, []byte(c.src)); len(got) != 1 {
-			t.Errorf("%s: the guard found %v in %s, want exactly one refusal", name, got, c.file)
+		if got := durableWriteViolations(t, durableWriteFile, []byte(src)); len(got) != 1 {
+			t.Errorf("%s: the guard found %v in %s, want exactly one refusal", name, got, durableWriteFile)
 		}
 	}
 }

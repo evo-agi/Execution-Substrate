@@ -78,6 +78,7 @@ print(json.dumps(R, sort_keys=True))
 `
 
 func TestRemoteAlphaSPIREAgentCommandTimeoutOutputCapAndLockOwner(t *testing.T) {
+	// Not parallel: it measures command time against a one-second timeout and checks elapsed time.
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)
@@ -174,6 +175,7 @@ print(json.dumps(out))
 `
 
 func TestRemoteAlphaSPIREAgentCollectOutputStopsWhatRunsPastItsLimits(t *testing.T) {
+	// Not parallel: it measures child command time against one- and five-second timeouts.
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skipf("needs python3: %v", err)

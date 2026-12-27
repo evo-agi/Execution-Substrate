@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"execution-substrate/internal/contracts/signedstatement"
 )
 
 // RuntimeTrustPolicy is the signed runtime trust payload that EGS publishes
@@ -66,8 +68,18 @@ func (m RuntimeTrustPolicy) Normalized() RuntimeTrustPolicy {
 	}
 }
 
-// CanonicalBytes returns the signed runtime trust payload. EGS-owned
-// publication metadata is intentionally excluded.
+// SignedBytes returns what EGS signs: the statement about the payload's
+// canonical bytes.
+func (m RuntimeTrustPolicy) SignedBytes() ([]byte, error) {
+	canonical, err := m.CanonicalBytes()
+	if err != nil {
+		return nil, err
+	}
+	return signedstatement.Bytes(signedstatement.RuntimeTrust, canonical)
+}
+
+// CanonicalBytes returns the runtime trust payload that EGS vouches for.
+// EGS-owned publication metadata is intentionally excluded.
 func (m RuntimeTrustPolicy) CanonicalBytes() ([]byte, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err

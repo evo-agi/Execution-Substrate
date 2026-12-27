@@ -13,7 +13,10 @@ import (
 // or setup path changes them here and in the document together.
 var retirementSentences = map[string][]string{
 	".docs/execution_lifecycle/contracts.md": {
-		"A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, or names `agent/v1` on a host whose config enables it.",
+		"A request leaves `execution_substrate.runtime_profile` out, or empty, to run on `static-script/default`, or names `agent/v1` where the owner has enabled it.",
+		"| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |",
+		"| Unsupported, disabled, or invalid runtime profile selection | `400` | `unsupported_runtime_profile` |",
+		"| Unsupported, disabled, or invalid runtime profile selection | `:prepare`, `:submit` | `400` | JSON | `unsupported_runtime_profile` |",
 		"A client may consume and interpret retrieved bytes semantically, but ES storage layout, retention mechanics, and result availability do not become a client's materialization, checkpoint, review, finalization, or run-control state.",
 		"A client may preflight or render ES policy decisions, but no client is the final ES gate.",
 		"\"id\": \"release-bot-default\", \"publisher_principal\": \"spiffe://execution.internal/service/release-bot\", \"caller_principal\": \"spiffe://execution.internal/service/release-bot\", \"signer_key_id\": \"<AGS evidence signing key ID>\", \"artifact_type\": \"static-script\", \"runtime_profile\": \"static-script/default\", \"workload_identity\": \"codex-agent\", \"egress_lane\": \"unrestricted\"",
@@ -27,8 +30,9 @@ var retirementSentences = map[string][]string{
 		"The governed sequencing for a caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs.",
 		"It exists so a client or an infrastructure manager can fail fast when a pointed-at ES instance does not declare the current producer contract before a high-value run is submitted.",
 		"The declaration is a narrow compatibility-gate surface for the current governed-execution producer path.",
-		"Omitted or empty means `static-script/default`; `agent/v1` opts in to the agent runtime profile (section 6).",
 		"A runtime profile that needs a credential (ES has none today), with no effective identity, is refused by `execution-substrate.admission.workload-identity-grant/v1` with `403`, reason code `workload_identity_not_granted` and safe message `workload identity not granted by admission policy`.",
+		"Omitted or empty keeps the default current `static-script` runtime behavior; `agent/v1` opts in to the agent runtime profile (section 6).",
+		"In the repo-owned supported-local runtime surface, submit-readiness for an enabled agent profile also requires the configured image to be present and Nomad Docker image garbage collection to be disabled through the Docker plugin's `gc { image = false }`, so repeated client runs from the same prepared environment are not invalidated merely by Nomad's stopped-task image cleanup.",
 		"The supported-local setup accepts, from a trusted operator, the two non-secret IDs and a reference to an external key file on the host that runs ES.",
 		"It rejects lexically unsafe placement before setup effects, and neither provisions nor reads the key bytes.",
 		"The proof workspace requires a clean single-leading-slash absolute non-root path; root and either direction of key/scope containment are rejected before setup effects.",
@@ -52,7 +56,7 @@ var retirementSentences = map[string][]string{
 		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` remains an explicit compatibility edge on a reopened ES runtime/package seam.",
 		"| Current governed path consumption | `temporary compatibility edge` | Preserve AGS publish plus ES contract/prepare/submit/status/logs/result/cancel over HTTPS+mTLS for current clients without importing a consumer's orchestration grammar into ES. |",
 		"| Current governed execution client path | Preserve the governed execution path that clients use while Workstream C clarifies ES-owned public semantics. | AGS publish plus ES `GET /v1/executions:contract`, `POST /v1/executions:prepare`, `POST /v1/executions:submit`, `GET /v1/executions/{run_id}/status`, `GET /v1/executions/{run_id}/logs`, `GET /v1/executions/{run_id}/result`, and `POST /v1/executions/{run_id}:cancel` over HTTPS+mTLS only. | ES public execution contract and ES consumer boundary. | `system-visible` | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |",
-		"| `invocation.annotations[\"execution_substrate.runtime_profile\"]` | Preserve runtime-profile selection by annotation without widening it into a package-kind redesign. | Annotation-selected ES runtime-profile choice only; `static-script/default` is selected by leaving the annotation out, `agent/v1` by naming it. | ES request contract and ES runtime-boundary contract. | `system-visible` | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and coordinated compatibility/versioning plan are documented first. |",
+		"| `invocation.annotations[\"execution_substrate.runtime_profile\"]` | Preserve runtime-profile selection by annotation without widening it into a package-kind redesign. | Annotation-selected ES runtime-profile choice only; leaving the annotation out selects `static-script/default`. | ES request contract and ES runtime-boundary contract. | `system-visible` | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and coordinated compatibility/versioning plan are documented first. |",
 		"| Current `authority_handoff` field names and evidence-source labels | Preserve the current client-visible runtime handoff evidence vocabulary while the request/runtime-identity seam remains open. | Submit/status `authority_handoff` JSON field names, nested shape, and evidence labels only. | ES public execution contract and ES runtime handoff boundary. | `system-visible` | Remove or change only after a documented replacement handoff vocabulary and explicit compatibility/versioning plan exist. |",
 		"Public structural reliable-request refusal, unkeyed Submit, authentication-before-existence-disclosure, conflict privacy and bounded client compatibility remain current invariants.",
 		"Any change that breaks the current client path, runtime-profile annotation, `authority_handoff` vocabulary, `outcome_evidence` vocabulary, or current result-route path/lookup/`application/gzip` bundle behavior requires an explicit compatibility, drain, migration, or versioning plan first.",
@@ -64,15 +68,17 @@ var retirementSentences = map[string][]string{
 	".docs/execution_lifecycle/implementation.md": {
 		"| `es/admission/runtimeprofile.go` | Runtime-profile selection, the profile's image and artifact type, and the owner's limits of `agent/v1` | Package-kind redesign, lifecycle semantics, secret brokerage | This keeps the one place that names ES's runtime profiles small |",
 		"ES `/health` remains admission-oriented only; the operator bring-up/check path layers, for the full profile, ES submit-config, Docker, and Nomad checks on top before declaring submit readiness.",
-		"Structural presence of the authority plan represents applicability.",
+		"Structural presence of the authority plan represents applicability, and its one flag says that a run has no identity.",
 		"default executions use `execution.base_image`",
+		"For repo-owned readiness checks, an enabled `agent/v1` profile also requires the configured image to be present in the Docker daemon used by Nomad before `submit-ready` is claimed.",
+		"For that supported-local runtime-profile surface, readiness also requires Nomad's Docker plugin to report `gc.image = false`. ES-supported readiness must not claim repeated-run durability while Nomad can remove that image after stopped allocations.",
 		"Supported-local setup renders stable non-secret store/key IDs and an external key-file reference into ES configuration only after a lexical preflight; it reads no key bytes.",
 		"A `bash -s -- setup` stdin transport must dispatch the unmodified setup file once with explicit repository-root input.",
 		"Its preflight requires a clean single-leading-slash non-root spelling for the proof workspace, and rejects key/scope overlap before any workspace write.",
 		"The same operator-script coverage now also confirms that the readiness helper distinguishes service health, prepare-ready state, and full submit-ready state instead of treating ES `/health` as sufficient on its own.",
-		"Runtime-profile unit coverage confirms that an omitted or empty annotation selects `static-script/default`, and that `:prepare` and `:submit` refuse every other value, the retired `control-plane-normal-shell/v1` included.",
+		"Runtime-profile unit coverage confirms that an omitted or empty annotation selects `static-script/default`, that `agent/v1` selects the agent profile where it is enabled, and that `:prepare` and `:submit` refuse every other value, the retired `control-plane-normal-shell/v1` included.",
 		"Result integration coverage confirms an allowed caller can submit a current-slice static-script workload, wait for terminal status, fetch the retained result bundle while the same staging root remains, receive `404 result_not_found` for terminal runs with no result files, receive `403` as a disallowed caller, and repeat result fetches idempotently.",
-		"`scripts/10_health_check.sh` is the unified readiness verifier for service health, Nomad, and Docker.",
+		"`scripts/10_health_check.sh` is the unified readiness verifier for service health, Nomad, Docker, and the image of an enabled `agent/v1` profile.",
 	},
 	".docs/execution_lifecycle/outside_observer_protocol.md": {
 		"The runtime-profile selection annotation remains a **Temporary compatibility edge** with the reason, scope, and removal condition in the existing lifecycle contracts.",
@@ -108,7 +114,7 @@ var retirementSentences = map[string][]string{
 		"`GET /v1/executions:contract` is active today as a narrow producer compatibility declaration for the current governed-execution path.",
 	},
 	".docs/system_overview/boundaries.md": {
-		"Current authority handoff is unconditional; the semantic plan has no applicability flag.",
+		"Current authority handoff is unconditional; the semantic plan's one flag says that a run has no identity.",
 		"Its documents, examples, probes, or proof-harness expectations must be treated as consumer compatibility inputs unless `PLANS.md` explicitly promotes a rule into ES-owned semantics.",
 		"It preserves ES-owned async submit through Nomad, bounded submit receipts without Control Plane run-control grammar, non-secret `authority_handoff` evidence, and status/logs/result/cancel compatibility.",
 		"The `execution_substrate.runtime_profile` annotation remains preserved unless an explicit migration/versioning plan exists.",
@@ -129,9 +135,9 @@ var retirementSentences = map[string][]string{
 		"`execution.runtime_profiles.control_plane_normal_shell`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows:",
 		"ES refuses to start with an `es.json` that still has it.",
 		"`sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes it out of a Remote Alpha box's `es.json`, with the workload grants for that profile, and adds nothing.",
-		"for fresh Linux workload-zone VMs, `scripts/70_linux_setup.sh` now installs Docker, Nomad, and Go, writes the current single-node `/etc/nomad.d/nomad.hcl` with bind mounts enabled and Nomad Docker image cleanup disabled, and then tries to qualify the root-managed `nomad.service` baseline",
-		"submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and at least one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network",
-		"Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`; readiness does not check this setting)",
+		"for fresh Linux workload-zone VMs, `scripts/70_linux_setup.sh` now installs Docker, Vault, Go, the pinned Nomad release and the weekly update window ([Host Updates](remote_supported_host_alpha.md#host-updates)), writes the current single-node `/etc/nomad.d/nomad.hcl` with bind mounts enabled and Nomad Docker image cleanup disabled, and then tries to qualify the root-managed `nomad.service` baseline",
+		"submit-ready: prepare-ready plus ES submit config present (including a `nomad.token_file` that is a regular 0400/0600 file), Nomad presenting the pinned certificate over TLS 1.3 with at least 14 days of validity left, Docker available, the image of an enabled `agent/v1` profile present and protected from Nomad's image cleanup, Nomad leader present, Nomad enforcing ACLs with no anonymous policy (read with the observer token named by `NOMAD_TOKEN_FILE`), and exactly one ready Nomad client node that exposes positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network",
+		"Nomad Docker image garbage collection disabled in that block through `gc { image = false }`, so Nomad does not remove a local image after a stopped allocation (the supported config no longer writes the older `client.options` keys `docker.cleanup.image` and `docker.volumes.enabled`; readiness checks this setting only while `agent/v1` is enabled, in the plugin block, which Nomad 2.1 reports as an object and Nomad 2.0 as a list holding one object; both are accepted)",
 		"`scripts/72_supported_local_setup.sh setup` is the guest-side repo-owned proof-environment helper; it writes the current Dockerfile/TLS/config assets, installs the `es-runtime-support` binary path used by ES submit config, writes `env.sh`, and replaces the earlier out-of-repo `/tmp` harnesses",
 		"`.out/Dockerfile` remains the tracked control-plane image projection, and kept integration harness workspaces such as `es-submit-*` are created under `.out/`",
 		"`scripts/72_supported_local_setup.sh`, the proof wrapper that has since been removed, and the existing bring-up and execute-loop helpers.",
@@ -143,7 +149,7 @@ var retirementSentences = map[string][]string{
 		"current client compatibility for AGS publish plus ES prepare, submit, status, logs, result, and cancel",
 		"no repo-owned config adds a caller other than the operator; a second caller gets a narrow prefix with at least two segments, such as `service/release-bot`, and a broad `service/` allowlist is not required",
 		"the governed sequencing for a caller is producer contract compatibility check, AGS publish, ES `:prepare`, ES `:submit`, and then status/logs/result/cancel only for submitted runs",
-		"ES has two runtime profiles, `static-script/default` and `agent/v1`.",
+		"omitted or empty: the default, `static-script/default`",
 		"any other value: refused as `unsupported_runtime_profile`",
 		"Successful submit returns the bounded `authority_handoff` read fact: the selected runtime profile, and that the run has no workload identity (section 10).",
 		"The producer contract declaration lets clients verify before submission that this ES instance declares `governed-execution-producer/v1`, whether submit is enabled, and that status/cancel JSON plus successful logs/result responses require the current outcome-evidence carriers.",
@@ -158,12 +164,13 @@ var retirementSentences = map[string][]string{
 		"ES Workstream A/B/C planning boundaries, no parallel ES scheduler/lifecycle store, Bridge dry-run/no-mutation, Maintenance versus coding-lease separation, and all no-secret/raw-material rules remain intact;",
 	},
 	".docs/system_overview/remote_supported_host_alpha.md": {
+		"The tests (`scripts/remote_alpha_upgrade_es_test.go`, `scripts/remote_alpha_upgrade_es_host_test.go`, `scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go`, `scripts/remote_alpha_upgrade_es_rollback_report_test.go`, `scripts/remote_alpha_upgrade_es_restore_outcome_test.go`, `scripts/remote_alpha_upgrade_es_signal_start_test.go` and `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`,",
 		"Current ES refuses an `es.json` that still has a setting of something ES no longer has. A box that an earlier upgrade moved to HTTPS still has two kinds: - the retired runtime profile: the block `execution.runtime_profiles.control_plane_normal_shell`, and a workload grant for the profile where someone wrote one; - the workload identity that all runs shared: `runtime_config`, `workload_vault_auth`, `execution.spire_workload_api_socket_path` and, where someone set it, `execution.runtime_identity_tmpfs_size`.",
 		"So `drop-retired-settings` has to run before the ES binary deployment brings a current ES; the deployment's config check stops it otherwise.",
 		"An ES that still gives runs that identity does not start on the result, so do not restart ES between this command and the deployment.",
 		"To go back to such an ES, put the old file back first (`restore --backup-dir <dir>`), then the old binaries.",
 		"`drop-retired-settings` takes out that block, also when it is disabled, every grant whose `runtime_profile` is `control-plane-normal-shell/v1`, and those settings of the shared identity.",
-		"The config of any other profile stays.",
+		"It leaves the config of any other profile alone, and takes out the key `execution.runtime_profiles` when no other profile is in it.", "| the box build's 49 key paths, of which the eight of the retired settings may be gone, and the four that ES PR #54's upgrade added",
 		"It adds nothing: the box's ES already enforces grants, so a grant that is not in the file is a network that the caller does not have.",
 		"It keeps every other key, value and grant, the key order, and the file's owner, group and mode.",
 		"It does not take the caller `service/control-plane` out of an allowlist, nor a grant that names that caller for another profile: the owner does both by hand.",
@@ -190,13 +197,11 @@ var retirementSentences = map[string][]string{
 		"It fails unless the test names the script with its reason: the supported-local setup script (`scripts/72_supported_local_setup.sh`), which builds for the developer's own local Docker setup, and `scripts/generate_control_plane_dockerfile.sh`, whose `go build` lines run inside the image build.",
 		"This slice does not prove ES service health, runtime-profile readiness, submit readiness, producer-contract compatibility, retained-result readiness, or live run compatibility for a client.",
 		"The direct helper is evidence only: it does not install ES, AGS, ARS, or EGS, call ES `:prepare` or `:submit`, change ES public contracts, bootstrap workload auth, or make ES a Vault token broker.",
-		"The tests (`scripts/remote_alpha_upgrade_ags_test.go`) run `check`, `apply` and `rollback` on a host-shaped folder holding the box's `ags.json` (the example config with `operator`, `service/release-bot` and a key of its own) and an AGS binary that carries only Go build info, with the rotation's fake `systemctl`, a fake `curl`, and a payload whose `agsconfigcheck` is the real one built from the checkout:",
 		"`apply`, `rollback`, `restore` and `drop-retired-settings` hold the helper's lock (`/run/execution-substrate-remote-alpha-user-identity.lock`) from their first read of these files to their last write, so no `allow` or `revoke` lands in between; while a run of the helper holds it, they refuse and change nothing, and they refuse a lock file the helper refuses (one that is not a regular file root owns, or that gives its group or other accounts any access).",
 		"| `/etc/execution-substrate/es.json` | the box build's 49 key paths, of which the eight of the retired settings may be gone, and the four that ES PR #54's upgrade added (`nomad.token_file` `/etc/execution-substrate/nomad-acl/es-token`, `execution.retained_result_auth` `{store_id: remote-alpha, key_id: k1, key_file: /etc/execution-substrate/retained-result-auth/es.key}`), with `nomad.base_url` `http://127.0.0.1:4646` | the same without the eight of the retired settings and with today's workload grants, with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name` `server.global.nomad`, `nomad.root_ca_file` `/etc/nomad.d/tls/ca.pem` and `nomad.server_spki_sha256` the SHA-256 of the public key of the certificate on disk |",
 		"6. writes `es.json` with `nomad.base_url` `https://127.0.0.1:4646` and `nomad.server_name`, `nomad.root_ca_file` and `nomad.server_spki_sha256` added after it, today's workload grants (`.docs/system_overview/configuration.md`, `admission_policy`) added and the retired settings taken out, and nothing else changed, after the new ES's `config.Load` accepts it; requires the retained-result key and ES's token file to be ES's own; then installs `es` and `es-runtime-support` (`root:root 0755`).",
 		"`apply`, `rollback`, `restore` and `drop-retired-settings` hold the helper's lock throughout (\"ES upgrade rollback interaction\" in the user identity section).",
 		"### The retired settings Current ES refuses an `es.json` that still has a setting of something ES no longer has.",
-		"The tests (`scripts/remote_alpha_upgrade_es_test.go`, `scripts/remote_alpha_upgrade_es_host_test.go`, `scripts/remote_alpha_upgrade_es_drop_retired_settings_test.go` and `scripts/remote_alpha_upgrade_es_config_check_test.go`) run `check`, `apply`, the in-place check of a migrated host, the automatic rollback, an interrupted apply and `rollback` on a host-shaped folder with fake `systemctl`, `curl`, `nomad`, `docker`, ACL setup and identity check, and the real `nomad_tls_issue`: hosts of every refused shape, each named part by part; payload binaries whose Go build info names another commit, another Go or a modified build; payload files of another owner or group; a validation warning about unreadable TLS files; failures at each step after the backup; damaged backups; an `apply` whose terminal hangs up and one whose output pipe closes; and `build` with a fake Go against a dirty checkout and build info that names another commit or a modified build.",
 	},
 	".docs/system_overview/runtime_identity_handoff.md": {
 		"how any replacement preserves ES public execution DTOs, `GET /v1/executions:contract`, `POST /v1/executions:prepare`, and M6 support-bundle input shapes",
@@ -229,7 +234,7 @@ var retirementSentences = map[string][]string{
 	".runbooks/system/Governed Execution ES System Bring-Up.md": {
 		"clean supported-host qualification:",
 		"the first execution, the static-script example, through `scripts/60_execute_loop.sh`",
-		"`submit-ready`: prepare-ready plus ES submit config present, Docker available, Nomad leader present, and at least one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network",
+		"`submit-ready`: prepare-ready plus ES submit config present, Docker available, the image of an enabled `agent/v1` profile present and protected from Nomad's image cleanup, Nomad leader present, and exactly one ready Nomad client node with positive `cpu.totalcompute`, a healthy Docker driver and a host-mode network",
 		"disables Nomad Docker image cleanup in that config so locally built images survive completed allocations",
 		"Before a configured Submit setup, provide stable `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_STORE_ID` and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_ID` identifiers and `SUPPORTED_LOCAL_RETAINED_RESULT_AUTH_KEY_FILE`, a reference to an already provisioned key on the machine running ES.",
 		"The file must be in an external private directory outside staging, results, and the replaceable proof workspace.",
@@ -245,9 +250,9 @@ var retirementSentences = map[string][]string{
 		"Preserve the public routes and the `execution_substrate.runtime_profile` annotation for governed execution unless a coordinated compatibility, drain, migration, or versioning plan is documented first.",
 		"Control Plane is retired as an ES consumer.",
 		"The profile `control-plane-normal-shell/v1`, which ran the Codex CLI for Control Plane, and the caller `service/control-plane` are gone, with no drain, because nothing used them.",
-		"ES refuses a request or a workload grant that names the retired profile, and an `es.json` that still has its `execution.runtime_profiles.control_plane_normal_shell` block; `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes both out of a Remote Alpha box's `es.json` and adds nothing.",
+		"ES refuses a request or a workload grant that names the retired profile, and an `es.json` that still has its block `execution.runtime_profiles.control_plane_normal_shell`; `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes both out of a Remote Alpha box's `es.json` and adds nothing.",
 		"The caller path `service/control-plane` means nothing special to ES, so an allowlist that still lists it still admits it: take it out of a host's `es.json` and `ags.json`.",
-		"A later profile for agents is a new profile with a plan of its own.",
+		"The profile for agents, `agent/v1`, is a new profile and took nothing over from it.",
 		"`scripts/72_supported_local_setup.sh` prepares the supported-local proof environment.",
 		"No host is qualified for this path now; CI runs the setup against a real Nomad and Docker.",
 		"The supported single-node Nomad baseline disables Nomad Docker image garbage collection through the explicit Docker plugin block's `gc { image = false }` (formerly `client.options[\"docker.cleanup.image\"]=\"false\"`; the same plugin block now also refuses privileged containers and limits capabilities, and the client enables only the Docker driver), so local images outlive the runs that use them.",
@@ -257,7 +262,7 @@ var retirementSentences = map[string][]string{
 		"supported-local image durability: the Nomad Docker plugin setting `gc.image = false`",
 		"It is derived from ES-selected submit-time handoff facts and the submitted runtime spec, and it exposes only non-secret runtime authority facts: the selected runtime profile, and that the run has no workload identity.",
 		"`invocation.annotations[\"execution_substrate.runtime_profile\"]` selects a runtime profile.",
-		"An omitted or empty annotation means `static-script/default`, `agent/v1` opts in to the agent runtime profile, and ES refuses any other value.",
+		"An omitted or empty annotation means `static-script/default`; ES refuses a name it does not know.",
 		"Consumer compatibility can rely on the accepted API path, but consumer-specific convenience expectations are not mistaken for AGS/ARS/ES core semantics.",
 		"Keep the public routes compatible without letting a consumer's orchestration, review, checkpoint, or finalization assumptions become ES-owned semantics.",
 		"The public routes and the `execution_substrate.runtime_profile` annotation remain compatible unless an explicit migration/versioning note says otherwise.",
@@ -275,9 +280,10 @@ func TestDocsKeepTheRetirementSentences(t *testing.T) {
 }
 
 // retiredNames finds the retired runtime profile, by its name or its config
-// key, the caller service/control-plane and the script that proved them. The
-// key execution.runtime_profiles is not here: a later profile may use it.
-var retiredNames = regexp.MustCompile(`(?i)control[-_]plane[-_]normal[-_]shell|service/control-plane|73_supported_local_proof`)
+// key, the caller service/control-plane, the script that proved them and the
+// runbook for that caller. The key execution.runtime_profiles is not here: the
+// agent profile uses it.
+var retiredNames = regexp.MustCompile(`(?i)control[-_]plane[-_]normal[-_]shell|service/control-plane|73_supported_local_proof|cp_consumer_runbook`)
 
 // retiredNameMentions are the only places outside tests that may use those
 // names, by file, each with enough of its text to show that it calls the
@@ -311,8 +317,8 @@ var retiredNameMentions = map[string][]string{
 		"so the parts of this runbook that served them left: the proof wrapper `scripts/73_supported_local_proof.sh`",
 	},
 	"PLANS.md": {
+		"ES refuses a request or a workload grant that names the retired profile, and an `es.json` that still has its block `execution.runtime_profiles.control_plane_normal_shell`;",
 		"The profile `control-plane-normal-shell/v1`, which ran the Codex CLI for Control Plane, and the caller `service/control-plane` are gone,",
-		"and an `es.json` that still has its `execution.runtime_profiles.control_plane_normal_shell` block;",
 		"The caller path `service/control-plane` means nothing special to ES, so an allowlist that still lists it still admits it: take it out",
 	},
 	"scripts/internal/remote_alpha_upgrade_es.py": {
