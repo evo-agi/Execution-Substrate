@@ -495,6 +495,52 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 	}
 }
 
+// A Submit can also end before its admit. The record then holds one refusal,
+// at the step that it ended in, with the answer that ES gives: when the time is
+// over, that is the answer of a step that could not finish in it.
+func TestASubmitThatEndsBeforeItsAdmitIsRecordedAsRefused(t *testing.T) {
+	const left = "the request ended before ES sent the run to Nomad, so no run was started: submit again"
+	const late = "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"
+	for _, test := range []struct {
+		name    string
+		cause   error
+		inNomad bool
+		status  int
+		code    string
+		message string
+	}{
+		{"the caller leaves before ES judges the request", context.Canceled, false, http.StatusInternalServerError, codeSubmissionFailed, left},
+		{"the time is over before ES judges the request", context.DeadlineExceeded, false, http.StatusInternalServerError, codeSubmissionFailed, late},
+		{"the caller leaves while ES asks Nomad", context.Canceled, true, http.StatusInternalServerError, codeSubmissionFailed, left},
+		{"the time is over while ES asks Nomad", context.DeadlineExceeded, true, http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable, "execution runtime is unavailable"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newDecisionFixture(t)
+			ctx, end := context.WithCancelCause(f.context())
+			defer end(nil)
+			known, stage := knowsRequest, "request"
+			if test.inNomad {
+				known, stage = knowsMountPublisher, "nomad_access"
+				f.onNomad("/v1/acl/token/self", func(*http.Request, http.RoundTripper) (*http.Response, error) {
+					end(test.cause)
+					return nil, test.cause
+				})
+			} else {
+				end(test.cause)
+			}
+			_, refusal := f.service.Submit(ctx, f.request)
+			if refusal == nil || refusal.Status != test.status || refusal.Code != test.code || refusal.Message != test.message {
+				t.Fatalf("ES answered %+v, want %d %s %q", refusal, test.status, test.code, test.message)
+			}
+			if f.nomad.count() != 0 {
+				t.Error("ES sent Nomad the job of a Submit that had ended")
+			}
+			requireEntries(t, f.record, refusedAt(f.entry(OperationSubmit, known), stage, test.status, test.code, test.message))
+			assertDirectoryEmpty(t, f.stagingRoot)
+		})
+	}
+}
+
 // slowTrustFloor is a trust floor on a disk that takes its time: stored runs
 // after each new floor is stored and before ES goes on.
 type slowTrustFloor struct {
