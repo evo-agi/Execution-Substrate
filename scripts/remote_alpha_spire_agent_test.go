@@ -356,6 +356,8 @@ sys.exit(mod.main(sys.argv[3:], mod.Layout(**overrides)))
 // drop-ins differ from what was loaded last. A unit with "reads_requires"
 // follows the Requires= lines of what was loaded, and has the properties
 // "props_without_spire" once none of these lines names SPIRE. A unit whose
+// ExecStart=, as loaded last, is a relative path has the load state
+// bad-setting, as systemd gives it. A unit whose
 // loaded files bind it (BindsTo=) to a unit that does not run is stopped when
 // they are loaded; with "stops_slowly" the stop is a job that ends later. While
 // <unit>.failed exists, a unit that does not run is failed; reset-failed
@@ -387,7 +389,7 @@ def requires(u):
     # A unit with "reads_requires" takes them from its files as last loaded.
     return named(u, "Requires=") if cfg[u].get("reads_requires") else cfg[u]["requires"]
 
-def named(u, key):
+def loaded_words(u, key):
     words = []
     for part in state_file(u, "loaded-definition").split("\n"):
         text = part.partition("\0")[2]
@@ -395,7 +397,16 @@ def named(u, key):
         for line in text.split("\n"):
             if line.startswith(key):
                 words += line.split("=", 1)[1].split()
-    return [w for w in words if w in cfg]
+    return words
+
+def named(u, key):
+    return [w for w in loaded_words(u, key) if w in cfg]
+
+def load_state(u):
+    if not loaded(u):
+        return "not-found"
+    program = loaded_words(u, "ExecStart=")[:1]
+    return "bad-setting" if program and "/" in program[0] and not program[0].startswith("/") else "loaded"
 
 def dependents(u):
     return [x for x in cfg if u in requires(x)]
@@ -560,7 +571,7 @@ if cmd == "show":
     values = {"Requires": " ".join(requires(unit)), "RequiredBy": " ".join(dependents(unit)), "WantedBy": "multi-user.target" if enabled else "",
               "ActiveState": "active" if active else "failed" if failed else "inactive", "SubState": "running" if pid else "dead",
               "MainPID": str(pid), "NRestarts": "0", "RuntimeDirectory": cfg[unit].get("runtime_directory", ""),
-              "LoadState": "loaded" if loaded(unit) else "not-found",
+              "LoadState": load_state(unit),
               "UnitFileState": "enabled" if enabled else ("disabled" if loaded(unit) else ""),
               "Result": state_file(unit, "result", "success"), "ExecMainStartTimestamp": state_file(unit, "started"),
               "ExecMainStatus": state_file(unit, "status", "0"),
