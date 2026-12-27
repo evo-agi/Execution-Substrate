@@ -235,8 +235,11 @@ func TestRelayLooksAgainWhenItCannotLookIntoThePipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = unix.Close(pipe[0]), unix.Close(pipe[1]) }()
-	if holdsPieces(pipe[0]) {
-		t.Fatal("an empty pipe holds something")
+	// A signal can end some of these looks too: Go sends them to its threads.
+	for looks := 1; holdsPieces(pipe[0]); looks++ {
+		if looks == 100 {
+			t.Fatal("an empty pipe holds something")
+		}
 	}
 	var limit unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
