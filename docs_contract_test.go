@@ -12356,6 +12356,8 @@ func TestRemoteSupportedHostAlphaAGSServiceHardeningSliceIsDocumented(t *testing
 		"`not_claimed.new_remote_happy_path_proof`",
 		"`/usr/local/lib/execution-substrate/bin/ags`",
 		"`/etc/execution-substrate/ags.json`",
+		"signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/ags.json`",
+		"files that AGS logs in to the secret store with: `vault-ca.pem`, `ags.pem` and `ags-key.pem` in `/etc/execution-substrate/secret-store`",
 		"AGS bind `https://<box LAN address>:8444`",
 		"`/etc/execution-substrate/tls/ags-server-cert.pem`",
 		"`/etc/execution-substrate/tls/ags-server-key.pem`",
@@ -12626,11 +12628,14 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 			"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
 			"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
 			"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths.",
-		"After that step, and on any later run, EGS reads only the dedicated paths under `/etc/execution-substrate/egs-tls`.",
+		"After that step, and on any later run, EGS reads its server cert, its server key and its client CA only from `/etc/execution-substrate/egs-tls`.",
+		"signing key in the secret store, named by `signer.key_name` in `/etc/execution-substrate/egs.json`",
+		"files that EGS logs in to the secret store with: `vault-ca.pem`, `egs.pem` and `egs-key.pem` in `/etc/execution-substrate/secret-store`",
 		"AGS keeps reading `/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it.",
 		"keeps EGS config, the pre-hardening source TLS material, and the inline signer material in that config root-owned",
 	}
 	forbidden := []string{
+		"signer material location",
 		"current source server cert `/etc/execution-substrate/tls/egs-server-cert.pem`",
 		"current source server key `/etc/execution-substrate/tls/egs-server-key.pem`",
 		"current source client CA / runtime root CA `/etc/execution-substrate/tls/runtime-ca.pem`",
@@ -12648,7 +12653,7 @@ func TestRemoteSupportedHostAlphaEGSServiceHardeningSliceIsDocumented(t *testing
 		"`scripts/remote_alpha_harden_egs_service.sh` reads them when a host's " +
 		"pre-hardening `egs.json` still names the shared TLS directory, copies them into " +
 		"`/etc/execution-substrate/egs-tls`, and rewrites `egs.json` to the dedicated paths. " +
-		"After that step, and on any later run, EGS reads only the dedicated paths under " +
+		"After that step, and on any later run, EGS reads its server cert, its server key and its client CA only from " +
 		"`/etc/execution-substrate/egs-tls`. AGS keeps reading " +
 		"`/etc/execution-substrate/tls/runtime-ca.pem` as its ARS root CA, so don't remove it."
 	assertContainsAll(t, ".docs/system_overview/configuration.md EGS shared TLS", configuration, egsSharedTLS)
