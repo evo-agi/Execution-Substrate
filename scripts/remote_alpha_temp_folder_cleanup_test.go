@@ -12,8 +12,6 @@ import (
 	"testing"
 )
 
-const tempFolderCleanupException = "scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh"
-
 type tempFolderCleanupResult struct {
 	stdout   string
 	stderr   string
@@ -922,7 +920,6 @@ func TestRemoteAlphaTempFolderCleanupScriptsHaveNoQuotedTrapVariableInRM(t *test
 		filepath.Join(root, "scripts", "internal"),
 	}
 	checked := 0
-	exceptionOffends := false
 	var offenders []string
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
@@ -948,22 +945,12 @@ func TestRemoteAlphaTempFolderCleanupScriptsHaveNoQuotedTrapVariableInRM(t *test
 				if !trapLinePastesQuotedVariableIntoRM(line) {
 					continue
 				}
-				if rel == tempFolderCleanupException {
-					exceptionOffends = true
-					continue
-				}
 				offenders = append(offenders, fmt.Sprintf("%s:%d: %s", rel, index+1, strings.TrimSpace(line)))
 			}
 		}
 	}
 	if checked < 70 {
 		t.Fatalf("checked only %d scripts under scripts/ and scripts/internal/; the walk would check nothing", checked)
-	}
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(tempFolderCleanupException))); err != nil {
-		t.Fatalf("the exception %s is gone: remove it from this test: %v", tempFolderCleanupException, err)
-	}
-	if !exceptionOffends {
-		t.Fatalf("the exception %s no longer has a trap line pasting a quoted variable into rm: remove it from this test", tempFolderCleanupException)
 	}
 	for _, offender := range offenders {
 		t.Errorf("trap line pastes a quoted variable into rm; quote it with printf '%%q' and use the fixed path: %s", offender)

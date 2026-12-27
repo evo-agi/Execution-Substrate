@@ -38,13 +38,11 @@ const (
 	// job values.
 	WorkloadEgressLaneUnrestricted = "unrestricted"
 
-	// WorkloadGrantRuntimeProfileDefault,
-	// WorkloadGrantRuntimeProfileControlPlaneNormalShell and
-	// WorkloadGrantRuntimeProfileAgent are the runtime profile names ES
-	// admits, the values a rule's runtime_profile may take.
-	WorkloadGrantRuntimeProfileDefault                 = "static-script/default"
-	WorkloadGrantRuntimeProfileControlPlaneNormalShell = "control-plane-normal-shell/v1"
-	WorkloadGrantRuntimeProfileAgent                   = "agent/v1"
+	// WorkloadGrantRuntimeProfileDefault and WorkloadGrantRuntimeProfileAgent
+	// are the runtime profile names ES admits, the values a rule's
+	// runtime_profile may take.
+	WorkloadGrantRuntimeProfileDefault = "static-script/default"
+	WorkloadGrantRuntimeProfileAgent   = "agent/v1"
 )
 
 // WorkloadGrantsConfig is admission_policy.workload_grants.
@@ -189,9 +187,9 @@ func (r WorkloadGrantRuleConfig) validate(field string) error {
 		return err
 	}
 	switch r.RuntimeProfile {
-	case WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileControlPlaneNormalShell, WorkloadGrantRuntimeProfileAgent:
+	case WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileAgent:
 	default:
-		return fmt.Errorf("%s.runtime_profile must be %q, %q or %q", field, WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileControlPlaneNormalShell, WorkloadGrantRuntimeProfileAgent)
+		return fmt.Errorf("%s.runtime_profile must be %q or %q", field, WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileAgent)
 	}
 	if r.EgressLane != "" {
 		if err := validateWorkloadGrantName(field+".egress_lane", r.EgressLane); err != nil {

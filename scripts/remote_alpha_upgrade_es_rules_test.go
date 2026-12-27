@@ -345,44 +345,6 @@ func TestRemoteAlphaUpgradeESRulesMigrateConfigRefusesBadInputsAndGrants(t *test
 			})
 		}
 	})
-
-	t.Run("already HTTPS without grants gets today's grants", func(t *testing.T) {
-		doc := preHTTPSExample(t)
-		nomad := doc["nomad"].(map[string]any)
-		nomad["base_url"] = "https://127.0.0.1:4646"
-		nomad["server_name"] = "server.global.nomad"
-		nomad["root_ca_file"] = "/etc/nomad.d/tls/ca.pem"
-		nomad["server_spki_sha256"] = upgradeTestPin
-		dir := t.TempDir()
-		in := filepath.Join(dir, "es.json")
-		out := filepath.Join(dir, "migrated.json")
-		writeJSONFile(t, in, doc)
-		stdout, stderr, code := runUpgradeESPython(
-			t,
-			"migrate-config",
-			"--input", in,
-			"--output", out,
-			"--spki-sha256", upgradeTestPin,
-		)
-		if code != 0 || !strings.Contains(stdout, "admission_policy.workload_grants") {
-			t.Fatalf("exit %d, stdout %s, stderr %s", code, stdout, stderr)
-		}
-		var migrated map[string]any
-		if err := json.Unmarshal([]byte(mustRead(t, out)), &migrated); err != nil {
-			t.Fatal(err)
-		}
-		keyID := doc["verification"].(map[string]any)["provenance"].(map[string]any)["key_id"]
-		grants := migrated["admission_policy"].(map[string]any)["workload_grants"].(map[string]any)
-		rules, ok := grants["rules"].([]any)
-		if !ok || len(rules) != 2 {
-			t.Fatalf("workload grants rules %v, want two profiles", grants["rules"])
-		}
-		for _, rule := range rules {
-			if rule.(map[string]any)["signer_key_id"] != keyID {
-				t.Fatalf("grant %v is not sealed with the provenance key %v", rule, keyID)
-			}
-		}
-	})
 }
 
 func TestRemoteAlphaUpgradeESRulesProvisionKeyRefusesUnsafeInputs(t *testing.T) {

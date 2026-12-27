@@ -641,9 +641,9 @@ func TestRuntimeProfileImageReadinessRejectsMissingEnabledProfileImage(t *testin
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
 		"execution": map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
+				"agent": map[string]any{
 					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				},
 			},
 		},
@@ -670,10 +670,10 @@ func TestRuntimeProfileImageReadinessRejectsMissingEnabledProfileImage(t *testin
 		t.Fatalf("expected missing runtime profile image to fail, got output=%s", string(output))
 	}
 	text := string(output)
-	if !strings.Contains(text, "runtime profile image: missing execution-substrate/control-plane-normal-shell:supported-local") {
+	if !strings.Contains(text, "runtime profile image: missing registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
 		t.Fatalf("expected missing runtime profile image output, got %s", text)
 	}
-	if !strings.Contains(text, "execution.runtime_profiles.control_plane_normal_shell.image") {
+	if !strings.Contains(text, "execution.runtime_profiles.agent.image") {
 		t.Fatalf("expected config field in missing runtime profile image output, got %s", text)
 	}
 }
@@ -685,9 +685,9 @@ func TestRuntimeProfileImageReadinessAcceptsPresentEnabledProfileImage(t *testin
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
 		"execution": map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
+				"agent": map[string]any{
 					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				},
 			},
 		},
@@ -697,7 +697,7 @@ func TestRuntimeProfileImageReadinessAcceptsPresentEnabledProfileImage(t *testin
 	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
 		t.Fatalf("mkdir fake bin dir: %v", err)
 	}
-	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ] && [ \"$3\" = execution-substrate/control-plane-normal-shell:supported-local ]; then\n  exit 0\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
+	fakeDockerPath := writeBytesFile(t, fakeBinDir, "docker", []byte("#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ] && [ \"$3\" = registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ]; then\n  exit 0\nfi\nprintf 'unexpected docker invocation: %s\\n' \"$*\" >&2\nexit 64\n"))
 	if err := os.Chmod(fakeDockerPath, 0o755); err != nil {
 		t.Fatalf("chmod fake docker: %v", err)
 	}
@@ -713,7 +713,7 @@ func TestRuntimeProfileImageReadinessAcceptsPresentEnabledProfileImage(t *testin
 	if err != nil {
 		t.Fatalf("expected present runtime profile image to pass: %v output=%s", err, string(output))
 	}
-	if !strings.Contains(string(output), "runtime profile image: execution-substrate/control-plane-normal-shell:supported-local present") {
+	if !strings.Contains(string(output), "runtime profile image: registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa present") {
 		t.Fatalf("expected present runtime profile image output, got %s", string(output))
 	}
 }
@@ -725,9 +725,9 @@ func TestRuntimeProfileImageReadinessRequiresNomadDockerImageCleanupDisabled(t *
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
 		"execution": map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
+				"agent": map[string]any{
 					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				},
 			},
 		},
@@ -762,7 +762,7 @@ printf '%s\n' '{"config":{"Client":{"Options":{"docker.cleanup.image":"false"}},
 	if !strings.Contains(text, "runtime profile image durability: missing nomad docker plugin setting gc.image = false") {
 		t.Fatalf("expected missing docker cleanup guardrail output, got %s", text)
 	}
-	if !strings.Contains(text, "execution-substrate/control-plane-normal-shell:supported-local") {
+	if !strings.Contains(text, "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
 		t.Fatalf("expected enabled runtime profile image in output, got %s", text)
 	}
 }
@@ -774,9 +774,9 @@ func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *t
 	esConfigPath := writeJSONConfigFile(t, rootDir, "es-profile-image.json", map[string]any{
 		"execution": map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{
+				"agent": map[string]any{
 					"enabled": true,
-					"image":   "execution-substrate/control-plane-normal-shell:supported-local",
+					"image":   "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				},
 			},
 		},
@@ -820,20 +820,18 @@ func TestRuntimeProfileImageReadinessAcceptsNomadDockerImageCleanupDisabled(t *t
 	}
 }
 
-// The agent profile's image is checked like the Control Plane profile's, and
-// each message names the image it is about by its own setting.
+// Only the image of a profile that is switched on is checked, and each message
+// names the setting it is about.
 func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 	repoRoot := executionPlatformRepoRoot(t)
 	const agentImage = "registry.example/agents/one@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	const shellImage = "execution-substrate/control-plane-normal-shell:supported-local"
 
 	check := func(t *testing.T, function string, agent map[string]any, presentImage string) (string, error) {
 		t.Helper()
 		rootDir := t.TempDir()
 		esConfigPath := writeJSONConfigFile(t, rootDir, "es.json", map[string]any{
 			"execution": map[string]any{"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{"enabled": true, "image": shellImage},
-				"agent":                      agent,
+				"agent": agent,
 			}},
 		})
 		fakeBinDir := filepath.Join(rootDir, "bin")
@@ -841,7 +839,7 @@ func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, body := range map[string]string{
-			"docker": "#!/bin/sh\n[ \"$1 $2\" = \"image inspect\" ] || exit 64\n[ \"$3\" = \"" + presentImage + "\" ] || [ \"$3\" = \"" + shellImage + "\" ]\n",
+			"docker": "#!/bin/sh\n[ \"$1 $2\" = \"image inspect\" ] || exit 64\n[ \"$3\" = \"" + presentImage + "\" ]\n",
 			"curl":   "#!/bin/sh\nprintf '%s\\n' '{\"config\":{\"Plugins\":[{\"Name\":\"docker\",\"Config\":{\"gc\":{\"image\":true}}}]}}'\n",
 		} {
 			if err := os.Chmod(writeBytesFile(t, fakeBinDir, name, []byte(body)), 0o755); err != nil {
@@ -864,16 +862,13 @@ func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 
 	enabled := map[string]any{"enabled": true, "image": agentImage}
 	output, err := check(t, "check_runtime_profile_images_once", enabled, agentImage)
-	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") || !strings.Contains(output, "runtime profile image: "+shellImage+" present") {
-		t.Fatalf("both images present: %v %s", err, output)
+	if err != nil || !strings.Contains(output, "runtime profile image: "+agentImage+" present") {
+		t.Fatalf("image present: %v %s", err, output)
 	}
 
 	output, err = check(t, "check_runtime_profile_images_once", enabled, "none")
 	if err == nil || !strings.Contains(output, "missing "+agentImage+" (execution.runtime_profiles.agent.image)") {
 		t.Fatalf("agent image missing: %v %s", err, output)
-	}
-	if strings.Contains(output, "execution.runtime_profiles.control_plane_normal_shell.image") {
-		t.Fatalf("the message names the other profile's setting: %s", output)
 	}
 
 	output, err = check(t, "check_runtime_profile_images_once", map[string]any{"enabled": true}, agentImage)
@@ -887,7 +882,7 @@ func TestRuntimeProfileImageReadinessCoversTheAgentProfile(t *testing.T) {
 	}
 
 	output, err = check(t, "check_runtime_profile_image_gc_policy_once", enabled, agentImage)
-	if err == nil || !strings.Contains(output, agentImage) || !strings.Contains(output, shellImage) || strings.Contains(output, "agent "+agentImage) {
+	if err == nil || !strings.Contains(output, agentImage) || strings.Contains(output, "agent "+agentImage) {
 		t.Fatalf("Nomad deletes unused images: %v %s", err, output)
 	}
 }
@@ -2226,76 +2221,6 @@ func TestSupportedLocalSetupExactGoPreflightBeforeMutation(t *testing.T) {
 		)
 		if err == nil {
 			t.Fatalf("expected setup to remain local-Go-required with prebuilt inputs, output=%s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		assertEventContains(t, harness.events(t), "go version")
-	})
-}
-
-func TestSupportedLocalProofExactGoPreflightBeforeMutation(t *testing.T) {
-	repoRoot := executionPlatformRepoRoot(t)
-	scriptPath := filepath.Join(repoRoot, "scripts", "73_supported_local_proof.sh")
-
-	t.Run("local build path rejects wrong Go before mutation", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.4")
-		proofDir := filepath.Join(t.TempDir(), "proof")
-		output, err := harness.run(t, scriptPath, "SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir, "SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight")
-		if err == nil {
-			t.Fatalf("expected wrong Go version to fail, output=%s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		events := harness.events(t)
-		assertEventContains(t, events, "go version")
-		assertNoEventContains(t, events, "limactl ", "go build")
-	})
-
-	t.Run("local build path rejects missing Go before mutation", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, false, "")
-		proofDir := filepath.Join(t.TempDir(), "proof")
-		output, err := harness.run(t, scriptPath, "SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir, "SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight")
-		if err == nil {
-			t.Fatalf("expected missing Go to fail, output=%s", output)
-		}
-		if !strings.Contains(output, "go is required") {
-			t.Fatalf("expected missing Go diagnostic, got %s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		assertNoEventContains(t, harness.events(t), "go version", "limactl ", "go build")
-	})
-
-	t.Run("local build path accepts exact Go at bounded sentinel", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.12")
-		proofDir := filepath.Join(t.TempDir(), "proof")
-		output, err := harness.run(t, scriptPath, "SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir, "SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight")
-		if err != nil {
-			t.Fatalf("expected exact Go preflight sentinel to pass: %v output=%s", err, output)
-		}
-		if !strings.Contains(output, "supported-local proof exact Go preflight complete") {
-			t.Fatalf("expected proof sentinel output, got %s", output)
-		}
-		assertPathAbsent(t, proofDir)
-		events := harness.events(t)
-		assertEventContains(t, events, "go version")
-		assertNoEventContains(t, events, "limactl ", "go build")
-	})
-
-	t.Run("prebuilt spire does not create a false no local Go bypass", func(t *testing.T) {
-		harness := newSupportedLocalFakeHarness(t, repoRoot, true, "go1.26.4")
-		rootDir := t.TempDir()
-		proofDir := filepath.Join(rootDir, "proof")
-		prebuiltSpire := filepath.Join(rootDir, "spire.tar.gz")
-		if err := os.WriteFile(prebuiltSpire, []byte("spire"), 0o600); err != nil {
-			t.Fatalf("write prebuilt spire: %v", err)
-		}
-		output, err := harness.run(
-			t,
-			scriptPath,
-			"SUPPORTED_LOCAL_HOST_PROOF_DIR="+proofDir,
-			"SUPPORTED_LOCAL_PREBUILT_SPIRE_TARBALL="+prebuiltSpire,
-			"SUPPORTED_LOCAL_REPAIR_TEST_SENTINEL=after-go-preflight",
-		)
-		if err == nil {
-			t.Fatalf("expected proof wrapper to remain local-Go-required with prebuilt SPIRE input, output=%s", output)
 		}
 		assertPathAbsent(t, proofDir)
 		assertEventContains(t, harness.events(t), "go version")
@@ -3961,7 +3886,7 @@ printf 'unexpected go invocation: %s\n' "$*" >&2
 exit 64
 `)
 	}
-	for _, name := range []string{"openssl", "python3", "curl", "tar", "vault", "docker", "nomad", "limactl"} {
+	for _, name := range []string{"openssl", "python3", "curl", "tar", "vault", "docker", "nomad"} {
 		writeOperatorTestExecutable(t, fakeBinDir, name, "#!/usr/bin/env bash\nprintf '"+name+" %s\\n' \"$*\" >> \"${SUPPORTED_LOCAL_FAKE_LEDGER:?}\"\nprintf 'unexpected "+name+" invocation: %s\\n' \"$*\" >&2\nexit 64\n")
 	}
 	if goVersion == "" {

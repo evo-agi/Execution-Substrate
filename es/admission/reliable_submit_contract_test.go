@@ -19,7 +19,7 @@ import (
 	"execution-substrate/internal/httpx"
 )
 
-const reliableSubmitTestCallerURI = "spiffe://execution.internal/control-plane/test"
+const reliableSubmitTestCallerURI = "spiffe://execution.internal/service/test"
 
 func TestReliableSubmitRequestParserAcceptsExactPrivateContract(t *testing.T) {
 	keyText := reliableSubmitTestKeyString(0x11)
@@ -207,7 +207,7 @@ func TestValidatedReliableSubmitRequestRetainsNoRawSubmitKeyMaterial(t *testing.
 		body[i] = 'x'
 	}
 	callerURI := reliableSubmitTestCallerURI
-	callerURI = "spiffe://execution.internal/control-plane/reassigned"
+	callerURI = "spiffe://execution.internal/service/reassigned"
 	rawKey[0] ^= 0xff
 	if !validated.claimRefs.callerRef.Equal(originalRefs.callerRef) ||
 		!validated.claimRefs.submitKeyRef.Equal(originalRefs.submitKeyRef) ||
