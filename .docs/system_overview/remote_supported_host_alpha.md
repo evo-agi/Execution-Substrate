@@ -7441,8 +7441,9 @@ Required behavior for this helper:
   to check the certificate with, because a name can have more addresses
 - when Vault runs, ask it for its status before the confirmation of
   `--execute-reset`, and refuse when no answer comes with that address and CA
-  file. When another Vault still answers there once the service has stopped,
-  move nothing and leave the service stopped
+  file, or when another Vault than this host's gives it. When another Vault
+  still answers there once the service has stopped, move nothing and leave the
+  service stopped
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output. Ask the operator to be ready for the new key and token before the
@@ -7458,10 +7459,13 @@ Required behavior for this helper:
   again when it reloads. A restart of the service, as after an update of a
   library, does not begin the 180 seconds again, and systemd starts it again when
   it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
-  fails, as it does while systemd re-executes itself. Each Vault unit has its own
-  service, for example `remote-alpha-vault-reset-guard-vault.service`. Without
-  it the helper does not start Vault. The helper asks systemd once for the name
-  of the unit, before it changes anything, and refuses without an answer
+  fails, as it does while systemd re-executes itself, until Vault does not run.
+  So it ends also when the unit was removed meanwhile, and does not stop a Vault
+  that is installed after that. Each Vault unit has its own service, for example
+  `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
+  start Vault. The helper asks systemd once for the name of the unit, before it
+  changes anything, and refuses without an answer, or when systemd has not
+  loaded such a unit, as when its name is mistyped
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
   initialized. Then take back that service also when an earlier run has left it
 - let one `--execute-reset` or `--unseal-only` at a time run on the host, and
@@ -7484,7 +7488,8 @@ Required behavior for this helper:
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
   command-line argument
-- verify the post-unseal state reports `sealed=false`
+- verify the post-unseal state reports `sealed=false`, and look again for 60
+  seconds while Vault is too busy to answer
 - optionally run the repo-supported workload-auth checker after unseal when
   the operator requests `--post-unseal-check`. The checker is the one named by
   `--workload-auth-checker`, else `scripts/remote_alpha_vault_workload_auth_check.sh`

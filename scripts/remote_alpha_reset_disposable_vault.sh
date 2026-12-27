@@ -34,6 +34,8 @@ VAULT_GUARD=""
 # What a run of this helper locks, so that there is one at a time on the host.
 # Every account can read it, and it is there wherever systemd runs.
 VAULT_RUN_LOCK=/run/systemd/system
+# Set by require_this_hosts_vault: the address where it found this host's Vault.
+VAULT_FOUND=""
 # Set by wait_for_vault_status, for the certificate check of vault_cli.
 VAULT_SERVER_NAME=""
 # Set by wait_for_vault_status, for require_checked_vault: systemd's name of this
@@ -193,11 +195,14 @@ systemctl_property() {
 # own, whatever alias the operator gave, so that a run for another unit does not
 # take it back. Once, before anything changes, because systemd may give no answer
 # later: under a second name keep_vault would not find the guard, and the run
-# would end well although the guard still stops Vault.
+# would end well although the guard still stops Vault. systemd also names a unit
+# that it does not know, as after a typing error, so ask whether it has loaded it.
 name_vault_guard() {
-  local id
+  local id state
   id="$(systemctl_property Id)"
-  [[ -n "${id}" ]] || die "systemd does not answer about $(unit_name), so nothing was changed; run this helper again"
+  state="$(systemctl_property LoadState)"
+  [[ -n "${id}" && -n "${state}" ]] || die "systemd does not answer about $(unit_name), so nothing was changed; run this helper again"
+  [[ "${state}" == "loaded" ]] || die "systemd has no usable unit $(unit_name) (its load state is ${state}), so nothing was changed; give the name of this host's Vault unit with --service-name <name>"
   VAULT_GUARD="remote-alpha-vault-reset-guard-${id}"
 }
 
@@ -873,19 +878,26 @@ dry_run() {
 # Wait until this host's Vault answers, for 60 seconds.
 wait_for_vault_status() {
   local deadline=$((SECONDS + 60))
-  local checked
   while VAULT_INVOCATION="$(systemctl_property InvocationID)"; [[ -z "$(vault_status_json || true)" ]]; do
     ((SECONDS < deadline)) || die "Vault CLI did not become reachable at ${VAULT_ADDR}; if Vault runs there, check that its certificate names that address and was signed by the CA in ${VAULT_CACERT}, or give the right one with --vault-cacert <file>"
     sleep 2
   done
-  checked="$(vault_is_this_hosts)" || {
-    [[ "$(systemctl_property ActiveState)" == "active" ]] || die "$(unit_name) has stopped again; run this helper again"
-    die "the Vault that answers at ${VAULT_ADDR} is not $(unit_name) of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>"
-  }
+  require_this_hosts_vault
   # The name may have a second address, where another Vault answers. So the CLI
   # gets the one that was looked at, and the name only to check the certificate.
-  VAULT_ADDR="${checked% *}"
-  VAULT_SERVER_NAME="${checked#* }"
+  VAULT_ADDR="${VAULT_FOUND% *}"
+  VAULT_SERVER_NAME="${VAULT_FOUND#* }"
+}
+
+# Go on only when this host's Vault answers at VAULT_ADDR, and keep what
+# vault_is_this_hosts prints in VAULT_FOUND.
+require_this_hosts_vault() {
+  local status=0
+  VAULT_FOUND="$(vault_is_this_hosts)" || status=$?
+  [[ "${status}" != 0 ]] || return 0
+  [[ "$(systemctl_property ActiveState)" == "active" ]] || die "$(unit_name) has stopped again; run this helper again"
+  [[ "${status}" == 3 ]] || die "could not look with sudo whether the Vault that answers at ${VAULT_ADDR} is $(unit_name) of this host; run this helper again"
+  die "the Vault that answers at ${VAULT_ADDR} is not $(unit_name) of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>"
 }
 
 # Go on only when the Vault that wait_for_vault_status has looked at has run ever
@@ -906,11 +918,29 @@ unseal_vault() {
   return "${status}"
 }
 
+# Go on only when the checked Vault says that it is unsealed. Right after the
+# unseal it may be too busy to answer a look within its 5 seconds, so look again
+# for 60 seconds.
+require_unsealed_vault() {
+  local deadline=$((SECONDS + 60))
+  local status_json sealed
+  while status_json="$(vault_status_json || true)"; [[ -z "${status_json}" ]]; do
+    ((SECONDS < deadline)) || die "Vault status was unavailable after unseal"
+    sleep 2
+  done
+  require_checked_vault "before it said that it is unsealed; run --unseal-only"
+  sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
+  [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
+  info "Vault sealed=false verified."
+}
+
 # Whether the process of the Vault unit answers at VAULT_ADDR. A Vault
 # elsewhere whose certificate comes from the same CA passes the certificate
 # check. So this connects to the address and looks in the kernel's tables for
 # the other end of the connection: the unit's process must hold it. Print that
-# address with the IP address in place of the name, and then the name.
+# address with the IP address in place of the name, and then the name. Exit 3
+# when another process holds it, and otherwise when the look itself failed, as
+# sudo does when it gets no password.
 vault_is_this_hosts() {
   sudo python3 -I - "${VAULT_ADDR}" "$(systemctl_property MainPID)" <<'PY'
 import ipaddress
@@ -968,8 +998,8 @@ try:
                 sys.exit(0)
             time.sleep(0.1)
 except OSError as err:
-    print(f"[ERROR] {err}", file=sys.stderr)
-sys.exit(1)
+    sys.exit(f"[ERROR] {err}")
+sys.exit(3)
 PY
 }
 
@@ -1003,7 +1033,10 @@ PY
 # when it was killed. For systemd some signals mean an orderly end, so they are
 # named, and there is no limit to how often. systemctl isolate leaves it alone,
 # whatever the target, because it has no default dependencies either. It asks again
-# when the stop fails, as it does while systemd re-executes itself.
+# when the stop fails, as it does while systemd re-executes itself. But a stop
+# also fails, every time, once the unit was removed. So the guard ends when systemd
+# says that Vault does not run and has no job, such as a start that still waits.
+# Otherwise it would stop a Vault that is installed much later.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -1019,7 +1052,7 @@ start_vault() {
     systemd-run --quiet --collect --property=Restart=on-failure --property=StartLimitIntervalSec=0 \
       --property="RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM" --property=IgnoreOnIsolate=yes \
       --property=DefaultDependencies=no --unit="${guard}" \
-      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\"; do sleep 1; done" \
+      sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\" || [ \"\$(systemctl show --property=ActiveState,Job --value \"\$2\")\" = inactive ]; do sleep 1; done" \
       sh "$((now + seconds))" "${unit}" "${clock}" || exit
     trap - HUP INT QUIT TERM
     systemctl start "${unit}" || exit
@@ -1132,18 +1165,14 @@ run_unseal_only() {
     unseal_vault
   fi
 
-  status_json="$(vault_status_json || true)"
-  [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"
-  sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
-  [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
-  info "Vault sealed=false verified."
+  require_unsealed_vault
 
   run_post_unseal_check_if_requested
   print_mac_refresh_command
 }
 
 run_execute_reset() {
-  local identity vault_user vault_group raft_path backup_path timestamp addr cacert status_json sealed
+  local identity vault_user vault_group raft_path backup_path timestamp addr cacert
   require_tty
   require_command systemctl
   require_command systemd-run
@@ -1169,10 +1198,12 @@ run_execute_reset() {
   addr="$(detect_vault_addr yes)"
   cacert="$(detect_vault_cacert yes || true)"
   vault_env_prefix "${addr}" "${cacert}"
-  # Nothing answers at a wrong address or with a wrong CA file. Say so before
-  # anything changes.
-  if [[ "$(systemctl_property ActiveState)" == "active" && -z "$(vault_status_json || true)" ]]; then
-    die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
+  # Nothing answers at a wrong address or with a wrong CA file, or another Vault
+  # does. Say so before anything changes: after the move, this host would be left
+  # without a Vault.
+  if [[ "$(systemctl_property ActiveState)" == "active" ]]; then
+    [[ -n "$(vault_status_json || true)" ]] || die "$(unit_name) runs, but the Vault CLI gets no answer at ${VAULT_ADDR} with the CA in ${VAULT_CACERT}, so nothing was changed; give the right CA file with --vault-cacert <file>, or if Vault hangs, stop it first with: sudo systemctl stop $(unit_name)"
+    require_this_hosts_vault
   fi
 
   warn "DESTRUCTIVE DISPOSABLE REMOTE ALPHA VAULT RESET"
@@ -1215,11 +1246,7 @@ run_execute_reset() {
   IFS= read -r _
   unseal_vault
 
-  status_json="$(vault_status_json || true)"
-  [[ -n "${status_json}" ]] || die "Vault status was unavailable after unseal"
-  sealed="$(printf '%s' "${status_json}" | vault_status_field sealed || true)"
-  [[ "${sealed}" == "false" ]] || die "Vault still reports sealed=${sealed:-unknown}"
-  info "Vault sealed=false verified."
+  require_unsealed_vault
   info "Old raft storage backup: ${backup_path}"
 
   run_post_unseal_check_if_requested

@@ -1675,6 +1675,10 @@ type ResetVaultRulesModeSetup struct {
 	env                                                                               []string
 }
 
+// resetVaultRulesWhose is the look whose Vault answers at the address in the
+// config of a mode. It changes nothing.
+const resetVaultRulesWhose = "sudo python3 -I - https://mode-vault.test:8200 4711\n"
+
 func setupResetVaultRulesMode(t *testing.T) ResetVaultRulesModeSetup {
 	t.Helper()
 	scripts := resetHelperCheckout(t)
@@ -1707,6 +1711,7 @@ func setupResetVaultRulesMode(t *testing.T) ResetVaultRulesModeSetup {
 		"RESET_RULES_REAL_PYTHON3="+mustResetVaultRulesRealPython(t),
 		"RESET_RULES_SUDO_N_TRUE_EXIT=1",
 		"RESET_RULES_SYSTEMCTL_Id=vault.service",
+		"RESET_RULES_SYSTEMCTL_LoadState=loaded",
 		"RESET_RULES_SYSTEMCTL_MainPID=4711",
 		"RESET_RULES_SYSTEMCTL_InvocationID=this-start",
 		"RESET_RULES_SYSTEMCTL_ActiveState=active",
@@ -1751,11 +1756,10 @@ func TestResetVaultRulesUnsealOnlyActiveVault(t *testing.T) {
 	}
 	log := readResetVaultRulesCalls(t, f.calls)
 	// Root looks whose Vault answers, once, and does nothing else.
-	const whose = "sudo python3 -I - https://mode-vault.test:8200 4711\n"
-	if got := strings.Count(log, whose); got != 1 {
+	if got := strings.Count(log, resetVaultRulesWhose); got != 1 {
 		t.Fatalf("unseal-only asked %d times whose Vault answers, want 1:\n%s", got, log)
 	}
-	log = strings.Replace(log, whose, "", 1)
+	log = strings.Replace(log, resetVaultRulesWhose, "", 1)
 	for _, forbidden := range []string{
 		"systemctl stop", "systemctl start", "systemctl restart", "vault operator",
 		"sudo cat", "sudo ", "backup", "ambient-token",
@@ -1893,7 +1897,7 @@ func TestResetVaultRulesUnsealOnlyRefusals(t *testing.T) {
 		env := overrideResetVaultRulesEnv(f.env,
 			`RESET_RULES_VAULT_STATUS_1={"initialized":true,"sealed":true}`,
 			`RESET_RULES_VAULT_STATUS_2={"initialized":true,"sealed":true}`,
-			"RESET_RULES_VAULT_STATUS_3=__EMPTY__",
+			"RESET_RULES_VAULT_STATUS_DEFAULT=__EMPTY__",
 		)
 		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--unseal-only"}, "require_tty() { :; }", "\n", env)
 		if code != 1 || !strings.Contains(stderr, "Vault status was unavailable after unseal") {
@@ -2203,7 +2207,7 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 		if strings.Contains(stdout, "Type exactly") {
 			t.Fatalf("confirmation prompt went to stdout:\n%s", stdout)
 		}
-		log := readResetVaultRulesCalls(t, f.calls)
+		log := strings.Replace(readResetVaultRulesCalls(t, f.calls), resetVaultRulesWhose, "", 1)
 		for _, forbidden := range []string{
 			"systemctl stop", "systemctl start", "systemctl restart", "pgrep ",
 			"date ", "python3", "vault operator", "sudo systemctl", "sudo pgrep", "sudo python3",
@@ -2296,7 +2300,7 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 		if code != 1 || !strings.Contains(stderr, "backup path already exists: "+backup) {
 			t.Fatalf("existing backup: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
-		log := readResetVaultRulesCalls(t, f.calls)
+		log := strings.Replace(readResetVaultRulesCalls(t, f.calls), resetVaultRulesWhose, "", 1)
 		if strings.Contains(log, "systemctl stop") || strings.Contains(log, "pgrep ") || strings.Contains(log, "python3") {
 			t.Fatalf("existing backup moved data:\n%s", log)
 		}
@@ -2371,7 +2375,7 @@ func TestResetVaultRulesExecuteResetRefusals(t *testing.T) {
 		env := overrideResetVaultRulesEnv(f.env,
 			"RESET_RULES_SYSTEMCTL_ActiveState=inactive",
 			`RESET_RULES_VAULT_STATUS_1={"initialized":true,"sealed":false}`,
-			"RESET_RULES_VAULT_STATUS_2=__EMPTY__",
+			"RESET_RULES_VAULT_STATUS_DEFAULT=__EMPTY__",
 		)
 		stdin := "RESET DISPOSABLE REMOTE ALPHA VAULT\n\n\n\n"
 		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--execute-reset"}, "require_tty() { :; }", stdin, env)
