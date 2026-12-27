@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const identityServicesTimer = spireAgentHelperRefreshUnit + ".timer"
@@ -1304,11 +1306,11 @@ func TestRemoteAlphaIdentityServicesOffNeedsAnESFromAfterTheChange(t *testing.T)
 	if err := os.Chtimes(b.esConfig, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(b.esConfig)
-	if err != nil {
+	var info unix.Stat_t
+	if err := unix.Stat(b.esConfig, &info); err != nil {
 		t.Fatal(err)
 	}
-	changed := info.Sys().(*syscall.Stat_t).Ctim.Sec
+	changed := info.Ctim.Sec
 	started := func(second int64) {
 		b.es(map[string]any{"props": map[string]string{"ExecMainStartTimestamp": fmt.Sprintf("@%d", second)}})
 	}
