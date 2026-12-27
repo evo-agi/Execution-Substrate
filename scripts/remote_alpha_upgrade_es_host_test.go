@@ -2000,71 +2000,76 @@ func TestRemoteAlphaUpgradeESWithSPIRESwitchedOff(t *testing.T) {
 			t.Fatalf("check of a host with only the refresh timer: exit %d: %s\n%v", code, stderr, report["blockers"])
 		}
 	})
-
-	h := newUpgradeHost(t, helper)
-	set(h, "loaded", "inactive", "disabled")
-	report, stderr, code := h.check()
-	if code != 0 || report["result"] != "ready" {
-		t.Fatalf("check: exit %d, result %v: %s", code, report["result"], stderr)
-	}
-	says(t, "check", report["services"], "off")
-	if _, stderr, code := h.apply(); code != 0 {
-		t.Fatalf("apply exited %d: %s", code, stderr)
-	}
-	backupDir, summary := readSummary(t, h)
-	says(t, "apply", summary["after"].(map[string]any)["services"], "off")
-
-	// The backup's es.json names the SPIRE agent's socket.
-	const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; " +
-		"run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed"
-	migrated := h.snapshot()
-	refused := func(what string) {
-		t.Helper()
-		h.clearCalls()
-		if _, stderr, code := h.run("rollback", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, refusal) {
-			t.Fatalf("rollback with %s: exit %d: %s", what, code, stderr)
+	t.Run("check with SPIRE switched off", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		set(h, "loaded", "inactive", "disabled")
+		report, stderr, code := h.check()
+		if code != 0 || report["result"] != "ready" {
+			t.Fatalf("check: exit %d, result %v: %s", code, report["result"], stderr)
 		}
-		onlyReads(t, h, "a refused rollback")
-		assertRestored(t, migrated, h.snapshot())
-	}
-	refused("SPIRE switched off")
-	for _, unit := range identityServicesUnits {
-		set(h, "loaded", "active", "enabled")
-		h.spireUnit(unit, "loaded", "inactive", "disabled")
-		refused(unit + " switched off")
-	}
-	for _, unit := range identityServicesUnits[1:] {
-		set(h, "loaded", "active", "enabled")
-		h.spireUnit(unit, "not-found", "inactive", "")
-		refused("no " + unit)
-	}
-	set(h, "loaded", "active", "enabled")
-	h.spireUnit(identityServicesTimer, "not-found", "inactive", "")
-	stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
-	if code != 0 {
-		t.Fatalf("rollback with SPIRE on: exit %d: %s", code, stderr)
-	}
-	if !strings.Contains(mustRead(t, h.path("etc/execution-substrate/es.json")), "spire_workload_api_socket_path") {
-		t.Fatal("rollback did not put the older es.json back")
-	}
-	if !strings.Contains(stdout, `"spire-agent.service": "on"`) {
-		t.Fatalf("rollback does not report the SPIRE agent: %s", stdout)
-	}
+		says(t, "check", report["services"], "off")
+	})
+	t.Run("apply and rollback with SPIRE switched off", func(t *testing.T) {
+		h := newUpgradeHost(t, helper)
+		set(h, "loaded", "inactive", "disabled")
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, summary := readSummary(t, h)
+		says(t, "apply", summary["after"].(map[string]any)["services"], "off")
 
-	// A backup of an ES that gives its runs no identity needs no SPIRE.
-	h = newUpgradeHost(t, helper)
-	if _, stderr, code := h.apply(); code != 0 {
-		t.Fatalf("apply exited %d: %s", code, stderr)
-	}
-	backupDir, _ = readSummary(t, h)
-	set(h, "loaded", "inactive", "disabled")
-	dropSPIRESocketFromBackup(t, backupDir)
-	if stdout, stderr, code = h.run("rollback", "--backup-dir", backupDir); code != 0 {
-		t.Fatalf("rollback to an ES without identities: exit %d: %s", code, stderr)
-	}
-	if !strings.Contains(stdout, `"spire-agent.service": "off"`) {
-		t.Fatalf("rollback does not say that the SPIRE agent is switched off: %s", stdout)
-	}
+		// The backup's es.json names the SPIRE agent's socket.
+		const refusal = "the ES in this backup gives its runs a SPIRE identity, and SPIRE is not on; " +
+			"run sudo scripts/remote_alpha_identity_services.sh on --apply first; nothing was changed"
+		migrated := h.snapshot()
+		refused := func(what string) {
+			t.Helper()
+			h.clearCalls()
+			if _, stderr, code := h.run("rollback", "--backup-dir", backupDir); code != 1 || !strings.Contains(stderr, refusal) {
+				t.Fatalf("rollback with %s: exit %d: %s", what, code, stderr)
+			}
+			onlyReads(t, h, "a refused rollback")
+			assertRestored(t, migrated, h.snapshot())
+		}
+		refused("SPIRE switched off")
+		for _, unit := range identityServicesUnits {
+			set(h, "loaded", "active", "enabled")
+			h.spireUnit(unit, "loaded", "inactive", "disabled")
+			refused(unit + " switched off")
+		}
+		for _, unit := range identityServicesUnits[1:] {
+			set(h, "loaded", "active", "enabled")
+			h.spireUnit(unit, "not-found", "inactive", "")
+			refused("no " + unit)
+		}
+		set(h, "loaded", "active", "enabled")
+		h.spireUnit(identityServicesTimer, "not-found", "inactive", "")
+		stdout, stderr, code := h.run("rollback", "--backup-dir", backupDir)
+		if code != 0 {
+			t.Fatalf("rollback with SPIRE on: exit %d: %s", code, stderr)
+		}
+		if !strings.Contains(mustRead(t, h.path("etc/execution-substrate/es.json")), "spire_workload_api_socket_path") {
+			t.Fatal("rollback did not put the older es.json back")
+		}
+		if !strings.Contains(stdout, `"spire-agent.service": "on"`) {
+			t.Fatalf("rollback does not report the SPIRE agent: %s", stdout)
+		}
+
+		// A backup of an ES that gives its runs no identity needs no SPIRE.
+		h = newUpgradeHost(t, helper)
+		if _, stderr, code := h.apply(); code != 0 {
+			t.Fatalf("apply exited %d: %s", code, stderr)
+		}
+		backupDir, _ = readSummary(t, h)
+		set(h, "loaded", "inactive", "disabled")
+		dropSPIRESocketFromBackup(t, backupDir)
+		if stdout, stderr, code = h.run("rollback", "--backup-dir", backupDir); code != 0 {
+			t.Fatalf("rollback to an ES without identities: exit %d: %s", code, stderr)
+		}
+		if !strings.Contains(stdout, `"spire-agent.service": "off"`) {
+			t.Fatalf("rollback does not say that the SPIRE agent is switched off: %s", stdout)
+		}
+	})
 }
 
 // dropSPIRESocketFromBackup makes a backup hold an es.json without the

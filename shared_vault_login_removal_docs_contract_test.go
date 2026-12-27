@@ -96,5 +96,5 @@ var sharedVaultLoginRemovalSentences = map[string][]string{
 }
 
 func TestDocsKeepTheSharedVaultLoginRemovalSentences(t *testing.T) {
-	assertDocsHaveSentences(t, sharedVaultLoginRemovalSentences)
+	assertKeepsSentences(t, sharedVaultLoginRemovalSentences)
 }

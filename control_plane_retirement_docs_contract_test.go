@@ -278,7 +278,25 @@ var retirementSentences = map[string][]string{
 }
 
 func TestDocsKeepTheRetirementSentences(t *testing.T) {
-	assertDocsHaveSentences(t, retirementSentences)
+	assertKeepsSentences(t, retirementSentences)
+}
+
+// assertKeepsSentences fails for each listed sentence or table row that its
+// document has less often than the list does.
+func assertKeepsSentences(t *testing.T, kept map[string][]string) {
+	t.Helper()
+	for path, sentences := range kept {
+		document := compactText(mustRead(t, path))
+		want := map[string]int{}
+		for _, sentence := range sentences {
+			want[sentence]++
+		}
+		for sentence, count := range want {
+			if got := strings.Count(document, sentence); got < count {
+				t.Errorf("%s has %d times, want %d: %q", path, got, count, sentence)
+			}
+		}
+	}
 }
 
 // retiredNames finds the retired runtime profile, by its name or its config
@@ -291,9 +309,6 @@ var retiredNames = regexp.MustCompile(`(?i)control[-_]plane[-_]normal[-_]shell|s
 // names, by file, each with enough of its text to show that it calls the
 // thing retired, records history or takes it out of a host.
 var retiredNameMentions = map[string][]string{
-	".docs/commercialization/claim-ledger.md": {
-		"`Remote Alpha`, `control-plane-normal-shell/v1`, `authority_handoff`,",
-	},
 	".docs/execution_lifecycle/contracts.md": {
 		"| any other non-empty value, the retired `control-plane-normal-shell/v1` included | `Rejected/unsupported` |",
 	},
