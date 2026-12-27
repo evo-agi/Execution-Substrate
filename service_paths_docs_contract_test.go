@@ -44,14 +44,13 @@ func TestPathsAServiceTrustsAreDocumented(t *testing.T) {
 		"- `execution.spire_workload_api_socket_path` is not on the list: ES does not open the socket, and the SPIRE agent may run as another user. Let only root and the agent's user write the folders above it.",
 		"- `es state init` and `es state restore` hold `state.dir` to the rule, and not the config file they read, because an operator may run them as root over a config of their own.",
 		"- The check is made when the service starts, and later only for the two files that ES reads again and for ARS's blobs. On a path it accepted, only root and the service's user can put something else there later, as long as what is there stays. The sticky bit protects only what exists: once root or the service's user removes a file or folder below `/tmp`, as a cleaner of old files does, anyone can make it again. So keep no path of a service below `/tmp`.",
-		"- CGS does not hold its paths to the rule. It is retired and will be removed.",
 	)
 	assertContainsAll(t, "configuration.md, ARS", compactText(doc),
 		"then, before anything is written into them, holds ARS's paths to the rule in \"Paths a service trusts\" on the host, and last does what ARS does with its storage in a short-lived container",
 		"- `storage.root_dir`, `storage.index_file` and `storage.runtime_dir` are also held to the rule in \"Paths a service trusts\". So `storage.root_dir`, and the folder that holds `storage.index_file`, cannot be shared with a group or through an ACL, and neither can be a folder like `/tmp`, although ARS could use them: whoever can write there can change the index, remove blobs or put ARS's record of a failed sync there. Give them to the user ARS runs as, or to root, and take the group's write permission away (`chmod go-w`). `storage.root_dir` cannot be a symbolic link either",
 		"AGS and EGS refuse at startup a config that other users can read or write, that its group can write, or that is not a regular file. Whoever writes the config chooses the key.",
 	)
-	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## CGS"),
+	assertContainsAll(t, "configuration.md, ES", compactDocSection(t, doc, "## ES", "## Nomad And Docker"),
 		"`key_file` is a clean absolute path with a non-root parent directory, outside the folders that runs reach (\"Folders that runs reach\"), to an externally provisioned regular file",
 		"exclusion compares the key path with the effective `Clean(TrimSpace(root))` staging/results roots and with the folder of the SPIRE socket's path, trimmed and cleaned in the same way;",
 		"failure stops configured Submit without repair or key-path/value diagnostics. The check of the folders above it comes first and names the folder to repair (\"Paths a service trusts\")",
