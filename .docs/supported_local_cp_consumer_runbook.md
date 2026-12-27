@@ -210,7 +210,7 @@ normal-shell labeled summaries retain their separate validated public
 `run-[0-9a-f]{16}` IDs. Each labeled fixed Nomad execution projection retains
 that run ID, `exec-<run_id>` job ID, bounded allocation ID, and the two
 observation booleans. Raw Nomad responses and logs remain excluded. The
-node-detail helper admits only a parsed `http` or `https` loopback
+node-detail helper admits only a parsed `https` loopback
 `127.0.0.1` authority with an explicit port, no userinfo, and no query,
 fragment, or non-root path. It enforces per-response and aggregate byte bounds
 and projects counters incrementally.
@@ -790,6 +790,12 @@ discovery/index long-term shape remain reopened seams unless a future ES source
 explicitly re-derives them.
 
 If `/execution/run/result` contains result files for a terminal run and ES still returns `result_not_found`, that is an ES-side retention issue to investigate. If the result directory was never written, route first to the workload or CP runner.
+
+Treat a retained result as data from somebody else: a Git repository in it can make a person,
+script or editor running `git status` or `git diff`, or an editor or build tool started in the
+folder, run a program the workload chose outside the sandbox. Fetch commits into a clean clone or
+read files without Git, as
+[Reading a result safely](execution_lifecycle/contracts.md#reading-a-result-safely) describes.
 
 ## 9. Blocker routing
 

@@ -73,14 +73,14 @@ jobs:
     # stat, chmod and /usr/bin/openssl. The same in "shard".
     runs-on: macos-26
     # The limit has to leave room for the time limit of each test binary in
-    # go_test_gate.py (TIME_LIMIT, 60 minutes) to stop a hung test inside the
-    # job, as in "shard". In the 16 runs named above the last test binary of
-    # the shard scripts-gate started at most 22.7 minutes into its job (run
-    # 48777415710), 34.1 on a runner 50 percent slower, which makes 94.1
-    # with its 60 minutes. A run that passes adds the self-check to the
-    # shard: at most 23.0 and 8.2 minutes in those runs, 46.8 together on a
-    # runner 50 percent slower. 120 leaves room for the tests to grow.
-    timeout-minutes: 120
+    # go_test_gate.py (TIME_LIMIT, 100 minutes) to stop a hung test inside the
+    # job, as in "shard". In the 19 runs named there the last test binary of
+    # the shard scripts-gate started at most 54.9 minutes into its job (run
+    # 51938367743), 82.4 on a runner 50 percent slower, which makes 182.4
+    # with its 100 minutes. A run that passes adds the self-check to the
+    # shard: at most 62.3 minutes together in those runs, 93.5 on a runner 50
+    # percent slower. 200 leaves room for the tests to grow.
+    timeout-minutes: 200
     env:
       # Use exactly the toolchain installed from go.mod and the committed
       # go.sum; never download a different toolchain or rewrite go.mod.
@@ -159,14 +159,14 @@ jobs:
     runs-on: macos-26
     # Each shard runs its units one after another. The limit has to leave
     # room for the time limit of each test binary in go_test_gate.py
-    # (TIME_LIMIT, 60 minutes) to stop a hung test inside the job, up to the
+    # (TIME_LIMIT, 100 minutes) to stop a hung test inside the job, up to the
     # last test binary of the shard, so that the log shows where it hung. In
-    # the 16 runs of this workflow of 2026-12-11 that ran every shard and
-    # passed (48689365261 to 48781126576) the last test binary of any shard
-    # started at most 27.7 minutes into its job (the shard scripts-observed
-    # of run 48761307418), 41.6 on a runner 50 percent slower, which makes
-    # 101.6 with its 60 minutes. 120 leaves room for the tests to grow.
-    timeout-minutes: 120
+    # the 19 runs of this workflow of 2026-12-26 that ran every shard and
+    # passed (51932191132 to 52004612598) the last test binary of any shard
+    # started at most 57.0 minutes into its job (the shard scripts-observed
+    # of run 51938367743), 85.5 on a runner 50 percent slower, which makes
+    # 185.5 with its 100 minutes. 200 leaves room for the tests to grow.
+    timeout-minutes: 200
     strategy:
       # Every shard runs to its end, so one run of the workflow shows every
       # failure.
