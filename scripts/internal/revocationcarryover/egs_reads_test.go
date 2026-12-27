@@ -40,7 +40,7 @@ func TestReadsEGSJSONAsEGSDoes(t *testing.T) {
 	}
 	// The document's other members, then runtime_trust written by hand.
 	head := "{"
-	for _, key := range []string{"http", "tls", "security", "signer", "publication"} {
+	for _, key := range []string{"http", "tls", "security", "signer", "secret_store", "publication"} {
 		head += `"` + key + `":` + string(doc[key]) + ","
 	}
 	signers := `"signer_policy":{"allowed_signers":["` + f.keyID + `"],"revoked_signers":[]}`

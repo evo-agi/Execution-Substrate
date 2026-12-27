@@ -34,16 +34,16 @@ var (
 )
 
 // egsBoxConfig is egs.json as the box has it: the example with a signing key
-// of its own, one entry in each trust list and a later revision.
-func egsBoxConfig(t *testing.T) ([]byte, string) {
+// of its own, one entry in each trust list and a later revision. The key is in
+// the secret store by now.
+func egsBoxConfig(t *testing.T) []byte {
 	t.Helper()
 	doc := agsConfigDoc(t, []byte(mustRead(t, repoPath(".examples/config/egs.json"))))
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	public, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seedHex := hex.EncodeToString(private.Seed())
-	doc["signer"] = map[string]any{"algorithm": "ed25519", "key_id": "egs-key-box", "private_key_hex": seedHex,
+	doc["signer"] = map[string]any{"algorithm": "ed25519", "key_id": "egs-key-box", "key_name": "egs-signing-1",
 		"public_key_hex": hex.EncodeToString(public)}
 	doc["runtime_trust"] = map[string]any{
 		"signer_policy":   map[string]any{"allowed_signers": []any{" ags-key-2 ", "ags-key-1"}, "revoked_signers": []any{"ags-key-0"}},
@@ -54,7 +54,7 @@ func egsBoxConfig(t *testing.T) ([]byte, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return append(data, '\n'), seedHex
+	return append(data, '\n')
 }
 
 // egsTrustModel is what EGS answers on its v2 route for the box's egs.json:
@@ -87,9 +87,7 @@ func egsBoxTrust() egscontract.RuntimeTrustPolicy {
 
 func newEGSHost(t *testing.T, checker string) *agsHost {
 	t.Helper()
-	config, seedHex := egsBoxConfig(t)
-	h := newServiceHost(t, "egs", checker, config, boxEGSBuild, newEGSBuild)
-	h.seedHex = seedHex
+	h := newServiceHost(t, "egs", checker, egsBoxConfig(t), boxEGSBuild, newEGSBuild)
 	h.useServiceFakes("es")
 	h.mark("trust-model", egsTrustModel(t, egsBoxTrust(), nil))
 	return h
@@ -293,6 +291,37 @@ func TestEGSUpgradeLeavesARSsPlacesAlone(t *testing.T) {
 			t.Fatalf("the EGS upgrade asked systemd %q", call)
 		}
 	}
+}
+
+// An egs.json from before EGS signed through the secret store has the private
+// key in it. The new EGS would not start with it, so the binary stays, and the
+// answer does not repeat the key.
+func TestEGSUpgradeRefusesAConfigWithThePrivateKey(t *testing.T) {
+	t.Parallel()
+	h := newEGSHost(t, buildConfigCheck(t, "egsconfigcheck"))
+	h.seedHex = strings.Repeat("5a", 32)
+	doc := agsConfigDoc(t, h.read(h.config()))
+	delete(doc, "secret_store")
+	signer := doc["signer"].(map[string]any)
+	delete(signer, "key_name")
+	signer["private_key_hex"] = h.seedHex
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write(h.config(), data, 0o640)
+	report, stderr, code := h.check()
+	if code != 1 {
+		t.Fatalf("check: exit %d\n%s", code, stderr)
+	}
+	requireProblem(t, report, "EGS at the payload's commit would refuse")
+	h.noKey("check's error output", stderr)
+	h.noKey("check's report", fmt.Sprint(report))
+	if _, stderr, code = h.run("apply", "--payload", h.payload, "--commit", agsUpgradeCommit); code != 1 {
+		t.Fatalf("apply: exit %d\n%s", code, stderr)
+	}
+	h.noKey("apply's error output", stderr)
+	h.requireOldEGS(data)
 }
 
 func TestEGSUpgradeAfterAKill(t *testing.T) {

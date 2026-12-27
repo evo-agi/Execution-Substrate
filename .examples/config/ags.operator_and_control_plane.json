@@ -33,7 +33,17 @@
   "signer": {
     "algorithm": "ed25519",
     "key_id": "ags-key-1",
-    "private_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "key_name": "ags-signing-1",
     "public_key_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+  },
+  "secret_store": {
+    "type": "vault",
+    "base_url": "https://127.0.0.1:8200",
+    "server_name": "127.0.0.1",
+    "root_ca_file": "/abs/path/secret-store/vault-ca.pem",
+    "client_cert_file": "/abs/path/secret-store/ags.pem",
+    "client_key_file": "/abs/path/secret-store/ags-key.pem",
+    "role": "ags",
+    "timeout_seconds": 5
   }
 }

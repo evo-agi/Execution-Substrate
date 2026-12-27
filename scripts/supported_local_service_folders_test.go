@@ -1,6 +1,8 @@
 package scripts_test
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,8 +15,18 @@ import (
 func TestSupportedLocalSetupKeepsWhatTheLaunchersMountBelowTheProofFolder(t *testing.T) {
 	skipUnlessSupportedLocalHost(t)
 	s := newSigningKeyRenderSetup(t)
-	if output, err := s.bash(`generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`); err != nil {
-		t.Fatalf("generate_supported_local_signing_keys: %v\n%s", err, output)
+	// What supported_local_secret_store.py leaves for the renderer. The files
+	// that a service needs to reach the store are mounted too.
+	store := filepath.Join(s.proof, "secret-store")
+	if err := os.Mkdir(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, service := range []string{"ags", "egs"} {
+		text := fmt.Sprintf(`{"secret_store": {"type": "vault", "root_ca_file": %q, "client_cert_file": %q, "client_key_file": %q}, "signing_keys": [{"name": %q, "public_key_hex": %q}]}`,
+			filepath.Join(store, "ca.pem"), filepath.Join(store, service+".pem"), filepath.Join(store, service+".key"), service+"-signing-1", strings.Repeat("a1", 32))
+		if err := os.WriteFile(filepath.Join(store, service+".json"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if output, err := s.render(); err != nil {
 		t.Fatalf("render: %v\n%s", err, output)

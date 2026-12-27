@@ -15,7 +15,9 @@ type recordingTestSigner struct {
 	calls atomic.Int32
 }
 
-func (s *recordingTestSigner) SignDetached([]byte) (string, error) {
+func (s *recordingTestSigner) Check(context.Context) error { return nil }
+
+func (s *recordingTestSigner) SignDetached(context.Context, []byte) (string, error) {
 	s.calls.Add(1)
 	return base64.StdEncoding.EncodeToString(make([]byte, 64)), nil
 }

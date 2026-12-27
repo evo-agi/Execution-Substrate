@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -219,29 +220,29 @@ func TestRetainedResultRenderedConfigConstructsConfiguredService(t *testing.T) {
 	// sets it, and the renderer refuses to write es.json without one.
 	nomadPKI := newTestNomadPKI(t)
 	_, nomadPin := nomadPKI.serverCert(t, testNomadServerCertOptions{})
-	// Setup generates this install's own signing keys before it renders;
-	// the renderer refuses to write configs without them.
-	keygen := exec.Command("/bin/bash", "-c", `source "$1"
-generate_supported_local_signing_keys "$SUPPORTED_LOCAL_PROOF_DIR"`, "bash", script)
-	keygen.Env = append(os.Environ(), "SUPPORTED_LOCAL_PROOF_DIR="+proofDir)
-	if output, err := keygen.CombinedOutput(); err != nil {
-		t.Fatalf("generate supported-local signing keys: %v output=%s", err, output)
+	// Setup starts this install's own secret store before it renders; the
+	// renderer reads there which keys AGS and EGS have. The store itself is
+	// not asked here.
+	madeKeys := map[string]string{}
+	if err := os.Mkdir(filepath.Join(proofDir, "secret-store"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	// Kept to tell, after the render, that the keys in the configs are the
-	// ones this run generated and not keys the renderer brought with it.
-	generatedSeeds := map[string]string{}
 	for _, role := range []string{"ags", "egs"} {
-		data, err := os.ReadFile(filepath.Join(proofDir, "signing", role+"-signer.json"))
+		public, _, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
-			t.Fatalf("read the generated %s signing key: %v", role, err)
+			t.Fatal(err)
 		}
-		var generated struct {
-			PrivateKeyHex string `json:"private_key_hex"`
+		madeKeys[role] = hex.EncodeToString(public)
+		settings, err := json.Marshal(map[string]any{
+			"secret_store": map[string]any{"type": "vault", "role": role},
+			"signing_keys": []map[string]string{{"name": role + "-signing-1", "public_key_hex": madeKeys[role]}},
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err := json.Unmarshal(data, &generated); err != nil || len(generated.PrivateKeyHex) != 2*ed25519.SeedSize {
-			t.Fatalf("the generated %s signing key file holds no 32-byte seed: %v", role, err)
+		if err := os.WriteFile(filepath.Join(proofDir, "secret-store", role+".json"), settings, 0o644); err != nil {
+			t.Fatal(err)
 		}
-		generatedSeeds[role] = generated.PrivateKeyHex
 	}
 	render := func(pin string) ([]byte, error) {
 		command := exec.Command("/bin/bash", "-c", `source "$1"
@@ -313,24 +314,7 @@ write_env_file "$SUPPORTED_LOCAL_PROOF_DIR/env.sh"`, "bash", script)
 	if err := rendered.Validate(); err != nil {
 		t.Fatalf("full rendered ES config rejected: %v", err)
 	}
-	assertRenderedSigningKeysAreThisInstalls(t, proofDir, rendered)
-	for role, seed := range generatedSeeds {
-		data, err := os.ReadFile(filepath.Join(proofDir, role+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var written struct {
-			Signer struct {
-				PrivateKeyHex string `json:"private_key_hex"`
-			} `json:"signer"`
-		}
-		if err := json.Unmarshal(data, &written); err != nil {
-			t.Fatalf("decode %s.json: %v", role, err)
-		}
-		if written.Signer.PrivateKeyHex != seed {
-			t.Fatalf("%s.json does not sign with the key setup generated for this install", role)
-		}
-	}
+	assertRenderedSigningKeysAreThisInstalls(t, proofDir, madeKeys, rendered)
 	// The renderer owns auth metadata. Only dependency/TLS test fixtures replace
 	// unrelated external files before real service construction.
 	rendered.TLS = fixture.TLS
@@ -1033,16 +1017,20 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 }
 
 // assertRenderedSigningKeysAreThisInstalls checks that the supported-local
-// renderer wrote the keys setup generated, not fixed ones: AGS and EGS sign
-// with their own keys, ES verifies with their public halves, EGS allows the
-// AGS key, every config is 0600, and the generated key files are gone.
-func assertRenderedSigningKeysAreThisInstalls(t *testing.T, proofDir string, rendered esconfig.Config) {
+// renderer wrote the keys of this install's secret store, not fixed ones: AGS
+// and EGS sign with their own keys there, ES verifies with their public
+// halves, EGS allows the AGS key, and every config is 0600.
+func assertRenderedSigningKeysAreThisInstalls(t *testing.T, proofDir string, madeKeys map[string]string, rendered esconfig.Config) {
 	t.Helper()
 	type signer struct {
-		Algorithm     string `json:"algorithm"`
-		KeyID         string `json:"key_id"`
-		PrivateKeyHex string `json:"private_key_hex"`
-		PublicKeyHex  string `json:"public_key_hex"`
+		Algorithm    string `json:"algorithm"`
+		KeyID        string `json:"key_id"`
+		KeyName      string `json:"key_name"`
+		PublicKeyHex string `json:"public_key_hex"`
+	}
+	type secretStore struct {
+		Type string `json:"type"`
+		Role string `json:"role"`
 	}
 	read := func(name string, target any) {
 		t.Helper()
@@ -1060,10 +1048,12 @@ func assertRenderedSigningKeysAreThisInstalls(t *testing.T, proofDir string, ren
 		}
 	}
 	var ags struct {
-		Signer signer `json:"signer"`
+		Signer      signer      `json:"signer"`
+		SecretStore secretStore `json:"secret_store"`
 	}
 	var egs struct {
-		Signer       signer `json:"signer"`
+		Signer       signer      `json:"signer"`
+		SecretStore  secretStore `json:"secret_store"`
 		RuntimeTrust struct {
 			SignerPolicy struct {
 				AllowedSigners []string `json:"allowed_signers"`
@@ -1074,14 +1064,13 @@ func assertRenderedSigningKeysAreThisInstalls(t *testing.T, proofDir string, ren
 	read("egs.json", &egs)
 	read("ars.json", &map[string]any{})
 	read("es.json", &map[string]any{})
+	if ags.SecretStore != (secretStore{"vault", "ags"}) || egs.SecretStore != (secretStore{"vault", "egs"}) {
+		t.Fatalf("AGS and EGS use the secret stores %+v and %+v, not the ones that setup made for them", ags.SecretStore, egs.SecretStore)
+	}
 	for role, s := range map[string]signer{"ags": ags.Signer, "egs": egs.Signer} {
-		seed, err := hex.DecodeString(s.PrivateKeyHex)
-		if err != nil || len(seed) != ed25519.SeedSize {
-			t.Fatalf("%s signer has no 32-byte seed", role)
-		}
-		public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-		if hex.EncodeToString(public) != s.PublicKeyHex {
-			t.Fatalf("%s signer public key does not match its private key", role)
+		public, err := hex.DecodeString(s.PublicKeyHex)
+		if err != nil || s.PublicKeyHex != madeKeys[role] || s.KeyName != role+"-signing-1" {
+			t.Fatalf("%s signer is %+v, want the key %s-signing-1 of this install's secret store, %s", role, s, role, madeKeys[role])
 		}
 		sum := sha256.Sum256(public)
 		if s.Algorithm != "ed25519" || s.KeyID != role+"-"+hex.EncodeToString(sum[:8]) {
@@ -1109,8 +1098,5 @@ func assertRenderedSigningKeysAreThisInstalls(t *testing.T, proofDir string, ren
 		if v.KeyID != ags.Signer.KeyID || v.PublicKeyHex != ags.Signer.PublicKeyHex {
 			t.Fatalf("ES does not verify %s with this install's AGS key", name)
 		}
-	}
-	if _, err := os.Lstat(filepath.Join(proofDir, "signing")); !os.IsNotExist(err) {
-		t.Fatalf("the renderer left the generated signing keys outside the configs: %v", err)
 	}
 }

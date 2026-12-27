@@ -740,7 +740,7 @@ client_category_for_http_failure() {
     execution_runtime_unavailable|submission_failed)
       client_category_substrate
       ;;
-    logs_unavailable|result_unavailable|artifact_registry_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
+    logs_unavailable|result_unavailable|artifact_registry_unavailable|secret_store_unavailable|publish_failed|artifact_evidence_unavailable|payload_unavailable|trust_model_unavailable)
       client_category_readiness
       ;;
     *)

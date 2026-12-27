@@ -592,12 +592,16 @@ var noPath = strings.Fields(`
 	runtime_trust.artifact_policy.revoked_artifacts
 	runtime_trust.signer_policy.allowed_signers
 	runtime_trust.signer_policy.revoked_signers
+	secret_store.base_url
+	secret_store.role
+	secret_store.server_name
+	secret_store.type
 	security.bootstrap_issuer_common_name
 	security.namespace_issuers.issuer_certificate_sha256
 	security.namespace_issuers.path_prefix
 	signer.algorithm
 	signer.key_id
-	signer.private_key_hex
+	signer.key_name
 	signer.public_key_hex
 	verification.derivation_attestation.algorithm
 	verification.derivation_attestation.key_id
