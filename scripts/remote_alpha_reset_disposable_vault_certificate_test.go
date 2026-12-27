@@ -24,10 +24,10 @@ import (
 // environment that it got, except PATH, every service of systemd-run and every
 // question whether this host's Vault answers at an address. Vault answers while
 // its unit runs. Files beside calls change that: with ".down" nothing answers,
-// with ".other" another Vault answers at the address all the time, with ".no-sudo"
-// sudo fails where the helper asks whose Vault answers, with ".busy" so many looks
-// after the unseal get no answer, with ".mute"
-// Vault does not say whether it is initialized, with ".late" the guard's time
+// with ".other" another Vault answers at the address all the time, with
+// ".no-sudo" sudo fails where the helper asks whose Vault answers, with ".busy"
+// as many looks after the unseal as it says get no answer, with ".mute" Vault
+// does not say whether it is initialized, with ".late" the guard's time
 // is over when Vault has started, with ".guard" an earlier run has left its
 // guard, with ".restarts" something is just restarting that guard, with
 // ".no-clock" the time cannot be read, with ".stops" Vault stops before the

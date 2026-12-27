@@ -1906,6 +1906,24 @@ func TestResetVaultRulesUnsealOnlyRefusals(t *testing.T) {
 		if strings.Contains(stdout, "remote-alpha-live-refresh") {
 			t.Fatalf("post-unseal unavailable printed refresh command:\n%s", stdout)
 		}
+		// One minute: a look, and 30 more with 2 seconds before each.
+		_, after, _ := strings.Cut(readResetVaultRulesCalls(t, f.calls), "vault operator unseal\n")
+		if looks, waits := strings.Count(after, "vault status -format=json\n"), strings.Count(after, "sleep 2\n"); looks != 31 || waits != 30 {
+			t.Fatalf("post-unseal unavailable: %d looks and %d waits, want 31 and 30:\n%s", looks, waits, after)
+		}
+	})
+	t.Run("post-unseal status without sealed", func(t *testing.T) {
+		t.Parallel()
+		f := setupResetVaultRulesMode(t)
+		env := overrideResetVaultRulesEnv(f.env,
+			`RESET_RULES_VAULT_STATUS_1={"initialized":true,"sealed":true}`,
+			`RESET_RULES_VAULT_STATUS_2={"initialized":true,"sealed":true}`,
+			`RESET_RULES_VAULT_STATUS_3={"initialized":true}`,
+		)
+		stdout, stderr, code := runResetVaultRulesMain(t, f.helper, []string{"--unseal-only"}, "require_tty() { :; }", "\n", env)
+		if code != 1 || !strings.Contains(stderr, "Vault still reports sealed=unknown") || strings.Contains(stdout, "sealed=false verified") {
+			t.Fatalf("status without sealed: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
 	})
 	t.Run("post-unseal still sealed", func(t *testing.T) {
 		t.Parallel()
