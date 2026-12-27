@@ -7585,7 +7585,9 @@ Required behavior for this helper:
   operator's `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY`, and a home folder
   that does not exist. No other setting of the operator reaches the CLI: no
   other `VAULT_*` variable, no proxy, no `~/.vault`, no saved token and no
-  saved HCP session
+  saved HCP session. Once the helper has found this host's Vault at an IP
+  address, the CLI gets that address, and the name in `VAULT_TLS_SERVER_NAME`
+  to check the certificate with, because a name can have more addresses
 - when Vault runs, ask it for its status before the confirmation of
   `--execute-reset`, and refuse when no answer comes with that address and CA
   file. When another Vault still answers there once the service has stopped,
@@ -7593,10 +7595,40 @@ Required behavior for this helper:
 - start Vault and run `vault operator init -key-shares=1 -key-threshold=1` in
   the operator's interactive terminal without redirecting, teeing, or logging
   the output. Ask the operator to be ready for the new key and token before the
-  stop, and wait for nobody between the start and the init, because anyone who
-  reaches a Vault that is not initialized can initialize it
-- stop the new Vault again when the reset ends before that init has succeeded:
-  no answer, a failed start or init, Ctrl-C
+  stop, and ask nothing between the start and the init, because anyone who
+  reaches a Vault that is not initialized can initialize it. Only `sudo` may
+  still ask for a password there, on a host where it does so every time
+- stop the new Vault again when the reset ends before that init has succeeded,
+  whatever ends it. A helper that was killed or suspended cannot do that, nor
+  one that lost its connection where `sudo` needs a password. So before the
+  start, in the same `sudo`, the helper gives systemd a small service that waits
+  180 seconds and then stops Vault, and takes it back after the init. It is no
+  timer, because systemd counts the time of one set with `--on-active` from zero
+  again when it reloads. A restart of the service, as after an update of a
+  library, does not begin the 180 seconds again, and systemd starts it again when
+  it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
+  fails, as it does while systemd re-executes itself. Each Vault unit has its own
+  service, for example `remote-alpha-vault-reset-guard-vault.service`. Without
+  it the helper does not start Vault. The helper asks systemd once for the name
+  of the unit, before it changes anything, and refuses without an answer
+- do the same when `--unseal-only` starts Vault, until Vault has said that it is
+  initialized. Then take back that service also when an earlier run has left it
+- let one `--execute-reset` or `--unseal-only` at a time run on the host, and
+  refuse while another one has not ended, also when that one waits for the
+  operator, is suspended or has lost its connection: it could stop Vault later,
+  or take back what stops the new Vault of the other. A run locks the folder
+  `/run/systemd/system` from its beginning to its end. Every account on the host
+  can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system`
+  shows the process
+- never end well while systemd still stops Vault, or has stopped it: say so
+  after the init, before the operator stores the key, and again as the last
+  thing, before asking for the key
+- run the init and ask for the unseal key only when the process of this host's
+  Vault unit holds the other end of a connection to the address, because another
+  Vault's certificate can come from the same CA. Look right before the unseal and
+  right after it whether that Vault has run ever since. Do not ask for the key
+  when it has not, and when it ends while the Vault CLI asks for the key, say
+  that another process may have the key
 - pause so the operator can store the printed unseal key and root token in a
   private password manager
 - run `vault operator unseal` interactively and never pass the unseal key as a
@@ -7636,14 +7668,14 @@ Infrastructure Manager refresh command. It must not move the raft path, run
 `vault operator init`, create reset backups, or ask for the destructive reset
 confirmation phrase.
 
-After a lost connection, do not count on that stop. The helper can end before
-it has stopped the new Vault. Where `sudo` needs a password, the helper cannot
-stop it at all: after a lost connection `sudo` asks for the password again,
-even when it was given shortly before. The helper also cannot stop it when it
-is killed outright (`kill -9`). A new Vault that was stopped starts again with
-the host when its service is enabled. In all of these cases, run
-`--execute-reset` again without delay, or keep Vault stopped with
-`sudo systemctl disable --now vault`.
+After an `--execute-reset` that ended before the init, run it again without
+delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The
+stopped Vault starts again with the host when its service is enabled, and with
+another unit that wants it.
+
+After an `--unseal-only` that ended early, systemd may stop Vault within 180
+seconds. Run `--unseal-only` again, which prevents that. The
+`sudo vault operator unseal` below does not.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that

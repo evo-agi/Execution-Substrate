@@ -1243,9 +1243,10 @@ one-document because no rule bounds Nomad's echo of the job, which carries
 ES's own job fields and environment entries besides caller-environment
 aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request
 body); and
-successful authenticated public Logs remain unbounded opaque workload output.
+successful authenticated public Logs are opaque workload output of at most
+64 MiB (contracts.md section 8).
 Non-success Nomad bodies are not public or ordinary-log diagnostics. B2 does
-not select a universal provider-response or workload-output limit.
+not select a universal provider-response limit.
 `preparedAdmission` is fixed-redacted under ordinary formatting and remains
 `{}` under ordinary JSON; that bounded defense does not cover reflection,
 `unsafe`, malicious same-package code, arbitrary serialization, or secure

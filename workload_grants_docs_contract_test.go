@@ -42,7 +42,7 @@ func TestWorkstreamFF1NamedWorkloadIdentityDecisionIsDocumented(t *testing.T) {
 		"`spiffe://execution.internal/workload/<name>/run/<run_id>` is reserved for per-run identities. F1 registers none. Every other path under `workload/` is reserved and unused.",
 		"The shared ID `spiffe://execution.internal/workload` is retired when the identity part of F1 lands.",
 		"The caller authentication contract refuses every caller whose path is `workload` or starts with `workload/`",
-		"for ARS, AGS, EGS, CGS and ES alike, including the reserved per-run paths.",
+		"for ARS, AGS, EGS and ES alike, including the reserved per-run paths.",
 		"This part is implemented: WI-3a landed it, and the refusal ignores letter case.",
 	)
 
@@ -134,7 +134,7 @@ func TestWorkloadGrantsContractIsDocumented(t *testing.T) {
 		"a lane other than `unrestricted`, or `unrestricted` with `reaches_workload_vault=false`, before WI-4;",
 		"and a rule that grants an identity without a lane that reaches the workload-zone Vault.",
 		"Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
-		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default` and `control-plane-normal-shell/v1`;",
+		"ES startup also refuses rules that could never match a run, and values that differ from a matching one only in what cannot be seen: a `signer_key_id` other than `verification.provenance.key_id`, the only key ES admits artifact evidence from; a `runtime_profile` other than `static-script/default`, `control-plane-normal-shell/v1` and `agent/v1`;",
 		"a lane without `reaches_workload_vault`; and two lanes with the same name.",
 	)
 
@@ -236,7 +236,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 	assertContainsAll(t, "caller authentication workload rule", callerAuth,
 		"A caller whose path starts with the segment `workload`, in any letter case, has no caller identity, at every service.",
 		"Workload identities exist so that workloads can log in to the workload-zone Vault; they are never callers, and a later design that lets a workload call a service must change this rule explicitly.",
-		"A configured prefix whose first segment is `workload`, in any letter case, is refused at startup like any other prefix no caller could match, with its own message, and `id.conf` loading refuses a workload identity as a principal the same way.",
+		"A configured prefix whose first segment is `workload`, in any letter case, is refused at startup like any other prefix no caller could match, with its own message.",
 		"A path that only contains the word later, such as `service/workload`, or whose first segment is longer, such as `workloads`, is not affected.",
 		"The comparison ignores letter case on purpose, so no configuration can name a workload identity in another letter case. It closes letter-case variants only: a different word, such as `workloads/x` or `work-load/x`, is a different SPIFFE ID and stays a valid path.",
 	)
@@ -290,8 +290,8 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"A prefix whose first segment is `user`, in any letter case, gets no grant: a person's caller gets a network only where the owner writes a rule that names it.",
 		"ES reads `es.json` with exact keys: it refuses a key repeated in one object and a key that matches a field only in another letter case, anywhere in the file. `scripts/10_health_check.sh` refuses a repeated key anywhere too, and a key in another letter case along the path it reads (`admission_policy`, `workload_grants`, `rules`, `egress_lane`). So for every file ES starts with, it reports the lanes ES reads; for a file ES refuses only for a key elsewhere, it still prints its line.",
 		"No setting turns grants off: a configuration without grants admits only runs that request no network.",
-		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default` or `control-plane-normal-shell/v1`.",
-		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on both runtime profiles, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
+		"A rule's `signer_key_id` must be `verification.provenance.key_id`, the only key ES admits artifact evidence from, and its `runtime_profile` must be `static-script/default`, `control-plane-normal-shell/v1` or `agent/v1`.",
+		"Today's grants, written by the example configurations, `scripts/72_supported_local_setup.sh` and the Remote Alpha ES upgrade (`scripts/internal/remote_alpha_upgrade_es.py migrate-config`), give the lane `unrestricted` to `static-script` runs on `static-script/default` and `control-plane-normal-shell/v1`, and none to runs on `agent/v1`, for each `<prefix>` in `authorization.allowed_spiffe_path_prefixes`, where `spiffe://execution.internal/<prefix>` is both the publisher and the caller, signed with the provenance key.",
 		"While any rule grants the lane `unrestricted`, readiness reports `workload_egress_unrestricted=true`: `scripts/10_health_check.sh` prints that line in its \"workload grants\" section.",
 		"Workstream F slice F1 is that replacement (`.docs/system_overview/runtime_identity_handoff.md`, section 11)",
 	)
@@ -339,9 +339,15 @@ var f1StatusSentences = []struct {
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "The identity part is decided and not yet implemented; it lands with WI-3 (`.docs/system_overview/runtime_identity_handoff.md`, section 11.10).",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity.",
+	{".docs/execution_lifecycle/contracts.md", "Until it lands, sections 5 and 6 describe current behavior for it: every run receives the shared workload identity, except a run on the agent runtime profile, `agent/v1`, which receives none (section 6, agent runtime profile).",
 		[]string{"identity grants (WI-3)"}},
-	{".docs/execution_lifecycle/contracts.md", "Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity.",
+	{".docs/execution_lifecycle/contracts.md", "Until WI-3, the credential condition and the identity do not apply: such a configuration admits every run that requests no network, and every run receives the shared workload identity, except a run on `agent/v1`, which receives none.",
+		[]string{"identity grants (WI-3)"}},
+	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses every rule whose `runtime_profile` is `agent/v1` and whose `egress_lane` names a lane with `reaches_workload_vault=true`, whether or not `execution.runtime_profiles.agent.enabled` is set.",
+		[]string{"identity grants (WI-3)"}},
+	{".docs/system_overview/configuration.md", "- Until WI-3, ES refuses to start when a rule for `agent/v1` grants an egress lane with `reaches_workload_vault=true`.",
+		[]string{"identity grants (WI-3)"}},
+	{"PLANS.md", "Until WI-3, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.",
 		[]string{"identity grants (WI-3)"}},
 	{".docs/execution_lifecycle/contracts.md", "- Until WI-3, ES startup refuses `workload_identities` and a rule's `workload_identity` as unknown keys, so no configuration can name an identity that ES would not give.",
 		[]string{"identity grants (WI-3)"}},

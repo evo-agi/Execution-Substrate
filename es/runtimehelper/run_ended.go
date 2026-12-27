@@ -18,7 +18,7 @@ const runEndRecordMode = 0o640
 // Nomad and Docker also report exit code 0 for a container that they lost sight
 // of. It returns that exit code, and nothing that is left to report: a write to
 // stderr can wait for a Docker that does not read, and what runs in the
-// container could then outlive the record.
+// container could then outlive the record for any time.
 //
 // Without the record, ES would not believe a 0, and would take
 // runstart.StartedAgainExit for a start that was refused. The supervisor then

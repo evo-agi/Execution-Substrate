@@ -9,8 +9,8 @@ func TestCallerAuthenticationContractIsDocumentedOnce(t *testing.T) {
 	contractsRaw := mustRead(t, ".docs/system_overview/contracts.md")
 	section := compactDocSection(t, contractsRaw, "## 3A. Caller Authentication Contract", "## 4. Workload-Zone Vault Runtime-Config Contract")
 	assertContainsAll(t, "caller authentication contract", section,
-		"ARS, AGS, EGS, CGS, and ES authenticate the caller of every route that checks a caller with the one shared package `internal/callerauth`.",
-		"ES reads the caller from the TLS connection its server accepted: its server accepts each connection through `internal/callerauth`, which does a full TLS handshake on every connection (it resumes no session, and refuses a server configuration whose callbacks could see or decide the verified chains), hands the connection's TLS state to no other code and keeps the connection with its requests (the `http.Server` ConnContext hook); its API reads the caller from that connection, never from the request, which carries no TLS state. ARS, AGS, EGS, and CGS read it from the TLS state Go's TLS server records on the request. The rules below are the same on both paths.",
+		"ARS, AGS, EGS, and ES authenticate the caller of every route that checks a caller with the one shared package `internal/callerauth`.",
+		"ES reads the caller from the TLS connection its server accepted: its server accepts each connection through `internal/callerauth`, which does a full TLS handshake on every connection (it resumes no session, and refuses a server configuration whose callbacks could see or decide the verified chains), hands the connection's TLS state to no other code and keeps the connection with its requests (the `http.Server` ConnContext hook); its API reads the caller from that connection, never from the request, which carries no TLS state. ARS, AGS, and EGS read it from the TLS state Go's TLS server records on the request. The rules below are the same on both paths.",
 		"The verified chain must still be within its validity period at the time of each request, not only at the TLS handshake.",
 		"A request has a caller identity only if at least one verified chain that starts with the leaf has every certificate between its `notBefore` and `notAfter` at the time the request is authenticated.",
 		"The leaf must be an end-entity certificate. A leaf whose basic constraints mark it as a CA, or whose key usage includes `keyCertSign` or `cRLSign`, has no caller identity",
@@ -21,7 +21,9 @@ func TestCallerAuthenticationContractIsDocumentedOnce(t *testing.T) {
 		"Identity failures return `401` before the bootstrap-issuer rule runs.",
 		"`401` plain text `Authenticated caller identity required`",
 		"`403` plain text `Bootstrap PKI callers are not accepted; use a SPIRE-issued identity`",
+		"- After authentication, services authorize the canonical identity only: the path after `spiffe://execution.internal/` for path-prefix and exact-path allowlists, and the full canonical SPIFFE ID where a service compares whole identities (AGS publication caller binding).",
 		"Each service owns its authorization",
+		"ARS read prefixes and its writer path, AGS and ES configured prefixes, and EGS's fixed caller list.",
 		"One trust domain is accepted.",
 		"names fixed SPIFFE ID values in the trust domain `governed-execution.local`.",
 	)
@@ -32,8 +34,6 @@ func TestCallerAuthenticationContractIsDocumentedOnce(t *testing.T) {
 		"ARS authenticates every read and write caller under the caller authentication contract in section 3A",
 		"ES requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A.",
 		"EGS authenticates `GET /v1/trust-model` callers under the caller authentication contract in section 3A",
-		"CGS requires authenticated SPIFFE caller identity and rejects bootstrap-PKI callers under the caller authentication contract in section 3A. A caller identity from any trust domain other than `execution.internal` is refused with `401` before policy evaluation.",
-		"`id.conf` loading refuses any other principal, because no authenticated caller could ever match it.",
 	} {
 		assertContainsAll(t, "service contract reference", contracts, sentence)
 	}
@@ -64,6 +64,9 @@ func TestCallerAuthenticationContractIsDocumentedOnce(t *testing.T) {
 	assertContainsAll(t, "cross-cutting package table", boundaries,
 		"| `internal/callerauth` |",
 		"Authentication only; every allowlist, route, and policy decision (authorization) stays service-local.",
+	)
+	assertContainsAll(t, "architecture", compactText(mustRead(t, ".docs/system_overview/architecture.md")),
+		"- `internal/callerauth` is cross-cutting caller authentication shared by every service; authorization stays in each service.",
 	)
 }
 
@@ -126,7 +129,7 @@ func TestNamespaceIssuerBindingAndUserCATrustAreDocumented(t *testing.T) {
 		"So a CA bound to `user` can never vouch for `operator/local`, and no other CA can vouch for `user/claude`. The rule runs after the bootstrap-issuer rule.",
 		"An X.509 URI name constraint cannot do this: it can hold a CA to the trust domain but not to a path inside it.",
 		"Startup does not check that a bound CA is in the client CA bundle",
-		"ARS, EGS, and CGS have no such field and their client CA bundles must not hold a bound CA.",
+		"ARS and EGS have no such field and their client CA bundles must not hold a bound CA.",
 	)
 
 	users := compactDocSection(t, mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md"), "## Remote Alpha User Caller Identities", "## Direct Remote Requirements")

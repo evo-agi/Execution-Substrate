@@ -61,7 +61,6 @@ Doc-first governance applies to all architecture-defining surfaces, especially:
 - AGS publication, caller binding, and evidence/fact assembly model
 - ES admission, package resolution, submission, lifecycle projection, and public execution shape
 - EGS trust-model and policy-publication shape
-- CGS authorize DTO, proof fields, and policy-input model
 - runtime identity handoff, reserved paths, and runtime workspace conventions
 - execution lifecycle contract shape, including prepare, submit, status, logs, cancel, and scheduler lookup rules
 - canonicalization and verification rules that cross service boundaries

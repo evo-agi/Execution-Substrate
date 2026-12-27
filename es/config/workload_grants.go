@@ -38,11 +38,13 @@ const (
 	// job values.
 	WorkloadEgressLaneUnrestricted = "unrestricted"
 
-	// WorkloadGrantRuntimeProfileDefault and
-	// WorkloadGrantRuntimeProfileControlPlaneNormalShell are the runtime
-	// profile names ES admits, the values a rule's runtime_profile may take.
+	// WorkloadGrantRuntimeProfileDefault,
+	// WorkloadGrantRuntimeProfileControlPlaneNormalShell and
+	// WorkloadGrantRuntimeProfileAgent are the runtime profile names ES
+	// admits, the values a rule's runtime_profile may take.
 	WorkloadGrantRuntimeProfileDefault                 = "static-script/default"
 	WorkloadGrantRuntimeProfileControlPlaneNormalShell = "control-plane-normal-shell/v1"
+	WorkloadGrantRuntimeProfileAgent                   = "agent/v1"
 )
 
 // WorkloadGrantsConfig is admission_policy.workload_grants.
@@ -125,10 +127,27 @@ func (c WorkloadGrantsConfig) Validate(field string) error {
 		}
 		matches[key] = rule.ID
 		if rule.EgressLane != "" {
-			if _, ok := lanes[rule.EgressLane]; !ok {
+			reachesWorkloadVault, ok := lanes[rule.EgressLane]
+			if !ok {
 				return fmt.Errorf("%s.egress_lane must name a lane listed in %s.egress_lanes", ruleField, field)
 			}
+			if err := validateRuntimeProfileMayUseLane(ruleField, rule.RuntimeProfile, reachesWorkloadVault); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+// validateRuntimeProfileMayUseLane refuses to give the agent runtime profile
+// an egress lane that reaches the workload-zone Vault. An agent run may go
+// before named workload identities (WI-3) only because it is cut off from
+// that Vault: it has no identity, no Vault settings, no SPIRE socket and no
+// route there. ES keeps the first three itself, and this refusal keeps the
+// last, so it holds whether or not the profile is enabled. WI-3 replaces it.
+func validateRuntimeProfileMayUseLane(ruleField string, runtimeProfile string, reachesWorkloadVault bool) error {
+	if runtimeProfile == WorkloadGrantRuntimeProfileAgent && reachesWorkloadVault {
+		return fmt.Errorf("%s must not give runtime_profile %q an egress_lane with reaches_workload_vault true: remove its egress_lane", ruleField, WorkloadGrantRuntimeProfileAgent)
 	}
 	return nil
 }
@@ -170,9 +189,9 @@ func (r WorkloadGrantRuleConfig) validate(field string) error {
 		return err
 	}
 	switch r.RuntimeProfile {
-	case WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileControlPlaneNormalShell:
+	case WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileControlPlaneNormalShell, WorkloadGrantRuntimeProfileAgent:
 	default:
-		return fmt.Errorf("%s.runtime_profile must be %q or %q", field, WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileControlPlaneNormalShell)
+		return fmt.Errorf("%s.runtime_profile must be %q, %q or %q", field, WorkloadGrantRuntimeProfileDefault, WorkloadGrantRuntimeProfileControlPlaneNormalShell, WorkloadGrantRuntimeProfileAgent)
 	}
 	if r.EgressLane != "" {
 		if err := validateWorkloadGrantName(field+".egress_lane", r.EgressLane); err != nil {

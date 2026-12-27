@@ -210,7 +210,7 @@ normal-shell labeled summaries retain their separate validated public
 `run-[0-9a-f]{16}` IDs. Each labeled fixed Nomad execution projection retains
 that run ID, `exec-<run_id>` job ID, bounded allocation ID, and the two
 observation booleans. Raw Nomad responses and logs remain excluded. The
-node-detail helper admits only a parsed `http` or `https` loopback
+node-detail helper admits only a parsed `https` loopback
 `127.0.0.1` authority with an explicit port, no userinfo, and no query,
 fragment, or non-root path. It enforces per-response and aggregate byte bounds
 and projects counters incrementally.
@@ -418,6 +418,11 @@ HTTP headers:
 - `Execution-Substrate-Outcome-Observation`
 - `Execution-Substrate-Outcome-Access-Class`
 - `Execution-Substrate-Provider-Terminal-Observed` for logs
+
+Successful logs responses also say whether the log is complete, in
+`Execution-Substrate-Logs-Complete`. ES refuses the log of a run that has ended
+with `409 logs_incomplete` when parts of it are missing
+(`.docs/execution_lifecycle/contracts.md`, section 8).
 
 CP may use these labels to tell whether ES served a Nomad-backed status
 projection, accepted Nomad stop request receipt, Nomad task stdout body, or

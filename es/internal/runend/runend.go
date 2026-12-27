@@ -1,6 +1,6 @@
 // Package runend is the record of how a run ended (contracts.md section 12A),
-// for the runtime supervisor, which writes it as its last act, and for ES,
-// which believes it before it believes Nomad.
+// for the runtime supervisor, which writes it once the run has ended, and for
+// ES, which believes it before it believes Nomad.
 package runend
 
 import (

@@ -103,8 +103,8 @@ type ExecutionAuthorityHandoff struct {
 	AuthorityPath           string                              `json:"authority_path"`
 	RuntimeProfile          ExecutionAuthorityRuntimeProfile    `json:"runtime_profile"`
 	IdentityHandoff         ExecutionAuthorityIdentityHandoff   `json:"identity_handoff"`
-	WorkloadVault           ExecutionAuthorityWorkloadVault     `json:"workload_vault"`
-	RuntimeConfigRefs       ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs"`
+	WorkloadVault           ExecutionAuthorityWorkloadVault     `json:"workload_vault,omitzero"`
+	RuntimeConfigRefs       ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs,omitzero"`
 	CodexCredentialLocation *ExecutionAuthorityCodexCredential  `json:"codex_credential_location,omitempty"`
 	Evidence                ExecutionAuthorityEvidence          `json:"evidence"`
 }
@@ -115,9 +115,9 @@ type ExecutionAuthorityRuntimeProfile struct {
 
 type ExecutionAuthorityIdentityHandoff struct {
 	Mode          string `json:"mode"`
-	EndpointEnv   string `json:"endpoint_env"`
-	EndpointURI   string `json:"endpoint_uri"`
-	JWTSVIDTarget string `json:"jwt_svid_target"`
+	EndpointEnv   string `json:"endpoint_env,omitempty"`
+	EndpointURI   string `json:"endpoint_uri,omitempty"`
+	JWTSVIDTarget string `json:"jwt_svid_target,omitempty"`
 }
 
 type ExecutionAuthorityWorkloadVault struct {
@@ -151,8 +151,8 @@ type ExecutionAuthorityEvidence struct {
 	Source                  string `json:"source"`
 	RuntimeProfile          string `json:"runtime_profile"`
 	IdentityHandoff         string `json:"identity_handoff"`
-	WorkloadVault           string `json:"workload_vault"`
-	RuntimeConfigRefs       string `json:"runtime_config_refs"`
+	WorkloadVault           string `json:"workload_vault,omitempty"`
+	RuntimeConfigRefs       string `json:"runtime_config_refs,omitempty"`
 	CodexCredentialLocation string `json:"codex_credential_location,omitempty"`
 }
 
@@ -168,7 +168,10 @@ type ExecutionCancelResult struct {
 
 type ExecutionLogsResult struct {
 	OutcomeEvidence ExecutionOutcomeEvidence
-	Payload         []byte
+	// Complete says that Payload is everything the run printed. It is false
+	// when ES cannot tell.
+	Complete bool
+	Payload  []byte
 }
 
 type ExecutionResultBundle struct {
