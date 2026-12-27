@@ -1109,11 +1109,16 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`quotingRequestError(quoted): " " + key`,
 			// A status number of a dependency's answer.
 			`fetchPayloadBytesWithin: "artifact payload read returned status %d" of fetchErr.status`,
-			`fetchAllocation: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchJob: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchProjectedAllocation: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchTaskLogs: "execution logs returned status %d" of response.StatusCode`,
 			`stopJob: "execution cancel returned status %d" of response.StatusCode`,
+			// The name of a field, and a limit of ES or of its owner.
+			`aboveRunLimitError: "%s must be at most %d" of field`,
+			`resourceLimitExceededError: "%s is above the owner's maximum for runtime profile agent/v1: ask for at most %d" of field, maximum`,
+			// Why a log may have parts missing: one of two fixed texts, and no
+			// answer to a prepare or a submit.
+			`logsIncompleteError: reason + ": ask again with ?allow_incomplete=true to get what is there"`,
 			// Another ES error's message, itself one of these.
 			`remapMountArtifactPreparationError: err.Message`,
 			// Errors of functions whose errors are all fixed text

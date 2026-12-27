@@ -211,7 +211,7 @@ func TestTheDecisionRecordContractIsPinned(t *testing.T) {
 }
 
 func TestTheOperatorsProceduresForTheDecisionRecordArePinned(t *testing.T) {
-	state := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### state\n", "\n### Retired Remote Alpha existing-host ES helpers\n")
+	state := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### state\n", "\n### Folders that runs reach\n")
 	if want := " " + strings.Join(decisionRecordProcedures, " "); !strings.HasSuffix(state, want) {
 		t.Fatalf("the ES state section ends with\n%s\nwant\n%s", state[max(0, len(state)-len(want)):], want)
 	}
