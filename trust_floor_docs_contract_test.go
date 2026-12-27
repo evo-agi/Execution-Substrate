@@ -7,7 +7,7 @@ import "testing"
 // restore rule where the documents state them, and keep out the sentences
 // of the in-memory floor they replace.
 func TestDurableTrustFloorIsDocumented(t *testing.T) {
-	configuration := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "## ES", "## CGS")
+	configuration := compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "## ES", "## Nomad And Docker")
 	assertContainsAll(t, "ES configuration of the installation database", configuration,
 		"- `state`",
 		"- `state.dir`: ES loads a config without it, and does not start without it (see \"state\" below)",
