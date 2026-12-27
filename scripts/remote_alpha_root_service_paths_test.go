@@ -934,11 +934,19 @@ func byPathOwnershipChangeLines(source string) []string {
 // accepted that folder before, so only root, the user running the step and
 // the user who ran sudo can change it or a folder above it, and nobody else
 // can put a link in the file's place.
+//
+// bringup.sh's two lines came with #654. One takes the write permission for
+// .tmp in the repository from others: whoever could put a link in its place
+// could change the script too. The other one, chmod -N on macOS, which has no
+// form for a descriptor, runs while private_folder holds the folder open. The
+// folder lies in one that private_folder made, or its path has passed
+// service_paths_host_check.py, so only root and its owner can replace it, or it
+// is ES's token folder, which private_folder has just made itself.
 var byPathOwnershipChangeAllowance = map[string]int{
-	"scripts/01_bringup.sh":                                           1,
 	"scripts/70_linux_setup.sh":                                       11,
 	"scripts/72_supported_local_setup.sh":                             3,
 	"scripts/73_supported_local_proof.sh":                             1,
+	"scripts/internal/bringup.sh":                                     2,
 	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               5,
 	"scripts/internal/nomad_acl.sh":                                   1,
