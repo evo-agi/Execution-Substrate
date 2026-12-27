@@ -14,17 +14,17 @@ import (
 	"execution-substrate/internal/testutil"
 )
 
-// callerIdentityAPIDirs are the five service API packages, by directory from
+// callerIdentityAPIDirs are the four service API packages, by directory from
 // the repository root. Both halves of the caller identity guard use this one
 // list: these packages may not touch the TLS connection state at all. The
 // name-based half fails when a production package in a directory named api
 // is missing from it, so an entry cannot be dropped, nor a new service API
 // package left out, without a failure.
-var callerIdentityAPIDirs = []string{"ars/api", "ags/api", "egs/api", "cgs/api", "es/api"}
+var callerIdentityAPIDirs = []string{"ars/api", "ags/api", "egs/api", "es/api"}
 
 // No production code outside internal/callerauth reads a certificate's URI
-// SANs or issuer common name, and the five service API packages do not
-// touch the TLS connection state at all. A sixth copy of the identity rule
+// SANs or issuer common name, and the four service API packages do not
+// touch the TLS connection state at all. A fifth copy of the identity rule
 // fails here. This half matches names in every production file, whatever
 // its build constraints, and walks the repository from its root (see package
 // testutil); TestCallerIdentityIsReadOnlyByCallerauthByType
@@ -95,7 +95,7 @@ func TestCallerIdentityIsReadOnlyByCallerauth(t *testing.T) {
 		})
 		if inAPI && filepath.Base(path) == "server.go" {
 			// ES reads its caller from the connection its server accepted;
-			// the other four services read it from the request's TLS state.
+			// the other three services read it from the request's TLS state.
 			authenticate := ".callers.Authenticate(w, r)"
 			if dir == "es/api" {
 				authenticate = ".callers.AuthenticateConnection(w, r)"

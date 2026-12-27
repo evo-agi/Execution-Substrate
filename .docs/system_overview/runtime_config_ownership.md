@@ -17,8 +17,8 @@ on implemented behavior.
 ## 2. Decision summary
 
 - Runtime-config semantics are owned by the runtime-config contract surface,
-  not by ARS blob mechanics, ES startup placement, CGS, EGS publication
-  metadata, IM profiles, support bundles, or CP orchestration.
+  not by ARS blob mechanics, ES startup placement, EGS publication metadata, IM
+  profiles, support bundles, or CP orchestration.
 - The current typed shared schema for workload-zone Vault runtime config is
   `internal/contracts/runtimeconfig`.
 - ARS owns blob storage and blob read by digest. ARS does not own
@@ -105,8 +105,7 @@ on implemented behavior.
 - ARS blob mechanics do not own workload-zone Vault runtime-config semantics.
 - ES startup config placement does not become the final runtime-config owner by
   inertia.
-- CGS authorize output, CGS policy input, and EGS publication metadata do not
-  own runtime-config semantics.
+- EGS publication metadata does not own runtime-config semantics.
 - IM profiles, support bundles, reports, traces, logs, retained bundles, and
   `.out` artifacts do not own runtime-config semantics.
 - `authority_handoff.runtime_config_refs` is evidence only, not authority.
@@ -117,10 +116,6 @@ on implemented behavior.
 
 None of the following are runtime-config authority:
 
-- CGS authorize output
-- `id.conf`
-- `policy.id_conf_path`
-- `audit.policy_version`
 - EGS `publication.version`
 - EGS unsigned publication metadata
 - AGS `policy_decisions`

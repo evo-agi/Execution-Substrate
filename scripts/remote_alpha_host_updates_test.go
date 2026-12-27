@@ -1555,11 +1555,13 @@ func TestHostUpdatesRollbackFromANomadThatHangs(t *testing.T) {
 // Before ES is stopped an interrupt ends the upgrade, which clears up.
 func TestHostUpdatesUpgradeEndsAtAnInterruptOfTheDownload(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct{ signal, before string }{{"INT", "SIG_DFL"}, {"TERM", "SIG_DFL"}, {"HUP", "SIG_DFL"}, {"HUP", "SIG_IGN"}} {
+	// The download goes on until the tool stops it, unless the tool ignores the
+	// signal. macOS refuses to stop one that has just ended by itself.
+	for _, test := range []struct{ signal, before, seconds string }{{"INT", "SIG_DFL", "60"}, {"TERM", "SIG_DFL", "60"}, {"HUP", "SIG_DFL", "60"}, {"HUP", "SIG_IGN", "0.2"}} {
 		t.Run(test.signal+" "+test.before, func(t *testing.T) {
 			t.Parallel()
 			h := newUpdatesHost(t)
-			h.write("/fake/on/curl", "#!/bin/bash\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -"+test.signal+" \"$(cat '"+h.path("/fake/tool-pid")+"')\"\nsleep 0.2\n", 0o755)
+			h.write("/fake/on/curl", "#!/bin/bash\nwhile [[ ! -s '"+h.path("/fake/tool-pid")+"' ]]; do sleep 0.05; done\nkill -"+test.signal+" \"$(cat '"+h.path("/fake/tool-pid")+"')\"\nsleep "+test.seconds+"\n", 0o755)
 			// A shell starts its background jobs, a test run among them, with
 			// SIGINT ignored, and nohup a program with SIGHUP ignored. The tool
 			// inherits that.
