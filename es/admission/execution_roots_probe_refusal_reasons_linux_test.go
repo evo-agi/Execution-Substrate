@@ -12,6 +12,7 @@ package admission
 // Like the red-team's tests, it needs passwordless sudo, or root, and bindfs.
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -292,7 +293,7 @@ func TestStartupRefusesStagingThatCannotHoldGovernedMountModes(t *testing.T) {
 	if err := layout.stageCapturedRuntimeSupportBinary(custody, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatalf("stage runtime-support binary: %v", err)
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		t.Fatalf("revalidate a run without governed mounts: %v", err)
 	}
 	if err := custody.ensureDirectory(executionMountsStageDirName+"/00/contents", governedMountDirMode); err == nil {

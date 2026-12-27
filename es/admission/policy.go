@@ -220,7 +220,7 @@ func (p configuredStaticScriptLiteralDenyPolicy) Evaluate(_ context.Context, ctx
 func newAdmissionPolicyContext(req PrepareRequest, artifact preparedArtifact) AdmissionPolicyContext {
 	return AdmissionPolicyContext{
 		InvocationArgv:     append([]string(nil), req.Invocation.Argv...),
-		ArtifactDigest:     strings.TrimSpace(req.Invocation.ArtifactDigest),
+		ArtifactDigest:     req.Invocation.ArtifactDigest,
 		PayloadDigest:      strings.TrimSpace(artifact.payloadDigest),
 		ArtifactType:       strings.TrimSpace(artifact.manifest.ArtifactType),
 		RuntimeProfileName: requestedRuntimeProfileName(req),

@@ -896,12 +896,6 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 				b.write(b.esUnit, "[Service]\r\nEnvironment=NEEDS=SPIRE\r\n", 0o644)
 			}, "es.service has other line ends than newlines",
 		},
-		"systemd cannot load ES's unit": {
-			func(b *identityServicesBox) {
-				b.es(map[string]any{"props": map[string]string{"LoadState": "bad-setting"}})
-			},
-			"systemd says bad-setting for es.service, so ES cannot start again; repair its unit file first (systemctl status es.service)",
-		},
 		"systemd has not read that Vault needs the SPIRE agent": {
 			func(b *identityServicesBox) { b.newDropIn("vault.service", "Requires=spire-agent.service") },
 			"vault.service needs spire-agent.service; this helper only takes es.service off it",
@@ -938,6 +932,42 @@ func TestRemoteAlphaIdentityServicesOffRefusals(t *testing.T) {
 			}
 			if after := b.everything(); !reflect.DeepEqual(before, after) {
 				t.Errorf("a refused off changed\n%v\nto\n%v", before, after)
+			}
+		})
+	}
+}
+
+// systemd knows a unit as it was when it last read the files. So off --apply
+// asks whether systemd can load es.service only after systemd has read them,
+// and a plan, which changes nothing, goes by what systemd read last.
+func TestRemoteAlphaIdentityServicesOffNeedsAnESUnitThatLoads(t *testing.T) {
+	needsIdentityServicesHost(t)
+	broken := strings.Replace(identityServicesESUnit, "ExecStart=/usr/local/bin/es", "ExecStart=./es", 1)
+	const refusal = "systemd says bad-setting for es.service, so ES cannot start again; repair its unit file first (systemctl status es.service)"
+	for name, tc := range map[string]struct {
+		read, file string // the unit file as systemd read it last, and as it is now
+		args       []string
+		result     string
+	}{
+		"broken since systemd read it":                {identityServicesESUnit, broken, []string{"off", "--apply"}, "refused"},
+		"repaired since systemd read it":              {broken, identityServicesESUnit, []string{"off", "--apply"}, "off"},
+		"a plan, broken when systemd read it":         {broken, broken, []string{"off"}, "refused"},
+		"a plan, broken only since systemd read it":   {identityServicesESUnit, broken, []string{"off"}, "planned"},
+		"a plan, repaired only since systemd read it": {broken, identityServicesESUnit, []string{"off"}, "refused"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newIdentityServicesBox(t)
+			b.write(b.esUnit, tc.read, 0o644)
+			b.ctl("daemon-reload")
+			b.write(b.esUnit, tc.file, 0o644)
+			before := b.everything()
+			run := b.services(tc.args...)
+			run.expect(t, map[string]int{"refused": 1}[tc.result], tc.result)
+			if message := identityServicesMessage(run); tc.result == "refused" && message != refusal+"; nothing was changed" {
+				t.Errorf("the message is %q, want %q", message, refusal)
+			}
+			if after := b.everything(); tc.result != "off" && !reflect.DeepEqual(before, after) {
+				t.Errorf("an off that did nothing changed\n%v\nto\n%v", before, after)
 			}
 		})
 	}
@@ -1419,8 +1449,10 @@ func TestRemoteAlphaIdentityServicesOnlyOffNeedsTheLockOfTheESConfiguration(t *t
 	b.hold(b.configLock)
 	off := b.services("off")
 	off.expect(t, 1, "refused")
-	want := "the user identity helper (scripts/remote_alpha_user_identity.sh), the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the AGS upgrade (scripts/remote_alpha_upgrade_ags.sh), " +
-		"the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh) or the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " + b.configLock +
+	want := "the user identity helper (scripts/remote_alpha_user_identity.sh), the ES upgrade (scripts/remote_alpha_upgrade_es.sh), the service upgrade (scripts/remote_alpha_upgrade_service.sh), " +
+		"the signing key rotation (scripts/remote_alpha_rotate_signing_keys.sh), the host updates (scripts/remote_alpha_host_updates.sh), " +
+		"the ES config/TLS preparation (scripts/remote_alpha_prepare_es_config_tls.sh), the ARS or EGS hardening " +
+		"(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or the recovery reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds " + b.configLock +
 		"; run this again once it has finished (fuser -v " + b.configLock + " lists each process that has it open); nothing was changed"
 	if message := identityServicesMessage(off); message != want {
 		t.Errorf("off says %q, want %q", message, want)

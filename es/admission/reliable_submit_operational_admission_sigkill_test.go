@@ -25,10 +25,9 @@ import (
 // POST and the receipt, and is killed
 // with SIGKILL at a random instant. Whatever instant it dies at, the store
 // opens again, its integrity check passes, the receiver saw at most one POST,
-// and the surviving process of the same generation either completes the claim
-// with exactly one POST or leaves it in one of the documented stopped states
-// (charged stage residue, or a marker without its sender) without a POST.
-// Nothing ever sends twice.
+// and the surviving process of the same generation completes the claim with
+// exactly one POST. The one exception is a marker without its sender: that
+// claim stays without a POST. Nothing ever sends twice.
 func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 	if os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE") != "" {
 		t.Skip("parent only")
@@ -101,8 +100,6 @@ func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 				outcome = "completed"
 			case after.Posts == 0 && after.Marker:
 				outcome = "marker without sender"
-			case after.Posts == 0 && (after.Stamp || after.StageEntries > 0):
-				outcome = "stage residue"
 			case after.Posts == 1:
 				// The child sent; the survivor reconciles on a later call.
 				again := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
@@ -124,12 +121,13 @@ func TestOperationalAdmissionSIGKILLAtRandomInstants(t *testing.T) {
 }
 
 // TestOperationalAdmissionSIGKILLAtNamedWindows kills a child process at
-// three instants that the random-instant tests reach only by chance: the two
+// instants that the random-instant tests reach only by chance: the two
 // of the dispatch window, after the first marker's COMMIT and before the
 // registration POST, and after Nomad stored the job and before the child
-// stored its receipt; and the one that leaves stage residue, after the
-// stamp's COMMIT and before the first marker. Each window has one required
-// outcome, so a change of timing cannot silently stop testing it.
+// stored its receipt; and the three that leave a stage, with nothing staged,
+// before the stamp, and after the stamp's COMMIT and before the first marker.
+// Each window has one required outcome, so a change of timing cannot silently
+// stop testing it.
 func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 	if os.Getenv("ES_OPERATIONAL_CHILD_FIXTURE") != "" {
 		t.Skip("parent only")
@@ -168,49 +166,66 @@ func TestOperationalAdmissionSIGKILLAtNamedWindows(t *testing.T) {
 			gets = after.Gets
 		}
 	})
-	t.Run("stamp committed before the marker", func(t *testing.T) {
-		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
-		fixture := f.childFixture()
-		fixture.HoldBeforeMarker = true
-		child, kill := startNamedWindowChild(t, fixture)
-		select {
-		case <-child.held:
-		case logs := <-child.result:
-			t.Fatalf("child stopped before its hold:\n%s", logs)
-		case <-time.After(60 * time.Second):
-			t.Fatal("child hold timeout")
-		}
-		kill() // exec.CommandContext sends SIGKILL
-		logs := <-child.result
-		if strings.Contains(logs, "--- PASS: TestOperationalHandoffChildProcess") {
-			t.Fatalf("child survived its kill:\n%s", logs)
-		}
-		killed := operationalStateAfterKill(t, f)
-		if killed.Claims != 1 || !killed.Stamp || killed.Marker || killed.Receipt || killed.StageEntries != 1 ||
-			!killed.Materialized || killed.Posts != 0 || killed.Gets != 0 {
-			t.Fatalf("not killed between the stamp and the marker: %+v", killed)
-		}
-		stored, residue := operationalStoredRun(t, f), operationalStageTree(t, f)
-		// The stamp's owner is gone: the stage is charged residue. A later
-		// owner attempts no cut, so it neither marks nor sends, asks neither
-		// Nomad nor the trust authority, evaluates no policy, leaves the stage
-		// exactly as the kill left it (operationalStageTree) and returns the
-		// stored run as pending, with no reason.
-		for i := 0; i < 2; i++ {
-			requests := f.egs.count()
-			f.evaluated.Store(0)
+	for _, window := range []struct {
+		name         string
+		hold         func(*operationalChildFixture)
+		stamp        bool
+		materialized bool
+	}{
+		{"stage created and nothing staged", func(c *operationalChildFixture) { c.HoldBeforeMaterialize = true }, false, false},
+		{"everything staged before the stamp", func(c *operationalChildFixture) { c.HoldBeforeStamp = true }, false, true},
+		{"stamp committed before the marker", func(c *operationalChildFixture) { c.HoldBeforeMarker = true }, true, true},
+	} {
+		t.Run(window.name, func(t *testing.T) {
+			f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
+			fixture := f.childFixture()
+			window.hold(&fixture)
+			child, kill := startNamedWindowChild(t, fixture)
+			select {
+			case <-child.held:
+			case logs := <-child.result:
+				t.Fatalf("child stopped before its hold:\n%s", logs)
+			case <-time.After(60 * time.Second):
+				t.Fatal("child hold timeout")
+			}
+			held := operationalPrestageStateAt(t, f)
+			if held.Claims != 1 || held.Stamp != window.stamp || held.Marker || held.StageEntries != 1 ||
+				held.Materialized != window.materialized || held.Posts != 0 || held.Gets != 0 {
+				t.Fatalf("child holds at another window: %+v", held)
+			}
+			stored, stage := operationalStoredRun(t, f), operationalStageTree(t, f)
+			// While the child lives it owns the stage: another process with the
+			// same key says pending, for that reason, and changes nothing.
+			for i := 0; i < 2; i++ {
+				out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
+				if out.kind != operationalPending || out.reason != reliablesubmit.OperationalOccupiedReason || out.run != stored ||
+					out.receipt.Valid() || out.operation != 0 || out.write != 0 {
+					t.Fatalf("submit %d beside a live owner: %s", i, operationalResultText(out))
+				}
+				if after := operationalPrestageStateAt(t, f); after != held {
+					t.Fatalf("submit %d beside a live owner changed the claim: before=%+v after=%+v", i, held, after)
+				}
+				if now := operationalStageTree(t, f); now != stage {
+					t.Fatalf("submit %d beside a live owner changed its stage:\nbefore:\n%s\nnow:\n%s", i, stage, now)
+				}
+			}
+			kill() // exec.CommandContext sends SIGKILL
+			logs := <-child.result
+			if strings.Contains(logs, "--- PASS: TestOperationalHandoffChildProcess") {
+				t.Fatalf("child survived its kill:\n%s", logs)
+			}
+			if killed := operationalStateAfterKill(t, f); killed != held {
+				t.Fatalf("the kill changed the claim: before=%+v after=%+v", held, killed)
+			}
+			// The owner is gone, and with it the lock of its stage. The next
+			// submit with the same key finishes that same run.
 			out := f.service.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw)
-			after := operationalPrestageStateAt(t, f)
-			if out.kind != operationalPending || out.reason != reliablesubmit.OperationalReasonNone || out.run != stored || out.receipt.Valid() ||
-				out.operation != 0 || out.write != 0 || after != killed || f.egs.count() != requests || f.evaluated.Load() != 0 {
-				t.Fatalf("survivor %d after a kill before the marker: out=%s killed=%+v after=%+v trust requests=%d evaluated=%d",
-					i, operationalResultText(out), killed, after, f.egs.count()-requests, f.evaluated.Load())
+			assertOperationalCompleted(t, f, out, "the submit after the kill")
+			if after := operationalPrestageStateAt(t, f); out.run != stored || operationalStoredRun(t, f) != stored || after.Grants != held.Grants {
+				t.Fatalf("the submit after the kill did not finish the same run: %s after=%+v", operationalResultText(out), after)
 			}
-			if now := operationalStageTree(t, f); now != residue {
-				t.Fatalf("survivor %d changed the stage residue:\nafter the kill:\n%s\nnow:\n%s", i, residue, now)
-			}
-		}
-	})
+		})
+	}
 	t.Run("job registered before the receipt", func(t *testing.T) {
 		f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalEstablish)
 		// Buffered, so a POST that arrives after the parent gave up does not

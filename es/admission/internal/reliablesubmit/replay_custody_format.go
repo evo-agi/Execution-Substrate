@@ -258,10 +258,6 @@ func freezeReplayOriginal(format replayFormat, claim ClaimID, plan BoundPlan, ke
 	return frozen, nil
 }
 
-func replayFrozenDigest(keys PrivateReplayKeys, header, plaintext []byte) [32]byte {
-	return syntheticReplayFormat.frozenDigest(keys, header, plaintext)
-}
-
 func (format replayFormat) frozenDigest(keys PrivateReplayKeys, header, plaintext []byte) [32]byte {
 	h := sha256.New()
 	_, _ = h.Write([]byte(format.frozenDomain))
@@ -307,10 +303,6 @@ func (format replayFormat) parsePayload(raw []byte) ([]replayField, error) {
 		return nil, err
 	}
 	return fields, nil
-}
-
-func checkReplayPayloadAssociations(fields []replayField, claim ClaimID, plan BoundPlan, keys PrivateReplayKeys) error {
-	return syntheticReplayFormat.checkPayloadAssociations(fields, claim, plan, keys)
 }
 
 func (format replayFormat) checkPayloadAssociations(fields []replayField, claim ClaimID, plan BoundPlan, keys PrivateReplayKeys) error {

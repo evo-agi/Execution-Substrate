@@ -26,6 +26,8 @@ const (
 	// missing part is then lost.
 	logCopyStallTimeout = 5 * time.Second
 	logCopyPollInterval = 50 * time.Millisecond
+	// logErrorReportTimeout is for the one line that says what went wrong.
+	logErrorReportTimeout = time.Second
 
 	nomadAllocationIDEnvKey        = "NOMAD_ALLOC_ID"
 	nomadAllocationDirectoryEnvKey = "NOMAD_ALLOC_DIR"
@@ -33,16 +35,18 @@ const (
 )
 
 // stdoutRelay passes what the run prints on to the supervisor's own stdout,
-// from where Docker and then Nomad copy it, and counts it. ES needs the count to
+// from where Docker and then Nomad copy it, and sums it up. ES needs the sum to
 // tell whether Nomad's copy is complete (contracts.md section 8).
 type stdoutRelay struct {
 	// writer is the stdout of the helper and the workload. It stays open.
 	writer *os.File
 	reader *os.File
+	// output is what reader gives, byte for byte.
+	output io.ReadCloser
 	target *os.File
-	tally  *runlog.Tally
-	// err is why the tally may not be everything that was printed. It and the
-	// tally are read once done is closed.
+	log    *runlog.DockerLog
+	// err is why the log may not have everything that was printed. It and the log
+	// are read once done is closed.
 	err  error
 	done chan struct{}
 }
@@ -60,15 +64,24 @@ func startStdoutRelay(stdout *os.File) (*stdoutRelay, error) {
 		_ = unix.Close(targetFD)
 		return nil, fmt.Errorf("create the workload's stdout: %w", err)
 	}
+	output, err := pipeOutput(reader)
+	if err != nil {
+		_ = unix.Close(targetFD)
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, fmt.Errorf("read the workload's stdout: %w", err)
+	}
 	relay := &stdoutRelay{
 		writer: writer,
 		reader: reader,
+		output: output,
 		target: os.NewFile(uintptr(targetFD), "stdout"),
-		tally:  runlog.NewTally(),
+		log:    runlog.NewDockerLog(),
 		done:   make(chan struct{}),
 	}
 	go func() {
 		defer close(relay.done)
+		defer output.Close()
 		relay.err = relay.copyOutput()
 	}()
 	return relay, nil
@@ -79,14 +92,13 @@ func startStdoutRelay(stdout *os.File) (*stdoutRelay, error) {
 func (relay *stdoutRelay) copyOutput() error {
 	buffer := make([]byte, stdoutRelayBufferBytes)
 	for {
-		count, err := relay.reader.Read(buffer)
+		count, err := relay.output.Read(buffer)
 		relay.pass(buffer[:count])
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			break
 		}
-		// The relay's own writer stays open, so a read that returns nothing is
-		// not the end of the output.
-		if err != nil && err != io.EOF {
+		// The relay's own writer stays open, so the output has no other end.
+		if err != nil {
 			return err
 		}
 	}
@@ -102,9 +114,9 @@ func (relay *stdoutRelay) copyOutput() error {
 		return err
 	}
 	for drained := 0; drained < held; {
-		count, err := relay.reader.Read(buffer)
+		count, err := relay.output.Read(buffer)
 		relay.pass(buffer[:count])
-		if err != nil && err != io.EOF {
+		if err != nil {
 			return err
 		}
 		drained += count
@@ -128,32 +140,32 @@ func bytesInPipe(reader *os.File) (int, error) {
 // pass counts output that does not reach the target too: the run printed it, so
 // a log without it is incomplete.
 func (relay *stdoutRelay) pass(output []byte) {
-	_, _ = relay.tally.Write(output)
+	_, _ = relay.log.Write(output)
 	_, _ = relay.target.Write(output)
 }
 
-// finish returns the tally of what the run printed until now. The workload has
+// finish returns the log of what the run printed until now. The workload has
 // ended.
-func (relay *stdoutRelay) finish(deadline time.Time) (*runlog.Tally, error) {
+func (relay *stdoutRelay) finish(deadline time.Time) (*runlog.DockerLog, error) {
 	if err := relay.reader.SetReadDeadline(time.Now()); err != nil {
 		return nil, err
 	}
 	select {
 	case <-relay.done:
-		return relay.tally, relay.err
+		return relay.log, relay.err
 	case <-time.After(time.Until(deadline)):
 		return nil, fmt.Errorf("the container's log did not take the run's output in time")
 	}
 }
 
-// finishRunLog leaves the record of what the run printed and waits until Nomad
-// has copied it: once the supervisor is gone, Nomad stops copying. It returns an
+// finishRunLog leaves the record of the run's log and waits until Nomad has
+// copied that: once the supervisor is gone, Nomad stops copying. It returns an
 // error when the run's log will be incomplete, or ES cannot tell.
 func finishRunLog(relay *stdoutRelay, platformDir string, stopped bool, signalCh <-chan os.Signal) error {
 	deadline := time.Now().Add(maximumLogCopyWait(stopped))
-	tally, err := relay.finish(deadline)
+	log, err := relay.finish(deadline)
 	if err != nil {
-		return fmt.Errorf("count the run's stdout: %w", err)
+		return fmt.Errorf("read the run's stdout: %w", err)
 	}
 	runID, err := requireEnv("EXEC_RUN_ID")
 	if err != nil {
@@ -163,11 +175,13 @@ func finishRunLog(relay *stdoutRelay, platformDir string, stopped bool, signalCh
 	if err != nil {
 		return err
 	}
-	record := runlog.NewRecord(runID, allocationID, tally)
+	// Docker passes the rest on only when the container ends.
+	beforeTheEnd := log.Sum()
+	record := runlog.NewRecord(runID, allocationID, log.End())
 	if err := writeStdoutRecord(platformDir, record); err != nil {
 		return fmt.Errorf("write stdout record: %w", err)
 	}
-	if record.Bytes > runlog.MaximumBytes {
+	if record.Log.Bytes > runlog.MaximumBytes {
 		// ES returns no log this long.
 		return nil
 	}
@@ -181,7 +195,22 @@ func finishRunLog(relay *stdoutRelay, platformDir string, stopped bool, signalCh
 	}
 	nomadLog := newNomadLog(filepath.Join(logDirectory, "logs", taskName+".stdout."))
 	defer nomadLog.close()
-	return waitForLogCopy(tally, nomadLog, deadline, signalCh)
+	return waitForLogCopy(beforeTheEnd, nomadLog, deadline, signalCh)
+}
+
+// reportLogError says why the run's log will be incomplete, but does not wait
+// long for a Docker that does not read: the run's end is on record by now, and
+// what the workload left behind runs until the container ends.
+func reportLogError(err error) {
+	reported := make(chan struct{})
+	go func() {
+		defer close(reported)
+		fmt.Fprintln(os.Stderr, err)
+	}()
+	select {
+	case <-reported:
+	case <-time.After(logErrorReportTimeout):
+	}
 }
 
 func maximumLogCopyWait(stopped bool) time.Duration {
@@ -191,16 +220,17 @@ func maximumLogCopyWait(stopped bool) time.Duration {
 	return logCopyTimeout
 }
 
-// waitForLogCopy returns nil once Nomad's copy has all that it can have before
-// the container ends, or is so long that ES does not return it.
-func waitForLogCopy(printed *runlog.Tally, nomadLog *nomadLog, deadline time.Time, signalCh <-chan os.Signal) error {
+// waitForLogCopy returns nil once Nomad's copy is what want sums up, or so long
+// that ES does not return it.
+func waitForLogCopy(want runlog.Sum, nomadLog *nomadLog, deadline time.Time, signalCh <-chan os.Signal) error {
 	lastProgress := time.Now()
 	for {
 		progress, err := nomadLog.readMore()
 		if err != nil {
 			return fmt.Errorf("read Nomad's copy of the run's stdout: %w", err)
 		}
-		if printed.CopiedBeforeTheEnd(nomadLog.tally) || nomadLog.tally.Bytes() > runlog.MaximumBytes {
+		copied := nomadLog.tally.Sum()
+		if copied == want || copied.Bytes > runlog.MaximumBytes {
 			return nil
 		}
 		now := time.Now()
@@ -208,7 +238,7 @@ func waitForLogCopy(printed *runlog.Tally, nomadLog *nomadLog, deadline time.Tim
 			lastProgress = now
 		}
 		if now.After(deadline) || now.Sub(lastProgress) > logCopyStallTimeout {
-			return fmt.Errorf("the run's log is incomplete: Nomad copied %d bytes, and not all of the %d bytes the run printed", nomadLog.tally.Bytes(), printed.Bytes())
+			return fmt.Errorf("the run's log is incomplete: Nomad copied %d of %d bytes", copied.Bytes, want.Bytes)
 		}
 		poll := logCopyPollInterval
 		if progress {
@@ -245,7 +275,7 @@ func newNomadLog(pathPrefix string) *nomadLog {
 	}
 }
 
-// readMore counts the next part of the files, or goes on to the next file. It
+// readMore sums up the next part of the files, or goes on to the next file. It
 // returns false when nothing new is there.
 func (log *nomadLog) readMore() (bool, error) {
 	if log.file == nil {
@@ -310,7 +340,7 @@ func (log *nomadLog) close() {
 }
 
 // writeStdoutRecord writes the record beside its final name and renames it, so
-// that ES sees either no record of this start or the whole one.
+// that ES sees either no record or the whole one.
 func writeStdoutRecord(platformDir string, record runlog.Record) error {
 	targetUID, targetGID, err := runtimePlatformStateOwner()
 	if err != nil {
@@ -325,30 +355,8 @@ func writeStdoutRecord(platformDir string, record runlog.Record) error {
 	}
 	path := filepath.Join(platformDir, runlog.RecordFileName)
 	temporaryPath := path + ".tmp"
-	// A supervisor that was killed can have left this.
-	if err := os.Remove(temporaryPath); err != nil && !isNotExist(err) {
-		return err
-	}
 	if err := writeNewFile(temporaryPath, append(content, '\n'), markerFileMode, targetUID, targetGID); err != nil {
 		return err
 	}
 	return os.Rename(temporaryPath, path)
-}
-
-// writeNewFile creates a file with this content, mode and owner. It fails when
-// anything has the file's name already.
-func writeNewFile(path string, content []byte, mode os.FileMode, uid int, gid int) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, mode)
-	if err != nil {
-		return err
-	}
-	_, err = file.Write(content)
-	if err == nil {
-		err = file.Chown(uid, gid)
-	}
-	if err == nil {
-		// The umask can have taken something from the mode.
-		err = file.Chmod(mode)
-	}
-	return errors.Join(err, file.Close())
 }

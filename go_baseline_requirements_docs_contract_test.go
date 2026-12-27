@@ -98,35 +98,35 @@ var goBaselineRequirements = []goBaselineRequirement{
 		path: remoteAlphaDoc, start: "## Remote ES Upgrade And Nomad HTTPS", end: "## Remote Signing Key Rotation",
 		parts: []string{
 			"- `es` or `es-runtime-support` does not name, in its own Go build info (the `.go.buildinfo` section that `go version -m` reads, read here without running anything), a clean `go",
-			"` build of its package (`execution-substrate/cmd/es` or `execution-substrate/cmd/es-runtime-support`) at the commit (`vcs.revision=<commit>`, `vcs.modified=false`), or does not carry exactly the build settings `build` writes, each once: the AGS upgrade's list (section \"Remote AGS Upgrade\"), checked by the same code.",
+			"` build of its package (`execution-substrate/cmd/es` or `execution-substrate/cmd/es-runtime-support`) at the commit (`vcs.revision=<commit>`, `vcs.modified=false`), or does not carry exactly the build settings `build` writes, each once: the service upgrade's list (section \"Remote Service Upgrade\"), checked by the same code.",
 		},
 	},
 	{
-		path: remoteAlphaDoc, start: "## Remote AGS Upgrade", end: "## Claims Schema v2 Move",
+		path: remoteAlphaDoc, start: "## Remote Service Upgrade", end: "## Claims Schema v2 Move",
 		parts: []string{
-			"It builds `./cmd/ags` and `./scripts/internal/agsconfigcheck` with `go build -trimpath -buildvcs=true` and the box's Go (`/usr/local/go/bin/go`; `--go` names another), which must be `go",
-			"`, and writes them and `provenance.json` into a new folder outside the clone (schema `execution-substrate.remote-alpha.ags-upgrade-payload.v1`: the commit, the Go version, `vcs_modified: false`, each file's SHA-256 and the time).",
+			"It builds `./cmd/<service>` and `./scripts/internal/<service>configcheck` with `go build -trimpath -buildvcs=true` and the box's Go (`/usr/local/go/bin/go`; `--go` names another), which must be `go",
+			"`, and writes them and `provenance.json` into a new folder outside the clone (schema `execution-substrate.remote-alpha.<service>-upgrade-payload.v1`: the commit, the Go version, `vcs_modified: false`, each file's SHA-256 and the time).",
 		},
 	},
 	{
-		path: remoteAlphaDoc, start: "## Remote AGS Upgrade", end: "## Claims Schema v2 Move",
+		path: remoteAlphaDoc, start: "## Remote Service Upgrade", end: "## Claims Schema v2 Move",
 		parts: []string{
 			"Each binary's own Go build info must name the commit, its package, `go",
 			"` and `vcs.modified=false`, and carry exactly the build settings such a build writes (below).",
 		},
 	},
 	{
-		path: remoteAlphaDoc, start: "## Remote AGS Upgrade", end: "## Claims Schema v2 Move",
+		path: remoteAlphaDoc, start: "## Remote Service Upgrade", end: "## Claims Schema v2 Move",
 		parts: []string{
 			"`provenance.json` must have exactly its six fields, the named commit, `go",
 			"` and `vcs_modified: false`, and each file's SHA-256 must match it.",
 		},
 	},
 	{
-		path: remoteAlphaDoc, start: "## Remote AGS Upgrade", end: "## Claims Schema v2 Move",
+		path: remoteAlphaDoc, start: "## Remote Service Upgrade", end: "## Claims Schema v2 Move",
 		parts: []string{
-			"The AGS binary's own Go build info, read from its `.go.buildinfo` section without running it as `go version -m` reads it (a test holds the two together), must name a clean `go",
-			"` build of `execution-substrate/cmd/ags` at the commit, and carry exactly the build settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`, `-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`, `GOAMD64=v1`, `vcs=git`, `vcs.revision`, `vcs.time` and `vcs.modified=false`.",
+			"The service binary's own Go build info, read from its `.go.buildinfo` section without running it as `go version -m` reads it (a test holds the two together), must name a clean `go",
+			"` build of `execution-substrate/cmd/<service>` at the commit, and carry exactly the build settings that `build` writes, each once: `-buildmode=exe`, `-compiler=gc`, `-trimpath=true`, `CGO_ENABLED=0`, `GOARCH=amd64`, `GOOS=linux`, `GOAMD64=v1`, `vcs=git`, `vcs.revision`, `vcs.time` and `vcs.modified=false`.",
 		},
 	},
 }

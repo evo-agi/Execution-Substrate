@@ -533,28 +533,6 @@ func (n *nomadHarness) waitForUniqueRunningMountedAllocation(jobID, taskName str
 	return nomadAllocationSummary{}, errors.New("mount witness: running allocation observation timed out")
 }
 
-func (n *nomadHarness) verifyUniqueMountedAllocation(jobID, allocationID string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, n.addr+"/v1/job/"+jobID+"/allocations", nil)
-	if err != nil {
-		return errors.New("mount witness: terminal allocation request unavailable")
-	}
-	response, err := n.httpClient(2 * time.Second).Do(request)
-	if err != nil {
-		return errors.New("mount witness: terminal allocation list unavailable")
-	}
-	data, err := readMountedBounded(response.Body, 64*1024)
-	if err != nil || response.StatusCode != http.StatusOK {
-		return errors.New("mount witness: terminal allocation list unavailable")
-	}
-	var list []nomadAllocationSummary
-	if err := json.Unmarshal(data, &list); err != nil || len(list) != 1 || list[0].ID != allocationID || list[0].JobID != jobID {
-		return errors.New("mount witness: terminal allocation is ambiguous")
-	}
-	return nil
-}
-
 type mountedTerminalAllocation struct {
 	ID           string `json:"ID"`
 	JobID        string `json:"JobID"`

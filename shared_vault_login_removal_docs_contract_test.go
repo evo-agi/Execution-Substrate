@@ -73,10 +73,9 @@ var sharedVaultLoginRemovalSentences = map[string][]string{
 		"- the route touches Vault, SPIRE, Nomad, reset/unseal, IM refresh/support-bundle collection, CP proof, ES service restart, or generic deployment/provisioning/reconciliation",
 		"It is not generic TLS deployment, not Infrastructure Manager reconciliation, not Control Plane authority, not Vault/SPIRE/Nomad authority, not production readiness, and not Remote Alpha production, deployment, provisioning, or reconciliation architecture.",
 		"- binary deployment apply, CP proof, IM refresh, or support-bundle collection is treated as renewal authority",
-		"No run logs in to Vault today. Vault stays on a Remote Alpha host, because the secrets of ES's services move into it (`.docs/system_overview/named_workload_identities.md`, section 5).",
-		"This section holds its posture, its reset and the move to its own service account.",
-		"No script in this repository sets up a Vault login for runs or checks one.",
-		"The login of a named workload comes with WI-3d of the same page.",
+		"No run logs in to Vault today, and no script in this repository sets up a Vault login for runs or checks one. The login of a named workload comes with WI-3d of `.docs/system_overview/named_workload_identities.md`.",
+		"This section is about the earlier Vault of a Remote Alpha host, the one that runs logged in to: its posture, its reset and the move to its own service account.",
+		"This posture and the reset helper below are for that earlier Vault. The Vault that keeps the services' own secrets is another one, with a setup, an unseal key and rules of its own: `scripts/vault_setup.sh`, in the contract [secret store](secret_store.md), section 7. A host runs one Vault at a time, so setting that one up stops this one.",
 		"Remote Alpha Vault must stay explicitly internal and non-productized:",
 		"If init or unseal material cannot be handled that way, stop instead of widening evidence or secret persistence.",
 		"The helper may print non-secret status such as service state, config path, selected raft path, timestamped backup path, and Vault initialized/sealed booleans.",
@@ -84,6 +83,9 @@ var sharedVaultLoginRemovalSentences = map[string][]string{
 		"After a manual reset/rebootstrap, operators refresh Infrastructure Manager evidence from the Mac side:",
 		"Without the chain Vault sees the box as its LAN address, and a role whose `token_bound_cidrs` admits only the container bridge (`172.17.0.0/16`) refuses the box's own login with a plain 403.",
 		"- a role whose `token_bound_cidrs` is `172.17.0.0/16` admits only the default bridge.",
+	},
+	".runbooks/system/Governed Execution ES Secret Store Setup.md": {
+		"- **Do not use the older Vault script** `scripts/remote_alpha_reset_disposable_vault.sh` on this Vault. It is for the earlier one.",
 	},
 	"PLANS.md": {
 		"That helper must preserve the no-ES-Vault-token-brokerage rule; it does not claim `runtime_profile_ready`, `submit_ready`, Vault production readiness, governed execution proof, full ES/runtime de-root, full Nomad client de-root, or SPIRE redesign.",

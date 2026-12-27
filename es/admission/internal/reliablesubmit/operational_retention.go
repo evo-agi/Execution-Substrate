@@ -3,7 +3,6 @@ package reliablesubmit
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"time"
@@ -14,12 +13,6 @@ import (
 // maxOperationalExpiryBatch bounds the rows one expiry turn writes, so the
 // writer is never held for an unbounded backlog.
 const maxOperationalExpiryBatch = 256
-
-const sqliteExpireOperationalSQL = `
-UPDATE reliable_submit_claims
-SET revision=?, updated_at_unix_ns=?, retention_state=3, unavailable_at_unix_ns=?, unavailable_reason='retention',
-    last_mutation_ref=?, latest_operation_kind=10, latest_operation_input_digest=?
-WHERE claim_rowid=? AND codec_version=5 AND revision=? AND retention_state=1`
 
 // OperationalTerminalVerifier verifies, before a claim expires, the evidence
 // its accepted or refused answer rests on. It authenticates the original the
@@ -110,7 +103,6 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 	if c.qualify() != nil {
 		return 0, OperationalExpirySkips{}, operationalRefusal(OperationalIntegrity)
 	}
-	s := c.base.store
 	selected, skips, reason := c.selectOperationalExpiry(ctx, cutoff, limit, keys, verify)
 	if reason != OperationalReasonNone {
 		return 0, skips, operationalRefusal(reason)
@@ -119,12 +111,12 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 		return 0, skips, OperationalCheck{disposition: OperationalNoChange}
 	}
 	expired := 0
-	result := c.operationalTurn(ctx, OperationalExpire, func(conn *sql.Conn) operationalTurnResult {
+	result := c.operationalTurn(ctx, OperationalExpire, func(writer claimWriter) operationalTurnResult {
 		expired = 0
 		now := normalizeClaimTime(time.Now())
 		var last durableClaimRecord
 		for _, candidate := range selected {
-			r, err := s.selectSQLiteClaim(ctx, conn, candidate.claim)
+			r, err := writer.readClaim(ctx, candidate.claim)
 			if err != nil {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalStorageReason(ctx, err)}
 			}
@@ -140,7 +132,7 @@ func (c *OperationalCustody) ExpireOperational(ctx context.Context, cutoff time.
 			if err != nil {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalFailureReason(ctx, OperationalIntegrity)}
 			}
-			written, err := s.expireOperationalRow(ctx, conn, r, next)
+			written, err := writer.expireOperationalRow(ctx, r, next)
 			if err != nil {
 				return operationalTurnResult{kind: OperationalRefused, reason: operationalStorageReason(ctx, err)}
 			}
@@ -187,12 +179,12 @@ func (c *OperationalCustody) selectOperationalExpiry(ctx context.Context, cutoff
 	verify OperationalTerminalVerifier) ([]operationalExpiryCandidate, OperationalExpirySkips, OperationalReason) {
 	s := c.base.store
 	var skips OperationalExpirySkips
-	usable, err := operationalExpiryKeysUsable(ctx, s, keys)
+	usable, err := s.operationalExpiryKeysUsable(ctx, keys)
 	if err != nil {
 		return nil, skips, operationalStorageReason(ctx, err)
 	}
 	filter := operationalExpiryKeyFilter{usable: usable, keys: keys}
-	unverifiable, err := operationalExpiryUnverifiable(ctx, s, cutoff, filter)
+	unverifiable, err := s.operationalExpiryUnverifiable(ctx, cutoff, filter)
 	if err != nil {
 		return nil, skips, operationalStorageReason(ctx, err)
 	}
@@ -200,7 +192,7 @@ func (c *OperationalCustody) selectOperationalExpiry(ctx context.Context, cutoff
 	var selected []operationalExpiryCandidate
 	after := operationalExpiryPosition{}
 	for len(selected) < limit {
-		page, err := operationalExpiryCandidates(ctx, s, cutoff, after, filter, limit)
+		page, err := s.operationalExpiryCandidates(ctx, cutoff, after, filter, limit)
 		if err != nil {
 			return nil, skips, operationalStorageReason(ctx, err)
 		}
@@ -255,7 +247,7 @@ func (c *OperationalCustody) operationalTerminalVerifies(ctx context.Context, re
 	if !progressKeysMatch(record.replay, keys) {
 		return false, nil
 	}
-	if usable, err := operationalExpiryKeysUsable(ctx, c.base.store, keys); err != nil || !usable {
+	if usable, err := c.base.store.operationalExpiryKeysUsable(ctx, keys); err != nil || !usable {
 		return false, err
 	}
 	a := &OperationalAccess{issuer: c, keys: keys, record: record, life: &progressOriginalLifetime{ctx: ctx}, objectFD: -1}
@@ -289,66 +281,11 @@ func (c *OperationalCustody) operationalTerminalVerifies(ctx context.Context, re
 	return check(a, p), nil
 }
 
-// sqliteOperationalExpiryKeysUsableSQL asks, in one statement, whether the
-// registry holds both keys with their purposes and fingerprints and neither
-// revoked: the conditions under which checkOriginalReplayKeys, read-only and
-// not active-only, accepts them.
-const sqliteOperationalExpiryKeysUsableSQL = `
-SELECT EXISTS (SELECT 1 FROM reliable_submit_key_registry WHERE key_id=? COLLATE BINARY AND purpose=1
-    AND material_fingerprint=? AND state IN (1, 2))
-  AND EXISTS (SELECT 1 FROM reliable_submit_key_registry WHERE key_id=? COLLATE BINARY AND purpose=2
-    AND material_fingerprint=? AND state IN (1, 2))`
-
-// operationalExpiryKeysUsable reports whether the registry holds keys as
-// usable for verifying a claim's evidence, as a resend's borrow checks them.
-// A refused key (missing, mismatched or revoked) answers false; a failed read
-// answers an error, never false. When the borrow's check fails, the registry
-// is asked again in one statement: if it refuses the keys the answer is
-// false, and if it holds them as usable the check failed on its read.
-func operationalExpiryKeysUsable(ctx context.Context, s *sqliteClaimStore, keys PrivateReplayKeys) (bool, error) {
-	if s.checkOriginalReplayKeys(ctx, keys, false) == nil {
-		return true, nil
-	}
-	if ctx.Err() != nil {
-		return false, errClaimStoreUnavailable
-	}
-	conn, err := s.checkedConn(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-	var usable int64
-	err = conn.QueryRowContext(ctx, sqliteOperationalExpiryKeysUsableSQL,
-		keys.bindingID, keys.bindingFP[:], keys.envelopeID, keys.envelopeFP[:]).Scan(&usable)
-	if err == nil && s.expiryKeysReadTest != nil {
-		err = s.expiryKeysReadTest()
-	}
-	if err != nil {
-		return false, mapSQLiteError(err)
-	}
-	switch usable {
-	case 0:
-		return false, nil
-	case 1:
-		return false, errClaimStoreUnavailable
-	default:
-		return false, errClaimStoreCorrupt
-	}
-}
-
 // operationalExpiryKeyFilter admits only the claims written under the given
 // keys, and only when the registry holds those keys as active or retired.
 type operationalExpiryKeyFilter struct {
 	usable bool
 	keys   PrivateReplayKeys
-}
-
-func (f operationalExpiryKeyFilter) args() []any {
-	usable := 0
-	if f.usable {
-		usable = 1
-	}
-	return []any{usable, f.keys.bindingID, f.keys.bindingFP[:], f.keys.envelopeID, f.keys.envelopeFP[:]}
 }
 
 // operationalExpiryPosition is a claim's place in the age order.
@@ -359,86 +296,6 @@ type operationalExpiryPosition struct {
 type operationalExpiryRow struct {
 	claim    ClaimID
 	position operationalExpiryPosition
-}
-
-const sqliteOperationalExpiryKeyClause = `(? AND (binding_key_id COLLATE BINARY)=? AND binding_key_fingerprint=?
-    AND (envelope_key_id COLLATE BINARY)=? AND envelope_key_fingerprint=?)`
-
-const sqliteSelectOperationalExpirySQL = `
-SELECT caller_ref, submit_key_ref, updated_at_unix_ns, claim_rowid FROM reliable_submit_claims
-WHERE codec_version=5 AND retention_state=1 AND updated_at_unix_ns < ?
-  AND (updated_at_unix_ns > ? OR (updated_at_unix_ns = ? AND claim_rowid > ?))
-  AND ` + sqliteOperationalExpiryKeyClause + `
-ORDER BY updated_at_unix_ns, claim_rowid LIMIT ?`
-
-const sqliteCountOperationalExpiryUnverifiableSQL = `
-SELECT count(*) FROM reliable_submit_claims
-WHERE codec_version=5 AND retention_state=1 AND updated_at_unix_ns < ?
-  AND NOT ` + sqliteOperationalExpiryKeyClause
-
-func operationalExpiryUnverifiable(ctx context.Context, s *sqliteClaimStore, cutoff time.Time, filter operationalExpiryKeyFilter) (int, error) {
-	conn, err := s.checkedConn(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	var count int64
-	if err := conn.QueryRowContext(ctx, sqliteCountOperationalExpiryUnverifiableSQL,
-		append([]any{cutoff.UnixNano()}, filter.args()...)...).Scan(&count); err != nil {
-		return 0, mapSQLiteError(err)
-	}
-	if count < 0 {
-		return 0, errClaimStoreCorrupt
-	}
-	return int(count), nil
-}
-
-// operationalExpiryCandidates reads one page of candidates after the given
-// position, oldest first.
-func operationalExpiryCandidates(ctx context.Context, s *sqliteClaimStore, cutoff time.Time, after operationalExpiryPosition,
-	filter operationalExpiryKeyFilter, limit int) ([]operationalExpiryRow, error) {
-	conn, err := s.checkedConn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	args := append([]any{cutoff.UnixNano(), after.updatedAt, after.updatedAt, after.rowid}, filter.args()...)
-	rows, err := conn.QueryContext(ctx, sqliteSelectOperationalExpirySQL, append(args, limit)...)
-	if err != nil {
-		return nil, mapSQLiteError(err)
-	}
-	defer rows.Close()
-	var out []operationalExpiryRow
-	for rows.Next() {
-		var callerRaw, keyRaw []byte
-		var position operationalExpiryPosition
-		if err := rows.Scan(&callerRaw, &keyRaw, &position.updatedAt, &position.rowid); err != nil {
-			return nil, mapSQLiteError(err)
-		}
-		caller, err := NewCallerRef(callerRaw)
-		if err != nil {
-			return nil, errClaimStoreCorrupt
-		}
-		key, err := NewSubmitKeyRef(keyRaw)
-		if err != nil {
-			return nil, errClaimStoreCorrupt
-		}
-		claim, err := NewClaimID(caller, key)
-		if err != nil {
-			return nil, errClaimStoreCorrupt
-		}
-		if position.updatedAt < after.updatedAt || position.updatedAt == after.updatedAt && position.rowid <= after.rowid {
-			return nil, errClaimStoreCorrupt
-		}
-		out = append(out, operationalExpiryRow{claim: claim, position: position})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, mapSQLiteError(err)
-	}
-	if len(out) > limit {
-		return nil, errClaimStoreCorrupt
-	}
-	return out, nil
 }
 
 // expiredOperationalRecord is operation 10 on an active codec-5 row written
@@ -564,28 +421,4 @@ func operationalExpiryAuthentic(keys PrivateReplayKeys, r durableClaimRecord) bo
 	}
 	want, err := operationalExpiryDescriptor(r.lastMutation, r.revision-1, authenticator)
 	return err == nil && compareDurableLatestOperation(r.latestOperation, want) == durableOperationReplayExact
-}
-
-func (s *sqliteClaimStore) expireOperationalRow(ctx context.Context, conn *sql.Conn, before, next durableClaimRecord) (durableClaimRecord, error) {
-	result, err := conn.ExecContext(ctx, sqliteExpireOperationalSQL, int64(next.revision), next.updatedAt.UnixNano(),
-		next.updatedAt.UnixNano(), mutationRefBytes(next.lastMutation), operationInputBindingSQL(next.latestOperation),
-		before.progressRowID, int64(before.revision))
-	if err != nil {
-		return durableClaimRecord{}, mapSQLiteError(err)
-	}
-	applied, err := result.RowsAffected()
-	if err != nil || applied != 1 {
-		return durableClaimRecord{}, errClaimStoreUnavailable
-	}
-	observed, err := s.selectSQLiteClaim(ctx, conn, next.claim)
-	if err != nil || !observed.equal(next) {
-		return durableClaimRecord{}, errClaimStoreUnavailable
-	}
-	var object string
-	var queued int64
-	if err := conn.QueryRowContext(ctx, `SELECT object_ref, queued_at_unix_ns FROM reliable_submit_custody_disposal WHERE claim_rowid=?`,
-		before.progressRowID).Scan(&object, &queued); err != nil || object != next.replay.ref || queued != next.updatedAt.UnixNano() {
-		return durableClaimRecord{}, errClaimStoreUnavailable
-	}
-	return observed, nil
 }

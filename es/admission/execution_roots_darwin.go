@@ -33,23 +33,19 @@ func platformObserveExecutionRoots(staging *executionRootPlan, results *executio
 }
 
 func readStableDarwinMounts() ([]darwinMountRecord, error) {
-	first, err := readBoundedDarwinMounts()
-	if err != nil {
-		return nil, err
-	}
-	second, err := readBoundedDarwinMounts()
-	if err != nil {
-		return nil, err
-	}
+	return readStableMountTable(readBoundedDarwinMounts, sameStableMountTables, fmt.Errorf("getfsstat changed during acquisition"))
+}
+
+func sameStableMountTables(first, second []darwinMountRecord) bool {
 	if len(first) != len(second) {
-		return nil, fmt.Errorf("getfsstat changed during acquisition")
+		return false
 	}
 	for index := range first {
 		if first[index] != second[index] {
-			return nil, fmt.Errorf("getfsstat changed during acquisition")
+			return false
 		}
 	}
-	return first, nil
+	return true
 }
 
 func readBoundedDarwinMounts() ([]darwinMountRecord, error) {

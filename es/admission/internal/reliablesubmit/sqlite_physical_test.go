@@ -96,8 +96,7 @@ func TestSQLiteClaimStorePathAndPermissionPosture(t *testing.T) {
 		}
 		checkModeExactly(t, filepath.Dir(path), 0o700)
 		checkModeExactly(t, path, 0o600)
-		checkExistingSidecarMode(t, path+"-wal", 0o600)
-		checkExistingSidecarMode(t, path+"-shm", 0o600)
+		checkExistingSidecarMode(t, path+"-journal", 0o600)
 	})
 }
 

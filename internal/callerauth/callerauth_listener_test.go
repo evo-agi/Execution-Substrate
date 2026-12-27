@@ -201,6 +201,7 @@ func TestNewListenerLogsARefusedHandshake(t *testing.T) {
 			t.Fatalf("plain HTTP got %q, want a 400 status line", status)
 		}
 		logged.waitFor(t, "client sent an HTTP request to an HTTPS server")
+		logged.waitFor(t, "es-http: http: TLS handshake error from "+conn.LocalAddr().String()+":")
 	})
 	t.Run("plain HTTP on the connection itself", func(t *testing.T) {
 		logged := &lockedBuffer{}
@@ -238,6 +239,7 @@ func TestNewListenerBoundsAHandshakeByTheServersTimeouts(t *testing.T) {
 		"ReadTimeout":                {ReadHeaderTimeout: time.Hour, ReadTimeout: time.Second, WriteTimeout: time.Hour},
 		"WriteTimeout":               {ReadHeaderTimeout: time.Hour, ReadTimeout: time.Hour, WriteTimeout: time.Second},
 		"only the positive timeouts": {ReadHeaderTimeout: -time.Second, WriteTimeout: time.Second},
+		"ReadHeaderTimeout alone":    {ReadHeaderTimeout: time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -265,6 +267,34 @@ func TestNewListenerBoundsAHandshakeByTheServersTimeouts(t *testing.T) {
 			logged.waitFor(t, "http: TLS handshake error from 127.0.0.1:")
 		})
 	}
+}
+
+func TestNewListenerAConnectionDeadlineAfterTheBoundDoesNotExtendTheHandshake(t *testing.T) {
+	logged := &lockedBuffer{}
+	listener, err := callerauth.NewListener(tcpListener(t), &tls.Config{ClientCAs: x509.NewCertPool()}, &http.Server{WriteTimeout: time.Second, ErrorLog: log.New(logged, "", 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := acceptOne(t, listener)
+	if err := conn.SetDeadline(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { _, err := conn.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+			t.Errorf("the handshake of a silent client ended with %v, want a timeout", err)
+		}
+		if elapsed := time.Since(start); elapsed < 900*time.Millisecond || elapsed > 3*time.Second {
+			t.Errorf("the handshake ended after %v, want the one-second server bound, not the hour-long connection deadline", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		conn.Close()
+		t.Fatal("a connection deadline after the server's bound extended the handshake")
+	}
+	logged.waitFor(t, "http: TLS handshake error from 127.0.0.1:")
 }
 
 // After a bounded handshake, the deadlines set on the connection before it
@@ -866,7 +896,80 @@ func TestNewListenerConnectionReadDeadlineEndsABlockedRead(t *testing.T) {
 				want = "server: " + want
 			}
 			logged.waitFor(t, want)
+			logged.waitFor(t, "http: TLS handshake error from "+conn.RemoteAddr().String()+":")
 		})
+	}
+}
+
+type closeErrorListener struct {
+	net.Listener
+	err    error
+	closed bool
+}
+
+func (l *closeErrorListener) Close() error {
+	l.closed = true
+	return l.err
+}
+
+func TestNewListenerCloseClosesTheInnerListenerAndReturnsItsError(t *testing.T) {
+	sentinel := errors.New("inner close failed")
+	inner := &closeErrorListener{Listener: tcpListener(t), err: sentinel}
+	listener, err := callerauth.NewListener(inner, &tls.Config{ClientCAs: x509.NewCertPool()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); !errors.Is(err, sentinel) {
+		t.Fatalf("Close() = %v, want %v", err, sentinel)
+	}
+	if !inner.closed {
+		t.Fatalf("Close did not close the inner listener")
+	}
+}
+
+func TestNewListenerAcceptPropagatesTheInnerError(t *testing.T) {
+	inner := &oneConnListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+	inner.Close()
+	listener, err := callerauth.NewListener(inner, &tls.Config{ClientCAs: x509.NewCertPool()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := listener.Accept(); !errors.Is(err, net.ErrClosed) || conn != nil {
+		t.Fatalf("Accept() = %v, %v; want nil, %v", conn, err, net.ErrClosed)
+	}
+}
+
+type deadlineErrorConn struct {
+	net.Conn
+	err error
+}
+
+func (c deadlineErrorConn) SetDeadline(time.Time) error      { return c.err }
+func (c deadlineErrorConn) SetReadDeadline(time.Time) error  { return c.err }
+func (c deadlineErrorConn) SetWriteDeadline(time.Time) error { return c.err }
+
+func TestNewListenerConnectionsPropagateDeadlineErrors(t *testing.T) {
+	sentinel := errors.New("deadline failed")
+	inner := &oneConnListener{conns: make(chan net.Conn, 1), done: make(chan struct{})}
+	listener, err := callerauth.NewListener(inner, &tls.Config{ClientCAs: x509.NewCertPool()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverSide, clientSide := net.Pipe()
+	t.Cleanup(func() { serverSide.Close(); clientSide.Close() })
+	inner.conns <- deadlineErrorConn{Conn: serverSide, err: sentinel}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, set := range map[string]func(time.Time) error{
+		"SetDeadline":      conn.SetDeadline,
+		"SetReadDeadline":  conn.SetReadDeadline,
+		"SetWriteDeadline": conn.SetWriteDeadline,
+	} {
+		if err := set(time.Now().Add(time.Hour)); !errors.Is(err, sentinel) {
+			t.Errorf("%s returned %v, want %v", name, err, sentinel)
+		}
 	}
 }
 

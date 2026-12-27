@@ -17,6 +17,7 @@ import (
 	"execution-substrate/ars/config"
 	"execution-substrate/ars/index"
 	"execution-substrate/ars/store"
+	"execution-substrate/internal/pathtrust"
 )
 
 type App struct {
@@ -34,9 +35,22 @@ func New(cfg config.Config) (*App, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	// Before the first of them is opened (internal/pathtrust).
+	for _, path := range cfg.TrustedPaths() {
+		err := pathtrust.Service("ARS").Check(path)
+		if err != nil && path.Name == config.RuntimeDirPath {
+			err = store.RuntimeDirRefused(err)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	blobStore, err := store.NewFilesystemStore(cfg.Storage.RootDir)
 	if err != nil {
+		return nil, err
+	}
+	if err := blobStore.CheckFolders(); err != nil {
 		return nil, err
 	}
 

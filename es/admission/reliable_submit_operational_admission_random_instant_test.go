@@ -242,7 +242,7 @@ func TestOperationalAdmissionWithdrawalAtRandomInstantsFencesARunningHandoff(t *
 // chosen at random while a fresh delivery of the old generation runs. Once
 // the advance has returned, the Service that holds the old token commits no
 // further first-effect write and sends no POST for a marker that was not
-// durable by then. A claim the old generation left before staging is
+// durable by then. A claim the old generation left without a marker is
 // completed by the new generation with exactly one POST.
 func TestOperationalAdmissionAdvanceAtRandomInstantsFencesARunningHandoff(t *testing.T) {
 	random := rand.New(rand.NewSource(raceSeed(t)))
@@ -270,9 +270,9 @@ func TestOperationalAdmissionAdvanceAtRandomInstantsFencesARunningHandoff(t *tes
 				after.Revision != final.Revision && !(final.Revision == 5 && after.Revision == 6) {
 				t.Fatalf("%s: the fenced Service acted on a retry: %s before=%+v after=%+v", what, operationalResultText(again), final, after)
 			}
-			if after.Revision <= 3 && after.StageEntries == 0 {
+			if !after.Marker {
 				assertOperationalCompleted(t, f, next.handoffOperational(ctx, f.reopen(), f.domain.caller, f.raw),
-					what+": the new generation, before staging")
+					what+": the new generation, before the marker")
 			}
 		})
 	}

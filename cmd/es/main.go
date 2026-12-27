@@ -11,6 +11,7 @@ import (
 
 	"execution-substrate/es/app"
 	"execution-substrate/es/config"
+	"execution-substrate/internal/pathtrust"
 )
 
 func main() {
@@ -20,7 +21,16 @@ func main() {
 
 	configPath := flag.String("config", "", "absolute path to ES config JSON")
 	flag.Parse()
+	if *configPath == "" {
+		log.Fatal("load config: -config is required")
+	}
 
+	// The config names every other path ES trusts, so it is held to the
+	// parent-folder rule before it is read. `es state` does not do this: an
+	// operator may run it as root over a config of their own.
+	if err := pathtrust.Service("ES").Check(pathtrust.Path{Name: "the config file", Value: *configPath}); err != nil {
+		log.Fatalf("load config: %v", err)
+	}
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatalf("load config: %v", err)

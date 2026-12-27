@@ -106,8 +106,9 @@ What goes with it:
 - The stored formats of reliable submit have no field for an identity. They
   hold no live state yet, so no old record has to be read. WI-3e adds the
   fields it needs.
-- The supported-local scripts use neither SPIRE nor Vault. The helper's code
-  stays, with its tests, for WI-3e.
+- The supported-local scripts start no SPIRE, and no Vault for runs. The Vault
+  that they start holds the signing keys of AGS and EGS, and no run can reach
+  it. The helper's code stays, with its tests, for WI-3e.
 - `authority_handoff` changed its shape without a transition. Infrastructure
   Manager does not read it in its code, and ES no longer supports the Control
   Plane caller.
@@ -183,9 +184,10 @@ whole Nomad job: `TestDefaultProfileLiteralNomadJobAndAuthorityHandoff` for a
 run without a network, and
 `TestDefaultProfileNomadJobWithANetworkDiffersOnlyInTheNetwork` for a run with
 one, the only kind that can hold an identity. Every other runtime profile needs
-such a test for each kind of run it allows. In `es/app`,
-`TestRealNomadOffersOnlyTheLimitedDockerDriver` shows that a real Nomad
-refuses a privileged container and a capability it is not set up to allow, and
+such a test for each kind of run it allows: for `agent/v1`, whose runs get no
+network, it is `TestAgentProfileLiteralNomadJob`. In `es/app`,
+`TestRealNomadOffersOnlyTheLimitedDockerDriver` shows that a real Nomad refuses
+a privileged container and a capability it is not set up to allow, and
 `TestNomadRuntimePostureCheckRefusesLoosenedDockerLimits` that the readiness
 check refuses a Nomad whose limits are looser. Nomad refuses nothing else that
 the rule names (`.docs/system_overview/configuration.md`, "Known limits of this
@@ -234,10 +236,11 @@ identity.
 The owner has decided that Vault stays, that the secrets of ES's services move
 from files into it, and that the services reach it through one interface, so
 that another store can take its place. That is work of its own, and it comes
-before WI-3c to WI-3g. It sets Vault up from empty.
+before WI-3c to WI-3g. Its setup starts Vault from empty
+([secret store](secret_store.md), section 7).
 
 It gives a run nothing. Since WI-3b no run can log in to Vault, and the
-services' Vault is to listen on the host's loopback address only, which no run
+services' Vault listens on the host's loopback address only, which no run
 reaches.
 
 So WI-3d starts with one more decision: whether the runs with an identity share

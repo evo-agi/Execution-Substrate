@@ -13,7 +13,6 @@ package admission
 import (
 	"context"
 	"crypto/ed25519"
-	"encoding/hex"
 	"net/http"
 	"reflect"
 	"strings"
@@ -25,6 +24,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	egssign "execution-substrate/egs/sign"
 	"execution-substrate/internal/callerauth/callerauthtest"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
 func TestOperationalNoncedTrustModelFetchAgainstTheRealEGSHandler(t *testing.T) {
@@ -33,7 +33,9 @@ func TestOperationalNoncedTrustModelFetchAgainstTheRealEGSHandler(t *testing.T) 
 		t.Fatal(err)
 	}
 	const keyID = "egs-real-handler"
-	signer, err := egssign.NewEd25519Signer(keyID, hex.EncodeToString(private.Seed()), hex.EncodeToString(public))
+	store := secretstoretest.NewMemory()
+	store.PutSigningKey("egs-signing-1", private)
+	signer, err := egssign.NewStoreSigner(store, keyID, "egs-signing-1", public)
 	if err != nil {
 		t.Fatal(err)
 	}

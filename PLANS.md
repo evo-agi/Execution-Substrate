@@ -105,7 +105,7 @@ Future agents working in this phase must follow these rules:
 - Do not describe foundational ES boundary and contract work as secondary to the program; it is the current primary ES milestone.
 - Do not let Control Plane documents, probes, or examples define ES core contracts. They may document consumption of accepted ES surfaces only.
 - Preserve the public routes and the `execution_substrate.runtime_profile` annotation for governed execution unless a coordinated compatibility, drain, migration, or versioning plan is documented first.
-- Control Plane is retired as an ES consumer. The profile `control-plane-normal-shell/v1`, which ran the Codex CLI for Control Plane, and the caller `service/control-plane` are gone, with no drain, because nothing used them. ES refuses a request or a workload grant that names the retired profile, and an `es.json` that still has its `execution.runtime_profiles.control_plane_normal_shell` block; `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes both out of a Remote Alpha box's `es.json` and adds nothing. The caller path `service/control-plane` means nothing special to ES, so an allowlist that still lists it still admits it: take it out of a host's `es.json` and `ags.json`. A later profile for agents is a new profile with a plan of its own.
+- Control Plane is retired as an ES consumer. The profile `control-plane-normal-shell/v1`, which ran the Codex CLI for Control Plane, and the caller `service/control-plane` are gone, with no drain, because nothing used them. ES refuses a request or a workload grant that names the retired profile, and an `es.json` that still has its block `execution.runtime_profiles.control_plane_normal_shell`; `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-settings` takes both out of a Remote Alpha box's `es.json` and adds nothing. The caller path `service/control-plane` means nothing special to ES, so an allowlist that still lists it still admits it: take it out of a host's `es.json` and `ags.json`. The profile for agents, `agent/v1`, is a new profile and took nothing over from it.
 
 ## Reopened-Seam Exit Criteria
 
@@ -114,7 +114,7 @@ The current reopened-seam plan is complete only when all of the following are tr
 - The new shared kernel or contract layer is settled and explicitly documented.
 - AGS and ARS no longer force the old artifact publication and retrieval choreography by default.
 - ES no longer depends on the current inherited core grammar for its public admission and execution model.
-- Policy and authorization ownership is clearly defined, and CGS, which is retired, has been removed.
+- Policy and authorization ownership is clearly defined.
 - Runtime identity and execution handoff have explicit ownership and no unresolved dependency on current incidental path conventions.
 - Any retained compatibility edges are documented as temporary, with removal conditions.
 - `PLANS.md`, `.docs/`, tests, and implemented code agree on the active architecture.
@@ -133,7 +133,6 @@ The repository currently contains a coherent but constrained architecture that i
 - `ars/`
 - `ags/`
 - `egs/`
-- `cgs/`
 - `es/`
 - `.docs/system_overview/`
 - `.docs/execution_lifecycle/`
@@ -180,6 +179,7 @@ Current bounded implementation status:
 - Remote Supported-Host Alpha may now also use one separate operator-owned Vault service-user migration helper slice: default `check_only`, require explicit `--apply`, stay bounded to the dedicated Vault service account, the Vault systemd drop-in, and the minimum config/storage/log/audit/TLS ownership or readability changes needed for Vault, record backup plus rollback evidence before mutation, and run honest post-apply Vault plus ES health or contract checks. That helper must preserve the no-ES-Vault-token-brokerage rule; it does not claim `runtime_profile_ready`, `submit_ready`, Vault production readiness, governed execution proof, full ES/runtime de-root, full Nomad client de-root, or SPIRE redesign.
 - Remote Supported-Host Alpha may now also use one operator-owned SPIRE agent bootstrap-trust and recovery helper, `scripts/remote_alpha_spire_agent.sh` (`status`, `pin`, `recover`, `refresh`; all but `status` change nothing without `--apply`). `pin` replaces the agent's `insecure_bootstrap` with a `trust_bundle_path` file exported over the SPIRE server admin socket, adds a boot-time rule for the SPIRE runtime directories, and installs a sandboxed root timer running `refresh` every 6 hours from a root-owned helper copy, so the file follows the server's CA rotation (certificates are parsed as the SPIRE account); `recover` re-attests an agent whose join-token SVID expired with a fresh single-use token kept off command lines and output. It changes no ES, AGS, ARS or EGS contract, no SPIRE registration model and no Vault configuration, and it does not make join-token attestation self-healing; that, expiry alerting and a reproducible host SPIRE setup remain later work. The contract is in `.docs/system_overview/remote_supported_host_alpha.md`, section "Remote SPIRE Agent Bootstrap Trust And Recovery Helper".
 - Remote Supported-Host Alpha may now also use one existing-host migration contract, `scripts/remote_alpha_upgrade_es.sh` (`build`, `check`, `apply`, `rollback`, `drop-retired-settings`). It moves the box from where ES PR #54's upgrade left it (ES built from `16cbf739`, Nomad enforcing ACLs on plain HTTP) to one named `trunk_dev` commit with Nomad's API and RPC only on TLS 1.3: it issues Nomad's TLS material with the `nomad_tls` functions of `scripts/70_linux_setup.sh`, adds that script's `tls` block to `nomad.hcl`, reruns `scripts/nomad_acl_setup.sh` (`provision`, then `placement`) over HTTPS, adds the Nomad TLS keys and the server key's pin to `es.json` after the new ES's own `config.Load` accepts the result, installs the binaries, verifies with `scripts/internal/nomad_tls_identity.py`, and puts its backup back on any failure. It reads the host's shape part by part first: a box it already moved is only verified and left unchanged, and any other shape is refused with each part's state named. It does not redeploy AGS, ARS or EGS. It does not reopen the retired writable-state and service-user family, and other old or nonempty hosts stay blocked. The contract is in `.docs/system_overview/remote_supported_host_alpha.md`, section "Remote ES Upgrade And Nomad HTTPS".
+- Remote Supported-Host Alpha may now also use one tool for the software around ES, `scripts/remote_alpha_host_updates.sh`: `upgrade-nomad` moves Nomad to the release CI tests, with a backup and a rollback, and `install-window` keeps Ubuntu's daily security updates but moves the restarts they cause to one weekly window (`.docs/system_overview/remote_supported_host_alpha.md`, "Host Updates"). It restarts neither Vault nor SPIRE and never reboots the host.
 - The accepted Remote Alpha retirement/retain-staging tranche retires the six existing-host ES writable-state, ES service-user, ownership, staging, rollback-generation, and old-root-planning helper implementations. Their fixed fail-closed tombstones produce no evidence and the unchanged public wrappers only delegate to those tombstones. Archived v1 artifacts are historical evidence only, no live operator route parses or projects them, and no v2 replacement exists for that retired family. This retirement does not apply to unrelated Remote Alpha Vault, TLS, runtime-identity, governance, operator-healthcheck, recovery, or Vault service-user routes; the unrelated current EGS hardening v2 schema also remains current.
 - ES now retains every exclusively created per-run staging root on every post-claim return. Failed or ambiguous submit, accepted registration, every terminal observation, and every retained-result publication outcome have no automatic whole-root cleanup consequence. Descriptor closure is idempotent, exact operation-local temporary cleanup remains bounded to the object created by that operation, and governed staging reclamation is an ES-owned `Reopened redesign seam`.
 - Fresh-host provisioning is the required direction for future Remote Alpha infrastructure recovery, but no complete supported fresh-host ES provisioner currently exists. Reuse of an old or nonempty host remains blocked unless a separately governed existing-host migration contract is selected. No scheduler-drain or submitter-fence contract exists in this tranche.
@@ -218,7 +218,7 @@ Stable semantic contracts for this next package:
 - Nomad remains authoritative for submitted execution lifecycle; ES must not invent a parallel lifecycle store or scheduler authority.
 - ES may expose a bounded lifecycle projection revision on status responses as an opaque same-run read-coordination fact derived from Nomad observation. Callers may compare equality/change for the same run only. They must not parse or order it, infer scheduler or backend state from it, use it as a write precondition for cancel/result/logs, or treat it as a Nomad identifier or index. It is not evidence of an ES-owned lifecycle store, not a Control Plane workflow version or revision, and not proof of freshness outside the documented same-run status read model.
 - ES may expose a bounded `authority_handoff` read surface on submission/status responses for non-secret runtime authority facts ES actually selected and handed off for a run: its effective runtime profile, and that it has no workload identity. This surface is read-only evidence of the submitted runtime handoff, not live credential state, lease state, scheduler identity, policy approval state, or a Control Plane lifecycle record.
-- ES must not bypass ARS artifact storage/discoverability, or EGS runtime-trust publication to make admission easier.
+- ES must not bypass ARS artifact storage/discoverability, or EGS runtime-trust publication, to make admission easier.
 - ES-owned retained results remain opaque output bundles and must not become Control Plane checkpoint, review, finalization, or orchestration state.
 - ES-owned runtime identity and workload-credential handoff must remain platform-owned, non-secret, and non-brokering: ES does not fetch, mint, store, rotate, parse, or validate Vault tokens or any other credential material.
 - Orchestration, workflow state, review, checkpoint, finalization,
@@ -250,7 +250,7 @@ Implementation details and current slice constraints not to promote into stable 
 
 - host staging roots, bind-mount source paths, `.out/` proof workspaces, generated helper artifacts, and guest `/tmp` scratch
 - the internal Nomad job naming rule `exec-<run_id>`
-- the latest-allocation projection rule, stdout-only log retrieval, single task named `task`, async-only submit, and no-retry/no-reschedule slice, except that the status response may expose an opaque lifecycle projection revision without exposing the underlying selection rule or scheduler IDs
+- the single-allocation projection rule, stdout-only log retrieval, single task named `task`, async-only submit, and no-retry/no-reschedule slice, except that the status response may expose an opaque lifecycle projection revision without exposing the underlying selection rule or scheduler IDs
 - supported-local proof bootstrap details
 - helper scripts and examples as client contracts; the HTTPS API and documented runtime handoff are the client-facing surfaces
 
@@ -258,16 +258,15 @@ Implementation details and current slice constraints not to promote into stable 
 
 The following are useful current implementation facts and should remain visible to future agents while the redesign is underway:
 
-- The repository currently implements five primary service boundaries: ARS, AGS, EGS, CGS, and ES.
+- The repository currently implements four primary service boundaries: ARS, AGS, EGS, and ES.
 - The current publication flow is `AGS -> ARS`.
 - The current admission and execution flow is `request -> ES -> EGS / ARS -> Nomad -> Docker`.
 - ES submits to Nomad only with its own least-privilege ACL token in namespace `es-submit-v1`, and only while Nomad enforces ACLs with no anonymous policy; Nomad's management token never reaches ES.
 - ES reaches Nomad only over TLS 1.3 at a loopback `nomad.base_url`, trusting only `nomad.root_ca_file` for `nomad.server_name` and only the server key `nomad.server_spki_sha256` pins.
-- ES currently composes ARS and EGS in its hot path. CGS exists but is not in the current ES hot path.
+- ES currently composes ARS and EGS in its hot path.
 - The current primary artifact model crossing AGS, ARS, and ES is aggregate evidence plus payload, with manifest retained as supporting publication data.
 - The repository now also carries a first parallel shared evidence kernel in `internal/contracts/evidence` for the primary `AGS -> ARS -> ES` artifact path, and ES now requires that aggregate evidence on its first-class admission path.
 - ARS currently exposes immutable blob reads plus a smaller runtime-facing discovery record for evidence and payload, while retaining descriptor/manifest support data as secondary publication discoverability.
-- CGS currently loads explicit subject policy records from startup `id.conf` input and returns bounded authorization decisions through `POST /v1/credential/authorize`.
 - EGS currently publishes a signed runtime-trust payload with signer policy and artifact revocation policy, alongside separate EGS-owned publication metadata.
 - ES currently exposes a narrow read-only producer compatibility declaration at `GET /v1/executions:contract`, a bounded preflight `POST /v1/executions:prepare`, a primary public execution handoff at `POST /v1/executions:submit`, and minimal Nomad-backed lifecycle endpoints whose current `run_id` lookup and projected-allocation rules are explicit ES-internal slice policy rather than public contract.
 - ES status now includes a bounded lifecycle projection fact, `lifecycle_projection`, whose `source` is the current lifecycle authority and whose `revision` is an opaque same-run read-coordination token produced from implementation-private Nomad observation during the status read. Consumers may compare equality/change for the same run only. They must not parse or order it, infer scheduler or backend state from it, use it as a write guard, or treat it as a Nomad identifier or index. This is a read coordination surface for consumers, not a write coordination API or a durable ES run record.
@@ -283,13 +282,14 @@ The following are useful current implementation facts and should remain visible 
 - The current bounded operator hot path now uses the operator SPIFFE identity as the sole caller for AGS publish and ES execution/lifecycle entry surfaces; `service/deployment` no longer defines that current slice.
 - The current shared execution/runtime contract in `internal/contracts/evidence` is now limited to environment allowlist input, declared mount targets, required runtime capabilities, `target_platform`, and `network_access`; non-runtime workload metadata no longer defines the live AGS -> ARS -> ES hot path.
 - The artifact's signed environment allowlist and declared mount targets are the only source of what a caller may set or mount in a run: an empty list admits nothing, a caller key must be a portable name, and ES reserves loader, shell-startup, program-lookup, interpreter, proxy and TLS-trust keys whatever the artifact declares (`.docs/execution_lifecycle/contracts.md`, section 5).
-- `invocation.annotations["execution_substrate.runtime_profile"]` selects a runtime profile. An omitted or empty annotation means `static-script/default`, `agent/v1` opts in to the agent runtime profile, and ES refuses any other value.
-- ES now also supports an opt-in agent runtime profile, `agent/v1`: one `static-script` run in a container pinned by image digest, with a read-only root and the owner's limits on time, CPU, memory and processes, and, until WI-4, without a network. Until WI-3f, ES refuses to start when a workload grant gives it an egress lane that reaches the workload-zone Vault. For every profile, ES refuses logs over 64 MiB and retains no result over its result limits. The contract is `.docs/execution_lifecycle/contracts.md`, sections 5B, 6, 8 and 9.
+- `invocation.annotations["execution_substrate.runtime_profile"]` selects a runtime profile. An omitted or empty annotation means `static-script/default`; ES refuses a name it does not know.
+- ES has an opt-in agent profile, `agent/v1`, with the owner's limits (`.docs/execution_lifecycle/contracts.md`, section 6). Until WI-3f, ES refuses to start when a grant gives it an egress lane that reaches the workload-zone Vault.
+
 - The current slice-0 operator path now targets one Linux host/VM, runs ARS/EGS/AGS/ES as containers, keeps Nomad server/client and Docker on that same host, and treats Docker host networking as temporary compatibility scaffolding rather than final control-plane network architecture.
 - The current slice-0 operator path now requires strict client-cert authentication at the hot-path TLS boundary, including `/health`, and ARS now rejects the configured bootstrap issuer on both read and write paths like the rest of the hot path.
-- ARS, AGS, EGS, CGS, and ES authenticate callers through the one shared package `internal/callerauth` (contract: `.docs/system_overview/contracts.md` section 3A). Only a verified client certificate whose chain is still within its validity period at each request, and whose leaf is an end-entity certificate with exactly one URI SAN that is a conforming SPIFFE ID in the trust domain `execution.internal` and not a workload identity, identifies a caller; authorization stays in each service.
+- ARS, AGS, EGS, and ES authenticate callers through the one shared package `internal/callerauth` (contract: `.docs/system_overview/contracts.md` section 3A). Only a verified client certificate whose chain is still within its validity period at each request, and whose leaf is an end-entity certificate with exactly one URI SAN that is a conforming SPIFFE ID in the trust domain `execution.internal` and not a workload identity, identifies a caller; authorization stays in each service.
 - ARS, AGS, and ES check their configured path-prefix allowlists at startup and match callers against them through the one shared package `internal/callerallowlist` (same section 3A): a prefix must be a canonical SPIFFE ID path of at least two segments whose first segment is not `workload` in any letter case, and a prefix that fails the rule matches nothing.
-- Each host signs with its own AGS and EGS keys: AGS, EGS, and ES refuse at startup any signing or verification key whose private seed is one byte repeated, which covers the keys of the example configurations and of earlier supported-local installs, through the one shared package `internal/knownkeys` (contract: `.docs/system_overview/contracts.md` section 3B), supported-local setup generates each install's keys with `scripts/internal/signingkeygen` (`.docs/system_overview/configuration.md`, "Signing keys"), and `scripts/remote_alpha_rotate_signing_keys.sh` rotates the Remote Alpha box's keys, with a rollback (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote Signing Key Rotation").
+- Each host signs with its own AGS and EGS keys: AGS, EGS, and ES refuse at startup any signing or verification key whose private seed is one byte repeated, which covers the keys of the example configurations and of earlier supported-local installs, through the one shared package `internal/knownkeys` (contract: `.docs/system_overview/contracts.md` section 3B), and `scripts/remote_alpha_rotate_signing_keys.sh` moves the Remote Alpha box to its next keys, with a rollback (`.docs/system_overview/remote_supported_host_alpha.md`, "Remote Signing Key Rotation"). The keys are made in the host's secret store and never leave it (contract: `.docs/system_overview/secret_store.md`), which `scripts/vault_setup.sh` sets up; AGS and EGS sign through it, and ES's secrets are to move there too.
 - The current slice-0 operator path records the ES same-path staging proof at bring-up time, while slice `1A` and slice `1B` now separately prove the first bounded strong workload-identity handoff for runtime workloads.
 - The current slice-0 operator path has been functionally proved on a real Linux VM through the real ES -> Nomad -> Docker execution path, and Lima `qemu` + Ubuntu 24.04 arm64 on an Apple Silicon Mac, with pre-managed non-`-dev` Nomad and positive natural `cpu.totalcompute`, was the supported local reference profile until the owner retired the Mac VM as an ES host on 2026-12-18; the VMware/aarch64 and Lima `vz` local profiles investigated there did not qualify because natural `cpu.totalcompute` stayed `0`.
 - The current AGS publish path now distinguishes artifact identity from payload identity: payload bytes remain content-addressed by `payload_digest`, while AGS derives `artifact_digest` from package-facing identity inputs and the publisher (claims schema `v2`) before registering the runtime-facing discovery record through ARS.
@@ -304,7 +304,6 @@ The earlier planning assumptions below are now reopened and no longer count as f
 - ARS is no longer treated as a frozen end-state storage and artifact-index boundary.
 - AGS is no longer treated as a frozen end-state publication and fact-assembly boundary.
 - EGS is no longer treated as a frozen end-state runtime-trust boundary.
-- CGS is no longer treated as a frozen end-state authorization boundary.
 - ES is no longer treated as a bounded-but-settled execution boundary.
 - The old `contracts/signing/v2` kernel has now been excised from the active repo, and its former shared-kernel role is superseded by the evidence-native artifact path.
 - The first controlled kernel-migration cut is allowed to add a parallel shared kernel and migrate one bounded path before broader service redesign lands.
@@ -315,7 +314,7 @@ More specifically, the redesign phase explicitly reopens or qualifies these prev
 - The current AGS publish contract and fact assembly model are reopened. The existing manifest and signed-fact bundle are not presumed to be the enduring publication grammar.
 - The current cross-service contract forms are reopened. Existing wire and package contracts survive only until they are explicitly retained, replaced, or wrapped as temporary compatibility edges.
 - The historical `contracts/signing/v2` package no longer participates in any current code path. The repository now relies on `internal/contracts/evidence` as the only active shared artifact kernel, while the long-term scope of that kernel remains under review.
-- The current ES, ARS, CGS, and EGS interaction model is reopened. Existing call paths and non-call paths are current facts, not architectural endpoints.
+- The current ES, ARS, and EGS interaction model is reopened. Existing call paths and non-call paths are current facts, not architectural endpoints.
 - The current ES public execution and admission shape is reopened. This includes the `:prepare` and `:submit` split, current request and result DTOs, current scheduler receipt model, and current lifecycle projection model.
 - The current runtime identity handoff conventions are reopened. The path layout and the reserved container paths are implementation choices that must now be justified or replaced.
 
@@ -465,9 +464,9 @@ slices and the compatibility edges they keep, is in
 
 Purpose:
 
-- Re-derive policy ownership across EGS and the services that remain. CGS is retired (Workstream D decision record), so no duty goes to it and its code is removed.
+- Re-derive policy ownership across EGS and the other services.
 - Decide what belongs to trust publication, what belongs to authorization, and what belongs nowhere in the long-term architecture.
-- Reassess the remaining policy/trust ownership seams. The current `id.conf` policy model and authorize DTO are CGS's and go with it.
+- Reassess the remaining policy/trust ownership seams.
 - Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. None of it is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.
 
 Target files and packages:
@@ -475,14 +474,12 @@ Target files and packages:
 - `egs/api/`
 - `egs/contract/`
 - `egs/sign/`
-- `cgs/api/`, `cgs/policy/`, `cgs/config/`, `cgs/app/` and `cmd/cgs`, to remove them
 - `es/admission/`, for ES's own admission policy
 
 Success condition:
 
 - Policy publication and authorization ownership are explicit.
-- EGS no longer carries accidental compatibility behavior without documented ownership, and CGS is removed.
-- The current `id.conf` and authorize shape are removed with CGS. Until then they stay CGS v1 compatibility, as D1b and D1d keep them.
+- EGS no longer carries accidental compatibility behavior without documented ownership.
 - ES can consume policy and authorization outputs through designed contracts rather than through legacy compatibility DTOs.
 - ES admits a run only under rules the owner signed, and keeps a record of each admission decision.
 
@@ -491,8 +488,8 @@ Dependencies:
 - Workstream A
 - Workstream C
 
-The current bounded planning direction, with the accepted D1b to D1d slices and
-the Workstream D seams that remain reopened, is in
+The current bounded planning direction, with the accepted D1c slice and the
+Workstream D seams that remain reopened, is in
 [`.docs/standing_rules/workstream_decisions.md` § Workstream D decision record](.docs/standing_rules/workstream_decisions.md#workstream-d-decision-record).
 
 ### Workstream E - Lookup And Config Indirection Reset
@@ -549,7 +546,7 @@ Success condition:
 
 - Runtime identity handoff has explicit ownership and a documented contract.
 - The current reserved paths survive only if intentionally retained.
-- The handoff contract no longer depends on accidental coupling to current ES DTOs, current CGS authorize output, or current path names.
+- The handoff contract no longer depends on accidental coupling to current ES DTOs or current path names.
 - Capability-sensitive validation remains behavior-based and local to validation boundaries.
 - The workload-visible discovery contract remains explicit, but the implementation behind it is platform-owned.
 - The final bounded slice does not depend on workload authors implementing their own identity-serving shim.
@@ -571,6 +568,7 @@ The standing rules of the current host and runtime boundary slices are in
 [`.docs/standing_rules/host_and_runtime_boundary.md`](.docs/standing_rules/host_and_runtime_boundary.md),
 one section each:
 
+- [Paths the services trust](.docs/standing_rules/host_and_runtime_boundary.md#paths-the-services-trust)
 - [Remote Alpha Hardening History and Current Retirement](.docs/standing_rules/host_and_runtime_boundary.md#remote-alpha-hardening-history-and-current-retirement)
 - [Milestone 1: Least-Privilege Runtime/Security Boundary Closeout](.docs/standing_rules/host_and_runtime_boundary.md#milestone-1-least-privilege-runtimesecurity-boundary-closeout),
   with its boundary posture matrix and posture checker

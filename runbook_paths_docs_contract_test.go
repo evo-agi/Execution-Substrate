@@ -194,7 +194,8 @@ var scriptPathMention = regexp.MustCompile(`(?:^|[^\w/.-])(?:\./)?(scripts/[\w./
 
 // removedScriptMentions are the places that name a removed script on purpose.
 var removedScriptMentions = map[string]string{
-	".runbooks/system/Governed Execution ES System Bring-Up.md: scripts/73_supported_local_proof.sh": "its history",
+	".runbooks/system/Governed Execution ES Remote Alpha User Identity.md: scripts/remote_alpha_upgrade_ags.sh": "its history",
+	".runbooks/system/Governed Execution ES System Bring-Up.md: scripts/73_supported_local_proof.sh":            "its history",
 }
 
 // TestPagesNameOnlyScriptsThatExist requires every script that a page names to

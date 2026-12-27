@@ -14,6 +14,7 @@ import (
 	egscontract "execution-substrate/egs/contract"
 	"execution-substrate/es/admission/internal/grantcaller"
 	esconfig "execution-substrate/es/config"
+	"execution-substrate/internal/pathtrust"
 )
 
 const privateExecutionValueRedaction = "<private execution value redacted>"
@@ -165,6 +166,8 @@ type validatedMountArchive struct {
 	privateExecutionValue
 	compressedBytes []byte
 	entries         []validatedMountEntry
+	// countedEntries is what the archive uses of maxRuntimeMountEntries.
+	countedEntries int
 }
 
 type resolvedMaterialFacts struct {
@@ -563,7 +566,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 }
 
 func captureRuntimeSupport(sourcePath string) ([]byte, string, error) {
-	content, err := captureStableRegularFile(sourcePath, maxRuntimeSupportBytes)
+	content, err := captureTrustedFile(pathtrust.Path{Name: "execution.runtime_support_binary", Value: sourcePath}, maxRuntimeSupportBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -786,14 +789,5 @@ func copyStringMap(values map[string]string) map[string]string {
 	for key, value := range values {
 		result[key] = value
 	}
-	return result
-}
-
-func copyBytes(values []byte) []byte {
-	if values == nil {
-		return nil
-	}
-	result := make([]byte, len(values))
-	copy(result, values)
 	return result
 }

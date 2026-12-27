@@ -1,6 +1,8 @@
 package admission
 
 import (
+	"context"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -35,14 +37,14 @@ func (s *Service) stageExecutionInputs(locator executionLocator, payloadBytes []
 		return stagedExecutionInputs{}, err
 	}
 	defer func() { _ = custody.close() }()
-	stage, publicErr := materializeExecutionInputs(custody, run, resolvedExecutionMaterial{
+	stage, publicErr := materializeExecutionInputs(context.Background(), custody, run, resolvedExecutionMaterial{
 		payloadBytes:        append([]byte(nil), payloadBytes...),
 		runtimeSupportBytes: runtimeSupportBytes,
 	})
 	if publicErr != nil {
 		return stagedExecutionInputs{}, publicErr
 	}
-	if err := custody.revalidateBeforeHandoff(); err != nil {
+	if err := custody.revalidateBeforeHandoff(context.Background()); err != nil {
 		return stagedExecutionInputs{}, err
 	}
 	return stage, nil
@@ -174,4 +176,59 @@ func TestResolvedRuntimeCommandExactVectors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMaterializeExecutionInputsReportsFixedStageFailures(t *testing.T) {
+	newCustody := func(t *testing.T) (*stagingCustody, executionPackageLayout) {
+		return claimTestStagingCustody(t, physicalTestTempDir(t), "run-0123456789abcdef")
+	}
+	material := resolvedExecutionMaterial{payloadBytes: []byte("payload"), runtimeSupportBytes: []byte("support")}
+	t.Run("closed custody", func(t *testing.T) {
+		custody, layout := newCustody(t)
+		if err := custody.close(); err != nil {
+			t.Fatal(err)
+		}
+		_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, material)
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
+	})
+	for _, test := range []struct {
+		name    string
+		prepare func(t *testing.T, custody *stagingCustody)
+	}{
+		{
+			name: "payload archive occupied",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionPayloadStageDirName+"/"+executionPayloadArchiveName, []byte("occupied"), stableStageFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "result folder occupied by a file",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionRunStageDirName+"/"+executionResultStageDirName, []byte("occupied"), stableStageFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "support binary occupied",
+			prepare: func(t *testing.T, custody *stagingCustody) {
+				if err := custody.writeFile(executionRunStageDirName+"/platform/"+executionRuntimeSupportName, []byte("existing"), stableStageExecFileMode); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			custody, layout := newCustody(t)
+			test.prepare(t, custody)
+			_, publicErr := materializeExecutionInputs(t.Context(), custody, resolvedRunProjection{layout: layout}, material)
+			assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed")
+		})
+	}
+	custody, layout := newCustody(t)
+	run := resolvedRunProjection{layout: layout, mounts: []resolvedMountPlan{{targetPath: "/execution/mounts/config", readOnly: true}}}
+	_, publicErr := materializeExecutionInputs(t.Context(), custody, run, material)
+	assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "runtime mount material did not match the resolved plan")
 }

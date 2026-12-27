@@ -1,50 +1,97 @@
 package sign
 
 import (
+	"context"
 	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/hex"
+	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/secretstore"
+	"execution-substrate/internal/secretstore/secretstoretest"
 )
 
-// TestNewEd25519SignerRefusesA64ByteKeyWhoseHalvesDoNotBelongTogether: a
-// 64-byte Ed25519 private key is a seed followed by its public key. Go signs
-// with the seed and hashes the second half into every signature, and
-// PrivateKey.Public returns the second half as it is. A key whose halves do
-// not belong together signs nothing that verifies, and its signatures reveal
-// the seed as soon as the same bytes are signed again under the right public
-// key, so the signer refuses it (red-team RT75-2 of ES PR #75).
-func TestNewEd25519SignerRefusesA64ByteKeyWhoseHalvesDoNotBelongTogether(t *testing.T) {
-	public, private, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+func TestNewStoreSignerRefusesWhatCannotSign(t *testing.T) {
+	store := secretstoretest.NewMemory()
+	public := store.AddSigningKey("ags-signing-1")
+	for _, tc := range []struct {
+		name           string
+		keyID, keyName string
+		public         ed25519.PublicKey
+		want           string
+	}{
+		{"no key ID", "", "ags-signing-1", public, "signer.key_id is required"},
+		{"a path as key name", "key", "../ags-signing-1", public, `the signing key's name "../ags-signing-1" is not`},
+		{"a short public key", "key", "ags-signing-1", public[:31], "is 31 bytes, not 32"},
+	} {
+		if signer, err := NewStoreSigner(store, tc.keyID, tc.keyName, tc.public); signer != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: NewStoreSigner() = %v, %v, want an error containing %q", tc.name, signer, err, tc.want)
+		}
 	}
-	otherPublic, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedHex := hex.EncodeToString(private.Seed())
+}
 
-	// Both honest spellings of one key are accepted, and sign what verifies
-	// under its public key.
-	message := []byte("canonical bytes")
-	for name, privateHex := range map[string]string{"seed": seedHex, "seed and its public key": hex.EncodeToString(private)} {
-		signer, err := NewEd25519Signer("key", privateHex, hex.EncodeToString(public))
+func TestSignDetachedSignsExactBytesWithTheKeyInTheStore(t *testing.T) {
+	store := secretstoretest.NewMemory()
+	public := store.AddSigningKey("ags-signing-1")
+	store.AddSigningKey("ags-signing-2")
+	signer, err := NewStoreSigner(store, "key", "ags-signing-1", public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signer.Algorithm() != "ed25519" || signer.KeyID() != "key" {
+		t.Fatalf("Algorithm() = %q, KeyID() = %q, want ed25519 and key", signer.Algorithm(), signer.KeyID())
+	}
+	if err := signer.Check(t.Context()); err != nil {
+		t.Fatalf("Check() = %v", err)
+	}
+	for _, message := range []string{"one", "two"} {
+		signature, err := signer.SignDetached(t.Context(), []byte(message))
 		if err != nil {
-			t.Fatalf("%s refused: %v", name, err)
+			t.Fatal(err)
 		}
-		if !ed25519.Verify(public, message, ed25519.Sign(signer.privateKey, message)) {
-			t.Fatalf("%s: the signature does not verify under its public key", name)
+		decoded, err := base64.StdEncoding.DecodeString(signature)
+		if err != nil || !ed25519.Verify(public, []byte(message), decoded) {
+			t.Fatalf("the signature %q of %q does not verify: %v", signature, message, err)
 		}
 	}
-	// The seed followed by another public key is refused, whichever public
-	// key signer.public_key_hex names.
-	mismatched := seedHex + hex.EncodeToString(otherPublic)
-	for name, publicHex := range map[string]string{"the stored half": hex.EncodeToString(otherPublic), "the seed's own public key": hex.EncodeToString(public)} {
-		_, err := NewEd25519Signer("key", mismatched, publicHex)
-		if err == nil || !strings.Contains(err.Error(), "second half is not the public key of its first half") {
-			t.Errorf("signer.public_key_hex = %s: got %v, want the refusal of a key whose halves do not belong together", name, err)
-		}
+
+	// The caller has gone: the store is asked for nothing.
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if signature, err := signer.SignDetached(gone, []byte("one")); signature != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("SignDetached() for a caller that has gone = %q, %v", signature, err)
+	}
+	if err := signer.Check(gone); !errors.Is(err, context.Canceled) {
+		t.Errorf("Check() for a caller that has gone = %v", err)
+	}
+
+	// Each call asks the store: nothing is left to sign with while it is away.
+	store.SetAvailable(false)
+	if signature, err := signer.SignDetached(t.Context(), []byte("one")); signature != "" || !errors.Is(err, secretstore.ErrUnavailable) {
+		t.Errorf("SignDetached() without the store = %q, %v", signature, err)
+	}
+	if err := signer.Check(t.Context()); !errors.Is(err, secretstore.ErrUnavailable) {
+		t.Errorf("Check() without the store = %v", err)
+	}
+	store.SetAvailable(true)
+	if _, err := signer.SignDetached(t.Context(), []byte("one")); err != nil {
+		t.Errorf("SignDetached() after the store came back: %v", err)
+	}
+}
+
+// The public key in the configuration belongs to another key of the store.
+func TestTheSignerRefusesAKeyThatIsNotTheConfiguredOne(t *testing.T) {
+	store := secretstoretest.NewMemory()
+	store.AddSigningKey("ags-signing-1")
+	signer, err := NewStoreSigner(store, "key", "ags-signing-1", store.AddSigningKey("ags-signing-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signer.Check(t.Context()); err == nil || !strings.Contains(err.Error(), "does not verify under the configured public key") {
+		t.Errorf("Check() = %v, want the refusal", err)
+	}
+	if signature, err := signer.SignDetached(t.Context(), []byte("message")); signature != "" || err == nil {
+		t.Errorf("SignDetached() = %q, %v, want a refusal", signature, err)
 	}
 }

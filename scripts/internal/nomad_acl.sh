@@ -36,8 +36,9 @@ nomad_token_from_file() {
 }
 
 # nomad_curl <curl args...>: run curl for a request to Nomad: HTTPS only,
-# TLS 1.3, only NOMAD_CACERT trusted (no system CAs), no proxy. curl follows
-# no redirect unless asked to.
+# TLS 1.3, only NOMAD_CACERT trusted (no system CAs), no proxy; waits at most
+# 5 seconds to connect and 10 seconds for the whole request. curl follows no
+# redirect unless asked to.
 nomad_curl() {
   if [[ "${NOMAD_ADDR:-}" != https://* ]]; then
     echo "nomad: NOMAD_ADDR must be Nomad's https:// address (got ${NOMAD_ADDR:-<unset>})" >&2
@@ -47,7 +48,8 @@ nomad_curl() {
     echo "nomad: NOMAD_CACERT must name Nomad's CA certificate file (for example /etc/nomad.d/tls/ca.pem)" >&2
     return 1
   fi
-  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null "$@"
+  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+    --connect-timeout 5 --max-time 10 "$@"
 }
 
 # nomad_api_get <api-path> <output-file>: GET ${NOMAD_ADDR}<api-path> with the

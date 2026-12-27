@@ -3,8 +3,6 @@ package admission
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,7 +21,7 @@ import (
 
 	egscontract "execution-substrate/egs/contract"
 	esconfig "execution-substrate/es/config"
-	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 func TestResolvedExecutionAdmissionSnapshotDeepCopiesAndPreservesCollectionPresence(t *testing.T) {
@@ -358,7 +356,7 @@ func TestResolvedExecutionMaterialOwnsBytesBeforeHostMaterialization(t *testing.
 		t.Fatal("claim staging custody failed")
 	}
 	defer custody.close()
-	stage, err := materializeExecutionInputs(custody, run, material)
+	stage, err := materializeExecutionInputs(context.Background(), custody, run, material)
 	if err != nil {
 		t.Fatal("materialize captured execution inputs failed")
 	}
@@ -598,7 +596,7 @@ func TestRuntimeSupportMaterialIdentityMatchesCapturedBytes(t *testing.T) {
 		t.Fatal("claim staging custody failed")
 	}
 	defer custody.close()
-	stage, stageErr := materializeExecutionInputs(custody, run, material)
+	stage, stageErr := materializeExecutionInputs(context.Background(), custody, run, material)
 	if stageErr != nil {
 		t.Fatal("captured runtime-support materialization failed")
 	}
@@ -940,23 +938,23 @@ func TestPayloadDigestIsAbsentFromEveryCurrentProfileProjection(t *testing.T) {
 	if len(declared) == 0 {
 		t.Fatal("the producer contract declares no runtime profile")
 	}
-	profiles := map[string]executionRuntimeProfile{
-		runtimeProfileDefaultStaticScript: {},
-		runtimeProfileAgent:               {agent: &agentRunLimits{timeoutSeconds: 1, cpu: 100, memoryMB: 64, maxProcesses: 32}},
-	}
+	images := map[string]string{runtimeProfileDefaultStaticScript: "alpine:3.20", runtimeProfileAgent: agentTestImage()}
 	for _, declaration := range declared {
-		selected, known := profiles[declaration.Name]
-		if !known {
-			t.Fatalf("this test has no job settings for the declared runtime profile %q", declaration.Name)
+		profile := resolvedRuntimeProfile{name: declaration.Name, image: images[declaration.Name]}
+		if profile.image == "" {
+			t.Fatalf("no test image for the declared runtime profile %q", profile.name)
 		}
-		profile := resolvedRuntimeProfile{name: declaration.Name, image: "alpine:3.20"}
 		t.Run(profile.name, func(t *testing.T) {
+			envelope := defaultResolvedJobEnvelope()
+			if profile.name == runtimeProfileAgent {
+				envelope = resolvedJobEnvelopeForProfile(executionRuntimeProfile{name: profile.name, agent: &agentRunLimits{timeoutSeconds: 900, cpu: 1500, memoryMB: 2048, maxProcesses: 300}})
+			}
 			plan := newResolvedExecutionPlan(resolvedPlanFacts{
 				payloadDigest:  payloadSentinel,
 				runtimeProfile: profile,
 				runtimeCommand: newResolvedRuntimeCommand(nil, 0),
 				authority:      resolvedAuthorityPlan{runtimeProfileName: profile.name},
-				jobEnvelope:    resolvedJobEnvelopeForProfile(selected),
+				jobEnvelope:    envelope,
 			})
 			host := newHostMaterializationContext("/stage", "/results", executionPlatformStateOwner{UID: 1, GID: 2}, "dc1")
 			run := newResolvedRunProjection(plan, host, grantCaller(testGrantCaller), newExecutionLocatorFromRunID("run-0123456789abcdef"))
@@ -1122,6 +1120,36 @@ func TestPreSubmissionOperationalCausesUseFixedPublicMessages(t *testing.T) {
 		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
 		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "derive execution host context failed", marker)
 		assertMarkerAbsentFromLogs(t)
+	})
+
+	// ES reads this file for every run, and holds it to the parent-folder
+	// rule each time: here another user can write the folder by the time of
+	// the submit.
+	t.Run("support binary that others can replace", func(t *testing.T) {
+		folder := filepath.Join(physicalTestTempDir(t), marker)
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(folder, "file")
+		if err := os.WriteFile(file, []byte("support"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(folder, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		captured.Reset()
+		service, _, _ := newAdmissionTestService(t, fixture)
+		service.cfg.Execution.RuntimeSupportBinary = file
+		service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, policyPayload, nil))
+		service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Fatal("a support binary that others can replace reached Nomad")
+		}))
+		_, publicErr := service.Submit(testCallerContext(), fixture.prepareRequest())
+		assertFixedPublicError(t, publicErr, http.StatusInternalServerError, codeSubmissionFailed, "stage artifact payload failed", marker)
+		assertMarkerAbsentFromLogs(t)
+		if got, want := captured.String(), "es submit refused: execution.runtime_support_binary no longer passes ES's check of the paths it trusts; restart ES to see what is wrong\n"; got != want {
+			t.Fatalf("logged %q, want %q", got, want)
+		}
 	})
 
 	t.Run("platform owner", func(t *testing.T) {
@@ -2050,7 +2078,7 @@ func resignPreparedArtifactFixture(t *testing.T, fixture *preparedArtifactFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.evidence.Seal = evidence.NewSeal(canonical, fixture.keyID, "ed25519", base64.StdEncoding.EncodeToString(ed25519.Sign(fixture.privateKey, canonical)))
+	fixture.evidence.Seal = evidencetest.Seal(t, canonical, fixture.keyID, fixture.privateKey)
 	fixture.discovery.Evidence.Digest = digestBytes(servedJSONDocument(t, fixture.evidence))
 }
 
