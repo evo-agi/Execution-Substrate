@@ -1252,6 +1252,7 @@ func (s *Service) fetchWorkloadZoneVaultConfig(ctx context.Context, ref runtimec
 		return runtimeconfig.WorkloadZoneVaultConfig{}, unavailable("artifact registry workload-zone vault blob was invalid")
 	}
 	if err := payload.Validate(); err != nil {
+		log.Printf("es admission: workload-zone vault config invalid: %v", err)
 		return runtimeconfig.WorkloadZoneVaultConfig{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    codeWorkloadZoneVaultUnavailable,

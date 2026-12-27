@@ -32,10 +32,12 @@ ensure_control_plane_image "${BRINGUP_DIR:-${REPO_ROOT}/.tmp/bringup}/logs/contr
 # the way ARS does, so the ARS container this launcher replaces goes first.
 # Before that container it holds the host's paths of ARS to the rule for them,
 # as verify_service_paths_on_host does for the other services.
-# docker stop gives an ARS that still runs 10 s to end by itself: docker rm -f
-# alone would kill it, and an ARS killed while it syncs its storage leaves the
-# next one with its writes stopped until the host reboots.
-docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
+# ARS makes four syncs when it starts and an orderly stop waits for the one
+# under way, so on a slow disk they can take longer than the 10 s docker stop
+# waits by default; docker stop returns as soon as the container has ended.
+# docker rm -f alone would kill ARS, and an ARS killed while it syncs its
+# storage leaves the next one with its writes stopped until the host reboots.
+docker stop -t 60 "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 # scripts/01_bringup.sh stops this launcher with SIGTERM to its child processes
 # and to the launcher, waits for the launcher to end, and then removes ARS's

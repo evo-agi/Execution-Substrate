@@ -131,6 +131,25 @@ func TestStartupGuaranteeDoesNotFetchWorkloadZoneVaultBlobBeforeServing(t *testi
 	}
 }
 
+func TestPrepareInvalidWorkloadZoneVaultBlobReturnsExactRawErrorBody(t *testing.T) {
+	stack := startStack(t, stackOptions{InvalidVaultBlobShape: true})
+	response := doJSONRequest(t, stack.es.Addr(), http.MethodPost, "/v1/executions:prepare",
+		stack.fixture.clientTLSConfig(t, "operator/local", false), buildPrepareRequestBody(t, stack))
+	body := mustReadBody(t, response.Body)
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d body=%s", response.StatusCode, strings.TrimSpace(string(body)))
+	}
+	want := "{\"success\":false,\"error\":\"artifact registry workload-zone vault blob was invalid\",\"code\":\"workload_zone_vault_unavailable\"}\n"
+	if got := string(body); got != want {
+		t.Fatalf("unexpected raw error body: %q, want %q", got, want)
+	}
+	t.Logf("raw error body: %s", body)
+}
+
 func TestPrepareIgnoresCorruptManifestWhenEvidenceIsPresent(t *testing.T) {
 	stack := startStack(t, stackOptions{CorruptManifest: true})
 	assertPrepareSuccess(t, stack)

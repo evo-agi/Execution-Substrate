@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -78,9 +79,8 @@ func (c WorkloadZoneVaultConfig) Validate() error {
 	if normalized.Address == "" {
 		return fmt.Errorf("workload-zone vault address is required")
 	}
-	parsed, err := url.Parse(normalized.Address)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		return fmt.Errorf("workload-zone vault address must be a valid absolute https URL")
+	if err := validateWorkloadZoneVaultAddress(normalized.Address); err != nil {
+		return err
 	}
 	if normalized.AuthMount == "" {
 		return fmt.Errorf("workload-zone vault auth mount is required")
@@ -97,6 +97,71 @@ func (c WorkloadZoneVaultConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+func validateWorkloadZoneVaultAddress(address string) error {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		if strings.HasPrefix(strings.ToLower(address), "https://") && strings.Contains(err.Error(), "invalid port") {
+			return fmt.Errorf("workload-zone vault address port must be a number from 1 to 65535, or leave the port out")
+		}
+		return fmt.Errorf("workload-zone vault address must be a valid absolute https URL")
+	}
+	if parsed.Scheme != "https" || parsed.Host == "" {
+		return fmt.Errorf("workload-zone vault address must be a valid absolute https URL")
+	}
+	hostname := parsed.Hostname()
+	if hostname == "" {
+		return fmt.Errorf("workload-zone vault address must include a host name, such as https://vault.example:8200")
+	}
+	if strings.ContainsAny(hostname, "<>") {
+		return fmt.Errorf("workload-zone vault address must have the real host name in place of <...>")
+	}
+	if strings.HasPrefix(parsed.Host, "[") {
+		addr, err := netip.ParseAddr(hostname)
+		if err != nil || !addr.Is6() || addr.Zone() != "" || strings.Contains(hostname, "%") {
+			return fmt.Errorf("workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets")
+		}
+	} else {
+		for _, r := range hostname {
+			if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+				return fmt.Errorf("workload-zone vault address must have a host name of letters, digits, '.', '-' and '_', or an IPv6 address in brackets")
+			}
+		}
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("workload-zone vault address must not include a user name or password; write https://vault.example:8200")
+	}
+	port := parsed.Port()
+	if (port == "" && strings.HasSuffix(parsed.Host, ":")) || (port != "" && !validWorkloadZoneVaultAddressPort(port)) {
+		return fmt.Errorf("workload-zone vault address port must be a number from 1 to 65535, or leave the port out")
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return fmt.Errorf("workload-zone vault address must not include a query; write https://vault.example:8200")
+	}
+	if strings.Contains(address, "#") {
+		return fmt.Errorf("workload-zone vault address must not include a fragment; write https://vault.example:8200")
+	}
+	segments := strings.Split(strings.TrimSuffix(parsed.Path, "/"), "/")
+	if segments[len(segments)-1] == "v1" {
+		return fmt.Errorf("workload-zone vault address must not end in /v1 or /v1/; leave /v1 out")
+	}
+	return nil
+}
+
+// validWorkloadZoneVaultAddressPort checks the digits-only port url.Parse accepted.
+func validWorkloadZoneVaultAddressPort(port string) bool {
+	if len(port) > 1 && port[0] == '0' {
+		return false
+	}
+	number := 0
+	for i := 0; i < len(port); i++ {
+		number = number*10 + int(port[i]-'0')
+		if number > 65535 {
+			return false
+		}
+	}
+	return number > 0
 }
 
 func validatePEMCertificateBundle(bundle string) error {
