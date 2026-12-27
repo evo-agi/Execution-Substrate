@@ -54,7 +54,7 @@ claim.
 | B8 | When a check fails or cannot be made, ES refuses the run. | `show, then say` | An allowed caller gets a code with each refusal. A caller that is not allowed gets a plain 403 without one. A policy refusal does not repeat the text it matched. | [Lifecycle contracts § 13](../execution_lifecycle/contracts.md#13-failure-and-status-code-matrix) |
 | B9 | ES refuses a revoked package or signer from the next request on. | `show, then say` | It counts once EGS has restarted with the new list, and it does not stop a run that has already started. It names one package or one signer: the same bytes published by someone else, or with another intent or type, are a new package. | [Lifecycle contracts § 5](../execution_lifecycle/contracts.md#5-prepare-contract); runbook "Governed Execution ES Revoke An Artifact Or Signer" |
 | B10 | A run has no network unless its package asks for one and the owner's grant names both the publisher and the caller. | `say with qualifier` | A granted run gets the whole network of its host configuration. There is no list of allowed destinations yet (G-14). | [Lifecycle contracts § 5B](../execution_lifecycle/contracts.md#5b-workload-grants-contract) |
-| B2 | ES runs a package with a runtime profile that it selects, and refuses a request for any other profile. | `can say now` | There is one profile, `static-script/default`. | [Lifecycle contracts § 4B](../execution_lifecycle/contracts.md#4b-runtime-profile-compatibility-matrix) |
+| B2 | ES runs a package with a runtime profile that it selects, and refuses a request for any other profile. | `can say now` | There are two profiles: `static-script/default`, and `agent/v1` where the owner has enabled it. | [Lifecycle contracts § 4B](../execution_lifecycle/contracts.md#4b-runtime-profile-compatibility-matrix) |
 | C1 | ES owns the admission decision and the handoff to the scheduler. | `can say now` | For runs that go through ES. | [Boundaries § 8](../system_overview/boundaries.md#8-es-boundary) |
 | C2 | The contract endpoint says which contract an ES instance supports. | `can say now` | It is not health, readiness or permission to run. | [Lifecycle contracts § 4A](../execution_lifecycle/contracts.md#4a-producer-contract-declaration) |
 | C3 | Prepare runs the admission checks and starts nothing. | `can say now` | It creates no run and reserves nothing. Submit checks again. | [Lifecycle contracts § 5](../execution_lifecycle/contracts.md#5-prepare-contract) |
@@ -76,9 +76,9 @@ claim.
 
 | ID | Claim | Status | Say with it | Source |
 | --- | --- | --- | --- | --- |
-| D1 | ES hands a workload an identity that SPIRE issues. | `say with qualifier` | Every run has the same workload identity today (G-15). | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 11.1](../system_overview/runtime_identity_handoff.md#111-what-f1-changes-and-why) |
-| D3 | A workload logs in to Vault itself. ES does not handle its tokens or secrets. | `can say now` | For workloads that use Vault. Such a run needs a network grant, and that opens the whole network of its host configuration (G-14). | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 5](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) |
-| C7 | The authority handoff in a submit or status answer says which profile, identity endpoint and Vault settings ES chose for the run. | `can say now` | It is evidence without secrets. It proves no login, lease or approval. | [Lifecycle contracts § 6](../execution_lifecycle/contracts.md#6-submit-contract) and [§ 7](../execution_lifecycle/contracts.md#7-status-contract) |
+| D1 | ES hands a workload an identity that SPIRE issues. | `say with qualifier` | Every run that gets an identity gets the same one today (G-15). A run on the profile `agent/v1` gets none. | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 11.1](../system_overview/runtime_identity_handoff.md#111-what-f1-changes-and-why) |
+| D3 | A workload logs in to Vault itself. ES does not handle its tokens or secrets. | `can say now` | For workloads that use Vault, which a run on the profile `agent/v1` cannot. Such a run needs a network grant, and that opens the whole network of its host configuration (G-14). | [Runtime identity handoff § 2](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 5](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) |
+| C7 | The authority handoff in a submit or status answer says which profile, identity endpoint and Vault settings ES chose for the run. | `can say now` | It is evidence without secrets. It proves no login, lease or approval. For a run on the profile `agent/v1` it says that the run has no identity. | [Lifecycle contracts § 6](../execution_lifecycle/contracts.md#6-submit-contract) and [§ 7](../execution_lifecycle/contracts.md#7-status-contract) |
 | D4 | ES replaces an identity provider or an enterprise access system. | `must not say` | No qualifier makes it true. | [Runtime identity handoff § 5](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) |
 
 ### Remote Alpha and Infrastructure Manager
@@ -105,8 +105,8 @@ claim.
   started have to be canceled.
 - ES works with Nomad, Docker, SPIRE and Vault, and replaces none of them.
 - A workload that uses Vault fetches its secrets itself. ES does not handle
-  them. All workloads share one identity today, so their secrets are not
-  separated from each other.
+  them. All workloads that get an identity share one today, so their secrets
+  are not separated from each other.
 - A cancel is a request. A later status shows what happened.
 - Logs, results and reports are evidence. They decide nothing.
 - ES works today on one Linux machine with Nomad and Docker. No real coding

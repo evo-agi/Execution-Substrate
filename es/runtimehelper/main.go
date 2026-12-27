@@ -25,18 +25,23 @@ func Main(args []string) int {
 		return 2
 	}
 
+	if err != nil {
+		var exitErr *exitError
+		if !errors.As(err, &exitErr) || exitErr.err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}
+	return exitCodeOf(err)
+}
+
+// exitCodeOf is the exit code that a program ends with after err.
+func exitCodeOf(err error) int {
 	if err == nil {
 		return 0
 	}
-
 	var exitErr *exitError
 	if errors.As(err, &exitErr) {
-		if exitErr.err != nil {
-			fmt.Fprintln(os.Stderr, exitErr.err)
-		}
 		return exitErr.code
 	}
-
-	fmt.Fprintln(os.Stderr, err)
 	return 1
 }

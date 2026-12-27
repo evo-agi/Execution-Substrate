@@ -74,8 +74,8 @@ func TestWorkloadZoneVaultConfigBlobRejectsMissingRole(t *testing.T) {
 	}
 
 	err := blob.Validate()
-	if err == nil || !strings.Contains(err.Error(), "auth role") {
-		t.Fatalf("expected auth role validation error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "vault_config: ") || !strings.Contains(err.Error(), "auth role") {
+		t.Fatalf("expected vault_config auth role validation error, got %v", err)
 	}
 }
 
@@ -522,4 +522,110 @@ func runtimeConfigStructType(t testing.TB, value any) reflect.Type {
 		t.Fatalf("expected a struct, got %v", typ)
 	}
 	return typ
+}
+
+func requireConfigError(t *testing.T, err error, want, context string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("%s: got %v, want error containing %q", context, err, want)
+	}
+	t.Logf("%s: %v", context, err)
+}
+
+func TestWorkloadZoneVaultConfigRefValidateRejectsMalformedDigestForms(t *testing.T) {
+	for _, value := range []string{"", "   "} {
+		requireConfigError(t, WorkloadZoneVaultConfigRef{Digest: value}.Validate(), "digest is required", value)
+	}
+	digest := "sha256:" + strings.Repeat("a", 64)
+	for _, value := range []string{
+		strings.Repeat("a", 64),
+		"sha512:" + strings.Repeat("a", 64),
+		"SHA256:" + strings.Repeat("a", 64),
+		"sha256:" + strings.Repeat("A", 64),
+		"sha256:" + strings.Repeat("a", 62),
+		"sha256:" + strings.Repeat("a", 66),
+		"sha256:" + strings.Repeat("g", 64),
+		digest + "x",
+		"x" + digest,
+	} {
+		requireConfigError(t, WorkloadZoneVaultConfigRef{Digest: value}.Validate(), "labeled SHA-256 digest", value)
+	}
+}
+
+func TestWorkloadZoneVaultConfigNormalizesItsFields(t *testing.T) {
+	certificate := testCertificatePEM(t)
+	config := WorkloadZoneVaultConfig{
+		Address: "  https://vault.internal:8200  ", AuthMount: " jwt ", AuthRole: " service_execution\t", JWTAudience: "\nvault ", CABundlePEM: " \n" + certificate + " \t",
+	}
+	want := WorkloadZoneVaultConfig{
+		Address: "https://vault.internal:8200", AuthMount: "jwt", AuthRole: "service_execution", JWTAudience: "vault", CABundlePEM: strings.TrimSpace(certificate),
+	}
+	if err := config.Validate(); err != nil {
+		t.Fatalf("padded config must validate: %v", err)
+	}
+	if got := config.Normalized(); got != want {
+		t.Fatalf("WorkloadZoneVaultConfig.Normalized() = %+v, want %+v", got, want)
+	}
+	if got, wantBlob := (WorkloadZoneVaultConfigBlob{VaultConfig: config}).Normalized(), (WorkloadZoneVaultConfigBlob{VaultConfig: want}); got != wantBlob {
+		t.Fatalf("WorkloadZoneVaultConfigBlob.Normalized() = %+v, want %+v", got, wantBlob)
+	}
+}
+
+func TestWorkloadZoneVaultConfigValidateRequiresFieldsAndHTTPSAddress(t *testing.T) {
+	valid := WorkloadZoneVaultConfig{Address: "https://vault.internal:8200", AuthMount: "jwt", AuthRole: "service_execution", JWTAudience: "vault"}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("config without a ca bundle must validate: %v", err)
+	}
+	for _, test := range []struct {
+		name, wantErr string
+		set           func(*WorkloadZoneVaultConfig)
+	}{
+		{"missing address", "address is required", func(c *WorkloadZoneVaultConfig) { c.Address = "" }},
+		{"whitespace address", "address is required", func(c *WorkloadZoneVaultConfig) { c.Address = "   " }},
+		{"http address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "http://vault.internal:8200" }},
+		{"empty host", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "https:///path" }},
+		{"relative address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "//vault.internal:8200" }},
+		{"malformed address", "valid absolute https URL", func(c *WorkloadZoneVaultConfig) { c.Address = "https://[::1" }},
+		{"missing auth mount", "auth mount is required", func(c *WorkloadZoneVaultConfig) { c.AuthMount = "" }},
+		{"whitespace auth mount", "auth mount is required", func(c *WorkloadZoneVaultConfig) { c.AuthMount = "   " }},
+		{"missing auth role", "auth role is required", func(c *WorkloadZoneVaultConfig) { c.AuthRole = "" }},
+		{"whitespace auth role", "auth role is required", func(c *WorkloadZoneVaultConfig) { c.AuthRole = "   " }},
+		{"missing jwt audience", "jwt audience is required", func(c *WorkloadZoneVaultConfig) { c.JWTAudience = "" }},
+		{"whitespace jwt audience", "jwt audience is required", func(c *WorkloadZoneVaultConfig) { c.JWTAudience = "   " }},
+	} {
+		config := valid
+		test.set(&config)
+		requireConfigError(t, config.Validate(), test.wantErr, test.name)
+	}
+}
+
+func TestWorkloadZoneVaultConfigValidateCABundle(t *testing.T) {
+	certificate := testCertificatePEM(t)
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil {
+		t.Fatal("test certificate has no PEM block")
+	}
+	valid := WorkloadZoneVaultConfig{Address: "https://vault.internal:8200", AuthMount: "jwt", AuthRole: "service_execution", JWTAudience: "vault"}
+	for _, test := range []struct {
+		name, bundle string
+		valid        bool
+	}{
+		{"absent", "", true},
+		{"whitespace only", " \n\t ", true},
+		{"padded single certificate", " \n" + certificate + " \t", true},
+		{"padded multiple certificates", "  \n\t" + certificate + "  \n\t" + certificate, true},
+		{"trailing byte", certificate + "x", false},
+		{"wrong block type", string(pem.EncodeToMemory(&pem.Block{Type: "TRUSTED CERTIFICATE", Bytes: block.Bytes})), false},
+		{"invalid certificate", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not a certificate")})), false},
+	} {
+		config := valid
+		config.CABundlePEM = test.bundle
+		err := config.Validate()
+		if test.valid && err != nil {
+			t.Fatalf("%s: expected valid ca bundle, got %v", test.name, err)
+		}
+		if !test.valid && err == nil {
+			t.Fatalf("%s: expected ca bundle refusal", test.name)
+		}
+	}
 }

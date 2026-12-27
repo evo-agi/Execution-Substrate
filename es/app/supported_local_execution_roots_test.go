@@ -131,33 +131,66 @@ func newFullReadinessFixture(t *testing.T) *fullReadinessFixture {
 	}
 	for name, body := range map[string]string{
 		"python3": `#!/bin/sh
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
-  printf 'root-check %s\n' "$3" >> "$ROOT_EVENTS"
-  [ "$3" = check ] && [ "${ROOT_HELPER_RESULT:-ok}" = ok ] && exit 0
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
+  printf 'root-check %s\n' "$5" >> "$ROOT_EVENTS"
+  [ "$5" = check ] && [ "${ROOT_HELPER_RESULT:-ok}" = ok ] && exit 0
   exit 83
 fi
 exec "$ROOT_REAL_PYTHON" "$@"
 `,
-		"curl": `#!/bin/sh
-for arg do url=$arg; done
+		"curl": `#!/bin/bash
+url=""
+output=""
+wformat=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--output" ]; then
+    output="$arg"
+    prev=""
+    continue
+  fi
+  if [ "$prev" = "--write-out" ]; then
+    wformat="$arg"
+    prev=""
+    continue
+  fi
+  case "$arg" in
+    --output) prev="--output" ;;
+    --write-out) prev="--write-out" ;;
+    http://*|https://*) url="$arg" ;;
+  esac
+done
 printf 'curl %s\n' "$url" >> "$ROOT_EVENTS"
+status=200
 case "$url" in
   "$ROOT_SERVER_URL"/ars/health|"$ROOT_SERVER_URL"/egs/health|"$ROOT_SERVER_URL"/ags/health|"$ROOT_SERVER_URL"/es/health)
-    printf '{"ready":true}\n' ;;
+    answer=$'{"ready":true}\n' ;;
   "$ROOT_SERVER_URL"/ars/v1/blobs/fixture-digest:json)
-    printf '{"vault_config":{"address":"https://vault.example.invalid","auth_mount":"jwt","auth_role":"fixture","jwt_audience":"fixture"}}\n' ;;
+    answer=$'{"vault_config":{"address":"https://vault.example.invalid","auth_mount":"jwt","auth_role":"fixture","jwt_audience":"fixture"}}\n' ;;
   "$ROOT_SERVER_URL"/v1/status/leader)
-    printf '"127.0.0.1:4647"\n' ;;
+    answer=$'"127.0.0.1:4647"\n' ;;
   "$ROOT_SERVER_URL"/v1/acl/token/self)
-    printf '{"AccessorID":"anonymous","Type":"client","Policies":[]}\n' ;;
+    answer=$'{"AccessorID":"anonymous","Type":"client","Policies":[]}\n' ;;
   "$ROOT_SERVER_URL"/v1/acl/policy/anonymous)
-    printf '404' ;;
+    status=404
+    answer='404' ;;
   "$ROOT_SERVER_URL"/v1/agent/self)
-    printf '{"config":{"DevMode":false,"Client":{"Options":{"driver.allowlist":"docker"}},"Plugins":[{"Name":"docker","Config":{"allow_privileged":%s,"allow_caps":["chown","dac_override","fowner","kill","setgid","setuid","setpcap"],"volumes":{"enabled":true},"gc":{"image":false}}}],"TLSConfig":{"EnableHTTP":true,"EnableRPC":true,"TLSMinVersion":"tls13","VerifyServerHostname":true,"RPCUpgradeMode":false}},"stats":{"serf":{"encrypted":"true"}}}\n' "${ROOT_AGENT_ALLOW_PRIVILEGED:-false}" ;;
+    answer="$(printf '{"config":{"DevMode":false,"Client":{"Options":{"driver.allowlist":"docker"}},"Plugins":[{"Name":"docker","Config":{"allow_privileged":%s,"allow_caps":["chown","dac_override","fowner","kill","setgid","setuid","setpcap"],"volumes":{"enabled":true},"gc":{"image":false}}}],"TLSConfig":{"EnableHTTP":true,"EnableRPC":true,"TLSMinVersion":"tls13","VerifyServerHostname":true,"RPCUpgradeMode":false}},"stats":{"serf":{"encrypted":"true"}}}' "${ROOT_AGENT_ALLOW_PRIVILEGED:-false}")" ;;
   "$ROOT_SERVER_URL"/v1/nodes)
-    printf '[{"ID":"node-1","Name":"fixture","Status":"ready"}]\n' ;;
+    answer=$'[{"ID":"node-1","Name":"fixture","Status":"ready"}]\n' ;;
   *) printf 'unexpected curl URL\n' >> "$ROOT_EVENTS"; exit 97 ;;
 esac
+if [ -n "$output" ]; then
+  if [ "$output" != /dev/null ]; then
+    printf '%s' "$answer" > "$output"
+  fi
+else
+  printf '%s' "$answer"
+fi
+if [ -n "$wformat" ]; then
+  http_code='%{http_code}'
+  printf '%s' "${wformat//"$http_code"/$status}"
+fi
 `,
 		"docker": `#!/bin/sh
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
@@ -645,7 +678,7 @@ func TestSupportedLocalExecutionRootSharedPreflightProfileAndGeneric(t *testing.
 	body := `
 bringup_repo_root() { printf '%s\n' "$ROOT_REPO"; }
 python3() {
-  if [[ "${1:-}" == -I && "${2:-}" == "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]]; then
+  if [[ "${1:-}" == -I && "${2:-}" == -X && "${3:-}" == utf8 && "${4:-}" == "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]]; then
     printf '%s\n' "$*" >> "$ROOT_HELPER_CALLS"
     return 0
   fi
@@ -836,11 +869,11 @@ esac
 exit 97
 `,
 		"python3": `#!/bin/sh
-if [ "${1:-}" = -I ] && [ "${2:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
-  printf 'root-check %s\n' "$3" >> "$ROOT_EVENTS"
+if [ "${1:-}" = -I ] && [ "${2:-}" = -X ] && [ "${3:-}" = utf8 ] && [ "${4:-}" = "$ROOT_REPO/scripts/internal/supported_local_execution_roots.py" ]; then
+  printf 'root-check %s\n' "$5" >> "$ROOT_EVENTS"
   exit 83
 fi
-if [ "$1 $2 $3" = "-I -m http.server" ]; then
+if [ "$1 $2 $3 $4 $5" = "-I -X utf8 -m http.server" ]; then
   printf 'fake-http-server\n' >> "$ROOT_EVENTS"
   exit 0
 fi

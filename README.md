@@ -51,17 +51,21 @@ itself. [Components](#components) below says what each part does.
    and its evidence from ARS and checks them against the signed runtime trust
    that EGS publishes. ES asks EGS for that trust at each admission, so a
    revocation applies to the next request. Missing or
-   corrupt evidence means the request is refused. `prepare` runs these checks without starting anything; `submit`
-   runs them and then hands the run off.
+   corrupt evidence means the request is refused. `prepare` runs these checks
+   on the requested package without starting anything; `submit` runs them and
+   then hands the run off. For a mount, `prepare` checks only the form of the
+   mount request: its digest, target path and declared target. It does not look
+   up a mounted artifact, its signature or a revocation; `submit` does.
 3. **Run.** ES submits a job to Nomad, which starts the workload in a Docker
-   container. A workload that needs secrets gets an identity from SPIRE and
-   logs in to Vault itself, so ES does not handle the workload's tokens or
+   container. Every run but those on the agent runtime profile gets an identity
+   from SPIRE before its workload starts. A workload that needs secrets logs in
+   to Vault with it itself, so ES does not handle the workload's tokens or
    secrets.
 4. **Observe.** The caller reads status, logs and the retained result through
    ES, and can ask ES to cancel. Status is derived from what Nomad reports. A
    cancel is a request to stop, not proof that the workload has stopped.
 
-Each of the five services in this repository (ARS, AGS, EGS, CGS and ES)
+Each of the four services in this repository (ARS, AGS, EGS and ES)
 requires mutual TLS on every connection. Routes that check who is calling read
 a SPIFFE ID from the caller's certificate, and each service allows only the
 identities named for it.
@@ -90,14 +94,13 @@ ES is a working, bounded platform. It is not a finished product.
 | ARS (Artifact Registry Service) | Artifact storage. Keeps published packages and their evidence, checks their integrity, and lets ES find them. |
 | AGS (Artifact Governance Service) | Publication. Accepts a package, records signed evidence of exactly what it is, and writes both to ARS. |
 | EGS (Execution Governance Service) | Runtime trust. Publishes the signed statement of which signers and artifacts ES may trust. |
-| CGS (Credential Governance Service) | A separate, authorize-only policy service. It is not on the path ES uses to run work today. Its removal was [decided](.docs/standing_rules/workstream_decisions.md#workstream-d-decision-record) on 2026-11-27 and has not been done yet. |
 | ES (Execution Substrate) | Admission and execution. Checks a request, submits the run to Nomad, and reports status, logs, results and cancellation. |
 | Nomad | Schedules runs. Once a run is submitted, Nomad is the source of truth for its lifecycle. |
 | Docker | Runs the workload's container under Nomad. |
 | SPIRE | Issues workload identities (SPIFFE IDs). |
 | Vault | Holds secrets. A workload gets them by logging in with its own identity. |
 
-ARS, AGS, EGS, CGS and ES are the Go services in this repository. Nomad,
+ARS, AGS, EGS and ES are the Go services in this repository. Nomad,
 Docker, SPIRE and Vault are third-party software that ES uses. In the terms of
 the design docs, this repository contains the current Go implementation of the
 platform's governed publication, storage, policy, admission, and bounded
@@ -170,9 +173,9 @@ governed migration contract.
 
 High-level layout:
 
-- `ars/`, `ags/`, `egs/`, `cgs/`, `es/` for the five Go services, one folder each
+- `ars/`, `ags/`, `egs/`, `es/` for the four Go services, one folder each
 - `cmd/` for the programs: one per service, plus `es-runtime-support` and `es-workload-api-mock`
-- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, and test helpers in `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
+- `internal/` for code that several services share: the shared contracts in `internal/contracts/`, caller authentication in `internal/callerauth/` and `internal/callerallowlist/`, HTTP and logging helpers in `internal/httpx/` and `internal/observability/`, the refusal of signing keys anyone can know in `internal/knownkeys/`, the services' way to the store that holds their secrets in `internal/secretstore/`, the limit for configured timeouts in `internal/timeoutlimit/`, and test helpers in `internal/testacl/`, `internal/testports/`, `internal/testtmpdir/` and `internal/testutil/`
 - `.docs/` for authoritative design, contract, boundary, lifecycle, and governance docs
 - `.runbooks/` for operator-facing bring-up and verification steps
 - `scripts/` and `.examples/` for local verification helpers and inputs
@@ -186,7 +189,7 @@ Every service folder has the same shape:
 - Other packages are named for what they do, such as `ars/store` or `es/admission`.
 - `internal/` holds packages that only that service may use. For example, `es/internal/staticarchive` is shared by ES's admission code and its runtime helper.
 
-Apart from the repository-wide tests at the repository root, Go code lives only in the five service folders, `cmd/`, `internal/` and `scripts/`. One service's code reaches another service only through that service's `contract/` package. A test may also start another service in-process through its `app/` and `config/` packages. `service_layout_test.go` checks these rules and lists by file, each with its reason, the few imports that go further: some test files, and a few tools under `scripts/internal/` that check or read a service's files with that service's own code, such as the ES upgrade script's config check (`scripts/internal/esconfigcheck`).
+Apart from the repository-wide tests at the repository root, Go code lives only in the four service folders, `cmd/`, `internal/` and `scripts/`. One service's code reaches another service only through that service's `contract/` package. A test may also start another service in-process through its `app/` and `config/` packages. `service_layout_test.go` checks these rules and lists by file, each with its reason, the few imports that go further: some test files, and a few tools under `scripts/internal/` that check or read a service's files with that service's own code, such as the ES upgrade script's config check (`scripts/internal/esconfigcheck`).
 
 ## Where To Start
 
@@ -214,6 +217,9 @@ Supporting references:
 
 - `.docs/standing_rules/` for the standing rules that moved out of `PLANS.md`: [the Workstream C admission and custody rules](.docs/standing_rules/execution_admission_and_custody.md), [the Remote Alpha operator route rules P0i to P0v and access contract v1](.docs/standing_rules/remote_alpha_operator_routes.md), [the decision records of Workstreams A to F](.docs/standing_rules/workstream_decisions.md) and [the host and runtime boundary slice rules](.docs/standing_rules/host_and_runtime_boundary.md)
 - [.docs/history/plans-record.md](.docs/history/plans-record.md) for the closed dated record that moved out of `PLANS.md` on 2026-11-24 (status entries and selection history); it is historical evidence, so read it only when a change touches a surface it names
+- [.docs/execution_lifecycle/run_record.md](.docs/execution_lifecycle/run_record.md) for the planned run record: what ES itself is to keep about each run it admits
 - [.docs/system_overview/configuration.md](.docs/system_overview/configuration.md) for current config requirements
+- [.docs/system_overview/secret_store.md](.docs/system_overview/secret_store.md) for how the services get their secrets and signatures from a secret store
+- [.docs/system_overview/named_workload_identities.md](.docs/system_overview/named_workload_identities.md) for the planned build of named workload identities: the order of the work, SPIRE, Vault and what the owner has to do
 - [.docs/system_overview/observability.md](.docs/system_overview/observability.md) for observability rules
 - [.docs/system_overview/capability_probing.md](.docs/system_overview/capability_probing.md) for capability-sensitive validation rules

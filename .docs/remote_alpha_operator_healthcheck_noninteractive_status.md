@@ -303,6 +303,8 @@ The local runtime validates:
   identity/subject/issuer/trust/file-posture label;
 - strict SHA-256 values, strict timestamps, numeric fields as numbers, and
   booleans as booleans;
+- that an `ok` answer is taken only when its parts pass and agree with each
+  other;
 - absence of raw paths, transcripts, PEM, env values, endpoint values, tokens,
   logs, command strings, raw OpenSSL output, raw exceptions, and free-form
   error fields.
@@ -620,8 +622,24 @@ Mappings:
 - Remote interpreter or collector unavailable without valid internal protocol:
   `remote_status_unavailable`.
 - Oversized, truncated, malformed, mixed, unknown-field, duplicate-key, wrong
-  protocol, wrong collector hash, or exit-code-disagreement output:
-  `unexpected_output_shape`.
+  protocol, wrong collector hash, exit-code-disagreement, or inconsistent
+  result/status output: `unexpected_output_shape`. Inconsistent result/status
+  output includes a `result.ok=true` document whose `result.summary_label` is
+  not `remote_status_passed`, whose four parts do not all report `status=pass`
+  with no `failure_class` and the expected passing evidence values (certificate
+  `expired=false` and `not_yet_valid=false`, `not_before` and `not_after` not
+  null with `not_after` not before `not_before`, `public_fingerprint_sha256`,
+  `file_sha256`, and `public_key_sha256` not null; key pair
+  `public_key_match=true`, `cert_public_key_sha256` not null, equal to
+  `key_public_key_sha256`, and equal to certificate `public_key_sha256`;
+  identity `matches_expected=true`, `legacy_operator_uri_present=false`, and
+  `classification=expected_operator_local_identity`; trust chain
+  `classification=trusted_by_fixed_ca` and `issuer_digest_sha256` equal to
+  certificate `issuer_digest_sha256` (both may be null); and auth posture
+  `noninteractive_auth_required=false`), a `result.ok=false` document whose
+  four parts all report `status=pass` without
+  `noninteractive_auth_required=true`, and any part whose `status=pass` carries
+  a `failure_class` or whose other status has none.
 - Forbidden material detected in remote protocol or final JSON:
   `forbidden_output_material`.
 - Fixed no-prompt privilege refusal reported by a valid collector:
@@ -647,16 +665,32 @@ Exit `0`:
 - final bounded route JSON emitted;
 - valid internal protocol received;
 - `status_available=true`;
-- no status blocker;
-- `result.ok=true`.
+- `result.ok=true`;
+- no status blocker: each of the four parts (`certificate`, `key_pair`,
+  `identity`, `trust_chain`) reports `status=pass` with no `failure_class`;
+  `certificate.expired` and `certificate.not_yet_valid` are false,
+  `certificate.not_before` and `certificate.not_after` are not null and
+  `certificate.not_after` is not before `certificate.not_before`, and
+  `certificate.public_fingerprint_sha256`, `certificate.file_sha256`, and
+  `certificate.public_key_sha256` are not null; `key_pair.public_key_match` is
+  true and `key_pair.cert_public_key_sha256` is not null, equals
+  `key_pair.key_public_key_sha256`, and equals certificate
+  `public_key_sha256`; `identity.matches_expected` is true,
+  `identity.legacy_operator_uri_present` is false, and
+  `identity.classification` is `expected_operator_local_identity`;
+  `trust_chain.classification` is `trusted_by_fixed_ca` and
+  `trust_chain.issuer_digest_sha256` equals certificate
+  `issuer_digest_sha256` (both may be null); and
+  `auth_posture.noninteractive_auth_required` is false.
 
 Exit `1`:
 
 - for recognized operational failures: local runtime and schema/redaction
   prerequisites passed, final bounded route JSON emitted, and a transport,
   remote-runtime, no-prompt privilege, status, identity, trust, key-pair,
-  malformed-output, oversized-output, forbidden-material,
-  `local_runtime_failed`, or other fixed fail-closed condition occurred;
+  output whose parts contradict its result, malformed-output,
+  oversized-output, forbidden-material, `local_runtime_failed`, or other
+  fixed fail-closed condition occurred;
 - for final-emitter invariant failure: no route JSON is emitted, one fixed safe
   stderr diagnostic is emitted, and no exception, traceback, target, path,
   remote value, captured output, or internal detail is emitted.

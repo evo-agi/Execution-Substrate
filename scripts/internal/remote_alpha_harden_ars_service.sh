@@ -61,6 +61,161 @@ finally:
 REMOTE_ALPHA_OUTPUT_DIR_PY
 }
 
+# Removes the summary of an earlier run, so that a run that stops early leaves
+# none behind. It takes a file for one by its schema_version, whose last part
+# may differ. Any other file stays, because --summary-path can name a config by
+# mistake.
+remote_alpha_remove_earlier_summary() {
+  python3 -I - "$1" "${2%.v*}.v" <<'REMOTE_ALPHA_EARLIER_SUMMARY_PY'
+import json
+import os
+import stat
+import sys
+
+path, schema = sys.argv[1:]
+try:
+    earlier = None
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        with open(path, "rb") as file:
+            earlier = json.load(file)
+except FileNotFoundError:
+    sys.exit()
+except (ValueError, RecursionError):
+    pass
+except OSError as exc:
+    sys.exit(f"cannot read {path}: {exc.strerror}; nothing was changed")
+version = earlier.get("schema_version") if isinstance(earlier, dict) else None
+if not isinstance(version, str) or not version.startswith(schema):
+    sys.exit(f"{path} is not a summary of this tool, so it stays and nothing was changed; give another --summary-path, or move that file away")
+try:
+    os.unlink(path)
+except OSError as exc:
+    sys.exit(f"cannot remove {path}, the summary of an earlier run: {exc.strerror}; nothing was changed; give another --summary-path")
+REMOTE_ALPHA_EARLIER_SUMMARY_PY
+}
+
+# Saves the summary of this run, readable for every account. What lies at the
+# path by now was made during the run, so it stays: --summary-path can name the
+# drop-in by mistake.
+remote_alpha_save_summary() {
+  python3 -I - "$1" "$2" <<'REMOTE_ALPHA_SAVE_SUMMARY_PY'
+import os
+import sys
+
+source, path = sys.argv[1:]
+with open(source, "rb") as file:
+    summary = file.read()
+try:
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
+        os.fchmod(file.fileno(), 0o644)
+        file.write(summary)
+except OSError as exc:
+    sys.exit(f"cannot make {path} for the summary of this run: {exc.strerror}; run this tool again with another --summary-path")
+REMOTE_ALPHA_SAVE_SUMMARY_PY
+}
+
+# Copy of remote_alpha_take_user_identity_lock from
+# scripts/internal/remote_alpha_user_identity_lock.sh, which explains it;
+# TestRemoteAlphaUserIdentityLockCopiesMatch keeps the two identical.
+remote_alpha_take_user_identity_lock() {
+  # Judged before the open below, which would follow a link, make the file it
+  # names, and wait at a named pipe.
+  if [[ -L "$1" || (-e "$1" && ! -f "$1") ]]; then
+    echo "remote alpha user identity lock: the lock file $1 is not a regular file owned by this user; nothing was changed" >&2
+    return 1
+  fi
+  if ! (umask 077 && : >>"$1") || ! exec 9<>"$1"; then
+    echo "remote alpha user identity lock: cannot open the lock file $1; nothing was changed" >&2
+    return 1
+  fi
+  python3 -I - "$1" <<'REMOTE_ALPHA_USER_IDENTITY_LOCK_PY'
+import fcntl
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+info = os.fstat(9)
+mode = stat.S_IMODE(info.st_mode)
+if info.st_uid != os.geteuid():
+    sys.exit(f"remote alpha user identity lock: the lock file {path} is not a regular file owned by this user; nothing was changed")
+if mode & 0o077:
+    # flock needs only a descriptor open for reading, so an account that can
+    # open the file can hold the lock and keep every tool that takes it out.
+    sys.exit(
+        f"remote alpha user identity lock: the lock file {path} can be opened by other accounts (mode {mode:04o}), "
+        "and any of them could hold it and keep this step, the user identity helper, the ES upgrade, the service upgrade, "
+        "the signing key rotation, the host updates, the ES config/TLS preparation, the ARS and EGS hardening and the recovery reissue "
+        f"out; nothing was changed. Once none of them runs (fuser -v {path} lists each process that has it open), "
+        "remove it and run this again: the next run makes it 0600"
+    )
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(
+        "remote alpha user identity lock: another run of this step, a run of the user identity helper "
+        "(scripts/remote_alpha_user_identity.sh), of the ES upgrade (scripts/remote_alpha_upgrade_es.sh), of the "
+        "service upgrade (scripts/remote_alpha_upgrade_service.sh), of the signing key rotation "
+        "(scripts/remote_alpha_rotate_signing_keys.sh), of the host updates (scripts/remote_alpha_host_updates.sh), "
+        "of the ES config/TLS preparation "
+        "(scripts/remote_alpha_prepare_es_config_tls.sh), of the ARS or EGS hardening "
+        "(scripts/remote_alpha_harden_ars_service.sh, scripts/remote_alpha_harden_egs_service.sh) or of the recovery "
+        f"reissue, or a shell opened at step 6 of the user identity runbook (Network access), holds {path}; nothing was "
+        f"changed. Run this again once it has finished (fuser -v {path} lists each process that has it open)"
+    )
+REMOTE_ALPHA_USER_IDENTITY_LOCK_PY
+}
+
+# Copy of remote_alpha_write_service_file from
+# scripts/internal/remote_alpha_service_file.sh, which explains it;
+# TestRemoteAlphaServiceFileCopiesMatch keeps the two identical.
+remote_alpha_write_service_file() {
+  local group_id
+  group_id="$(getent group "$2" | cut -d: -f3)" || group_id=""
+  # The program below takes standard input, so the content moves to
+  # descriptor 3 first.
+  python3 -I - "$1" "${group_id}" 3<&0 <<'REMOTE_ALPHA_SERVICE_FILE_PY'
+import contextlib
+import os
+import sys
+
+path, group_id = sys.argv[1:3]
+if not group_id.isdigit():
+    sys.exit(f"remote alpha service file: the group for {path} does not exist or has no numeric ID; the file was not changed")
+try:
+    with open(3, "rb") as source:
+        content = source.read()
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot read what to write to {path}: {exc.strerror}; the file was not changed")
+if not content:
+    sys.exit(f"remote alpha service file: there is nothing to write to {path}; the file was not changed")
+folder, name = os.path.split(path)
+new_name = f".{name}.{os.urandom(8).hex()}.tmp"
+try:
+    folder_fd = os.open(folder, os.O_RDONLY)
+    new_fd = os.open(new_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder_fd)
+    try:
+        with os.fdopen(new_fd, "wb") as new_file:
+            os.fchown(new_fd, -1, int(group_id))
+            os.fchmod(new_fd, 0o640)
+            new_file.write(content)
+            new_file.flush()
+            os.fsync(new_fd)
+        os.replace(new_name, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+    except BaseException:
+        # A signal can arrive just after the new file took FILE's name.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new_name, dir_fd=folder_fd)
+        raise
+except OSError as exc:
+    sys.exit(f"remote alpha service file: cannot write {path}: {exc.strerror}; the file was not changed")
+try:
+    os.fsync(folder_fd)
+except OSError as exc:
+    sys.exit(f"remote alpha service file: {path} was replaced, but its folder cannot be synced to disk: {exc.strerror}; a power cut may bring the old file back, so check the disk and run this again")
+REMOTE_ALPHA_SERVICE_FILE_PY
+}
+
 remote_alpha_ars_hardening_init_expected_slice_inputs() {
   remote_alpha_ars_hardening_expected_service_name="${remote_alpha_ars_hardening_expected_service_name:-ars}"
   remote_alpha_ars_hardening_expected_service_user="${remote_alpha_ars_hardening_expected_service_user:-ars}"
@@ -68,6 +223,7 @@ remote_alpha_ars_hardening_init_expected_slice_inputs() {
   remote_alpha_ars_hardening_expected_binary_path="${remote_alpha_ars_hardening_expected_binary_path:-/usr/local/lib/execution-substrate/bin/ars}"
   remote_alpha_ars_hardening_expected_config_path="${remote_alpha_ars_hardening_expected_config_path:-/etc/execution-substrate/ars.json}"
   remote_alpha_ars_hardening_expected_healthcheck_env_path="${remote_alpha_ars_hardening_expected_healthcheck_env_path:-/etc/execution-substrate/healthcheck.env}"
+  remote_alpha_ars_hardening_expected_user_identity_lock_path="${remote_alpha_ars_hardening_expected_user_identity_lock_path:-/run/execution-substrate-remote-alpha-user-identity.lock}"
   remote_alpha_ars_hardening_expected_service_unit_path="${remote_alpha_ars_hardening_expected_service_unit_path:-/etc/systemd/system/ars.service}"
   remote_alpha_ars_hardening_expected_service_dropin_dir="${remote_alpha_ars_hardening_expected_service_dropin_dir:-/etc/systemd/system/ars.service.d}"
   remote_alpha_ars_hardening_expected_service_dropin_path="${remote_alpha_ars_hardening_expected_service_dropin_path:-/etc/systemd/system/ars.service.d/10-account.conf}"
@@ -672,37 +828,24 @@ remote_alpha_ars_hardening_prepare_tls_material() {
   key_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.key_file")"
   ca_source="$(remote_alpha_ars_hardening_json_field "${runtime_meta_path}" "tls.client_ca_file")"
 
-  python3 -I - "${cert_source}" "${REMOTE_ALPHA_TLS_CERT_PATH}" "${key_source}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${ca_source}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" <<'PY'
-from pathlib import Path
-import sys
+  # The folder gets its group and mode before any file goes into it.
+  mkdir -p -- "${REMOTE_ALPHA_TLS_DIR}" || return 1
+  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${REMOTE_ALPHA_TLS_DIR}" || return 1
+  chmod 0710 "${REMOTE_ALPHA_TLS_DIR}" || return 1
 
-pairs = [
-    (Path(sys.argv[1]), Path(sys.argv[2])),
-    (Path(sys.argv[3]), Path(sys.argv[4])),
-    (Path(sys.argv[5]), Path(sys.argv[6])),
-]
-
-for source, destination in pairs:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if source.resolve() == destination.resolve():
-        continue
-    destination.write_bytes(source.read_bytes())
-PY
-
-  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${REMOTE_ALPHA_TLS_DIR}"
-  chmod 0710 "${REMOTE_ALPHA_TLS_DIR}"
-
-  local path=""
-  for path in "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}"; do
-    chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${path}"
-    chmod 0640 "${path}"
-  done
+  # On a later run each source is the destination itself: it is then written
+  # again with the same content.
+  remote_alpha_write_service_file "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <"${cert_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <"${key_source}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <"${ca_source}" || return 1
 }
 
 remote_alpha_ars_hardening_rewrite_config() {
-  python3 -I - "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" <<'PY'
+  local rendered
+
+  # The whole new config comes first, so a render that fails changes nothing.
+  rendered="$(python3 -I - "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_TLS_CERT_PATH}" "${REMOTE_ALPHA_TLS_KEY_PATH}" "${REMOTE_ALPHA_TLS_CLIENT_CA_PATH}" <<'PY'
 import json
-import os
 import sys
 
 config_path = sys.argv[1]
@@ -718,15 +861,11 @@ payload["tls"]["cert_file"] = cert_path
 payload["tls"]["key_file"] = key_path
 payload["tls"]["client_ca_file"] = ca_path
 
-temp_path = config_path + ".tmp"
-with open(temp_path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2, sort_keys=True)
-    f.write("\n")
-os.replace(temp_path, config_path)
+print(json.dumps(payload, indent=2, sort_keys=True))
 PY
+)" || return 1
 
-  chown root:"${REMOTE_ALPHA_SERVICE_GROUP}" "${REMOTE_ALPHA_CONFIG_PATH}"
-  chmod 0640 "${REMOTE_ALPHA_CONFIG_PATH}"
+  remote_alpha_write_service_file "${REMOTE_ALPHA_CONFIG_PATH}" "${REMOTE_ALPHA_SERVICE_GROUP}" <<<"${rendered}" || return 1
 }
 
 remote_alpha_ars_hardening_apply_state_permissions() {
@@ -867,16 +1006,395 @@ except OSError as exc:
 PY
 }
 
-remote_alpha_ars_hardening_write_dropin() {
-  mkdir -p "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}"
+# See unit_file_problem below.
+remote_alpha_ars_hardening_refuse_foreign_unit_files() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" shown="" searched=""
 
-  cat >"${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" <<EOF
-[Service]
+  if ! shown="$(systemctl show "${unit}" -p Names -p FragmentPath -p DropInPaths)" ||
+    ! searched="$(systemctl show -p UnitPath --value)"; then
+    echo "cannot ask systemd for the files of ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  python3 -I - "${unit}" "${shown}" "${searched}" "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" <<'REMOTE_ALPHA_UNIT_FILES_PY'
+import errno
+import os
+import re
+import shlex
+import stat as statmod
+import sys
+
+
+def shell_word(path):
+    # Nothing in a file's name reaches the terminal as it is.
+    if path.isprintable():
+        return shlex.quote(path)
+    return "$'" + "".join(chr(byte) if 32 <= byte < 127 and byte not in b"\\'" else f"\\x{byte:02x}" for byte in os.fsencode(path)) + "'"
+
+
+def foreign_on_the_way(path):
+    """The first folder, link or file from / to path that another account than
+    root can change, or "", and the last link before it, or "". Nothing at path
+    is right too."""
+    names = [name for name in path.split("/") if name]
+    at, sticky, link, links = "/", "", "", 0
+    while True:
+        try:
+            info = os.lstat(at)
+        except (FileNotFoundError, NotADirectoryError):
+            return sticky, link
+        kind = statmod.S_IFMT(info.st_mode)
+        # A link has no mode of its own, and /dev/null stands for no file.
+        writable = info.st_mode & 0o022 and kind not in (statmod.S_IFLNK, statmod.S_IFCHR)
+        # What root has in a sticky folder is safe there, a new name is not.
+        sticky = at if writable and info.st_mode & statmod.S_ISVTX and names else ""
+        # Root in production; the test user in tests.
+        if info.st_uid not in (0, os.geteuid()) or writable and not sticky:
+            return at, link
+        if kind == statmod.S_IFLNK:
+            link = at
+            links += 1
+            if links > 40:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+            target = os.readlink(at)
+            names = [name for name in target.split("/") if name] + names
+            at = "/" if target.startswith("/") else os.path.dirname(at)
+            continue
+        if not names:
+            return "", link
+        # No link is left in at, so a ".." leads to the folder above it.
+        at = os.path.normpath(os.path.join(at, names.pop(0)))
+
+
+def foreign_dropin(folder):
+    """The folder of drop-ins, or the first entry in it, that is a link or that
+    another account than root can change, or ""."""
+    def foreign(path):
+        info = os.lstat(path)
+        return statmod.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
+
+    try:
+        if foreign(folder):
+            return folder
+        entries = sorted(os.listdir(folder))
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    return next((path for path in (os.path.join(folder, name) for name in entries) if foreign(path)), "")
+
+
+def unit_names(names, searched):
+    """The names of the unit, with those that it gets at systemd's next reload,
+    and a@.service for a@b.service, whose files it takes too. A link from one
+    unit's name to another gives both names to one unit."""
+    links = set()
+    for folder in searched:
+        try:
+            entries = os.listdir(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for entry in entries:
+            path = os.path.join(folder, entry)
+            if os.path.islink(path):
+                links.add((entry, os.path.basename(os.path.normpath(os.readlink(path)))))
+    names = list(names)
+    instances = {".service", *(name.partition("@")[2] for name in names if "@" in name)}
+    for name in names:
+        start, sign, _ = name.partition("@")
+        others = {f"{start}@{instance}" for instance in instances if sign}.union(*(pair for pair in links if name in pair))
+        names += sorted(other for other in others.difference(names) if other.endswith(".service"))
+    return names
+
+
+def link_over_another_name(unit, searched):
+    """The unit's file when it is a link that does not keep the unit's name on
+    the way to its end, or "". An instance can have the template's file."""
+    start, sign, _ = unit.partition("@")
+    own = (unit, f"{start}@.service") if sign else (unit,)
+    first = path = next((path for name in own for path in (f"{folder}/{name}" for folder in searched) if os.path.lexists(path)), "")
+    for _ in range(41):
+        if not os.path.islink(path):
+            return ""
+        folder, name = os.path.split(os.readlink(path))
+        if name not in own:
+            return first
+        path = os.path.join(os.path.realpath(os.path.join(os.path.dirname(path), folder)), name)
+    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), first)
+
+
+def more_than_wanted_by(path):
+    """The first line below [Install] in a unit file or a drop-in that is not
+    WantedBy= with names of targets only, or ""."""
+    try:
+        with open(path, "rb") as file:
+            # systemd ends a line at each of these.
+            lines = re.split(rb"[\n\r\0]", file.read())
+    except (FileNotFoundError, NotADirectoryError):
+        return ""
+    install = False
+    for line in lines:
+        line = line.strip(b" \t")
+        if not install:
+            # systemd drops a byte order mark, and joins a line that ends in a
+            # backslash with the next one, which can be empty.
+            install = line.strip(b" \t\\\xef\xbb\xbf") == b"[Install]"
+        elif re.fullmatch(rb"\[[\w .-]+\]", line):
+            install = line == b"[Install]"
+        elif line and line[:1] not in (b"#", b";"):
+            setting, _, targets = line.partition(b"=")
+            if setting.strip() != b"WantedBy" or not all(re.fullmatch(rb"[\w:.@%-]+\.target", target) for target in targets.split()):
+                return os.fsdecode(line)
+    return ""
+
+
+def foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables):
+    says = dict(line.split("=", 1) for line in shown.split("\n") if "=" in line)
+    # systemctl shows a list as words of a shell.
+    names, dropins, searched = shlex.split(says.get("Names", "")), shlex.split(says.get("DropInPaths", "")), shlex.split(searched)
+    if not names or not searched or "FragmentPath" not in says:
+        return f"systemd does not say which files {unit} is made of"
+    # This comes first, because the advice for anything else on the way to the
+    # file would change the link, and systemctl disable needs it as it was.
+    link = link_over_another_name(unit, searched) if enables else ""
+    if link:
+        return (
+            f"{shell_word(link)} is a link that does not keep the name {unit} on the way to its file, so systemctl enable can enable another "
+            f"unit instead, and can have done so before; read the file that it leads to, run systemctl disable {unit} while the link is "
+            "there, then put the file itself in its place, and run this tool again"
+        )
+    names = unit_names(names, searched)
+    # systemd loads a file that is new there with its next reload.
+    files = [says["FragmentPath"], *(f"{folder}/{name}" for folder in searched for name in names)]
+    # A drop-in for a-.service is one for a-b.service too, and one in service.d
+    # for every service; a-b@c.service also has those for a-@c.service.
+    for name in list(names):
+        start, sign, instance = name.partition("@")
+        beginnings = [start[: at + 1] for at, letter in enumerate(start) if letter == "-"]
+        names += [f"{beginning}.service" for beginning in beginnings]
+        names += [f"{beginning}@{instance}" for beginning in beginnings if sign]
+    names.append("service")
+    folders = [own_folder, *map(os.path.dirname, dropins), *(f"{folder}/{name}.d" for folder in searched for name in names)]
+    # Each entry in these is another unit, which systemd starts with this one.
+    starts = [f"{folder}/{name}.{kind}" for folder in searched for name in names for kind in ("wants", "requires", "upholds")]
+    for path in dict.fromkeys((*files, *map(os.path.dirname, folders), *starts)):
+        found, link = foreign_on_the_way(path)
+        if not found:
+            continue
+        why = f"{shell_word(found)} belongs to another account than root, or can be written by others, and systemd "
+        if statmod.S_ISREG(os.lstat(found).st_mode):
+            return (
+                f"{why}runs what it says as root; read it, then replace it with a new file of root's that says only what you "
+                "want, and run this tool again"
+            )
+        why += f"looks there for what {unit} runs"
+        # Behind a link can be a folder that is not root's to take, such as a
+        # home, but not when it is above or below one of systemd's own folders.
+        if link and not any(os.path.commonpath((folder, found)) in (folder, found) for folder in searched):
+            return (
+                f"{why}, because the link {shell_word(link)} leads there; read what it leads to, then replace the link with a new "
+                "file or folder of root's that has only what you want, and run this tool again"
+            )
+        return f"{why}; look for what root did not put there, then make it root's, so that only root can write it, and run this tool again"
+    for folder in dict.fromkeys(folders):
+        found = foreign_dropin(folder)
+        if not found:
+            continue
+        why = f"{shell_word(found)} is a link, belongs to another account than root, or can be written by others, and systemd runs what "
+        if found == folder:
+            return f"{why}the files in it say as root; read them, then make it a folder of root's that only root can write, and run this tool again"
+        return f"{why}it says as root; read it, then replace it with a new file of root's that says only what you want{or_remove_it}, and run this tool again"
+    if enables:
+        entries = [os.path.join(folder, name) for folder in folders if os.path.isdir(folder) for name in sorted(os.listdir(folder))]
+        for path in dict.fromkeys((*files, *(entry for entry in entries if entry.endswith(".conf")))):
+            line = more_than_wanted_by(path)
+            if line:
+                return (
+                    f"{shell_word(path)} says {shell_word(line)} below [Install], and this tool enables {unit} only when nothing but "
+                    "WantedBy= with targets is there; take that line out, and run this tool again"
+                )
+    return ""
+
+
+def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enables=False):
+    """What is wrong with the files that make up the unit, or "".
+
+    systemd runs as root what the unit file and the drop-ins say, and looks for
+    them in several folders. While these files and folders, and what is above
+    them, are root's alone, nobody else can change them later in the run.
+
+    shown is what systemctl show prints for Names, FragmentPath and DropInPaths
+    of the unit, and searched for the UnitPath of systemd itself. own_folder is
+    where the tool writes its drop-in.
+
+    enables says that the tool enables the unit. systemctl enable does what the
+    unit's files say below [Install]. Alias= gives the unit another name there,
+    for which systemd takes files too, and RequiredBy= makes another unit need
+    it. A start with a target changes nothing in what the tool has looked at.
+    When a link leads to the unit file over another name, systemctl enable can
+    enable the unit of that name instead."""
+    try:
+        return foreign_unit_file(unit, shown, searched, own_folder, or_remove_it, enables)
+    except OSError as exc:
+        return f"cannot look at {shell_word(exc.filename)}: {exc.strerror}"
+    except ValueError as exc:
+        return f"cannot read what systemd says about {unit}: {exc}"
+
+
+problem = unit_file_problem(*sys.argv[1:], or_remove_it=", or remove it", enables=True)
+if problem:
+    print(f"{problem}; {sys.argv[1]} was not restarted", file=sys.stderr)
+    sys.exit(1)
+REMOTE_ALPHA_UNIT_FILES_PY
+}
+
+# A second unit for the same service has nothing of what this tool sets, and at
+# the next boot it can be the one that gets the port.
+remote_alpha_ars_hardening_refuse_second_unit() {
+  python3 -I - "${REMOTE_ALPHA_SERVICE_NAME}.service" "${REMOTE_ALPHA_BINARY_PATH}" "${REMOTE_ALPHA_CONFIG_PATH}" <<'REMOTE_ALPHA_SECOND_UNIT_PY'
+import re
+import shlex
+import subprocess
+import sys
+
+unit, *same = sys.argv[1:]
+
+
+def show(name, *settings):
+    asked = [word for setting in settings for word in ("-p", setting)]
+    shown = subprocess.run(["systemctl", "show", *asked, "--value", "--", name], stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
+    if shown.returncode:
+        sys.exit(f"cannot ask systemd about {shlex.quote(name)}; {unit} was not restarted")
+    return shown.stdout
+
+
+# The host starts the target, and with it the unit, which this tool enables.
+# Then come all that a unit here asks for, triggers, or starts when it ends.
+names = ["default.target", unit]
+for name in names:
+    # Whole words, because a longer path is another program or another file.
+    if name != unit and {*same}.issubset(re.split(r"[^\w./-]+", show(name, "ExecStart"))):
+        name = shlex.quote(name)
+        sys.exit(
+            f"{name} starts with the host too, and runs the same program with the same config file as {unit}, but without what this tool "
+            f"sets; run systemctl disable --now {name}, and run this tool again; {unit} was not restarted"
+        )
+    # systemctl shows a list as words of a shell.
+    asks = shlex.split(show(name, "Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"))
+    names += dict.fromkeys(other for other in asks if other not in names)
+REMOTE_ALPHA_SECOND_UNIT_PY
+}
+
+# systemd takes the service's account from this file, so the file gets its name
+# only when it is whole and on disk. It holds no secret, and every account may
+# read it.
+remote_alpha_ars_hardening_write_dropin() {
+  local dropin_group="root"
+  local dropin="[Service]
 User=${REMOTE_ALPHA_SERVICE_USER}
 Group=${REMOTE_ALPHA_SERVICE_GROUP}
-UMask=0027
-EOF
-  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}"
+UMask=0027"
+
+  install -d -m 0755 "${REMOTE_ALPHA_SERVICE_DROPIN_DIR}" || return 1
+  remote_alpha_write_service_file "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" "${dropin_group}" <<<"${dropin}" || return 1
+  chmod 0644 "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" || return 1
+}
+
+# systemd can take a setting from another file too, so this compares what it
+# would use for the service with the drop-in's line of each named setting.
+remote_alpha_ars_hardening_dropin_gives() {
+  local shown="" name="" setting=""
+
+  shown="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p User -p Group -p UMask)" || return 1
+  for name in "$@"; do
+    setting="$(grep "^${name}=" "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}")" || return 1
+    grep -Fqx -- "${setting}" <<<"${shown}" || return 1
+  done
+}
+
+# While ARS alone is stopped, systemd stops these units too, and each unit that
+# needs one of them, and starts none of them again with ARS.
+remote_alpha_ars_hardening_refuse_bound_units() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" bound="" name="" running="" command="systemctl stop"
+
+  if ! bound="$(systemctl show "${unit}" -p BoundBy -p PropagatesStopTo --value)"; then
+    echo "cannot ask systemd which units stop with ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  for name in ${bound}; do
+    # systemctl shows a name with a backslash in quotes, with the backslash
+    # doubled.
+    if [[ "${name}" == \"*\" ]]; then
+      name="${name:1:${#name}-2}"
+      name="${name//\\\\/\\}"
+    fi
+    case "$(systemctl show "${name}" -p ActiveState --value)" in
+      inactive | failed) ;;
+      *)
+        running="${running} ${name}"
+        command="${command} $(printf '%q' "${name}")"
+        ;;
+    esac
+  done
+  [[ -n "${running}" ]] || return 0
+  echo "systemd stops these units with ${unit} and does not start them again with it:${running}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
+  return 1
+}
+
+# A unit that needs ARS can end when ARS does. When systemd starts it again at
+# once, it starts ARS with it, and that cancels the stop of ARS.
+remote_alpha_ars_hardening_refuse_restarting_units() {
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" needing="" name="" shown="" delay="" quick="" command="systemctl stop"
+
+  # Without --full, systemctl cuts a long name.
+  if ! needing="$(systemctl list-dependencies --reverse --all --plain --full "${unit}")"; then
+    echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
+    return 1
+  fi
+  # The first line is ARS itself.
+  while read -r name; do
+    if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
+      echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
+      continue
+    fi
+    # Less than a second.
+    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
+    quick="${quick} ${name} (RestartSec=${delay#*=})"
+    command="${command} $(printf '%q' "${name}")"
+  done < <(tail -n +2 <<<"${needing}")
+  [[ -n "${quick}" ]] || return 0
+  echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
+  return 1
+}
+
+# ARS writes files as its old account until it ends, so its state changes
+# hands while it is stopped. A plain stop would stop every unit that needs ARS;
+# this one leaves them to the restart, which restarts them. A signal must not
+# end this helper meanwhile, since it would leave ARS stopped.
+remote_alpha_ars_hardening_restart_with_own_state() {
+  local runtime_meta_path=$1
+  local unit="${REMOTE_ALPHA_SERVICE_NAME}.service" status=0
+
+  trap '' HUP INT TERM
+  if ! systemctl stop --job-mode=ignore-dependencies "${unit}"; then
+    echo "cannot stop ${unit}; if a unit that needs it started it again, stop that unit and run this tool again" >&2
+    status=1
+  fi
+  remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || status=1
+  # systemd refuses a start soon after a few others. This forgets the others.
+  systemctl reset-failed "${unit}" || true
+  systemctl restart "${unit}" || status=1
+  trap - HUP INT TERM
+  return "${status}"
+}
+
+# The account of the service's main process, as user:group. The unit says only
+# which account systemd would use.
+remote_alpha_ars_hardening_process_account() {
+  local pid=""
+
+  pid="$(systemctl show "${REMOTE_ALPHA_SERVICE_NAME}.service" -p MainPID --value)" || return 1
+  stat -c '%U:%G' "/proc/${pid:-0}" 2>/dev/null
 }
 
 remote_alpha_ars_hardening_service_meta() {
@@ -957,50 +1475,101 @@ remote_alpha_ars_hardening_health_probe_meta() {
   fi
 
   if [[ ${#curl_args[@]} -gt 0 ]]; then
-    if ! curl --fail-with-body --silent --show-error \
+    if ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
       --cacert "${ca_cert}" \
       --cert "${operator_cert}" \
       --key "${operator_key}" \
+      --write-out $'\n%{http_code}' \
       "${curl_args[@]}" \
       "${url}" >"${response_path}" 2>"${error_path}"; then
-      python3 -I - "${url}" "${error_path}" <<'PY'
+      python3 -I - "${url}" "${response_path}" "${error_path}" <<'PY'
 import json
 import pathlib
 import sys
 
+response = pathlib.Path(sys.argv[2])
+raw = response.read_bytes() if response.exists() else b""
+_, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000" or code == "200":
+    code = ""
+error = f"HTTP {code}" if code else pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 print(json.dumps({
     "status": "fail",
     "url": sys.argv[1],
-    "error": pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip(),
+    "error": error,
 }, sort_keys=True))
 PY
       return 1
     fi
-  elif ! curl --fail-with-body --silent --show-error \
+  elif ! curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
+    --write-out $'\n%{http_code}' \
     "${url}" >"${response_path}" 2>"${error_path}"; then
-    python3 -I - "${url}" "${error_path}" <<'PY'
+    python3 -I - "${url}" "${response_path}" "${error_path}" <<'PY'
 import json
 import pathlib
 import sys
 
+response = pathlib.Path(sys.argv[2])
+raw = response.read_bytes() if response.exists() else b""
+_, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000" or code == "200":
+    code = ""
+error = f"HTTP {code}" if code else pathlib.Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
 print(json.dumps({
     "status": "fail",
     "url": sys.argv[1],
-    "error": pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip(),
+    "error": error,
 }, sort_keys=True))
 PY
     return 1
   fi
 
-  python3 -I - "${url}" "${response_path}" "${expected_service}" "${dependency_field}" <<'PY'
+  python3 -I - "${url}" "${response_path}" "${expected_service}" "${dependency_field}" <<'PY' || return 1
 import json
 import pathlib
 import sys
 
-payload = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+raw = pathlib.Path(sys.argv[2]).read_bytes()
+body_bytes, _, code_bytes = raw.rpartition(b"\n")
+try:
+    code = code_bytes.strip().decode("ascii")
+except UnicodeDecodeError:
+    code = ""
+if len(code) != 3 or not code.isdigit() or code == "000":
+    code = ""
+if code != "200":
+    print(json.dumps({
+        "status": "fail",
+        "url": sys.argv[1],
+        "error": f"HTTP {code or 'status missing'}",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    body = body_bytes.decode("utf-8")
+except UnicodeDecodeError:
+    print(json.dumps({
+        "status": "fail",
+        "url": sys.argv[1],
+        "error": "HTTP 200 answer is not valid UTF-8",
+    }, sort_keys=True))
+    raise SystemExit(1)
+try:
+    payload = json.loads(body)
+except ValueError:
+    payload = None
+if not isinstance(payload, dict):
+    payload = {}
 dependencies = ((payload.get("additional_properties") or {}).get("dependencies") or {})
 dependency_field = sys.argv[4].strip()
 result = {
@@ -1095,7 +1664,7 @@ remote_alpha_ars_hardening_publish_probe_meta() {
 
   remote_alpha_ars_hardening_write_publish_request "${request_path}"
 
-  if curl --fail-with-body --silent --show-error \
+  if curl --fail-with-body --silent --show-error --connect-timeout 5 --max-time 20 \
     --cacert "${ca_cert}" \
     --cert "${operator_cert}" \
     --key "${operator_key}" \
@@ -1208,6 +1777,7 @@ remote_alpha_ars_hardening_write_summary() {
   local state_ownership_meta_path=${10}
   local ds_not_in_docker_group=${11}
   local passwordless_sudo_for_ds=${12}
+  local process_account=${13}
 
   python3 -I - "${summary_path}" \
     "${runtime_meta_path}" \
@@ -1224,7 +1794,8 @@ remote_alpha_ars_hardening_write_summary() {
     "${REMOTE_ALPHA_SERVICE_USER}" \
     "${REMOTE_ALPHA_SERVICE_GROUP}" \
     "${REMOTE_ALPHA_SERVICE_DROPIN_PATH}" \
-    "${remote_alpha_ars_hardening_summary_schema_version}" <<'PY'
+    "${remote_alpha_ars_hardening_summary_schema_version}" \
+    "${process_account}" <<'PY'
 import json
 import pathlib
 import sys
@@ -1246,6 +1817,7 @@ service_user = sys.argv[13]
 service_group = sys.argv[14]
 dropin_path = sys.argv[15]
 schema_version = sys.argv[16]
+process_user, _, process_group = sys.argv[17].partition(":")
 
 summary = {
     "schema_version": schema_version,
@@ -1257,8 +1829,8 @@ summary = {
     },
     "service": {
         "name": "ars",
-        "user": service_user,
-        "group": service_group,
+        "user": process_user,
+        "group": process_group,
         "binary_path": runtime["binary_path"],
         "config_path": runtime["config_path"],
         "health_url": runtime["health_url"],
@@ -1365,7 +1937,6 @@ summary = {
     },
 }
 
-summary_path.parent.mkdir(parents=True, exist_ok=True)
 summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 }
@@ -1377,9 +1948,14 @@ remote_alpha_ars_hardening_main() {
   local ags_publish_result_path ags_publish_error_path ags_publish_request_path
   local state_ownership_meta_path
   local tmpdir=""
+  local tmpdir_literal=""
   local ds_not_in_docker_group=""
   local passwordless_sudo_for_ds=""
+  local process_account=""
   local overall_ok=true
+
+  # Nobody else can write to what this makes, whatever the caller's umask.
+  umask g-w,o-w
 
   remote_alpha_ars_hardening_require_pinned_slice_inputs || return 1
   remote_alpha_ars_hardening_defaults
@@ -1390,7 +1966,12 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_require_root || return 1
 
   remote_alpha_ars_hardening_require_command python3 || return 1
+  # Before the first read of a config, and held until this process ends, so
+  # each curl below has a time limit: a service that never answers must not
+  # keep the other tools out.
+  remote_alpha_take_user_identity_lock "${remote_alpha_ars_hardening_expected_user_identity_lock_path}" || return 1
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
+  remote_alpha_remove_earlier_summary "${REMOTE_ALPHA_SUMMARY_PATH}" "${remote_alpha_ars_hardening_summary_schema_version}" || return 1
   remote_alpha_ars_hardening_require_command curl || return 1
   remote_alpha_ars_hardening_require_command systemctl || return 1
   remote_alpha_ars_hardening_require_command getent || return 1
@@ -1399,10 +1980,13 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_require_command chown || return 1
   remote_alpha_ars_hardening_require_command chmod || return 1
   remote_alpha_ars_hardening_require_command mkdir || return 1
+  remote_alpha_ars_hardening_require_command install || return 1
   remote_alpha_ars_hardening_require_command stat || return 1
+  remote_alpha_ars_hardening_require_command find || return 1
 
   tmpdir="$(mktemp -d)"
-  trap "rm -rf -- '${tmpdir}'" EXIT
+  printf -v tmpdir_literal '%q' "${tmpdir}"
+  trap "rm -rf -- ${tmpdir_literal}" EXIT
 
   source_runtime_meta_path="${tmpdir}/source-runtime.json"
   runtime_meta_path="${tmpdir}/runtime.json"
@@ -1444,6 +2028,12 @@ remote_alpha_ars_hardening_main() {
   remote_alpha_ars_hardening_verify_runtime_paths "${source_runtime_meta_path}" "${health_env_meta_path}" "${ags_runtime_meta_path}" || return 1
   remote_alpha_ars_hardening_assert_unit_execstart || return 1
 
+  # Before the first change.
+  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  remote_alpha_ars_hardening_refuse_second_unit || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
+
   remote_alpha_ars_hardening_ensure_group || return 1
   remote_alpha_ars_hardening_ensure_user || return 1
   remote_alpha_ars_hardening_prepare_tls_material "${source_runtime_meta_path}" || return 1
@@ -1469,11 +2059,26 @@ remote_alpha_ars_hardening_main() {
   fi
 
   remote_alpha_ars_hardening_apply_state_permissions "${runtime_meta_path}" || return 1
-  remote_alpha_ars_hardening_write_dropin || return 1
+  if ! remote_alpha_ars_hardening_write_dropin; then
+    echo "cannot write ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
 
-  systemctl daemon-reload
+  if ! systemctl daemon-reload; then
+    echo "systemd cannot load ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  if ! remote_alpha_ars_hardening_dropin_gives User Group; then
+    echo "systemd does not take the account of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service, then run this tool again; ${REMOTE_ALPHA_SERVICE_NAME}.service was not restarted" >&2
+    return 1
+  fi
+  # systemd knows only now of what changed on disk since its last reload.
+  remote_alpha_ars_hardening_refuse_foreign_unit_files || return 1
+  remote_alpha_ars_hardening_refuse_second_unit || return 1
+  remote_alpha_ars_hardening_refuse_bound_units || return 1
+  remote_alpha_ars_hardening_refuse_restarting_units || return 1
   systemctl enable "${REMOTE_ALPHA_SERVICE_NAME}.service" >/dev/null 2>&1 || overall_ok=false
-  systemctl restart "${REMOTE_ALPHA_SERVICE_NAME}.service" || overall_ok=false
+  remote_alpha_ars_hardening_restart_with_own_state "${runtime_meta_path}" || overall_ok=false
 
   remote_alpha_ars_hardening_service_meta "${REMOTE_ALPHA_SERVICE_NAME}" >"${ars_meta_path}"
   remote_alpha_ars_hardening_service_meta "ags" >"${ags_meta_path}"
@@ -1551,6 +2156,17 @@ remote_alpha_ars_hardening_main() {
     overall_ok=false
   fi
 
+  # After the probes, because a service that answers has its final account.
+  process_account="$(remote_alpha_ars_hardening_process_account)" || true
+  if [[ "${process_account}" != "${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}" ]]; then
+    echo "the main process of ${REMOTE_ALPHA_SERVICE_NAME}.service runs as ${process_account:-no account}, not as ${REMOTE_ALPHA_SERVICE_USER}:${REMOTE_ALPHA_SERVICE_GROUP}; read its unit with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
+    overall_ok=false
+  fi
+  if ! remote_alpha_ars_hardening_dropin_gives UMask; then
+    echo "systemd does not take the umask of ${REMOTE_ALPHA_SERVICE_NAME}.service from ${REMOTE_ALPHA_SERVICE_DROPIN_PATH}, find the file that overrides it with: systemctl cat ${REMOTE_ALPHA_SERVICE_NAME}.service" >&2
+    overall_ok=false
+  fi
+
   ds_not_in_docker_group="$(remote_alpha_ars_hardening_ds_not_in_docker_group)"
   passwordless_sudo_for_ds="$(remote_alpha_ars_hardening_passwordless_sudo_for_ds)"
   if [[ "${ds_not_in_docker_group}" != "true" ]]; then
@@ -1562,7 +2178,7 @@ remote_alpha_ars_hardening_main() {
 
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   remote_alpha_ars_hardening_write_summary \
-    "${REMOTE_ALPHA_SUMMARY_PATH}" \
+    "${tmpdir}/summary.json" \
     "${runtime_meta_path}" \
     "${ars_meta_path}" \
     "${ags_meta_path}" \
@@ -1573,9 +2189,9 @@ remote_alpha_ars_hardening_main() {
     "${tmpdir}/ags-publish-meta.json" \
     "${state_ownership_meta_path}" \
     "${ds_not_in_docker_group}" \
-    "${passwordless_sudo_for_ds}"
-
-  chmod 0644 "${REMOTE_ALPHA_SUMMARY_PATH}" 2>/dev/null || true
+    "${passwordless_sudo_for_ds}" \
+    "${process_account}" || return 1
+  remote_alpha_save_summary "${tmpdir}/summary.json" "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
 
   if [[ "${overall_ok}" != "true" ]]; then
     echo "remote alpha ARS hardening finished with validation failures; see ${REMOTE_ALPHA_SUMMARY_PATH}" >&2

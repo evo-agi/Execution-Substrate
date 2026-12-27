@@ -61,6 +61,7 @@ ARS_PORT=$((PORT_BASE + 2))
 EGS_PORT=$((PORT_BASE + 3))
 AGS_PORT=$((PORT_BASE + 4))
 ES_PORT=$((PORT_BASE + 5))
+SECRET_STORE_PORT=$((PORT_BASE + 6))
 SPIRE_SERVER_PORT="${SUPPORTED_LOCAL_SPIRE_SERVER_PORT:-$((PORT_BASE + 30))}"
 
 ARS_HOST="server.artifact-registry.internal"
@@ -82,8 +83,10 @@ What it writes under /tmp/execution-substrate-supported-local-proof by default:
   - runtime CA and leaf certs
   - proof-scoped real SPIRE server/agent binaries, config, data, and sockets
   - SPIRE bundle-derived JWT validation material for Vault dev/test
-  - ARS/EGS/AGS/ES JSON configs, mode 0600; ags.json and egs.json hold
-    this install's own freshly generated AGS and EGS signing keys
+  - ARS/EGS/AGS/ES JSON configs, mode 0600
+  - the secret store: a Vault on 127.0.0.1 (port base + 6) with this
+    install's own freshly made AGS and EGS signing keys. It keeps them in
+    memory only: once it has stopped, the proof needs a new setup
   - ARS storage root plus workload-zone Vault blob
   - managed-secrets.conf for generated proof bootstrap material
   - operator env.sh for scripts/01_bringup.sh and scripts/60_execute_loop.sh
@@ -420,6 +423,16 @@ print(secrets.token_hex(16))
 PY
 }
 
+# create_private_file PATH makes PATH new and empty with mode 0600, whatever
+# the caller's umask. Every file here that gets a token or another secret is
+# made this way before the first byte, so its mode never has to be narrowed
+# afterwards. A file that exists already is refused, and so is a link to a file
+# or to nothing. A pipe or a device is not: the folder has to be the setup's own.
+create_private_file() {
+  (umask 077 && set -C && : >"$1")
+}
+
+# openssl creates the file of -keyout with mode 0600 itself.
 make_leaf_certificate() {
   local tls_dir=$1
   local ca_cert=$2
@@ -753,8 +766,7 @@ start_spire_server() {
   local server_config="${proof_dir}/spire/server/server.conf"
   local server_socket="${proof_dir}/spire-server/private/api.sock"
 
-  : > "${log_path}"
-  chmod 600 "${log_path}"
+  create_private_file "${log_path}"
 
   echo "==> starting proof-scoped SPIRE server"
   nohup "${proof_dir}/bin/spire-server" run -config "${server_config}" >"${log_path}" 2>&1 &
@@ -771,6 +783,7 @@ generate_spire_join_token() {
   local server_socket="${proof_dir}/spire-server/private/api.sock"
 
   token_output="$("${proof_dir}/bin/spire-server" token generate -socketPath "${server_socket}" -spiffeID "${SPIRE_AGENT_SPIFFE_ID}")"
+  create_private_file "${proof_dir}/spire-join-token.txt" || return 1
   printf '%s\n' "${token_output}" > "${proof_dir}/spire-join-token.txt"
   join_token="$(printf '%s\n' "${token_output}" | awk '/^Token:/ {print $2; exit}')"
   if [[ -z "${join_token}" ]]; then
@@ -788,8 +801,7 @@ start_spire_agent() {
   local agent_config="${proof_dir}/spire/agent/agent.conf"
   local agent_socket="${proof_dir}/spire-agent/public/api.sock"
 
-  : > "${log_path}"
-  chmod 600 "${log_path}"
+  create_private_file "${log_path}"
 
   echo "==> starting proof-scoped SPIRE agent"
   nohup "${proof_dir}/bin/spire-agent" run -config "${agent_config}" -joinToken "${join_token}" >"${log_path}" 2>&1 &
@@ -968,6 +980,7 @@ write_managed_secrets_file() {
   local vault_secret_mount=$8
   local vault_secret_logical_path=$9
 
+  create_private_file "${path}"
   cat > "${path}" <<EOF
 SUPPORTED_LOCAL_PROOF_ID="${PROOF_ID}"
 PROOF_RUNTIME_SUPPORT_BINARY="${RUNTIME_SUPPORT_INSTALL_PATH}"
@@ -998,7 +1011,6 @@ PROOF_SPIRE_AGENT_SOCKET_PATH="${PROOF_DIR}/spire-agent/public/api.sock"
 PROOF_SPIRE_BUNDLE_FILE="${PROOF_DIR}/spire-bundle.spiffe.json"
 PROOF_SPIRE_JWT_VALIDATION_PUB_FILE="${PROOF_DIR}/tls/spire-jwt-validation-pub.pem"
 EOF
-  chmod 600 "${path}"
 }
 
 vault_with_proof_env() {
@@ -1136,8 +1148,8 @@ start_vault_dev_server() {
   local cert_dir="${PROOF_DIR}/tls/vault-dev"
 
   mkdir -p "${cert_dir}"
-  : > "${log_path}"
-  chmod 600 "${log_path}"
+  # Vault prints the root token into this log.
+  create_private_file "${log_path}"
 
   echo "==> starting proof-scoped Vault dev/test target"
   nohup vault server \
@@ -1191,24 +1203,14 @@ EOF
 }
 
 # Each install signs with its own keys (.docs/system_overview/configuration.md,
-# "Signing keys"). This generates the AGS and EGS keys of this proof root with
-# scripts/internal/signingkeygen, into a folder only this user can open; the
-# config renderer below moves each key into its service's config, written
-# 0600, and removes the folder. AGS, EGS and ES refuse the keys of the
-# repository's example configurations (contracts.md, section 3B).
-generate_supported_local_signing_keys() {
+# "Signing keys"). AGS and EGS sign through the secret store, so this gives the
+# proof root a small Vault that keeps everything in memory, with a new key for
+# each of them. The config renderer below reads from secret-store/ how each
+# service reaches it and which key is its own.
+start_supported_local_secret_store() {
   local proof_dir=$1
-  local signing_dir="${proof_dir}/signing"
-  local role
 
-  require_supported_go_toolchain
-  (umask 077 && mkdir -- "${signing_dir}")
-  for role in ags egs; do
-    (
-      cd "${REPO_ROOT}"
-      env GOTOOLCHAIN=local go run ./scripts/internal/signingkeygen "${role}" "${signing_dir}/${role}-signer.json" >/dev/null
-    )
-  done
+  python3 -I "${SCRIPT_DIR}/internal/supported_local_secret_store.py" "${proof_dir}" "${SECRET_STORE_PORT}"
 }
 
 write_runtime_blob_and_configs() {
@@ -1219,7 +1221,7 @@ write_runtime_blob_and_configs() {
   local vault_jwt_audience=$5
   local tls_dir="${proof_dir}/tls"
   local ars_storage="${proof_dir}/ars-storage"
-  local index_path="${proof_dir}/artifact-index.json"
+  local index_path="${proof_dir}/ars-index/artifact-index.json"
   local staging_root="${proof_dir}/es-staging"
   local results_root="${proof_dir}/es-results"
   local socket_path="${proof_dir}/spire-agent/public/api.sock"
@@ -1262,8 +1264,6 @@ import hashlib
 import json
 import os
 import pathlib
-import re
-import stat
 import sys
 
 proof_dir = pathlib.Path(sys.argv[1])
@@ -1300,43 +1300,29 @@ es_state_dir = sys.argv[30]
 # in the preflight); es.json is never written without it.
 if len(nomad_server_spki_sha256) != 64 or any(c not in "0123456789abcdef" for c in nomad_server_spki_sha256):
     raise SystemExit("supported-local Nomad server key pin is missing; the preflight observes it from the running Nomad")
-# This install's own AGS and EGS signing keys, which
-# generate_supported_local_signing_keys made; configs are never written with
-# any other key.
-signing_dir = proof_dir / "signing"
 
 
-def read_signer(role):
-    path = signing_dir / f"{role}-signer.json"
+# This install's own AGS and EGS signing keys, which are in the secret store
+# that start_supported_local_secret_store started; configs never name any
+# other key.
+def read_store_settings(role):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        raise SystemExit(f"supported-local {role} signing key is missing; generate_supported_local_signing_keys makes it")
-    except OSError as exc:
-        raise SystemExit(f"supported-local {role} signing key cannot be opened without following a link: {exc.strerror}")
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        os.close(fd)
-        raise SystemExit(f"supported-local {role} signing key must be a regular file that only this user can read")
-    with os.fdopen(fd, "rb") as handle:
-        try:
-            signer = json.loads(handle.read().decode("utf-8"))
-        except ValueError:
-            signer = None
-    if (
-        not isinstance(signer, dict)
-        or set(signer) != {"algorithm", "key_id", "private_key_hex", "public_key_hex"}
-        or signer["algorithm"] != "ed25519"
-        or not isinstance(signer["key_id"], str)
-        or not re.fullmatch(rf"{role}-[0-9a-f]{{16}}", signer["key_id"])
-        or not all(isinstance(signer[k], str) and re.fullmatch(r"[0-9a-f]{64}", signer[k]) for k in ("private_key_hex", "public_key_hex"))
-    ):
-        raise SystemExit(f"supported-local {role} signing key is not what scripts/internal/signingkeygen writes")
-    return signer
+        settings = json.loads((proof_dir / "secret-store" / f"{role}.json").read_text(encoding="utf-8"))
+        store, (key,) = settings["secret_store"], settings["signing_keys"]
+        public_key = bytes.fromhex(key["public_key_hex"])
+        signer = {
+            "algorithm": "ed25519",
+            "key_id": f"{role}-{hashlib.sha256(public_key).hexdigest()[:16]}",
+            "key_name": key["name"],
+            "public_key_hex": public_key.hex(),
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit(f"supported-local {role} has no signing key in the secret store; start_supported_local_secret_store makes it") from None
+    return signer, store
 
 
-ags_signer = read_signer("ags")
-egs_signer = read_signer("egs")
+ags_signer, ags_store = read_store_settings("ags")
+egs_signer, egs_store = read_store_settings("egs")
 
 
 def verifier(signer):
@@ -1360,6 +1346,10 @@ blob_path = ars_storage / "sha256" / digest[7:9] / digest[9:11] / digest
 blob_path.parent.mkdir(parents=True, exist_ok=True)
 blob_path.write_bytes(blob_bytes)
 digest_file.write_text(digest + "\n", encoding="utf-8")
+# ARS's launcher mounts the folder of the index into the container. It is not
+# the proof folder itself: that lies directly in /tmp, where ARS refuses a mount
+# (.docs/system_overview/configuration.md, "Paths a service trusts").
+index_path.parent.mkdir(mode=0o700, exist_ok=True)
 index_path.write_text("{}\n", encoding="utf-8")
 # ARS records a failed sync in its runtime directory first
 # (.docs/system_overview/contracts.md, section 6). A proof root keeps it
@@ -1390,6 +1380,7 @@ egs_cfg = {
     },
     "security": {"bootstrap_issuer_common_name": "Bootstrap Root CA Example"},
     "signer": egs_signer,
+    "secret_store": egs_store,
     "runtime_trust": {
         "signer_policy": {"allowed_signers": [ags_signer["key_id"]], "revoked_signers": []},
         "artifact_policy": {"revoked_artifacts": []},
@@ -1416,6 +1407,7 @@ ags_cfg = {
         }
     },
     "signer": ags_signer,
+    "secret_store": ags_store,
 }
 # Today's workload grants (.docs/execution_lifecycle/contracts.md, section
 # 5B): for each <prefix> in ES's allowlist, the publisher
@@ -1502,9 +1494,8 @@ es_cfg = {
     },
 }
 
-# ags.json and egs.json hold this install's private signing keys, so every
-# config is created new, 0600, without following a link; only the user who
-# runs the services can read it.
+# Every config is created new, 0600, without following a link; only the user
+# who runs the services can read it.
 for name, payload in (
     ("ars.json", ars_cfg),
     ("egs.json", egs_cfg),
@@ -1516,10 +1507,6 @@ for name, payload in (
     with os.fdopen(fd, "wb") as handle:
         os.fchmod(handle.fileno(), 0o600)
         handle.write(data)
-# Each key now lives only in its service's config.
-for role in ("ags", "egs"):
-    (signing_dir / f"{role}-signer.json").unlink()
-signing_dir.rmdir()
 PY
 }
 
@@ -1609,6 +1596,11 @@ EOF
 }
 
 setup() {
+  # The services refuse a path whose folders their group or others can write
+  # (.docs/system_overview/configuration.md, "Paths a service trusts"), so
+  # nothing made here is, whatever the caller's umask.
+  umask g-w,o-w
+
   require_command openssl
   require_command python3
   require_command curl
@@ -1625,6 +1617,10 @@ setup() {
     echo "SUPPORTED_LOCAL_PROOF_DIR is unsafe" >&2
     exit 1
   fi
+  # WORKDIR_BASE is below the proof folder, and scripts/60_execute_loop.sh makes
+  # no workdir below a folder that its group can write. So the group can write
+  # nothing that is made from here on, whatever the caller's umask.
+  umask g-w,o-w
 
   # Exact Go preflight for local-Go-required setup paths must precede proof/process/workspace mutation.
   preflight_supported_local_setup_go_if_required
@@ -1638,6 +1634,7 @@ setup() {
   local vault_address
   local vault_local_address
   local vault_root_token
+  local spire_join_token
   local vault_secret_value
   local vault_secret_mount
   local vault_secret_logical_path
@@ -1665,6 +1662,7 @@ setup() {
   stop_background_process "${PROOF_DIR}/spire-agent.pid"
   stop_background_process "${PROOF_DIR}/spire-server.pid"
   stop_background_process "${PROOF_DIR}/vault-dev.pid"
+  stop_background_process "${PROOF_DIR}/secret-store.pid"
   stop_vault_dev_listener "${VAULT_PORT}"
   # This setup selects a fresh proof root: mkdir refuses a folder that an
   # earlier setup left, and setup never changes that folder's owners.
@@ -1699,7 +1697,8 @@ setup() {
 
   write_spire_configs "${PROOF_DIR}"
   start_spire_server "${PROOF_DIR}" "${PROOF_DIR}/logs/spire-server.log" "${PROOF_DIR}/spire-server.pid"
-  start_spire_agent "${PROOF_DIR}" "$(generate_spire_join_token "${PROOF_DIR}")" "${PROOF_DIR}/logs/spire-agent.log" "${PROOF_DIR}/spire-agent.pid"
+  spire_join_token="$(generate_spire_join_token "${PROOF_DIR}")"
+  start_spire_agent "${PROOF_DIR}" "${spire_join_token}" "${PROOF_DIR}/logs/spire-agent.log" "${PROOF_DIR}/spire-agent.pid"
   wait_for_attested_spire_agent "${PROOF_DIR}"
   register_spire_workload_entry "${PROOF_DIR}"
   write_spire_bundle_artifacts "${PROOF_DIR}"
@@ -1720,8 +1719,8 @@ setup() {
     "${vault_secret_mount}" \
     "${vault_secret_logical_path}"
 
-  echo "==> generating this install's own AGS and EGS signing keys"
-  generate_supported_local_signing_keys "${PROOF_DIR}"
+  echo "==> starting the secret store with this install's own AGS and EGS signing keys"
+  start_supported_local_secret_store "${PROOF_DIR}"
 
   echo "==> writing proof configs and workload-zone Vault blob"
   write_runtime_blob_and_configs \

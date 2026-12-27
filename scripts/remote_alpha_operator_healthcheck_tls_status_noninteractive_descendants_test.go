@@ -66,7 +66,7 @@ func runRemoteCollectorDescendantProbe(t *testing.T, probe string, args ...strin
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", argv...)
 	cmd.Dir = executionSubstrateRepoRoot
 	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
-	cmd.WaitDelay = 10 * time.Second
+	cmd.WaitDelay = 60 * time.Second
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("descendant probe timed out: %v\n%s", ctx.Err(), output)
@@ -248,6 +248,7 @@ def probe(kernel):
 `
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantDrain(t *testing.T) {
+	t.Parallel()
 	probe := remoteCollectorDescendantLoader + remoteCollectorDescendantModel + `
 k=Kernel()
 record("a drain with no child is proved by the first wait",
@@ -341,6 +342,7 @@ print(json.dumps({"cases":cases,"detail":detail}))
 }
 
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantProbe(t *testing.T) {
+	t.Parallel()
 	probe := remoteCollectorDescendantLoader + remoteCollectorDescendantModel + `
 k=Kernel()
 failure=probe(k)
@@ -453,7 +455,9 @@ print(json.dumps({"cases":cases,"detail":detail}))
 // drain runs on every path, and an unproved drain fails the command and every
 // later one.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRunCommand(t *testing.T) {
+	t.Parallel()
 	probe := remoteCollectorDescendantLoader + remoteCollectorDescendantModel + `
+m.COMMAND_TIMEOUT_SECONDS=60.0
 spawns=[]
 RealPopen=m.subprocess.Popen
 def counting_popen(*args,**kwargs):
@@ -659,6 +663,7 @@ def standin(body):
 // collector that runs as root and for the root command of the fixed sudo
 // path: there the drain is the only containment.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRealKernel(t *testing.T) {
+	// Not parallel: it depends on short child timeouts and descendant wait bounds.
 	probe := remoteCollectorDescendantRealPrelude + `
 m.FIXED_CHILD_PROCESS_LIMIT=None
 m.validate_descendant_capability()
@@ -794,6 +799,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // The probe refuses to start while the collector has a child that it did not
 // start, and it never signals that child.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRealProbeRefusesAChild(t *testing.T) {
+	// Not parallel: it waits a short time to check that the child stays alive.
 	probe := remoteCollectorDescendantRealPrelude + `
 fd=watch()
 hold_r,hold_w=os.pipe();ready_r,ready_w=os.pipe()
@@ -825,6 +831,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // reads the text of the scripts with the same reader as the guard of the
 // root collector's fixtures, and it knows the same ways of replacing.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantStandInIsWhole(t *testing.T) {
+	t.Parallel()
 	names := []string{"DESCENDANT_CAPABILITY_READY", "drain_descendants", "validate_descendant_capability"}
 	for _, name := range names {
 		for _, spelling := range []string{"m.%s = x", "setattr(m, \"%s\", x)", "mock.patch.object(m, '%s', x)", "ns[\"%s\"] = x"} {
@@ -874,6 +881,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantStandInI
 // The design document, the plan, and the capability probing overview state
 // the same rule, and the collector's source holds the steps that it names.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantDocumentsContract(t *testing.T) {
+	t.Parallel()
 	design := mustRead(t, ".docs/remote_alpha_operator_healthcheck_noninteractive_status.md")
 	bounds := compactDocSection(t, design, "The remote collector enforces these hard local bounds", "## 9. Remote Privilege Posture")
 	assertContainsAll(t, "P0v descendant containment", bounds,
@@ -1039,6 +1047,7 @@ func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantDocument
 // each stand-in end by themselves when the release file appears; the probe
 // then drains what is left and proves the capability again.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRealCrowd(t *testing.T) {
+	// Not parallel: it tests the drain bound with short waits for descendants.
 	probe := remoteCollectorDescendantRealPrelude + `
 m.FIXED_CHILD_PROCESS_LIMIT=None
 m.validate_descendant_capability()
@@ -1125,6 +1134,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // whether the limit binds this user, and skips itself only on the explicit
 // answer that a fork still worked under it.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRealProcessLimit(t *testing.T) {
+	t.Parallel()
 	probe := remoteCollectorDescendantRealPrelude + `
 import resource
 def unbound():
@@ -1147,6 +1157,7 @@ def unbound():
 reason=unbound()
 if reason is not None:
     print(json.dumps({"capability":False,"reason":reason}));sys.exit(0)
+m.COMMAND_TIMEOUT_SECONDS=60.0
 m.validate_descendant_capability()
 own=resource.getrlimit(resource.RLIMIT_NPROC)
 # Should the limit fail, the chain stays bounded and ends at the release.
@@ -1167,7 +1178,7 @@ print('started')
 fd=watch()
 result=m.run_command(standin("import errno\n"+chain))
 record("an unprivileged fixed child cannot start a process, so a chain never starts and nothing is left",
-       result.returncode==0 and result.stdout==b"EAGAIN\n" and not result.runtime_failed and gone(fd) and no_child()
+       result.returncode==0 and result.stdout==b"EAGAIN\n" and not result.runtime_failed and gone(fd,60.0) and no_child()
        and m.DESCENDANT_CAPABILITY_READY is True,result)
 os.close(fd)
 thread="""
@@ -1179,7 +1190,7 @@ print('started')
 fd=watch()
 result=m.run_command(standin(thread))
 record("an unprivileged fixed child cannot start a thread",
-       result.returncode==0 and result.stdout==b"refused\n" and not result.runtime_failed and gone(fd) and no_child(),result)
+       result.returncode==0 and result.stdout==b"refused\n" and not result.runtime_failed and gone(fd,60.0) and no_child(),result)
 os.close(fd)
 record("the process limit is the fixed child's own, and the collector's own limit is unchanged",
        resource.getrlimit(resource.RLIMIT_NPROC)==own,(own,resource.getrlimit(resource.RLIMIT_NPROC)))
@@ -1209,6 +1220,7 @@ print(json.dumps({"capability":True,"cases":cases,"detail":detail}))
 // sudo path stays a stated limit, and so does a changed binary that undoes
 // the request itself.
 func TestRemoteAlphaOperatorHealthcheckTLSStatusNoninteractiveDescendantRealCollectorDeath(t *testing.T) {
+	// Not parallel: it measures how long the fixed child outlives the collector.
 	probe := remoteCollectorDescendantRealPrelude + `
 import subprocess
 release=os.path.join(sys.argv[2],"release")

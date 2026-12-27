@@ -159,6 +159,19 @@ func TestWorkloadGrantRuleKeysAgreeWithRunFacts(t *testing.T) {
 	}
 }
 
+func TestWorkloadGrantFactsTrimArtifactTypeAndKeepResolvedFacts(t *testing.T) {
+	base := testWorkloadGrantFacts()
+	facts := newWorkloadGrantFacts(base.caller, "future-runtime/v1", preparedArtifact{
+		manifest:      Manifest{ArtifactType: " static-script\t"},
+		networkAccess: true,
+		grantFacts:    base.evidence,
+	})
+	if facts.artifactType != "static-script" || facts.runtimeProfile != "future-runtime/v1" ||
+		!facts.networkAccess || facts.evidence != base.evidence || facts.caller != base.caller {
+		t.Fatalf("grant facts = %+v", facts)
+	}
+}
+
 // The grant decision takes the effective runtime profile from the
 // runtime-profile gate, so every profile the gate resolves gets a grant
 // decision on that name, and a request the gate refuses gets the gate's own
@@ -168,11 +181,13 @@ func TestWorkloadGrantRuleKeysAgreeWithRunFacts(t *testing.T) {
 // names in the grant code would let a profile added to the gate alone run
 // with the network and no grant.)
 func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
-	if esconfig.WorkloadGrantRuntimeProfileDefault != runtimeProfileDefaultStaticScript {
-		t.Fatalf("config's profile name %q differs from admission's %q",
-			esconfig.WorkloadGrantRuntimeProfileDefault, runtimeProfileDefaultStaticScript)
+	if esconfig.WorkloadGrantRuntimeProfileDefault != runtimeProfileDefaultStaticScript ||
+		esconfig.WorkloadGrantRuntimeProfileAgent != runtimeProfileAgent {
+		t.Fatalf("config's profile names %q and %q differ from admission's %q and %q",
+			esconfig.WorkloadGrantRuntimeProfileDefault, esconfig.WorkloadGrantRuntimeProfileAgent,
+			runtimeProfileDefaultStaticScript, runtimeProfileAgent)
 	}
-	candidates := map[string]struct{}{"": {}, " \t": {}, retiredControlPlaneNormalShellProfile: {}, " " + runtimeProfileDefaultStaticScript + "\t": {}}
+	candidates := map[string]struct{}{"": {}, " \t": {}, retiredControlPlaneNormalShellProfile: {}, " " + runtimeProfileDefaultStaticScript + "\t": {}, " " + runtimeProfileAgent + "\t": {}}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -200,58 +215,73 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 	if production < 10 || len(candidates) < 100 {
 		t.Fatalf("read %d production files and %d string literals: the scan no longer sees the package", production, len(candidates))
 	}
-	for _, mustSee := range []string{runtimeProfileDefaultStaticScript, runtimeProfileAnnotationKey} {
+	for _, mustSee := range []string{runtimeProfileDefaultStaticScript, runtimeProfileAgent, runtimeProfileAnnotationKey} {
 		if _, ok := candidates[mustSee]; !ok {
 			t.Fatalf("the scan does not see the string literal %q", mustSee)
 		}
 	}
 
 	const publisher, signer = "spiffe://execution.internal/operator/local", "ags-artifact-signer"
-	resolvedWithNetwork := 0
-	for _, artifactType := range []string{"static-script", "archive"} {
-		for _, network := range []bool{true, false} {
-			execution := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
-			artifact := preparedArtifact{
-				manifest:      Manifest{ArtifactType: artifactType},
-				networkAccess: network,
-				grantFacts:    workloadGrantEvidenceFacts{publisherPrincipal: publisher, signerKeyID: signer},
-			}
-			for candidate := range candidates {
-				req := PrepareRequest{Invocation: ArtifactInvocation{Annotations: map[string]string{runtimeProfileAnnotationKey: candidate}}}
-				ungranted := &Service{cfg: esconfig.Config{Execution: execution}}
-				decision, grantErr := ungranted.decideWorkloadGrants(testCallerContext(), req, artifact)
-				resolved, resolveErr := resolveExecutionRuntimeProfile(execution, req)
-				if resolveErr != nil {
-					// The gate refuses: no grant decision, and the
-					// grant step returns the gate's own 400.
-					if grantErr == nil || *grantErr != *resolveErr || decision != (workloadGrantDecision{}) || resolveErr.Code != codeUnsupportedRuntimeProfile {
-						t.Errorf("profile %q (%s, network=%t): grant decision %+v, %+v; gate %+v",
-							candidate, artifactType, network, decision, grantErr, resolveErr)
+	resolvedWithNetwork, resolvedAgent := 0, 0
+	for _, agentEnabled := range []bool{true, false} {
+		for _, artifactType := range []string{"static-script", "archive"} {
+			for _, network := range []bool{true, false} {
+				execution := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
+				execution.RuntimeProfiles.Agent = agentTestProfileConfig()
+				execution.RuntimeProfiles.Agent.Enabled = agentEnabled
+				artifact := preparedArtifact{
+					manifest:      Manifest{ArtifactType: artifactType},
+					networkAccess: network,
+					grantFacts:    workloadGrantEvidenceFacts{publisherPrincipal: publisher, signerKeyID: signer},
+				}
+				for candidate := range candidates {
+					req := PrepareRequest{Invocation: ArtifactInvocation{Annotations: map[string]string{runtimeProfileAnnotationKey: candidate}}}
+					ungranted := &Service{cfg: esconfig.Config{Execution: execution}}
+					decision, grantErr := ungranted.decideWorkloadGrants(testCallerContext(), req, artifact)
+					resolved, resolveErr := resolveExecutionRuntimeProfile(execution, req, artifact)
+					if resolveErr != nil {
+						// The gate refuses: no grant decision, and the
+						// grant step returns the gate's own answer. It is a 400,
+						// except for an agent run that asks for the network.
+						want := codeUnsupportedRuntimeProfile
+						if agentEnabled && network && artifactType == "static-script" && strings.TrimSpace(candidate) == runtimeProfileAgent {
+							want = codeNetworkAccessNotGranted
+						}
+						if grantErr == nil || *grantErr != *resolveErr || decision != (workloadGrantDecision{}) || resolveErr.Code != want {
+							t.Errorf("profile %q (agent enabled=%t, %s, network=%t): grant decision %+v, %+v; gate %+v",
+								candidate, agentEnabled, artifactType, network, decision, grantErr, resolveErr)
+						}
+						continue
 					}
-					continue
-				}
-				if !network {
-					if grantErr != nil {
-						t.Errorf("profile %q: a run without network was refused: %+v", candidate, grantErr)
+					if resolved.name == runtimeProfileAgent {
+						resolvedAgent++
 					}
-					continue
-				}
-				resolvedWithNetwork++
-				if grantErr == nil || grantErr.Code != codeNetworkAccessNotGranted {
-					t.Errorf("profile %q resolves to %q and a network run without a grant gets %+v: it would get the network without a grant",
-						candidate, resolved.name, grantErr)
-				}
-				granted := &Service{cfg: esconfig.Config{Execution: execution}}
-				grantNetworkTo(&granted.cfg, publisher, signer, artifactType)
-				granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[0].RuntimeProfile = resolved.name
-				if decision, err := granted.decideWorkloadGrants(testCallerContext(), req, artifact); err != nil || decision.egressLane != esconfig.WorkloadEgressLaneUnrestricted {
-					t.Errorf("profile %q: a grant on the resolved name %q gave %+v, %+v", candidate, resolved.name, decision, err)
+					if !network {
+						if grantErr != nil {
+							t.Errorf("profile %q: a run without network was refused: %+v", candidate, grantErr)
+						}
+						continue
+					}
+					resolvedWithNetwork++
+					if grantErr == nil || grantErr.Code != codeNetworkAccessNotGranted {
+						t.Errorf("profile %q resolves to %q and a network run without a grant gets %+v: it would get the network without a grant",
+							candidate, resolved.name, grantErr)
+					}
+					granted := &Service{cfg: esconfig.Config{Execution: execution}}
+					grantNetworkTo(&granted.cfg, publisher, signer, artifactType)
+					granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[0].RuntimeProfile = resolved.name
+					if decision, err := granted.decideWorkloadGrants(testCallerContext(), req, artifact); err != nil || decision.egressLane != esconfig.WorkloadEgressLaneUnrestricted {
+						t.Errorf("profile %q: a grant on the resolved name %q gave %+v, %+v", candidate, resolved.name, decision, err)
+					}
 				}
 			}
 		}
 	}
 	if resolvedWithNetwork == 0 {
 		t.Fatal("no candidate resolved for a network run: the test no longer exercises the gate")
+	}
+	if resolvedAgent == 0 {
+		t.Fatal("no candidate resolved to the agent profile: the test no longer exercises it")
 	}
 }
 

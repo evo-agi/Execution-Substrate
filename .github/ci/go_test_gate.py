@@ -7,6 +7,7 @@ Usage, from the module root:
     python3 -I -B .github/ci/go_test_gate.py still-failing LIST [PACKAGES]
     python3 -I -B .github/ci/go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS
     python3 -I -B .github/ci/go_test_gate.py combine LIST PACKAGES SHARDS RECORDS
+    python3 -I -B .github/ci/go_test_gate.py check-list LIST PACKAGES
 
 LIST is a text file naming the tests that cannot pass on a CI runner for host
 reasons. It has two kinds of lines. An entry names a test that fails on the
@@ -50,7 +51,7 @@ stands for one test or one subtest of it:
     subtest it names. It must not name an entry, lie inside one or hold
     one: what lies inside an entry does not run in the gate.
 
-PACKAGES, when given, limits both modes to the packages that it names. It
+PACKAGES, when given, limits a mode to the packages that it names. It
 is a package pattern relative to the module root: "./...", or "./" and one
 or more directory names joined by "/", optionally with "/..." at the end,
 such as ./scripts/... . A directory name holds only ASCII letters, digits,
@@ -250,6 +251,27 @@ combine
     that cannot be read, or a job that ran or ended otherwise than skipped
     takes the checks above, which then fail where a job did not succeed.
 
+check-list
+    Checks LIST without building or running a test, for the operating system
+    and the architecture that GOOS and GOARCH name, which need not be those
+    of this host. gate, still-failing and shard check LIST before they run
+    a test, but only on the host that the list is for. go.yml uses this
+    mode to check the list of go-macos.yml on Linux, so that a wrong line
+    there fails within minutes, also on a draft pull request, which gets no
+    macOS runner.
+
+    It checks the lines as those modes do, and that every line names one of
+    the packages that "go list PACKAGES" prints. In the place of the names
+    that go test lists it reads the test files that the go command would
+    build for GOOS and GOARCH: one of them has to hold a line that starts
+    with "func NAME(t *testing.T)", where NAME is the top-level test name
+    and any name may stand for t, or none, as gofmt writes every test. So it
+    refuses a test that was renamed, removed or moved to another package,
+    and TestMain, which go test does not list as a test when it takes a
+    *testing.M. It does not see a name that is defined twice,
+    a subtest that does not exist, or whether a test still fails or skips
+    itself: that takes the test binary, and those modes see it.
+
 Exit status: 0 on success, 1 when a Go command or a check of a run fails, 2
 when the list, SHARDS or the command line is wrong. No test has run when
 the status is 2.
@@ -281,7 +303,7 @@ ENTRY = re.compile(
 SELF_SKIP = "skips-itself"
 SKIP_LINE = re.compile(re.escape(SELF_SKIP) + " " + ENTRY.pattern)
 
-MODES = ("gate", "still-failing", "shard", "combine")
+MODES = ("gate", "still-failing", "shard", "combine", "check-list")
 
 # PACKAGES: "./..." or "./" and directory names joined by "/", optionally
 # with "/..." at the end. See "PACKAGES" above.
@@ -293,8 +315,9 @@ PACKAGES = re.compile(
 
 USAGE = (
     "usage: go_test_gate.py gate|still-failing LIST [PACKAGES], "
-    "go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS or "
-    "go_test_gate.py combine LIST PACKAGES SHARDS RECORDS, where PACKAGES is a "
+    "go_test_gate.py shard LIST PACKAGES SHARDS NAME RECORDS, "
+    "go_test_gate.py combine LIST PACKAGES SHARDS RECORDS or "
+    "go_test_gate.py check-list LIST PACKAGES, where PACKAGES is a "
     "package pattern relative to the module root, such as ./scripts/..."
 )
 
@@ -306,27 +329,27 @@ VERDICTS = ("pass", "fail", "skip")
 # that runs longer panics with the stacks of its goroutines and the names of
 # the tests still running. The slowest package is
 # execution-substrate/scripts, and its slowest run is the one on macOS with
-# nothing skipped. Since the gate runs in shards (ES PR #110), that run took
-# 1086 to 1597 seconds, 1373 at the median, in the 16 runs of go-macos.yml of
-# 2026-12-11 that ran every shard and passed (48689365261 to 48781126576);
-# the slowest was run 48761307418. Before the shards its slowest run that
-# ended took 1144 s (run 47455955600). In the same runs the other macOS runs
-# of the package took at most 1354 s, and on Linux, in the 17 runs of go.yml
-# of 2026-12-11 that ran in shards and passed (48689365268 to 48813257628),
-# its runs took 868 to 1126 seconds. Comparable runs of one tree (the same run of the same
-# step) have differed by up to 1.49 times on a runner that was slower
-# throughout the job: 325 s against 483 s on macOS, on the same runner image
-# (runs 45563767720 and 45569786235). They differed once by 1.88 times, from
-# a stall of about 488 seconds inside one run on a runner that was not slower
-# (run 47302594128). The limit assumes a runner 50 percent slower than the
-# slowest run that ended, with one such stall on top: 1.5 times 1597 s, and
-# 488 s, make 2884 s, inside the 3600 s of 60 minutes, about 2.25 times the
-# slowest run that ended. That holds if a stall adds a fixed time. A stall
-# that grows with the run would not fit (1.88 times 1.5 times 1597 s is
-# 4503 s), and which of the two that one stall was is not known. A hung test
-# binary still stops within 60 minutes, inside the job's own time limit in
-# each workflow that runs the gate, so the log shows where it hung.
-TIME_LIMIT = "60m"
+# nothing skipped. That run took 2163 to 3311 seconds, 2672 at the median, in
+# the 19 runs of go-macos.yml of 2026-12-26 that ran every shard and passed
+# (51932191132 to 52004612598); the slowest was run 51938367743. In the same
+# runs the other macOS runs of the package took at most 3223 s. On Linux no
+# job of a shard took more than 46.3 minutes in the 100 runs of go.yml of
+# 2026-12-26 that passed (51878264878 to 52016920526). Comparable runs of one
+# tree (the same run of the same step) have differed by up to 1.49 times on a
+# runner that was slower throughout the job: 325 s against 483 s on macOS, on
+# the same runner image (runs 45563767720 and 45569786235). They differed once
+# by 1.88 times, from a stall of about 488 seconds inside one run on a runner
+# that was not slower (run 47302594128). The limit assumes a runner 50 percent
+# slower than the slowest run that ended, with one such stall on top: 1.5 times
+# 3311 s, and 488 s, make 5455 s, inside the 6000 s of 100 minutes, about 1.8
+# times the slowest run that ended. That holds if a stall adds a fixed time. A
+# stall that grows with the run would not fit (1.88 times 1.5 times 3311 s is
+# 9337 s), and which of the two that one stall was is not known. The limit
+# before this one, 60 minutes, stopped a run that did not hang (run
+# 52007849065). A hung test binary still stops within 100 minutes, inside the
+# job's own time limit in each workflow that runs the gate, so the log shows
+# where it hung.
+TIME_LIMIT = "100m"
 
 # TIME_LIMIT in seconds. TIME_LIMIT is a whole number of minutes.
 TIME_LIMIT_SECONDS = int(re.fullmatch(r"([1-9][0-9]*)m", TIME_LIMIT).group(1)) * 60
@@ -342,8 +365,8 @@ SLOWEST_SHOWN = 5
 # limit is meant to be about twice the slowest run that ended, see
 # TIME_LIMIT, so a run past half of it shows that the margin is going. The
 # warning comes while the assumption of TIME_LIMIT can still hold, which it
-# does up to a slowest run of (TIME_LIMIT - 488 s) / 1.5, 2075 seconds for
-# 60 minutes.
+# does up to a slowest run of (TIME_LIMIT - 488 s) / 1.5, 3674 seconds for
+# 100 minutes.
 WARN_AFTER_SECONDS = TIME_LIMIT_SECONDS // 2
 
 # The observed run. See "The observed run" above.
@@ -725,6 +748,18 @@ def top_level_tests(package):
     return [line for line in output.split("\n") if line.startswith("Test")]
 
 
+def check_packages(lines, packages, pattern):
+    """Raise ListError unless every package with a line is one of packages,
+    the packages that the pattern names."""
+    for package in lines:
+        if package not in packages:
+            if pattern == WHOLE_MODULE:
+                raise ListError("listed package is not a package of this module: %s" % package)
+            raise ListError(
+                "listed package is not a package that %s names: %s" % (pattern, package)
+            )
+
+
 def check_list(grouped, declared, packages, pattern):
     """Check the lines against the module. Raise ListError on a wrong line.
 
@@ -737,13 +772,7 @@ def check_list(grouped, declared, packages, pattern):
     for kind in (grouped, declared):
         for package, paths in kind.items():
             lines.setdefault(package, []).extend(paths)
-    for package in lines:
-        if package not in packages:
-            if pattern == WHOLE_MODULE:
-                raise ListError("listed package is not a package of this module: %s" % package)
-            raise ListError(
-                "listed package is not a package that %s names: %s" % (pattern, package)
-            )
+    check_packages(lines, packages, pattern)
     listings = {}
     for package, paths in lines.items():
         listed = top_level_tests(package)
@@ -764,6 +793,56 @@ def check_list(grouped, declared, packages, pattern):
                     "skip all of them" % (name, count, package)
                 )
     return listings
+
+
+def test_sources(package):
+    """Return the text of every test file of the package, internal and
+    external, that the go command would build for GOOS and GOARCH."""
+    status, output = capture([
+        "go", "list", "-f",
+        '{{range .TestGoFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}'
+        '{{range .XTestGoFiles}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}',
+        package,
+    ])
+    if status != 0:
+        raise GoError("go list of the test files of %s failed" % package)
+    sources = []
+    for path in output.split("\n"):
+        if path == "":
+            continue
+        try:
+            with open(path, "rb") as handle:
+                sources.append(handle.read())
+        except OSError as error:
+            raise GoError("cannot read %s: %s" % (path, error.strerror))
+    return sources
+
+
+def check_list_from_sources(entries, skips, list_path, pattern):
+    """The mode check-list, as "check-list" describes. Returns 0."""
+    packages = module_packages(pattern)
+    lines = by_package(entries + skips)
+    try:
+        check_packages(lines, packages, pattern)
+        for package, paths in lines.items():
+            sources = test_sources(package)
+            for path in paths:
+                name = path.split("/")[0]
+                start = re.compile(
+                    rb"^func %s\((?:\w+ )?\*testing\.T\)" % name.encode("ascii"), re.MULTILINE
+                )
+                if not any(start.search(source) for source in sources):
+                    raise ListError(
+                        "listed test is not defined in package %s: %s" % (package, name)
+                    )
+    except ListError as error:
+        raise ListError("%s: %s" % (list_path, error))
+    emit(
+        "test gate list passed: every line of %s names a test of a package that %s names "
+        "(%d entries and %d tests that skip themselves)"
+        % (list_path, pattern, len(entries), len(skips))
+    )
+    return 0
 
 
 def check_gated_run(package, paths, skips, listed, result, list_path, beside=True):
@@ -1752,7 +1831,7 @@ def main(arguments):
     if mode in ("gate", "still-failing"):
         if len(arguments) not in (2, 3):
             raise ListError(USAGE)
-    elif len(arguments) != {"shard": 6, "combine": 5}[mode]:
+    elif len(arguments) != {"shard": 6, "combine": 5, "check-list": 3}[mode]:
         raise ListError(USAGE)
     pattern = arguments[2] if len(arguments) > 2 else WHOLE_MODULE
     if PACKAGES.fullmatch(pattern) is None:
@@ -1762,6 +1841,8 @@ def main(arguments):
     if mode == "combine":
         return combine(arguments[1], pattern, arguments[3], arguments[4])
     entries, skips = read_entries(arguments[1])
+    if mode == "check-list":
+        return check_list_from_sources(entries, skips, arguments[1], pattern)
     if mode == "gate":
         return gate(entries, skips, arguments[1], pattern)
     return still_failing(entries, skips, arguments[1], pattern)

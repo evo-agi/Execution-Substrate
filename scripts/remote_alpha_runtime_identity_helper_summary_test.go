@@ -1,7 +1,9 @@
 package scripts_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,6 +131,240 @@ exit 1
 	}
 	if _, ok := payload["redaction"]; !ok {
 		t.Fatalf("redaction markers missing from payload")
+	}
+}
+
+// runtimeIdentityHelperSummaryFakeBin makes the commands the summary runs.
+func runtimeIdentityHelperSummaryFakeBin(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	writeExecutable(t, bin, "es-runtime-support", `#!/bin/sh
+echo 'usage: es-runtime-support <supervisor|helper|exec-workload> [...]' >&2
+exit 1
+`)
+	writeExecutable(t, bin, "systemctl", `#!/bin/sh
+if [ "$1" = "is-active" ]; then
+  echo active
+  exit 0
+fi
+exit 1
+`)
+	writeExecutable(t, bin, "spire-agent", `#!/bin/sh
+if [ "$1" = "healthcheck" ]; then
+  echo "Agent is healthy."
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  exit 0
+fi
+exit 1
+`)
+	writeExecutable(t, bin, "spire-server", `#!/bin/sh
+if [ "$1" = "healthcheck" ]; then
+  echo "Server is healthy."
+  exit 0
+fi
+if [ "$1" = "entry" ] && [ "$2" = "show" ]; then
+  cat <<'EOF'
+Entry ID         : test-entry
+SPIFFE ID        : spiffe://execution.internal/workload
+Parent ID        : spiffe://execution.internal/spire-agent
+Selector         : unix:uid:0
+Selector         : unix:gid:0
+EOF
+  exit 0
+fi
+exit 1
+`)
+	writeExecutable(t, bin, "docker", `#!/bin/sh
+if [ "$1" = "info" ]; then
+  echo '{}'
+  exit 0
+fi
+exit 1
+`)
+	writeExecutable(t, bin, "nomad", `#!/bin/sh
+if [ "$1" = "node" ] && [ "$2" = "status" ] && [ "$3" = "-json" ]; then
+  echo '[{"Status":"ready"}]'
+  exit 0
+fi
+exit 1
+`)
+	return bin
+}
+
+// runtimeIdentityHelperSummaryPython puts a python3 in bin that runs the
+// program read from standard input after prelude, which can make one step of
+// the summary fail.
+func runtimeIdentityHelperSummaryPython(t *testing.T, bin, prelude string) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(t.TempDir(), "wrapper.py")
+	content := "import builtins, errno, os, runpy, sys\n" + prelude + `
+args = sys.argv[1:]
+target = None
+rest = []
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg == "-X":
+        i += 2
+    elif arg in ("-I", "-B", "-E", "-s"):
+        i += 1
+    elif arg == "-":
+        target = "-"
+        rest = args[i + 1:]
+        break
+    elif arg.startswith("-"):
+        i += 1
+    else:
+        target = arg
+        rest = args[i + 1:]
+        break
+wrapper_path = os.path.abspath(__file__)
+if target == "-":
+    source = sys.stdin.buffer.read().decode("utf-8")
+    sys.argv = ["-"] + rest
+    sys.executable = wrapper_path
+    exec(compile(source, "<stdin>", "exec"), {"__name__": "__main__"})
+elif target is not None:
+    sys.argv = [target] + rest
+    sys.executable = wrapper_path
+    runpy.run_path(target, run_name="__main__")
+else:
+    source = sys.stdin.buffer.read().decode("utf-8")
+    sys.argv = ["-"] + rest
+    sys.executable = wrapper_path
+    exec(compile(source, "<stdin>", "exec"), {"__name__": "__main__"})
+`
+	if err := os.WriteFile(wrapper, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, bin, "python3", fmt.Sprintf("#!/bin/sh\nexec %q -I %q \"$@\"\n", python, wrapper))
+}
+
+// The summary writes a temporary file beside the old summary and puts it in
+// place with os.replace. A failure before os.replace removes the temporary
+// file, keeps the old summary and its mode, and still reports the error with
+// the same exit code. A failure after os.replace still reports the error.
+func TestRemoteAlphaRuntimeIdentityHelperSummaryRemovesTemporaryFileOnFailure(t *testing.T) {
+	t.Parallel()
+
+	const writeFailure = `
+real_open = builtins.open
+
+
+class FailingWrite:
+    def __init__(self, handle):
+        self.handle = handle
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.handle.close()
+        return False
+
+    def write(self, data):
+        raise OSError(errno.ENOSPC, "synthetic write failure")
+
+
+def failing_open(file, mode="r", *args, **kwargs):
+    handle = real_open(file, mode, *args, **kwargs)
+    if "w" in mode and ".tmp." in os.fspath(file):
+        return FailingWrite(handle)
+    return handle
+
+
+builtins.open = failing_open
+`
+	const replaceFailure = `
+def failing_replace(*args, **kwargs):
+    raise OSError(errno.EIO, "synthetic replace failure")
+
+
+os.replace = failing_replace
+`
+	const chmodAfterReplaceFailure = `
+real_chmod = os.chmod
+
+
+def failing_chmod(path, mode, *args, **kwargs):
+    if os.fspath(path) == os.environ["REMOTE_ALPHA_RUNTIME_IDENTITY_HELPER_OUTPUT"]:
+        raise OSError(errno.EIO, "synthetic chmod failure")
+    return real_chmod(path, mode, *args, **kwargs)
+
+
+os.chmod = failing_chmod
+`
+	for _, tc := range []struct {
+		name, prelude, says string
+		replaced            bool
+	}{
+		{name: "the write fails", prelude: writeFailure, says: "synthetic write failure"},
+		{name: "os.replace fails", prelude: replaceFailure, says: "synthetic replace failure"},
+		{name: "the chmod after os.replace fails", prelude: chmodAfterReplaceFailure, says: "synthetic chmod failure", replaced: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := remoteAlphaOutputDirTempDir(t)
+			bin := runtimeIdentityHelperSummaryFakeBin(t)
+			runtimeIdentityHelperSummaryPython(t, bin, tc.prelude)
+			const old = "{\"old\": true}\n"
+			output := filepath.Join(base, "summary.json")
+			if err := os.WriteFile(output, []byte(old), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(output, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("/bin/bash", repoPath("scripts/remote_alpha_runtime_identity_helper_summary.sh"),
+				"--output", output,
+				"--runtime-support-path", filepath.Join(bin, "es-runtime-support"),
+				"--spire-agent-socket-path", filepath.Join(base, "agent.sock"),
+				"--spire-server-socket-path", filepath.Join(base, "server.sock"),
+			)
+			cmd.Dir = executionSubstrateRepoRoot
+			cmd.Env = envWithPath(bin, "LC_ALL=C")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("status %v, want exit 1\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.says) || strings.Contains(stdout.String(), "wrote ") {
+				t.Fatalf("stdout %q, stderr %q; want the reported failure %q and no success line", stdout.String(), stderr.String(), tc.says)
+			}
+			entries, err := os.ReadDir(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "summary.json" {
+				t.Fatalf("the folder holds %v, want only summary.json", entries)
+			}
+			data, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.replaced {
+				info, err := os.Lstat(output)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(data) != old || info.Mode().Perm() != 0o640 {
+					t.Fatalf("the old summary is now %q with mode %04o, want %q with mode 0640", data, info.Mode().Perm(), old)
+				}
+				return
+			}
+			if string(data) == old || !strings.Contains(string(data), "execution-substrate.remote-runtime-identity-helper-summary") {
+				t.Fatalf("the summary is %q, want the generated summary", data)
+			}
+		})
 	}
 }
 

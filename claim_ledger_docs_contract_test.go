@@ -51,7 +51,7 @@ var claimLedgerSafeWording = []string{
 	"If a check fails or cannot be made, the run does not start.",
 	"A revoked package is refused from the next request on. Runs that already started have to be canceled.",
 	"ES works with Nomad, Docker, SPIRE and Vault, and replaces none of them.",
-	"A workload that uses Vault fetches its secrets itself. ES does not handle them. All workloads share one identity today, so their secrets are not separated from each other.",
+	"A workload that uses Vault fetches its secrets itself. ES does not handle them. All workloads that get an identity share one today, so their secrets are not separated from each other.",
 	"A cancel is a request. A later status shows what happened.",
 	"Logs, results and reports are evidence. They decide nothing.",
 	"ES works today on one Linux machine with Nomad and Docker. No real coding agent has been run through it yet.",

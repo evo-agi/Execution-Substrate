@@ -109,8 +109,13 @@ func TestParseNamespaceIssuerAcceptsAPathAndADigest(t *testing.T) {
 func TestParseNamespaceIssuerRefusesEverythingElse(t *testing.T) {
 	digest := strings.Repeat("0a", 32)
 	for _, prefix := range []string{"", "/user", "user/", "user//team", ".", "..", "user/..", "us er", "user?x", "user%2f", "spiffe://execution.internal/user"} {
-		if _, err := callerauth.ParseNamespaceIssuer(prefix, digest); err == nil {
+		_, err := callerauth.ParseNamespaceIssuer(prefix, digest)
+		if err == nil {
 			t.Errorf("path prefix %q accepted", prefix)
+			continue
+		}
+		if strings.Contains(err.Error(), "names workload identities") {
+			t.Errorf("path prefix %q: %v, want a malformed-path refusal, not a workload refusal", prefix, err)
 		}
 	}
 	for _, prefix := range []string{"workload", "Workload", "workload/build"} {
@@ -171,12 +176,28 @@ func TestParseNamespaceIssuersNamesTheEntry(t *testing.T) {
 		{PathPrefix: "user", IssuerCertificateSHA256: strings.Repeat("0a", 32)},
 		{PathPrefix: "robot", IssuerCertificateSHA256: strings.Repeat("0a", 32)},
 	})
-	if err == nil || !strings.Contains(err.Error(), "same CA") {
-		t.Fatalf("error %v, want the shared CA refused", err)
+	if err == nil || !strings.Contains(err.Error(), "security.namespace_issuers") || !strings.Contains(err.Error(), "same CA") {
+		t.Fatalf("error %v, want the shared CA refused for security.namespace_issuers", err)
 	}
 	issuers, err := callerauth.ParseNamespaceIssuers("security.namespace_issuers", nil)
 	if err != nil || len(issuers) != 0 {
 		t.Fatalf("no entries: %v %v", issuers, err)
+	}
+}
+
+func TestParseNamespaceIssuersReturnsTheParsedBindings(t *testing.T) {
+	digestA := strings.Repeat("0a", 32)
+	digestB := strings.Repeat("0b", 32)
+	issuers, err := callerauth.ParseNamespaceIssuers("security.namespace_issuers", []callerauth.NamespaceIssuerConfig{
+		{PathPrefix: "user", IssuerCertificateSHA256: digestA},
+		{PathPrefix: "robot/team", IssuerCertificateSHA256: digestB},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issuers) != 2 || issuers[0].PathPrefix() != "user" || issuers[0].CASHA256() != digestA ||
+		issuers[1].PathPrefix() != "robot/team" || issuers[1].CASHA256() != digestB {
+		t.Fatalf("parsed issuers = %+v, want user then robot/team", issuers)
 	}
 }
 
@@ -186,8 +207,12 @@ func TestParseNamespaceIssuersNamesTheEntry(t *testing.T) {
 func TestAuthenticateKeepsEachCAToItsNamespace(t *testing.T) {
 	external := newNamedRootCA(t, "external client CA")
 	user := newNamedRootCA(t, "user CA")
-	roots := []testCA{external, user}
-	bound := callerauth.NewAuthenticator("callerauth-mtls-bootstrap").WithNamespaceIssuers(mustNamespaceIssuer(t, "user", user))
+	robot := newNamedRootCA(t, "robot CA")
+	roots := []testCA{external, user, robot}
+	bound := callerauth.NewAuthenticator("callerauth-mtls-bootstrap").WithNamespaceIssuers(
+		mustNamespaceIssuer(t, "user", user),
+		mustNamespaceIssuer(t, "robot", robot),
+	)
 	unbound := callerauth.NewAuthenticator("callerauth-mtls-bootstrap")
 
 	cases := []struct {
@@ -205,6 +230,12 @@ func TestAuthenticateKeepsEachCAToItsNamespace(t *testing.T) {
 		{"external CA, operator path", external, "operator/local", bound, true},
 		{"external CA, user path", external, "user/claude", bound, false},
 		{"external CA, a path that only starts with the namespace", external, "users/claude", bound, true},
+		{"robot CA, robot path", robot, "robot/claude", bound, true},
+		{"robot CA, operator path", robot, "operator/local", bound, false},
+		{"external CA, robot path", external, "robot/claude", bound, false},
+		{"user CA, namespace later in the path", user, "service/user/claude", bound, false},
+		{"user CA, namespace in another letter case", user, "User", bound, false},
+		{"user CA, nested namespace in another letter case", user, "User/claude", bound, false},
 		// Without a binding the user CA vouches for any path: the gap the
 		// binding closes.
 		{"no binding, user CA, operator path", user, "operator/local", unbound, true},
@@ -226,6 +257,21 @@ func TestAuthenticateKeepsEachCAToItsNamespace(t *testing.T) {
 	}
 }
 
+func TestAuthenticateChecksTheBootstrapIssuerBeforeANamespaceBinding(t *testing.T) {
+	user := newNamedRootCA(t, "user CA")
+	bootstrap := newNamedRootCA(t, bootstrapIssuer)
+	auth := callerauth.NewAuthenticator(bootstrapIssuer).WithNamespaceIssuers(mustNamespaceIssuer(t, "user", user))
+	leaf := issueClientLeaf(t, bootstrap, "user/claude")
+	state := &tls.ConnectionState{
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{leaf.cert},
+		VerifiedChains:    [][]*x509.Certificate{{leaf.cert, bootstrap.cert}},
+	}
+	recorder := httptest.NewRecorder()
+	caller, ok := auth.Authenticate(recorder, request(state))
+	assertRefused(t, recorder, ok, caller, http.StatusForbidden, bootstrapIssuerBody)
+}
+
 func TestAuthenticatorWithInvalidNamespaceIssuersRefusesEveryRequest(t *testing.T) {
 	external := newNamedRootCA(t, "external client CA")
 	user := newNamedRootCA(t, "user CA")
@@ -242,6 +288,23 @@ func TestAuthenticatorWithInvalidNamespaceIssuersRefusesEveryRequest(t *testing.
 	if status, body := serveWithPool(t, auth, []testCA{external, user}, [][]byte{leaf.der}, leaf.key); status != http.StatusOK {
 		t.Fatalf("got %d %q after a valid list", status, body)
 	}
+}
+
+func TestWithNamespaceIssuersKeepsItsOwnCopyOfTheList(t *testing.T) {
+	external := newNamedRootCA(t, "external client CA")
+	user := newNamedRootCA(t, "user CA")
+	issuers := []callerauth.NamespaceIssuer{mustNamespaceIssuer(t, "user", user)}
+	auth := callerauth.NewAuthenticator("callerauth-mtls-bootstrap").WithNamespaceIssuers(issuers...)
+	issuers[0] = mustNamespaceIssuer(t, "operator", user)
+	leaf := issueClientLeaf(t, external, "user/claude")
+	state := &tls.ConnectionState{
+		HandshakeComplete: true,
+		PeerCertificates:  []*x509.Certificate{leaf.cert},
+		VerifiedChains:    [][]*x509.Certificate{{leaf.cert, external.cert}},
+	}
+	recorder := httptest.NewRecorder()
+	caller, ok := auth.Authenticate(recorder, request(state))
+	assertRefused(t, recorder, ok, caller, http.StatusUnauthorized, unauthenticatedBody)
 }
 
 // Every verified chain counts: a leaf that also chains to another anchor
@@ -266,10 +329,49 @@ func TestNamespaceIssuerRuleReadsEveryVerifiedChain(t *testing.T) {
 	if err := callerauth.NamespaceIssuerError(caller, two, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
 		t.Fatalf("a second chain to another anchor: %v, want ErrIssuerNamespace", err)
 	}
+	reversed := state([]*x509.Certificate{leaf.cert, external.cert}, []*x509.Certificate{leaf.cert, user.cert})
+	if err := callerauth.NamespaceIssuerError(caller, reversed, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
+		t.Fatalf("a first chain to another anchor: %v, want ErrIssuerNamespace", err)
+	}
+	sameLeaf, err := x509.ParseCertificate(leaf.der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	equalLeaf := state([]*x509.Certificate{leaf.cert, user.cert}, []*x509.Certificate{sameLeaf, external.cert})
+	if err := callerauth.NamespaceIssuerError(caller, equalLeaf, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
+		t.Fatalf("a second chain starting with an equal leaf: %v, want ErrIssuerNamespace", err)
+	}
+	otherLeaf := issueClientLeaf(t, external, "operator/local")
+	otherChain := state([]*x509.Certificate{leaf.cert, user.cert}, []*x509.Certificate{otherLeaf.cert, external.cert})
+	if err := callerauth.NamespaceIssuerError(caller, otherChain, issuers); err != nil {
+		t.Fatalf("a chain that starts with another leaf: %v, want nil", err)
+	}
+	emptyChain := state([]*x509.Certificate{leaf.cert, user.cert}, []*x509.Certificate{})
+	if err := callerauth.NamespaceIssuerError(caller, emptyChain, issuers); err != nil {
+		t.Fatalf("an empty second chain: %v, want nil", err)
+	}
 	if err := callerauth.NamespaceIssuerError(caller, state(), issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
 		t.Fatalf("no verified chain: %v, want ErrIssuerNamespace", err)
 	}
+	if err := callerauth.NamespaceIssuerError(caller, nil, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
+		t.Fatalf("nil state: %v, want ErrIssuerNamespace", err)
+	}
+	emptyFirstChain := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{}}}
+	if err := callerauth.NamespaceIssuerError(caller, emptyFirstChain, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
+		t.Fatalf("empty first chain: %v, want ErrIssuerNamespace", err)
+	}
+	nilLeafChain := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{nil, user.cert}}}
+	if err := callerauth.NamespaceIssuerError(caller, nilLeafChain, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
+		t.Fatalf("chain with a nil leaf: %v, want ErrIssuerNamespace", err)
+	}
+	nilLastChain := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf.cert, nil}}}
+	if err := callerauth.NamespaceIssuerError(caller, nilLastChain, issuers); !errors.Is(err, callerauth.ErrIssuerNamespace) {
+		t.Fatalf("chain with a nil last certificate: %v, want ErrIssuerNamespace", err)
+	}
 	if err := callerauth.NamespaceIssuerError(caller, two, nil); err != nil {
 		t.Fatalf("no bindings: %v", err)
+	}
+	if err := callerauth.NamespaceIssuerError(caller, state(), nil); err != nil {
+		t.Fatalf("no bindings and no verified chain: %v, want nil", err)
 	}
 }

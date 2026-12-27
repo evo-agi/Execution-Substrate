@@ -260,7 +260,7 @@ var controlPlaneMentions = map[string][]string{
 		"CP-owned final ES policy",
 		"semantic understanding of all Control Plane prompts",
 		"external evaluator service, CP-defined ES policy input, request-supplied policy entries",
-		"external evaluator service, CP-defined ES policy input, request-supplied policy entry path",
+		"external evaluator service, CP-defined ES policy input, or request-supplied policy entry path",
 		"IM's supported-local flow set up ES in a VM on a Mac for Control Plane. Both are retired",
 		"`control-plane.remote-supported-host-profile.v1` Remote Alpha profile emitter",
 		"IM still writes its Remote Alpha profile and readiness report for Control Plane; until IM changes that, the report cannot accept an ES that has no Control Plane client.",

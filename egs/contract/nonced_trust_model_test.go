@@ -2,6 +2,7 @@ package contract_test
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -94,6 +95,36 @@ func TestSequencedTrustBytesLeaveOutOnlyTheNonce(t *testing.T) {
 	}
 }
 
+func TestSequencedTrustBytesAndDigestRefuseInvalidInputAndDigestTheBytes(t *testing.T) {
+	invalidTrust := modelTestTrust()
+	invalidTrust.SignerPolicy.AllowedSigners = []string{"a", "a"}
+	if _, err := contract.SequencedTrustBytes(invalidTrust, 1); err == nil {
+		t.Fatal("sequenced trust bytes accepted invalid trust")
+	}
+	if _, err := contract.SequencedTrustDigest(invalidTrust, 1); err == nil {
+		t.Fatal("sequenced trust digest accepted invalid trust")
+	}
+	for _, sequence := range []int64{0, contract.MaxTrustModelSequence + 1} {
+		if _, err := contract.SequencedTrustBytes(modelTestTrust(), sequence); err == nil {
+			t.Errorf("sequenced trust bytes accepted sequence %d", sequence)
+		}
+		if _, err := contract.SequencedTrustDigest(modelTestTrust(), sequence); err == nil {
+			t.Errorf("sequenced trust digest accepted sequence %d", sequence)
+		}
+	}
+	sequenced, err := contract.SequencedTrustBytes(modelTestTrust(), contract.MaxTrustModelSequence)
+	if err != nil {
+		t.Fatalf("largest sequence refused: %v", err)
+	}
+	digest, err := contract.SequencedTrustDigest(modelTestTrust(), contract.MaxTrustModelSequence)
+	if err != nil {
+		t.Fatalf("largest sequence digest refused: %v", err)
+	}
+	if want := sha256.Sum256(sequenced); digest != want {
+		t.Fatalf("SequencedTrustDigest = %x, want sha256 of sequenced bytes %x", digest, want)
+	}
+}
+
 func TestNoncedTrustModelValidateRefuses(t *testing.T) {
 	for name, change := range map[string]func(*contract.NoncedTrustModel){
 		"other format":           func(s *contract.NoncedTrustModel) { s.Format = "execution-substrate.egs-trust-model/v1" },
@@ -133,6 +164,11 @@ func TestValidNoncedTrustModelNonceAcceptsOnlyTheOneSpelling(t *testing.T) {
 	if !contract.ValidNoncedTrustModelNonce(modelTestNonce) {
 		t.Fatal("canonical nonce refused")
 	}
+	for _, valid := range []string{strings.Repeat("-", 42) + "8", strings.Repeat("_", 42) + "8"} {
+		if !contract.ValidNoncedTrustModelNonce(valid) {
+			t.Errorf("valid base64url nonce %q refused", valid)
+		}
+	}
 	// The last character carries 2 unused bits: a spelling with either of
 	// them set decodes to the same bytes, and only the canonical one, with
 	// both zero, is accepted.
@@ -142,22 +178,62 @@ func TestValidNoncedTrustModelNonceAcceptsOnlyTheOneSpelling(t *testing.T) {
 			t.Errorf("last character %q: accepted %t", last, got)
 		}
 	}
-	for _, other := range []string{"", modelTestNonce[:42], modelTestNonce + "A", modelTestNonce[:42] + "+", modelTestNonce[:42] + "/", " " + modelTestNonce[1:]} {
+	for _, other := range []string{
+		"", modelTestNonce[:42], modelTestNonce + "A", modelTestNonce[:42] + "+", modelTestNonce[:42] + "/", " " + modelTestNonce[1:], strings.Repeat("+", 42) + "8", strings.Repeat("/", 42) + "8",
+		// Go's base64 decoder skips \r and \n: the first two have 44
+		// characters and decode to 32 bytes, the last has 43 characters and
+		// decodes to 31 bytes.
+		modelTestNonce[:10] + "\n" + modelTestNonce[10:],
+		modelTestNonce + "\r",
+		strings.Repeat("A", 42) + "\n",
+	} {
 		if contract.ValidNoncedTrustModelNonce(other) {
 			t.Errorf("%q accepted", other)
 		}
 	}
 }
 
+func TestNoncedTrustModelRouteNamesArePinned(t *testing.T) {
+	if contract.NoncedTrustModelPath != "/v2/trust-model" {
+		t.Errorf("NoncedTrustModelPath = %q", contract.NoncedTrustModelPath)
+	}
+	if contract.NoncedTrustModelNonceParameter != "nonce" {
+		t.Errorf("NoncedTrustModelNonceParameter = %q", contract.NoncedTrustModelNonceParameter)
+	}
+}
+
 // update_revision is the v2 trust model's sequence, so EGS refuses to start
 // with one outside that model's range.
 func TestPublicationUpdateRevisionFitsTheTrustModelSequenceRange(t *testing.T) {
-	ok := contract.PublicationMetadata{Version: "v1", UpdateRevision: contract.MaxTrustModelSequence}
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("largest update_revision refused: %v", err)
+	for _, revision := range []int{1, contract.MaxTrustModelSequence} {
+		ok := contract.PublicationMetadata{Version: "v1", UpdateRevision: revision}
+		if err := ok.Validate(); err != nil {
+			t.Fatalf("update_revision %d refused: %v", revision, err)
+		}
 	}
 	over := contract.PublicationMetadata{Version: "v1", UpdateRevision: contract.MaxTrustModelSequence + 1}
 	if err := over.Validate(); err == nil || err.Error() != "publication.update_revision must be at most 9007199254740991" {
 		t.Fatalf("update_revision above 2^53-1: %v", err)
+	}
+}
+
+func TestPublicationMetadataValidateRefusesMissingVersionAndNonPositiveRevision(t *testing.T) {
+	for name, metadata := range map[string]contract.PublicationMetadata{
+		"missing version":          {UpdateRevision: 1},
+		"whitespace version":       {Version: " \t ", UpdateRevision: 1},
+		"zero update_revision":     {Version: "v1"},
+		"negative update_revision": {Version: "v1", UpdateRevision: -1},
+	} {
+		if err := metadata.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestPublicationMetadataNormalizedTrimsVersionAndKeepsUpdateRevision(t *testing.T) {
+	got := (contract.PublicationMetadata{Version: " v1 ", UpdateRevision: 12}).Normalized()
+	want := contract.PublicationMetadata{Version: "v1", UpdateRevision: 12}
+	if got != want {
+		t.Fatalf("Normalized() = %+v, want %+v", got, want)
 	}
 }

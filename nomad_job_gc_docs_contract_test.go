@@ -26,15 +26,19 @@ import (
 // configuration, since Nomad reads every *.hcl and *.json file in its
 // folder, and a later one wins.
 // A change of the value in one place fails this test until every place
-// agrees.
+// agrees; a value below the hours the Bring-Up runbook tells an operator to
+// look within fails even when every place agrees, since the runbook would
+// then be wrong.
 //
 // These checks read text and are best-effort: each match below says what
 // it does not see. TestRealNomadKeepsFinishedJobsForTheSupportedThreshold
-// in es/app starts a real Nomad from each whole configuration. No check
-// reads what a running Nomad was handed from elsewhere, such as a file an
-// operator or a script adds to /etc/nomad.d under a name built or escaped
-// so no match sees it (backlog NOMAD-GC-LIVE-READ: the setup's
-// qualification would read the running agent's thresholds).
+// in es/app starts a real Nomad from each whole configuration. The setup's
+// qualification reads the running Nomad's /v1/agent/self and refuses a
+// config.Server.JobGCThreshold other than 24h or a
+// config.Server.EvalGCThreshold below 1 hour, so a later file in
+// /etc/nomad.d or a later value in nomad.hcl that changes either threshold
+// stops the setup at qualification; this text check and readiness cannot
+// see such an override.
 
 const (
 	nomadJobGCSetupPath     = "scripts/70_linux_setup.sh"
@@ -65,12 +69,15 @@ var nomadJobGCFiles = []string{
 }
 
 // nomadJobGCTestFiles are the only test files that may name a
-// garbage-collection threshold: this check, and the real check in es/app
-// that starts Nomad from each configuration. The walk reads test files
-// too, so a file of any other kind named like a test does not pass unseen.
+// garbage-collection threshold: this check, the real check in es/app that
+// starts Nomad from each configuration, and the check that holds section 17
+// of submitRecoveryDoc, which names job_gc_threshold, word for word. The
+// walk reads test files too, so a file of any other kind named like a test
+// does not pass unseen.
 var nomadJobGCTestFiles = []string{
 	"nomad_job_gc_docs_contract_test.go",
 	"es/app/nomad_supported_config_test.go",
+	"reliable_submit_wiring_docs_contract_test.go",
 }
 
 // nomadGCThresholdSetting matches a Nomad setting whose name ends in
@@ -255,6 +262,13 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 		}
 		return strings.Join(strings.Fields(text), " ")
 	}
+	// minimumHours is what the Bring-Up runbook tells an operator, on every
+	// host, to look within, and Nomad's default; a finished job must be
+	// kept at least this long for that sentence to hold.
+	const minimumHours = 4
+	if retained, err := strconv.Atoi(hours); err == nil && retained < minimumHours {
+		problems = append(problems, "job_gc_threshold is "+hours+"h, below the "+strconv.Itoa(minimumHours)+" hours "+nomadJobGCRunbook+" tells an operator to look for a run within")
+	}
 	for _, want := range []struct {
 		path, start, end string
 		sentences        []string
@@ -273,12 +287,17 @@ func nomadJobGCProblems(in nomadJobGCInputs) []string {
 			"- finished jobs kept for " + hours + " hours: `server { job_gc_threshold = \"" + hours + "h\" }` (`scripts/70_linux_setup.sh` and `.examples/config/nomad.hcl` set it; Nomad's default is 4 hours). " +
 				"Nomad collects a job at least that long after it ends, and status and cancel answer from the job until then; logs can go sooner, when the Nomad client collects older allocations. " +
 				"The reliable-submit retention window must be longer ([submit and recovery](../execution_lifecycle/submit_idempotency_correlation_and_recovery.md) section 17), and because the job holds the caller's `env` and `argv`, neither may carry a secret ([contracts](../execution_lifecycle/contracts.md) section 5). " +
-				"Readiness does not check the setting. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps Nomad's default until its upgrade adds the line - ",
+				"The setup sets no `eval_gc_threshold`, so evaluation retention is Nomad's default of 1 hour, and the setup's qualification reads " +
+				"the running agent's `/v1/agent/self` and refuses `config.Server.JobGCThreshold` other than `" + hours + "h` or " +
+				"`config.Server.EvalGCThreshold` below 1 hour (an unset `EvalGCThreshold` is Nomad's default 1 hour), naming the value it found " +
+				"and `/etc/nomad.d` as the place to look since a later file there or a later value in `nomad.hcl` wins. " +
+				"Bring-up readiness does not check the thresholds. Remote Supported-Host Alpha's box does not run this setup: its `nomad.hcl` keeps " +
+				"Nomad's default until its upgrade adds the line - ",
 		}},
 		// The shorter time holds on every host: Remote Supported-Host
-		// Alpha's box keeps Nomad's default of 4 hours.
+		// Alpha's box keeps Nomad's default, minimumHours hours.
 		{nomadJobGCRunbook, "## What do the failures mean?", "| Failure class |", []string{
-			"Look within 4 hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. " +
+			"Look within " + strconv.Itoa(minimumHours) + " hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. " +
 				"A host set up by `scripts/70_linux_setup.sh` keeps a finished run for " + hours + " hours. ",
 		}},
 	} {
@@ -408,7 +427,8 @@ func TestNomadJobGCMentionsFindEveryThresholdName(t *testing.T) {
 }
 
 // TestNomadJobGCThresholdCheckRefusesEachDrift changes one place at a time,
-// or several in step, and wants the check to refuse each change.
+// or several in step, and wants the check to refuse each change, except a
+// row marked accept, whose change it must accept.
 func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 	repo := nomadJobGCRepositoryInputs(t)
 	if problems := nomadJobGCProblems(repo); len(problems) != 0 {
@@ -440,6 +460,22 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 			{nomadJobGCExamplePath, `job_gc_threshold = "24h"`, `job_gc_threshold = ` + to},
 		}
 	}
+	// everywhere changes job_gc_threshold and every sentence that states it
+	// to hours, so that only the minimum can refuse the value.
+	everywhere := func(hours string) []edit {
+		edits := value(`"` + hours + `h"`)
+		for _, path := range []string{nomadJobGCSetupPath, nomadJobGCExamplePath} {
+			edits = append(edits, edit{path, "for 24 hours", "for " + hours + " hours"})
+		}
+		return append(edits,
+			edit{nomadJobGCContractsPath, "at least 24 hours", "at least " + hours + " hours"},
+			edit{submitRecoveryDoc, "longer than 24 hours", "longer than " + hours + " hours"},
+			edit{nomadJobGCConfigDoc, "kept for 24 hours", "kept for " + hours + " hours"},
+			edit{nomadJobGCConfigDoc, "`server { job_gc_threshold = \"24h\" }`", "`server { job_gc_threshold = \"" + hours + "h\" }`"},
+			edit{nomadJobGCConfigDoc, "other than `24h`", "other than `" + hours + "h`"},
+			edit{nomadJobGCRunbook, "for 24 hours", "for " + hours + " hours"},
+		)
+	}
 	// want, when set, is text the check's problems must hold: the row
 	// targets one check that another would otherwise hide.
 	for _, test := range []struct {
@@ -448,6 +484,7 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		mentions []string
 		code     []string
 		want     string
+		accept   bool
 	}{
 		{name: "setup value alone", edits: value(`"48h"`)[:1]},
 		{name: "example value alone", edits: value(`"48h"`)[1:]},
@@ -455,6 +492,8 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 		{name: "both unquoted", edits: value(`24h`)},
 		{name: "both with a leading zero", edits: value(`"024h"`)},
 		{name: "both zero", edits: value(`"0h"`)},
+		{name: "both 3 hours everywhere", edits: everywhere("3"), want: "job_gc_threshold is 3h, below the 4 hours " + nomadJobGCRunbook},
+		{name: "both 4 hours everywhere", edits: everywhere("4"), accept: true},
 		{name: "setup line dropped", edits: []edit{{nomadJobGCSetupPath, setting, ""}}},
 		{name: "example line dropped", edits: []edit{{nomadJobGCExamplePath, setting, ""}}},
 		{name: "setup line commented out", edits: []edit{{nomadJobGCSetupPath, setting, "  # job_gc_threshold = \"24h\"\n"}}},
@@ -559,6 +598,12 @@ func TestNomadJobGCThresholdCheckRefusesEachDrift(t *testing.T) {
 			in.mentions = append(in.mentions, test.mentions...)
 			in.retentionDaysCode = append(in.retentionDaysCode, test.code...)
 			problems := nomadJobGCProblems(in)
+			if test.accept {
+				if len(problems) != 0 {
+					t.Fatalf("the check refuses the change: %v", problems)
+				}
+				return
+			}
 			if len(problems) == 0 {
 				t.Fatal("the check accepts the change")
 			}

@@ -31,8 +31,8 @@ var revocationScopeSentences = []string{
 	"For a `user/<name>` caller, revoke the name with step 9 of [.runbooks/system/Governed Execution ES Remote Alpha User Identity.md](Governed%20Execution%20ES%20Remote%20Alpha%20User%20Identity.md) instead of this step: it removes every entry for the name from both allowlists and restarts AGS and ES.",
 	"For any other caller, remove its entries with the blocks below.",
 	"AGS reads `ags.json` only when it starts, so it keeps accepting the caller's publish requests until `ags.service` restarts.",
-	"`ags.json` holds AGS's private signing key (`signer.private_key_hex`), and whoever has that key can sign any artifact ES admits: do not open `ags.json` in an editor, with `sudo -e` or with `cat`.",
-	"The blocks print only the allowlist.",
+	"Do not change `ags.json` in an editor: whoever writes it chooses the key that AGS signs with, and the blocks below change the allowlist and nothing else.",
+	"They print only the allowlist.",
 	"From the Mac, open a root shell on the box with `ssh -t <box> sudo -i`, and in it hold the lock that every tool which writes `ags.json` holds, so that none of them changes the file until you are done:",
 	"This is the command of step 6 of the User Identity runbook (\"Network access\"), which says what `umask 077` and `-o` do: it opens a shell that holds the lock until you leave it.",
 	"Run the next two blocks in that shell.",
@@ -54,13 +54,14 @@ var revocationScopeSentences = []string{
 	"Fix that by hand in this shell, then run the restart block again and check that it prints `active`; if ES stopped, start it with `systemctl start es.service` after that.",
 	"The tools that hold the lock do not help here.",
 	"The AGS upgrade, the signing key rotation and the ES upgrade refuse to check or apply while AGS is stopped.",
-	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS does not answer.",
+	"The ES upgrade's `rollback` still runs: it restarts ES and Nomad, never AGS, and exits 1 because AGS is not active.",
 	"The User Identity helper, when it changes AGS's files, restarts AGS itself on `ags.json` as step 8 left it, so the caller stays stopped.",
 	"Leave the locked shell with `exit`.",
 	"After this step, the `rollback` of the AGS upgrade and of the signing key rotation refuse a backup made before it, because `ags.json` is neither what their apply wrote nor what it replaced.",
 	"Putting back any older `ags.json` by hand, such as one from a backup, lets the caller publish again.",
 	"Then revoke with step 2 each copy the caller published whose artifact digest you know (\"What is it?\" says where to find them).",
 	"This runbook gives no command to let the caller publish again.",
+	"A revocation does not stop runs that ES already admitted. Step 5 cancels those. A revocation does not hide what such a run left either: ES still answers its status, logs and retained result to the caller that submitted it, as the record of what ran.",
 }
 
 // revocationStep8Lines are the shell lines of step 8, as the runbook gives
@@ -178,8 +179,14 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 			t.Errorf("the check of step 8's paragraphs misses %s added to step 8", name)
 		}
 	}
-	if !strings.Contains(step8, "with `sudo -e` or with `cat`") {
+	if !strings.Contains(step8, "Do not change `ags.json` in an editor") {
 		t.Errorf("step 8 lost its warning about ags.json")
+	}
+
+	// A revocation leaves the lifecycle routes alone: ES reads its trust
+	// only to prepare and submit.
+	for _, path := range []string{"es/admission/lifecycle.go", "es/admission/results.go"} {
+		assertContainsNone(t, path+" reads trust", mustRead(t, path), "rustModel", "recheckTrust")
 	}
 
 	contracts := compactText(mustRead(t, ".docs/system_overview/contracts.md"))
@@ -207,8 +214,11 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 	// is the file the rotation replaced (read_backup checks its SHA-256).
 	assertContainsAll(t, "ES dependencies", compactText(mustRead(t, "es/config/config.go")),
 		"type DependenciesConfig struct { ArtifactRegistry DependencyConfig `json:\"artifact_registry\"` ExecutionGovernance DependencyConfig `json:\"execution_governance\"` }")
-	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
-		`if sha256_hex(now) not in (entry["sha256"], entry["new_sha256"]):`)
+	assertContainsAll(t, "AGS upgrade rollback", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
+		// Also when that apply left ags.json alone.
+		`        judged = [entry for entry, _ in entries if entry in judged or entry["path"] == SERVICE.config]`,
+		`now = digest_of(host_bytes(entry["path"]))`,
+		`if now not in (entry["sha256"], entry["new_sha256"]):`)
 	assertContainsAll(t, "signing key rotation rollback", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`if sha256_hex(now) not in (entry["sha256"], entry["rotated_sha256"], sha256_hex(copy)):`,
 		`if sha256_hex(copy) != entry["sha256"] or len(copy) != entry["size"]:`,
@@ -216,10 +226,11 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
             copy, doc = egs_rollback_copy(copy, f"the backup copy of {path}")`)
 	// While AGS is stopped, the AGS upgrade, the key rotation and the ES
 	// upgrade refuse to check or apply, the ES upgrade's rollback starts only
-	// Nomad and ES and then refuses because AGS does not answer, and the User
+	// Nomad and ES and then refuses because AGS is not active, and the User
 	// Identity helper restarts AGS when it changes AGS's files.
-	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_ags.py"),
-		`problems.append("AGS must run and answer /health as ready before the upgrade")`)
+	assertContainsAll(t, "AGS upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_service.py"),
+		`problems.append(f"{SERVICE.label} must run and answer /health as ready before the upgrade")`,
+		`    Service("ags", older_can_refuse_config=True),`)
 	assertContainsAll(t, "key rotation needs AGS", mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py"),
 		`problems.append("ARS, EGS, AGS and ES must all run,`)
 	assertContainsAll(t, "ES upgrade needs AGS", mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py"),
@@ -227,8 +238,10 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`block("services", "not every service is active")`)
 	upgradeES := mustRead(t, "scripts/internal/remote_alpha_upgrade_es.py")
 	assertContainsAll(t, "ES upgrade rollback without AGS", upgradeES,
-		"    result = restore_host(args.backup_dir, say)\n    ok, after = health_after_restore()",
-		`raise Refusal("ES's and AGS's /health do not both answer ready, or ES's contract does not answer 200, after the rollback")`,
+		"        result = restore_host(args.backup_dir, say)\n",
+		"    ok, after = health_after_restore()\n",
+		"    if stopped:\n        return f\"not every service is active ({', '.join(stopped)})\"\n",
+		"    if not ok:\n        raise Refusal(f\"{state_problem(after)}, after the rollback\")\n",
 		"    except Refusal as exc:\n        say(f\"remote alpha ES upgrade refused: {exc}\", sys.stderr)\n        return 1\n")
 	// Every line of the ES upgrade that names systemctl is on this exact list,
 	// so any other start (another unit, a flag before the verb, several units,
@@ -240,6 +253,7 @@ func TestRevocationRunbookSaysWhatARevocationDoesNotCover(t *testing.T) {
 		`state = run(["systemctl", "is-active", name]).stdout.strip()`,
 		`raise Refusal(f"{name} is {state!r} after systemctl stop")`,
 		`proc = run(["systemctl", "is-active", *SERVICES])`,
+		`return dict(zip(SERVICES, states)), f"systemctl is-active answered for {len(states)} of {len(SERVICES)} services: {why}"`,
 		`proc = run(["systemctl", "show", "es.service", "-p", "User", "-p", "ExecStart"])`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,
 		`run(["systemctl", "start", "nomad"], timeout=120, check=True)`,

@@ -380,6 +380,8 @@ var remoteAlphaESStatusBoundaryNamePins = map[string]string{
 }
 
 func TestRemoteAlphaESServiceTLSStatusLocalBoundaryPinsItsNames(t *testing.T) {
+	t.Parallel()
+
 	if len(remoteAlphaESStatusBoundaryNamePins) != len(remoteAlphaESStatusBoundaryNames) {
 		t.Errorf("%d names are pinned and the guard looks for %d", len(remoteAlphaESStatusBoundaryNamePins), len(remoteAlphaESStatusBoundaryNames))
 	}
@@ -421,6 +423,8 @@ func remoteAlphaESStatusNamespaceFault(text string) string {
 }
 
 func TestRemoteAlphaESServiceTLSStatusLocalBoundaryIsInjectedWhole(t *testing.T) {
+	t.Parallel()
+
 	scripts, unresolved := remoteAlphaESStatusFixtureScripts(t)
 	for _, script := range unresolved {
 		if remoteAlphaESStatusNamesBoundary.MatchString(script.text) {
@@ -607,6 +611,8 @@ const remoteAlphaESStatusProbeStandInFloor = 17
 //
 // The Python child only parses the source. It does not import it.
 func TestRemoteAlphaESServiceTLSStatusLocalBoundaryKnowsTheCallGraph(t *testing.T) {
+	t.Parallel()
+
 	const probe = `
 import ast,json,sys
 source=open(sys.argv[1],encoding="utf-8").read()
@@ -802,6 +808,7 @@ print(repr(module.run_fixed((child,"version"))))
 // it as overdue, and the case fails although the boundary worked. Only the
 // child that has to be stopped gets a short bound, because its case tests
 // that stop and would otherwise wait the whole bound.
+// Not parallel: it gives its stopped fixed child a 1.5-second timeout to test that stop.
 func TestRemoteAlphaESServiceTLSStatusLocalBoundaryNeedsNoTargetFacility(t *testing.T) {
 	const probe = remoteAlphaESStatusLocalBoundaryLoader + `
 LOCAL_FIXTURE_BOUND=60.0
@@ -844,6 +851,7 @@ print(json.dumps(cases,sort_keys=True))
 // boundary brings what it uses. The last case leaves the bound at its
 // default: the timer has to be armed, with no more than the 120 seconds that
 // the comment of the boundary names.
+// Not parallel: its overdue fixture ends at a three-second bound and the test checks elapsed time.
 func TestRemoteAlphaESServiceTLSStatusLocalFixtureFailsBounded(t *testing.T) {
 	line := fmt.Sprintf("module.%s=lambda pid: None\n", "read_proc_identity")
 	if strings.Count(remoteAlphaESStatusLocalProcessBoundary, line) != 1 {
@@ -902,6 +910,8 @@ func TestRemoteAlphaESServiceTLSStatusLocalFixtureFailsBounded(t *testing.T) {
 }
 
 func TestRemoteAlphaESServiceTLSStatusLocalBoundaryDocumentsContract(t *testing.T) {
+	t.Parallel()
+
 	doc := mustRead(t, filepath.Join(executionSubstrateRepoRoot, ".docs", "system_overview", "capability_probing.md"))
 	section := compactDocSection(t, doc, "Tests of the Remote Alpha TLS status collector in `scripts/`", "")
 	for _, want := range []string{

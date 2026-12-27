@@ -21,6 +21,15 @@ func TestJournalSegmentIndependentVectorAndCore(t *testing.T) {
 	if got != hex.EncodeToString(independent[:]) {
 		t.Fatal("independent domain digest mismatch")
 	}
+	gotTen, err := ComputeJournalSegmentID("stage-a", "source-1", 10, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreTen := `{"endpoint_nonce":"00000000000000000000000000000000","epoch":10,"run_id":"stage-a","source_instance_id":"source-1"}`
+	independentTen := sha256.Sum256(append([]byte("R6J-OBS-JOURNAL-SEGMENT/v1\x00"), []byte(coreTen)...))
+	if gotTen != hex.EncodeToString(independentTen[:]) {
+		t.Fatal("multi-digit epoch encoded with the wrong base")
+	}
 	variants := []struct {
 		run, source string
 		epoch       int64

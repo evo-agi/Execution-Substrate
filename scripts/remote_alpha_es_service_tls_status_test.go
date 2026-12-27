@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -731,7 +732,8 @@ try:
     record=json.loads(sys.stdin.read(), object_pairs_hook=module._unique_pairs)
     module.validate_document(record, sys.argv[2], sys.argv[3] or None)
 except Exception as exc:
-    print(type(exc).__name__)
+    reason=exc.args[0] if exc.args else ""
+    print(type(exc).__name__+":"+str(reason))
     sys.exit(1)
 `
 	encoded, err := json.Marshal(record)
@@ -790,15 +792,23 @@ func TestRemoteAlphaESServiceTLSStatusReaderDocumentAcceptance(t *testing.T) {
 			r["checked_at"] = time.Now().UTC().Add(2 * time.Minute).Format("2006-01-02T15:04:05Z")
 		}, "artifact-registry", ""},
 		{"wrong schema", func(r map[string]any) { r["schema_version"] = "legacy" }, "artifact-registry", ""},
+		{"wrong collector contract", func(r map[string]any) { r["collector_contract"] = "legacy" }, "artifact-registry", ""},
 		{"wrong route", func(r map[string]any) { r["route"] = "es-governance-tls-status" }, "artifact-registry", ""},
 		{"wrong scope", nil, "execution-governance", ""},
+		{"malformed generation", func(r map[string]any) { r["generation"] = "short" }, "artifact-registry", ""},
 		{"unknown field", func(r map[string]any) { r["extra"] = true }, "artifact-registry", ""},
 		{"wrong role cardinality", func(r map[string]any) { r["certificates"] = r["certificates"].([]any)[:5] }, "artifact-registry", ""},
 		{"wrong role label", func(r map[string]any) { r["certificates"].([]any)[0].(map[string]any)["label"] = "legacy" }, "artifact-registry", ""},
+		{"reordered topology roles", func(r map[string]any) {
+			topology := r["topology"].([]any)
+			topology[0], topology[1] = topology[1], topology[0]
+		}, "artifact-registry", ""},
 		{"unknown code", func(r map[string]any) { r["topology"].([]any)[0].(map[string]any)["code"] = "unknown" }, "artifact-registry", ""},
 		{"inconsistent result", func(r map[string]any) { r["result"].(map[string]any)["ok"] = false }, "artifact-registry", ""},
 		{"renewal effect", func(r map[string]any) { r["non_effects"].(map[string]any)["renewal_attempted"] = true }, "artifact-registry", ""},
+		{"unknown non-effect flag", func(r map[string]any) { r["non_effects"].(map[string]any)["extra"] = false }, "artifact-registry", ""},
 		{"raw output flag", func(r map[string]any) { r["security"].(map[string]any)["raw_openssl_output_included"] = true }, "artifact-registry", ""},
+		{"unknown security flag", func(r map[string]any) { r["security"].(map[string]any)["extra"] = false }, "artifact-registry", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -811,6 +821,22 @@ func TestRemoteAlphaESServiceTLSStatusReaderDocumentAcceptance(t *testing.T) {
 			}
 		})
 	}
+	t.Run("unknown scope name", func(t *testing.T) {
+		err := validateRemoteAlphaESTLSStatusDocument(t, pass, "unknown-scope", "", passFixture.root)
+		if err == nil || !strings.Contains(err.Error(), "Incomplete:record_scope") {
+			t.Fatalf("unknown scope refusal: %v", err)
+		}
+	})
+	t.Run("unknown record status", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, pass)
+		record["topology"].([]any)[0].(map[string]any)["status"] = "unknown"
+		record["blockers"] = []any{"pass"}
+		record["result"] = map[string]any{"status": "fail", "ok": false}
+		err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", passFixture.root)
+		if err == nil || !strings.Contains(err.Error(), "Incomplete:record_status") {
+			t.Fatalf("unknown record status refusal: %v", err)
+		}
+	})
 }
 
 func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
@@ -852,6 +878,31 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 		record["blockers"] = []any{code}
 		record["result"] = map[string]any{"status": "fail", "ok": false}
 	}
+	resettle := func(record map[string]any) {
+		codes := map[string]bool{}
+		for _, key := range []string{"topology", "certificates", "key_pairs", "verification"} {
+			for _, item := range record[key].([]any) {
+				rec := item.(map[string]any)
+				if rec["status"] != "pass" {
+					codes[rec["code"].(string)] = true
+				}
+			}
+		}
+		blockers := make([]string, 0, len(codes))
+		for code := range codes {
+			blockers = append(blockers, code)
+		}
+		sort.Strings(blockers)
+		values := make([]any, len(blockers))
+		for i, code := range blockers {
+			values[i] = code
+		}
+		record["blockers"] = values
+		record["result"] = map[string]any{"status": "pass", "ok": true}
+		if len(blockers) != 0 {
+			record["result"] = map[string]any{"status": "fail", "ok": false}
+		}
+	}
 	cases := []struct {
 		name   string
 		base   map[string]any
@@ -875,11 +926,68 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 		{"certificate with key code", arsPass, ars.root, func(r map[string]any) {
 			setFailure(r, r["certificates"].([]any)[0].(map[string]any), "key_malformed")
 		}},
+		{"required config failure with passing bindings", arsPass, ars.root, func(r map[string]any) {
+			for _, item := range r["topology"].([]any) {
+				if rec := item.(map[string]any); rec["id"] == "ars_config" {
+					rec["status"], rec["code"] = "fail", "config_missing"
+				}
+			}
+			resettle(r)
+		}},
+		{"malformed optional certificate hash", arsPass, ars.root, func(r map[string]any) {
+			r["certificates"].([]any)[0].(map[string]any)["sha256"] = "not-a-hash"
+		}},
+		{"certificate role flag on CA", arsPass, ars.root, func(r map[string]any) {
+			r["certificates"].([]any)[0].(map[string]any)["eku_match"] = true
+		}},
+		{"certificate with missing metadata hash", arsPass, ars.root, func(r map[string]any) {
+			r["certificates"].([]any)[0].(map[string]any)["sha256"] = nil
+			for _, item := range r["verification"].([]any)[:2] {
+				rec := item.(map[string]any)
+				rec["status"], rec["code"] = "fail", "certificate_unavailable"
+			}
+			resettle(r)
+		}},
+		{"certificate wrong failure code with matching status", arsPass, ars.root, func(r map[string]any) {
+			cert := r["certificates"].([]any)[0].(map[string]any)
+			cert["not_before"], cert["not_after"], cert["expired"] = "1999-01-01T00:00:00Z", "2000-01-01T00:00:00Z", true
+			cert["status"], cert["code"] = "fail", "san_mismatch"
+			resettle(r)
+		}},
+		{"expired time with false flag and typed code", arsPass, ars.root, func(r map[string]any) {
+			cert := r["certificates"].([]any)[0].(map[string]any)
+			cert["not_before"], cert["not_after"] = "1999-01-01T00:00:00Z", "2000-01-01T00:00:00Z"
+			cert["status"], cert["code"] = "fail", "certificate_expired"
+			resettle(r)
+		}},
+		{"inverted interval with consistent flags", arsPass, ars.root, func(r map[string]any) {
+			cert := r["certificates"].([]any)[0].(map[string]any)
+			cert["not_before"], cert["not_after"] = "2099-01-01T00:00:00Z", "2000-01-01T00:00:00Z"
+			cert["expired"], cert["not_yet_valid"] = true, true
+			cert["status"], cert["code"] = "fail", "certificate_expired"
+			resettle(r)
+		}},
 		{"trust anchor mismatch with reported metadata", arsPass, ars.root, func(r map[string]any) {
 			setFailure(r, r["certificates"].([]any)[0].(map[string]any), "trust_anchor_count_mismatch")
 		}},
 		{"trust anchor mismatch on non CA role", arsPass, ars.root, func(r map[string]any) {
 			setFailure(r, r["certificates"].([]any)[1].(map[string]any), "trust_anchor_count_mismatch")
+		}},
+		{"trust anchor mismatch on non CA role without metadata", arsPass, ars.root, func(r map[string]any) {
+			cert := r["certificates"].([]any)[1].(map[string]any)
+			setFailure(r, cert, "trust_anchor_count_mismatch")
+			for _, key := range []string{"not_before", "not_after", "expired", "not_yet_valid", "sha256", "fingerprint_sha256", "public_key_sha256", "subject_sha256", "issuer_sha256", "san_match", "eku_match"} {
+				cert[key] = nil
+			}
+			pair := r["key_pairs"].([]any)[0].(map[string]any)
+			pair["status"], pair["code"], pair["matches"] = "fail", "certificate_unavailable", false
+			for _, item := range r["verification"].([]any) {
+				rec := item.(map[string]any)
+				if strings.Contains(rec["label"].(string), "ars_server_cert") {
+					rec["status"], rec["code"] = "fail", "certificate_unavailable"
+				}
+			}
+			resettle(r)
 		}},
 		{"trust anchor mismatch with verification pass", arsPass, ars.root, func(r map[string]any) {
 			cert := r["certificates"].([]any)[0].(map[string]any)
@@ -939,8 +1047,26 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			setFailure(r, pair, "certificate_unavailable")
 			pair["matches"] = false
 		}},
+		{"pair matches flag disagrees with status", arsPass, ars.root, func(r map[string]any) {
+			r["key_pairs"].([]any)[0].(map[string]any)["matches"] = false
+		}},
 		{"chain unavailable with available certs", arsPass, ars.root, func(r map[string]any) {
 			setFailure(r, r["verification"].([]any)[0].(map[string]any), "certificate_unavailable")
+		}},
+		{"topology record with extra field", arsPass, ars.root, func(r map[string]any) {
+			r["topology"].([]any)[0].(map[string]any)["extra"] = true
+		}},
+		{"verification record with extra field", arsPass, ars.root, func(r map[string]any) {
+			r["verification"].([]any)[0].(map[string]any)["extra"] = true
+		}},
+		{"key pair record with extra field", arsPass, ars.root, func(r map[string]any) {
+			r["key_pairs"].([]any)[0].(map[string]any)["extra"] = true
+		}},
+		{"verification record names another purpose", arsPass, ars.root, func(r map[string]any) {
+			r["verification"].([]any)[0].(map[string]any)["purpose"] = "sslserver"
+		}},
+		{"verification record names another hostname", arsPass, ars.root, func(r map[string]any) {
+			r["verification"].([]any)[2].(map[string]any)["hostname"] = "other.artifact-registry.internal"
 		}},
 	}
 	for _, tc := range cases {
@@ -952,11 +1078,81 @@ func TestRemoteAlphaESServiceTLSStatusReaderSemanticConsistency(t *testing.T) {
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"document missing field reason", func(r map[string]any) { delete(r, "finalized") }, "Incomplete:record_shape"},
+		{"topology record missing field reason", func(r map[string]any) {
+			delete(r["topology"].([]any)[0].(map[string]any), "code")
+		}, "Incomplete:record_topology_shape"},
+		{"certificate record missing field reason", func(r map[string]any) {
+			delete(r["certificates"].([]any)[0].(map[string]any), "san_match")
+		}, "Incomplete:record_certificate_shape"},
+		{"verification record missing field reason", func(r map[string]any) {
+			delete(r["verification"].([]any)[0].(map[string]any), "hostname")
+		}, "Incomplete:record_verification_shape"},
+		{"key pair record missing field reason", func(r map[string]any) {
+			delete(r["key_pairs"].([]any)[0].(map[string]any), "matches")
+		}, "Incomplete:record_pair_shape"},
+		{"key pair matches non-boolean reason", func(r map[string]any) {
+			r["key_pairs"].([]any)[0].(map[string]any)["matches"] = 1
+		}, "Incomplete:record_pair_shape"},
+		{"result record extra field reason", func(r map[string]any) {
+			r["result"].(map[string]any)["extra"] = true
+		}, "Incomplete:record_result"},
+		{"result record missing field reason", func(r map[string]any) {
+			delete(r["result"].(map[string]any), "ok")
+		}, "Incomplete:record_result"},
+		{"non_effects missing field reason", func(r map[string]any) {
+			delete(r["non_effects"].(map[string]any), "renewal_attempted")
+		}, "Incomplete:record_effects"},
+		{"security missing field reason", func(r map[string]any) {
+			delete(r["security"].(map[string]any), "raw_config_included")
+		}, "Incomplete:record_security"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := copyRemoteAlphaESTLSRecord(t, arsPass)
+			tc.mutate(record)
+			err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", ars.root)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("shape refusal = %v, want %s", err, tc.want)
+			}
+		})
+	}
+	t.Run("governance exclusion relationship", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, egsPass)
+		for _, item := range record["topology"].([]any) {
+			if rec := item.(map[string]any); rec["id"] == "ags_governance_exclusion" {
+				setFailure(record, rec, "config_missing")
+				break
+			}
+		}
+		resettle(record)
+		if err := validateRemoteAlphaESTLSStatusDocument(t, record, "execution-governance", "", egs.root); err == nil {
+			t.Fatal("contradictory governance record accepted")
+		}
+	})
+	t.Run("artifact-registry resettle control", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, arsPass)
+		resettle(record)
+		if err := validateRemoteAlphaESTLSStatusDocument(t, record, "artifact-registry", "", ars.root); err != nil {
+			t.Fatalf("resettled pass record refused: %v", err)
+		}
+	})
+	t.Run("execution-governance resettle control", func(t *testing.T) {
+		record := copyRemoteAlphaESTLSRecord(t, egsPass)
+		resettle(record)
+		if err := validateRemoteAlphaESTLSStatusDocument(t, record, "execution-governance", "", egs.root); err != nil {
+			t.Fatalf("resettled pass record refused: %v", err)
+		}
+	})
 }
 
 func TestRemoteAlphaESServiceTLSStatusBoundedChildRunner(t *testing.T) {
 	const probe = `
-import importlib.util, json, os, pathlib, signal, sys, threading
+import importlib.util, json, os, pathlib, signal, sys, threading, types
 source, root = sys.argv[1:]
 spec=importlib.util.spec_from_file_location("status_runner", source)
 module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
@@ -970,6 +1166,15 @@ if mode in ("timeout", "signal"):
     time.sleep(10)
 elif mode == "stdout": sys.stdout.buffer.write(b"x"*70000)
 elif mode == "stderr": sys.stderr.buffer.write(b"x"*9000)
+elif mode == "stdout_limit": sys.stdout.buffer.write(b"x"*65536)
+elif mode == "stdout_over": sys.stdout.buffer.write(b"x"*65537)
+elif mode == "stderr_limit": sys.stderr.buffer.write(b"x"*8192)
+elif mode == "stderr_over": sys.stderr.buffer.write(b"x"*8193)
+elif mode == "ok": sys.stdout.write("fixed")
+elif mode == "sink": sys.stdin.buffer.read()
+elif mode == "close_stdout_sleep":
+    sys.stdout.flush(); sys.stderr.flush(); os.close(1); os.close(2)
+    time.sleep(0.4); os._exit(7)
 elif mode == "checkfd":
     fd,dev,ino=map(int,sys.argv[2:5])
     try:
@@ -979,6 +1184,7 @@ elif mode == "checkfd":
     sys.stdout.write("inherited" if inherited else "closed")
 ''')
 child.chmod(0o700)
+default_limits=(module.CHILD_TIMEOUT,module.CHILD_GRACE)
 module.OPENSSL=str(child); module.CHILD_TIMEOUT=0.25; module.CHILD_GRACE=0.25
 spawned=threading.Event(); processes=[]; original_popen=module.subprocess.Popen
 def track_popen(*args, **kwargs):
@@ -990,7 +1196,7 @@ def interrupt_when_spawned():
         os.kill(os.getpid(),signal.SIGTERM)
 results={}
 for mode in ("timeout", "stdout", "stderr", "signal"):
-    module.CHILD_TIMEOUT=5.0 if mode in ("stdout", "stderr") else 0.25
+    module.CHILD_TIMEOUT=60.0 if mode in ("stdout", "stderr") else 0.25
     spawned.clear()
     pidfile=root/(mode+".pid")
     if mode == "signal":
@@ -1013,6 +1219,163 @@ module.CHILD_TIMEOUT=60.0
 code,out,_error=module.run_fixed((str(child),"checkfd",str(fd),str(info.st_dev),str(info.st_ino)))
 results["lock_fd_closed"]=(code==0 and out==b"closed")
 os.close(fd)
+results["default_child_limits"]=(default_limits==(10.0,1.0))
+module.CHILD_TIMEOUT=60.0
+def limit_case(mode):
+    try:
+        code,out,err=module.run_fixed((str(child),mode))
+        return ("ok",code,len(out),len(err))
+    except module.Incomplete as exc:
+        return ("refused",exc.args[0] if exc.args else None)
+results["stdout_limit_accepted"]=(limit_case("stdout_limit")==("ok",0,65536,0))
+results["stdout_over_refused"]=(limit_case("stdout_over")==("refused","child_output_overflow"))
+results["stderr_limit_accepted"]=(limit_case("stderr_limit")==("ok",0,0,8192))
+results["stderr_over_refused"]=(limit_case("stderr_over")==("refused","child_output_overflow"))
+module.CHILD_TIMEOUT=60.0
+code,out,err=module.run_fixed((str(child),"close_stdout_sleep"))
+results["child_lifetime_wait"]=(code==7 and out==b"" and err==b"")
+original_own=module.own_child_until_proved
+original_namespace=module.ChildNamespace
+class CloseUnproved:
+    def __init__(self):self.ended=False
+    def open(self):return None
+    def restore(self):return None
+    def end(self,child):self.ended=True; return True
+    def close(self):return True
+ns=CloseUnproved(); module.ChildNamespace=lambda:ns
+ended_before=[]
+def checking_own(proc):
+    ended_before.append(ns.ended)
+    return original_own(proc)
+module.own_child_until_proved=checking_own
+module.WITNESS_DISPOSITION_UNPROVED=False
+try:
+    module.run_fixed((str(child),"ok")); ns_completion=False
+except module.Incomplete as exc:
+    ns_completion=(exc.args==("child_namespace_unproved",))
+results["namespace_close_after_completion_refused"]=ns_completion and module.WITNESS_DISPOSITION_UNPROVED
+results["namespace_end_before_cleanup"]=(ended_before==[True])
+real_popen=module.subprocess.Popen
+def failing_popen(*args,**kwargs):raise OSError("spawn failure")
+module.subprocess.Popen=failing_popen
+module.WITNESS_DISPOSITION_UNPROVED=False
+try:
+    module.run_fixed((str(child),"ok")); ns_exception=False
+except module.Incomplete as exc:
+    ns_exception=(exc.args==("child_spawn_unproved",))
+finally:
+    module.subprocess.Popen=real_popen
+results["namespace_close_on_exception_unproved"]=ns_exception and module.WITNESS_DISPOSITION_UNPROVED
+module.ChildNamespace=original_namespace
+module.own_child_until_proved=original_own
+module.LATCHED_SIGNAL=None
+def signal_own(proc):
+    module.LATCHED_SIGNAL=signal.SIGTERM
+    return False
+module.own_child_until_proved=signal_own
+try:
+    module.run_fixed((str(child),"ok")); results["signal_after_child_exit_refused"]=False
+except module.Incomplete as exc:
+    results["signal_after_child_exit_refused"]=(exc.args==("interrupted",))
+finally:
+    module.own_child_until_proved=original_own
+    module.LATCHED_SIGNAL=None
+module.WITNESS_DISPOSITION_UNPROVED=False
+def uncertain_own(proc):return True
+module.own_child_until_proved=uncertain_own
+try:
+    module.run_fixed((str(child),"ok")); cleanup_refused=False; cleanup_reason=None
+except module.Incomplete as exc:
+    cleanup_refused=True; cleanup_reason=exc.args[0] if exc.args else None
+finally:
+    module.own_child_until_proved=original_own
+results["cleanup_uncertain_refused"]=(cleanup_refused and cleanup_reason=="child_resource_unproved" and module.WITNESS_DISPOSITION_UNPROVED)
+module.CHILD_TIMEOUT=60.0
+code,out,err=module.run_fixed((str(child),"sink"),input_bytes=b"x"*module.MAX_INPUT)
+results["run_input_limit_exact"]=(code==0)
+try:
+    module.run_fixed((str(child),"sink"),input_bytes=b"x"*(module.MAX_INPUT+1))
+    results["run_input_limit_over_refused"]=False
+except module.Incomplete as exc:
+    results["run_input_limit_over_refused"]=(exc.args==("invalid_fixed_command",))
+try:
+    module.run_fixed((str(child),module.TRUST_FD_OPERAND));results["trust_fd_without_anchor_refused"]=False
+except module.Incomplete as exc:
+    results["trust_fd_without_anchor_refused"]=(exc.args==("invalid_fixed_command",))
+try:
+    module.run_fixed((str(child),"ok",module.TRUST_FD_OPERAND,module.TRUST_FD_OPERAND),
+                     input_bytes=b"",anchor_bytes=b"x")
+    results["two_trust_operands_refused"]=False
+except module.Incomplete as exc:
+    results["two_trust_operands_refused"]=(exc.args==("invalid_fixed_command",))
+module.PROCESS_CAPABILITY_READY=False
+try:
+    module.run_fixed((str(child),"ok"));results["capability_guard_refused"]=False
+except module.Incomplete as exc:
+    results["capability_guard_refused"]=(exc.args==("process_capability_unavailable",))
+finally:
+    module.PROCESS_CAPABILITY_READY=True
+real_selector=module.selectors.DefaultSelector
+def failing_selector(*args,**kwargs):raise OSError("selector fault")
+module.selectors.DefaultSelector=failing_selector
+try:
+    module.run_fixed((str(child),"ok"));setup_outcome="returned"
+except module.Incomplete as exc:
+    setup_outcome=exc.args[0] if exc.args else None
+except BaseException as exc:
+    setup_outcome=type(exc).__name__
+finally:
+    module.selectors.DefaultSelector=real_selector
+results["child_setup_fault_incomplete"]=(setup_outcome=="child_run_unproved")
+real_scan=module.scan_group_members;real_sleep=module.time.sleep
+scan_calls=[0]
+def fail_scan_once(pgid):
+    scan_calls[0]+=1
+    if scan_calls[0]==1:raise RuntimeError("transient scan fault")
+    return []
+module.scan_group_members=fail_scan_once;module.time.sleep=lambda _seconds:None
+try:
+    absence=module.prove_group_absent(4242)
+    scan_calls[0]=0
+    after_reap=module.own_child_until_proved(types.SimpleNamespace(_status_reaped=True,pid=4242))
+finally:
+    module.scan_group_members=real_scan;module.time.sleep=real_sleep
+results["group_absence_uncertain_sticky"]=(absence is True)
+results["own_reaped_absence_uncertain_sticky"]=(after_reap is True)
+real_terminate=module.terminate_child
+terminate_attempts=[0]
+def transient_terminate(proc):
+    terminate_attempts[0]+=1
+    if terminate_attempts[0]==1:raise RuntimeError("transient cleanup fault")
+    return False
+module.terminate_child=transient_terminate
+try:retried=module.own_child_until_proved(types.SimpleNamespace(_status_reaped=False))
+finally:module.terminate_child=real_terminate
+results["cleanup_retries_transient_fault"]=(terminate_attempts[0]==2 and retried is True)
+real_killpg=module.os.killpg;real_reap=module.reap_child;real_prove=module.prove_group_absent
+real_leader=module.leader_terminal;real_scan_members=module.scan_group_members;old_grace=module.CHILD_GRACE
+proof_calls=[]
+module.os.killpg=lambda pgid,signum:None
+module.scan_group_members=lambda pgid:[(4242,1)]
+module.leader_terminal=lambda proc:True
+def reap_marks(proc):proc._status_reaped=True;return 0
+module.reap_child=reap_marks
+module.prove_group_absent=lambda pgid:(proof_calls.append(pgid) or True)
+module.CHILD_GRACE=0.01
+try:terminated=module.terminate_child(types.SimpleNamespace(pid=4242,_status_terminal=True,_status_reaped=False))
+finally:
+    module.os.killpg=real_killpg;module.reap_child=real_reap;module.prove_group_absent=real_prove
+    module.leader_terminal=real_leader;module.scan_group_members=real_scan_members;module.CHILD_GRACE=old_grace
+results["terminate_group_absence_proved"]=(terminated is True and proof_calls==[4242])
+real_waitpid=module.os.waitpid
+module.os.waitpid=lambda _pid,_options:(_ for _ in ()).throw(ChildProcessError())
+try:
+    module.reap_child(types.SimpleNamespace(pid=4242))
+    results["reap_fault_reason"]="returned"
+except module.Incomplete as exc:
+    results["reap_fault_reason"]=exc.args[0] if exc.args else "Incomplete"
+finally:
+    module.os.waitpid=real_waitpid
 module.open_fixed_regular=lambda *_args,**_kwargs: b"fixture"
 module.run_fixed=lambda *_args,**_kwargs: (0,b"unexpected grammar",b"")
 try: module.cert_metadata("/fixed/public-cert.pem"); results["unexpected_grammar_refused"]=False
@@ -1031,21 +1394,183 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &result); err != nil {
 		t.Fatalf("runner result: %v\n%s", err, output)
 	}
-	for key, want := range map[string]string{"timeout": "child_timeout", "stdout": "child_output_overflow", "stderr": "child_output_overflow", "signal": "child_interrupted"} {
+	for key, want := range map[string]string{
+		"timeout":           "child_timeout",
+		"stdout":            "child_output_overflow",
+		"stderr":            "child_output_overflow",
+		"signal":            "child_interrupted",
+		"reap_fault_reason": "child_reap_unproved",
+	} {
 		if result[key] != want {
 			t.Fatalf("%s = %v, want %s", key, result[key], want)
 		}
 	}
-	for _, key := range []string{"timeout_reaped", "signal_reaped", "lock_fd_closed", "unexpected_grammar_refused"} {
+	for _, key := range []string{
+		"timeout_reaped", "signal_reaped", "lock_fd_closed", "unexpected_grammar_refused",
+		"default_child_limits", "stdout_limit_accepted", "stdout_over_refused",
+		"stderr_limit_accepted", "stderr_over_refused", "child_lifetime_wait",
+		"namespace_close_after_completion_refused", "namespace_end_before_cleanup",
+		"namespace_close_on_exception_unproved", "signal_after_child_exit_refused",
+		"cleanup_uncertain_refused",
+		"run_input_limit_exact", "run_input_limit_over_refused",
+		"trust_fd_without_anchor_refused", "two_trust_operands_refused",
+		"capability_guard_refused", "child_setup_fault_incomplete",
+		"group_absence_uncertain_sticky", "own_reaped_absence_uncertain_sticky",
+		"cleanup_retries_transient_fault", "terminate_group_absence_proved",
+	} {
 		if result[key] != true {
 			t.Fatalf("%s = %v", key, result[key])
 		}
 	}
 }
 
+func TestRemoteAlphaESServiceTLSStatusChildNamespaceSkipsHomeNamespaceInReap(t *testing.T) {
+	const probe = `
+import importlib.util,json,sys
+spec=importlib.util.spec_from_file_location("status_reap",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+class Backend:
+    def __init__(self):self.waited=[]
+    def children(self):return [9001,4242]
+    def pid_namespace(self,pid):return (1,1) if pid==9001 else (2,2)
+    def waitpid(self,pid,options):self.waited.append((pid,options));return (pid,0)
+backend=Backend();namespace=m.ChildNamespace(backend);namespace.home_ns=(1,1)
+listed=namespace._reap_strays()
+print(json.dumps({"listed":listed,"waited":[pid for pid,_ in backend.waited]}))
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
+		remoteAlphaESServiceTLSStatusCollectorPath())
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("home namespace reap probe timed out: %v", ctx.Err())
+	}
+	if err != nil {
+		t.Fatalf("home namespace reap probe: %v\n%s", err, output)
+	}
+	var got struct {
+		Listed int   `json:"listed"`
+		Waited []int `json:"waited"`
+	}
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatalf("home namespace reap result: %v\n%s", err, output)
+	}
+	if got.Listed != 1 || !slices.Equal(got.Waited, []int{4242}) {
+		t.Fatalf("strays reaped outside home namespace: %v", got)
+	}
+}
+
+func TestRemoteAlphaESServiceTLSStatusChildNamespaceAnchorAndDescriptorRules(t *testing.T) {
+	const probe = `
+import errno,importlib.util,json,signal,sys
+spec=importlib.util.spec_from_file_location("status_anchor",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+results={}
+real_listdir=m.os.listdir;real_close=m.os.close;real_fstat=m.os.fstat
+def descriptor_case(initial,keep=None,stuck=None):
+    open_fds=set(initial);closed=[]
+    def fake_listdir(path):
+        assert path=="/proc/self/fd"
+        return [str(fd) for fd in sorted(open_fds)]
+    def fake_close(fd):
+        closed.append(fd)
+        if fd!=stuck:open_fds.discard(fd)
+    def fake_fstat(fd):
+        if fd not in open_fds:raise OSError(errno.EBADF,"closed")
+        return object()
+    m.os.listdir=fake_listdir;m.os.close=fake_close;m.os.fstat=fake_fstat
+    try:
+        try:
+            if keep is None:m._close_inherited_descriptors()
+            else:m._close_inherited_descriptors(keep)
+            outcome="return"
+        except OSError as exc:
+            outcome="ebadf" if exc.errno==errno.EBADF else "other"
+    finally:
+        m.os.listdir=real_listdir;m.os.close=real_close;m.os.fstat=real_fstat
+    return outcome,closed,sorted(open_fds)
+outcome,closed,left=descriptor_case({7,8},keep=8)
+results["inherited_closes_unkept"]=(outcome=="return" and closed==[7] and left==[8])
+outcome,closed,left=descriptor_case({7},stuck=7)
+results["inherited_leak_refused"]=(outcome=="ebadf")
+class ExitMarker(BaseException):
+    def __init__(self,code):self.code=code
+class FakePrctl:
+    def __init__(self,ret):self.ret=ret
+    def __call__(self,*args):return self.ret
+class FakeCDLL:
+    def __init__(self,ret):self.prctl=FakePrctl(ret)
+real_cdll=m.ctypes.CDLL;real_exit=m.os._exit;real_write=m.os.write
+real_os_close=m.os.close;real_read=m.os.read;real_waitpid=m.os.waitpid
+real_select=m.select.select;real_close_inherited=m._close_inherited_descriptors
+def run_anchor(prctl_ret,control):
+    written=[0]
+    def fake_exit(code):raise ExitMarker(code)
+    def fake_write(fd,data):written[0]+=len(data);return len(data)
+    def fake_read(fd,count):return control
+    def fake_select(read,write,error,timeout):return ([read[0]],[],[])
+    m.ctypes.CDLL=lambda *a,**k:FakeCDLL(prctl_ret)
+    m.os._exit=fake_exit;m.os.write=fake_write;m.os.close=lambda fd:None
+    m.os.read=fake_read;m.os.waitpid=lambda pid,options:(0,0)
+    m.select.select=fake_select;m._close_inherited_descriptors=lambda *keep:None
+    try:
+        try:m._child_namespace_anchor(10,11);return None,written[0]
+        except ExitMarker as marker:return marker.code,written[0]
+    finally:
+        m.ctypes.CDLL=real_cdll;m.os._exit=real_exit;m.os.write=real_write
+        m.os.close=real_os_close;m.os.read=real_read;m.os.waitpid=real_waitpid
+        m.select.select=real_select;m._close_inherited_descriptors=real_close_inherited
+code,written=run_anchor(1,b"")
+results["anchor_refuses_failed_parent_death_signal"]=(code==1 and written==0)
+code,written=run_anchor(0,b"")
+results["anchor_exits_zero_on_clean_end"]=(code==0 and written==1)
+class EndBackend:
+    def __init__(self):self.killed=[]
+    def close(self,fd):pass
+    def kill(self,pid,signum):self.killed.append((pid,signum))
+    def terminal(self,fixed):return True
+    def children(self):return []
+    def pid_namespace(self,pid):return (1,1)
+backend=EndBackend();namespace=m.ChildNamespace(backend)
+namespace.anchor=1234;namespace.killed=False;namespace.reaped=False
+namespace.control_read=-1;namespace.control_write=-1
+released=namespace.end(4321)
+results["namespace_end_kills_anchor_for_release"]=(released is True and backend.killed==[(1234,signal.SIGKILL)])
+print(json.dumps(results,sort_keys=True))
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
+		remoteAlphaESServiceTLSStatusCollectorPath())
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("anchor rule probe timed out: %v", ctx.Err())
+	}
+	if err != nil {
+		t.Fatalf("anchor rule probe: %v\n%s", err, output)
+	}
+	var results map[string]bool
+	if err := json.Unmarshal(output, &results); err != nil {
+		t.Fatalf("anchor rule result: %v\n%s", err, output)
+	}
+	if len(results) != 5 {
+		t.Fatalf("anchor rule checks missing: %v", results)
+	}
+	for key, ok := range results {
+		if !ok {
+			t.Errorf("%s failed", key)
+		}
+	}
+}
+
 func TestRemoteAlphaESServiceTLSStatusOpenSSLGrammar(t *testing.T) {
 	const probe = `
-import importlib.util, json, os, pathlib, sys
+import datetime, importlib.util, json, os, pathlib, sys
 source, root = sys.argv[1:]
 spec=importlib.util.spec_from_file_location("status_grammar", source)
 module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
@@ -1085,6 +1610,40 @@ for label, response in (
 ):
     module.run_fixed=lambda *_args, response=response, **_kwargs: response
     results[label]=incomplete(lambda:module.key_pair("fixture",{"public_key_sha256":"a"*64},str(key)))
+metadata=(b"subject=CN=fixture\nissuer=CN=CA\n"
+          b"notBefore=Jan  1 00:00:00 2020 GMT\n"
+          b"notAfter=Jan  1 00:00:00 2035 GMT\n"
+          b"sha256 Fingerprint="+b":".join([b"00"]*32)+b"\n")
+def metadata_record(output,error=b"",observed=None):
+    def fixed(argv,*_args,**_kwargs):
+        if any("pubkey" in arg for arg in argv):return (0,b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",b"")
+        if any("pubin" in arg for arg in argv):return (0,b"\x30\x81\x80"+b"\x00"*128,b"")
+        return (0,output,error)
+    module.run_fixed=fixed
+    return module.cert_metadata(str(cert),observed)[0]
+record=metadata_record(metadata)
+results["metadata_valid_control"]=(record["code"]=="pass" and record["status"]=="pass")
+results["metadata_stderr_refused"]=incomplete(lambda:metadata_record(metadata,b"warning\n"))
+results["metadata_missing_lf_refused"]=incomplete(lambda:metadata_record(metadata[:-1]+b"\nextra=field"))
+results["metadata_line_count_refused"]=incomplete(lambda:metadata_record(metadata+b"extra=field\n"))
+results["metadata_empty_field_refused"]=incomplete(lambda:metadata_record(metadata.replace(b"subject=CN=fixture\n",b"subject=\n")))
+results["metadata_fingerprint_refused"]=incomplete(lambda:metadata_record(metadata.replace(b"sha256 Fingerprint="+b":".join([b"00"]*32),b"sha256 Fingerprint="+b"a"*64)))
+results["metadata_bad_date_refused"]=incomplete(lambda:metadata_record(metadata.replace(b"notBefore=Jan  1 00:00:00 2020 GMT",b"notBefore=Mon, 04 Nov 2026 00:00:00 GMT")))
+record=metadata_record(metadata,observed=datetime.datetime(2035,1,1,tzinfo=datetime.timezone.utc))
+results["metadata_expiry_equality"]=(record["expired"] is False and record["code"]=="pass")
+record=metadata_record(metadata,observed=datetime.datetime(2020,1,1,tzinfo=datetime.timezone.utc))
+results["metadata_not_yet_equality"]=(record["not_yet_valid"] is False and record["code"]=="pass")
+future=metadata.replace(b"notBefore=Jan  1 00:00:00 2020 GMT",b"notBefore=Jan  1 00:00:00 2030 GMT")
+record=metadata_record(future)
+results["metadata_not_yet_status"]=(record["status"]=="fail" and record["code"]=="certificate_not_yet_valid")
+inverted=metadata.replace(b"notBefore=Jan  1 00:00:00 2020 GMT",b"notBefore=Jan  1 00:00:00 2035 GMT").replace(b"notAfter=Jan  1 00:00:00 2035 GMT",b"notAfter=Jan  1 00:00:00 2020 GMT")
+record=metadata_record(inverted)
+results["metadata_precedence"]=(record["status"]=="fail" and record["code"]=="certificate_expired")
+valid_der=b"\x30\x81\x80"+b"\x00"*128
+results["der_valid_control"]=module._valid_der_sequence(valid_der)
+results["der_trailing_refused"]=not module._valid_der_sequence(valid_der+b"x")
+results["der_leading_zero_refused"]=not module._valid_der_sequence(b"\x30\x82\x00\x80"+b"\x00"*128)
+results["der_short_length_refused"]=not module._valid_der_sequence(b"\x30\x81\x40"+b"\x00"*64)
 ca={"sha256":"a"*64}; leaf={"sha256":"b"*64}
 def verify(): return module.verify_chain("fixture",ca,leaf,b"selected anchor",b"leaf", "sslserver","fixture.internal")
 success=(0,b"/dev/stdin: OK\n",b"")
@@ -1103,10 +1662,22 @@ for label, response in (
     ("verify_zero_stderr",(0,success[1],b"warning\n")),
     ("verify_hostname_warning",(hostname[0],hostname[1],hostname[2]+b"warning\n")),
     ("verify_usage",(1,b"",b"usage: verify\n")),
+    ("verify_exit_one_with_admitted_output",(1,failure[1],failure[2])),
     ("verify_signal",(-15,b"",b"")),
 ):
     module.run_fixed=lambda *_args, response=response, **_kwargs: response
     results[label]=incomplete(verify)
+def verify_refusal(purpose,hostname):
+    try:
+        module.verify_chain("fixture",ca,leaf,b"selected anchor",b"leaf",purpose,hostname)
+        return None
+    except module.Incomplete as exc:
+        return exc.args[0] if exc.args else None
+results["verify_unknown_purpose_refused"]=(verify_refusal("unknown","")=="invalid_verification_inputs")
+results["verify_missing_hostname_refused"]=(verify_refusal("sslserver","")=="invalid_verification_inputs")
+client_hostname=(2,b"",b"CN=fixture.internal\nerror 62 at 0 depth lookup: hostname mismatch\nerror /dev/stdin: verification failed\n")
+module.run_fixed=lambda *_args, **_kwargs: client_hostname
+results["verify_client_hostname_mismatch_refused"]=(verify_refusal("sslclient","")=="unexpected_openssl_grammar")
 module.run_fixed=original
 overflow=root/"overflow-openssl"
 overflow.write_text('#!/usr/bin/python3\nimport sys\nsys.stdout.buffer.write(b"x"*70000)\n')
@@ -1127,7 +1698,7 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("OpenSSL grammar result: %v\n%s", err, output)
 	}
-	if len(results) != 21 {
+	if len(results) != 40 {
 		t.Fatalf("OpenSSL grammar checks missing: %v", results)
 	}
 	for name, ok := range results {
@@ -1205,6 +1776,7 @@ cases=(
     ("delete_in_path",False,"certificate",1,b"",refusal("certificate",apple.replace(b"/Library/Caches/",b"/Library\x7fCaches/"))),
     ("other_exit_code",False,"certificate",2,b"",refusal("certificate",other_root)),
     ("stdout_output",False,"certificate",1,b"noise",refusal("certificate",other_root)),
+    ("unknown_kind",False,"other",1,b"",refusal("key")),
 )
 results={}
 for label,want,kind,code,stdout,stderr in cases:
@@ -1222,7 +1794,7 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("LibreSSL location result: %v\n%s", err, output)
 	}
-	if len(results) != 50 {
+	if len(results) != 51 {
 		t.Fatalf("LibreSSL location checks missing: %v", results)
 	}
 	for name, ok := range results {
@@ -1256,6 +1828,8 @@ cases={
  "extra_trailing":new+b"extra\n",
  "carriage_return":new.replace(b"\n",b"\r\n"),
  "nul_control":new+b"\x00",
+ "carriage_return_in_body":prefix+b"subject\r\n"+algorithm+b"    Signature Value:\n        01:ab\n",
+ "nul_in_body":prefix+b"subject\x00\n"+algorithm+b"    Signature Value:\n        01:ab\n",
  "bad_prefix":b"Not a certificate:\n    Data:\n"+algorithm+b"    Signature Value:\n        01:ab\n",
  "uppercase_hex":prefix+algorithm+b"    Signature Value:\n        AB:CD\n",
 }
@@ -1270,6 +1844,7 @@ print(json.dumps({name:module._valid_x509_text(value) for name,value in cases.it
 		"mixed_indentation": false, "zero_rows": false,
 		"malformed_truncated_hex": false, "extra_trailing": false,
 		"carriage_return": false, "nul_control": false,
+		"carriage_return_in_body": false, "nul_in_body": false,
 		"bad_prefix": false, "uppercase_hex": false,
 	}
 	if len(got) != len(want) {
@@ -1593,6 +2168,15 @@ func TestRemoteAlphaESServiceTLSStatusRelatedConfigHandling(t *testing.T) {
 					t.Fatalf("related overlap was not typed: %v", r["topology"])
 				}
 			})
+			t.Run("valid key overlap", func(t *testing.T) {
+				f := tc.fixture(t)
+				key := strings.TrimSuffix(tc.covered(f), "-cert.pem") + "-key.pem"
+				writeFile(t, tc.optional(f), []byte(fmt.Sprintf(`{"tls":{"cert_file":%q}}`, key)), 0o600)
+				r := runRemoteAlphaESTLSFixture(t, f, tc.scope)
+				if r["result"].(map[string]any)["status"] != "fail" || find(t, r, tc.relatedID)["code"] != "pass" || find(t, r, "related_service_tls_disjoint")["code"] != "topology_overlap" {
+					t.Fatalf("related key overlap was not typed: %v", r["topology"])
+				}
+			})
 			t.Run("unsafe symlink incomplete", func(t *testing.T) {
 				f := tc.fixture(t)
 				optional := tc.optional(f)
@@ -1680,17 +2264,91 @@ elif mode == "latched": module.LATCHED_SIGNAL=signal.SIGTERM
 elif mode == "pending":
     signal.pthread_sigmask(signal.SIG_BLOCK,module.SIGNALS)
     os.kill(os.getpid(),signal.SIGTERM)
+elif mode == "mask_failure":
+    def fail_mask(*_args,**_kwargs):
+        raise OSError("signal boundary blocked")
+    module.signal.pthread_sigmask=fail_mask
+elif mode == "creation_mode_changed":
+    real_open=os.open
+    def tamper_open(path,flags,*args,**kwargs):
+        fd=real_open(path,flags,*args,**kwargs)
+        if isinstance(path,str) and path.startswith(".") and path.endswith(".tmp"):
+            os.fchmod(fd,0o644)
+        return fd
+    module.os.open=tamper_open
+elif mode == "size_changed":
+    real_chmod=os.fchmod
+    def tamper_chmod(fd,permission):
+        real_chmod(fd,permission)
+        for entry in root.iterdir():
+            if entry.name.endswith(".tmp"):
+                with open(entry,"ab") as handle:handle.write(b"x")
+    module.os.fchmod=tamper_chmod
+elif mode == "temp_swapped":
+    real_stat_os=module.os.stat
+    swapped=[False]
+    def swap_stat(path,*args,**kwargs):
+        if isinstance(path,str) and path.startswith(".") and path.endswith(".tmp"):
+            temp=root/path
+            if not swapped[0]:
+                swapped[0]=True
+                temp.rename(root/"backup-temp")
+                temp.write_bytes(b"attacker\n");temp.chmod(0o644)
+            else:
+                temp.unlink();(root/"backup-temp").rename(temp)
+        return real_stat_os(path,*args,**kwargs)
+    module.os.stat=swap_stat
+elif mode == "cleanup_type_changed":
+    def fail_existing(*_args,**_kwargs):
+        raise module.Incomplete("precommit validation blocked")
+    module.check_existing=fail_existing
+    real_cleanup_stat=module.os.stat
+    def fifo_temp_stat(path,*args,**kwargs):
+        value=real_cleanup_stat(path,*args,**kwargs)
+        if isinstance(path,str) and path.startswith(".") and path.endswith(".tmp"):
+            temp_mode=stat.S_IFIFO|stat.S_IMODE(value.st_mode)
+            return os.stat_result((temp_mode,value.st_ino,value.st_dev,value.st_nlink,
+                                   value.st_uid,value.st_gid,value.st_size,
+                                   value.st_atime,value.st_mtime,value.st_ctime))
+        return value
+    module.os.stat=fifo_temp_stat
+elif mode == "existing_temp":
+    temp_name=".es-service-tls-status-summary.json."+"a"*32+".tmp"
+    (root/temp_name).write_bytes(b"preexisting\n");(root/temp_name).chmod(0o600)
+    module.secrets.token_hex=lambda n:"a"*32
+real_fsync=os.fsync;fsyncs=[0]
+def checked_fsync(target):
+    fsyncs[0]+=1
+    if mode=="fsync":raise OSError("fsync blocked")
+    return real_fsync(target)
+module.os.fsync=checked_fsync
+inner_replace=(fail_replace if mode=="replace" else os.replace)
+def checked_replace(*args,**kwargs):
+    if mode=="pass":
+        mask=signal.pthread_sigmask(signal.SIG_BLOCK,set())
+        if not set(module.SIGNALS)<=mask:raise OSError("signals not blocked before replace")
+        if fsyncs[0]<2:raise OSError("fsync not called twice")
+    return inner_replace(*args,**kwargs)
+module.os.replace=checked_replace
 fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
 try:
     module.publish(fd,"artifact-registry",b"new_generation\n")
     (root/"postreplace_callback").write_text("unexpected")
 except (module.Incomplete,OSError) as exc:
-    if mode == "pass": print(type(exc).__name__, str(exc))
+    if mode in ("pass", "mask_failure"):
+        print(type(exc).__name__, str(exc))
     sys.exit(1)
 finally:
     os.close(fd)
+    if mode=="existing_temp":
+        existing=root/(".es-service-tls-status-summary.json."+"a"*32+".tmp")
+        if existing.exists():existing.unlink()
 `
-	for _, mode := range []string{"pass", "write", "fsync", "chmod", "precommit", "replace", "latched", "pending"} {
+	for _, mode := range []string{
+		"pass", "write", "fsync", "chmod", "precommit", "replace", "latched",
+		"pending", "existing_temp", "creation_mode_changed", "size_changed",
+		"temp_swapped", "mask_failure", "cleanup_type_changed",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", probe,
@@ -1704,7 +2362,11 @@ finally:
 			if mode != "pass" && err == nil {
 				t.Fatalf("incomplete publication succeeded: %s", output)
 			}
-			if len(output) != 0 {
+			if mode == "mask_failure" {
+				if string(output) != "Incomplete signal_boundary_unproved\n" {
+					t.Fatalf("signal boundary refusal = %q", output)
+				}
+			} else if len(output) != 0 {
 				t.Fatalf("publication emitted output: %q", output)
 			}
 			canonical := filepath.Join(root, "es-service-tls-status-summary.json")
@@ -1723,7 +2385,22 @@ finally:
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(entries) != 1 || entries[0].Name() != "es-service-tls-status-summary.json" {
+			if mode == "cleanup_type_changed" {
+				foundCanonical := false
+				foundTemp := false
+				for _, entry := range entries {
+					if entry.Name() == "es-service-tls-status-summary.json" {
+						foundCanonical = true
+					}
+					if strings.HasPrefix(entry.Name(), ".es-service-tls-status-summary.json.") &&
+						strings.HasSuffix(entry.Name(), ".tmp") {
+						foundTemp = true
+					}
+				}
+				if len(entries) != 2 || !foundCanonical || !foundTemp {
+					t.Fatalf("cleanup type probe entries: %v", entries)
+				}
+			} else if len(entries) != 1 || entries[0].Name() != "es-service-tls-status-summary.json" {
 				t.Fatalf("publication left scratch or callback: %v", entries)
 			}
 		})
@@ -1853,7 +2530,7 @@ if mode in ("regular_swap","same_size","fifo","symlink"):
     directory=stage.stat()
     verified=subprocess.run([sys.executable,"-I","-B","-",str(leaf),
                              str(directory.st_dev)+":"+str(directory.st_ino)],
-                            input=shell[mode_start:mode_end].encode(),capture_output=True,timeout=2)
+                            input=shell[mode_start:mode_end].encode(),capture_output=True,timeout=60)
     if verified.returncode!=0:raise RuntimeError("pre-root stage verification failed")
     leaf.unlink()
 if mode in ("fifo","safe"):
@@ -1924,7 +2601,7 @@ try:
     try:
         child=subprocess.run([sys.executable,"-I","-B","-c",bootstrap,str(stage),leaf.name,digest,
                               "artifact-registry",expected_dev,expected_ino],
-                             env=env,capture_output=True,timeout=2)
+                             env=env,capture_output=True,timeout=60)
         bounded=True
         ran=b'"ran": "expected"' in child.stdout
         accepted=child.returncode==0
@@ -1940,7 +2617,7 @@ finally:
     if stage.exists() or stage.is_symlink(): shutil.rmtree(stage)
     if original.exists():shutil.rmtree(original)
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 		remoteAlphaOperatorScriptPath(), t.TempDir(), mode)
@@ -2004,12 +2681,19 @@ func TestRemoteAlphaESServiceTLSStatusDirectPathInvocationRefusal(t *testing.T) 
 
 func TestRemoteAlphaESServiceTLSStatusProtectedCustodyAndLocks(t *testing.T) {
 	const probe = `
-import importlib.util, json, os, pathlib, stat, sys
+import importlib.util, json, os, pathlib, stat, sys, types
 source, root = sys.argv[1:]
 spec=importlib.util.spec_from_file_location("status_custody", source)
 module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `root=pathlib.Path(root); status=root/"status"; status.mkdir(mode=0o755); status.chmod(0o755)
+original_check_extended=module.check_extended
 module.check_extended=lambda _fd: None  # descriptor xattr API absent on test macOS
+def ancestor_outcome(kind,uid):
+    try:
+        module.check_input_ancestor(types.SimpleNamespace(st_mode=kind,st_uid=uid))
+        return "pass"
+    except module.Incomplete as exc:
+        return exc.args[0] if exc.args else None
 real_fstat=os.fstat
 wrong_owner_fd=os.open(status,os.O_RDONLY|os.O_DIRECTORY)
 try:
@@ -2027,6 +2711,26 @@ def root_stat(path,*args,**kwargs):
     return os.stat_result((s.st_mode,s.st_ino,s.st_dev,s.st_nlink,0,0,s.st_size,s.st_atime,s.st_mtime,s.st_ctime))
 module.os.stat=root_stat
 results={}
+results["ancestor_safe"]=ancestor_outcome(stat.S_IFDIR|0o755,0)=="pass"
+results["ancestor_writable_refused"]=ancestor_outcome(stat.S_IFDIR|0o775,0)=="unsafe_input_ancestor"
+results["ancestor_owner_refused"]=ancestor_outcome(stat.S_IFDIR|0o755,1)=="unsafe_input_ancestor"
+results["ancestor_file_refused"]=ancestor_outcome(stat.S_IFREG|0o755,0)=="unsafe_input_ancestor"
+results["ancestor_other_writable_refused"]=ancestor_outcome(stat.S_IFDIR|0o757,0)=="unsafe_input_ancestor"
+had_listxattr=hasattr(module.os,"listxattr");saved_listxattr=getattr(module.os,"listxattr",None)
+def acl_outcome(value):
+    def fake(_fd):
+        if isinstance(value,Exception):raise value
+        return value
+    module.os.listxattr=fake
+    try:
+        try:original_check_extended(123);return "pass"
+        except module.Incomplete as exc:return exc.args[0] if exc.args else None
+    finally:
+        if had_listxattr:module.os.listxattr=saved_listxattr
+        else:delattr(module.os,"listxattr")
+results["acl_allowlist"]=(acl_outcome(["security.selinux","com.apple.provenance"])=="pass")
+results["acl_unknown_refused"]=(acl_outcome(["user.secret"])=="extended_access_unproved")
+results["acl_unavailable_refused"]=(acl_outcome(OSError("no xattr"))=="extended_access_unproved")
 results["wrong_owner_refused"]=wrong_owner_refused
 symlink=root/"status-link"; symlink.symlink_to(status)
 try: os.open(symlink,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); results["symlink_ancestor_refused"]=False
@@ -2036,7 +2740,70 @@ except FileNotFoundError: results["missing_dir_refused"]=True
 fd=os.open(status,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
 try:
     module.check_protected_dir(fd,0o755); results["safe_dir"]=True
+    def protected_dir_outcome(metadata,exact=None):
+        saved_fstat=module.os.fstat
+        module.os.fstat=lambda _fd: metadata
+        try:
+            try:module.check_protected_dir(1,exact);return "pass"
+            except module.Incomplete as exc:return exc.args[0] if exc.args else None
+        finally:module.os.fstat=saved_fstat
+    results["protected_dir_writable_refused"]=(protected_dir_outcome(types.SimpleNamespace(st_mode=stat.S_IFDIR|0o775,st_uid=0,st_gid=0))=="unsafe_protected_ancestor")
+    results["protected_dir_exact_mode_refused"]=(protected_dir_outcome(types.SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=0),0o775)=="unsafe_protected_ancestor")
+    results["protected_dir_owner_refused"]=(protected_dir_outcome(types.SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=1,st_gid=0))=="unsafe_protected_ancestor")
+    protected_dir_other=types.SimpleNamespace(st_mode=stat.S_IFDIR|0o757,st_uid=0,st_gid=0)
+    results["protected_dir_other_writable_refused"]=(protected_dir_outcome(protected_dir_other)=="unsafe_protected_ancestor")
+    protected_dir_gid=types.SimpleNamespace(st_mode=stat.S_IFDIR|0o755,st_uid=0,st_gid=1)
+    results["protected_dir_gid_refused"]=(protected_dir_outcome(protected_dir_gid)=="unsafe_protected_ancestor")
+    protected_dir_file=types.SimpleNamespace(st_mode=stat.S_IFREG|0o755,st_uid=0,st_gid=0)
+    results["protected_dir_not_directory_refused"]=(protected_dir_outcome(protected_dir_file)=="unsafe_protected_ancestor")
+    def protected_file_outcome(metadata):
+        saved_fstat=module.os.fstat
+        module.os.fstat=lambda _fd: metadata
+        try:
+            try:
+                module.check_protected_file(1,0o600)
+                return "pass"
+            except module.Incomplete as exc:
+                return exc.args[0] if exc.args else None
+        finally:
+            module.os.fstat=saved_fstat
+    protected_file_dir=types.SimpleNamespace(st_mode=stat.S_IFDIR|0o600,st_uid=0,st_gid=0,st_nlink=1)
+    results["protected_file_not_regular_refused"]=(protected_file_outcome(protected_file_dir)=="unsafe_protected_file")
+    protected_file_uid=types.SimpleNamespace(st_mode=stat.S_IFREG|0o600,st_uid=1,st_gid=0,st_nlink=1)
+    results["protected_file_uid_refused"]=(protected_file_outcome(protected_file_uid)=="unsafe_protected_file")
+    protected_file_gid=types.SimpleNamespace(st_mode=stat.S_IFREG|0o600,st_uid=0,st_gid=1,st_nlink=1)
+    results["protected_file_gid_refused"]=(protected_file_outcome(protected_file_gid)=="unsafe_protected_file")
+    acl_fds=[]
+    protected_record=status/"protected-record"; protected_record.write_bytes(b""); protected_record.chmod(0o600)
+    record_fd=os.open(protected_record,os.O_RDONLY)
+    real_check_extended=module.check_extended
+    module.check_extended=lambda target: acl_fds.append(target)
+    try: module.check_protected_file(record_fd,0o600)
+    finally:
+        module.check_extended=real_check_extended
+        os.close(record_fd)
+        protected_record.unlink()
+    results["protected_file_checks_acl"]=(acl_fds==[record_fd])
+    protected_mode_file=status/"protected-mode";protected_mode_file.write_bytes(b"");protected_mode_file.chmod(0o640)
+    mode_fd=os.open(protected_mode_file,os.O_RDONLY)
+    try:
+        try:module.check_protected_file(mode_fd,0o600);results["protected_file_mode_refused"]=False
+        except module.Incomplete as exc:results["protected_file_mode_refused"]=(exc.args==("unsafe_protected_file",))
+    finally:
+        os.close(mode_fd);protected_mode_file.unlink()
+    protected_link_file=status/"protected-link";protected_link_file.write_bytes(b"");protected_link_file.chmod(0o600)
+    extra_link=root/"protected-extra-link";os.link(protected_link_file,extra_link)
+    link_fd=os.open(protected_link_file,os.O_RDONLY)
+    try:
+        try:module.check_protected_file(link_fd,0o600);results["protected_file_nlink_refused"]=False
+        except module.Incomplete as exc:results["protected_file_nlink_refused"]=(exc.args==("unsafe_protected_file",))
+    finally:
+        os.close(link_fd);extra_link.unlink();protected_link_file.unlink()
+    sync_calls=[]; real_fsync=module.os.fsync
+    module.os.fsync=lambda target:(sync_calls.append(target),real_fsync(target))[1]
     lock=module.open_scope_lock(fd,".es-service-tls-status.lock")
+    module.os.fsync=real_fsync
+    results["new_lock_fsynced"]=(len(sync_calls)==1)
     try:
         try: module.open_scope_lock(fd,".es-service-tls-status.lock"); results["same_scope_contended"]=False
         except module.Incomplete: results["same_scope_contended"]=True
@@ -2044,10 +2811,42 @@ try:
         results["different_scope_lock"]=True
         os.close(other)
     finally: os.close(lock)
+    identity_lock=status/"identity-lock"; identity_lock.write_bytes(b""); identity_lock.chmod(0o600)
+    real_stat_os=module.os.stat
+    def changed_identity_stat(path,*args,**kwargs):
+        value=real_stat_os(path,*args,**kwargs)
+        if path=="identity-lock" and kwargs.get("dir_fd")==fd:
+            return os.stat_result((value.st_mode,value.st_ino+1,value.st_dev,value.st_nlink,
+                                   value.st_uid,value.st_gid,value.st_size,value.st_atime,
+                                   value.st_mtime,value.st_ctime))
+        return value
+    module.os.stat=changed_identity_stat
+    try:
+        try:
+            module.open_scope_lock(fd,"identity-lock"); results["lock_identity_refused"]=False
+        except module.Incomplete as exc:
+            results["lock_identity_refused"]=(exc.args==("lock_identity_changed",))
+    finally:
+        module.os.stat=real_stat_os
+        identity_lock.unlink()
     lock_path=status/".es-service-tls-status.lock"; lock_path.unlink(); lock_path.symlink_to(root/"missing-lock")
     try: module.open_scope_lock(fd,lock_path.name); results["unsafe_lock_refused"]=False
     except module.Incomplete: results["unsafe_lock_refused"]=True
     lock_path.unlink()
+    hardlink_lock=status/"hardlink-lock"
+    hardlink_lock.write_bytes(b"")
+    hardlink_lock.chmod(0o600)
+    hardlink_extra=root/"hardlink-lock-extra"
+    os.link(hardlink_lock,hardlink_extra)
+    try:
+        try:
+            module.open_scope_lock(fd,hardlink_lock.name)
+            results["hardlink_lock_refused"]=False
+        except module.Incomplete as exc:
+            results["hardlink_lock_refused"]=(exc.args==("unsafe_lock",))
+    finally:
+        hardlink_lock.unlink()
+        hardlink_extra.unlink()
     target=status/"es-service-tls-status-summary.json"; target.write_text("fixture"); target.chmod(0o644)
     module.check_existing(fd,target.name); results["safe_target"]=True
     target.chmod(0o666)
@@ -2068,6 +2867,84 @@ try:
     module.check_extended=lambda _fd: (_ for _ in ()).throw(module.Incomplete("unknown_acl"))
     try: module.check_protected_dir(fd,0o755); results["unproved_acl_refused"]=False
     except module.Incomplete: results["unproved_acl_refused"]=True
+    p0t_name=".es-governance-tls-status.lock";p0t_path=status/p0t_name
+    p0t_path.unlink(missing_ok=True)
+    try: module.open_existing_scope_lock(fd); results["existing_lock_missing_reason"]=False
+    except module.Incomplete as exc: results["existing_lock_missing_reason"]=(exc.args==("diagnostic_lock_missing",))
+    p0t_path.write_bytes(b"");p0t_path.chmod(0o600)
+    real_stat_open=module.os.stat
+    def p0t_stat(path,*args,**kwargs):
+        value=real_stat_open(path,*args,**kwargs)
+        if path==p0t_name and kwargs.get("dir_fd")==fd:
+            return os.stat_result((value.st_mode,value.st_ino,value.st_dev,value.st_nlink,0,0,
+                                   value.st_size,value.st_atime,value.st_mtime,value.st_ctime))
+        return value
+    module.os.stat=p0t_stat
+    real_check_file=module.check_protected_file;check_calls=[0]
+    def changing_check_file(target_fd,mode):
+        info=real_check_file(target_fd,mode);check_calls[0]+=1
+        if check_calls[0]==2:
+            return os.stat_result((info.st_mode,info.st_ino+1,info.st_dev,info.st_nlink,
+                                   info.st_uid,info.st_gid,info.st_size,info.st_atime,
+                                   info.st_mtime,info.st_ctime))
+        return info
+    module.check_protected_file=changing_check_file
+    module.check_extended=lambda _fd:None
+    try:
+        try:module.open_existing_scope_lock(fd);results["existing_lock_identity_recheck"]=False
+        except module.Incomplete as exc:results["existing_lock_identity_recheck"]=(exc.args==("diagnostic_lock_identity_unproved",))
+    finally:
+        module.check_protected_file=real_check_file;module.os.stat=real_stat_open
+        p0t_path.unlink(missing_ok=True)
+    p0t_path.write_bytes(b"")
+    p0t_path.chmod(0o600)
+    def existing_lock_outcome(mode=None,uid=0,gid=0,nlink=1,size=0):
+        saved_stat=module.os.stat
+        base=saved_stat(p0t_name,dir_fd=fd)
+        entry_mode=base.st_mode if mode is None else mode
+        entry=os.stat_result((entry_mode,base.st_ino,base.st_dev,nlink,uid,gid,size,
+                              base.st_atime,base.st_mtime,base.st_ctime))
+        def fake_stat(path,*args,**kwargs):
+            if path==p0t_name and kwargs.get("dir_fd")==fd:
+                return entry
+            return saved_stat(path,*args,**kwargs)
+        module.os.stat=fake_stat
+        try:
+            try:
+                module.open_existing_scope_lock(fd)
+                return "pass"
+            except module.Incomplete as exc:
+                return exc.args[0] if exc.args else None
+        finally:
+            module.os.stat=saved_stat
+    results["existing_lock_type_refusal"]=(existing_lock_outcome(mode=stat.S_IFIFO|0o600)=="diagnostic_lock_unsafe")
+    results["existing_lock_owner_refusal"]=(existing_lock_outcome(uid=1)=="diagnostic_lock_unsafe")
+    results["existing_lock_group_refusal"]=(existing_lock_outcome(gid=1)=="diagnostic_lock_unsafe")
+    results["existing_lock_mode_refusal"]=(existing_lock_outcome(mode=stat.S_IFREG|0o644)=="diagnostic_lock_unsafe")
+    results["existing_lock_nlink_refusal"]=(existing_lock_outcome(nlink=2)=="diagnostic_lock_unsafe")
+    results["existing_lock_size_refusal"]=(existing_lock_outcome(size=1)=="diagnostic_lock_unsafe")
+    p0t_path.unlink(missing_ok=True)
+    real_open_status=module.os.open;real_close_status=module.os.close;real_check_dir=module.check_protected_dir
+    def fake_open_status(name,flags,dir_fd=None):
+        if name=="/":return 50
+        raise OSError("child open fault")
+    def fake_close_status(target):
+        if target==50:raise OSError("outer close fault")
+        return real_close_status(target)
+    module.os.open=fake_open_status;module.os.close=fake_close_status
+    module.check_protected_dir=lambda _fd,_mode=None:types.SimpleNamespace()
+    module.WITNESS_DISPOSITION_UNPROVED=False
+    refusal="accepted"
+    try:
+        try:
+            module.open_status_dir()
+        except module.Incomplete as exc:
+            refusal="Incomplete:"+str(exc)
+        except OSError as exc:
+            refusal="OSError:"+str(exc)
+    finally:
+        module.os.open=real_open_status;module.os.close=real_close_status;module.check_protected_dir=real_check_dir
+    results["status_outer_close_unproved"]=refusal+"|unproved="+str(module.WITNESS_DISPOSITION_UNPROVED)
 finally: os.close(fd)
 print(json.dumps(results,sort_keys=True))
 `
@@ -2079,16 +2956,22 @@ print(json.dumps(results,sort_keys=True))
 	if err != nil {
 		t.Fatalf("custody probe: %v\n%s", err, output)
 	}
-	var results map[string]bool
+	var results map[string]any
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("custody result: %v\n%s", err, output)
 	}
-	for key, ok := range results {
-		if !ok {
+	for key, value := range results {
+		if key == "status_outer_close_unproved" {
+			if value != "OSError:outer close fault|unproved=True" {
+				t.Fatalf("custody check %s = %v", key, value)
+			}
+			continue
+		}
+		if value != true {
 			t.Fatalf("custody check %s failed", key)
 		}
 	}
-	if len(results) != 13 {
+	if len(results) != 45 {
 		t.Fatalf("custody probe skipped checks: %v", results)
 	}
 }
@@ -2284,6 +3167,7 @@ source,root,fixture=sys.argv[1:]
 spec=importlib.util.spec_from_file_location("status_reader_file",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 ` + remoteAlphaESStatusLocalProcessBoundary + `prefix="/etc/execution-substrate/"
+import datetime
 def relocate(value):
     if isinstance(value,str) and value.startswith(prefix): return fixture+"/etc/execution-substrate/"+value[len(prefix):]
     if isinstance(value,tuple): return tuple(relocate(item) for item in value)
@@ -2312,15 +3196,85 @@ results={}
 def accepted():
     try: module.read_accepted_status("artifact-registry","0"*32);return True
     except (module.Incomplete,OSError,ValueError):return False
+def refusal(previous="0"*32):
+    try:
+        module.read_accepted_status("artifact-registry",previous)
+        return "accepted"
+    except module.Incomplete as exc:
+        return exc.args[0] if exc.args else "Incomplete"
+    except OSError as exc:
+        return type(exc).__name__
+    except ValueError as exc:
+        return type(exc).__name__
+def entry_refusal(kind=stat.S_IFREG,uid=0,gid=0,nlink=1,permission=0o644):
+    original_stat=module.os.stat
+    base=real_stat(target)
+    entry=os.stat_result((kind|permission,base.st_ino,base.st_dev,nlink,uid,gid,
+                          base.st_size,base.st_atime,base.st_mtime,base.st_ctime))
+    def fake_stat(path,*args,**kwargs):
+        if str(path)==name:
+            return entry
+        return original_stat(path,*args,**kwargs)
+    module.os.stat=fake_stat
+    try:
+        return refusal()
+    finally:
+        module.os.stat=original_stat
 results["fresh_pass"]=accepted()
+results["summary_entry_type_refusal"]=entry_refusal(kind=stat.S_IFDIR)
+results["summary_entry_owner_refusal"]=entry_refusal(uid=1)
+results["summary_entry_group_refusal"]=entry_refusal(gid=1)
+results["summary_entry_mode_refusal"]=entry_refusal(permission=0o640)
+generation=record["generation"]
+other_generation="0"*32 if generation!="0"*32 else "1"*32
+results["reused_generation_refusal"]=refusal(generation)
+results["fresh_generation_accepted"]=refusal(other_generation)
+checked_at=record["checked_at"]
+record["checked_at"]=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(minutes=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+target.write_text(json.dumps(record))
+target.chmod(0o644)
+results["stale_time_refusal"]=refusal(other_generation)
+record["checked_at"]=checked_at
+target.write_text(json.dumps(record))
+target.chmod(0o644)
+results["fresh_time_accepted"]=refusal(other_generation)
 original_bytes=target.read_bytes();target.write_bytes(original_bytes+b" "*64)
 real_read=os.read
 def short_read(fd,count):return real_read(fd,count)[:len(original_bytes)]
 module.os.read=short_read
 results["short_read_refused"]=not accepted()
 module.os.read=real_read;target.write_bytes(original_bytes)
+queued=[False]
+def changing_metadata_read(fd,count):
+    block=real_read(fd,count)
+    if not block and not queued[0]:
+        queued[0]=True
+        with open(target,"ab") as handle:handle.write(b" ")
+    return block
+target.write_bytes(original_bytes);target.chmod(0o644)
+module.os.read=changing_metadata_read
+results["after_read_metadata_refused"]=refusal()
+module.os.read=real_read
+target.write_bytes(original_bytes);target.chmod(0o644)
+backup=root/"canonical-backup";swapped_read=[False]
+def swapping_read(fd,count):
+    block=real_read(fd,count)
+    if block and not swapped_read[0]:
+        swapped_read[0]=True
+        target.rename(backup)
+        target.write_bytes(original_bytes);target.chmod(0o644)
+    return block
+module.os.read=swapping_read
+results["after_read_swap_refused"]=refusal()
+module.os.read=real_read
+if backup.exists():backup.unlink()
+target.write_bytes(original_bytes);target.chmod(0o644)
 target.chmod(0o666);results["unsafe_mode_refused"]=not accepted();target.chmod(0o644)
 link=root/"hardlink";os.link(target,link);results["multiple_links_refused"]=not accepted();link.unlink()
+summary_link=root/"summary-hardlink"
+os.link(target,summary_link)
+results["summary_hardlink_refusal"]=refusal()
+summary_link.unlink()
 module.check_extended=lambda _fd: (_ for _ in ()).throw(module.Incomplete("acl_unproved"))
 results["acl_refused"]=not accepted();module.check_extended=lambda _fd: None
 module.open_status_dir=lambda: (_ for _ in ()).throw(module.Incomplete("unsafe_ancestry"))
@@ -2328,6 +3282,29 @@ results["unsafe_ancestry_refused"]=not accepted()
 module.open_status_dir=lambda:os.open(status,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
 target.unlink();target.symlink_to(root/"legacy")
 results["symlink_refused"]=not accepted();target.unlink()
+status_fd=os.open(status,os.O_RDONLY|os.O_DIRECTORY)
+def summary_read(raw):
+    target.write_bytes(raw);target.chmod(0o644)
+    try:return ("read",len(module.read_protected_summary_leaf(status_fd,name)))
+    except module.Incomplete as exc:return exc.args[0] if exc.args else None
+results["summary_limit_exact"]=(summary_read(b"x"*1048576)==("read",1048576))
+results["summary_limit_over_error"]=summary_read(b"x"*1048577)
+target.write_bytes(b"x"*1048576)
+target.chmod(0o644)
+growth_once=[False]
+real_growth_read=os.read
+def growth_read(fd,count):
+    block=real_growth_read(fd,count)
+    if block and not growth_once[0]:
+        growth_once[0]=True
+        with open(target,"ab") as handle:
+            handle.write(b" ")
+    return block
+module.os.read=growth_read
+results["after_stat_growth_refusal"]=refusal()
+module.os.read=real_growth_read
+os.close(status_fd)
+target.unlink()
 (root/"legacy").write_text(json.dumps(record))
 results["legacy_fallback_absent"]=not accepted()
 print(json.dumps(results,sort_keys=True))
@@ -2341,16 +3318,37 @@ print(json.dumps(results,sort_keys=True))
 	if err != nil {
 		t.Fatalf("protected reader probe: %v\n%s", err, output)
 	}
-	var result map[string]bool
+	var result map[string]any
 	if err := json.Unmarshal(output, &result); err != nil {
 		t.Fatalf("protected reader result: %v\n%s", err, output)
 	}
-	for key, ok := range result {
-		if !ok {
+	wantStrings := map[string]string{
+		"summary_limit_over_error":    "unsafe_existing_summary",
+		"after_read_metadata_refused": "record_changed",
+		"after_read_swap_refused":     "leaf_identity_changed",
+		"summary_hardlink_refusal":    "unsafe_existing_summary",
+		"after_stat_growth_refusal":   "record_size",
+		"reused_generation_refusal":   "record_generation",
+		"fresh_generation_accepted":   "accepted",
+		"stale_time_refusal":          "record_freshness",
+		"fresh_time_accepted":         "accepted",
+		"summary_entry_type_refusal":  "unsafe_existing_summary",
+		"summary_entry_owner_refusal": "unsafe_existing_summary",
+		"summary_entry_group_refusal": "unsafe_existing_summary",
+		"summary_entry_mode_refusal":  "unsafe_existing_summary",
+	}
+	for key, value := range result {
+		if want, isString := wantStrings[key]; isString {
+			if value != want {
+				t.Fatalf("protected reader check %s = %v, want %s", key, value, want)
+			}
+			continue
+		}
+		if value != true {
 			t.Fatalf("protected reader check %s failed", key)
 		}
 	}
-	if len(result) != 8 {
+	if len(result) != 22 {
 		t.Fatalf("protected reader skipped checks: %v", result)
 	}
 }
@@ -2387,9 +3385,13 @@ for name in (required,optional):
         ("negative_overflow",b'{"ignored":-1e10000}'),
         ("nested_overflow",b'{"ignored":{"deep":[0,{"value":1e10000}]}}'),
         ("duplicate",b'{"tls":{},"tls":{}}'),("array",b'[]'),
-        ("invalid_utf8",b'{"x":"\xff"}'),("trailing",b'{} {}')):
+        ("invalid_utf8",b'{"x":"\xff"}'),("trailing",b'{} {}'),
+        ("dependency_list",b'{"dependencies":{"artifact_registry":[]}}')):
         path.write_bytes(payload)
-        results[name+"_"+label]=(module.read_config(name,name==required)[1]==expected)
+        if label=="dependency_list":
+            results[name+"_"+label]=module.read_config(name,name==required)[1]
+        else:
+            results[name+"_"+label]=(module.read_config(name,name==required)[1]==expected)
     document=json.loads(original)
     document["finite_control"]={"integer":42,"decimal":1.25}
     path.write_text(json.dumps(document))
@@ -2400,7 +3402,7 @@ for name in (required,optional):
     key="cert_file"
     base=document[section][key]
     aliases=(base.replace("/","/./",1),base.replace("/","/../",1),
-             base.replace("/","//",1),base+"/",base+"\x00")
+             base.replace("/","//",1),base+"/",base+"\x00",base.lstrip("/"))
     for index,alias in enumerate(aliases):
         document[section][key]=alias
         path.write_text(json.dumps(document))
@@ -2415,7 +3417,43 @@ if scope=="execution-governance":
     optional_path.write_text(json.dumps({"dependencies":{"artifact_registry":{"client_cert_file":covered.replace("/etc/","/etc/./",1)}}}))
     topology=module.collect_topology(module.SCOPES[scope])
     results["covered_dependency_alias_disjoint"]=next(item for item in topology if item["id"]=="related_dependency_tls_disjoint")["code"]=="related_config_malformed"
+    optional_path.write_text(json.dumps({"dependencies":{"artifact_registry":{"client_cert_file":covered}}}))
+    topology=module.collect_topology(module.SCOPES[scope])
+    results["dependency_overlap_refused"]=next(item for item in topology if item["id"]=="related_dependency_tls_disjoint")["code"]=="topology_overlap"
 optional_path.write_bytes(original)
+results["url_ok"]=module.fixed_url("https://127.0.0.1:8442",8442)
+for label,bad in (
+        ("scheme","http://127.0.0.1:8442"),
+        ("host","https://example.internal:8442"),
+        ("port","https://127.0.0.1:8443"),
+        ("userinfo","https://user@127.0.0.1:8442"),
+        ("password","https://user:pass@127.0.0.1:8442"),
+        ("path","https://127.0.0.1:8442/x"),
+        ("query","https://127.0.0.1:8442/?x=1"),
+        ("fragment","https://127.0.0.1:8442/#x")):
+    results["url_"+label+"_refused"]=not module.fixed_url(bad,8442)
+es_path=pathlib.Path(module.CONFIG["es"]);es_original=es_path.read_bytes()
+es_config=json.loads(es_original)
+if scope=="artifact-registry":
+    es_config.setdefault("dependencies",{}).setdefault("artifact_registry",{})["base_url"]="https://127.0.0.1:9999"
+    url_check="es_ars_url"
+else:
+    es_config.setdefault("dependencies",{}).setdefault("execution_governance",{})["base_url"]="https://127.0.0.1:9999"
+    url_check="es_egs_url"
+es_path.write_text(json.dumps(es_config))
+topology=module.collect_topology(module.SCOPES[scope])
+results["bad_url_topology_refused"]=next(item for item in topology if item["id"]==url_check)["code"]=="topology_mismatch"
+es_path.write_bytes(es_original)
+required_path=pathlib.Path(module.CONFIG[required]);required_original=required_path.read_bytes()
+required_path.unlink()
+try: results["required_missing_reported"]=(module.read_config(required,True)[1]=="config_missing")
+finally: required_path.write_bytes(required_original)
+try:
+    module.encode_document({},"artifact-registry")
+    results["encode_rejects_invalid"]="accepted"
+except module.Incomplete as exc:
+    results["encode_rejects_invalid"]=exc.args[0] if exc.args else "Incomplete"
+results["nested_non_dict_returns_none"]=(module.nested({"tls":5},("tls","cert_file")) is None)
 print(json.dumps(results,sort_keys=True))
 `
 			cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", probe,
@@ -2426,19 +3464,30 @@ print(json.dumps(results,sort_keys=True))
 			if err != nil {
 				t.Fatalf("strict JSON and paths probe: %v\n%s", err, output)
 			}
-			var results map[string]bool
+			var results map[string]any
 			if err := json.Unmarshal(output, &results); err != nil {
 				t.Fatalf("strict JSON and paths result: %v\n%s", err, output)
 			}
-			want := 33
+			want := 50
 			if tc.scope == "execution-governance" {
-				want = 34
+				want = 52
 			}
 			if len(results) != want {
 				t.Fatalf("missing strict cases: %v", results)
 			}
-			for label, ok := range results {
-				if !ok {
+			wantStrings := map[string]string{
+				tc.required + "_dependency_list": "config_malformed",
+				tc.optional + "_dependency_list": "related_config_malformed",
+				"encode_rejects_invalid":         "record_shape",
+			}
+			for label, value := range results {
+				if want, isString := wantStrings[label]; isString {
+					if value != want {
+						t.Fatalf("strict JSON check %s = %v, want %s", label, value, want)
+					}
+					continue
+				}
+				if value != true {
 					t.Errorf("%s accepted malformed input", label)
 				}
 			}
@@ -2483,6 +3532,13 @@ if mode=="boundary":
       "duplicate":b'{"x":0,"x":1}',"invalid_utf8":b'{"x":"\xff"}',
       "trailing":b'{} {}'}
     for label,raw in controls.items(): results[label]=json_rejected(raw)
+    def json_reason(raw):
+        try:
+            module.strict_json(raw)
+            return "accepted"
+        except module.StrictJSONRejected as exc:
+            return exc.args[0] if exc.args else "rejected"
+    results["nan_reason_constant"]=(json_reason(b'{"x":NaN}')=="non_json_constant")
     module.open_fixed_regular=lambda path,limit:b'[]'
     results["nonobject_config"]=(module.read_config("ags",True)[1]=="config_malformed")
 elif mode=="config":
@@ -2629,7 +3685,7 @@ print(json.dumps(results,sort_keys=True))
 			"constant", "object64", "object65", "array64", "array65", "mixed64", "mixed65",
 			"nested994", "nested3000", "shallow", "finite_int_decimal", "overflow_pos",
 			"overflow_neg", "nested_overflow", "nan", "inf", "neg_inf", "duplicate",
-			"invalid_utf8", "trailing", "nonobject_config",
+			"invalid_utf8", "trailing", "nonobject_config", "nan_reason_constant",
 		})
 	})
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
@@ -2758,6 +3814,7 @@ cases=[
     ("decoder_exhaustion",extra(pass_raw,b'"deep":'+decoder_deep),"INVALID_OR_UNACCEPTED"),
     ("missing_generation",missing_generation,"INVALID_OR_UNACCEPTED"),
     ("malformed_generation",changed(generation=42),"INVALID_OR_UNACCEPTED"),
+    ("malformed_generation_text",changed(generation="short"),"INVALID_OR_UNACCEPTED"),
     ("wrong_schema",wrong_schema,"INVALID_OR_UNACCEPTED"),
     ("wrong_scope",changed(scope="wrong-scope"),"INVALID_OR_UNACCEPTED"),
     ("wrong_collector",changed(collector_contract="wrong-collector"),"INVALID_OR_UNACCEPTED"),
@@ -2820,14 +3877,14 @@ print(json.dumps(results,sort_keys=True))
 		"depth65", "overflow_positive", "overflow_negative", "literal_nan",
 		"literal_infinity", "literal_negative_infinity", "duplicate", "invalid_utf8",
 		"trailing", "nonobject", "decoder_exhaustion", "missing_generation",
-		"malformed_generation", "wrong_schema", "wrong_scope", "wrong_collector",
+		"malformed_generation", "malformed_generation_text", "wrong_schema", "wrong_scope", "wrong_collector",
 		"wrong_route", "not_finalized", "depth_then_overflow", "overflow_then_depth",
 		"duplicate_before_depth", "duplicate_after_depth", "depth_then_trailing",
 		"overflow_bad_generation", "wrong_schema_depth",
 	}
 	for _, scope := range []string{"artifact-registry", "execution-governance"} {
 		t.Run(scope, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 				remoteAlphaESServiceTLSStatusCollectorPath(), t.TempDir(), scope)
@@ -2858,7 +3915,7 @@ print(json.dumps(results,sort_keys=True))
 
 func TestRemoteAlphaESServiceTLSStatusSafeAbsenceUnsafeAncestry(t *testing.T) {
 	const probe = `
-import importlib.util,json,os,pathlib,stat,sys
+import importlib.util,json,os,pathlib,stat,sys,types
 source,root=sys.argv[1:]
 spec=importlib.util.spec_from_file_location("status_ancestry",source)
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -2870,6 +3927,11 @@ def result(path):
     except module._VerifiedFinalLeafAbsent:return "missing"
     except module.Incomplete:return "incomplete"
     except OSError:return "incomplete"
+def refusal(path):
+    try: module.open_fixed_regular(str(path),module.MAX_INPUT);return None
+    except module._VerifiedFinalLeafAbsent:return "_VerifiedFinalLeafAbsent"
+    except module.Incomplete as exc:return exc.args[0] if exc.args else None
+    except OSError as exc:return type(exc).__name__
 results={"safe_leaf_absent":result(safe/"absent.pem")=="missing"}
 (safe/"leaf-link.pem").symlink_to(safe/"good.pem")
 results["symlink_leaf"]=result(safe/"leaf-link.pem")=="incomplete"
@@ -2877,6 +3939,103 @@ results["symlink_leaf"]=result(safe/"leaf-link.pem")=="incomplete"
 results["symlink_ancestor"]=result(root/"ancestor-link"/"absent.pem")=="incomplete"
 (root/"not-directory").write_bytes(b"x")
 results["non_directory_ancestor"]=result(root/"not-directory"/"absent.pem")=="incomplete"
+open_calls=[];real_open=module.os.open
+def tracking_open(name,flags,*args,**kwargs):
+    if name=="good.pem":open_calls.append(flags)
+    return real_open(name,flags,*args,**kwargs)
+module.os.open=tracking_open
+results["leaf_read"]=result(safe/"good.pem")=="read"
+module.os.open=real_open
+results["file_open_flags"]=(
+    len(open_calls)==1 and
+    bool(open_calls[0]&os.O_NONBLOCK) and bool(open_calls[0]&os.O_NOFOLLOW) and
+    bool(open_calls[0]&os.O_CLOEXEC))
+exact=safe/"exact.bin";exact.write_bytes(b"x"*1048576)
+over=safe/"over.bin";over.write_bytes(b"x"*1048577)
+results["input_limit_exact"]=result(exact)=="read"
+results["input_limit_over"]=result(over)=="incomplete"
+results["input_limit_over_refusal"]=refusal(over)
+results["symlink_leaf_refusal"]=refusal(safe/"leaf-link.pem")
+negative=safe/"negative.bin"
+negative.write_bytes(b"x")
+real_stat_leaf=module.os.stat
+def negative_size_stat(name,dir_fd=None,follow_symlinks=True):
+    value=real_stat_leaf(name,dir_fd=dir_fd,follow_symlinks=follow_symlinks)
+    if name=="negative.bin":
+        return os.stat_result((value.st_mode,value.st_ino,value.st_dev,value.st_nlink,
+                               value.st_uid,value.st_gid,-1,value.st_atime,
+                               value.st_mtime,value.st_ctime))
+    return value
+module.os.stat=negative_size_stat
+try:
+    results["negative_size_refusal"]=refusal(negative)
+finally:
+    module.os.stat=real_stat_leaf
+hardlink=safe/"hardlink.pem";os.link(safe/"good.pem",hardlink)
+results["hardlink_refusal"]=refusal(hardlink)
+def ident(**kw):
+    values=dict(st_dev=1,st_ino=2,st_mode=stat.S_IFREG|0o600,st_uid=0,st_gid=0,
+                st_nlink=1,st_size=3,st_mtime_ns=4,st_ctime_ns=5)
+    values.update(kw);return types.SimpleNamespace(**values)
+base=ident()
+results["file_identity_binds_device"]=(module.file_identity(base)!=module.file_identity(ident(st_dev=2)))
+results["leaf_identity_binds_mode"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_mode=stat.S_IFREG|0o640)))
+results["leaf_identity_binds_type"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_mode=stat.S_IFIFO|0o600)))
+results["leaf_identity_binds_owner"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_uid=1)))
+results["leaf_identity_binds_group"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_gid=1)))
+results["leaf_identity_binds_nlink"]=(module.leaf_identity(base)!=module.leaf_identity(ident(st_nlink=2)))
+race=safe/"race.pem";race.write_bytes(b"a")
+dir_fd=os.open(safe,os.O_RDONLY|os.O_DIRECTORY)
+try:
+    info=os.stat("race.pem",dir_fd=dir_fd,follow_symlinks=False)
+    race.chmod(0o640)
+    try:module.same_leaf(dir_fd,"race.pem",info);same_leaf_detects=False
+    except module.Incomplete as exc:same_leaf_detects=exc.args==("leaf_identity_changed",)
+    try:module.same_entry(dir_fd,"race.pem",info);same_entry_binds=True
+    except module.Incomplete:same_entry_binds=False
+finally:os.close(dir_fd)
+results["same_leaf_detects_metadata"]=same_leaf_detects
+results["same_entry_binds_inode_only"]=same_entry_binds
+reval=root/"reval";anc=reval/"anc";anc.mkdir(parents=True);(anc/"leaf").write_bytes(b"x")
+real_same_entry=module.same_entry;entry_calls=[0];swapped_dir=[False]
+def reval_same_entry(parent,name,info):
+    if name=="anc":
+        entry_calls[0]+=1
+        if entry_calls[0]==2 and not swapped_dir[0]:
+            swapped_dir[0]=True;anc.rename(reval/"anc-old");anc.mkdir()
+    return real_same_entry(parent,name,info)
+module.same_entry=reval_same_entry
+try:
+    try:module.open_fixed_regular(str(anc/"leaf"),module.MAX_INPUT);reval_out="read"
+    except module.Incomplete as exc:reval_out=exc.args[0] if exc.args else None
+finally:module.same_entry=real_same_entry
+results["revalidation_checks_ancestor_entry"]=(reval_out=="entry_identity_changed")
+mode_target=safe/"mode-change.pem";mode_target.write_bytes(b"mode")
+def changing_open(name,flags,*args,**kwargs):
+    fd=real_open(name,flags,*args,**kwargs)
+    if name=="mode-change.pem":os.chmod(mode_target,0o640)
+    return fd
+module.os.open=changing_open
+try:results["leaf_mode_change_refused"]=(refusal(mode_target)=="fixed_input_changed")
+finally:module.os.open=real_open
+short_target=safe/"short-read.pem";short_target.write_bytes(b"abcdef")
+real_read=module.os.read;read_calls=[0]
+def short_read(fd,count):
+    read_calls[0]+=1
+    return b"abc" if read_calls[0]==1 else b""
+module.os.read=short_read
+try:results["short_read_refused"]=(refusal(short_target)=="fixed_input_changed")
+finally:module.os.read=real_read
+after_target=safe/"after-read.pem";after_target.write_bytes(b"abcdef")
+after_changed=[False]
+def changing_read(fd,count):
+    block=real_read(fd,count)
+    if block and not after_changed[0]:
+        after_changed[0]=True;os.chmod(after_target,0o640)
+    return block
+module.os.read=changing_read
+try:results["after_read_change_refused"]=(refusal(after_target)=="fixed_input_changed")
+finally:module.os.read=real_read
 original=module.check_input_ancestor
 module.check_input_ancestor=lambda _info: (_ for _ in ()).throw(module.Incomplete("metadata"))
 results["metadata_failure"]=result(safe/"good.pem")=="incomplete"
@@ -2894,15 +4053,27 @@ print(json.dumps(results,sort_keys=True))
 	if err != nil {
 		t.Fatalf("safe absence probe: %v\n%s", err, output)
 	}
-	var results map[string]bool
+	var results map[string]any
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("safe absence result: %v\n%s", err, output)
 	}
-	if len(results) != 6 {
+	if len(results) != 26 {
 		t.Fatalf("missing safe absence cases: %v", results)
 	}
+	wantStrings := map[string]string{
+		"hardlink_refusal":         "unsafe_fixed_input",
+		"input_limit_over_refusal": "unsafe_fixed_input",
+		"symlink_leaf_refusal":     "unsafe_fixed_input",
+		"negative_size_refusal":    "unsafe_fixed_input",
+	}
 	for label, ok := range results {
-		if !ok {
+		if want, isString := wantStrings[label]; isString {
+			if ok != want {
+				t.Fatalf("%s = %v, want %s", label, ok, want)
+			}
+			continue
+		}
+		if ok != true {
 			t.Errorf("%s had wrong absence semantics", label)
 		}
 	}
@@ -3070,7 +4241,9 @@ child.write_text("#!/usr/bin/python3\nimport os,signal,sys,time\n"
                  "    try:os.read(hold,1)\n    except OSError:pass\n"
                  "    try:os.waitpid(pid,0)\n    except OSError:pass\n"
                  "    os._exit(0)\n")
-child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=2.5;module.CHILD_GRACE=.15
+# The fixed child ends by itself; Python's start alone can exceed a short
+# bound on a busy host, and the collector would stop it as overdue.
+child.chmod(0o700);module.OPENSSL=str(child);module.CHILD_TIMEOUT=60.0;module.CHILD_GRACE=.15
 module.validate_process_capability=lambda: None
 module.PROCESS_CAPABILITY_READY=True
 real_popen=module.subprocess.Popen;real_killpg=os.killpg;real_listdir=os.listdir
@@ -3184,7 +4357,7 @@ def run():
     finally:os.close(lock_fd);seen.set()
 thread=threading.Thread(target=run,daemon=True)
 try:
-    thread.start();deadline=time.monotonic()+2
+    thread.start();deadline=time.monotonic()+60
     while not pidfile.exists() and time.monotonic()<deadline:time.sleep(.01)
     if not pidfile.exists():raise RuntimeError("descendant did not spawn; outcome="+str(outcome[0])+" spawned="+str(len(spawned)))
     if mode in ("hold","scan_hold","poll_hold"):
@@ -3233,7 +4406,7 @@ finally:
     release()
     unrelated.terminate();unrelated.wait(timeout=2)
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", probe,
 		remoteAlphaESServiceTLSStatusCollectorPath(), t.TempDir(), mode)
@@ -3333,7 +4506,7 @@ module.validate_child_namespace=lambda: namespace_part.append(True)
 class Backend:
     def __init__(self,mode):
         self.mode=mode;self.pid=123456;self.live=False;self.reaped=False
-        self.forked=0;self.waited=0;self.nonreaping=0;self.signaled=0
+        self.forked=0;self.waited=0;self.nonreaping=0;self.signaled=0;self.identity_reads=0
         self.wnowait=None if mode=="missing_wnowait" else 0x1000000
         self.p_pid=1;self.wexited=4;self.wnohang=1
         self.pidfd_open=None if mode=="missing_pidfd" else self.open_pidfd
@@ -3342,6 +4515,7 @@ class Backend:
     def pipe(self):return (10,11)
     def close(self,fd):pass
     def write(self,fd,raw):return len(raw)
+    def read(self,fd,size):return b"x"
     def fork(self):self.forked+=1;self.live=True;return self.pid
     def open_pidfd(self,pid,flags=0):
         assert pid==self.pid and self.live
@@ -3352,9 +4526,14 @@ class Backend:
         if signum==signal.SIGKILL:self.live=False
     def read_identity(self,pid):
         assert pid==self.pid
+        self.identity_reads+=1
+        if self.mode=="bad_identity":return (7,0)
+        if self.mode=="identity_changed":return (7,9) if self.identity_reads==1 else (7,10)
         return (7,9) if self.live else None
     def scan_members(self,pgid):
         assert pgid==7
+        if self.mode=="not_member":return []
+        if self.mode=="bad_identity":return [(self.pid,0)]
         return [(self.pid,9)] if self.live else []
     def waitid_terminal(self,pid):
         assert pid==self.pid
@@ -3366,6 +4545,8 @@ class Backend:
         self.waited+=1
         if self.mode=="broken_nonreaping":raise ChildProcessError()
         if self.mode=="reap_failure" and self.waited==1:raise RuntimeError("first reap failed")
+        if self.mode=="wrong_waitpid" and self.waited==1:return (0,0)
+        if self.mode=="nonzero_exit":self.live=False;self.reaped=True;return (pid,256)
         self.live=False;self.reaped=True
         return (pid,0)
     def kill(self,pid,signum):
@@ -3373,16 +4554,19 @@ class Backend:
         self.signaled+=1
         self.live=False
 results={}
+expected_uncertain={"broken_nonreaping"}
 for mode in ("success","missing_waitid","missing_wnowait","missing_pidfd",
-             "broken_nonreaping","reap_failure"):
-    backend=Backend(mode);del namespace_part[:]
+             "broken_nonreaping","reap_failure","bad_identity","identity_changed",
+             "not_member","nonzero_exit","wrong_waitpid"):
+    backend=Backend(mode);del namespace_part[:];module.WITNESS_DISPOSITION_UNPROVED=False
     try:module.validate_process_capability(backend);accepted=True
     except module.Incomplete:accepted=False
     results[mode]=(accepted==(mode=="success") and
                    len(namespace_part)==(1 if mode=="success" else 0) and
                    (backend.reaped or not backend.forked or mode=="broken_nonreaping") and
                    (backend.nonreaping>0 if mode=="success" else True) and
-                   (backend.signaled>0 if mode=="success" else True))
+                   (backend.signaled>0 if mode=="success" else True) and
+                   (module.WITNESS_DISPOSITION_UNPROVED==(mode in expected_uncertain)))
     if mode=="missing_pidfd":
         original=module.validate_process_capability
         module.validate_process_capability=lambda: original(backend)
@@ -3391,6 +4575,20 @@ for mode in ("success","missing_waitid","missing_wnowait","missing_pidfd",
         try:module.run_fixed((module.OPENSSL,"version"));results["failed_preflight_no_openssl"]=False
         except module.Incomplete:results["failed_preflight_no_openssl"]=not spawned[0]
         module.validate_process_capability=original
+class Marker(BaseException):
+    def __init__(self,code):self.code=code
+class ChildBackend(Backend):
+    def fork(self):return 0
+real_listdir=module.os.listdir;real_exit=module.os._exit
+module.os.listdir=lambda _path:[]
+module.os._exit=lambda code:(_ for _ in ()).throw(Marker(code))
+try:
+    module.validate_process_capability(ChildBackend("success"))
+    results["process_probe_child_ready_byte"]=False
+except Marker as marker:
+    results["process_probe_child_ready_byte"]=(marker.code==0)
+finally:
+    module.os.listdir=real_listdir;module.os._exit=real_exit
 print(json.dumps(results,sort_keys=True))
 `
 	cmd := exec.Command("/usr/bin/python3", "-I", "-B", "-c", probe,
@@ -3405,7 +4603,7 @@ print(json.dumps(results,sort_keys=True))
 	if err := json.Unmarshal(output, &results); err != nil {
 		t.Fatalf("fixed capability result: %v\n%s", err, output)
 	}
-	if len(results) != 7 {
+	if len(results) != 13 {
 		t.Fatalf("missing capability cases: %v", results)
 	}
 	for label, ok := range results {

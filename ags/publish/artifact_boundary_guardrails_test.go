@@ -2,10 +2,7 @@ package publish
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,20 +11,12 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/ags/sign"
 	arscontract "execution-substrate/ars/contract"
 	"execution-substrate/internal/contracts/evidence"
 )
 
 func TestPublicationOutputProducesSignedEvidenceAndRuntimeDiscovery(t *testing.T) {
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate signing key: %v", err)
-	}
-	signer, err := sign.NewEd25519Signer("ags-artifact-fact-signer", hex.EncodeToString(privateKey), hex.EncodeToString(publicKey))
-	if err != nil {
-		t.Fatalf("build signer: %v", err)
-	}
+	publicKey, signer := newTestSigner(t, "ags-artifact-fact-signer")
 
 	uploaded := map[string][]byte{}
 	var registerRequest arscontract.RegisterArtifactRequest

@@ -108,10 +108,8 @@ on implemented behavior.
   `authority_handoff.runtime_config_refs`, ARS blob storage/read mechanics,
   `workload_vault_auth.default_mode`, E0/E1 runtime-config docs, and E1
   startup-guarantee tests do not own runtime identity or credentials.
-- CGS authorize output, `id.conf`, `policy.id_conf_path`,
-  `audit.policy_version`, CGS v1/v2 design docs, EGS `publication.version`,
-  EGS unsigned publication metadata, and AGS `policy_decisions` do not own
-  runtime identity or credentials.
+- EGS `publication.version`, EGS unsigned publication metadata, and AGS
+  `policy_decisions` do not own runtime identity or credentials.
 - ES retained bundles, `outcome_evidence`, `authority_handoff`, IM profiles,
   support bundles, logs, traces, reports, `.out` artifacts, and CP
   review/approval/checkpoint/finalization state are evidence/projection only.
@@ -120,11 +118,6 @@ on implemented behavior.
 
 None of the following are runtime-identity or credential authority:
 
-- CGS authorize output
-- `id.conf`
-- `policy.id_conf_path`
-- `audit.policy_version`
-- CGS v1/v2 design docs
 - EGS `publication.version`
 - EGS unsigned publication metadata
 - AGS `policy_decisions`
@@ -176,9 +169,7 @@ would touch:
 - submit, status, log, result, or cancel behavior
 - runtime-config schema/source files or ownership
 - ARS blob APIs
-- CGS or EGS behavior
-- `id.conf` grammar or policy evaluation
-- ES-to-CGS dependency
+- EGS behavior
 - `EXEC_WORKLOAD_IDENTITY_ENDPOINT` behavior
 - SPIRE/Vault handoff implementation
 - reserved runtime paths
@@ -265,10 +256,10 @@ F1 replaces this with:
   identity part of F1 lands.
 - Workload identities are never callers. The caller authentication contract
   refuses every caller whose path is `workload` or starts with `workload/`
-  (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS, CGS
-  and ES alike, including the reserved per-run paths. A later design that
-  lets a workload call a service must change that rule explicitly. This part
-  is implemented: WI-3a landed it, and the refusal ignores letter case.
+  (`.docs/system_overview/contracts.md`, section 3A), for ARS, AGS, EGS and ES
+  alike, including the reserved per-run paths. A later design that lets a
+  workload call a service must change that rule explicitly. This part is
+  implemented: WI-3a landed it, and the refusal ignores letter case.
 
 ### 11.3 Who picks the name
 
@@ -318,6 +309,13 @@ F1 replaces this with:
 - An identity is handed off only when the run's egress lane reaches the
   workload-zone Vault. ES startup refuses a rule that pairs an identity with a
   lane that does not.
+- A run on the agent runtime profile, `agent/v1`, already gets no identity
+  handoff today, before WI-3: it is the first run without one, in the form
+  this section describes. ES startup refuses to grant it a lane that reaches
+  the workload-zone Vault, so that it needs no named identity to be cut off
+  from Vault. The contract is `.docs/execution_lifecycle/contracts.md`,
+  sections 5B and 6 (agent runtime profile). WI-3 decides whether an agent run
+  may be granted an identity, and replaces that refusal in the same change.
 
 ### 11.6 The helper checks the identity it serves
 
@@ -345,8 +343,9 @@ F1 replaces this with:
   difference, the same as such an entry.
 - The SPIRE agent enables the Docker workload attestor. That attestor reads
   container labels through the Docker API, which is root-equivalent access.
-  How the agent gets that access, and how it is limited, is decided and
-  red-teamed in the identity pull request.
+  How the agent gets that access, and how it is limited, is designed in
+  `.docs/system_overview/named_workload_identities.md`, section 4, and
+  red-teamed in the pull request that builds it.
 - Each name gets a Vault JWT role and a Vault policy, both named
   `workload-<name>`, with `bound_subject` set to the name's exact SPIFFE ID
   and explicit `token_ttl`, `token_max_ttl` and `token_bound_cidrs`. The
@@ -579,7 +578,7 @@ F1 keeps a path to per-run identities that adds pieces and removes no code:
 
 The ID layout of section 11.2, the realization seam of section 11.4, the
 expected-ID string of section 11.6, the realized ID string in durable formats
-(section 11.10, WI-5) and the `<name>/shared/` folder are what keep that path
+(section 11.10, WI-3) and the `<name>/shared/` folder are what keep that path
 open.
 
 ### 11.9 What F1 does not change
@@ -609,7 +608,11 @@ open.
   that describe an endpoint or a Vault login are absent: that run's response
   loses fields it carries today. The identity pull request records the exact
   shape, including `authority_path`, in
-  `.docs/execution_lifecycle/contracts.md` before it changes code.
+  `.docs/execution_lifecycle/contracts.md` before it changes code. `agent/v1`
+  runs, which never had an identity, carry the shape for a run without one
+  from the start (`.docs/execution_lifecycle/contracts.md`, section 7), so no
+  consumer loses a field there. The identity pull request extends that shape
+  to `static-script/default`.
 
 ### 11.10 Delivery
 
@@ -618,6 +621,6 @@ open.
 | WI-1 | This decision in `PLANS.md` and `.docs/`, with doc-contract tests. No behavior change. | Audit and the merge gate |
 | WI-2 | Network grants: `admission_policy.workload_grants` with exact-match rules keyed on publisher and ES caller, the lane value `unrestricted` only, `403 network_access_not_granted` on `:prepare` and `:submit`, startup validation, setup scripts that write grants for today's flows, and the readiness report `workload_egress_unrestricted=true` | Audit, red-team and the merge gate |
 | WI-3a | The caller authentication contract refuses `workload` caller paths | Audit and the merge gate |
-| WI-3 | Named identities: sections 11.2 to 11.7, the rewrite of the tests that pin the shared identity, CI integration tests with real SPIRE, Vault and Docker, and the cut-off of one named workload with its tests and runbook (section 11.7) | Audit, red-team, a box run with scripted rollback, and the merge gate |
+| WI-3 | Named identities: sections 11.2 to 11.7, in the steps WI-3b to WI-3g of `.docs/system_overview/named_workload_identities.md`, the rewrite of the tests that pin the shared identity, CI integration tests with real SPIRE, Vault and Docker, and the cut-off of one named workload with its tests and runbook (section 11.7) | Audit, red-team, a box run with scripted rollback, and the merge gate |
 | WI-4 | Egress lanes: Docker `internal` networks whose only exit is a pinned filtering proxy, `network_mode` chosen by lane, the removal of `unrestricted`, and readiness checks. It starts with a box measurement of the hosts the Codex CLI contacts. | Audit, red-team, a box run, and the merge gate |
-| WI-5 | Durable replay and operational formats carry the identity name, the realized SPIFFE ID string and the lane name, with the runtime catalogue's vendor-neutral credential slot | Audit, red-team and the merge gate, before D3 makes those formats live state |
+| WI-5 | Durable replay and operational formats carry the lane name, with the runtime catalogue's vendor-neutral credential slot. WI-3e puts the identity name and the realized SPIFFE ID string there before it | Audit, red-team and the merge gate, before D3 makes those formats live state |

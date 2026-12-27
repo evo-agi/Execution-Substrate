@@ -85,7 +85,7 @@ func TestDecodeRequestDecodesWhatDecodingItWholeDecodes(t *testing.T) {
 			t.Fatalf("body %q: decoding whole gave error %v, DecodeRequest %+v", body, wantErr, gotErr)
 		}
 		if gotErr != nil {
-			if *gotErr != *invalidRequestBody() {
+			if *gotErr != (Error{Status: http.StatusBadRequest, Code: "invalid_request", Message: "invalid request body"}) {
 				t.Fatalf("body %q: refused with %+v, want 400 invalid_request", body, gotErr)
 			}
 			continue

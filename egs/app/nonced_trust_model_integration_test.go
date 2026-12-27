@@ -3,6 +3,7 @@ package app_test
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -71,14 +72,20 @@ func TestNoncedTrustModelIsSignedOverTheNonceTheSequenceAndTheLists(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		signed := []byte(`{"format":"execution-substrate.egs-trust-model/v2","nonce":"` + nonce +
-			`","runtime_trust":` + string(trust) + `,"sequence":7}`)
-		signature, err := base64.StdEncoding.DecodeString(answer.Signature)
-		if err != nil || !ed25519.Verify(fixture.publicKey, signed, signature) {
-			t.Fatalf("signature does not verify over the pinned bytes (%v)", err)
+		document := `{"format":"execution-substrate.egs-trust-model/v2","nonce":"` + nonce +
+			`","runtime_trust":` + string(trust) + `,"sequence":7}`
+		// EGS signs a statement about it, written out here (contracts.md §3).
+		statementAbout := func(document string) []byte {
+			digest := sha256.Sum256([]byte(document))
+			return []byte(`{"schema":{"name":"execution-substrate.signed-statement","version":"v1"},"document":{"kind":"trust-model","digest":"sha256:` +
+				hex.EncodeToString(digest[:]) + `"}}`)
 		}
-		other := []byte(strings.Replace(string(signed), nonce, nonces[1-len(signatures)], 1))
-		if ed25519.Verify(fixture.publicKey, other, signature) {
+		signature, err := base64.StdEncoding.DecodeString(answer.Signature)
+		if err != nil || !ed25519.Verify(fixture.publicKey, statementAbout(document), signature) {
+			t.Fatalf("signature does not verify over the pinned statement (%v)", err)
+		}
+		other := strings.Replace(document, nonce, nonces[1-len(signatures)], 1)
+		if ed25519.Verify(fixture.publicKey, statementAbout(other), signature) {
 			t.Fatal("signature verifies for another nonce")
 		}
 		signatures = append(signatures, answer.Signature)

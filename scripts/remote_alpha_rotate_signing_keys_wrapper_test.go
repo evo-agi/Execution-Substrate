@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/testutil"
 )
 
 // The rotation runs as root and handles every signing key on the box, so
@@ -55,9 +57,7 @@ func newRotationClone(t *testing.T) *rotationClone {
 	// through; the stand-in answers as for units it does not know, so a
 	// passing case does not depend on the machine (macOS has no systemctl).
 	stub := filepath.Join(c.bin, "systemctl")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, stub, []byte("#!/bin/sh\nexit 3\n"), 0o755)
 	c.chmod(stub, 0o755)
 	for _, dir := range []string{c.root, c.scripts, filepath.Join(c.scripts, "internal")} {
 		if err := os.Mkdir(dir, 0o755); err != nil {
@@ -72,9 +72,7 @@ func newRotationClone(t *testing.T) *rotationClone {
 			t.Fatal(err)
 		}
 		dst := filepath.Join(c.root, filepath.FromSlash(rel))
-		if err := os.WriteFile(dst, data, mode); err != nil {
-			t.Fatal(err)
-		}
+		testutil.WriteExecutable(t, dst, data, mode)
 		c.chmod(dst, mode)
 	}
 	return c
@@ -191,15 +189,18 @@ func rotationWrapperDotDotRefused(t *testing.T, label, path, stdout, stderr stri
 }
 
 func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
+	t.Parallel()
 	uid := strconv.Itoa(os.Getuid())
 
 	t.Run("a clone only the owner can change passes", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		stdout, stderr, _ := c.check(t.TempDir(), c.wrapper)
 		rotationWrapperPassed(t, "wrapper", stdout, stderr)
 	})
 
 	t.Run("a path starting with // passes", func(t *testing.T) {
+		t.Parallel()
 		// "//" names "/" here; the wrapper must not take it for a link.
 		c := newRotationClone(t)
 		stdout, stderr, _ := c.check(t.TempDir(), "/"+c.wrapper)
@@ -207,6 +208,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a folder above the clone with the sticky bit passes", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		c.chmod(c.base, 0o777|os.ModeSticky)
 		stdout, stderr, _ := c.check(t.TempDir(), c.wrapper)
@@ -216,6 +218,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	// The helper replaced through a folder its group can write: the helper's
 	// own check would be gone with it (Opus re-audit F1, probe 1b).
 	t.Run("a helper replaced through a writable internal folder never runs", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		internal := filepath.Join(c.scripts, "internal")
 		c.chmod(internal, 0o775)
@@ -225,6 +228,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a clone reached through a symbolic link is refused", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		alias := filepath.Join(c.base, "alias")
 		if err := os.Symlink(c.root, alias); err != nil {
@@ -243,6 +247,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	// (Opus re-audit F1, probe 3). The wrapper finds the helper by the
 	// physical path, and refuses the link.
 	t.Run("a symbolic link to it in a shared sticky folder runs nothing beside the link", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		shared := filepath.Join(c.base, "shared")
 		if err := os.Mkdir(shared, 0o755); err != nil {
@@ -259,6 +264,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a symbolic link to it beside it is refused", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		link := filepath.Join(c.scripts, "rot.sh")
 		if err := os.Symlink("remote_alpha_rotate_signing_keys.sh", link); err != nil {
@@ -272,6 +278,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	// the wrapper's folder and must pass on its own: a folder anyone can
 	// write does not, whatever its sticky bit.
 	t.Run("a hard link to it in a shared sticky folder runs nothing beside the link", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		shared := filepath.Join(c.base, "shared")
 		if err := os.Mkdir(shared, 0o755); err != nil {
@@ -292,6 +299,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	// to the working folder, while its text names another folder. The
 	// wrapper reads the working folder from the kernel.
 	t.Run("an inherited PWD does not choose the folder", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		decoy := filepath.Join(c.base, "decoy")
 		plantRotationDecoy(t, decoy)
@@ -307,6 +315,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	// drops it with that link's name (Opus re-audit F1, probe 2). The
 	// wrapper refuses any start path with "..", leading or not.
 	t.Run("a path with .. after a symbolic link is refused", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		decoy := filepath.Join(c.base, "decoy")
 		plantRotationDecoy(t, decoy)
@@ -319,6 +328,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a path starting with .. is refused", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		decoy := filepath.Join(c.base, "decoy")
 		plantRotationDecoy(t, decoy)
@@ -332,6 +342,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("a path with .. inside the clone is refused", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		path := c.scripts + "/internal/../remote_alpha_rotate_signing_keys.sh"
 		stdout, stderr, code := c.check(t.TempDir(), path)
@@ -339,6 +350,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("CDPATH does not choose the folder", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		elsewhere := filepath.Join(c.base, "elsewhere")
 		plantRotationDecoy(t, filepath.Join(elsewhere, "scripts"))
@@ -348,6 +360,7 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 	})
 
 	t.Run("PYTHONPATH loads no other code", func(t *testing.T) {
+		t.Parallel()
 		// Both Pythons the wrapper starts ignore PYTHON* variables (-I).
 		c := newRotationClone(t)
 		planted := filepath.Join(c.base, "pythonpath")
@@ -452,7 +465,9 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 		}},
 	} {
 		for _, command := range [][]string{{"check"}, {"apply"}, {"rollback", "--backup-dir", "/nonexistent"}} {
+			tc, command := tc, command
 			t.Run(tc.name+" is refused before any Python of the clone runs/"+command[0], func(t *testing.T) {
+				t.Parallel()
 				c := newRotationClone(t)
 				want := tc.setup(c)
 				stdout, stderr, code := c.start(t.TempDir(), c.wrapper, c.env(), append([]string{"--host-root", c.host}, command...)...)
@@ -471,10 +486,12 @@ func TestSigningKeyRotationWrapperRefusesACloneOthersCanChange(t *testing.T) {
 // the test skips itself without root; go.yml runs it as root in the step
 // "Listed tests pass as root".
 func TestSigningKeyRotationWrapperRefusesCodeOfAnotherOwnerAsRoot(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to give files to other accounts")
 	}
 	t.Run("a clone root owns", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		stdout, stderr, code := c.check(t.TempDir(), c.wrapper)
 		if code != 1 {
@@ -511,7 +528,9 @@ func TestSigningKeyRotationWrapperRefusesCodeOfAnotherOwnerAsRoot(t *testing.T) 
 			},
 			func(c *rotationClone) string { return c.scripts }},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			c := newRotationClone(t)
 			for _, path := range tc.chown(c) {
 				if err := os.Lchown(path, tc.uid, -1); err != nil {
@@ -529,6 +548,7 @@ func TestSigningKeyRotationWrapperRefusesCodeOfAnotherOwnerAsRoot(t *testing.T) 
 	// wrapper, also asks who owns the folders above scripts/ (red-team
 	// RT10-9, mutant N41).
 	t.Run("the helper on its own, under a folder of a system account", func(t *testing.T) {
+		t.Parallel()
 		c := newRotationClone(t)
 		if err := os.Lchown(c.root, 1, -1); err != nil {
 			t.Fatal(err)
@@ -568,6 +588,7 @@ func rotationWrapperGuard(t *testing.T, text string, names map[string]string) st
 // carries the check from ES PR #63 on; until that merges, the upgrade's
 // wrapper has none and this test only requires the rotation's.
 func TestSigningKeyRotationWrapperGuardMatchesTheUpgrade(t *testing.T) {
+	t.Parallel()
 	rotation, err := os.ReadFile(repoPath(rotateSigningKeysWrapper))
 	if err != nil {
 		t.Fatal(err)

@@ -176,18 +176,7 @@ func TestESLauncherChecksStateDirOnTheHost(t *testing.T) {
 				if test.mount != "" {
 					mount = test.mount
 				}
-				run, err := os.ReadFile(filepath.Join(l.workspace, "events.run"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				args := strings.Split(strings.TrimSuffix(string(run), "\x00"), "\x00")
-				mounted := false
-				for i := 0; i+1 < len(args); i++ {
-					mounted = mounted || (args[i] == "-v" && args[i+1] == replace(mount))
-				}
-				if !mounted {
-					t.Fatalf("docker run did not get -v %q: %q", replace(mount), args)
-				}
+				assertESLauncherMounted(t, l, replace(mount))
 				return
 			}
 			want := replace(test.refusal)
@@ -229,7 +218,7 @@ func TestESLauncherRefusesAConfigThatIsNotUTF8(t *testing.T) {
 	if offset < 0 {
 		t.Fatalf("es.json holds no byte 0xff: %q", data)
 	}
-	check := exec.Command("python3", "-I", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "es_state_dir_host_check.py"), config, strconv.Itoa(os.Getuid()))
+	check := exec.Command("python3", "-I", "-X", "utf8", filepath.Join(executionPlatformRepoRoot(t), "scripts", "internal", "service_paths_host_check.py"), "es", config, strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getuid()))
 	out, err := check.CombinedOutput()
 	want := fmt.Sprintf("ES start refused: the ES config %s is not valid UTF-8 (byte %d: invalid start byte): write it in UTF-8 (.docs/system_overview/configuration.md, \"state\")\n", config, offset)
 	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || string(out) != want {
@@ -256,18 +245,24 @@ func TestESLauncherReadsStateDirInUTF8UnderALatin1Locale(t *testing.T) {
 	if err != nil || events != "docker image\ndocker rm\ndocker run\n" {
 		t.Fatalf("the launcher did not start ES under %q: err=%v events=%q output=%q", locale, err, events, output)
 	}
+	assertESLauncherMounted(t, l, stateDir+":"+stateDir+":rw")
+}
+
+// assertESLauncherMounted checks that docker run got the mount, byte for
+// byte.
+func assertESLauncherMounted(t *testing.T, l esLauncherStateLayout, mount string) {
+	t.Helper()
 	run, err := os.ReadFile(filepath.Join(l.workspace, "events.run"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	args := strings.Split(strings.TrimSuffix(string(run), "\x00"), "\x00")
-	want := stateDir + ":" + stateDir + ":rw"
 	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "-v" && args[i+1] == want {
+		if args[i] == "-v" && args[i+1] == mount {
 			return
 		}
 	}
-	t.Fatalf("docker run did not get -v %q in UTF-8: %q", want, args)
+	t.Fatalf("docker run did not get -v %q: %q", mount, args)
 }
 
 // latin1LocaleEnv returns the environment of a Latin-1 locale in which
@@ -321,7 +316,7 @@ func TestESLauncherStateDirCheckAcceptsFoldersOfESsUserAsRoot(t *testing.T) {
 	}
 }
 
-// A state.dir that a case returns may hold these markers, which
+// A path that a case names may hold these markers, which
 // runESLauncherOverStateDir writes into es.json as what json.Marshal cannot
 // write: an escaped lone surrogate, low or high, and a byte that is not
 // UTF-8.
@@ -340,6 +335,14 @@ type esLauncherStateLayout struct{ workspace, host, parent, state string }
 // over the layout, changed by arrange, with the real host check of state.dir
 // and a fake docker that records its calls; a fakeUID makes id -u print it.
 func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncherStateLayout) string, fakeUID string, env ...string) (esLauncherStateLayout, string, string, error) {
+	t.Helper()
+	return runESLauncherWithExecutionPaths(t, arrange, fakeUID, nil, env...)
+}
+
+// runESLauncherWithExecutionPaths is runESLauncherOverStateDir with the
+// given fields of execution in es.json, over the default staging and results
+// roots; {proof} in a value is the folder that holds es.json.
+func runESLauncherWithExecutionPaths(t *testing.T, arrange func(*testing.T, esLauncherStateLayout) string, fakeUID string, execution map[string]string, env ...string) (esLauncherStateLayout, string, string, error) {
 	t.Helper()
 	repo := executionPlatformRepoRoot(t)
 	realID, err := exec.LookPath("id")
@@ -369,10 +372,14 @@ func runESLauncherOverStateDir(t *testing.T, arrange func(*testing.T, esLauncher
 		t.Fatal(err)
 	}
 	config := filepath.Join(proof, "es.json")
-	cfg := map[string]any{"execution": map[string]any{
+	paths := map[string]any{
 		"staging_root_dir": filepath.Join(proof, "es-staging"),
 		"results_root_dir": filepath.Join(proof, "es-results"),
-	}}
+	}
+	for name, path := range execution {
+		paths[name] = strings.ReplaceAll(path, "{proof}", proof)
+	}
+	cfg := map[string]any{"execution": paths}
 	if stateDir != "" {
 		cfg["state"] = map[string]any{"dir": stateDir}
 	}
@@ -412,7 +419,10 @@ exit 97
 		}
 	}
 	events := filepath.Join(workspace, "events")
-	command := exec.Command("/bin/bash", filepath.Join(repo, "scripts", "05_start_es.sh"))
+	// The launcher makes the execution roots, which are missing here, and its
+	// host check then accepts them, although the caller's umask leaves what
+	// it makes writable by its group.
+	command := exec.Command("/bin/bash", "-c", `umask 002; exec /bin/bash "$1"`, "bash", filepath.Join(repo, "scripts", "05_start_es.sh"))
 	command.Env = auditControlledScriptEnv(t, append([]string{
 		"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
 		"LAUNCHER_EVENTS=" + events, "LAUNCHER_REAL_ID=" + realID, "LAUNCHER_FAKE_UID=" + fakeUID,

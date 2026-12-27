@@ -1637,6 +1637,7 @@ PY
 
 remote_alpha_vault_workload_auth_check_main() {
   local tmp_dir=""
+  local tmp_dir_literal=""
   local config_meta_path=""
   local health_meta_path=""
   local jwt_meta_path=""
@@ -1676,6 +1677,7 @@ remote_alpha_vault_workload_auth_check_main() {
   remote_alpha_vault_require_command systemctl || return 1
 
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/remote-alpha-vault-auth.XXXXXX")"
+  printf -v tmp_dir_literal '%q' "${tmp_dir}"
   config_meta_path="${tmp_dir}/config-meta.json"
   health_meta_path="${tmp_dir}/health-meta.json"
   jwt_meta_path="${tmp_dir}/jwt-meta.json"
@@ -1686,7 +1688,7 @@ remote_alpha_vault_workload_auth_check_main() {
   revoke_meta_path="${tmp_dir}/revoke-meta.json"
   summary_tmp_path="${tmp_dir}/summary.json"
   ca_bundle_path="${tmp_dir}/vault-ca.pem"
-  trap 'rm -rf "'"${tmp_dir}"'"' EXIT
+  trap "rm -rf -- ${tmp_dir_literal}" EXIT
 
   remote_alpha_vault_validate_workload_zone_config \
     "${REMOTE_ALPHA_WORKLOAD_ZONE_CONFIG_PATH}" \

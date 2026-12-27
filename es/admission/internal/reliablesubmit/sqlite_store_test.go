@@ -10,7 +10,26 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func sqliteStoreOf(store claimStore) *sqliteClaimStore {
+	s, ok := store.(*sqliteClaimStore)
+	if !ok {
+		panic("test expected SQLite claim store")
+	}
+	return s
+}
+
+func (c *PrivateReplayCustody) sqliteStore() *sqliteClaimStore {
+	return sqliteStoreOf(c.store)
+}
+
+func (c *PrivateReplayProgressCustody) sqliteStore() *sqliteClaimStore {
+	return sqliteStoreOf(c.custody.store)
+}
 
 func mustOpenSQLiteClaimStore(t *testing.T, path string) *sqliteClaimStore {
 	t.Helper()
@@ -52,7 +71,12 @@ func mustOpenLegacyV2ClaimStore(t *testing.T, path string) *sqliteClaimStore {
 }
 
 func TestSQLiteClaimStoreConformance(t *testing.T) {
-	runClaimStoreConformance(t, claimStoreConformanceFactory{
+	runClaimStoreConformance(t, sqliteStoreConformanceFactory(t))
+}
+
+func sqliteStoreConformanceFactory(t *testing.T) claimStoreConformanceFactory {
+	t.Helper()
+	return claimStoreConformanceFactory{
 		name: "sqlite",
 		open: func(t *testing.T) claimStoreConformanceHandle {
 			t.Helper()
@@ -60,7 +84,67 @@ func TestSQLiteClaimStoreConformance(t *testing.T) {
 			store := mustOpenLegacyV2ClaimStore(t, path)
 			return sqliteClaimStoreConformanceHandle(t, path, store)
 		},
-	})
+		openCurrent: func(t *testing.T) claimStoreConformanceHandle {
+			t.Helper()
+			path := sqliteTestPath(t, "current", "reliable-submit.sqlite3")
+			store := mustOpenSQLiteClaimStore(t, path)
+			return sqliteClaimStoreConformanceHandle(t, path, store)
+		},
+	}
+}
+
+// sqliteStoreModelConformanceFactory builds one start state once with the
+// store's own operations, closes it, and copies the closed file for each order.
+func sqliteStoreModelConformanceFactory(t *testing.T, state claimStoreModelStartState) claimStoreConformanceFactory {
+	t.Helper()
+	templatePath := filepath.Join(t.TempDir(), "template.sqlite3")
+	if err := os.MkdirAll(filepath.Dir(templatePath), 0o700); err != nil {
+		t.Fatalf("template dir: %v", err)
+	}
+	fixture := newClaimStoreModelFixture(t)
+	records := fixture.startRecords(t, state)
+	legacyStore := mustOpenLegacyV2ClaimStore(t, templatePath)
+	legacy := claimStoreConformanceHandle{
+		store: legacyStore,
+		close: func(t *testing.T) {
+			t.Helper()
+			if err := legacyStore.close(); err != nil {
+				t.Fatalf("close template legacy store: %v", err)
+			}
+		},
+		reopen: func(t *testing.T) claimStoreConformanceHandle {
+			t.Helper()
+			store := mustOpenSQLiteClaimStore(t, templatePath)
+			return sqliteClaimStoreConformanceHandle(t, templatePath, store)
+		},
+	}
+	current := applyClaimStoreModelStart(t, legacy, fixture, state, records)
+	if err := current.store.close(); err != nil {
+		t.Fatalf("close template store: %v", err)
+	}
+	openCopy := func(t *testing.T) claimStoreConformanceHandle {
+		t.Helper()
+		path := sqliteTestPath(t, "model", "reliable-submit.sqlite3")
+		data, err := os.ReadFile(templatePath)
+		if err != nil {
+			t.Fatalf("read model template: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("model copy dir: %v", err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write model copy: %v", err)
+		}
+		store := mustOpenSQLiteClaimStore(t, path)
+		return sqliteClaimStoreConformanceHandle(t, path, store)
+	}
+	return claimStoreConformanceFactory{
+		name:        "sqlite-model",
+		open:        openCopy,
+		openCurrent: openCopy,
+		modelSeeded: true,
+		modelState:  state,
+	}
 }
 
 func sqliteClaimStoreConformanceHandle(t *testing.T, path string, store *sqliteClaimStore) claimStoreConformanceHandle {
@@ -1416,5 +1500,973 @@ func TestSQLiteLegacyCASConnectionCleanup(t *testing.T) {
 			t.Fatalf("codec-1 later upgrade failed: result=%+v error=%v", upgraded, err)
 		}
 		assertSQLiteClaimUnchanged(t, store, upgraded.record)
+	})
+}
+
+func TestSQLiteReplayFixtureFileRules(t *testing.T) {
+	write := func(t *testing.T, path string, size int64, mode os.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size > 0 {
+			if err := f.Truncate(size); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakePath := func(t *testing.T) string {
+		t.Helper()
+		return filepath.Join(t.TempDir(), "reliable-submit.sqlite3")
+	}
+	assertRefused := func(t *testing.T, path string) {
+		t.Helper()
+		err := checkReplayDBFiles(path)
+		t.Logf("fixture file rule error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("fixture files accepted or misclassified: %v", err)
+		}
+	}
+	t.Run("exact-cap-allowed", func(t *testing.T) {
+		path := fakePath(t)
+		write(t, path, 16<<20, 0o600)
+		if err := checkReplayDBFiles(path); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("over-cap-refused", func(t *testing.T) {
+		path := fakePath(t)
+		write(t, path, 16<<20+1, 0o600)
+		assertRefused(t, path)
+	})
+	t.Run("aggregate-over-cap-refused", func(t *testing.T) {
+		path := fakePath(t)
+		for _, name := range []string{"", "-wal", "-shm", "-journal"} {
+			write(t, path+name, 6<<20, 0o600)
+		}
+		assertRefused(t, path)
+	})
+	t.Run("wrong-mode-refused", func(t *testing.T) {
+		path := fakePath(t)
+		write(t, path, 0, 0o640)
+		assertRefused(t, path)
+	})
+	t.Run("journal-mode-refused", func(t *testing.T) {
+		path := fakePath(t)
+		write(t, path, 0, 0o600)
+		write(t, path+"-journal", 0, 0o644)
+		assertRefused(t, path)
+	})
+	t.Run("non-regular-sidecar-refused", func(t *testing.T) {
+		path := fakePath(t)
+		write(t, path, 0, 0o600)
+		if err := unix.Mkfifo(path+"-wal", 0o600); err != nil {
+			t.Skipf("mkfifo unsupported: %v", err)
+		}
+		assertRefused(t, path)
+	})
+	t.Run("hardlink-refused", func(t *testing.T) {
+		path := fakePath(t)
+		write(t, path, 0, 0o600)
+		if err := os.Link(path, path+"-wal"); err != nil {
+			t.Skipf("hardlink unsupported: %v", err)
+		}
+		assertRefused(t, path)
+	})
+	t.Run("unreadable-sidecar-refused", func(t *testing.T) {
+		dir := t.TempDir()
+		blocked := filepath.Join(dir, "blocked")
+		if err := os.Mkdir(blocked, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(blocked, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(blocked, 0o700)
+		assertRefused(t, filepath.Join(blocked, "reliable-submit.sqlite3"))
+	})
+}
+
+func TestSQLiteFixtureBudgetEnforcedByStore(t *testing.T) {
+	path := sqliteTestPath(t, "budget", "reliable-submit.sqlite3")
+	store := mustOpenSQLiteClaimStore(t, path)
+	defer store.close()
+	if err := store.checkFixtureBudget(); err != nil {
+		t.Fatalf("valid fixture budget: %v", err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0o600)
+	err := store.checkFixtureBudget()
+	t.Logf("fixture budget error: %v", err)
+	if !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("changed fixture mode accepted: %v", err)
+	}
+}
+
+func TestSQLiteReplayOpenerRefusesWrongModeStateWithoutRepair(t *testing.T) {
+	ctx := context.Background()
+	root := fixtureReplayRoot(t)
+	path := filepath.Join(root, "reliable-submit.sqlite3")
+	store, err := openReplayClaimStore(ctx, root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	custody, err := OpenPrivateReplayCustody(ctx, root)
+	if custody != nil {
+		_ = custody.Close()
+		t.Fatal("wrong-mode state adopted")
+	}
+	t.Logf("wrong-mode open error: %v", err)
+	if !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("wrong-mode state error = %v", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("wrong-mode state repaired to %o", info.Mode().Perm())
+	}
+}
+
+func TestSQLiteClaimCommitFaultCannotBeReplaced(t *testing.T) {
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "fault.sqlite3"))
+	defer store.close()
+	if err := store.injectClaimCommitFaultForTesting(PrivateReplayClaimCommitResponseLost); err != nil {
+		t.Fatal(err)
+	}
+	err := store.injectClaimCommitFaultForTesting(PrivateReplayClaimConnectionClosedBeforeCommit)
+	t.Logf("second fault injection error: %v", err)
+	if !errors.Is(err, errClaimStoreUnsupported) {
+		t.Fatalf("installed commit fault replaced: %v", err)
+	}
+}
+
+func TestSQLiteExpiryKeyUsabilityCancellationIsUnavailable(t *testing.T) {
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "expiry-cancel.sqlite3"))
+	defer store.close()
+	keys := fixtureReplayKeys(t, 91)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	usable, err := store.operationalExpiryKeysUsable(ctx, keys)
+	t.Logf("canceled expiry key check error: %v", err)
+	if usable || !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("canceled expiry key check: usable=%t error=%v", usable, err)
+	}
+}
+
+func TestOperationalAdmissionReaderRejectsMalformedRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(fixtureReplayRoot(t), "reliable-submit.sqlite3")
+	fixtureSchemaVersion(t, path, 6)
+	db, err := sql.Open("sqlite", sqliteClaimStoreDSN(path, sqliteDefaultBusyTimeoutMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, stmt := range []string{
+		"DROP TRIGGER reliable_submit_operational_admission_guard_insert",
+		"DROP TRIGGER reliable_submit_operational_admission_guard_update",
+		"DROP TRIGGER reliable_submit_operational_admission_no_delete",
+		"PRAGMA ignore_check_constraints=ON",
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inst, digest, floor := operationalStoreFixtureInstallation, operationalStoreFixtureDigest, operationalStoreFixtureFloor
+	long := func(value [32]byte) []byte { return append(append([]byte{}, value[:]...), 0) }
+	zero := make([]byte, 32)
+	cases := []struct {
+		name                         string
+		installation, digest, trust  []byte
+		epoch, generation, state, at int64
+	}{
+		{"installation too long", long(inst), digest[:], floor.Digest[:], 1, 1, 1, 5},
+		{"digest too long", inst[:], long(digest), floor.Digest[:], 1, 1, 1, 5},
+		{"zero updated", inst[:], digest[:], floor.Digest[:], 1, 1, 1, 0},
+		{"unknown state", inst[:], digest[:], floor.Digest[:], 1, 1, 3, 5},
+		{"trust digest too long", inst[:], digest[:], long(floor.Digest), 1, 1, 1, 5},
+		{"zero installation", zero, digest[:], floor.Digest[:], 1, 1, 1, 5},
+		{"zero digest", inst[:], zero, floor.Digest[:], 1, 1, 1, 5},
+		{"zero epoch", inst[:], digest[:], floor.Digest[:], 0, 1, 1, 5},
+		{"negative epoch", inst[:], digest[:], floor.Digest[:], -1, 1, 1, 5},
+		{"zero generation", inst[:], digest[:], floor.Digest[:], 1, 0, 1, 5},
+		{"negative generation", inst[:], digest[:], floor.Digest[:], 1, -1, 1, 5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM reliable_submit_operational_admission`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`, tc.installation, tc.epoch, tc.generation, tc.digest, tc.state, tc.at, floor.Sequence, tc.trust); err != nil {
+				t.Fatal(err)
+			}
+			got, err := selectOperationalAdmission(ctx, conn)
+			t.Logf("malformed admission row error: %v", err)
+			if !errors.Is(err, errClaimStoreCorrupt) || got.present {
+				t.Fatalf("malformed admission row accepted: present=%t error=%v", got.present, err)
+			}
+		})
+	}
+}
+
+func TestOperationalAdmissionReadErrorsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	t.Run("missing table", func(t *testing.T) {
+		db := mustRawSQLiteDB(t, sqliteTestPath(t, "state", "no-admission.sqlite3"))
+		defer db.Close()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		row, err := selectOperationalAdmission(ctx, conn)
+		t.Logf("missing admission table error: %v", err)
+		if row.present || !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("missing admission table: present=%t error=%v", row.present, err)
+		}
+	})
+	t.Run("writer turn and write refuse malformed row", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "corrupt-admission.sqlite3"))
+		defer store.close()
+		conn, err := store.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		inst, floor := operationalStoreFixtureInstallation, operationalStoreFixtureFloor
+		if _, err := conn.ExecContext(ctx, `INSERT INTO reliable_submit_operational_admission
+(singleton, installation, epoch, generation, admission_digest, state, updated_at_unix_ns, trust_sequence, trust_digest)
+VALUES (1, ?, 1, 1, zeroblob(32), 1, 5, ?, ?)`, inst[:], floor.Sequence, floor.Digest[:]); err != nil {
+			t.Fatal(err)
+		}
+		token, ok := operationalAdmissionForTurn(ctx, conn)
+		t.Logf("malformed admission turn read: ok=%t token=%v", ok, token.Valid())
+		if ok || token.Valid() {
+			t.Fatalf("malformed admission row read for turn: ok=%t valid=%t", ok, token.Valid())
+		}
+		hint, ok := store.operationalAdmissionHint(ctx)
+		t.Logf("malformed admission hint: ok=%t token=%v", ok, hint.Valid())
+		if ok || hint.Valid() {
+			t.Fatalf("malformed admission row read by hint: ok=%t valid=%t", ok, hint.Valid())
+		}
+		stepRan := false
+		_, err = store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step: func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error) {
+				stepRan = true
+				return operationalAdmissionRow{}, false, nil
+			},
+		})
+		t.Logf("malformed admission write error: %v", err)
+		if stepRan || !errors.Is(err, errClaimStoreCorrupt) {
+			t.Fatalf("malformed admission write: stepRan=%t error=%v", stepRan, err)
+		}
+	})
+	t.Run("hint observes context end after read", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		ended := &operationalEndingContext{Context: context.Background(), live: 1}
+		hint, ok := f.c.base.sqliteStore().operationalAdmissionHint(ended)
+		t.Logf("ended admission hint: ok=%t valid=%t", ok, hint.Valid())
+		if ok || hint.Valid() {
+			t.Fatalf("ended admission hint: ok=%t valid=%t", ok, hint.Valid())
+		}
+	})
+}
+
+func TestOperationalAdmissionWriterExactRowRules(t *testing.T) {
+	ctx := context.Background()
+	t.Run("stale advance", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		store := f.c.base.sqliteStore()
+		before := f.admissionSnapshot()
+		var writerErr error
+		_, _ = store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step: func(writer operationalAdmissionWriter, row operationalAdmissionRow, _ int64) (operationalAdmissionRow, bool, error) {
+				writerErr = writer.advanceOperationalAdmission(ctx, row.token.generation+1, operationalStoreFixtureDigestB,
+					operationalStoreFixtureFloor, 123, row.token.generation+7)
+				return operationalAdmissionRow{}, false, writerErr
+			},
+		})
+		t.Logf("stale advance writer error: %v", writerErr)
+		if !errors.Is(writerErr, errClaimStoreUnavailable) || f.admissionSnapshot() != before {
+			t.Fatalf("stale advance: error=%v stored=%s want=%s", writerErr, f.admissionSnapshot(), before)
+		}
+	})
+	t.Run("withdraw withdrawn row", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		if err := f.c.WithdrawOperationalAdmission(ctx, f.token); err != nil {
+			t.Fatal(err)
+		}
+		store := f.c.base.sqliteStore()
+		before := f.admissionSnapshot()
+		var writerErr error
+		_, _ = store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step: func(writer operationalAdmissionWriter, _ operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+				writerErr = writer.withdrawOperationalAdmission(ctx, now)
+				return operationalAdmissionRow{}, false, writerErr
+			},
+		})
+		t.Logf("withdraw withdrawn row error: %v", writerErr)
+		if !errors.Is(writerErr, errClaimStoreUnavailable) || f.admissionSnapshot() != before {
+			t.Fatalf("withdraw withdrawn row: error=%v stored=%s want=%s", writerErr, f.admissionSnapshot(), before)
+		}
+	})
+	t.Run("duplicate insert", func(t *testing.T) {
+		f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+		store := f.c.base.sqliteStore()
+		before := f.admissionSnapshot()
+		var writerErr error
+		_, _ = store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+			qualify: func() error { return nil },
+			step: func(writer operationalAdmissionWriter, _ operationalAdmissionRow, now int64) (operationalAdmissionRow, bool, error) {
+				writerErr = writer.insertOperationalAdmission(ctx, operationalStoreFixtureInstallation,
+					operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor, now)
+				return operationalAdmissionRow{}, false, writerErr
+			},
+		})
+		t.Logf("duplicate admission insert error: %v", writerErr)
+		if !errors.Is(writerErr, errClaimStoreCorrupt) || f.admissionSnapshot() != before {
+			t.Fatalf("duplicate insert: error=%v stored=%s want=%s", writerErr, f.admissionSnapshot(), before)
+		}
+	})
+}
+
+func TestOperationalAdmissionBusyBeginDoesNotRunStep(t *testing.T) {
+	ctx := context.Background()
+	path := sqliteTestPath(t, "state", "busy-admission.sqlite3")
+	store, err := openSQLiteClaimStore(ctx, sqliteClaimStoreOptions{path: path, busyTimeout: 25 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	locker := mustRawSQLiteDB(t, path)
+	defer locker.Close()
+	conn, err := locker.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(ctx, "ROLLBACK")
+	stepRan := false
+	_, err = store.writeOperationalAdmission(ctx, operationalAdmissionTurn{
+		qualify: func() error { return nil },
+		step: func(operationalAdmissionWriter, operationalAdmissionRow, int64) (operationalAdmissionRow, bool, error) {
+			stepRan = true
+			return operationalAdmissionRow{}, false, nil
+		},
+	})
+	t.Logf("busy admission write error: %v", err)
+	if stepRan || !errors.Is(err, errClaimStoreUnavailable) {
+		t.Fatalf("busy admission write: stepRan=%t error=%v", stepRan, err)
+	}
+}
+
+func TestOperationalTurnRules(t *testing.T) {
+	ctx := context.Background()
+	t.Run("missing state is not created", func(t *testing.T) {
+		root := fixtureReplayRoot(t)
+		custody, err := OpenProvisionedOperationalCustody(ctx, root)
+		if custody != nil {
+			_ = custody.Close()
+			t.Fatal("missing operational state opened")
+		}
+		t.Logf("missing operational state error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("missing operational state error = %v", err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(root, "reliable-submit.sqlite3")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("missing operational state was created: %v", statErr)
+		}
+	})
+	t.Run("fixture budget gates custody qualification", func(t *testing.T) {
+		f := newUncommissionedOperationalStoreFixture(t, fixtureReplayRoot(t))
+		journal := f.path + "-journal"
+		if err := os.WriteFile(journal, nil, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(journal, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(journal)
+		token, err := f.c.CommissionOperationalAdmission(ctx, operationalStoreFixtureInstallation,
+			operationalStoreFixtureEpoch, operationalStoreFixtureDigest, operationalStoreFixtureFloor)
+		t.Logf("wrong-mode commission error: %v", err)
+		if token.Valid() || !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("wrong-mode custody admitted commission: valid=%t error=%v", token.Valid(), err)
+		}
+	})
+	t.Run("canceled context does not qualify or run step", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "cancel-turn.sqlite3"))
+		defer store.close()
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		qualifyCalls, stepRuns := 0, 0
+		result := store.runOperationalTurn(canceled, operationalTurnSpec{
+			qualify: func() error { qualifyCalls++; return nil },
+			step: func(claimWriter) operationalTurnResult {
+				stepRuns++
+				return operationalTurnResult{kind: OperationalNoChange}
+			},
+		})
+		if result.kind != OperationalRefused || qualifyCalls != 0 || stepRuns != 0 {
+			t.Fatalf("canceled turn: kind=%d qualify=%d step=%d", result.kind, qualifyCalls, stepRuns)
+		}
+	})
+	t.Run("non-applied result observes context end during rollback", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "nonapplied-cancel.sqlite3"))
+		defer store.close()
+		canceled, cancel := context.WithCancel(ctx)
+		result := store.runOperationalTurn(canceled, operationalTurnSpec{
+			op:      OperationalAssign,
+			qualify: func() error { return nil },
+			step: func(claimWriter) operationalTurnResult {
+				cancel()
+				return operationalTurnResult{kind: OperationalNoChange}
+			},
+		})
+		if result.kind != OperationalNoChange || result.reason != OperationalCanceled {
+			t.Fatalf("non-applied context end: kind=%d reason=%d", result.kind, result.reason)
+		}
+	})
+	t.Run("invalid key pair is refused", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "turn-rules.sqlite3"))
+		defer store.close()
+		var keyErr error
+		result := store.runOperationalTurn(ctx, operationalTurnSpec{
+			qualify: func() error { return nil },
+			step: func(writer claimWriter) operationalTurnResult {
+				keyErr = writer.requireOperationalKeys(ctx, PrivateReplayKeys{}, false)
+				return operationalTurnResult{kind: OperationalNoChange}
+			},
+		})
+		t.Logf("turn key error: %v", keyErr)
+		if result.kind != OperationalNoChange || !errors.Is(keyErr, errClaimStoreUnavailable) {
+			t.Fatalf("turn key check: kind=%d keyErr=%v", result.kind, keyErr)
+		}
+	})
+	t.Run("qualify fails at third call after known commit", func(t *testing.T) {
+		store, _, current, _ := legacyCASFixture(t)
+		qualifyCalls, stepCalls := 0, 0
+		result := store.runOperationalTurn(ctx, operationalTurnSpec{
+			op: OperationalAssign,
+			qualify: func() error {
+				qualifyCalls++
+				if qualifyCalls == 3 {
+					return errors.New("third qualification failed")
+				}
+				return nil
+			},
+			step: func(claimWriter) operationalTurnResult {
+				stepCalls++
+				return operationalTurnResult{kind: OperationalApplied, record: current}
+			},
+		})
+		if result.kind != OperationalAppliedReleaseFailed || qualifyCalls != 3 || stepCalls != 1 {
+			t.Fatalf("known commit third qualification: kind=%d qualifyCalls=%d stepCalls=%d",
+				result.kind, qualifyCalls, stepCalls)
+		}
+	})
+	t.Run("qualify fails at third call after lost commit answer", func(t *testing.T) {
+		store, _, current, _ := legacyCASFixture(t)
+		qualifyCalls, stepCalls := 0, 0
+		result := store.runOperationalTurn(ctx, operationalTurnSpec{
+			op: OperationalAssign,
+			qualify: func() error {
+				qualifyCalls++
+				if qualifyCalls == 3 {
+					return errors.New("third qualification failed")
+				}
+				return nil
+			},
+			step: func(claimWriter) operationalTurnResult {
+				stepCalls++
+				return operationalTurnResult{kind: OperationalApplied, record: current}
+			},
+			fault: operationalCommitFault{op: OperationalAssign},
+		})
+		if result.kind != OperationalUnknown || qualifyCalls != 3 || stepCalls != 1 {
+			t.Fatalf("lost commit third qualification: kind=%d qualifyCalls=%d stepCalls=%d",
+				result.kind, qualifyCalls, stepCalls)
+		}
+	})
+	t.Run("lost commit answer with ended context is unknown", func(t *testing.T) {
+		store, _, current, _ := legacyCASFixture(t)
+		lost, cancel := context.WithCancel(ctx)
+		defer cancel()
+		qualifyCalls, stepCalls := 0, 0
+		result := store.runOperationalTurn(lost, operationalTurnSpec{
+			op: OperationalAssign,
+			qualify: func() error {
+				qualifyCalls++
+				if qualifyCalls == 3 {
+					return errors.New("third qualification failed")
+				}
+				return nil
+			},
+			step: func(claimWriter) operationalTurnResult {
+				stepCalls++
+				return operationalTurnResult{kind: OperationalApplied, record: current}
+			},
+			fault: operationalCommitFault{op: OperationalAssign, replyLost: func() { cancel() }},
+		})
+		if result.kind != OperationalUnknown || lost.Err() == nil || qualifyCalls != 2 || stepCalls != 1 {
+			t.Fatalf("lost commit canceled context: kind=%d contextErr=%v qualifyCalls=%d stepCalls=%d",
+				result.kind, lost.Err(), qualifyCalls, stepCalls)
+		}
+	})
+}
+
+func TestSQLiteClaimStoreCompareAndSwapValidation(t *testing.T) {
+	store, _, _, cmd := legacyCASFixture(t)
+	bad := cmd
+	bad.next.codecVersion = 0
+	result, err := store.compareAndSwapClaim(context.Background(), bad)
+	t.Logf("invalid compare-and-swap error: %v", err)
+	if !errors.Is(err, errClaimStoreCorrupt) || result.applied || result.found || result.record.claim.Valid() {
+		t.Fatalf("invalid compare-and-swap: result=%+v error=%v", result, err)
+	}
+}
+
+func TestSQLiteCurrentSchemaVerificationRules(t *testing.T) {
+	ctx := context.Background()
+	f := newDurableFixture(t)
+	cases := []struct {
+		name  string
+		alter func(t *testing.T, store *sqliteClaimStore)
+	}{
+		{"migration ledger drift", func(t *testing.T, store *sqliteClaimStore) {
+			if _, err := store.db.Exec(`UPDATE reliable_submit_migrations SET source_sha256=printf('%064d',0) WHERE version=1`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"schema shape drift", func(t *testing.T, store *sqliteClaimStore) {
+			if _, err := store.db.Exec(`DROP TRIGGER reliable_submit_claims_no_delete`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.Exec(`CREATE TRIGGER reliable_submit_claims_no_delete BEFORE DELETE ON reliable_submit_claims BEGIN SELECT 1; END`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"future schema version", func(t *testing.T, store *sqliteClaimStore) {
+			if _, err := store.db.Exec(`PRAGMA user_version=99`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "current-schema.sqlite3"))
+			defer store.close()
+			tc.alter(t, store)
+			_, err := store.loadClaimFresh(ctx, loadClaimQuery{claim: f.claim})
+			t.Logf("fresh load over changed schema error: %v", err)
+			if !errors.Is(err, errClaimStoreUnavailable) {
+				t.Fatalf("fresh load over changed schema error = %v", err)
+			}
+			stepRan := false
+			result := store.runOperationalTurn(ctx, operationalTurnSpec{
+				qualify: func() error { return nil },
+				step: func(claimWriter) operationalTurnResult {
+					stepRan = true
+					return operationalTurnResult{kind: OperationalNoChange}
+				},
+			})
+			if result.kind != OperationalRefused || stepRan {
+				t.Fatalf("turn over changed schema: kind=%d stepRan=%t", result.kind, stepRan)
+			}
+		})
+	}
+}
+
+func TestSQLiteOpeningRejectsInconsistentMetadata(t *testing.T) {
+	ctx := context.Background()
+	options := func(path string) sqliteClaimStoreOptions { return sqliteClaimStoreOptions{path: path} }
+	t.Run("application id with zero version", func(t *testing.T) {
+		path := sqliteTestPath(t, "state", "appid-zero-version.sqlite3")
+		db := mustRawSQLiteDB(t, path)
+		if _, err := db.Exec(`PRAGMA application_id=1163088467`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		store, err := openSQLiteClaimStore(ctx, options(path))
+		if store != nil {
+			_ = store.close()
+			t.Fatal("inconsistent application id opened")
+		}
+		t.Logf("inconsistent application id error: %v", err)
+		if !errors.Is(err, errClaimStoreCorrupt) {
+			t.Fatalf("inconsistent application id error = %v", err)
+		}
+	})
+	t.Run("version without application id", func(t *testing.T) {
+		path := sqliteTestPath(t, "state", "version-no-appid.sqlite3")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		fixtureSchemaVersion(t, path, 1)
+		db := mustRawSQLiteDB(t, path)
+		if _, err := db.Exec(`PRAGMA application_id=0`); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		store, err := openSQLiteClaimStore(ctx, options(path))
+		if store != nil {
+			_ = store.close()
+			t.Fatal("versioned database without application id opened")
+		}
+		t.Logf("missing application id error: %v", err)
+		if !errors.Is(err, errClaimStoreCorrupt) {
+			t.Fatalf("missing application id error = %v", err)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		change string
+	}{
+		{"ledger prefix", `DELETE FROM reliable_submit_migrations WHERE version=7`},
+		{"ledger gap", `DELETE FROM reliable_submit_migrations WHERE version=3`},
+		{"migration name", `UPDATE reliable_submit_migrations SET name='drifted' WHERE version=1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := sqliteTestPath(t, "state", "ledger-"+strings.ReplaceAll(tc.name, " ", "-")+".sqlite3")
+			store := mustOpenSQLiteClaimStore(t, path)
+			if err := store.close(); err != nil {
+				t.Fatal(err)
+			}
+			db := mustRawSQLiteDB(t, path)
+			if _, err := db.Exec(tc.change); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := openSQLiteClaimStore(ctx, options(path))
+			if reopened != nil {
+				_ = reopened.close()
+				t.Fatal("drifted ledger opened")
+			}
+			t.Logf("drifted ledger error: %v", err)
+			if !errors.Is(err, errClaimStoreUnsupported) {
+				t.Fatalf("drifted ledger error = %v", err)
+			}
+		})
+	}
+}
+
+func TestSQLiteOperationalOpeningAndAllocationRules(t *testing.T) {
+	ctx := context.Background()
+	t.Run("opening qualification observes context end", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "opening-cancel.sqlite3"))
+		defer store.close()
+		conn, err := store.checkedConn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		ended := &operationalEndingContext{Context: context.Background(), live: 0}
+		err = qualifyOperationalOpening(ended, conn)
+		t.Logf("canceled opening qualification error: %v", err)
+		if err == nil {
+			t.Fatal("opening qualification accepted an ended context")
+		}
+	})
+	t.Run("allocation observes cancellation after rollback", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "allocation-cancel.sqlite3"))
+		defer store.close()
+		ctx, cancel := context.WithCancel(context.Background())
+		called := false
+		err := store.runReplayObjectAllocation(ctx, func() error {
+			called = true
+			cancel()
+			return nil
+		})
+		t.Logf("allocation cancellation error: %v", err)
+		if !called || !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("allocation cancellation: called=%t error=%v", called, err)
+		}
+	})
+	t.Run("allocation closes its connection", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "allocation-close.sqlite3"))
+		defer store.close()
+		ending := &operationalEndingContext{Context: context.Background(), live: 0}
+		called := false
+		err := store.runReplayObjectAllocation(ending, func() error {
+			called = true
+			return nil
+		})
+		t.Logf("canceled allocation error: %v", err)
+		if called || !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("canceled allocation: called=%t error=%v", called, err)
+		}
+		if err := store.runReplayObjectAllocation(ctx, func() error {
+			return errors.New("modeled allocation failure")
+		}); err == nil {
+			t.Fatal("failed allocation reported success")
+		}
+		stats := store.db.Stats()
+		if stats.OpenConnections != 1 || stats.Idle != 1 {
+			t.Fatalf("allocation leaked connection: open=%d idle=%d", stats.OpenConnections, stats.Idle)
+		}
+	})
+}
+
+func TestPrivateReplayKeyConstructorRules(t *testing.T) {
+	binding := bytes.Repeat([]byte{1}, 32)
+	envelope := bytes.Repeat([]byte{2}, 32)
+	tooLong := bytes.Repeat([]byte{3}, 33)
+	cases := []struct {
+		name          string
+		bindingID     string
+		bindingBytes  []byte
+		envelopeID    string
+		envelopeBytes []byte
+	}{
+		{"invalid binding id", "-bad", binding, "Envelope-1", envelope},
+		{"invalid envelope id", "Binding-1", binding, "-bad", envelope},
+		{"equal identifiers", "Same-1", binding, "Same-1", envelope},
+		{"binding material too long", "Binding-1", tooLong, "Envelope-1", envelope},
+		{"binding material too short", "Binding-1", binding[:31], "Envelope-1", envelope},
+		{"envelope material too long", "Binding-1", binding, "Envelope-1", tooLong},
+		{"envelope material too short", "Binding-1", binding, "Envelope-1", envelope[:31]},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keys, err := NewPrivateReplayKeys(tc.bindingID, tc.bindingBytes, tc.envelopeID, tc.envelopeBytes)
+			t.Logf("invalid key pair error: %v", err)
+			if !errors.Is(err, errClaimStoreUnsupported) || keys.valid {
+				t.Fatalf("invalid key pair accepted: valid=%t error=%v", keys.valid, err)
+			}
+		})
+	}
+}
+
+func TestReplaySealPermitBindsClaimIdentity(t *testing.T) {
+	ctx := context.Background()
+	t.Run("wrong frozen digest", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "permit-digest.sqlite3"))
+		defer store.close()
+		keys := fixtureReplayKeys(t, 96)
+		digest := [32]byte{9}
+		permit, err := store.reserveReplaySealUse(ctx, keys, digest, false)
+		if err != nil || permit == nil {
+			t.Fatalf("reserve permit: %v", err)
+		}
+		wrong := digest
+		wrong[0] ^= 1
+		err = store.consumeReplaySealPermit(ctx, keys, wrong, permit)
+		t.Logf("wrong digest permit error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("wrong digest permit error = %v", err)
+		}
+		err = store.consumeReplaySealPermit(ctx, keys, digest, permit)
+		t.Logf("burned permit error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("wrong digest did not burn permit: %v", err)
+		}
+	})
+	t.Run("closed store after permit", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "permit-closed.sqlite3"))
+		keys := fixtureReplayKeys(t, 98)
+		digest := [32]byte{11}
+		permit, err := store.reserveReplaySealUse(ctx, keys, digest, false)
+		if err != nil || permit == nil {
+			t.Fatalf("reserve permit: %v", err)
+		}
+		if err := store.close(); err != nil {
+			t.Fatal(err)
+		}
+		err = store.consumeReplaySealPermit(ctx, keys, digest, permit)
+		t.Logf("closed store permit error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("closed store permit error = %v", err)
+		}
+	})
+}
+
+func TestReplayKeyStoreValidationAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	t.Run("invalid key pair reservation", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "invalid-reserve.sqlite3"))
+		defer store.close()
+		permit, err := store.reserveReplaySealUse(ctx, PrivateReplayKeys{}, [32]byte{12}, false)
+		t.Logf("invalid key reserve error: %v", err)
+		if permit != nil || !errors.Is(err, errClaimStoreUnsupported) {
+			t.Fatalf("invalid key reserve: permit=%t error=%v", permit != nil, err)
+		}
+	})
+	t.Run("closed store key read", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "closed-key-read.sqlite3"))
+		keys := fixtureReplayKeys(t, 99)
+		if _, err := store.reserveReplaySealUse(ctx, keys, [32]byte{13}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.close(); err != nil {
+			t.Fatal(err)
+		}
+		err := store.checkOriginalReplayKeys(ctx, keys, true)
+		t.Logf("closed store key read error: %v", err)
+		if !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("closed store key read error = %v", err)
+		}
+		usable, err := store.operationalExpiryKeysUsable(ctx, keys)
+		t.Logf("closed store expiry key error: %v", err)
+		if usable || !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("closed store expiry key: usable=%t error=%v", usable, err)
+		}
+	})
+	t.Run("unknown key registry state", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "key-read-state.sqlite3"))
+		defer store.close()
+		keys := fixtureReplayKeys(t, 115)
+		if _, err := store.reserveReplaySealUse(ctx, keys, [32]byte{15}, false); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := store.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		for _, stmt := range []string{
+			"DROP TRIGGER reliable_submit_key_registry_guard_update",
+			"PRAGMA ignore_check_constraints=ON",
+		} {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE reliable_submit_key_registry SET state=0 WHERE key_id=?`, keys.envelopeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA ignore_check_constraints=OFF`); err != nil {
+			t.Fatal(err)
+		}
+		err = store.checkOriginalReplayKeys(ctx, keys, false)
+		t.Logf("unknown key state read error: %v", err)
+		if !errors.Is(err, errClaimStoreUnavailable) {
+			t.Fatalf("unknown key state read error = %v", err)
+		}
+	})
+	t.Run("successful key read returns pooled connection", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "key-read-pool.sqlite3"))
+		defer store.close()
+		keys := fixtureReplayKeys(t, 100)
+		if _, err := store.reserveReplaySealUse(ctx, keys, [32]byte{14}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.checkOriginalReplayKeys(ctx, keys, false); err != nil {
+			t.Fatal(err)
+		}
+		stats := store.db.Stats()
+		if stats.OpenConnections != 1 || stats.Idle != 1 {
+			t.Fatalf("key read leaked connection: open=%d idle=%d", stats.OpenConnections, stats.Idle)
+		}
+	})
+}
+
+func TestSQLiteSyntheticClaimCapacity(t *testing.T) {
+	ctx := context.Background()
+	store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "synthetic-capacity.sqlite3"))
+	defer store.close()
+	base, descriptor := syntheticReplayRecordFixture(t)
+	registerSyntheticRecordKeys(t, store, descriptor)
+	for i := 0; i < 5; i++ {
+		caller := mustPrivateCallerRef(t, bytes.Repeat([]byte{byte(0x40 + i)}, 32))
+		key := mustPrivateSubmitKeyRef(t, bytes.Repeat([]byte{byte(0x60 + i)}, 32))
+		claim := mustPrivateClaimID(t, caller, key)
+		d := descriptor
+		var objectID [32]byte
+		objectID[0] = byte(i + 1)
+		d.ref = replayObjectRef(objectID)
+		record, err := newReplayDurableClaimRecord(claim, base.plan, d, base.createdAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := store.establishClaim(ctx, establishClaimCommand{record: record})
+		if i < 4 {
+			if err != nil || !result.created {
+				t.Fatalf("synthetic claim %d: created=%t error=%v", i, result.created, err)
+			}
+			continue
+		}
+		t.Logf("fifth synthetic claim error: %v", err)
+		if !errors.Is(err, errClaimStoreUnsupported) || result.created {
+			t.Fatalf("fifth synthetic claim: created=%t error=%v", result.created, err)
+		}
+	}
+	assertSQLiteClaimRowCount(t, store.db, 4)
+}
+
+func TestSQLiteOperationalExpiryReadFailuresAreReported(t *testing.T) {
+	ctx := context.Background()
+	keys := fixtureReplayKeys(t, 92)
+	filter := operationalExpiryKeyFilter{usable: true, keys: keys}
+	t.Run("closed store", func(t *testing.T) {
+		store := mustOpenSQLiteClaimStore(t, sqliteTestPath(t, "state", "expiry-closed.sqlite3"))
+		if err := store.close(); err != nil {
+			t.Fatal(err)
+		}
+		usable, err := store.operationalExpiryKeysUsable(ctx, keys)
+		t.Logf("closed expiry key error: %v", err)
+		if usable || !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("closed expiry key check: usable=%t error=%v", usable, err)
+		}
+		count, err := store.operationalExpiryUnverifiable(ctx, time.Now(), filter)
+		t.Logf("closed expiry count error: %v", err)
+		if count != 0 || !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("closed expiry count: count=%d error=%v", count, err)
+		}
+		page, err := store.operationalExpiryCandidates(ctx, time.Now(), operationalExpiryPosition{}, filter, 8)
+		t.Logf("closed expiry candidates error: %v", err)
+		if page != nil || !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("closed expiry candidates: page=%d error=%v", len(page), err)
+		}
+	})
+	t.Run("unreadable claim table", func(t *testing.T) {
+		path := sqliteTestPath(t, "state", "expiry-missing-table.sqlite3")
+		db := mustRawSQLiteDB(t, path)
+		defer db.Close()
+		store := &sqliteClaimStore{db: db, path: path}
+		count, err := store.operationalExpiryUnverifiable(ctx, time.Now(), filter)
+		t.Logf("unreadable expiry count error: %v", err)
+		if count != 0 || !errors.Is(err, errClaimStoreInternal) {
+			t.Fatalf("unreadable expiry count: count=%d error=%v", count, err)
+		}
 	})
 }
