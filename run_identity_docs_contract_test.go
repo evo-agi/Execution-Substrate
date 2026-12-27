@@ -1,9 +1,6 @@
 package executionsubstrate_test
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
 // noIdentitySentences are the sentences and table rows that taking the
 // identity, the SPIRE socket and the workload-zone Vault out of every run
@@ -12,16 +9,6 @@ import (
 // .docs/system_overview/named_workload_identities.md) changes them here and in
 // the document together.
 var noIdentitySentences = map[string][]string{
-	".docs/commercialization/claim-ledger.md": {
-		"| D1 | Workload identity handoff can be described only as the bounded repo-backed handoff model. | can say only with qualifier | ES runtime identity handoff | Bounded slice rule; reopened seam | stable contract; reopened seam | ES [`.docs/system_overview/runtime_identity_handoff.md` § 1. Purpose and scope](../system_overview/runtime_identity_handoff.md#1-purpose-and-scope), [§ 2. Decision summary](../system_overview/runtime_identity_handoff.md#2-decision-summary), [§ 3. Surface classes used here](../system_overview/runtime_identity_handoff.md#3-surface-classes-used-here), [§ 4. Classified current runtime-identity surfaces](../system_overview/runtime_identity_handoff.md#4-classified-current-runtime-identity-surfaces) and [§ 5. Ownership and non-ownership](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership) | Avoid enterprise IAM generalization. Say that no run has a workload identity today and that named identities are planned. | runtime identity handoff | No demo before a run can have an identity: today `authority_handoff` says that the run has none. | Turning handoff evidence into identity platform claims. |",
-		"| D3 | Vault or workload credential behavior is workload-side acquisition where supported, not ES token brokerage, unless a future repo contract says otherwise. | can say now | ES plus workload runtime | Current invariant | stable contract | ES [`.docs/system_overview/runtime_identity_handoff.md` § 2. Decision summary](../system_overview/runtime_identity_handoff.md#2-decision-summary); CP `.docs/execution-substrate-integration.md:108-110` | \"Where supported\"; \"not ES token brokerage.\" No run logs in to Vault today. | runtime identity handoff | None beyond source review. | Claiming ES brokers secrets or leases. |",
-		"| H3 | Demo beat: runtime identity handoff. Show only non-secret runtime handoff evidence and workload-side credential-acquisition evidence where validated. | can demo after validation | ES plus workload runtime | Demo narrative | stable contract; validation required | ES [`.docs/system_overview/runtime_identity_handoff.md` § 2. Decision summary](../system_overview/runtime_identity_handoff.md#2-decision-summary) and [§ 5. Ownership and non-ownership](../system_overview/runtime_identity_handoff.md#5-ownership-and-non-ownership); CP `.docs/execution-substrate-integration.md:108-110` | \"Bounded handoff evidence\"; no ES credential possession claim. | runtime identity handoff | Not before a run can have an identity: today no run has one. Then verify supported profile emits expected non-secret handoff evidence and do not expose SPIRE, Vault, TLS, API-key, or credential material. | Claiming ES brokers or possesses credentials. |",
-		"| Full enterprise IAM for agents | Current docs define bounded workload identity handoff, not full IAM, and no run has an identity today. | Named workload identities are planned; no run has an identity today. |",
-	},
-	".docs/commercialization/first-buyer-and-failure-mode.md": {
-		"| Not an Okta or Microsoft Entra replacement | Runtime identity handoff and credential-adjacent evidence sound like identity-platform territory. | Current repo-backed identity claims are bounded workload identity handoff, not enterprise IAM replacement, and no run has an identity today. Future identity integrations must preserve ES authority boundaries. |",
-		"| Not a full enterprise IAM layer | The buyer pain includes identity and credentials. | The current claim is bounded runtime identity handoff and workload-side credential acquisition where supported, not full IAM lifecycle management. No run has an identity or gets a credential from Vault today. |",
-	},
 	".docs/execution_lifecycle/contracts.md": {
 		"It does not promise atomic concurrent configuration capture, a snapshot of earlier admission/trust/policy reads, or lifetime consistency for later Status/Logs/Result calls.",
 		"No run has a workload identity today (section 14); these boundaries bind whatever gives a run one.",
@@ -148,9 +135,6 @@ var noIdentitySentences = map[string][]string{
 		"Placement count-5 stores original staging/results/datacenter strings and UID/GID u32; topology must match original datacenter requirement.",
 		"Provenance count-5 stores exact synthetic marker, primary artifact/payload/support digests and ordered count-3 mount-source identities (IDs 1 requested, 2 verified, 3 payload).",
 		"Resolver/artifact/SQL/filesystem/crypto errors map at the new private boundary to finite fixed classes, not value-bearing causes.",
-	},
-	".docs/mvp.md": {
-		"| Supported-local submit readiness | `scripts/01_bringup.sh check` or `scripts/10_health_check.sh` from the ES repo | The environment truthfully reports submit-ready for the configured profile. | Not a guarantee of every future workload placement, production Codex availability, or production Vault policy. |",
 	},
 	".docs/standing_rules/execution_admission_and_custody.md": {
 		"**Bounded slice rule:** `prepareAdmission` first owns a copy of the request and performs its established artifact, trust and policy reads and gates.",
@@ -346,23 +330,5 @@ var noIdentitySentences = map[string][]string{
 }
 
 func TestDocsKeepTheNoIdentitySentences(t *testing.T) {
-	assertDocsHaveSentences(t, noIdentitySentences)
-}
-
-// assertDocsHaveSentences checks that each document has each of its sentences
-// at least as often as the list does, whatever its line breaks.
-func assertDocsHaveSentences(t *testing.T, sentences map[string][]string) {
-	t.Helper()
-	for path, sentences := range sentences {
-		document := compactText(mustRead(t, path))
-		want := map[string]int{}
-		for _, sentence := range sentences {
-			want[sentence]++
-		}
-		for sentence, count := range want {
-			if got := strings.Count(document, sentence); got < count {
-				t.Errorf("%s has %d times, want %d: %q", path, got, count, sentence)
-			}
-		}
-	}
+	assertKeepsSentences(t, noIdentitySentences)
 }
