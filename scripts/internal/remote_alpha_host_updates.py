@@ -414,7 +414,8 @@ def entry_problem(path, *kinds, mounts=()):
         if stat.S_ISDIR(st.st_mode):
             try:
                 inside = os.stat(os.path.join(host(path), "."))
-            except FileNotFoundError:  # The folder is there, so this is not "nothing there".
+            except OSError:
+                os.lstat(host(path))  # A folder that went away since then, as a running Nomad removes some, is "nothing there".
                 return f"{name} cannot be entered; repair or end what mounts a file system there"
         kind = "folder" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "special file"
         if kind not in kinds:

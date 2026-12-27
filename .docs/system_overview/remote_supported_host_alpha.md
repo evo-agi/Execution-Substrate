@@ -10130,6 +10130,30 @@ binary deployment's build carry the build inputs block and the go build
 info block word for word. It runs the deployment's build with the real
 `go` the same way.
 
+## How The Scripts Judge A Folder
+
+The checks listed here ask who can change a folder before a script builds from
+it, writes to it, installs from it or restores from it. Each looks at the folder
+twice, and both looks must pass: first at its name, so that no other account can
+put something else there, and then from inside, at its entry `.`, as its user
+finds it. The two differ where a file system is mounted only once someone goes
+in (an automount): by its name such a folder can be root's while what is mounted
+there belongs to another account. So the account that runs the script must be
+able to enter the folder. A folder that cannot be entered is refused: repair or
+end what mounts a file system there, and run the script again.
+
+- The `build` of the ES upgrade, of the service upgrade and of the ES binary
+  deployment: every folder it judges.
+- The ES upgrade: its payload folder, `/var/backups/execution-substrate-es-upgrade`
+  and the backup that a rollback restores.
+- The service upgrade and the signing key rotation: the folders that lead to the
+  files they write, their backup root, and the backup that a rollback restores or
+  removes.
+- The SPIRE agent helper: the folders of the copy that its refresh timer runs.
+- The user identity helper: the folder of `es.json` and `ags.json`.
+- The host updates: every folder of the one layout (below).
+- The client helpers: the output folder and each folder above it.
+
 ## Host Updates
 
 `Bounded slice rule`: how the software around ES on a host is updated: Nomad
@@ -10248,6 +10272,8 @@ depends on the difference:
 
 - a link, a mount, an entry that does not belong there, a mask, settings beside
   the unit or an attribute: undo it as the line says;
+- a folder that cannot be entered: repair or end what mounts a file system there
+  (section "How The Scripts Judge A Folder");
 - something that another account can change: look at what it holds, and make it
   root's alone. That does not undo what the account did before. If you do not
   trust every account that could change it, set the host up again;
