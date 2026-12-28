@@ -5706,12 +5706,15 @@ remove the cause and run the helper again.
 
 The ARS helper stops ARS for a moment while ARS's state changes hands. A step
 that fails in that time does not keep ARS stopped: the helper starts it again,
-goes on to the checks, and fails at the end.
+goes on to the checks, and fails at the end. ARS stays stopped only when that
+start fails.
 
 A restart or a check that fails does not end the run: the other checks follow,
 the summary says what they found, and the helper ends with status 1. A helper
-that cannot finish its checks or cannot save its summary fails too, and leaves
-no summary.
+that cannot finish its checks or cannot save its summary fails too, so go by the
+exit status. There is no summary then, unless a disk error or a kill hits the
+helper while it saves: that can leave a whole summary or, from the AGS, ARS and
+EGS helpers, a part of one, which is no valid JSON.
 
 An apply of the ES preparation removes the summary of an earlier run when it
 starts, so that none is left behind when it stops later. The summary stays when
