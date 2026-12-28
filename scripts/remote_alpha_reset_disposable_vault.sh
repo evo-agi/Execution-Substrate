@@ -31,6 +31,9 @@ VAULT_GUARD_SECONDS=180
 VAULT_GUARD_CLOCK=/proc/uptime
 # Set by resolve_vault_unit: the name of the service that does it.
 VAULT_GUARD=""
+# Where the kernel shows the control groups, in which systemd keeps the processes
+# of each unit.
+VAULT_CONTROL_GROUPS=/sys/fs/cgroup
 # What a run of this helper locks, so that there is one at a time on the host.
 # Every account can read it, and it is there wherever systemd runs.
 VAULT_RUN_LOCK=/run/systemd/system
@@ -195,9 +198,8 @@ systemctl_property() {
 # on. The operator may have given an alias. That can be removed, or name another
 # unit, while the guard of start_vault waits, and the guard would then end while
 # Vault runs, or stop the other unit. A pattern is a name for some commands of
-# systemctl and not for others. Ask once, before anything changes, because systemd
-# may give no answer later. Each unit has a guard of its own, so that a run for
-# another unit does not take it back.
+# systemctl and not for others. Do this before anything changes. Each unit has a
+# guard of its own, so that a run for another unit does not take it back.
 resolve_vault_unit() {
   local id
   [[ "${SERVICE_NAME}" != *[*?[]* ]] || die "$(unit_name) is a pattern, so nothing was changed; give the name of this host's Vault unit with --service-name <name>"
@@ -207,16 +209,19 @@ resolve_vault_unit() {
   VAULT_GUARD="remote-alpha-vault-reset-guard-${id}"
   # systemd also gives a name to a unit that it does not know, as after a typing error.
   [[ "$(systemctl_property LoadState) $(systemctl_property ActiveState)" != "not-found inactive" ]] || die "systemd knows no unit $(unit_name), so nothing was changed; give the name of this host's Vault unit with --service-name <name>"
-  require_loaded_vault_unit "so nothing was changed"
+  require_startable_vault_unit "so nothing was changed"
 }
 
-# Go on only when systemd has loaded the Vault unit, because it can start no other.
-# The argument says what became of the host.
-require_loaded_vault_unit() {
-  local state
+# Go on only when systemd has loaded the Vault unit, because it can start no other,
+# and when the name in use is still systemd's own. The argument says what became of
+# the host.
+require_startable_vault_unit() {
+  local state id
   state="$(systemctl_property LoadState)"
-  [[ -n "${state}" ]] || die "systemd does not answer about $(unit_name), $1; run this helper again"
+  id="$(systemctl_property Id)"
+  [[ -n "${state}" && -n "${id}" ]] || die "systemd does not answer about $(unit_name), $1; run this helper again"
   [[ "${state}" == "loaded" ]] || die "systemd cannot start $(unit_name) (its load state is ${state}), $1; repair the unit, which is shown by: systemctl status $(unit_name)"
+  [[ "${id}" == "$(unit_name)" ]] || die "$(unit_name) is now another name of ${id}, $1; run this helper again"
 }
 
 service_user_group() {
@@ -487,9 +492,10 @@ replace_raft_directory() {
   if [[ -n "$(vault_status_json || true)" ]]; then
     die "another Vault answers at ${VAULT_ADDR} while $(unit_name) is stopped; nothing was moved and $(unit_name) stays stopped; give the address of this host's Vault with --vault-addr https://<host>:<port>"
   fi
-  # systemd says "loaded" from memory while Vault runs. Once it has stopped, systemd
-  # may read the unit's file again, which can be gone, masked or broken by now.
-  require_loaded_vault_unit "so nothing was moved and Vault stays stopped"
+  # systemd knows the unit from memory while Vault runs. Once it has stopped, systemd
+  # may read the unit's file again, which can be gone, masked or broken by now, or
+  # have another name and this one as a link.
+  require_startable_vault_unit "so nothing was moved and Vault stays stopped"
   info "Moving ${VAULT_RAFT_PATH} to ${backup_path} and recreating it for ${vault_user}:${vault_group}"
   # Every step works through a descriptor of the raft directory's parent,
   # reached from / without following a link, so no name the Vault account
@@ -845,7 +851,10 @@ print_vault_status() {
 }
 
 dry_run() {
-  local active fragment dropins identity raft_path addr cacert problem
+  local id active fragment dropins identity raft_path addr cacert problem
+  # The operator may take the name of the unit from here, so show no alias.
+  id="$(systemctl_property Id)"
+  [[ -z "${id}" || "${SERVICE_NAME}" == *[*?[]* ]] || SERVICE_NAME="${id}"
   ensure_config_path
   active="$(systemctl_property ActiveState)"
   fragment="$(systemctl_property FragmentPath)"
@@ -955,9 +964,9 @@ require_unsealed_vault() {
 # check. So this connects to the address and looks in the kernel's tables for
 # the other end of the connection: the unit's process must hold it. Print that
 # address with the IP address in place of the name, and then the name. Exit 3
-# when another process holds it, and otherwise when that cannot be said: when no
-# process has taken the connection, as while Vault is too busy, or when the look
-# itself failed, as sudo does when it gets no password.
+# when another process holds it, and 1 when that cannot be said: when no process
+# has taken the connection, as while Vault is too busy, or when the look itself
+# failed, as sudo does when it gets no password.
 vault_is_this_hosts() {
   sudo python3 -I - "${VAULT_ADDR}" "$(systemctl_property MainPID)" <<'PY'
 import ipaddress
@@ -1060,7 +1069,9 @@ PY
 # says that Vault does not run and has no job, such as a start that still waits.
 # Otherwise it would stop a Vault that is installed much later. systemd says the
 # same about an alias that was removed while Vault runs, so the guard gets
-# systemd's own name of the unit; see resolve_vault_unit.
+# systemd's own name of the unit; see resolve_vault_unit. Whoever changes the names
+# of the unit while the guard waits can still make systemd lose Vault. The page
+# says what not to do in that time.
 start_vault() {
   trap stop_started_vault EXIT HUP INT QUIT TERM
   info "Starting $(unit_name)"
@@ -1079,6 +1090,13 @@ start_vault() {
       sh -c "while IFS=. read -r now rest <\"\$3\" && [ \"\$now\" -lt \"\$1\" ]; do sleep 1; done; until systemctl stop \"\$2\" || [ \"\$(systemctl show --property=ActiveState,Job --value \"\$2\")\" = inactive ]; do sleep 1; done" \
       sh "$((now + seconds))" "${unit}" "${clock}" || exit
     trap - HUP INT QUIT TERM
+    # sudo may have waited long for the password, and the name changed meanwhile.
+    id=$(systemctl show "${unit}" --property=Id --value)
+    case "${id}" in
+      "${unit}") ;;
+      "") echo "[ERROR] systemd does not answer about ${unit}, so it was not started" >&2; exit 1 ;;
+      *) echo "[ERROR] ${unit} is now another name of ${id}, so it was not started" >&2; exit 1 ;;
+    esac
     systemctl start "${unit}" || exit
     systemctl is-active --quiet "${guard}" && exit
     systemctl stop "${unit}"
@@ -1109,6 +1127,16 @@ keep_vault() {
   fi
 }
 
+# Print the processes that still run in the control group of the Vault unit. They
+# stay in the group with the name that systemd started them under, also when it no
+# longer knows them. The group is in a slice, which may be in other slices.
+vault_unit_processes() {
+  local unit processes
+  unit="$(unit_name)"
+  processes="$(cat "${VAULT_CONTROL_GROUPS}"{,/*.slice,/*.slice/*.slice,/*.slice/*.slice/*.slice}/"${unit}"/cgroup.procs 2>/dev/null || true)"
+  printf '%s' "${processes//$'\n'/ }"
+}
+
 # The trap of start_vault for the end of this helper and for every signal that
 # ends it. The signals need it themselves: a signal that only ends the helper
 # can also end an EXIT trap that has just begun.
@@ -1118,13 +1146,18 @@ stop_started_vault() {
   trap - EXIT
   # Taken before anything is said: in the bash of macOS, a message that nobody
   # could read comes out again in the next $(...).
-  local unit old_data="${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}}"
+  local unit processes old_data="${RAFT_BACKUP_PATH:+; the old data is in ${RAFT_BACKUP_PATH}}"
   unit="$(unit_name)"
   # sudo may ask for a password now, so say first what it is for.
   warn "Stopping ${unit} again: it may not be initialized, and then anyone who reaches it can initialize it" || true
   # The stop also fails when the unit has gone and Vault does not run; see start_vault.
   sudo systemctl stop "${unit}" || [[ "$(systemctl_property ActiveState,Job)" == "inactive" ]] || die "${unit} may still run${old_data}; stop it with: sudo systemctl stop ${unit}"
+  # systemd has no more to stop, so the guard could not do more either.
   sudo systemctl stop "${VAULT_GUARD}" 2>/dev/null || true
+  # But systemd may have lost Vault, when the names of the unit were changed. Then
+  # the end of the process would end systemd too (255.4), unless it is executed again.
+  processes="$(vault_unit_processes)"
+  [[ -z "${processes}" ]] || die "systemd says that ${unit} does not run, but its process ${processes} does${old_data}; end it with: sudo systemctl daemon-reexec && sudo kill ${processes}"
   die "${unit} was stopped again${old_data:+${old_data}; run --execute-reset again}"
 }
 

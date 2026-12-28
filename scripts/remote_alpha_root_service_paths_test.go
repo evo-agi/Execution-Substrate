@@ -292,7 +292,7 @@ func replaceWithSymlink(t *testing.T, target, link string) {
 
 // vaultResetShell sources the reset helper with sudo, systemctl and pgrep as
 // stand-ins (sudo runs the command as the test user; systemctl says that the
-// unit is loaded; pgrep reports what the test asks) and with no Vault that
+// unit is loaded and has its own name; pgrep reports what the test asks) and with no Vault that
 // answers, then runs body.
 func vaultResetShell(t *testing.T, pgrepFinds bool, body string) (string, error) {
 	t.Helper()
@@ -300,7 +300,7 @@ func vaultResetShell(t *testing.T, pgrepFinds bool, body string) (string, error)
 	if pgrepFinds {
 		pgrep = "pgrep() { return 0; }"
 	}
-	script := fmt.Sprintf("source %q\nsudo() { \"$@\"; }\nsystemctl() { [[ \"$*\" != *=LoadState* ]] || echo loaded; }\nvault_status_json() { return 1; }\n%s\nSERVICE_NAME=vault\n%s\n",
+	script := fmt.Sprintf("source %q\nsudo() { \"$@\"; }\nsystemctl() { [[ \"$*\" != *=LoadState* ]] || echo loaded; [[ \"$*\" != *=Id* ]] || echo vault.service; }\nvault_status_json() { return 1; }\n%s\nSERVICE_NAME=vault\n%s\n",
 		filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"), pgrep, body)
 	cmd := exec.Command("/bin/bash", "-c", script)
 	cmd.Dir = executionSubstrateRepoRoot

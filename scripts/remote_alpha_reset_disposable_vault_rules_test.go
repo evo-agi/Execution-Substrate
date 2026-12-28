@@ -2696,6 +2696,7 @@ func runResetVaultRulesReplace(t *testing.T, helper, raft, backup, user, group s
 		"RESET_RULES_REPLACE_USER="+user,
 		"RESET_RULES_REPLACE_GROUP="+group,
 		"RESET_RULES_REPLACE_BACKUP="+backup,
+		"RESET_RULES_SYSTEMCTL_Id=vault.service",
 		"RESET_RULES_SYSTEMCTL_LoadState=loaded",
 	)
 	program := `replace_raft_directory "$RESET_RULES_REPLACE_USER" "$RESET_RULES_REPLACE_GROUP" "$RESET_RULES_REPLACE_BACKUP"`
