@@ -1239,8 +1239,14 @@ func TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("reads /proc; the box is Linux")
 	}
-	other := exec.Command("sleep", "300")
+	// The rows wait for their turn among the other tests, for minutes in a full
+	// run. So the other process ends with the test, not at a time of its own:
+	// nobody can look into a process that has ended.
+	other := exec.Command("cat")
 	other.Dir = t.TempDir()
+	if _, err := other.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
 	if err := other.Start(); err != nil {
 		t.Fatal(err)
 	}
