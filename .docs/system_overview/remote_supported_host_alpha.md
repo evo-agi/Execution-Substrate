@@ -8915,8 +8915,7 @@ does it run the helper by that physical path. The helper checks the whole
 These checks are the ES upgrade wrapper's word for word (ES PR #63), and a
 test holds the two together once that wrapper carries them:
 
-- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only,
-  and has the store sign a fixed text with each new key. It
+- `sudo scripts/remote_alpha_rotate_signing_keys.sh check [--new-store]` reads only. It
   prints a JSON report (schema
   `execution-substrate.remote-alpha.signing-key-rotation.v1`) with each
   config's SHA-256, owner and mode, the current AGS and EGS keys and the
@@ -8976,19 +8975,6 @@ not do.
   `configure` writes the way to the store and the service's signing keys, is
   not such a file of root's that nobody else can write, or names a key that is
   not finished;
-- the store does not sign with both keys that AGS and EGS would get, when the
-  user and the group that each service's unit names log in and ask for it as
-  the service does at its start: for example because the store is sealed,
-  because the files for the login do not have the rights that `configure` gives
-  them or a certificate there ends soon, because the login gives another token
-  than it should, or because the login and the signature together take longer
-  than the 5 seconds that the service waits. Or nobody can tell, because the
-  question itself fails. `scripts/vault_setup.sh check --newest-signing-keys`
-  tries this, so `apply` finds it before it stops a service. It does not see
-  what a unit takes away from its service, such as the network: then the
-  service does not come back, and `apply` rolls back;
-- that file changed while the store tried the keys, so the store may have signed
-  with other keys than the rotation would write;
 - AGS or EGS would get a key that an earlier rotation replaced. The `es.json`
   in the backup of each rotation shows it: it names the keys that AGS and EGS
   had until then. That is so after a way back to an earlier store, and `check`
@@ -9114,11 +9100,12 @@ back, a restarted unit sees another file or a config no longer holds its
 copy, or the index lacks records of the copy after the restarts; for the
 index the failure names the copy and the index it replaced, which is kept), with
 the failure and each step's outcome; `apply` exits 1 on any but
-the first. While the store is sealed, AGS and EGS that sign through it start
-with neither the new nor the old configs. So after `rolled_back_unhealthy` the
-store is asked once more, about its newest keys and not about those of the
-configs that are back. If it does not sign, or could not be asked, the message
-says so and why. The report is printed before `summary.json` is written, so a
+the first. Neither `check` nor `apply` asks the store for a signature, so
+`ready` does not say that AGS and EGS can start with their new keys. While the
+store is sealed, AGS and EGS that sign through it start with neither the new
+nor the old configs: `apply` then ends `rolled_back_unhealthy`, and they stay
+down until the store is open and they are started again. The report is printed
+before `summary.json` is written, so a
 summary that cannot be written is said on its own line without hiding the
 result; `check` then names that backup as unfinished until the printed
 report is saved there.
@@ -9181,7 +9168,8 @@ that a `SIGKILL` or a crash stops leaves the first without the second, and
 `check` and `apply` name it and the folder whose `rollback --backup-dir`
 finishes it. A rollback that ends `rollback_failed` is named the same way
 until a later rollback of that folder ends otherwise, or, once the host is
-settled by hand, the folder is moved out of the backup root. For a folder
+settled by hand, the folder is moved out of the backup root. From then on no
+check refuses the keys that its rotation replaced. For a folder
 whose rotation or rollback did not finish, and for one whose last rollback
 failed, `check` reads that folder's manifest and copies, and the configs, as
 a rollback first does: when a config now holds neither the config the

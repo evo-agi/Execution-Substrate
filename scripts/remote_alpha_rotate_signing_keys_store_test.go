@@ -3,7 +3,6 @@ package scripts_test
 import (
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,134 +10,12 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"execution-substrate/internal/testutil"
 )
 
-// TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService: AGS and EGS do
-// not start when the secret store does not sign for them. The rotation finds
-// that out while they still run, on every kind of host that it moves.
-func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
-	t.Parallel()
-
-	const (
-		notStart = "AGS and EGS could not sign with their new keys, so they would not start: "
-		notAsked = "could not ask the secret store whether AGS and EGS can sign with their newest keys: "
-	)
-	for name, host := range map[string]struct {
-		arrange  func(h *rotationHost)
-		options  []string
-		accounts string
-	}{
-		"keys in the store":    {func(*rotationHost) {}, nil, "--account ags=ags --account egs=egs"},
-		"keys in the files":    {func(h *rotationHost) { h.keysInConfigs() }, nil, "--account ags=ags --account egs=egs"},
-		"keys of an old store": {func(h *rotationHost) { h.newStore("ags", "egs") }, []string{"--new-store"}, "--account ags=ags --account egs=egs"},
-		// systemd says "User=" for a unit that names none.
-		"services with other users": {func(h *rotationHost) {
-			h.markWith("user-ags", "sealer")
-			h.markWith("user-egs", "")
-		}, nil, "--account ags=sealer --account egs=root"},
-		"services with groups": {func(h *rotationHost) {
-			h.markWith("group-ags", "seals")
-			h.markWith("user-egs", "")
-			h.markWith("group-egs", "996")
-		}, nil, "--account ags=ags:seals --account egs=root:996"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			h := newRotationHost(t)
-			host.arrange(h)
-			for _, said := range []struct{ output, want string }{
-				{"[fail] Vault is open: it is sealed: run unseal\nResult: something needs attention\n", notStart + "Vault is open: it is sealed: run unseal]"},
-				{"[ok] Vault is open\n[fail] ags can sign: HTTP 403\n[fail] egs can sign: HTTP 404\n", notStart + "ags can sign: HTTP 403; egs can sign: HTTP 404]"},
-				{"vault setup: the user ags does not exist\n", notAsked + "vault setup: the user ags does not exist]"},
-				{"[ok] Vault is open\nvault setup: stopped\n", notAsked + "vault setup: stopped]"},
-				{"Traceback\n", notAsked + "scripts/vault_setup.sh ended with status 1]"},
-			} {
-				h.markWith("store-says", said.output)
-				for _, command := range []string{"check", "apply"} {
-					h.refuses(said.want, append([]string{command}, host.options...)...)
-				}
-			}
-			for _, call := range h.calls("vault_setup") {
-				if call != "vault_setup check --newest-signing-keys "+host.accounts {
-					t.Errorf("the rotation runs %q", call)
-				}
-			}
-			h.unmark("store-says")
-			stdout, stderr, code := h.run(append([]string{"apply"}, host.options...)...)
-			if report := h.report(stdout, stderr, code); code != 0 || report["result"] != "rotated" {
-				t.Fatalf("apply exit %d result %v problems %v\nstderr %s", code, report["result"], report["problems"], stderr)
-			}
-		})
-	}
-}
-
-// TestSigningKeyRotationWritesOnlyKeysThatTheStoreTried: vault_setup.sh reads
-// by itself which keys are the newest. When somebody else changes them in the
-// same moment, the store has signed with other keys than the rotation writes.
-func TestSigningKeyRotationWritesOnlyKeysThatTheStoreTried(t *testing.T) {
-	t.Parallel()
-
-	for name, change := range map[string]func(h *rotationHost, role string){
-		"a newer key": func(h *rotationHost, role string) { h.makeNextKey(role) },
-		"a new store": func(h *rotationHost, role string) { h.newStore(role) },
-		"another way in": func(h *rotationHost, role string) {
-			h.editStore(role, func(d map[string]any) { d["secret_store"].(map[string]any)["timeout_seconds"] = 7 })
-		},
-		"a key half made": func(h *rotationHost, role string) {
-			h.editStore(role, func(d map[string]any) { d["unfinished_signing_key"] = role + "-signing-3" })
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			for _, role := range []string{"ags", "egs"} {
-				h := newRotationHost(t)
-				h.keysInConfigs()
-				settings := h.path(rotationStorePaths[role])
-				before := mustRead(t, settings)
-				change(h, role)
-				after := filepath.Join(h.state, "after")
-				if err := os.Rename(settings, after); err != nil {
-					t.Fatal(err)
-				}
-				script := fmt.Sprintf("#!/bin/sh\ncp '%s' '%s'\n", after, settings)
-				testutil.WriteExecutable(t, filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755)
-				for _, command := range []string{"check", "apply"} {
-					if err := os.WriteFile(settings, []byte(before), 0o644); err != nil {
-						t.Fatal(err)
-					}
-					h.refuses("[what vault_setup.sh wrote about the secret store changed while the keys were tried, so it may have signed with other keys than these: run this again]", command)
-				}
-			}
-		})
-	}
-}
-
-// TestSigningKeyRotationTriesTheKeysInVault: the rotation runs the real
-// vault_setup.sh, and says what that says about a sealed Vault.
-func TestSigningKeyRotationTriesTheKeysInVault(t *testing.T) {
-	t.Parallel()
-
-	v := newVaultHost(t)
-	v.init(t)
-	try := v.command(t, v.layout, nil)
-	line := ""
-	for _, word := range try.Args {
-		line += "'" + strings.ReplaceAll(word, "'", `'\''`) + "' "
-	}
-	h := newRotationHost(t)
-	for _, role := range []string{"ags", "egs"} {
-		h.markWith("user-"+role, v.accounts[role])
-	}
-	script := fmt.Sprintf("#!/usr/bin/env bash\ncd '%s' && exec %s\"$@\"\n", v.folder, line)
-	testutil.WriteExecutable(t, filepath.Join(h.bin, "vault_setup.sh"), []byte(script), 0o755)
-	h.requireReady()
-	v.systemctl(t, "stop")
-	v.systemctl(t, "start")
-	for _, command := range []string{"check", "apply"} {
-		h.refuses("so they would not start: Vault is open: it is sealed: run unseal]", command)
-	}
+// movedAway is how a message ends that offers to move a backup away: without
+// the backup nothing refuses the keys that its rotation replaced.
+func movedAway(backup string) string {
+	return "move " + backup + " out of /" + rotationBackupRoot + ", and see for yourself that neither service gets a key again that this rotation replaced: no check can refuse it then"
 }
 
 // TestSigningKeyRotationTakesNoKeyBackThatItReplaced: after a way back to an
@@ -236,8 +113,7 @@ func TestSigningKeyRotationNamesABackupThatDoesNotSayWhichKeysTheServicesHad(t *
 		t.Helper()
 		for _, command := range []string{"check", "apply"} {
 			h.refuses("[cannot tell which keys the rotation with the backup "+backup+" took from AGS and EGS: "+why+
-				"; put that right. If nobody can, move "+backup+" out of /"+rotationBackupRoot+
-				", and see for yourself that neither service gets such a key again: no check can refuse it then]", command)
+				"; put that right. If nobody can, "+movedAway(backup)+"]", command)
 		}
 	}
 	var doc struct {
@@ -262,7 +138,8 @@ func TestSigningKeyRotationNamesABackupThatDoesNotSayWhichKeysTheServicesHad(t *
 	put(copied, whole[copied][:len(whole[copied])/2])
 	requireRefusals(backup + notThatCopy)
 	put(copied, whole[copied])
-	for _, damaged := range []string{"{}", `{"files": 1}`, `{"files": [1]}`, strings.ReplaceAll(whole[manifest], "es.json", "other.json")} {
+	for _, damaged := range []string{"{}", `{"files": 1}`, `{"files": [1]}`, strings.ReplaceAll(whole[manifest], "es.json", "other.json"),
+		strings.ReplaceAll(whole[manifest], "ags.json", "es.json")} {
 		put(manifest, damaged)
 		requireRefusals(backup + notThatCopy)
 	}
@@ -307,8 +184,8 @@ func TestSigningKeyRotationNamesARecordThatDoesNotSayHowItEnded(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, command := range []string{"check", "apply"} {
-			h.refuses("[the last record of "+backup+" does not say how its rotation or rollback ended; put that file right, or, once the host is settled by hand, move "+
-				backup+" out of /"+rotationBackupRoot+"]", command)
+			h.refuses("[the last record of "+backup+" does not say how its rotation or rollback ended; put that file right, or, once the host is settled by hand, "+
+				movedAway(backup)+"]", command)
 		}
 	}
 	if err := os.WriteFile(summary, []byte(whole), 0o600); err != nil {
@@ -337,65 +214,7 @@ func TestSigningKeyRotationGivesOneAdviceForABackupWithoutAnEnd(t *testing.T) {
 	if err := os.WriteFile(h.path(rotationBackupRoot+"/notes"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.refuses("move /"+rotationBackupRoot+"/notes out of /"+rotationBackupRoot+"]", "check")
-}
-
-// TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown: a store that is
-// sealed after the keys were tried keeps AGS and EGS from starting, also with
-// the configs that a rollback puts back.
-func TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown(t *testing.T) {
-	// Not parallel: it gives the services 1 second so the wait that must give up ends.
-	const (
-		notSigned = "result rolled_back_unhealthy; the secret store does not sign with the newest keys of AGS and EGS: "
-		notAsked  = "result rolled_back_unhealthy; could not ask the secret store whether AGS and EGS can sign with their newest keys: "
-	)
-	for name, test := range map[string]struct {
-		seal func(h *rotationHost)
-		want string
-	}{
-		"sealed": {func(h *rotationHost) {
-			h.markWith("store-says", "[fail] Vault is open: it is sealed: run unseal\n")
-		}, notSigned + "Vault is open: it is sealed: run unseal"},
-		"without an answer": {func(h *rotationHost) {
-			h.markWith("store-says", "vault setup: the user ags does not exist on this host\n")
-		}, notAsked + "vault setup: the user ags does not exist on this host"},
-		"not to be asked": {func(h *rotationHost) {
-			if err := os.Remove(filepath.Join(h.bin, "vault_setup.sh")); err != nil {
-				t.Fatal(err)
-			}
-		}, notAsked + "cannot run "},
-		"open": {func(*rotationHost) {}, "result rolled_back_unhealthy"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			for _, command := range []string{"apply", "rollback"} {
-				h := newRotationHost(t)
-				before := h.snapshot()
-				run := func(seal func()) (string, string, int) { return h.runPausedAt("inspected", seal, "apply") }
-				if command == "rollback" {
-					backup := h.apply()["backup_dir"].(string)
-					run = func(seal func()) (string, string, int) {
-						seal()
-						return h.run("rollback", "--backup-dir", backup)
-					}
-				}
-				h.env = []string{"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=1"}
-				stdout, stderr, code := run(func() {
-					test.seal(h)
-					h.mark("fail-restart-egs-always")
-				})
-				report := h.report(stdout, stderr, code)
-				if code != 1 || !strings.Contains(stderr, test.want) || strings.Contains(stderr, "secret store") != (name != "open") {
-					t.Errorf("%s exit %d, stderr %s\nwant %q", command, code, stderr, test.want)
-				}
-				if got := fmt.Sprint(report["store_fault"]); (got == "") != (name == "open") {
-					t.Errorf("%s: the report's store_fault is %q", command, got)
-				}
-				if !sameAfterRollback(t, h.snapshot(), before) {
-					t.Errorf("%s did not put the configs and the index back", command)
-				}
-			}
-		})
-	}
+	h.refuses(movedAway("/"+rotationBackupRoot+"/notes")+"]", "check")
 }
 
 // TestSigningKeyRotationGoesOnWithoutTheCopiesOfPrivateKeys: once a rotation

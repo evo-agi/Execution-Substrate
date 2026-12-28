@@ -41,7 +41,7 @@ def watch_memory(module):
     """Make a service's part of check fail when its memory is open to the
     service's user. A new process starts out open here, as it does after a
     change of the user where fs.suid_dumpable is 1."""
-    fork = os.fork
+    fork, try_service = os.fork, module.try_service
 
     def open_fork():
         pid = fork()
@@ -49,16 +49,12 @@ def watch_memory(module):
             dumpable(1)
         return pid
 
-    def watched(work):
-        def with_a_look(*arguments):
-            if dumpable():
-                raise module.Failure("the service's user can read the memory of the tool")
-            return work(*arguments)
+    def watched(*arguments):
+        if dumpable():
+            raise module.Failure("the service's user can read the memory of the tool")
+        return try_service(*arguments)
 
-        return with_a_look
-
-    module.os.fork = open_fork
-    module.try_service, module.try_signing_key = watched(module.try_service), watched(module.try_signing_key)
+    module.os.fork, module.try_service = open_fork, watched
 
 
 def add_group_member(module):

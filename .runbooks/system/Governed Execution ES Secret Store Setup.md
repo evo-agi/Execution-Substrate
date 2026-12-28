@@ -52,14 +52,14 @@ ssh "$BOX_SSH" "sudo install -d -o root -g root -m 0755 '$TOOL_DIR' '$TOOL_DIR/i
 
 Expect no line from `git status`, the merged commit from `git log`, and two digests from your checkout. The two digests that the host prints must equal them. If they differ, stop.
 
-### 3. Find out which users and groups the services run as
+### 3. Find out which users the services run as
 
 ```bash
-ACCOUNTS="$(ssh "$BOX_SSH" 'for s in ags egs es; do u="$(systemctl show -p User --value $s.service)"; g="$(systemctl show -p Group --value $s.service)"; printf " --account %s=%s" $s "${u:-root}${g:+:$g}"; done')"
+ACCOUNTS="$(ssh "$BOX_SSH" 'for s in ags egs es; do u="$(systemctl show -p User --value $s.service)"; printf " --account %s=%s" $s "${u:-root}"; done')"
 echo "$ACCOUNTS"
 ```
 
-Expect one line like ` --account ags=ags:ags --account egs=egs:egs --account es=es:es`, or with `es=root`. After the colon is the group, which is missing when the unit names none. Each service gets a private key for Vault that only root and its own group can read, so the names have to be right. A service that is not installed yet shows as `root`: write the user and the group it will run as in `ACCOUNTS` instead.
+Expect one line like ` --account ags=ags --account egs=egs --account es=es`, or with `es=root`. Each service gets a private key for Vault that only root and its own user can read, so the names have to be right. A service that is not installed yet shows as `root`: write the name of the user it will run as in `ACCOUNTS` instead.
 
 Then look whether the ES on the host gives its runs a login for Vault:
 
@@ -205,7 +205,7 @@ NEW_STORE=''   # or '--new-store', see below
 ssh "$BOX_SSH" "sudo '$ROTATE' check $NEW_STORE"
 ```
 
-Expect `"result": "ready"`. The entries under `changes` say what will happen. Vault has then signed with both new keys, for the users and groups of the services and in the time that they wait, so a sealed Vault, a login that does not work and a slow Vault show here, before a service stops. An agent can run both commands of this step, because no key is shown or asked for. Then:
+Expect `"result": "ready"`. The entries under `changes` say what will happen. The script does not ask Vault for a signature, so run step 6 too: a sealed Vault shows there, and in this step only once the services are down. An agent can run both commands of this step, because no key is shown or asked for. Then:
 
 ```bash
 UNIT="signing-key-rotation-$(date +%s)"
@@ -237,7 +237,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | Line | What to do |
 | --- | --- |
 | `[fail] Vault is open: it is sealed: run unseal` | step 7 |
-| `[fail] …: run configure`<br>`[fail] …: run this script's action configure` | step 8 |
+| `[fail] …: run configure` | step 8 |
 | `[fail] …: run unseal` | step 7 |
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
@@ -275,12 +275,8 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `this needs a terminal: …` | use `ssh -t`, as in the steps |
 | `another run of this script is under way: …` | wait for it. If its window is gone, `sudo fuser -v /run/execution-substrate-vault-setup.lock` names it |
 | `<service> can use Vault, as the user <name>: …` | a wrong name in `ACCOUNTS` (step 3), or a folder above the files that this user cannot enter |
-| `… Vault took <number> seconds for the login and the signature, and the service waits 5. …` | the host or its disk is too slow for Vault at this moment, so the service would not start. `top` shows what else runs, and `journalctl -u vault` what Vault says about it. Run the step again when it is over |
 | `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, "When to use `--new-store`" |
-| `AGS and EGS could not sign with their new keys, so they would not start: …`<br>`could not ask the secret store whether AGS and EGS can sign with their newest keys: …` (step 13) | nothing was stopped or changed. The rest of the line says why, in the words of this table. If Vault is sealed, open it with the first command of step 7. Then run step 13 again |
-| `apply failed: …; result rolled_back_unhealthy; the secret store does not sign with the newest keys of AGS and EGS: …` (step 13) | Vault was closed or changed while the script ran. The old configurations are back, but AGS, EGS and ES do not run. The rest of the line says why, in the words of this table. If AGS and EGS had their keys in their configuration files until now, put the old programs back first, because the new ones refuse the old configurations. If Vault is sealed, do step 7, which also starts the services. Then run step 13 again, with the new programs in place |
-| `apply failed: …; result rolled_back_unhealthy; could not ask the secret store …` (step 13) | the same, but nobody knows yet whether Vault signs: step 6 says it |
-| `what vault_setup.sh wrote about the secret store changed while the keys were tried, …` (step 13) | somebody ran `vault_setup.sh` at the same moment. Nothing was stopped or changed. Find out what they did, then run step 13 again |
+| `apply failed: …; result rolled_back_unhealthy; …` (step 13) | the old configurations are back, but a service does not answer. If AGS and EGS had their keys in their configuration files until now, put the old programs back and restart the services, because the new programs refuse the old configurations. Step 6 says whether Vault is sealed. If it is, do step 7, which also starts the services. Then run step 13 again, with the new programs in place |
 | `cannot tell which keys the rotation with the backup <folder> took from AGS and EGS: …` (step 13) | its `es.json` or `manifest.json` is damaged or gone, or somebody changed it. Put both back from a copy of the folder. If there is none, compare the last key in `/etc/execution-substrate/secret-store/ags.json` and `egs.json` with those that you know to be given up, and only then move the folder away, as the line says |
 | `<service>.json would get <key> again, the key that the rotation with the backup <folder> replaced: …` (step 13) | this Vault is an earlier one that has no newer key for the service: do step 12, then step 13 again |
 
@@ -310,12 +306,9 @@ Then do step 8, which starts Vault and asks for the unseal key. If Vault does no
 - **By hand, 2026-12-24:** steps 2 to 10 as they are written here, and the look into the backup folder, over SSH as a user with `sudo`, on a real systemd 255 with HashiCorp's unit file and an earlier Vault, in a container of a cloud session. AGS and EGS had users of their own there, and ES ran as root. Step 9 ran in both ways. In step 4 the SSH connection was cut at each question, and the script and Vault were killed at once, as in a loss of power.
 - **By hand, 2026-12-25:** the commands under "If others could write to Vault's files", with step 8 and step 6 after them, on the same kind of system. An account without rights had both files open and other names for them, and what it wrote there afterwards did not reach Vault. In eight more runs it tried to open the new files while they were made, and got none of them. Without the `chmod 700` it got one in each of eight runs.
 - **By hand, 2026-12-25:** steps 7, 9, 12 and 13 with ARS, EGS, AGS and ES running, on the same kind of system, with an artifact published and prepared after each. Vault was sealed while the services ran, and everything was stopped and started with a sealed Vault, as at a restart of the host. Step 13 ran after step 12, after a new Vault with services that could not start any more, and after going back to the earlier Vault. Once the SSH connection was cut while it ran. ES had no Nomad there, so no run was submitted.
-- **By hand, 2026-12-25:** step 13 with a sealed Vault, on the same kind of system. The services first ran with their keys in their configuration files, and later with the keys of an earlier Vault. Each time the script refused, no service stopped and no file changed. After step 7 it ran. After step 9 without step 12 it refused as well, and ran once step 12 was done.
-- **By hand, 2026-12-28:** steps 1 to 4, 6 to 9, 12 and 13, on the same kind of system, with AGS, EGS and ES each as the user and group of its unit. Step 13 met a sealed Vault, a login key that others could read, a file of Vault's CA that others could write or that had a key behind the certificate, roles in Vault that gave another kind of token, a Vault that answered only every 5.5 seconds, and a backup with a damaged `es.json`. Each time the script said so, no service stopped and no file changed. After step 8, or once Vault answered again, it ran.
 - **Not run:** on a host of its own. Step 11 is step 4 over a Vault that this script made, and step 13 after it, and both ran.
 
 ## History
 
 - **2026-12-24:** first version, with the script. Later that day: step 12, for the next signing key.
-- **2026-12-25:** AGS and EGS sign through this Vault. New: step 13, which moves them to its keys, also after a new Vault, and the start of the services in step 7. Later that day: step 13 has Vault sign with the new keys before it stops a service.
-- **2026-12-28:** step 3 also asks for the groups. Step 13 tries all that AGS and EGS ask for when they start.
+- **2026-12-25:** AGS and EGS sign through this Vault. New: step 13, which moves them to its keys, also after a new Vault, and the start of the services in step 7.

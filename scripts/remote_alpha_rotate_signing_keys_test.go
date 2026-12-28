@@ -48,8 +48,6 @@ const (
 //     here, as ARS reads its index when it starts;
 //   - execstart-<unit>: show prints this file instead of the unit's usual
 //     ExecStart;
-//   - user-<unit>, group-<unit>: show says that the unit names this user, not
-//     one named like the unit, and this group, not none;
 //   - fail-<verb>-<unit>-once and fail-<verb>-<unit>-always: the job fails,
 //     and leaves the unit as systemd would: running after a failed stop,
 //     stopped after a failed start or restart;
@@ -151,9 +149,6 @@ case "$1" in
       elif [[ -e "$s/mainpid-$u" ]]; then echo "MainPID=$(cat "$s/mainpid-$u")"
       elif [[ -e "$s/inactive-$u" ]]; then echo MainPID=0
       else echo "MainPID=$(main_pid "$u")"; fi
-    elif [[ "${4:-}" == User,Group ]]; then
-      echo "User=$(cat "$s/user-$u" 2>/dev/null || echo "$u")"
-      echo "Group=$(cat "$s/group-$u" 2>/dev/null)"
     elif [[ -e "$s/execstart-$u" ]]; then cat "$s/execstart-$u"; else
       echo "ExecStart={ path=/usr/local/lib/execution-substrate/bin/$u ; argv[]=/usr/local/lib/execution-substrate/bin/$u -config /etc/execution-substrate/$u.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
     fi ;;
@@ -272,21 +267,6 @@ if [[ "$url" == */v1/executions:contract && -e "$s/contract-code" ]]; then code=
 answer "$body" "$code"
 `
 
-// The fake vault_setup.sh logs its arguments. It says that all is well, or,
-// with store-says in the state folder, what that file holds, and fails. As the
-// real one does, it says on stderr what ended it.
-const rotationFakeVaultSetup = `#!/usr/bin/env bash
-set -u
-s=%q
-echo "vault_setup $*" >> "$s/calls.log"
-if [[ -e "$s/store-says" ]]; then
-  grep -v '^vault setup: ' "$s/store-says"
-  grep '^vault setup: ' "$s/store-says" >&2
-  exit 1
-fi
-echo "Result: AGS and EGS can sign with their newest keys"
-`
-
 type rotationHost struct {
 	t      *testing.T
 	root   string
@@ -347,9 +327,8 @@ func newRotationHost(t *testing.T) *rotationHost {
 	h.write("etc/execution-substrate/healthcheck.env",
 		[]byte("CA_CERT=/etc/execution-substrate/tls/ca.pem\nOPERATOR_CERT=/etc/x/op.pem\nOPERATOR_KEY=/etc/x/op-key.pem\n"), 0o640)
 	for name, script := range map[string]string{
-		"systemctl":      fmt.Sprintf(rotationFakeSystemctl, h.state, h.root),
-		"curl":           fmt.Sprintf(rotationFakeCurl, h.state),
-		"vault_setup.sh": fmt.Sprintf(rotationFakeVaultSetup, h.state),
+		"systemctl": fmt.Sprintf(rotationFakeSystemctl, h.state, h.root),
+		"curl":      fmt.Sprintf(rotationFakeCurl, h.state),
 	} {
 		testutil.WriteExecutable(t, filepath.Join(h.bin, name), []byte(script), 0o755)
 	}
@@ -697,7 +676,6 @@ func (h *rotationHost) command(args ...string) *exec.Cmd {
 	cmd.Env = append(append(os.Environ(),
 		"SIGNING_KEY_ROTATION_TEST_SYSTEMCTL="+filepath.Join(h.bin, "systemctl"),
 		"SIGNING_KEY_ROTATION_TEST_CURL="+filepath.Join(h.bin, "curl"),
-		"SIGNING_KEY_ROTATION_TEST_VAULT_SETUP="+filepath.Join(h.bin, "vault_setup.sh"),
 		"SIGNING_KEY_ROTATION_TEST_WAIT_SECONDS=60",
 		"SIGNING_KEY_ROTATION_TEST_PROC="+filepath.Join(h.state, "proc"),
 	), h.env...)
@@ -1242,9 +1220,6 @@ func TestSigningKeyRotationRollbackCommand(t *testing.T) {
 	result := h.report(stdout, stderr, code)
 	if code != 0 || result["result"] != "rolled_back" {
 		t.Fatalf("rollback exit %d result %v steps %v\nstderr %s", code, result["result"], result["rollback_steps"], stderr)
-	}
-	if fault, asked := result["store_fault"]; asked {
-		t.Errorf("the services answer, and the rollback asked the store: %q", fault)
 	}
 	if !sameAfterRollback(t, h.snapshot(), before) {
 		t.Fatal("rollback did not put the configs and the index back")

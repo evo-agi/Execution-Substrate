@@ -213,7 +213,7 @@ operator are in the runbook
 | `init` | makes a new, empty Vault, then does what `configure` does | a confirmation, and the new unseal key typed back |
 | `configure` | makes everything as this page says, and keeps the signing keys, and the certificates that are good. With `--new-signing-key ags`, or `egs`, or both, it also makes the next signing key | the unseal key |
 | `unseal` | opens Vault after a restart | the unseal key |
-| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing. With `--newest-signing-keys` it says only whether AGS and EGS could start with the newest key of each, which they may not use yet: whether their files for the login, the token that they get, and the time until they have a signature are what their client takes | nothing |
+| `check` | says whether Vault runs as the script set it up, and whether each service can do its work in it. It also tries a list of things that the service must not be able to do, as the service's user, and changes nothing | nothing |
 
 | Place on the host | What | Who can read it |
 | --- | --- | --- |
@@ -248,9 +248,7 @@ operator are in the runbook
 - **A user and a group for each.** Vault and every service need a user of their
   own, and nobody else may be in the group of one, because a private key is
   for that group. A service may run as root. `init` and `configure` refuse
-  other users, and `check` names them. A service that has not a user of its own
-  name, with that user's group, is named with
-  `--account <service>=<user>[:<group>]`, as its unit has them.
+  other users, and `check` names them.
 - **Vault runs as the script says.** The unit starts Vault with one
   configuration file and no other argument. When Vault was started before its
   program, its unit file, a drop-in, its configuration or its certificate was
