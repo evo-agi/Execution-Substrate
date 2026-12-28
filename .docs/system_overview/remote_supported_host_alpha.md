@@ -5631,12 +5631,19 @@ saves its summary only where nothing is. A file that the run itself has made
 there, such as the drop-in, stays, and the tool fails and says that it has no
 summary: run it again with another path. An apply of the Vault migration needs
 two different files for `--summary-path` and `--preflight-path`, because it
-writes its plan before its summary. It compares the files themselves, so it
-does not matter how the two paths are written. Before it changes anything of
-Vault, it also makes the file of its summary once and removes it again. So it
-refuses a `--summary-path` where it cannot make a file, or that is in the way
-of the plan, the backups or the drop-in, while Vault is still as it was. It
-refuses a `--preflight-path` that is in the way of the drop-in then too.
+writes its plan before its summary. It never removes a plan: when there is one
+at `--summary-path`, the apply stops, however the two paths are written. Before
+it changes anything of Vault, it also makes the file of its summary and removes
+it again. So it refuses a `--summary-path` where it cannot make a file, or that
+is in the way of the plan, the backups, the drop-in or another path that it
+changes, while Vault is still as it was. It then also refuses a
+`--preflight-path` that is in the way of the drop-in, and whatever is in the
+drop-in's place and is no file. A check-only makes and removes that file too,
+and refuses a `--summary-path` that is in the way of the drop-in as well. No
+summary of the migration may hold what looks like a secret. So the migration
+refuses a `--preflight-path` with such a part before it starts, and an apply
+also such a `--backup-root-dir`. In place of any other such value, the summary
+of an apply says that it was left out, and a check-only saves no plan.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it

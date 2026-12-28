@@ -344,16 +344,22 @@ remote_alpha_migrate_vault_service_user_require_command() {
   fi
 }
 
+# With leave_out, each value that the summary must not hold gets replaced, and
+# the rest of the summary stays. With text, the first argument is no file but the
+# text itself.
 remote_alpha_migrate_vault_service_user_validate_summary_file() {
   local summary_path=$1
+  local how=${2:-}
 
-  python3 -I - "${summary_path}" <<'PY'
+  python3 -I - "${summary_path}" "${how}" <<'PY'
+import json
 import pathlib
 import re
 import sys
 
 summary_path = pathlib.Path(sys.argv[1])
-text = summary_path.read_text(encoding="utf-8")
+how = sys.argv[2]
+text = sys.argv[1] if how == "text" else summary_path.read_text(encoding="utf-8")
 
 secret_patterns = [
     re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
@@ -371,12 +377,66 @@ overclaim_patterns = [
     re.compile(r"Vault production readiness", re.IGNORECASE),
 ]
 
-for pattern in secret_patterns:
-    if pattern.search(text):
-        raise SystemExit(f"summary contains secret-like material matching {pattern.pattern}: {summary_path}")
-for pattern in overclaim_patterns:
-    if pattern.search(text):
-        raise SystemExit(f"summary contains overclaim text matching {pattern.pattern}: {summary_path}")
+
+def refusal(text):
+    for pattern in secret_patterns:
+        if pattern.search(text):
+            return f"summary contains secret-like material matching {pattern.pattern}"
+    for pattern in overclaim_patterns:
+        if pattern.search(text):
+            return f"summary contains overclaim text matching {pattern.pattern}"
+    return ""
+
+
+def without_refused(value):
+    if isinstance(value, dict):
+        return {key: without_refused(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [without_refused(item) for item in value]
+    return "left out, because a summary must not hold it" if refusal(json.dumps(value)) else value
+
+
+if how == "leave_out" and refusal(text):
+    text = json.dumps(without_refused(json.loads(text)), indent=2, sort_keys=True) + "\n"
+    summary_path.write_text(text, encoding="utf-8")
+if refusal(text):
+    raise SystemExit(f"{refusal(text)}: {summary_path}")
+PY
+}
+
+# Each summary says where the plan is, and that of an apply also where the backup
+# is. So these paths must be ones that a summary may hold.
+remote_alpha_migrate_vault_service_user_require_path_for_summary() {
+  local option=$1
+  local path=$2
+
+  if ! remote_alpha_migrate_vault_service_user_validate_summary_file "${path}" text 2>/dev/null; then
+    echo "the path given with ${option} has a part that a summary must not hold, such as one that looks like a token; nothing was changed; give another ${option}" >&2
+    return 1
+  fi
+}
+
+# A plan looks like the summary of an earlier run, and somebody may have read it,
+# so an apply never removes one. This looks at the file, because no comparison of
+# --summary-path with --preflight-path knows every name that a file can have.
+remote_alpha_migrate_vault_service_user_keep_plan() {
+  python3 -I - "$1" <<'PY'
+import json
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        sys.exit()
+    with open(path, "rb") as file:
+        mode = json.load(file)["mode"]["name"]
+except (OSError, ValueError, RecursionError, LookupError, TypeError):
+    # No plan. The step that removes an earlier summary says what else is wrong.
+    sys.exit()
+if mode == "check_only":
+    sys.exit(f"{path} is a plan and not the summary of an earlier apply, so it stays and nothing was changed; give another --summary-path")
 PY
 }
 
@@ -384,6 +444,7 @@ remote_alpha_migrate_vault_service_user_main() {
   local tmp_dir=""
   local tmp_dir_literal=""
   local summary_tmp_path=""
+  local how=""
   local python_status=0
   local original_args=("$@")
 
@@ -397,16 +458,14 @@ remote_alpha_migrate_vault_service_user_main() {
   remote_alpha_migrate_vault_service_user_finalize_paths
   remote_alpha_migrate_vault_service_user_prepare_check_only_root_context "${original_args[@]}"
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
-    # Before the step below removes the plan as an earlier summary. Two paths can
-    # lead to one file however they are written, so the file system compares
-    # them. need_place looks again for a plan that is not there yet.
-    if [[ "${REMOTE_ALPHA_SUMMARY_PATH}" -ef "${REMOTE_ALPHA_PRECHECK_PATH}" ]]; then
-      echo "--summary-path ${REMOTE_ALPHA_SUMMARY_PATH} is in the way of --preflight-path ${REMOTE_ALPHA_PRECHECK_PATH}; nothing was changed; give another --summary-path" >&2
-      return 1
-    fi
     remote_alpha_migrate_vault_service_user_require_root || return 1
   fi
   remote_alpha_migrate_vault_service_user_require_command python3 || return 1
+  remote_alpha_migrate_vault_service_user_require_path_for_summary --preflight-path "${REMOTE_ALPHA_PRECHECK_PATH}" || return 1
+  if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
+    remote_alpha_migrate_vault_service_user_require_path_for_summary --backup-root-dir "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" || return 1
+    remote_alpha_migrate_vault_service_user_keep_plan "${REMOTE_ALPHA_SUMMARY_PATH}" || return 1
+  fi
   remote_alpha_prepare_output_dir "$(dirname "${REMOTE_ALPHA_SUMMARY_PATH}")" || return 1
   remote_alpha_remove_earlier_summary "${REMOTE_ALPHA_SUMMARY_PATH}" "${remote_alpha_migrate_vault_service_user_summary_schema_version}" || return 1
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
@@ -1581,6 +1640,15 @@ def run_governed_smoke():
     }
 
 
+def unit_paths(service_meta):
+    """The unit file, the folder of its drop-ins and this tool's drop-in, by the
+    options and by what systemd says."""
+    unit_path = EXPLICIT_SERVICE_UNIT_PATH or service_meta.get("fragment_path") or f"/etc/systemd/system/{SERVICE_NAME}.service"
+    dropin_dir = EXPLICIT_DROPIN_DIR or f"{unit_path}.d"
+    dropin_path = EXPLICIT_DROPIN_PATH or str(pathlib.Path(dropin_dir) / "10-account.conf")
+    return unit_path, dropin_dir, clean_path(dropin_path) or dropin_path
+
+
 def plan_summary():
     if CHECK_ONLY_PREREQUISITE_BLOCKED:
         return blocked_check_only_summary()
@@ -1618,9 +1686,7 @@ def plan_summary():
             "overall_classification": "blocker",
         }
 
-    service_unit_path = EXPLICIT_SERVICE_UNIT_PATH or service_meta.get("fragment_path") or f"/etc/systemd/system/{SERVICE_NAME}.service"
-    service_dropin_dir = EXPLICIT_DROPIN_DIR or f"{service_unit_path}.d"
-    service_dropin_path = EXPLICIT_DROPIN_PATH or str(pathlib.Path(service_dropin_dir) / "10-account.conf")
+    service_unit_path, service_dropin_dir, service_dropin_path = unit_paths(service_meta)
     config_path = EXPLICIT_CONFIG_PATH or parse_execstart_config_path(service_meta.get("exec_start", ""))
     vault_config, vault_config_error = (parse_vault_config(config_path) if config_path else (None, "could not resolve Vault config path from flags or ExecStart"))
     health_env, health_env_error = load_health_env()
@@ -1815,7 +1881,8 @@ def create_backup(preflight_summary, service_meta, changed_paths):
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup_dir = BACKUP_ROOT_DIR / f"vault-service-user-migration-{timestamp}"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    preflight_copy_path = backup_dir / PRECHECK_PATH.name
+    # Under its own name, a plan could have the name of another file here.
+    preflight_copy_path = backup_dir / "preflight.json"
     write_json(preflight_copy_path, preflight_summary)
     service_snapshot_path = backup_dir / "pre-apply-service.json"
     write_json(service_snapshot_path, service_meta)
@@ -2068,6 +2135,20 @@ def unit_file_problem(unit, shown, searched, own_folder, or_remove_it="", enable
         return f"cannot read what systemd says about {unit}: {exc}"
 
 
+def dropin_place_problem(dropin_path):
+    # What is there has to be a file, and what is on the way to it a folder.
+    place = dropin_path
+    while not os.path.lexists(place) and place != os.path.dirname(place):
+        place = os.path.dirname(place)
+    kind, right = ("file", os.path.isfile(place)) if place == dropin_path else ("folder", os.path.isdir(place))
+    if right:
+        return ""
+    return (
+        f"{shell_word(place)} is no {kind}, so it is in the way of the drop-in {shell_word(dropin_path)}; "
+        "move it away, and run this tool again without a path there"
+    )
+
+
 def unit_files_problem(dropin_path):
     unit = f"{SERVICE_NAME}.service"
     answers = []
@@ -2078,7 +2159,7 @@ def unit_files_problem(dropin_path):
         answers.append(proc.stdout)
     # Without ", or remove it": by a file that gives Vault its account, this
     # tool knows a Vault that ran as vault before.
-    return unit_file_problem(unit, *answers, os.path.dirname(dropin_path))
+    return unit_file_problem(unit, *answers, os.path.dirname(dropin_path)) or dropin_place_problem(dropin_path)
 
 
 def sync_folder(folder):
@@ -2179,8 +2260,8 @@ def stat_error(path):
     return 0
 
 
-def refuse(problem, option):
-    print(f"{problem}; nothing was changed; give another {option}", file=sys.stderr)
+def refuse(problem, advice):
+    print(f"{problem}; nothing was changed; {advice}", file=sys.stderr)
     sys.exit(REFUSED_STATUS)
 
 
@@ -2188,24 +2269,46 @@ def in_the_way(option, place, name, path):
     return f"{option} {place} is in the way of {name} {path}"
 
 
-def need_place(option, place, name, path):
-    # This run makes a file at place, and later something at path. So the file
-    # is made and removed again while nothing is changed yet. What keeps it from
-    # being made shows then, and also whether it is in the way of path: path
-    # then leads to that file, or stops at it.
+def need_place(option, place, others):
+    # This run makes a file at place, and also needs each of the others, which
+    # are pairs of a name and a path. So the file is made and removed again while
+    # nothing is changed yet. What keeps it from being made shows then, and also
+    # whether it is in the way of another path: that path then leads to the file,
+    # or stops at it.
     problem = ""
-    without = stat_error(path)
+    without = [stat_error(path) for _, path in others]
     with signals_wait():
         try:
-            os.close(os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            file = os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except OSError as exc:
             problem = f"cannot make a file at {place}: {exc.strerror}"
         else:
-            if stat_error(path) != without:
-                problem = in_the_way(option, place, name, path)
-            os.unlink(place)
+            for (name, path), before in zip(others, without):
+                if stat_error(path) != before:
+                    problem = in_the_way(option, place, name, path)
+            try:
+                os.unlink(place)
+            except OSError as exc:
+                problem = f"this run made an empty file at {place} and cannot remove it again: {exc.strerror}"
+            os.close(file)
     if problem:
-        refuse(problem, option)
+        refuse(problem, f"give another {option}")
+
+
+def need_clean_dropin(path):
+    # With "..", a path can lead somewhere else once this run has made a folder.
+    if clean_path(path) is None:
+        refuse(f"the drop-in {path} must be an absolute path without '..'", "run check-only with another --service-dropin-path")
+
+
+def paths_of_plan(plan):
+    # What an apply by this plan makes or changes, for need_place.
+    dropin_path = (plan.get("service") or {}).get("service_dropin_path")
+    if not dropin_path:
+        return []
+    need_clean_dropin(dropin_path)
+    changed_paths = (plan.get("plan") or {}).get("planned_changed_paths") or []
+    return [("the drop-in", dropin_path), *(("Vault's path", path) for path in changed_paths if path != dropin_path)]
 
 
 def bound_units_problem():
@@ -2670,14 +2773,22 @@ def build_blocked_apply_summary(preflight_summary, summary_text):
 
 summary = {}
 exit_code = 0
+apply_performed = False
 
 try:
+    # A plan can lack the path of the drop-in, or be unreadable, and such a run
+    # saves a summary too. So this first look goes by the run's own options.
+    # Without root there may be no systemctl to ask.
+    service_meta = None if CHECK_ONLY_PREREQUISITE_BLOCKED else service_show(SERVICE_NAME)[0]
+    dropin_path = unit_paths(service_meta or {})[2]
+    need_clean_dropin(dropin_path)
+    # Check-only's summary is the plan.
+    plan_path = [("--preflight-path", PRECHECK_PATH)] if MODE == "apply" else []
+    need_place("--summary-path", SAVED_SUMMARY_PATH, [*plan_path, ("the drop-in", dropin_path)])
     if MODE == "check_only":
         summary = plan_summary()
         exit_code = 0 if summary.get("overall_classification") == "pass" else 1
     else:
-        # The summary is saved after the last change.
-        need_place("--summary-path", SAVED_SUMMARY_PATH, "--preflight-path", PRECHECK_PATH)
         if PRECHECK_PATH.exists():
             preflight_summary, preflight_error = read_json_file(PRECHECK_PATH)
             if preflight_summary is None:
@@ -2696,8 +2807,7 @@ try:
                     exit_code = 1
         else:
             preflight_summary = plan_summary()
-            planned_dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path") or ""
-            need_place("--preflight-path", PRECHECK_PATH, "the drop-in", planned_dropin_path)
+            need_place("--preflight-path", PRECHECK_PATH, paths_of_plan(preflight_summary))
             write_json(PRECHECK_PATH, preflight_summary)
             if (preflight_summary.get("plan") or {}).get("apply_ready") is not True:
                 summary = build_blocked_apply_summary(
@@ -2706,6 +2816,9 @@ try:
                     "then run check-only again",
                 )
                 exit_code = 1
+
+        # Before any summary is saved, also that of an apply that stops here.
+        need_place("--summary-path", SAVED_SUMMARY_PATH, paths_of_plan(preflight_summary))
 
         if not summary:
             # Looked at again here, because the preflight artifact may be older
@@ -2728,8 +2841,7 @@ try:
 
         if not summary:
             if os.path.exists(service_dropin_path) and os.path.samefile(PRECHECK_PATH, service_dropin_path):
-                refuse(in_the_way("--preflight-path", PRECHECK_PATH, "the drop-in", service_dropin_path), "--preflight-path")
-            need_place("--summary-path", SAVED_SUMMARY_PATH, "the drop-in", service_dropin_path)
+                refuse(in_the_way("--preflight-path", PRECHECK_PATH, "the drop-in", service_dropin_path), "give another --preflight-path")
             service_meta = (preflight_summary.get("validation") or {}).get("current_service_identity") or {}
             changed_paths = list((preflight_summary.get("plan") or {}).get("planned_changed_paths") or [])
             backup = create_backup(preflight_summary, service_meta, changed_paths)
@@ -2739,6 +2851,7 @@ try:
             touch_backup_sentinel()
 
             apply_error = ""
+            apply_performed = True
             try:
                 switch_vault_account(preflight_summary, vault_config["local_storage_path"])
             except Exception as exc:  # noqa: BLE001
@@ -2823,7 +2936,7 @@ except Exception as exc:  # noqa: BLE001
         },
         "generated_at": utc_now(),
         "host": {"hostname": os.uname().nodename, "euid": os.geteuid()},
-        "apply_performed": MODE == "apply",
+        "apply_performed": apply_performed,
         "governed_smoke_performed": False,
         "redaction": base_redaction_flags(),
         "non_authority_labels": NON_AUTHORITY_LABELS if MODE != "apply" else [],
@@ -2854,7 +2967,12 @@ PY
     return 1
   fi
 
-  remote_alpha_migrate_vault_service_user_validate_summary_file "${summary_tmp_path}" || {
+  if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
+    # Vault can have changed by now, and then a summary with a gap is better than
+    # none. A plan with a gap is no plan.
+    how="leave_out"
+  fi
+  remote_alpha_migrate_vault_service_user_validate_summary_file "${summary_tmp_path}" "${how}" || {
     rm -f -- "${summary_tmp_path}"
     return 1
   }
