@@ -8772,6 +8772,7 @@ es/admission/runtimeidentity.go:runtimeIdentityHandoffForRun
 es/admission/service.go:decodeBoundedCompatibleJSONDocumentResponse
 es/admission/service.go:decodeCompatibleJSONDocument
 es/admission/stable_mount_table.go:readStableMountTable
+es/admission/staging_custody.go:applyStagingStatForTest
 es/admission/staging_custody.go:claimRunRoot
 es/admission/staging_custody.go:claimStagingCustodyFromQualifiedRoot
 es/admission/staging_custody.go:cleanCustodyRelative
@@ -8784,6 +8785,9 @@ es/admission/staging_custody.go:custodyTreeWriter.close
 es/admission/staging_custody.go:custodyTreeWriter.closeBelow
 es/admission/staging_custody.go:custodyTreeWriter.enterDirectory
 es/admission/staging_custody.go:custodyTreeWriter.writeFile
+es/admission/staging_custody.go:describeStageObject
+es/admission/staging_custody.go:logStageMismatch
+es/admission/staging_custody.go:logStageRefusal
 es/admission/staging_custody.go:newCustodyExpectedDirectory
 es/admission/staging_custody.go:newCustodyExpectedFile
 es/admission/staging_custody.go:openAbsoluteDirectoryNoFollow
@@ -8796,6 +8800,12 @@ es/admission/staging_custody.go:qualifiedDirectory.verifyVisible
 es/admission/staging_custody.go:requireOpenedDirectoryOwnedByRootsUser
 es/admission/staging_custody.go:sameCustodyObject
 es/admission/staging_custody.go:sameCustodyRecordedMode
+es/admission/staging_custody.go:stageFolderBelowRoot
+es/admission/staging_custody.go:stageLookupProblem
+es/admission/staging_custody.go:stageObjectAt
+es/admission/staging_custody.go:stageObjectTypeName
+es/admission/staging_custody.go:stageOpenProblem
+es/admission/staging_custody.go:stageParentFolder
 es/admission/staging_custody.go:stagedDirectoryModes
 es/admission/staging_custody.go:stagedFileModes
 es/admission/staging_custody.go:stagedModeProbedAtStartup
@@ -8832,7 +8842,7 @@ es/admission/submit.go:stagingClaimSubmissionError
 builtin.append 20
 builtin.copy 3
 builtin.delete 3
-builtin.len 39
+builtin.len 41
 builtin.make 9
 bytes:bytes.NewReader 1
 context:context.Cause 1
@@ -8842,7 +8852,7 @@ encoding/hex:encoding/hex.EncodeToString 1
 encoding/json:(*encoding/json.Decoder).Decode 2
 encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
-errors:errors.Is 13
+errors:errors.Is 15
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 fmt:fmt.Errorf 117
@@ -8852,7 +8862,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Flock 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 26
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 10
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatfs 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
@@ -8863,6 +8873,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Syscall 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
+log:log.Printf 1
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -8908,7 +8919,13 @@ es/admission/mounts.go:materializeValidatedRuntimeMounts->context:(context.Conte
 es/admission/nomad_access.go:nomadClient.verifyAccessControl->io:(io.Closer).Close 2
 es/admission/stable_mount_table.go:readStableMountTable->call-through-equal 1
 es/admission/stable_mount_table.go:readStableMountTable->call-through-read 2
+es/admission/staging_custody.go:applyStagingStatForTest->call-through-stagingStatForTest 1
+es/admission/staging_custody.go:applyStagingStatForTest->reviewed-package-global.stagingStatForTest 2
+es/admission/staging_custody.go:claimRunRoot-><builtin>:(error).Error 1
 es/admission/staging_custody.go:claimRunRoot->call-through-failAfterCreation 11
+es/admission/staging_custody.go:stageLookupProblem-><builtin>:(error).Error 1
+es/admission/staging_custody.go:stageOpenProblem-><builtin>:(error).Error 1
+es/admission/staging_custody.go:stagingCustody.ensureChildDirectory-><builtin>:(error).Error 1
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->call-through-beforeStagingChildRegistrationStatForTest 1
 es/admission/staging_custody.go:stagingCustody.ensureChildDirectory->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:stagingCustody.reopenStagedFile->call-through-fail 3
@@ -8921,7 +8938,7 @@ es/admission/staging_custody.go:stagingCustody.createFile->call-through-beforeSt
 es/admission/staging_custody.go:stagingCustody.createFile->reviewed-package-global.beforeStagingChildRegistrationStatForTest 2
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->call-through-validateExpected 1
 es/admission/staging_custody.go:validateExpectedDirectoryEntries->execution-substrate/es/admission:(execution-substrate/es/admission.directoryEntryReader).ReadDir 1
-es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 1
+es/admission/staging_custody.go:validateExpectedDirectoryEntries->io/fs:(io/fs.DirEntry).Name 2
 es/admission/submit.go:Service.Submit#post-freeze->context:(context.Context).Err 3
 es/admission/submit.go:Service.Submit#post-freeze->reviewed-trust-recheck.recheckTrustBeforeRegister 1
 es/admission/submit.go:nomadClient.submitJob->io:(io.Closer).Close 1
@@ -8983,7 +9000,7 @@ es/admission/execution_roots_linux.go:validateLinuxStatxIdentity
 builtin.append 22
 builtin.copy 3
 builtin.delete 3
-builtin.len 48
+builtin.len 50
 builtin.make 13
 bytes:bytes.NewReader 1
 bytes:bytes.Split 1
@@ -8994,7 +9011,7 @@ encoding/hex:encoding/hex.EncodeToString 1
 encoding/json:(*encoding/json.Decoder).Decode 2
 encoding/json:encoding/json.Marshal 1
 encoding/json:encoding/json.NewDecoder 1
-errors:errors.Is 13
+errors:errors.Is 15
 errors:errors.Join 5
 execution-substrate/es/admission/internal/grantcaller:(execution-substrate/es/admission/internal/grantcaller.Caller).Principal 1
 execution-substrate/internal/mountinfo:(execution-substrate/internal/mountinfo.Record).IsNamespace 1
@@ -9006,7 +9023,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Fchmod 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fchown 3
 golang.org/x/sys/unix:golang.org/x/sys/unix.Flock 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fstat 26
-golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 9
+golang.org/x/sys/unix:golang.org/x/sys/unix.Fstatat 10
 golang.org/x/sys/unix:golang.org/x/sys/unix.Fsync 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Ftruncate 1
 golang.org/x/sys/unix:golang.org/x/sys/unix.Major 1
@@ -9018,6 +9035,7 @@ golang.org/x/sys/unix:golang.org/x/sys/unix.Statx 2
 golang.org/x/sys/unix:golang.org/x/sys/unix.Write 1
 io/fs:(io/fs.FileMode).Perm 8
 io:io.ReadAll 1
+log:log.Printf 1
 net/http:(*net/http.Client).Do 3
 net/http:(net/http.Header).Set 3
 net/http:net/http.NewRequestWithContext 3
@@ -9818,7 +9836,7 @@ func planBuildPostFreezeClosure(pkg *typedProductionPackage) (planPostFreezeInve
 					case preparedAdmissionFields[variable]:
 						violations = append(violations, site+" references preparedAdmission field "+variable.Name())
 					case variable.Pkg() != nil && variable.Pkg().Path() == pkg.importPath && variable.Parent() == pkg.pkg.Scope():
-						if variable.Name() == "beforeStagingHandoffValidationForTest" || variable == reviewedChildHook {
+						if variable.Name() == "beforeStagingHandoffValidationForTest" || variable.Name() == "stagingStatForTest" || variable == reviewedChildHook {
 							inventory.dynamic = append(inventory.dynamic, site+"->reviewed-package-global."+variable.Name())
 						} else {
 							violations = append(violations, site+" references mutable package-global "+variable.Name())
@@ -10901,7 +10919,7 @@ func TestResourceAndFilesystemCustodySourceGuardrails(t *testing.T) {
 	revalidationSource := admissionSourceSection(t, custodySource, "func (custody *stagingCustody) revalidateBeforeHandoff", "func (custody *stagingCustody) revalidateDirectoryChildren")
 	assertAdmissionFoundationContainsAll(t, "iterative expected-tree validation", revalidationSource,
 		"path := []custodyHeldDirectory", "for len(path) != 0", "path = append(path, custodyHeldDirectory{",
-		"custody.revalidateExpectedChildAt(current.fd, child.name, child.node)",
+		"custody.revalidateExpectedChildAt(current.fd, current.folder, child.name, child.node)",
 	)
 	if opened := strings.Count(revalidationSource, "openRegisteredDirectoryNode("); opened != 1 {
 		t.Fatalf("handoff validation resolves %d paths from the run root, want only the run root itself: a path resolved again for each directory costs the square of the depth", opened)
