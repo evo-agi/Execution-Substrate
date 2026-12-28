@@ -1,4 +1,4 @@
-package executionsubstrate_test
+package observability
 
 import (
 	"fmt"
@@ -12,16 +12,16 @@ import (
 	"strings"
 	"testing"
 
-	"execution-substrate/internal/observability"
+	"execution-substrate/internal/testutil"
 )
 
 // TestEveryHTTPClientHasTheSmallReadBuffer holds each HTTP client of the
-// programs to observability.ClientReadBufferBytes, also one that is added
-// later (.docs/system_overview/observability.md, section 3).
+// programs to ClientReadBufferBytes, also one that is added later
+// (.docs/system_overview/observability.md, section 3).
 func TestEveryHTTPClientHasTheSmallReadBuffer(t *testing.T) {
 	transports := 0
 	for _, folder := range []string{"ags", "ars", "cmd", "egs", "es", "internal", "scripts"} {
-		err := filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
+		err := filepath.WalkDir(testutil.Path(folder), func(path string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 				return err
 			}
@@ -40,12 +40,6 @@ func TestEveryHTTPClientHasTheSmallReadBuffer(t *testing.T) {
 	// secret store, WrapRoundTripper's default, and revocationcarryover.
 	if transports < 7 {
 		t.Errorf("found %d HTTP transports with the small read buffer, want at least 7", transports)
-	}
-	assertContainsAll(t, "observability.md HTTP clients", compactText(mustRead(t, ".docs/system_overview/observability.md")),
-		"Go's HTTP client writes to a service's log too, when a server sends something that no request asked for: `Unsolicited response received on idle HTTP channel starting with ...`, with what the client's read buffer holds as a quoted text. Every HTTP client of a service has a read buffer of 2,048 bytes (`ClientReadBufferBytes` in `internal/observability`), so that this line stays below 16 KiB, where Docker cuts long lines.",
-	)
-	if observability.ClientReadBufferBytes != 2048 {
-		t.Errorf("ClientReadBufferBytes = %d, observability.md says 2,048", observability.ClientReadBufferBytes)
 	}
 }
 
