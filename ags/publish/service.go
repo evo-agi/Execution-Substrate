@@ -539,8 +539,12 @@ func validatePublishRequest(caller CallerIdentity, req *PublishRequest) (publish
 	if err != nil {
 		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "artifact_payload_b64 must be valid base64"}
 	}
-	if strings.TrimSpace(req.Artifact.ArtifactType) == "" {
+	artifactType := strings.TrimSpace(req.Artifact.ArtifactType)
+	if artifactType == "" {
 		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "artifact.artifact_type is required"}
+	}
+	if err := arscontract.ValidateArtifactType(artifactType); err != nil {
+		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: err.Error()}
 	}
 	if !isLabeledSHA256Digest(req.Artifact.IntentDigest) {
 		return publishValidation{}, &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "artifact.intent_digest must be a labeled sha256 digest"}

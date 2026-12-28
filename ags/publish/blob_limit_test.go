@@ -144,12 +144,13 @@ func TestPublishRefusesEvidenceThatEmptyPolicyDecisionsMakeLong(t *testing.T) {
 }
 
 // Every JSON blob AGS builds is shorter than the evidence it builds with it,
-// whatever request field is long: each field in the manifest, discovery
-// record or descriptor (artifact type, runtime interface) is in the evidence
-// too, escaped the same way, and the evidence's fixed part is the longest.
-// So the check of the evidence against arscontract.MaxJSONBlobBytes is the
-// one that refuses; the check of the other three holds the rule for a
-// future field that is in them and not in the evidence.
+// whatever request field is long: each runtime-interface field in the
+// manifest is in the evidence too, escaped the same way, and the evidence's
+// fixed part is the longest. Artifact type is bounded to 128 characters, so
+// it cannot make a blob long. So the check of the evidence against
+// arscontract.MaxJSONBlobBytes is the one that refuses; the check of the
+// other three holds the rule for a future field that is in them and not in
+// the evidence.
 func TestNoOtherJSONBlobIsLongerThanTheEvidence(t *testing.T) {
 	long := strings.Repeat(`a<"\é`, 6<<10)
 	base := func() PublishRequest {
@@ -165,7 +166,6 @@ func TestNoOtherJSONBlobIsLongerThanTheEvidence(t *testing.T) {
 		}
 	}
 	for name, lengthen := range map[string]func(*PublishRequest){
-		"artifact type":         func(r *PublishRequest) { r.Artifact.ArtifactType = long },
 		"environment variables": func(r *PublishRequest) { r.Admission.Runtime.EnvironmentVariables = []string{long} },
 		"capabilities":          func(r *PublishRequest) { r.Admission.Runtime.RequiredCapabilities = []string{long} },
 		"mount targets":         func(r *PublishRequest) { r.Admission.Runtime.MountTargets = []string{long} },
