@@ -5635,7 +5635,8 @@ writes its plan before its summary. It compares the files themselves, so it
 does not matter how the two paths are written. Before it changes anything of
 Vault, it also makes the file of its summary once and removes it again. So it
 refuses a `--summary-path` where it cannot make a file, or that is in the way
-of the plan, the backups or the drop-in, while Vault is still as it was.
+of the plan, the backups or the drop-in, while Vault is still as it was. It
+refuses a `--preflight-path` that is in the way of the drop-in then too.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it

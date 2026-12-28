@@ -399,7 +399,7 @@ remote_alpha_migrate_vault_service_user_main() {
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
     # Before the step below removes the plan as an earlier summary. Two paths can
     # lead to one file however they are written, so the file system compares
-    # them. need_summary_place looks again for a plan that is not there yet.
+    # them. need_place looks again for a plan that is not there yet.
     if [[ "${REMOTE_ALPHA_SUMMARY_PATH}" -ef "${REMOTE_ALPHA_PRECHECK_PATH}" ]]; then
       echo "--summary-path ${REMOTE_ALPHA_SUMMARY_PATH} is in the way of --preflight-path ${REMOTE_ALPHA_PRECHECK_PATH}; nothing was changed; give another --summary-path" >&2
       return 1
@@ -484,8 +484,8 @@ GOVERNED_SMOKE_PROFILE = sys.argv[18].strip()
 GOVERNED_SMOKE_COMMAND = sys.argv[19]
 # Where the shell saves what this program writes to SUMMARY_PATH.
 SAVED_SUMMARY_PATH = sys.argv[20]
-# The exit status of a run that has said why it can have no summary.
-NO_SUMMARY_STATUS = 3
+# The exit status of a run that has said why it stops, and has no summary.
+REFUSED_STATUS = 3
 
 SERVICE_UMASK = "0027"
 SERVICE_DROPIN_TEXT = f"[Service]\nUser={SERVICE_USER}\nGroup={SERVICE_GROUP}\nUMask={SERVICE_UMASK}\n"
@@ -2179,25 +2179,33 @@ def stat_error(path):
     return 0
 
 
-def need_summary_place(name, path):
-    # The summary is saved after the last change. So its file is made and
-    # removed again while nothing is changed yet. What keeps it from being made
-    # shows then, and also whether it is in the way of path, which this run
-    # makes later: path then leads to that file, or stops at it.
+def refuse(problem, option):
+    print(f"{problem}; nothing was changed; give another {option}", file=sys.stderr)
+    sys.exit(REFUSED_STATUS)
+
+
+def in_the_way(option, place, name, path):
+    return f"{option} {place} is in the way of {name} {path}"
+
+
+def need_place(option, place, name, path):
+    # This run makes a file at place, and later something at path. So the file
+    # is made and removed again while nothing is changed yet. What keeps it from
+    # being made shows then, and also whether it is in the way of path: path
+    # then leads to that file, or stops at it.
     problem = ""
     without = stat_error(path)
     with signals_wait():
         try:
-            os.close(os.open(SAVED_SUMMARY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            os.close(os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except OSError as exc:
-            problem = f"cannot make {SAVED_SUMMARY_PATH} for the summary of this run: {exc.strerror}"
+            problem = f"cannot make a file at {place}: {exc.strerror}"
         else:
             if stat_error(path) != without:
-                problem = f"--summary-path {SAVED_SUMMARY_PATH} is in the way of {name} {path}"
-            os.unlink(SAVED_SUMMARY_PATH)
+                problem = in_the_way(option, place, name, path)
+            os.unlink(place)
     if problem:
-        print(f"{problem}; nothing was changed; give another --summary-path", file=sys.stderr)
-        sys.exit(NO_SUMMARY_STATUS)
+        refuse(problem, option)
 
 
 def bound_units_problem():
@@ -2668,7 +2676,8 @@ try:
         summary = plan_summary()
         exit_code = 0 if summary.get("overall_classification") == "pass" else 1
     else:
-        need_summary_place("--preflight-path", PRECHECK_PATH)
+        # The summary is saved after the last change.
+        need_place("--summary-path", SAVED_SUMMARY_PATH, "--preflight-path", PRECHECK_PATH)
         if PRECHECK_PATH.exists():
             preflight_summary, preflight_error = read_json_file(PRECHECK_PATH)
             if preflight_summary is None:
@@ -2687,6 +2696,8 @@ try:
                     exit_code = 1
         else:
             preflight_summary = plan_summary()
+            planned_dropin_path = (preflight_summary.get("service") or {}).get("service_dropin_path") or ""
+            need_place("--preflight-path", PRECHECK_PATH, "the drop-in", planned_dropin_path)
             write_json(PRECHECK_PATH, preflight_summary)
             if (preflight_summary.get("plan") or {}).get("apply_ready") is not True:
                 summary = build_blocked_apply_summary(
@@ -2716,7 +2727,9 @@ try:
                 exit_code = 1
 
         if not summary:
-            need_summary_place("the drop-in", service_dropin_path)
+            if os.path.exists(service_dropin_path) and os.path.samefile(PRECHECK_PATH, service_dropin_path):
+                refuse(in_the_way("--preflight-path", PRECHECK_PATH, "the drop-in", service_dropin_path), "--preflight-path")
+            need_place("--summary-path", SAVED_SUMMARY_PATH, "the drop-in", service_dropin_path)
             service_meta = (preflight_summary.get("validation") or {}).get("current_service_identity") or {}
             changed_paths = list((preflight_summary.get("plan") or {}).get("planned_changed_paths") or [])
             backup = create_backup(preflight_summary, service_meta, changed_paths)

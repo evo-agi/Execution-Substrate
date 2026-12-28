@@ -311,8 +311,8 @@ func TestRemoteAlphaSummaryThatIsNotWholeIsNotSaved(t *testing.T) {
 	}
 }
 
-func vaultSummaryInTheWay(summary, name, path string) string {
-	return "--summary-path " + summary + " is in the way of " + name + " " + path + "; nothing was changed; give another --summary-path\n"
+func vaultPathInTheWay(option, place, name, path string) string {
+	return option + " " + place + " is in the way of " + name + " " + path + "; nothing was changed; give another " + option + "\n"
 }
 
 // refusesPaths runs an apply in folder and checks that it says want, does
@@ -376,7 +376,7 @@ func TestRemoteAlphaVaultMigrationKeepsItsPlanAndItsSummaryApart(t *testing.T) {
 				}
 			}
 			summary, plan := strings.ReplaceAll(tc.summary, "%s", folder), strings.ReplaceAll(tc.plan, "%s", folder)
-			want := vaultSummaryInTheWay(summary, "--preflight-path", plan)
+			want := vaultPathInTheWay("--summary-path", summary, "--preflight-path", plan)
 			// Without a plan, the migration would make one there.
 			if tc.linked {
 				link := filepath.Join(folder, "link")
@@ -411,7 +411,7 @@ func TestRemoteAlphaVaultMigrationKeepsItsPlanAndItsSummaryApart(t *testing.T) {
 		if err := errors.Join(os.Rename(f.preflight, plan), os.Link(plan, summary)); err != nil {
 			t.Fatal(err)
 		}
-		f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, vaultSummaryInTheWay(summary, "--preflight-path", plan), folder)
+		f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, vaultPathInTheWay("--summary-path", summary, "--preflight-path", plan), folder)
 	})
 }
 
@@ -470,13 +470,62 @@ func TestRemoteAlphaVaultMigrationRefusesASummaryPathThatItNeedsItself(t *testin
 			if err := os.MkdirAll(filepath.Dir(summary), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			want := vaultSummaryInTheWay(summary, "the drop-in", f.ServiceDropInPath)
+			want := vaultPathInTheWay("--summary-path", summary, "the drop-in", f.ServiceDropInPath)
 			if tc.made {
-				want = "cannot make " + summary + " for the summary of this run: File exists; nothing was changed; give another --summary-path\n"
+				want = "cannot make a file at " + summary + ": File exists; nothing was changed; give another --summary-path\n"
 			}
 			f.refusesPaths(t, folder, summary, plan, backups, want)
 		})
 	}
+}
+
+// The drop-in would take the place of a plan there, and the backup would hold the
+// plan as the drop-in from before.
+func TestRemoteAlphaVaultMigrationRefusesAPlanInTheWayOfTheDropin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path func(f vaultMigrationFixture) string
+		// folder says that the path is the drop-in's folder, where a plan can only
+		// be a new one.
+		folder bool
+	}{
+		{name: "the drop-in", path: func(f vaultMigrationFixture) string { return f.ServiceDropInPath }},
+		{name: "the drop-in in other words", path: func(f vaultMigrationFixture) string { return f.ServiceDropInDir + "/.//10-account.conf" }},
+		{name: "the drop-in's folder", folder: true, path: func(f vaultMigrationFixture) string { return f.ServiceDropInDir }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			plan := tc.path(f)
+			// The migration makes the plan's folder before it looks.
+			if err := os.MkdirAll(filepath.Dir(plan), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// pathlib writes the plan's path in its shortest form.
+			want := vaultPathInTheWay("--preflight-path", filepath.Clean(plan), "the drop-in", f.ServiceDropInPath)
+			f.refusesPaths(t, "/", f.summary, plan, f.BackupRootDir, want)
+			if tc.folder {
+				return
+			}
+			if err := os.Rename(f.preflight, f.ServiceDropInPath); err != nil {
+				t.Fatal(err)
+			}
+			f.refusesPaths(t, "/", f.summary, plan, f.BackupRootDir, want)
+		})
+	}
+	// A new plan would go wherever such a link leads.
+	t.Run("a link to nothing", func(t *testing.T) {
+		t.Parallel()
+		f := newVaultMigrationFixture(t)
+		f.mustBeReady(t)
+		folder := t.TempDir()
+		plan := filepath.Join(folder, "latest.json")
+		if err := os.Symlink("plan.json", plan); err != nil {
+			t.Fatal(err)
+		}
+		f.refusesPaths(t, folder, f.summary, plan, f.BackupRootDir, "cannot make a file at "+plan+": File exists; nothing was changed; give another --preflight-path\n", folder)
+	})
 }
 
 // A signal that ends the migration leaves no file at the summary's path, which
