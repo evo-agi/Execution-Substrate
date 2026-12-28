@@ -96,13 +96,31 @@ func (a *App) Addr() string {
 	return a.listener.Addr().String()
 }
 
-func (a *App) Start(ctx context.Context) (string, error) {
+// prepare does everything that a start needs before it listens. What a start
+// comes to need later belongs here too: `egs check` runs only this
+// (.docs/system_overview/configuration.md, "Ask a service before it starts").
+func (a *App) prepare(ctx context.Context) (*tls.Config, error) {
 	tlsConfig, err := a.loadTLSConfig()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := a.signer.Check(ctx); err != nil {
-		return "", fmt.Errorf("check the signing key: %w", err)
+		return nil, fmt.Errorf("check the signing key: %w", err)
+	}
+	return tlsConfig, nil
+}
+
+// Check says whether Start would come as far as listening. It leaves the
+// address and the port alone, so it can run beside EGS.
+func (a *App) Check(ctx context.Context) error {
+	_, err := a.prepare(ctx)
+	return err
+}
+
+func (a *App) Start(ctx context.Context) (string, error) {
+	tlsConfig, err := a.prepare(ctx)
+	if err != nil {
+		return "", err
 	}
 
 	listener, err := net.Listen("tcp", a.httpServer.Addr)

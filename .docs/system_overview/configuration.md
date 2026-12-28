@@ -541,6 +541,30 @@ only while nobody else can use those keys.
   key, so re-signing it would vouch for evidence the host cannot tell from a
   forgery.
 
+## Ask a service before it starts
+
+`Bounded slice rule`
+
+`ags check -config <ags.json>` and `egs check -config <egs.json>` say whether
+AGS or EGS can start with a configuration. The command does what a start does
+until it would listen, with the same code: it reads the file, looks at every
+path that the service trusts, loads the TLS files, logs in to the secret store
+and has the store sign once. Then it ends.
+
+- Exit status 0, and one line on stdout: the service can start. 1: it cannot,
+  and the last line on stderr is the one that a start writes. 2: the arguments
+  are wrong.
+- It takes no request and doesn't touch the configured address and port, so it
+  can run beside the service. Whether they are free, only a start shows.
+- The answer holds for the user, the folders and the network that the command
+  runs with, and for that moment. A store that is sealed later stops the next
+  start all the same.
+- `check` stands before the options. An older build that doesn't have the
+  command then ends with `-config is required`, and does not start. Behind the
+  options the word is refused.
+
+ARS and ES don't have the command.
+
 ## Callers the repository's configs allow
 
 AGS and ES each read the callers they allow from
