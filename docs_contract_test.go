@@ -7722,7 +7722,14 @@ func TestRuntimeProfileBoundaryStaysNarrow(t *testing.T) {
 		"`execution_substrate.runtime_profile` compatibility | `stable contract`",
 	)
 	assertContainsAll(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
-		"| Runtime-profile selection | `temporary compatibility edge` | `invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `agent/v1` remains the current opt-in `static-script` runtime overlay. Omitted or empty annotation resolves to the current default `static-script/default` runtime name; any other name, and `agent/v1` while it is disabled, fails `:prepare`/`:submit`. |",
+		"| Runtime-profile selection | `temporary compatibility edge` | "+
+			"`invocation.annotations[\"execution_substrate.runtime_profile\"]` plus `agent/v1` "+
+			"remains the current opt-in `static-script` runtime overlay. "+
+			"Omitted or empty annotation resolves to the current default `static-script/default` runtime name; "+
+			"any other name, and `agent/v1` while it is disabled, fails `:prepare`/`:submit`. "+
+			"An annotation key other than `execution_substrate.runtime_profile` that becomes it after ASCII letters A to Z "+
+			"are folded to lower case, spaces and tabs are removed and each `-` is replaced by `_` is refused with "+
+			"`400 unsupported_runtime_profile` before any run ID exists. |",
 	)
 	assertContainsNone(t, "workstream C decision runtime-profile row", decisionRuntimeProfile,
 		"| Runtime-profile selection | `stable contract` |",
