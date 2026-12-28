@@ -206,7 +206,8 @@ case "$*" in
   "show remote-alpha-"*) echo "another name of the guard" ;;
   *--property=ActiveState,Job*) if [ -e "$CALLS.state" ]; then cat "$CALLS.state"; else state up; echo; fi ;;
   *--property=ActiveState*)
-    if [ -e "$CALLS.stopping" ]; then echo deactivating
+    if [ -e "$CALLS.state" ] && [ -e "$CALLS.stopped" ]; then head -n 1 "$CALLS.state"
+    elif [ -e "$CALLS.stopping" ]; then echo deactivating
     elif [ -e "$CALLS.gone" ]; then state up
     elif [ -e "$CALLS.up" ] || [ "${ACTIVE_STATE-active}" = active ]; then state up
     else echo "$ACTIVE_STATE"; fi ;;
