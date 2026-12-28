@@ -200,6 +200,14 @@ func TestSigningKeyRotationGivesOneAdviceForABackupWithoutAnEnd(t *testing.T) {
 	t.Parallel()
 
 	h := newRotationHost(t)
+	requireOne := func(want string) {
+		t.Helper()
+		h.refuses(want, "check")
+		stdout, stderr, code := h.run("check")
+		if problems, _ := h.report(stdout, stderr, code)["problems"].([]any); len(problems) != 1 {
+			t.Fatalf("check has %d problems, want 1: %v", len(problems), problems)
+		}
+	}
 	folder := h.path(rotationBackupRoot + "/.incomplete-20260101T000000Z-ags-0123456789abcdef")
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		t.Fatal(err)
@@ -207,14 +215,14 @@ func TestSigningKeyRotationGivesOneAdviceForABackupWithoutAnEnd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(folder, "egs.json"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.refuses("removes it]", "check")
+	requireOne("removes it]")
 	if err := os.RemoveAll(folder); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(h.path(rotationBackupRoot+"/notes"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.refuses(movedAway("/"+rotationBackupRoot+"/notes")+"]", "check")
+	requireOne(movedAway("/"+rotationBackupRoot+"/notes") + "]")
 }
 
 // TestSigningKeyRotationGoesOnWithoutTheCopiesOfPrivateKeys: once a rotation

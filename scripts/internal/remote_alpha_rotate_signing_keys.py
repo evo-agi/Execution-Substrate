@@ -1321,7 +1321,7 @@ def given_up_problems(new):
     keys has IDs, which can have been given by hand."""
     problems, again = [], {}
     for name, path in backup_entries():
-        if name.startswith(INCOMPLETE_PREFIX) or not has_end(path):
+        if not has_end(path):
             continue  # refused already (unfinished_problems)
         shown = os.path.join(BACKUP_ROOT, name)
         try:
