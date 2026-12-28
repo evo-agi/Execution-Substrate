@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -401,6 +402,77 @@ print("exit", tool.main(["--host-root", root, "check"]))
 		if err != nil || len(wrong) != 1 || !strings.HasSuffix(wrong[0], at.want) || strings.Contains(wrong[0], "someone") || !strings.HasSuffix(string(output), "\nexit 1\n") {
 			t.Errorf("%s, %s: %v, got\n%s\nwant one line of attention, which ends in %q", at.path, at.code, err, output, at.want)
 		}
+	}
+}
+
+// Files that nobody can look at are not gone: remove-window refuses, and leaves
+// the window as it is, while a folder that leads to one of them cannot be entered.
+func TestHostUpdatesRemoveWindowRefusesAFolderThatCannotBeEntered(t *testing.T) {
+	t.Parallel()
+	h := newInstalledHost(t)
+	h.write(windowStamp, "", 0o644) // systemd makes it once the window has run
+	folders := []string{"/etc/apt", "/etc/needrestart/conf.d", "/etc/systemd/system/apt-daily-upgrade.service.d", "/usr/local/libexec", "/var/lib/systemd/timers"}
+	before := h.files()
+	cmd := exec.Command("python3", append([]string{"-I", "-B", "-u", "-c", failingAt + `
+tool.take_user_identity_lock = lambda: None  # this process runs more than one command
+tool.systemctl = lambda *args, **named: print("systemctl", *args)
+for folder in sys.argv[3:]:
+    for code in errno.EHOSTDOWN, errno.ENOENT, errno.ENOTCONN:
+        for name, ask in real.items():
+            setattr(os, name, failing(ask, name == "listdir" or code == errno.ENOTCONN))
+        print("exit", tool.main(["--host-root", root, "remove-window"]))
+`, h.tool, h.root}, folders...)...)
+	cmd.Dir = h.root
+	output, err := cmd.CombinedOutput()
+	var want strings.Builder
+	for _, folder := range folders {
+		want.WriteString(strings.Repeat("host updates: refused, nothing was changed: "+folder+" cannot be entered; repair or end what mounts a file system there\nexit 1\n", 3))
+	}
+	if err != nil || string(output) != want.String() {
+		t.Errorf("%v, got\n%s\nwant\n%s", err, output, want.String())
+	}
+	if h.files() != before {
+		t.Error("remove-window changed the host")
+	}
+}
+
+// Only "nothing is there" lets the host updates take a file as removed.
+func TestHostUpdatesRemoveFailsWhereItCannotLook(t *testing.T) {
+	t.Parallel()
+	const probe = `
+import errno
+base = m.HOST_ROOT = sys.argv[2]
+def failing(ask):
+    def asked(path, *given, **named):
+        if os.fspath(path) == base + at:
+            raise OSError(code, os.strerror(code), path)
+        return ask(path, *given, **named)
+    return asked
+lstat, unlink, answers = os.lstat, os.unlink, []
+for at in "/file", "/file" + m.NEW:
+    for code in errno.EHOSTDOWN, errno.ENOENT, errno.ENOTDIR:
+        for name in "/file", "/file" + m.NEW:
+            open(base + name, "w").close()
+        os.lstat, os.unlink = failing(lstat), failing(unlink)
+        try:
+            m.remove("/file")
+            answers.append("removed")
+        except OSError as exc:
+            answers.append(errno.errorcode[exc.errno])
+        os.lstat, os.unlink = lstat, unlink
+open(base + "/file", "w").close()
+m.remove("/none")
+m.remove("/file/below")
+m.remove("/file")
+m.clear(base + "/way")
+answers += sorted(os.listdir(base))
+print(json.dumps(answers))
+`
+	var got []string
+	upgradeProbe(t, hostUpdatesTool, probe, &got, nil, insideTree(t))
+	want := []string{"EHOSTDOWN", "removed", "removed", "EHOSTDOWN", "removed", "removed", "open", "sticky"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

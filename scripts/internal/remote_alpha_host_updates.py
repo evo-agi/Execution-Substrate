@@ -322,19 +322,26 @@ def put(path, data, mode):
 
 
 def clear(target):
-    """Remove whatever is at a path of this process, a folder too."""
-    if os.path.isdir(target) and not os.path.islink(target):
+    """Remove whatever is at a path of this process, a folder too. Only an
+    error that says that nothing is there counts as that."""
+    try:
+        st = os.lstat(target)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    if stat.S_ISDIR(st.st_mode):
         shutil.rmtree(target)
-    elif os.path.lexists(target):
+    else:
         os.unlink(target)
 
 
 def remove(path):
     """Remove a file, and what a killed run of put left beside it."""
     clear(host(path) + NEW)
-    if os.path.lexists(host(path)):
+    try:
         os.unlink(host(path))
-        sync_folder(os.path.dirname(host(path)))
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    sync_folder(os.path.dirname(host(path)))
 
 
 def acls(path):
@@ -1258,8 +1265,13 @@ def cmd_install_window(_args):
 
 def cmd_remove_window(_args):
     take_user_identity_lock()
+    paths = (*window_files(), WINDOW_TIMER_STAMP)
+    for folder in dict.fromkeys(folder for path in paths for folder in above(path)):
+        # What lies below one that cannot be entered can look as if it were gone.
+        if (problem := entry_problem(folder, "folder") or "").endswith(SHUT):
+            raise Refusal(problem)
     systemctl("disable", "--now", f"{WINDOW}.timer", check=False)
-    for path in (*window_files(), WINDOW_TIMER_STAMP):
+    for path in paths:
         remove(path)
     systemctl("daemon-reload")
     say("the update window is removed; updates restart services at any time again")
