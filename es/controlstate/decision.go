@@ -18,8 +18,9 @@ import (
 // The record of ES's admission decisions (.docs/execution_lifecycle/contracts.md,
 // section 5C) lives in the installation database, one row for each entry. An
 // entry is one JSON object, stored and hashed as the exact bytes written. Each
-// entry names the SHA-256 of the entry before it, so an entry cannot be
-// changed, dropped or put in without changing every later one.
+// entry names the SHA-256 of the entry before it, so no entry can be changed,
+// put in between two others or taken out from between them without changing
+// every later one.
 
 const (
 	// DecisionSchemaName and DecisionSchemaVersion are the schema of an entry.
@@ -207,9 +208,9 @@ type DecisionRoom struct {
 }
 
 // DecisionRecord is the port to the record of ES's admission decisions. Its
-// entries are only ever added at the end and removed from the start. ES adds
-// to it and reads nothing back: no admission, answer or claim depends on what
-// an entry says, only on whether the record has room for one more.
+// entries are only ever added at the end and removed from the start. No
+// admission, answer or claim depends on what an entry says, only on whether the
+// record has room for one more, in all and of the caller.
 type DecisionRecord interface {
 	// AppendDecision stores decision as the next entry and returns that entry
 	// once the disk holds it, with the room that is then left. Any error means
@@ -219,10 +220,11 @@ type DecisionRecord interface {
 	// disk may not hold could be left without it. The entry that follows a run's
 	// admit is stored even when its caller or the whole record has no room left.
 	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRoom, error)
-	// CheckDecisionRecord returns nil when the record takes entries, and
-	// otherwise why it takes none, from any caller. After an entry that the
-	// disk had no room for, it tries the disk again, so that the answer does
-	// not wait for the next entry. It adds nothing to the record.
+	// CheckDecisionRecord returns why the record takes no entry from any caller,
+	// as far as the store knows, and otherwise nil: only the next entry shows
+	// whether it is stored. After an entry that the disk refused to write, it
+	// tries the disk again with a file of its own, so that the answer does not
+	// wait for the next entry. It adds nothing to the record.
 	CheckDecisionRecord(ctx context.Context) error
 	// DecisionRange returns the range of entries the record holds.
 	DecisionRange(ctx context.Context) (DecisionRange, error)

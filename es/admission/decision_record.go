@@ -133,7 +133,7 @@ func (d *decision) artifact(digest string) {
 // mounts names every mount of the request, also those that ES never comes to
 // judge. The request has been checked against the artifact's evidence by then:
 // each digest has the form of one and each target path is one that the evidence
-// declares, so neither is a text of the caller's choice.
+// declares, so neither is free text of the caller.
 func (d *decision) mounts(mounts []RuntimeMount) {
 	if d == nil {
 		return
@@ -293,8 +293,8 @@ func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool 
 	return true
 }
 
-// checkDecisionRecord says why the record takes no entry, or nil when it does.
-// A caller that has left does not change the answer.
+// checkDecisionRecord says why the record takes no entry, or nil when it knows
+// of no reason. A caller that has left does not change the answer.
 func (s *Service) checkDecisionRecord(ctx context.Context) error {
 	if s.decisions == nil {
 		return nil

@@ -44,8 +44,8 @@ const (
 	// path of at most 4,095 bytes, and Docker creates the target below the
 	// container's root folder on the host, whose own path counts too and
 	// differs between hosts, so the bound leaves room for it and for the
-	// paths below the target. Each entry of the record of admission decisions
-	// names every target of its request, and the bound keeps entries short.
+	// paths below the target. The record of admission decisions names target
+	// paths too, and the bound keeps its entries short.
 	maxRuntimeMountTargetBytes = 512
 )
 

@@ -1067,8 +1067,8 @@ of the installation is to join this database rather than a second store.
   `es state trim-decisions -config <es.json> -through <n> -hash <hash>`, which
   removes the entries up to number `<n>`. `<hash>` is the `previous` value of
   the entry after `<n>` in your copy. The command removes nothing when entry
-  `<n>` of the record has another hash, so it removes only what you have
-  copied. The newest entry always stays, because the next one names its hash:
+  `<n>` of the record has another hash, so it removes no entry that differs from
+  your copy. The newest entry always stays, because the next one names its hash:
   to remove all others, give the number before the newest entry and the
   newest entry's `previous` value. The command needs a little free space on the
   disk: free some first when the disk is full. ES uses the room of the removed
@@ -1078,19 +1078,20 @@ of the installation is to join this database rather than a second store.
   about 2 GB on the disk that holds `state.dir`, and about 5 GB when most entries
   are of runs with eight mounts. When their target paths are as long as they can
   be, the entries of one caller alone can take about 3 GB. Each start of ES and
-  each `es state` command but `init` reads all of it. For a full record that takes some seconds, or about a
-  minute after a reboot of the host, when the file is not in memory, and
-  `es state restore` reads it twice. `scripts/01_bringup.sh` and
+  each `es state` command but `init` reads all of it. For a full record that can
+  take a minute or more after a reboot of the host, when the file is not in
+  memory, and `es state restore` reads it twice. `scripts/01_bringup.sh` and
   `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher
   `READY_TIMEOUT_SECONDS` when the record is large. Once there is room for fewer
   than 100,000 more entries, ES says so in its log, every 1,000 entries. A full
   record stops every admission until you trim it.
 - At most 100,000 entries of the record are of one caller, which is one SPIFFE ID.
   Once a caller has room for fewer than 10,000 more, ES says so in its log, every
-  1,000 entries of that caller, and names it. ES refuses a caller that has no room
-  left until you trim the record, and goes on with the others. A trim gives a
-  caller back the room of the entries of that caller that it removes. Find out
-  first why the caller sent that many requests. When it should not have, stop it:
+  1,000 entries of that caller, and names it. ES refuses a caller that has no
+  room left until a trim has removed entries of it, and goes on with the others.
+  A trim gives a caller back the room of the entries of that caller that it
+  removes. Find out first why the caller sent that many requests. When it should
+  not have, stop it:
   `authorization.allowed_spiffe_path_prefixes` says which callers ES serves.
 - ES stores what became of a run that it admitted also when its caller, or the
   whole record, has no room left. So a caller and the record can have more
@@ -1102,10 +1103,15 @@ of the installation is to join this database rather than a second store.
   says that the disk refused a write, make room on the disk that holds
   `state.dir`, or raise the quota there: ES goes on by itself. When it says that
   the outcome of an earlier write is unknown, or names another error of the disk,
-  check that disk, then restart ES. While the record takes no entry from any
-  caller, `GET /health` says that ES is not ready, with `"decision_record":
-  "unavailable"`, and ES logs the cause on a line that starts with `es health: the
-  record of admission decisions takes no entry`.
+  check that disk, then restart ES. After a refused write, later lines can name
+  another error: go by the first one.
+- `GET /health` says that ES is not ready, with `"decision_record":
+  "unavailable"`, once ES knows that the record takes no entry from any caller,
+  and ES then logs the cause on a line that starts with `es health: the record
+  of admission decisions takes no entry`. ES learns that the disk is full only
+  from an entry that it cannot store, and it can say that it is ready while it
+  still refuses every request (`.docs/execution_lifecycle/contracts.md`, section
+  5C). So look for the `503` and its line in the log too.
 - The database has a format, 2 since it holds the record. The first ES or
   `es state` command that reads the record and opens a database of format 1
   brings it to format 2, and keeps the installation and the floor. An older ES

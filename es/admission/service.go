@@ -425,7 +425,7 @@ type Error struct {
 	Message string
 	// record is Message without the text it quotes from the request. It goes
 	// into the record of admission decisions in place of Message: that record
-	// holds no text a caller chose. quotingRequestError alone sets it.
+	// holds no free text of a caller. quotingRequestError alone sets it.
 	record string
 }
 
@@ -916,7 +916,7 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 // Health asks ARS whether it is ready and asks EGS for the trust model the way
 // an admission does, so TrustModelLoaded says whether an admission could get
 // a trust model now. It asks the record of admission decisions whether it
-// takes entries.
+// knows a reason to take no entry.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	type result struct {
 		ok bool

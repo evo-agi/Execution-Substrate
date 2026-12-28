@@ -534,7 +534,7 @@ object or scheduler handoff.
   - read-only
   - absolute cleaned target paths
   - target paths under `/execution/mounts`
-  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. An entry of the record of admission decisions also names every target path (section 5C).
+  - each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates. The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. The record of admission decisions names target paths too (section 5C).
   - no overlap between mount targets
   - each target path one the artifact declares in its signed `mount_targets` list, compared byte for byte with the declared entries after surrounding white space is trimmed from them. An artifact that declares no mount target admits no caller mount, and a declared target that breaks the rules above can never be used. A declared target admits a mount of any artifact that passes evidence and runtime-trust checks, whoever published it: the declaration says where the artifact reads caller-supplied files, not whose files it trusts.
 - A request whose `invocation.artifact_digest` or `invocation.derivation_spec_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validatePrepareRequest`, before ES asks EGS or ARS, reads any evidence, stages anything or contacts Nomad. A request whose mount `source.artifact_digest` is not a labeled SHA-256 digest in that exact form is refused with `400 invalid_request` in `validateInvocationAgainstManifest`, after ES verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. A request that breaks a rule on environment keys or mount targets is refused with `400 invalid_request`, except overlapping mount targets, which keep `409 mount_conflict`. ES refuses it after it verifies the artifact evidence and before it reads the payload or any mount artifact, stages anything or contacts Nomad. ES checks environment keys in byte order of the key and reports the first that fails.
@@ -1053,8 +1053,11 @@ Rules for these policies:
   listed in any other configuration list as well, or by any string written
   in ES's source; once any code keeps the grant decision; or once any
   non-test Go code other than the grant validation in `es/config` and the
-  grant code in admission reads a lane. The grant code may also hand the
-  lane's name to the record of admission decisions, which only stores it.
+  grant code in admission reads a field that holds a lane. The code that hands a
+  run's lane to the record of admission decisions, which only stores it, is
+  pinned word for word. This last check looks for the names of those fields in
+  the source: code that prints or encodes a whole value that holds a lane, such
+  as an entry of the record, passes it.
 
 ### Guardrails
 
@@ -1087,14 +1090,17 @@ Rules for these policies:
 
 ### Purpose
 
-ES keeps a record of what it decided on each `:prepare` and each `:submit`,
-and why: every admit and every refusal, each with the facts it rests on. The
+ES keeps a record of what it decides on `:prepare` and `:submit` requests, and
+why: refusals as well as admits, each with facts that ES had when it decided.
+"What gets an entry" below names the requests that have none. The
 [Workstream D decision record](../standing_rules/workstream_decisions.md#workstream-d-decision-record)
 accepts this record and sets its conditions.
 
-- The record is evidence and gives no permission. ES never reads it to admit
-  or refuse a request or to answer a resent one, so a recorded admit permits
-  nothing, and no delivery of a keyed submit is judged by it.
+- The record is evidence and gives no permission. ES admits or refuses no
+  request, and answers no resent one, by what an entry says, so a recorded admit
+  permits nothing, and no delivery of a keyed submit is judged by it. ES only
+  counts the entries, in all and for each caller, to know whether the record has
+  room for one more.
 - It says what ES decided and nothing about what the run did afterwards. It is
   no lifecycle store: Nomad stays the authority on a run.
 - Today it records the decisions of ES Admission Policy Layer v0 and of ES's
@@ -1102,21 +1108,28 @@ accepts this record and sets its conditions.
 
 ### What gets an entry
 
-- Every `:prepare` and every `:submit` of a caller that section 4 accepts gets
-  an entry, whatever ES answers: a body that ES cannot read as a request, a
-  refusal at any check, a dependency that does not answer, and an admit.
+- ES stores an entry for each `:prepare` and each `:submit` of a caller that
+  section 4 accepts, once ES's own code judges it: for a body that ES cannot
+  read as a request, a refusal at any check, a dependency that does not answer,
+  and an admit. "Without a record there is no admission" and "Limits" below say
+  when an entry is missing all the same.
+- A request that Go's HTTP server answers itself, before ES's own code sees it,
+  gets none: ES decides nothing on it. Examples are `417` for an unknown
+  `Expect` header, `431` for headers that are too long and `501` for an unknown
+  transfer encoding.
 - A request that section 4 refuses, with `401` or `403` in plain text, gets
   none, so a caller that ES does not serve cannot fill the record. No other
   route writes to it.
-- ES stores the admit of a `:submit` after every check of the request has
-  passed and the run has its run ID, and before it creates anything for the run
-  in the staging folder or sends Nomad the job.
+- ES stores the admit of a `:submit` after the checks of every stage that stands
+  before `staging` in the table below, once the run has its run ID, and before
+  it creates anything for the run in the staging folder or sends Nomad the job.
 - A run that ES admitted can still stop before Nomad has confirmed its job. ES
-  then stores a second entry with the same `run.id`: outcome `refuse` when ES
-  did not try to send Nomad the job, and `unknown` when it tried and Nomad did
-  not confirm the job, also when ES could not reach Nomad.
+  then tries once to store a second entry with the same `run.id`: outcome
+  `refuse` when ES did not try to send Nomad the job, and `unknown` when it
+  tried and Nomad did not confirm the job, also when ES could not reach Nomad.
 - An admit with no second entry says that ES admitted the run, and no more: ES
-  can have stopped in between. Whether the run exists is Nomad's to say.
+  can have stopped in between, or can have failed to store the second entry.
+  Whether the run exists is Nomad's to say.
 - The private reliable-submit path, which has no caller yet, stores no entry.
   The change that gives it one must record its decisions here
   (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section
@@ -1133,23 +1146,23 @@ does not apply is left out:
 | `sequence` | The number of the entry: 1 for the first, and one more for each next one. |
 | `previous` | The SHA-256 of the exact bytes of the entry before, written as `sha256:` and 64 hexadecimal digits; 64 zeros in entry 1. |
 | `installation` | `id` and `epoch` of the installation that wrote the entry (`.docs/system_overview/configuration.md`, ES, "state"). |
-| `time` | When ES wrote the entry, by its host's clock, in UTC to the millisecond, such as `2026-12-24T15:04:05.006Z`. |
+| `time` | When ES made the entry, by its host's clock, in UTC to the millisecond, such as `2026-12-24T15:04:05.006Z`. |
 | `salt` | 128 random bits, drawn anew for each entry, as 32 hexadecimal digits. Someone who has only an entry's hash cannot test a guess at the entry against it. |
 | `operation` | `prepare` or `submit`. |
 | `outcome` | `admit`, `refuse` or `unknown`. |
 | `stage` | Where ES stopped (below). Not in an admit. |
-| `answer` | The refusal that ES answered with: its HTTP `status`, `code` and `message`. Where the message quotes the request, the record leaves the quoted text out. Not in an admit. |
+| `answer` | ES's refusal: its HTTP `status`, `code` and `message`. Where the message quotes the request, the record leaves the quoted text out. Not in an admit. |
 | `run` | `id`, the run ID of an admitted `:submit`. |
 | `caller` | The SPIFFE ID of the ES caller of the connection. |
 | `request` | `digest`, the SHA-256 of the exact bytes of the request body, left out when ES did not read the whole body; and `trace_id`, the trace ID in ES's log lines about the request, which the caller can choose. |
 | `artifact` | The artifact to run, once ES has checked the request's fields. `digest` is the one the request names. `evidence_digest` is there once ES has read the evidence. `type`, `publisher`, `signer_key_id` and `network_access` (only when it is true) are there once ES has verified the evidence's signature, and come from the evidence. The publisher chose the `type`, so ES leaves out one that is not 1 to 128 letters, digits and `.`, `_`, `+`, `/` or `-`: the evidence holds it. |
 | `mounts` | Every mount of the request, in its order, once ES has checked the request against the artifact's evidence. Each has the fields of `artifact` and `target_path`, which is a path that the evidence declares. A mount that ES did not look at, as every one on a `:prepare`, has only `digest` and `target_path`. |
-| `runtime_profile` | The runtime profile the run gets. |
-| `limits` | What the run gets, also where the request leaves it out: `cpu_mhz`, `memory_mb` and, when the run has a time limit, `timeout_seconds`. A run without a time limit has no `timeout_seconds` here, and never 0. |
+| `runtime_profile` | The runtime profile of the run. |
+| `limits` | The limits of the run on that profile, also where the request leaves them out: `cpu_mhz`, `memory_mb` and, when the run has a time limit, `timeout_seconds`. A run without a time limit has no `timeout_seconds` here, and never 0. |
 | `egress_lane` | The egress lane that a workload grant gives the run (section 5B). Left out when the run gets no network. |
 | `trust` | The EGS trust model that ES judged by: its `sequence`, and `lists_digest`, the digest of its lists as ES's trust floor keeps it. Left out when ES accepted no answer of EGS for that check. |
-| `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, as `sha256sum` prints it for that file. It does not cover the files that `es.json` names. |
-| `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. Left out for a build that is not from a clean git checkout, and on macOS. |
+| `config` | `digest`, the SHA-256 of the exact bytes of the `es.json` that ES started with, written as in `previous`. It does not cover the files that `es.json` names. |
+| `release` | The ES build: `revision`, its git commit, and `executable`, the SHA-256 of its executable. Left out for a build that is not from a clean git checkout, and where ES cannot read its own executable, as on macOS. |
 
 `stage` is one of these:
 
@@ -1165,61 +1178,65 @@ does not apply is left out:
 | `execution` | Working out how to run the artifact. On a `:submit` this includes its type, capabilities and platform, its payload, and the files and folders on ES's host. |
 | `mounts` | `:submit` only: reading and judging each mount artifact, and checking the target paths. |
 | `nomad_access` | `:submit` only: checking that Nomad enforces access control, and making the run ID. |
-| `staging` | After the admit: writing the run's files in the staging folder. |
-| `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. The entry's `trust` is that answer's. |
+| `staging` | After the admit: making the run's folder in the staging folder, and writing and checking its files. |
+| `trust_recheck` | After the admit: asking EGS again and judging every artifact of the run by the new answer. The entry's `trust` is that answer's, when ES accepted it. |
 | `nomad_register` | After the admit: sending Nomad the job. Its outcome is `unknown`. |
 
-The entry does not hold the workload grant that matched. The publisher, the
-signer key, the type, the runtime profile, the caller and the `config` digest
-say which rule did: at most one rule matches a run.
+The entry does not hold the workload grant that matched. The `es.json` that
+`config` names says which one it was: at most one rule there has the publisher,
+the signer key, the caller, the artifact type and the runtime profile of the
+run. A type that the entry leaves out is in the evidence.
 
-An entry holds what a rule about a run can compare: the caller, the artifact,
-the runtime profile, the limits, the egress lane, and each mount with its target
-path. So new rules can be tried on what ES has already decided. A mount that ES
-did not look at is named by its digest, which leads to its evidence.
+An admit holds the caller, the artifact, the runtime profile, the limits, each
+mount with its target path and, for a run that gets a network, the egress lane.
+So a new rule that compares only these can be tried on what ES has admitted. The
+entry of a refusal holds them as far as ES had got, and no entry holds the rest
+of the request, such as its arguments.
 
 These fields and stages are all of `v1`. A change of ES that adds one, removes
-one or gives one another meaning writes entries of a new version and gives the
-database a new format, so that an older ES refuses the database instead of
+one or gives one another meaning must write entries of a new version and give
+the database a new format, so that an older ES refuses the database instead of
 calling its record damaged. The entries already written keep their version, so
 one record can then have entries of more than one.
 
 ### How the record is kept
 
 - The record is part of ES's installation database
-  (`.docs/system_overview/configuration.md`, ES, "state"). ES has the disk hold
-  each entry before it answers.
-- An entry never changes, and is only added after the newest one. Since each
-  entry names the hash of the one before it, an entry cannot be changed, left
-  out or put in without changing every later one. ES checks the whole record
-  each time it starts and refuses to start on one that does not add up. No later
-  entry names the newest one yet: a change to that one shows only beside its hash
-  in the log or in a printed copy.
-- ES writes one log line for each entry: `es decision: entry <n>, <hash>:
-  <operation>, <outcome>, trace <trace ID>`. The hash is the one the next entry
-  names, so logs kept on another host show a record that was changed or cut
-  after them.
+  (`.docs/system_overview/configuration.md`, ES, "state"). ES syncs an entry to
+  the disk before it answers the request.
+- ES never changes an entry, and adds one only after the newest one. Since each
+  entry names the hash of the one before it, no entry can be changed, put in
+  between two others or taken out from between them without changing every later
+  one. ES checks the whole record each time it starts and refuses to start on
+  one that does not add up. No later entry names the newest one yet: a change to
+  that one shows only beside its hash in the log or in a printed copy.
+- ES writes one log line for each entry that it stored: `es decision: entry <n>,
+  <hash>: <operation>, <outcome>, trace <trace ID>`. The hash is the one the
+  next entry names, so a log kept on another host can show that the record was
+  changed or cut later.
 - ES deletes no entry. The record takes 1,000,000 entries, of at most 64 KiB
-  each: usually about 1.4 KB, and about 4 KB for a run with eight mounts. Once it
-  has room for fewer than 100,000 more, ES says in its log, every 1,000 entries,
-  how much room is left.
+  each: about 1.4 KB for a run without mounts, and about 4 KB for one with eight
+  mounts at short target paths. Once it has room for fewer than 100,000 more, ES
+  says in its log, every 1,000 entries, how much room is left.
 - At most 100,000 of them are of one caller, so that no caller can fill the
-  record alone. Once a caller has room for fewer than 10,000 more, ES says in its
-  log, every 1,000 entries of that caller, which caller it is and how much room it
-  has left. The second entry of an admitted run counts, but is stored even when
-  its caller, or the whole record, has no room left.
-- No request makes an entry too long. Of what a caller or a publisher chooses, an
-  entry holds only digests and a trace ID, which have a fixed length, for each
-  artifact a type of at most 128 characters, and for each of at most eight mounts
-  a target path of at most 512 bytes, which JSON can make up to six times as long.
-  It also holds SPIFFE IDs: the owner's
-  SPIRE registrations choose those, and must keep to the 2,048 bytes that the
-  SPIFFE standard allows, because ES does not check that.
+  record alone. Once a caller has room for fewer than 10,000 more, ES says in
+  its log, every 1,000 entries of that caller, which caller it is and how much
+  room it has left. The second entry of an admitted run counts, but does not
+  need room: a caller and the record can go past their limits by the second
+  entries of the runs that ES had already admitted.
+- Nothing that a caller or a publisher chooses makes an entry too long. Of that,
+  an entry holds digests, a trace ID and the limits, whose form bounds their
+  length, for each artifact whether it asks for the network and a type of at
+  most 128 characters, and for each of at most eight mounts a target path of at
+  most 512 bytes, which JSON can make up to six times as long. It also holds
+  names that the owner gives, and ES does not check their length for the record:
+  SPIFFE IDs must keep to the 2,048 bytes that the SPIFFE standard allows, and
+  the signer's key ID to the 256 bytes that a workload grant takes.
 - The owner reads and trims the record with `es state decisions` and `es state
-  trim-decisions`, with ES stopped
-  (`.docs/system_overview/configuration.md`, ES, "state"). Only the user ES runs
-  as, and root, can read it: no route serves it, and `GET /health` says only
-  whether it takes entries.
+  trim-decisions`, with ES stopped (`.docs/system_overview/configuration.md`,
+  ES, "state"). Only the user ES runs as, and root, can read it: no route serves
+  it, and `GET /health` says of it only whether it takes entries, as far as ES
+  knows.
 
 ### Without a record there is no admission
 
@@ -1229,13 +1246,12 @@ one record can then have entries of more than one.
   staged or sent to Nomad. The message is `ES could not record its decision, so
   it admitted nothing: send the request again, and tell the operator if this
   repeats`.
-- That holds for a refusal too, so that every refusal with another code is in
-  the record. Two answers are not: the second entry of an admitted run, which
-  ES tries once and whose failure it only logs, because the answer about the
-  run says more; and an answer to a caller that section 4 refuses.
-- When the disk has no room for an entry, because it is full or a quota is used
-  up, nothing was stored. ES answers as above for as long as that lasts, tries the
-  disk again with each request, and goes on without a restart once there is room.
+- That holds for a refusal too, and not for the second entry of an admitted run:
+  when ES cannot store that one, it only logs the failure, because the answer
+  about the run says more.
+- When the disk refuses to write an entry, as when it is full or a quota is used
+  up, nothing was stored. ES answers as above, tries the disk again with the
+  next request, and goes on without a restart once the disk takes entries again.
 - When ES cannot tell whether the disk holds an entry, as after a disk error at
   the last sync of a write, the record takes no further entry, and ES answers
   every `:prepare` and `:submit` as above, until it is restarted: check the disk,
@@ -1244,26 +1260,32 @@ one record can then have entries of more than one.
   owner trims it. When one caller has no room left, ES refuses the requests of
   that caller in the same way until a trim has removed entries of it, and decides
   on those of the other callers as before.
-- `GET /health` answers `"ready": false`, with `"decision_record": "unavailable"`
-  under `readiness`, while the record takes no entry from any caller: after a
-  write of unknown outcome, when the record is full, and after an entry that ES
-  could not store, until it has stored one again. When the disk had no room for
-  that entry, ES is ready again as soon as there is room: to see that, each `GET
-  /health` until then writes 128 KiB to a file of its own in `state.dir`, at the
-  offset where the database ends, so that a limit on the size of a file counts
-  too, syncs it and removes it. It does not see what stops writes to the database
-  file alone, such as that file's immutable attribute: ES is then ready while it
-  refuses every request. ES notices a disk without room at the first entry it
-  cannot store, not before.
-- A caller that leaves before the answer does not keep its request out of the
-  record.
+- `GET /health` answers `"ready": false`, with `"decision_record":
+  "unavailable"` under `readiness`, once ES knows that the record takes no entry
+  from any caller: after a write of unknown outcome, while the record is full,
+  while ES cannot read it, and after an entry that ES could not store because of
+  an error of the disk or the database, until it has stored one again or the try
+  below succeeds.
+- When the disk refused to write that entry, `GET /health` also tries whether it
+  takes writes again: it writes 128 KiB to a file of its own in `state.dir`, at
+  the offset where the database ends, so that a limit on the size of a file
+  counts too, syncs it and removes it. One try serves everyone who asks at about
+  the same time. When it succeeds, `decision_record` is `available` again.
+- `GET /health` cannot know whether the next entry will be stored. ES notices a
+  full disk at the first entry it cannot store, not before. And the try does not
+  write to the database's own files: when only such a write fails, as with an
+  immutable attribute on `es-state.sqlite3-journal`, ES can be ready while it
+  refuses every request.
+- A caller that leaves while ES judges its request does not keep that request
+  out of the record.
 
 ### Showing a decision to others
 
-- An entry is private: it names callers, publishers and artifacts. ES signs
-  none and sends none anywhere. Only the entry's number, hash, operation,
-  outcome and trace ID go into ES's log, and the caller's SPIFFE ID once that
-  caller has little room left in the record or none.
+- An entry is private: it names callers, publishers and artifacts. ES signs none
+  and sends none anywhere. ES's log lines about the record name only an entry's
+  number, hash, operation, outcome and trace ID, the caller's SPIFFE ID once
+  that caller has little room left in the record or none, and why ES could not
+  store an entry or the record takes none.
 - An entry is checked as a whole, so a copy with a field taken out no longer
   fits its hash, and would not fit a signature over it either. A statement about
   a decision that is signed or shown to others is therefore a document of its
@@ -1279,47 +1301,54 @@ one record can then have entries of more than one.
   database, which is the user ES runs as, and root: they can write a whole new
   record that adds up. A hash kept elsewhere, in a printed copy or in logs on
   another host, shows it.
-- A record that ends early, as after the database was restored from a copy, adds
-  up as well. It shows only beside a longer copy or a log. After `es state
-  restore` the numbers go on from the restored record under a higher epoch, so
-  the same `sequence` can be in two copies with two epochs. Two restores from one
-  copy give the same epoch: then only the hash tells the entries apart.
-- An ES that stops, or that fails with a Go panic, while it judges a request
-  leaves no entry for it, and the caller has no answer.
+- A record adds up as well when its newest entries are gone, as after the
+  database was restored from a copy, or its oldest, as after a trim. ES cannot
+  tell either from a cut by someone else: that shows only beside a longer copy
+  or a log. After `es state restore` the numbers go on from the restored record
+  under a higher epoch, so the same `sequence` can be in two copies with two
+  epochs. Two restores from one copy give the same epoch: then only the hash
+  tells the entries apart.
+- An ES that is killed, or whose code panics, while it judges a request can
+  leave no entry for it, or only the admit.
 - An entry whose write had an unknown outcome can be in the record although ES
   answered its caller `decision_record_unavailable`. If it is an admit, ES did
   not start that run.
 - `time` follows the host's clock, which can step. `sequence` gives the order.
-- A disk that hangs holds the request, past `http.write_timeout_seconds` too. When
-  the disk goes on, ES goes on with it, but starts no run for a `:submit` that has
-  ended by then (section 6). If ES had admitted that run, a second entry says that
-  it refused it.
+- A disk that hangs holds the request, past `http.write_timeout_seconds` too.
+  When the disk goes on, ES goes on with it, but starts no run for a `:submit`
+  that has ended by then (section 6). If ES had admitted that run, the second
+  entry has the outcome `refuse`.
 - A caller that section 4 accepts can use up its own room in the record with
   requests, and ten such callers together can fill the record for everyone. A
   caller is one SPIFFE ID, so whoever can issue client certificates below an
   allowed path prefix can be all ten. Many requests of one caller also slow the
   others down, because ES stores one entry at a time.
 - With a publisher that declares the longest target paths, one caller can make
-  entries of about 28 KB, which take about 3 GB of the disk at 100,000 entries.
+  entries of about 28 KB, more with long SPIFFE IDs. At 100,000 entries they
+  take about 3 GB of the disk.
 - The request digest lets a person who has the record and a guess of a whole
   request body check that guess.
 - A trim leaves the file of the database at its size, and ES uses the room again.
 
 ### Guardrails
 
-- The record never holds a secret, payload text, a configured literal or matched
-  content. Of the request it holds the artifact digests it names, the trace ID,
-  one of the fixed runtime profile names, the limits, and mount target paths that
-  the artifact's evidence declares. It holds no other text: no environment key or
-  value, argument, annotation, other path or unknown field. A message of ES
-  that quotes the request is recorded without the quote.
-- No admission, answer, claim or readiness value reads what an entry says. In
-  admission, ES's code adds entries, asks whether the record takes them, and has
-  no other use of the record. ES counts the entries, in all and for each caller,
-  only to know whether the record has room for one more.
-- The record is not a public surface: no request field and no producer declaration
-  names it. The code above and `decision_record` in `GET /health` tell a caller
-  that it exists and whether it takes entries, and nothing else does.
+- ES puts no secret, payload text, configured literal or matched content into an
+  entry. Of the request it takes only the digest of its body, the artifact
+  digests, the trace ID, one of the fixed runtime profile names, the limits, and
+  mount target paths that the artifact's evidence declares. It takes no other
+  text: no environment key or value, argument, annotation, other path or unknown
+  field. A message of ES that quotes the request is recorded without the quote.
+- A caller still chooses the digests, the trace ID and the limits, and ES
+  records them also when it refuses the request. So a caller can write bytes of
+  its own choice into the private record, as the 64 hexadecimal digits of a
+  digest for example.
+- No admission, answer, claim or readiness value depends on what an entry says,
+  but for the count of each caller's entries. In admission, ES's code adds
+  entries, asks whether the record takes them, and has no other use of the
+  record.
+- The record is not a public surface: no request field and no producer
+  declaration names it. What a caller sees of it is the code above and
+  `decision_record` in `GET /health`.
 - `sequence`, `previous` and the entry's exact bytes are for checking the
   record. They are no idempotency key, no claim and no proof to a third party.
 

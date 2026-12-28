@@ -756,9 +756,9 @@ remain outside this candidate.
   durable policy-decision storage by drift. What the Workstream D decision
   record accepts comes in its own changes and under that record's conditions.
   The record of ES's admission decisions is one of these
-  ([contracts](contracts.md), section 5C): it records v0's decisions and takes
-  no part in them. Do not let ES read it to decide anything, and do not add to
-  it what a run did.
+  ([contracts](contracts.md), section 5C): it records v0's decisions, and what
+  an entry says has no part in them. Do not let ES decide anything by what an
+  entry says, and do not add to the record what a run did.
 - Do not let configurable inputs for built-in ES policies become evaluator
   injection, arbitrary regex/glob/shell-expression configuration,
   customer-authored policy bundles, request-supplied entries, CP-defined ES
@@ -1101,8 +1101,8 @@ follows three invocation-local references into the existing descriptor tree:
 the held stage for revalidation and do not introduce a stage registry. It also
 finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the
 record of admission decisions. The stored record is what counts: `sqliteStore.verify`
-counts it anew each time the database is opened, and while it is open no other
-process can write to it. The map says only whether the record has room for one
+counts it anew each time the database is opened, and ES holds the database's
+lock while it is open. The map says only whether the record has room for one
 more entry of a caller, and is no claim, lease or run state. SQLite owns committed claim, progress, key and grant/use state.
 The private primitives protect handle and invocation lifetimes and one-use
 consumption. Reference carriers convey those same protections without

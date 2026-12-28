@@ -765,7 +765,8 @@ func TestMountAndRequestStringLimitsAreDocumented(t *testing.T) {
 			"ES refuses a longer one with `400 invalid_request` before anything is staged or sent, because Nomad would take the run and it could never start.",
 			"Larger data goes in a mount.",
 			"each target path at most 512 bytes long, and each name in it at most 255 bytes, the longest name Linux creates.",
-			"The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. An entry of the record of admission decisions also names every target path (section 5C).",
+			"The whole path is held far below the 4,095 bytes Linux takes, because Docker creates the target below the container's root folder on the host, whose own path counts too, and the workload opens files below the target. " +
+				"The record of admission decisions names target paths too (section 5C).",
 			"Each expected child is then checked descriptor-relative and no-follow for type, device, retained identity, owner/group, mode, and link-count policy.",
 			"The revalidation walks down from the run root and opens each directory by its name in the parent it still holds, never again from the root, so its work is linear in the staged files and folders however deep they are.",
 			"It holds one descriptor for each directory on its current path and none for siblings.",

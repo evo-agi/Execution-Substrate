@@ -35,13 +35,12 @@ var policyLayerRecordBullets = []string{
 		"Whether the owner writes Cedar or fills in a table that is turned into Cedar is open.",
 	"- Owner-signed rules: ES uses rules only after it has verified the owner's signature on them. " +
 		"No request, caller, publisher or other service can supply, select or change a rule. The signed format and how signed rules reach ES are open.",
-	"- Decision record: " +
-		"ES records every admission decision it makes on a `:prepare` or a `:submit`, each refusal as well as each admit, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
-		"The record is evidence and gives no permission: " +
-		"ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
-		"It says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. " +
-		"That store stays prohibited, and Nomad stays the lifecycle authority. The record never holds a secret, payload text, a configured literal or matched content. " +
-		"ES admits nothing that it cannot record: when an entry cannot be written it answers 503 `decision_record_unavailable`, because an admission without a trace is what the record is there to rule out. " +
+	"- Decision record: ES records its admission decisions on a `:prepare` or a `:submit`, refusals as well as admits, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
+		"The record is evidence and gives no permission: ES admits or refuses no request, and answers no resent one, by what an entry says, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
+		"ES only counts the entries, to know whether there is room for one more. " +
+		"The record says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. " +
+		"That store stays prohibited, and Nomad stays the lifecycle authority. ES puts no secret, payload text, configured literal or matched content into it. " +
+		"ES admits nothing that it cannot record: it answers 503 `decision_record_unavailable` instead, because an admission without a trace is what the record is there to rule out. " +
 		"ES deletes no entry; the owner reads and trims the record on the host, with ES stopped. " +
 		"A route that serves the record, who else may read it, and a signature of ES over it are open.",
 	"- Cedar rules and reliable submit: the reliable-submit admission content holds the built-in policy set and accepts no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, \"Admission content, digest, token and view\"). " +
@@ -56,7 +55,7 @@ var policyLayerRecordBullets = []string{
 func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T) {
 	workstreamD := compactDocSection(t, mustRead(t, "PLANS.md"), "### Workstream D - Policy And Authorization Reset", "### Workstream E - Lookup And Config Indirection Reset")
 	assertContainsAll(t, "PLANS Workstream D", workstreamD,
-		"- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. "+
+		"- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of its admission decisions. "+
 			"Only the record is implemented; its conditions, and what stays excluded, are in the Workstream D decision record.",
 		"- `es/admission/`, for ES's own admission policy",
 		"- ES admits a run only under rules the owner signed, and keeps a record of each admission decision.",
@@ -116,11 +115,10 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 			accepts+"[contracts](contracts.md), section 5C); the two kinds of rules are not. "+
 			"What that decision record leaves open stays open, and so do customer policy distribution, EGS policy redesign and the audit model. "+
 			"An external policy service stays excluded. |",
-		"- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer regex config, signed policy bundles, "+
-			"external policy decision service, or durable policy-decision storage by drift. "+
+		"- Do not let ES Admission Policy Layer v0 become OPA/Rego, a DSL, customer regex config, signed policy bundles, external policy decision service, or durable policy-decision storage by drift. "+
 			"What the Workstream D decision record accepts comes in its own changes and under that record's conditions. "+
-			"The record of ES's admission decisions is one of these ([contracts](contracts.md), section 5C): it records v0's decisions and takes no part in them. "+
-			"Do not let ES read it to decide anything, and do not add to it what a run did.",
+			"The record of ES's admission decisions is one of these ([contracts](contracts.md), section 5C): it records v0's decisions, and what an entry says has no part in them. "+
+			"Do not let ES decide anything by what an entry says, and do not add to the record what a run did.",
 	)
 	assertContainsNone(t, "ES admission model", strings.ToLower(model),
 		"it does not settle a broad policy language",
