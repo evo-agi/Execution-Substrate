@@ -8729,6 +8729,10 @@ func planExpectedPostFreezeInventory(target productionBuildTarget) planPostFreez
 	if target.goos != "darwin" && target.goos != "linux" {
 		return planPostFreezeInventory{}
 	}
+	// The run record port adds the AdmitRun and SetHandoff calls, the
+	// detached contexts on which both can store after their caller left, one
+	// log line for a handoff that could not be stored, and the recover and
+	// panic of the defer that leaves a panic out of the never_taken rule.
 	inventory := planPostFreezeInventory{
 		reachable: planInventoryWords(`
 es/admission/authorityhandoff.go:buildResolvedExecutionAuthorityHandoff

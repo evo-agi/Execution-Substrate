@@ -3,6 +3,9 @@ package admission
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,7 +86,11 @@ func (r *submitRunRecords) AppendDecision(ctx context.Context, decision controls
 	return r.DecisionRecord.AppendDecision(ctx, decision)
 }
 
-func (r *submitRunRecords) storeAdmit(ctx context.Context, decision controlstate.Decision, opening controlstate.RunOpening) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
+func (r *submitRunRecords) storeAdmit(
+	ctx context.Context,
+	decision controlstate.Decision,
+	opening controlstate.RunOpening,
+) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
 	stored, room, err := r.DecisionRecord.AppendDecision(ctx, decision)
 	if err != nil {
 		return stored, room, err
@@ -100,6 +107,9 @@ func (r *submitRunRecords) AdmitRun(
 	opening controlstate.RunOpening,
 ) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
 	r.record(submitRunCall{method: "AdmitRun", entry: decision, opening: opening})
+	if err := ctx.Err(); err != nil {
+		return controlstate.StoredDecision{}, controlstate.DecisionRoom{}, err
+	}
 	if r.beforeAdmit != nil {
 		r.beforeAdmit(ctx, decision, opening)
 	}
@@ -332,6 +342,42 @@ func TestSubmitStoresTheRunOpeningBeforeStagingAndNomad(t *testing.T) {
 	if len(entries) != 1 || entries[0].Outcome != controlstate.DecisionAdmit || entries[0].Run == nil || entries[0].Run.ID != opening.RunID {
 		t.Fatalf("decision record holds %+v, want one admit of run %q", entries, opening.RunID)
 	}
+}
+
+func TestSubmitLogsTheAdmitEntryAndRoomThroughRunRecords(t *testing.T) {
+	logs := captureLog(t)
+	f := newRunRecordFixture(t)
+	f.runs.admit = func(
+		ctx context.Context,
+		decision controlstate.Decision,
+		opening controlstate.RunOpening,
+	) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
+		stored, _, err := f.runs.storeAdmit(ctx, decision, opening)
+		if err != nil {
+			return stored, controlstate.DecisionRoom{}, err
+		}
+		return stored, controlstate.DecisionRoom{Record: 99_000, Caller: 9_000}, nil
+	}
+	if _, refusal := f.submit(); refusal != nil {
+		t.Fatalf("submit: %+v", refusal)
+	}
+	var stored controlstate.StoredDecision
+	if err := f.record.Decisions(context.Background(), 0, func(entry controlstate.StoredDecision) error {
+		stored = entry
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(stored.Entry)
+	entryLine := fmt.Sprintf("es decision: entry %d, sha256:%s: submit, admit, trace %s", stored.Sequence, hex.EncodeToString(sum[:]), testTraceID)
+	recordLine := "es decision: the record has room for 99000 more entries, and without room ES admits nothing: " +
+		"copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+	callerLine := "es decision: the record has room for 9000 more entries of the caller " + testGrantCaller +
+		", and without room ES refuses that caller: check why it sends so many requests, and trim the record with " +
+		"es state trim-decisions (.docs/system_overview/configuration.md, \"state\")"
+	requireLogLine(t, logs.String(), entryLine)
+	requireLogLine(t, logs.String(), recordLine)
+	requireLogLine(t, logs.String(), callerLine)
 }
 
 func TestSubmitStoresNeverTakenForEveryReturnBeforeRegister(t *testing.T) {
@@ -747,8 +793,10 @@ func TestSubmitAdmitRunFailureAdmitsNothing(t *testing.T) {
 			if strings.Contains(logs.String(), canary) {
 				t.Fatalf("the log holds data of the failed AdmitRun: %q", logs.String())
 			}
-			if strings.Contains(refusal.Message, canary) {
-				t.Fatalf("the refusal holds data of the failed AdmitRun: %+v", refusal)
+			for _, data := range []string{canary, "987654", "555555", "444444"} {
+				if strings.Contains(refusal.Message, data) || strings.Contains(logs.String(), data) {
+					t.Fatalf("the answer or log holds data of the failed AdmitRun: %q, %+v", logs.String(), refusal)
+				}
 			}
 		})
 	}
@@ -781,6 +829,13 @@ func TestSubmitHandoffFailureKeepsAnswerAndLogsOneLine(t *testing.T) {
 		}
 		if f.nomad.count() != 1 || f.jobRequests.Load() != 1 {
 			t.Fatalf("Nomad got %d job requests and %d jobs, want one of each", f.jobRequests.Load(), f.nomad.count())
+		}
+		roots, err := os.ReadDir(f.stagingRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(roots) != 1 || !roots[0].IsDir() || roots[0].Name() != result.RunID {
+			t.Fatalf("staging root holds %v, want the retained run root %q", roots, result.RunID)
 		}
 		handoffCalls := f.runs.callsOf("SetHandoff")
 		if len(handoffCalls) != 1 || handoffCalls[0].handoff != controlstate.HandoffConfirmed {
@@ -816,6 +871,9 @@ func TestSubmitHandoffFailureKeepsAnswerAndLogsOneLine(t *testing.T) {
 		_, baselineRefusal, _ := submitRunRecordCase(t, false, setup)
 		if refusal == nil || baselineRefusal == nil || *refusal != *baselineRefusal {
 			t.Fatalf("refusal %+v, want the answer without a run record %+v", refusal, baselineRefusal)
+		}
+		if refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed || refusal.Message != "claim execution staging root failed" {
+			t.Fatalf("refusal %+v, want the staging claim failure", refusal)
 		}
 		if result != (SubmitResult{}) {
 			t.Fatalf("result %+v, want the zero result", result)
@@ -863,6 +921,9 @@ func TestSubmitHandoffFailureKeepsAnswerAndLogsOneLine(t *testing.T) {
 		if refusal == nil || baselineRefusal == nil || *refusal != *baselineRefusal {
 			t.Fatalf("refusal %+v, want the answer without a run record %+v", refusal, baselineRefusal)
 		}
+		if refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed || refusal.Message != "claim execution staging root failed" {
+			t.Fatalf("refusal %+v, want the staging claim failure", refusal)
+		}
 		if result != (SubmitResult{}) {
 			t.Fatalf("result %+v, want the zero result", result)
 		}
@@ -887,6 +948,9 @@ func TestSubmitHandoffFailureKeepsAnswerAndLogsOneLine(t *testing.T) {
 		if strings.Contains(logs.String(), "CANARY_APPEND_RETURN_7b") {
 			t.Fatalf("the log holds data of the failed AppendDecision: %q", logs.String())
 		}
+		if strings.Contains(refusal.Message, "CANARY_APPEND_RETURN_7b") {
+			t.Fatalf("the refusal holds data of the failed AppendDecision: %+v", refusal)
+		}
 	})
 }
 
@@ -900,14 +964,16 @@ func TestSubmitDoesNotStoreNeverTakenWhenAPanicEndsTheHandoff(t *testing.T) {
 		beforeStagingHandoffValidationForTest = nil
 	})
 	var recovered any
+	var result SubmitResult
+	var refusal *Error
 	func() {
 		defer func() {
 			recovered = recover()
 		}()
-		_, _ = f.submit()
+		result, refusal = f.submit()
 	}()
 	if recovered != panicValue {
-		t.Fatalf("recovered %v, want the panic %q", recovered, panicValue)
+		t.Fatalf("recovered %v with result %+v and refusal %+v, want the panic %q", recovered, result, refusal, panicValue)
 	}
 	if calls := f.runs.callsOf("SetHandoff"); len(calls) != 0 {
 		t.Fatalf("SetHandoff calls %+v, want none after a panic", calls)
@@ -943,6 +1009,65 @@ func TestSubmitStoresConfirmedHandoffWhenCallerLeavesAfterNomadAccepted(t *testi
 			t.Fatalf("stored handoff %q (%t), want confirmed", handoff, ok)
 		}
 	})
+}
+
+type cryptoRandReaderFunc func([]byte) (int, error)
+
+func (f cryptoRandReaderFunc) Read(p []byte) (int, error) {
+	return f(p)
+}
+
+func submitWhenCallerLeavesBeforeAdmit(t *testing.T, withRuns bool) (SubmitResult, *Error, *runRecordFixture) {
+	t.Helper()
+	f := newRunRecordFixtureOf(t, withRuns)
+	callerCtx, leave := context.WithCancelCause(f.context())
+	f.ctx = callerCtx
+	previous := cryptorand.Reader
+	canceled := false
+	cryptorand.Reader = cryptoRandReaderFunc(func(p []byte) (int, error) {
+		if !canceled && len(p) == 8 {
+			leave(context.Canceled)
+			canceled = true
+		}
+		return previous.Read(p)
+	})
+	defer func() {
+		cryptorand.Reader = previous
+	}()
+	result, refusal := f.submit()
+	return result, refusal, f
+}
+
+func TestSubmitStoresOpeningAndNeverTakenWhenCallerLeavesBeforeAdmit(t *testing.T) {
+	result, refusal, f := submitWhenCallerLeavesBeforeAdmit(t, true)
+	baselineResult, baselineRefusal, _ := submitWhenCallerLeavesBeforeAdmit(t, false)
+	if refusal == nil || baselineRefusal == nil || *refusal != *baselineRefusal {
+		t.Fatalf("refusal %+v, want the answer without a run record %+v", refusal, baselineRefusal)
+	}
+	if result != (SubmitResult{}) || baselineResult != (SubmitResult{}) {
+		t.Fatalf("result %+v, baseline %+v, want a refused submit", result, baselineResult)
+	}
+	if refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed ||
+		refusal.Message != "the request ended before ES sent the run to Nomad, so no run was started: submit again" {
+		t.Fatalf("refusal %+v, want the refusal of an ended request", refusal)
+	}
+	admitCalls := f.runs.callsOf("AdmitRun")
+	if len(admitCalls) != 1 || admitCalls[0].opening.RunID == "" {
+		t.Fatalf("AdmitRun calls %+v, want one with a run ID", admitCalls)
+	}
+	runID := admitCalls[0].opening.RunID
+	record, err := f.runs.Run(context.Background(), runID)
+	if err != nil || record.Submitter != testGrantCaller {
+		t.Fatalf("run record %+v, %v, want the opening of the admitted run", record, err)
+	}
+	handoffCalls := f.runs.callsOf("SetHandoff")
+	if len(handoffCalls) != 1 || handoffCalls[0].runID != runID || handoffCalls[0].handoff != controlstate.HandoffNeverTaken {
+		t.Fatalf("SetHandoff calls %+v, want one never_taken for run %q", handoffCalls, runID)
+	}
+	handoff, ok := f.runs.handoffOf(runID)
+	if !ok || handoff != controlstate.HandoffNeverTaken {
+		t.Fatalf("stored handoff %q (%t), want never_taken", handoff, ok)
+	}
 }
 
 func newCallerLeavingFixture(t *testing.T) (*runRecordFixture, context.Context) {

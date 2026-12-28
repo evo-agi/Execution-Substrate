@@ -13,7 +13,7 @@ const runRecordRuntimeNomad = "nomad"
 // writeAdmit stores the admit of a run and, when the Service has run records,
 // the opening of the run's record in the same transaction.
 func (d *decision) writeAdmit(ctx context.Context, entry controlstate.Decision, run executionLocator) bool {
-	if d.runs == nil || entry.Operation != OperationSubmit || run.RunID == "" {
+	if d.runs == nil || entry.Operation != OperationSubmit {
 		return d.write(ctx, entry)
 	}
 	opening := controlstate.RunOpening{
