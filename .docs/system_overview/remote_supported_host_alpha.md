@@ -5631,7 +5631,11 @@ saves its summary only where nothing is. A file that the run itself has made
 there, such as the drop-in, stays, and the tool fails and says that it has no
 summary: run it again with another path. An apply of the Vault migration needs
 two different files for `--summary-path` and `--preflight-path`, because it
-writes its plan before its summary.
+writes its plan before its summary. It compares the files themselves, so it
+does not matter how the two paths are written. Before it changes anything of
+Vault, it also makes the file of its summary once and removes it again. So it
+refuses a `--summary-path` where it cannot make a file, or that is in the way
+of the plan, the backups or the drop-in, while Vault is still as it was.
 
 A service writes files as the account that it runs under, up to the moment it
 ends. So the ARS hardening and the Vault migration hand its files over while it

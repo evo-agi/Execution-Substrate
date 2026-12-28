@@ -266,7 +266,8 @@ func TestRemoteAlphaVaultMigrationMakesNothingThatOthersCanWrite(t *testing.T) {
 	}
 }
 
-// The drop-in is not there when a first run starts.
+// The drop-in is not there when a first run starts. The Vault migration refuses
+// such a path: TestRemoteAlphaVaultMigrationRefusesASummaryPathThatItNeedsItself.
 func TestRemoteAlphaSummaryPathOfTheDropinFailsAndKeepsIt(t *testing.T) {
 	for _, helper := range serviceDropinHelpers {
 		t.Run(helper.service, func(t *testing.T) {
@@ -284,19 +285,6 @@ func TestRemoteAlphaSummaryPathOfTheDropinFailsAndKeepsIt(t *testing.T) {
 			}
 		})
 	}
-	t.Run("vault", func(t *testing.T) {
-		f := newVaultMigrationFixture(t)
-		f.mustBeReady(t)
-		path := f.ServiceDropInPath
-		output, err := f.run(t, fmt.Sprintf("--apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
-			path, f.preflight, f.BackupRootDir, f.ESConfigPath, f.HealthEnvPath))
-		if want := saveSummaryRefusal(path, "File exists"); err == nil || output != want {
-			t.Errorf("the migration ended with %v and said %q, want a failure that says %q", err, output, want)
-		}
-		if got, want := mustRead(t, path), "[Service]\nUser=vault\nGroup=vault\nUMask=0027\n"; got != want {
-			t.Errorf("the drop-in is %q now, want %q", got, want)
-		}
-	})
 }
 
 // A disk that is full can cut the summary off.
@@ -322,18 +310,174 @@ func TestRemoteAlphaSummaryThatIsNotWholeIsNotSaved(t *testing.T) {
 	}
 }
 
-// An apply first writes its plan, and then its summary.
-func TestRemoteAlphaVaultMigrationKeepsItsPlanAndItsSummaryApart(t *testing.T) {
-	f := newVaultMigrationFixture(t)
-	f.mustBeReady(t)
-	path := filepath.Join(t.TempDir(), "summary.json")
-	output, err := f.run(t, fmt.Sprintf("--apply --summary-path %[1]q --preflight-path %[1]q --backup-root-dir %[2]q --es-config-path %[3]q --healthcheck-env-path %[4]q",
-		path, f.BackupRootDir, f.ESConfigPath, f.HealthEnvPath))
-	if want := "--summary-path and --preflight-path both name " + path + "; give each a file of its own\n"; err == nil || output != want {
+func vaultSummaryInTheWay(summary, name, path string) string {
+	return "--summary-path " + summary + " is in the way of " + name + " " + path + "; nothing was changed; give another --summary-path\n"
+}
+
+// refusesPaths runs an apply in folder and checks that it says want, does
+// nothing to Vault, and leaves every file of the fixture and in the folders in
+// kept as it was.
+func (f vaultMigrationFixture) refusesPaths(t *testing.T, folder, summary, plan, backups, want string, kept ...string) {
+	t.Helper()
+	trees := func() string {
+		var all strings.Builder
+		for _, path := range append(kept, filepath.Dir(f.preflight)) {
+			all.WriteString(folderTree(t, path))
+		}
+		return all.String()
+	}
+	before := trees()
+	output, err := runSourcedVaultServiceUserMigrationHelper(t, envWithPath(f.fakeBin, "REMOTE_ALPHA_TEST_MUTATION_LOG_PATH="+f.mutations), fmt.Sprintf(
+		"cd %q\nremote_alpha_migrate_vault_service_user_main --apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
+		folder, summary, plan, backups, f.ESConfigPath, f.HealthEnvPath))
+	if err == nil || string(output) != want {
 		t.Errorf("the migration ended with %v and said %q, want a failure that says %q", err, output, want)
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		t.Errorf("the migration made %s: %v", path, err)
+	if calls := vaultSystemctlCalls(t, f.mutations); len(calls) != 0 {
+		t.Errorf("systemctl was called with %q", calls)
+	}
+	if after := trees(); after != before {
+		t.Errorf("the migration changed files, from\n%sto\n%s", before, after)
+	}
+}
+
+// An apply removes the summary of an earlier run, which a plan looks like, then
+// makes a plan when there is none, and saves its summary last. Two paths can
+// lead to one file however they are written.
+func TestRemoteAlphaVaultMigrationKeepsItsPlanAndItsSummaryApart(t *testing.T) {
+	for _, tc := range []struct {
+		name, summary, plan string
+		make                func(folder string) error
+		// linked says that a folder on the way is a link, which the migration
+		// follows for no file that it makes.
+		linked bool
+	}{
+		{name: "one text", summary: "%s/plan.json", plan: "%s/plan.json"},
+		{name: "a doubled slash", summary: "%s//plan.json", plan: "%s/plan.json"},
+		{name: "a dot", summary: "%s/./plan.json", plan: "%s/plan.json"},
+		{name: "a relative path", summary: "plan.json", plan: "%s/plan.json"},
+		{name: "a relative path of the plan", summary: "%s/plan.json", plan: "plan.json"},
+		{name: "a link to the summary's folder", summary: "%s/link/plan.json", plan: "%s/plan.json", linked: true,
+			make: func(folder string) error { return os.Symlink(".", filepath.Join(folder, "link")) }},
+		{name: "a link to the plan's folder", summary: "%s/plan.json", plan: "%s/link/plan.json", linked: true,
+			make: func(folder string) error { return os.Symlink(".", filepath.Join(folder, "link")) }},
+		{name: "a link to the plan", summary: "%s/plan.json", plan: "%s/latest.json",
+			make: func(folder string) error { return os.Symlink("plan.json", filepath.Join(folder, "latest.json")) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			folder := t.TempDir()
+			if tc.make != nil {
+				if err := tc.make(folder); err != nil {
+					t.Fatal(err)
+				}
+			}
+			summary, plan := strings.ReplaceAll(tc.summary, "%s", folder), strings.ReplaceAll(tc.plan, "%s", folder)
+			want := vaultSummaryInTheWay(summary, "--preflight-path", plan)
+			// Without a plan, the migration would make one there.
+			if tc.linked {
+				link := filepath.Join(folder, "link")
+				f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, "remote alpha output folder: "+link+" is not a directory or is a symbolic link (Not a directory)\n", folder)
+			} else {
+				f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, want, folder)
+			}
+			reviewed := mustRead(t, f.preflight)
+			if err := os.Rename(f.preflight, filepath.Join(folder, "plan.json")); err != nil {
+				t.Fatal(err)
+			}
+			f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, want, folder)
+			if got := mustRead(t, filepath.Join(folder, "plan.json")); got != reviewed {
+				t.Errorf("the plan is %q now, want %q", got, reviewed)
+			}
+		})
+	}
+	// A folder can have two names too, without any link, and so can a file.
+	t.Run("another name of the plan's file", func(t *testing.T) {
+		t.Parallel()
+		f := newVaultMigrationFixture(t)
+		f.mustBeReady(t)
+		folder := t.TempDir()
+		plan, summary := filepath.Join(folder, "plan.json"), filepath.Join(folder, "summary.json")
+		if err := errors.Join(os.Rename(f.preflight, plan), os.Link(plan, summary)); err != nil {
+			t.Fatal(err)
+		}
+		f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, vaultSummaryInTheWay(summary, "--preflight-path", plan), folder)
+	})
+}
+
+// What the migration makes on its way to the summary is not there yet when a
+// first run starts, so only the last step would find the summary's place taken.
+func TestRemoteAlphaVaultMigrationRefusesASummaryPathThatItNeedsItself(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// paths gives the summary, the plan and the folder for the backups.
+		paths func(f vaultMigrationFixture, folder string) (string, string, string)
+		// made says that the migration has made a folder there by then, for its
+		// plan or its backups.
+		made bool
+	}{
+		{name: "the drop-in", paths: func(f vaultMigrationFixture, _ string) (string, string, string) {
+			return f.ServiceDropInPath, f.preflight, f.BackupRootDir
+		}},
+		{name: "the drop-in in other words", paths: func(f vaultMigrationFixture, _ string) (string, string, string) {
+			return f.ServiceDropInDir + "/.//10-account.conf", f.preflight, f.BackupRootDir
+		}},
+		{name: "the drop-in's folder", paths: func(f vaultMigrationFixture, _ string) (string, string, string) {
+			return f.ServiceDropInDir, f.preflight, f.BackupRootDir
+		}},
+		{name: "the backups' folder", made: true, paths: func(f vaultMigrationFixture, folder string) (string, string, string) {
+			return folder + "/backups", f.preflight, folder + "/./backups"
+		}},
+		{name: "a folder above the backups", made: true, paths: func(f vaultMigrationFixture, folder string) (string, string, string) {
+			return folder + "/all", f.preflight, folder + "/all/backups"
+		}},
+		{name: "a folder above the plan", made: true, paths: func(f vaultMigrationFixture, folder string) (string, string, string) {
+			return folder + "/all", folder + "/all/plan.json", f.BackupRootDir
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newVaultMigrationFixture(t)
+			f.mustBeReady(t)
+			folder := t.TempDir()
+			summary, plan, backups := tc.paths(f, folder)
+			// The migration makes the summary's folder before it looks.
+			if err := os.MkdirAll(filepath.Dir(summary), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			want := vaultSummaryInTheWay(summary, "the drop-in", f.ServiceDropInPath)
+			if tc.made {
+				want = "cannot make " + summary + " for the summary of this run: File exists; nothing was changed; give another --summary-path\n"
+			}
+			f.refusesPaths(t, folder, summary, plan, backups, want)
+		})
+	}
+}
+
+// A signal that ends the migration leaves no file at the summary's path, which
+// the next run would refuse as a file of somebody else's.
+func TestRemoteAlphaVaultMigrationLeavesNoFileWhereItLooked(t *testing.T) {
+	f := newVaultMigrationFixture(t)
+	f.mustBeReady(t)
+	serviceFilePython(t, f.fakeBin, `import os, signal, sys
+def opened(path, *rest, real=os.open, **names):
+    fd = real(path, *rest, **names)
+    if path == os.environ["VAULT_TEST_SUMMARY"]:
+        os.kill(os.getpid(), signal.SIGTERM)
+    return fd
+os.open = opened
+sys.argv = sys.argv[1:]
+exec(compile(sys.stdin.read(), "<program>", "exec"), {"__name__": "__main__"})
+`)
+	output, err := f.run(t, fmt.Sprintf("--apply --summary-path %q --preflight-path %q --backup-root-dir %q --es-config-path %q --healthcheck-env-path %q",
+		f.summary, f.preflight, f.BackupRootDir, f.ESConfigPath, f.HealthEnvPath), "VAULT_TEST_SUMMARY="+f.summary)
+	if want := "vault service-user migration helper did not produce a summary artifact\n"; err == nil || !strings.HasSuffix(output, want) {
+		t.Errorf("the migration ended with %v and said %q, want a failure that says %q", err, output, want)
+	}
+	if _, err := os.Lstat(f.summary); !os.IsNotExist(err) {
+		t.Errorf("there is a file at %s: %v", f.summary, err)
 	}
 	if calls := vaultSystemctlCalls(t, f.mutations); len(calls) != 0 {
 		t.Errorf("systemctl was called with %q", calls)

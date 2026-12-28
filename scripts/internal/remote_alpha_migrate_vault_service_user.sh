@@ -397,8 +397,11 @@ remote_alpha_migrate_vault_service_user_main() {
   remote_alpha_migrate_vault_service_user_finalize_paths
   remote_alpha_migrate_vault_service_user_prepare_check_only_root_context "${original_args[@]}"
   if [[ "${REMOTE_ALPHA_OPERATION_MODE}" == "apply" ]]; then
-    if [[ "${REMOTE_ALPHA_SUMMARY_PATH}" == "${REMOTE_ALPHA_PRECHECK_PATH}" ]]; then
-      echo "--summary-path and --preflight-path both name ${REMOTE_ALPHA_SUMMARY_PATH}; give each a file of its own" >&2
+    # Before the step below removes the plan as an earlier summary. Two paths can
+    # lead to one file however they are written, so the file system compares
+    # them. need_summary_place looks again for a plan that is not there yet.
+    if [[ "${REMOTE_ALPHA_SUMMARY_PATH}" -ef "${REMOTE_ALPHA_PRECHECK_PATH}" ]]; then
+      echo "--summary-path ${REMOTE_ALPHA_SUMMARY_PATH} is in the way of --preflight-path ${REMOTE_ALPHA_PRECHECK_PATH}; nothing was changed; give another --summary-path" >&2
       return 1
     fi
     remote_alpha_migrate_vault_service_user_require_root || return 1
@@ -442,7 +445,8 @@ remote_alpha_migrate_vault_service_user_main() {
     "${REMOTE_ALPHA_HEALTHCHECK_ENV_PATH}" \
     "${REMOTE_ALPHA_BACKUP_ROOT_DIR}" \
     "${REMOTE_ALPHA_GOVERNED_SMOKE_PROFILE}" \
-    "${REMOTE_ALPHA_GOVERNED_SMOKE_COMMAND}" <<'PY'
+    "${REMOTE_ALPHA_GOVERNED_SMOKE_COMMAND}" \
+    "${REMOTE_ALPHA_SUMMARY_PATH}" <<'PY'
 import contextlib
 import errno
 import hashlib
@@ -478,6 +482,10 @@ HEALTHCHECK_ENV_PATH = pathlib.Path(sys.argv[16])
 BACKUP_ROOT_DIR = pathlib.Path(sys.argv[17])
 GOVERNED_SMOKE_PROFILE = sys.argv[18].strip()
 GOVERNED_SMOKE_COMMAND = sys.argv[19]
+# Where the shell saves what this program writes to SUMMARY_PATH.
+SAVED_SUMMARY_PATH = sys.argv[20]
+# The exit status of a run that has said why it can have no summary.
+NO_SUMMARY_STATUS = 3
 
 SERVICE_UMASK = "0027"
 SERVICE_DROPIN_TEXT = f"[Service]\nUser={SERVICE_USER}\nGroup={SERVICE_GROUP}\nUMask={SERVICE_UMASK}\n"
@@ -2163,6 +2171,35 @@ def signals_wait():
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
+def leads_to(path):
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        return exc.errno
+    return info.st_dev, info.st_ino
+
+
+def need_summary_place(name, path):
+    # The summary is saved after the last change. So its file is made and
+    # removed again while nothing is changed yet. What keeps it from being made
+    # shows then, and also whether it is in the way of path, which this run
+    # makes later: path then leads to that file, or stops at it.
+    problem = ""
+    without = leads_to(path)
+    with signals_wait():
+        try:
+            os.close(os.open(SAVED_SUMMARY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except OSError as exc:
+            problem = f"cannot make {SAVED_SUMMARY_PATH} for the summary of this run: {exc.strerror}"
+        else:
+            if leads_to(path) != without:
+                problem = f"--summary-path {SAVED_SUMMARY_PATH} is in the way of {name} {path}"
+            os.unlink(SAVED_SUMMARY_PATH)
+    if problem:
+        print(f"{problem}; nothing was changed; give another --summary-path", file=sys.stderr)
+        sys.exit(NO_SUMMARY_STATUS)
+
+
 def bound_units_problem():
     # While Vault alone is stopped, systemd stops these units too, and each unit
     # that needs one of them, and starts none of them again with Vault.
@@ -2631,6 +2668,7 @@ try:
         summary = plan_summary()
         exit_code = 0 if summary.get("overall_classification") == "pass" else 1
     else:
+        need_summary_place("--preflight-path", PRECHECK_PATH)
         if PRECHECK_PATH.exists():
             preflight_summary, preflight_error = read_json_file(PRECHECK_PATH)
             if preflight_summary is None:
@@ -2678,6 +2716,7 @@ try:
                 exit_code = 1
 
         if not summary:
+            need_summary_place("the drop-in", service_dropin_path)
             service_meta = (preflight_summary.get("validation") or {}).get("current_service_identity") or {}
             changed_paths = list((preflight_summary.get("plan") or {}).get("planned_changed_paths") or [])
             backup = create_backup(preflight_summary, service_meta, changed_paths)
@@ -2794,6 +2833,9 @@ PY
     python_status=$?
   fi
 
+  if [[ "${python_status}" == "3" ]]; then
+    return 1
+  fi
   if [[ ! -f "${summary_tmp_path}" ]]; then
     echo "vault service-user migration helper did not produce a summary artifact" >&2
     return 1
