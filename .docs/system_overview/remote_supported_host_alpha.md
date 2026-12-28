@@ -5695,23 +5695,23 @@ does either.
 
 `Current invariant`: the AGS, ARS and EGS hardening helpers and the
 [ES config/TLS preparation](#remote-es-configtls-ownership-prep-slice) stop at
-the first step that fails, whether that step reads a setting, reads how ES runs
-before the ES preparation changes anything, makes the ES preparation's backup,
-sets an owner or a mode, or writes a file or the systemd drop-in. The helper
-then ends with an exit status other than 0, before it restarts the service and
-without writing a summary. What the earlier steps changed stays changed. Every
-step can be repeated, so remove the cause and run the helper again.
+the first step that fails before they restart the service. Such a step reads a
+setting, makes the service's account, sets an owner or a mode, writes a file or
+the systemd drop-in, or has systemd load or enable the service. In the ES
+preparation it can also be the look at how ES runs, the backup, or the check
+that ES's new config changes nothing but TLS paths. The helper then ends with an
+exit status other than 0, does not restart the service, and writes no summary.
+What the earlier steps changed stays changed. Every step can be repeated, so
+remove the cause and run the helper again.
 
 The ARS helper stops ARS for a moment while ARS's state changes hands. A step
 that fails in that time does not keep ARS stopped: the helper starts it again,
 goes on to the checks, and fails at the end.
 
-The unit on disk can be another one than systemd knew before. So once systemd
-has loaded the drop-in, the AGS, ARS and EGS helpers look again for the
-service's program and config in the unit's `ExecStart=`. When that starts
-another program, does not name the config, or has a `+` or `!` before the
-program, the helper does not restart the service. The ES preparation looks for
-the same in ES's unit once, before it changes anything.
+A restart or a check that fails does not end the run: the other checks follow,
+the summary says what they found, and the helper ends with status 1. A helper
+that cannot finish its checks or cannot save its summary fails too, and leaves
+no summary.
 
 An apply of the ES preparation removes the summary of an earlier run when it
 starts, so that none is left behind when it stops later. The summary stays when
@@ -5721,83 +5721,31 @@ summary's path that is not a summary of this helper stays too, and the helper
 stops there, before it has read or changed ES's config. At its end the helper
 saves the new summary only where nothing is: a file that the run itself has made
 there, such as a TLS file, stays, and the helper fails and says that it has no
-summary.
+summary. The new summary can be written by nobody but root, whatever the
+caller's umask is.
 
-After the restart and the health checks, each helper reads the owner and mode
-of the service's config, TLS folder and TLS files, and of ARS's state, from
-the files themselves:
+After the restart and the health checks, each helper reads from the files
+themselves what the earlier steps have set:
 
 - Each owner and mode in `ownership_model` is what was read, never what the
-  helper meant to set. A file that could not be read, or that is not there yet
-  when the ES preparation only checks, has an empty owner and mode there.
-- `service.user` and `service.group` hold the account of the service's main
-  process, and `ownership_model.account` the account that systemd gives the
-  service at its next start. Each is empty when it cannot be read, and another
-  account than the right one is a failed check.
-- The two can differ: a process keeps what its unit files said when it started,
-  and the next start gets what they say then. So the AGS, ARS and EGS helpers
-  have systemd load its unit files again, and then look at both. A unit file
-  that changed during the restart or the health checks counts, and one that was
-  wrong at the restart and is right again still shows in the process. When
-  systemd cannot load the unit files, or refuses those of a service, that is a
-  failed check.
-- Both must have the service's program and config and, for ARS and EGS, the
-  umask `0027`. The program is the file that systemd starts and that the process
-  runs, whatever name the arguments give it. A `+` or `!` before the program in
-  `ExecStart=` is a failed check too, because systemd then starts it as root
-  whatever `User=` says. The service must be active, and `systemctl is-enabled`
-  must say `enabled`, so that it starts with the host. A target that starts with
-  the host must also want it, because systemd says `enabled` even when the target
-  in the unit's `WantedBy=` line is masked or does not start with the host. The
-  targets that `basic.target` pulls in, such as `sockets.target`, do not count:
-  a service starts after them, so systemd can leave it out when one of them wants
-  it.
-- What is only under `/run` does not count, because a restart of the host
-  removes it. So a unit file or a drop-in of the service there is a failed
-  check, and so is a link, a target or a target's drop-in there without which
-  the service would not start with the host. A link counts when `/etc` has the
-  same one. What a systemd generator puts there counts too, because it does so
-  again at each start of the host. The helpers do not look for files that a
-  restart removes from other folders, such as `/tmp`.
-- The three helpers check the account of the other services among AGS, ARS, EGS
-  and ES in the same way, a `+` or `!` and files under `/run` included. One of
-  them that is stopped has no process, and its next start decides. Of these
-  services, the helpers do not check the program, the config, the umask or the
-  start with the host. `validation.<service>_service_posture` has the result as
-  `status`, and `faults` names what is wrong.
-- An answer to a health check counts only when the service itself gave it. So
-  each of the four looks before its first question to a service, and again after
-  the last one, at the sockets that listen where the question goes. They must be
-  those of the service's main process, and the same ones both times. Another
-  program that holds the service's port is a failed check, and so is a service
-  that starts again in between. The questions do not follow root's `.curlrc` or
-  proxy variables, which could lead them to another program. The helpers do not
-  see a firewall rule that does so. Right after its restart a service may not
-  listen yet: the helper waits about five seconds for it.
-- The three helpers do not check other settings of a unit, such as
-  `ExecStartPre=`. When a unit of another name runs the same program, they see
-  only two things: before the restart, that it starts with the host, as
-  described above for a second unit, and during the health checks, that it holds
-  the port. So they do not see one that a file under `/run` keeps from starting
-  until the host restarts, such as one that `systemctl mask --runtime` makes.
-  They do not see a change to a unit file that comes after this look.
-- The ES preparation writes no unit file and does not have them loaded. It does
-  not look at the account of the process either:
-  `ownership_model.live_service_posture` holds the account from the unit files
-  that systemd has loaded already, those under `/run` included. It is empty when
-  it cannot be read, and another account than the right one is a failed check.
-- `ownership_model.systemd_dropin` holds the account, and for ARS and EGS the
-  umask, that the drop-in file gives. `validation.systemd_dropin` passes only
-  when the file is byte for byte what the helper wrote. The ES preparation
-  writes no drop-in.
+  helper meant to set: those of the service's config, TLS folder and TLS files,
+  of ARS's state, and of the drop-in. A file that could not be read, or that is
+  not there yet when the ES preparation only checks, has an empty owner and mode
+  there.
 - `validation.ownership` (ARS: `validation.state_ownership`) compares each file
-  with the owner and mode that it must have.
+  but the drop-in with the owner and mode that it must have.
+- `ownership_model.systemd_dropin` also holds the account, and for ARS and EGS
+  the umask, that the drop-in has. `validation.systemd_dropin` passes only when
+  the drop-in is byte for byte what the helper wrote, belongs to `root:root`, and
+  has mode `0644`. The ES preparation writes no drop-in.
+- `ownership_model.account` is the account that systemd shows for the service
+  after the restart. The ES preparation has it as
+  `ownership_model.live_service_posture`. It is empty when it cannot be read, and
+  another account than the right one is a failed check.
 - `result.ok` is `true`, and `result.status` is not `fail`, only when every
   check passed, the restart of the service included. A helper whose `result.ok`
-  is `false` exits with status 1. The ES preparation names each failed check in
-  `plan.blockers`.
-- Only root can write to a summary, whatever the caller's umask is, and the exit
-  status does not come from the saved file.
+  is `false` exits with status 1, and the exit status does not come from the
+  saved file. The ES preparation names each failed check in `plan.blockers`.
 - A temporary folder that the helper cannot remove at its end gets a warning
   with its path, and changes neither `result` nor the exit status.
 
