@@ -407,6 +407,21 @@ func TestRemoteAlphaVaultMigrationKeepsItsPlanAndItsSummaryApart(t *testing.T) {
 	})
 }
 
+// Check-only's summary is the plan, and both paths have the same default.
+func TestRemoteAlphaVaultMigrationCheckOnlyWritesItsPlanAsItsSummary(t *testing.T) {
+	f := newVaultMigrationFixture(t)
+	for _, run := range []string{"first", "second"} {
+		output, err := f.run(t, fmt.Sprintf("--check-only --summary-path %[1]q --preflight-path %[1]q --es-config-path %[2]q --healthcheck-env-path %[3]q",
+			f.preflight, f.ESConfigPath, f.HealthEnvPath))
+		if err != nil || output != f.preflight+"\n" {
+			t.Errorf("the %s check ended with %v and said %q, want the path of its plan", run, err, output)
+		}
+		if ready := nestedMap(t, readJSONFile(t, f.preflight), "plan")["apply_ready"]; ready != true {
+			t.Errorf("the plan of the %s check has apply_ready %v, want true", run, ready)
+		}
+	}
+}
+
 // What the migration makes on its way to the summary is not there yet when a
 // first run starts, so only the last step would find the summary's place taken.
 func TestRemoteAlphaVaultMigrationRefusesASummaryPathThatItNeedsItself(t *testing.T) {

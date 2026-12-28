@@ -2171,12 +2171,12 @@ def signals_wait():
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
-def leads_to(path):
+def stat_error(path):
     try:
-        info = os.stat(path)
+        os.stat(path)
     except OSError as exc:
         return exc.errno
-    return info.st_dev, info.st_ino
+    return 0
 
 
 def need_summary_place(name, path):
@@ -2185,14 +2185,14 @@ def need_summary_place(name, path):
     # shows then, and also whether it is in the way of path, which this run
     # makes later: path then leads to that file, or stops at it.
     problem = ""
-    without = leads_to(path)
+    without = stat_error(path)
     with signals_wait():
         try:
             os.close(os.open(SAVED_SUMMARY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except OSError as exc:
             problem = f"cannot make {SAVED_SUMMARY_PATH} for the summary of this run: {exc.strerror}"
         else:
-            if leads_to(path) != without:
+            if stat_error(path) != without:
                 problem = f"--summary-path {SAVED_SUMMARY_PATH} is in the way of {name} {path}"
             os.unlink(SAVED_SUMMARY_PATH)
     if problem:
