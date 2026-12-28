@@ -328,6 +328,17 @@ func LogText(text string) string {
 	return safe.String()
 }
 
+// LogTextError returns err with the LogText of its text as its text, for an
+// error that ends in a log. errors.Is and errors.As still find err.
+func LogTextError(err error) error {
+	return logTextError{err}
+}
+
+type logTextError struct{ err error }
+
+func (e logTextError) Error() string { return LogText(e.err.Error()) }
+func (e logTextError) Unwrap() error { return e.err }
+
 // NewServerErrorLog returns the error log of a service's HTTP server, which
 // writes to standard error. What Go writes there can quote what a client sent,
 // such as a name in a certificate that the server refused, so each line passes

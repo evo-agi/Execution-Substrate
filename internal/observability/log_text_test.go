@@ -2,6 +2,7 @@ package observability
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"os"
@@ -24,6 +25,18 @@ func TestLogTextIsShortPrintableASCII(t *testing.T) {
 		if got := LogText(row.text); got != row.want {
 			t.Errorf("%s: LogText = %.200q (%d bytes), want %.200q (%d bytes)", row.name, got, len(got), row.want, len(row.want))
 		}
+	}
+}
+
+func TestLogTextErrorChangesOnlyTheText(t *testing.T) {
+	inner := &os.PathError{Op: "open", Path: "a\nb", Err: io.ErrUnexpectedEOF}
+	err := LogTextError(inner)
+	if want := `open a\nb: unexpected EOF`; err.Error() != want {
+		t.Errorf("text = %q, want %q", err, want)
+	}
+	var found *os.PathError
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.As(err, &found) || found != inner {
+		t.Errorf("errors.Is and errors.As do not find what LogTextError wraps")
 	}
 }
 

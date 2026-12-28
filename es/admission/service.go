@@ -754,7 +754,9 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 	response, err := s.egsClient.getWithQuery(requestCtx, egscontract.NoncedTrustModelPath,
 		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}})
 	if err != nil {
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", err)
+		// ES logs this reason. Nothing has shown yet that EGS is the one who
+		// answers, and it can quote a name in the certificate of whoever does.
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", observability.LogTextError(err))
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -804,13 +806,6 @@ func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTru
 		return egscontract.RuntimeTrustPolicy{}, err
 	}
 	return snapshotRuntimeTrustModel(served), nil
-}
-
-// logTrustModelUnavailable logs why ES got no trust model to judge by. Before
-// anything shows that EGS is the one who answers, the reason can quote a name
-// in the certificate of whoever does, so it passes through LogText.
-func logTrustModelUnavailable(asked string, err error) {
-	log.Printf("es %s: trust model unavailable: %s", asked, observability.LogText(err.Error()))
 }
 
 // acceptTrustModel judges a verified answer against the trust floor
@@ -867,7 +862,7 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 	}
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
-		logTrustModelUnavailable("admission", trustErr)
+		log.Printf("es admission: trust model unavailable: %v", trustErr)
 		return &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "trust_model_unavailable",
@@ -902,7 +897,7 @@ func (s *Service) Health(ctx context.Context) HealthSnapshot {
 
 	_, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
-		logTrustModelUnavailable("health", trustErr)
+		log.Printf("es health: trust model unavailable: %v", trustErr)
 	}
 	arsResult := <-arsCh
 
@@ -947,7 +942,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
-		logTrustModelUnavailable("admission", trustErr)
+		log.Printf("es admission: trust model unavailable: %v", trustErr)
 		return preparedAdmission{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "trust_model_unavailable",

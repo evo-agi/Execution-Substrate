@@ -74,7 +74,7 @@ func TestCallerTextInLogsDocsContract(t *testing.T) {
 	assertContainsAll(t, "observability.md caller text in logs", compactText(mustRead(t, ".docs/system_overview/observability.md")),
 		"Text that a caller chose stands in a service's log only as short printable ASCII: every other character is written as an escape, such as `\\n` or `\\u202e`, and a text that is longer than 4,096 bytes then is cut there, or just before an escape that does not fit, and ends with `...`",
 		"So such a text cannot begin a log line of its own, not even in a journal that cuts long lines after 48 KiB, and it brings no terminal command with it. This holds for `route`, for `digest` and `error` in ARS's failure line (below), and for the error log of each service's HTTP server",
-		"The rule holds too for the reason that ES logs when it gets no trust model (after `trust model unavailable:` or `start app:`)",
+		"The rule holds too for the reason why a request of ES to EGS for the trust model failed, which ES logs after `fetch trust model v2:` and which can quote a name from the certificate of whoever answers at EGS's address.",
 	)
 	if observability.MaxLogTextBytes != 4096 {
 		t.Errorf("LogText keeps %d bytes, observability.md says 4,096", observability.MaxLogTextBytes)
