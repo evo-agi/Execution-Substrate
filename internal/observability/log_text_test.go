@@ -17,9 +17,9 @@ func TestLogTextIsShortPrintableASCII(t *testing.T) {
 		{"control characters", "\x00\t\x1b[2J\x1f\x7f\u009b2J", `\x00\t\x1b[2J\x1f\x7f\u009b2J`},
 		{"text direction and other scripts", "\u202eabc\u2066 é \U0001f600", `\u202eabc\u2066 \u00e9 \U0001f600`},
 		{"not UTF-8", "a\xff\xc3b", `a\ufffd\ufffdb`},
-		{"as long as it may be", strings.Repeat("a", MaxLogTextBytes), strings.Repeat("a", MaxLogTextBytes)},
-		{"one byte longer", strings.Repeat("a", MaxLogTextBytes) + "b", strings.Repeat("a", MaxLogTextBytes) + "..."},
-		{"an escape is not cut in two", strings.Repeat("a", MaxLogTextBytes-1) + "\n", strings.Repeat("a", MaxLogTextBytes-1) + "..."},
+		{"as long as it may be", strings.Repeat("a", 4096), strings.Repeat("a", 4096)},
+		{"one byte longer", strings.Repeat("a", 4096) + "b", strings.Repeat("a", 4096) + "..."},
+		{"an escape is not cut in two", strings.Repeat("a", 4095) + "\n", strings.Repeat("a", 4095) + "..."},
 	} {
 		if got := LogText(row.text); got != row.want {
 			t.Errorf("%s: LogText = %.200q (%d bytes), want %.200q (%d bytes)", row.name, got, len(got), row.want, len(row.want))
