@@ -5422,6 +5422,7 @@ Required summary fields for
 - `service.config_path`
 - `service.health_url`
 - `service.publish_url`
+- `service.same_after_host_restart`
 - `dependencies.artifact_registry.base_url`
 - `dependencies.server_tls.cert_file`
 - `dependencies.server_tls.key_file`
@@ -5691,6 +5692,58 @@ group. A process that keeps root as its real user, or an older one that a unit
 with `KillMode=process` leaves behind, is not seen; no unit in this repository
 does either.
 
+### What A Restart Of The Host Makes Of The Hardened Services
+
+`Current invariant`: what systemd shows of a service holds for this start of the
+host. A unit file, a drop-in, a link or a mask under `/run` is gone after the
+next one, and so is a mount that nothing sets up again. So the AGS, ARS and EGS
+hardening helpers also ask systemd what the next start of the host makes of the
+four services: once when the service is enabled and not yet restarted, where a
+problem stops the helper, and once more after the restart and the probes, where
+a problem is a failed check. `service.same_after_host_restart` in the summary is
+`true` when the second look found none. A helper names each problem in a line of
+its own, with what to do about it.
+
+For this, the helper makes a view of the host that only its own look has: the
+disk that the host starts from, with `/run`, `/tmp` and `/dev` empty and with
+nothing mounted over it but `/usr`. systemd reads its unit files before it
+mounts anything else. In this view `systemd --test --system` prints what it
+would load and start. It runs there as `nobody`, with root's right to read every
+file, and it starts nothing. The helper takes a missing or an unreadable answer
+for a problem.
+
+There is no problem only when all of this is so:
+
+- For AGS, ARS, EGS and ES, the unit file and each drop-in that systemd has
+  loaded now is the same file in the view, and systemd has loaded what the files
+  say now. When the start of the host loads the service at all, it loads exactly
+  these files.
+- No program of the four starts with a `+` or a `!` before it, which would give
+  it another account than the service's.
+- The program and the config file of the helper's own service are the same files
+  in the view, and its only `ExecStart=` line runs exactly this program with
+  `-config` and this config file.
+- systemd would start the helper's own service, and no units of the host wait
+  for each other in a ring. systemd breaks a ring by leaving a unit out, and not
+  always the same one.
+- Nothing else that the start of the host starts, or that a timer, a socket or
+  the end of a unit there starts later, has the same program and the same config
+  file.
+
+So the account and the umask that a helper has checked hold after a restart of
+the host too, as long as nobody changes these files. The look does not say that
+the next start succeeds: a condition in a unit, a unit that the service needs,
+or the service itself can still fail. It does not look at other files that a
+service reads, such as its TLS files or an `EnvironmentFile=`. Of a service that
+does not start with the host, it says only that its files are still the same. It
+takes what is mounted at `/usr` now for what will be there, and it knows no
+other kernel command line than the current one. The limits of the search for a
+second unit above hold here too.
+
+A unit file, a program or a config file on a disk of its own is a problem, even
+when `/etc/fstab` mounts that disk: put the file on the disk that the host
+starts from.
+
 ### How The Hardening Helpers Stop And What They Record
 
 `Current invariant`: the AGS, ARS and EGS hardening helpers and the
@@ -5834,6 +5887,7 @@ Required summary fields for
 - `service.binary_path`
 - `service.config_path`
 - `service.health_url`
+- `service.same_after_host_restart`
 - `dependencies.server_tls.cert_file`
 - `dependencies.server_tls.key_file`
 - `dependencies.server_tls.client_ca_file`
@@ -6022,6 +6076,7 @@ Required summary fields for
 - `service.binary_path`
 - `service.config_path`
 - `service.health_url`
+- `service.same_after_host_restart`
 - `dependencies.server_tls.cert_file`
 - `dependencies.server_tls.key_file`
 - `dependencies.server_tls.client_ca_file`

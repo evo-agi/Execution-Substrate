@@ -308,6 +308,12 @@ skips-itself execution-substrate/scripts TestAGSUpgradeBuildRefusesGoFoldersOfAn
 # another account needs root, so the test skips itself in the step "Test".
 skips-itself execution-substrate/scripts TestServiceUpgradeDoesNotGoByAnotherAccountsMarksAsRoot
 
+# Scripts package: the look at what a restart of the host makes of a service
+# leaves out what is in memory or mounted over the disk
+# (scripts/remote_alpha_service_next_start_test.go). It needs mounts in a
+# mount namespace of its own, so the test skips itself in the step "Test".
+skips-itself execution-substrate/scripts TestRemoteAlphaNextStartLeavesOutWhatIsInMemoryAsRoot
+
 # Scripts package: the setup of Vault refuses files that belong to another
 # account, a Vault whose account cannot read its configuration, and accounts
 # that share a user or a group, and it gives Vault's account the data folder

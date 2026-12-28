@@ -1372,7 +1372,7 @@ import sys
 # and with nothing in the folders that a restart empties. systemd reads its
 # unit files before it mounts anything else. There, first the files that $@
 # names, then what systemd would load and start. It refuses to say that to
-# root, so it runs as nobody, who can read every file here and write none.
+# root, so it runs as nobody, with root's right to read every file.
 NEXT_START = r"""
 set -e
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -1385,7 +1385,6 @@ mount -t proc none proc
 mount --rbind /sys sys
 for folder in dev run tmp; do mount -t tmpfs -o mode=1777 none "$folder"; done
 mknod -m 666 dev/null c 1 3
-mknod -m 666 dev/urandom c 1 9
 exec chroot . sh -c '
 for file; do stat -L -c %d:%i -- "$file" 2>/dev/null || echo gone; done
 exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs --inh-caps=-all,+dac_read_search --ambient-caps=-all,+dac_read_search \
@@ -1409,7 +1408,7 @@ def now(unit):
     if sorted(name for name, _ in says) != sorted(settings):
         raise OSError(f"systemctl does not say what {unit} is made of")
     says = dict(says)
-    says["files"] = [path for path in (says["FragmentPath"], *shlex.split(says["DropInPaths"])) if path]
+    says["files"] = [says["FragmentPath"], *shlex.split(says["DropInPaths"])]
     return says
 
 
@@ -1420,7 +1419,7 @@ def next_start(files):
     shown, log = answer("unshare", "--mount", "--propagation", "private", "sh", "-c", NEXT_START, "sh", *files)
     lines = shown.split("\n")
     units, starts, unit = {}, set(), []
-    for line in lines[len(files):]:
+    for line in lines:
         name = re.fullmatch(r"\t*-> Unit (\S+):", line)
         job = re.fullmatch(r"\t*Action: (\S+) -> start", line)
         if name:
@@ -1450,10 +1449,10 @@ def file_problem(unit, says, there, units):
         # Nothing that starts with the host asks for it.
         return ""
     found = values(units[unit], "Fragment Path", "DropIn Path")
-    if found != says["files"]:
-        less = shlex.join(path for path in says["files"] if path not in found)
-        more = shlex.join(path for path in found if path not in says["files"])
-        change = " and ".join(filter(None, (less and f"without {less}", more and f"with {more}"))) or "in another order"
+    less = shlex.join(path for path in says["files"] if path not in found)
+    more = shlex.join(path for path in found if path not in says["files"])
+    if less or more:
+        change = " and ".join(filter(None, (less and f"without {less}", more and f"with {more}")))
         return (
             f"after a restart of the host systemd loads {unit} {change}; look for a link, a mask or a file that is only under /run, and take it away or "
             "put it in /etc/systemd/system"
@@ -1494,17 +1493,19 @@ def start_problem(unit, program, config, says, there, units, starts, ring):
                 f"{shlex.quote(name)} starts with the host too, and runs the same program with the same config file as {unit}; run systemctl disable "
                 f"--now {shlex.quote(name)}"
             )
-        asks = values(lines, "Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure")
+        asks = values(lines, "Requires", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure")
         names += dict.fromkeys(other for other in (ask.split(" ")[0] for ask in asks) if other not in names)
     return ""
 
 
 def account_problem(unit, says):
     """Why the unit's program does not run as the unit's account, or ""."""
-    flags = re.findall(r" ; flags=([^;]*) ; ", says["ExecStartEx"])
-    if len(flags) == 1 and not re.search("privileged|no-setuid|ambient", flags[0]):
-        return ""
-    return f"{unit} has a + or a ! before its program, which then does not run as the account of {unit}, or not exactly one program; take the sign out"
+    flags = re.search(r" ; flags=([^;]*) ; ", says["ExecStartEx"])
+    if not flags:
+        return f"systemctl does not say whether {unit} has a + or a ! before its program; find out why"
+    if re.search("privileged|no-setuid|ambient", flags[1]):
+        return f"{unit} has a + or a ! before its program, which then does not run as the account of {unit}; take the sign out"
+    return ""
 
 
 def next_start_problems(own, program, config, *others):

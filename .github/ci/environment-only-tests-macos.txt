@@ -219,6 +219,12 @@ skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
 # passwordless sudo. The upgrade runs only on the box. go.yml runs the test.
 skips-itself execution-substrate/scripts TestRemoteAlphaUpgradeESMovesARealNomadToHTTPS
 
+# What a restart of the host makes of a hardened service: systemd itself is the
+# judge in both tests, and a Mac has none. go.yml runs the first as the user of
+# its job and the second as root.
+skips-itself execution-substrate/scripts TestRemoteAlphaNextStartIsWhatSystemdSays
+skips-itself execution-substrate/scripts TestRemoteAlphaNextStartLeavesOutWhatIsInMemoryAsRoot
+
 # The signing key rotation's owner and group test gives files to other
 # owners and groups, which needs root. The macOS runner runs the tests
 # without root, so it skips itself. go.yml runs it as root.

@@ -49,16 +49,19 @@ shown = subprocess.run([` + "\"" + systemdBinary + "\"" + `, "--test", "--system
     env={"SYSTEMD_UNIT_PATH": f"{root}/run/control:{root}/etc:{root}/run/system:{root}/lib", "XDG_RUNTIME_DIR": root}).stdout
 block = re.split(r"\n(?=\t*-> Unit |-> )", shown.partition(f"-> Unit {unit}:")[2])[0]
 says = lambda name: re.findall(rf"\t{name}: (.*)", block)
-flags = f"{root}/flags/{unit}"
-print("ExecStartEx={{ path={0} ; argv[]={1} ; flags={2} ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}".format(
-    *(says("Command Line") or ["? "])[0].split(" ")[:1], (says("Command Line") or [""])[0], open(flags).read() if os.path.exists(flags) else ""))
-print("FragmentPath=" + "".join(says("Fragment Path")))
+command = (says("Command Line") or ["?"])[0]
+flags = open(f"{root}/flags/{unit}").read() if os.path.exists(f"{root}/flags/{unit}") else "flags= ; "
+print(f"ExecStartEx={{ path={command.split(' ')[0]} ; argv[]={command} ; {flags}start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }}")
+if not os.path.exists(f"{root}/silent/{unit}"):
+    print("FragmentPath=" + "".join(says("Fragment Path")))
 print("DropInPaths=" + " ".join(says("DropIn Path")))
 print("NeedDaemonReload=" + ("yes" if os.path.exists(f"{root}/changed/{unit}") else "no"))
 `
 
-// nextStartUnshare stands in for the command that empties the folders in
-// memory, which needs root. It takes run/ away and asks the real systemd.
+// nextStartUnshare stands in for the command that leaves out what is in memory
+// or mounted, which needs root. It takes run/ away, puts each file of under/ in
+// the place of the one that is mounted over it, and asks the real systemd. In
+// other-words/ is a systemd that does not name a command as this one does.
 const nextStartUnshare = `#!/usr/bin/env python3
 import os, subprocess, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
@@ -66,15 +69,27 @@ assert sys.argv[1:6] == ["--mount", "--propagation", "private", "sh", "-c"] and 
 if os.path.exists(f"{root}/refused"):
     sys.exit("unshare: unshare failed: Operation not permitted")
 os.rename(f"{root}/run", f"{root}/gone")
+under = [os.path.join(folder, name) for folder, _, names in os.walk(f"{root}/under") for name in names]
+for path in under:
+    mounted = path.replace("/under/", "/")
+    if os.path.exists(mounted):
+        os.rename(mounted, f"{path}.mounted")
+    os.rename(path, mounted)
 for path in sys.argv[8:]:
     try:
         found = os.stat(path)
         print(f"{found.st_dev}:{found.st_ino}", flush=True)
     except OSError:
         print("gone", flush=True)
-subprocess.run([` + "\"" + systemdBinary + "\"" + `, "--test", "--system"], check=True,
+shown = subprocess.run([` + "\"" + systemdBinary + "\"" + `, "--test", "--system"], stdout=subprocess.PIPE, encoding="utf-8",
     env={"SYSTEMD_UNIT_PATH": f"{root}/etc:{root}/lib", "SYSTEMD_LOG_TARGET": "console", "XDG_RUNTIME_DIR": root})
 os.rename(f"{root}/gone", f"{root}/run")
+for path in under:
+    os.rename(path.replace("/under/", "/"), path)
+    if os.path.exists(f"{path}.mounted"):
+        os.rename(f"{path}.mounted", path.replace("/under/", "/"))
+print(shown.stdout.replace("Command Line:", "Command:") if os.path.exists(f"{root}/other-words") else shown.stdout)
+sys.exit(shown.returncode)
 `
 
 // nextStartHost is a host whose unit folders are etc/ and lib/, and in memory
@@ -83,9 +98,6 @@ type nextStartHost struct{ root string }
 
 func newNextStartHost(t *testing.T) nextStartHost {
 	t.Helper()
-	if _, err := os.Stat(systemdBinary); err != nil {
-		t.Skip("needs systemd, which says itself what it would load")
-	}
 	// The folder of t.TempDir has the name of the test, with signs that a shell
 	// quotes.
 	root, err := os.MkdirTemp("", "next-start")
@@ -168,8 +180,18 @@ func (host nextStartHost) check(t *testing.T) (string, error) {
 	return strings.ReplaceAll(string(output), host.root, "ROOT"), err
 }
 
+// nextStartRow is what the check says of a host, "" when nothing, and what is
+// planted there.
+type nextStartRow struct {
+	want  string
+	files []string
+}
+
 func TestRemoteAlphaNextStartIsWhatSystemdSays(t *testing.T) {
 	t.Parallel()
+	if _, err := os.Stat(systemdBinary); err != nil {
+		t.Skip("needs systemd, which says itself what it would load")
+	}
 	const (
 		wants   = "etc/multi-user.target.wants/"
 		notSame = " is not the same file after a restart of the host, because it, or a folder or a link on the way to it, is only under /run or /tmp"
@@ -180,10 +202,7 @@ func TestRemoteAlphaNextStartIsWhatSystemdSays(t *testing.T) {
 		mask    = "-> /dev/null"
 		target  = "[Unit]\nWants=ags.service\n"
 	)
-	for name, row := range map[string]struct {
-		want  string
-		files []string
-	}{
+	rows := map[string]nextStartRow{
 		"right": {"", nil},
 		"right, with links that stay on the disk": {"", []string{
 			"opt/ags.service", "<- etc/ags.service", "etc/ags.service", "-> ../opt/ags.service",
@@ -226,6 +245,20 @@ func TestRemoteAlphaNextStartIsWhatSystemdSays(t *testing.T) {
 		"a mask in memory hides a drop-in": {"ROOT/run/control/es.service.d/99-root.conf" + notSame, []string{
 			"etc/es.service.d/99-root.conf", "[Service]\nUser=\n", "run/control/es.service.d/99-root.conf", mask,
 		}},
+		"the folder with the account hides another one": {
+			"after a restart of the host systemd loads es.service without ROOT/opt/es/10-account.conf and with ROOT/lib/es.service.d/10-account.conf; look for a link,",
+			[]string{
+				"opt/es", "<- etc/es.service.d", "run/x/es", "-> ROOT/opt/es", "etc/es.service.d", "-> ROOT/run/x/es",
+				"lib/es.service.d/10-account.conf", "[Service]\nUser=\n",
+			},
+		},
+		"another drop-in is under a mount": {"after a restart of the host systemd loads es.service with ROOT/etc/es.service.d/99-root.conf; look for a link,", []string{
+			"under/etc/es.service.d/99-root.conf", "[Service]\nUser=\n",
+		}},
+		"another file is under the mounted account": {"ROOT/etc/es.service.d/10-account.conf" + notSame, []string{
+			"under/etc/es.service.d/10-account.conf", "[Service]\nUser=\n",
+		}},
+		"another file is under the mounted program": {"ROOT/bin/ags" + notSame, []string{"under/bin/ags", "another program"}},
 		"systemd has not loaded what the files say": {"the files of es.service have changed since systemd loaded them; run systemctl daemon-reload", []string{
 			"changed/es.service", "",
 		}},
@@ -237,15 +270,27 @@ func TestRemoteAlphaNextStartIsWhatSystemdSays(t *testing.T) {
 		"the config is a link through memory": {"ROOT/etc/ags.json" + notSame, []string{
 			"opt/ags.json", "<- etc/ags.json", "run/x/ags.json", "-> ROOT/opt/ags.json", "etc/ags.json", "-> ROOT/run/x/ags.json",
 		}},
-		"a second config":                    {exactly, []string{"etc/ags.service", "[Service]\nExecStart=ROOT/bin/ags -config ROOT/etc/ags.json -config /etc/b.json\n"}},
-		"a program before it":                {exactly, []string{"etc/ags.service", "[Service]\nExecStart=/usr/bin/env ROOT/bin/ags -config ROOT/etc/ags.json\n"}},
-		"a + before the program":             {exactly, []string{"flags/ags.service", "privileged"}},
-		"a + of another service":             {"es.service has a + or a ! before its program", []string{"flags/es.service", "privileged"}},
-		"a ! of another service":             {"es.service has a + or a ! before its program", []string{"flags/es.service", "no-setuid"}},
-		"a !! of another service":            {"es.service has a + or a ! before its program", []string{"flags/es.service", "ambient"}},
-		"right, with a - of another service": {"", []string{"flags/es.service", "ignore-failure"}},
+		"a second config":         {exactly, []string{"etc/ags.service", "[Service]\nExecStart=ROOT/bin/ags -config ROOT/etc/ags.json -config /etc/b.json\n"}},
+		"a program before it":     {exactly, []string{"etc/ags.service", "[Service]\nExecStart=/usr/bin/env ROOT/bin/ags -config ROOT/etc/ags.json\n"}},
+		"a + before the program":  {exactly, []string{"flags/ags.service", "flags=privileged ; "}},
+		"a + of another service":  {"es.service has a + or a ! before its program", []string{"flags/es.service", "flags=privileged ; "}},
+		"a ! of another service":  {"es.service has a + or a ! before its program", []string{"flags/es.service", "flags=no-setuid ; "}},
+		"a !! of another service": {"es.service has a + or a ! before its program", []string{"flags/es.service", "flags=ambient ; "}},
+		"it is not said whether another service has a +": {"systemctl does not say whether es.service has a + or a ! before its program; find out why", []string{
+			"flags/es.service", "x",
+		}},
+		"right, with another program for its config": {"", []string{
+			"etc/second.service", "[Service]\nExecStart=ROOT/bin/look -config ROOT/etc/ags.json\n", wants + "second.service", "-> ../second.service",
+		}},
+		"right, with --config":               {"", []string{"etc/ags.service", "[Service]\nExecStart=ROOT/bin/ags --config ROOT/etc/ags.json\n"}},
+		"right, with -config=":               {"", []string{"etc/ags.service", "[Service]\nExecStart=ROOT/bin/ags -config=ROOT/etc/ags.json\n"}},
+		"right, with --config=":              {"", []string{"etc/ags.service", "[Service]\nExecStart=ROOT/bin/ags --config=ROOT/etc/ags.json\n"}},
+		"right, with a - of another service": {"", []string{"flags/es.service", "flags=ignore-failure ; "}},
 
 		"nothing wants the service": {noStart, []string{wants + "ags.service", "gone"}},
+		"another unit only asks whether the service runs": {noStart, []string{
+			wants + "ags.service", "gone", "etc/es.service.d/20-ask.conf", "[Unit]\nRequisite=ags.service\nAfter=ags.service\n",
+		}},
 		"the service is enabled in memory only": {noStart, []string{
 			wants + "ags.service", "gone", "run/system/multi-user.target.wants/ags.service", "-> ROOT/etc/ags.service",
 		}},
@@ -289,13 +334,22 @@ func TestRemoteAlphaNextStartIsWhatSystemdSays(t *testing.T) {
 			"etc/second.service", nextStartUnit("ags"), "etc/ars.service.d/20-end.conf", "[Unit]\nOnSuccess=second.service\n",
 		}},
 
-		"systemd does not answer": {"systemctl failed: Failed to connect to bus; repair that", []string{"unreadable", ""}},
+		"systemd says it in other words": {"systemd does not say what ags.service runs after a restart of the host", []string{"other-words/", ""}},
+		"systemctl leaves a setting out": {"systemctl does not say what ars.service is made of; repair that", []string{"silent/ars.service", ""}},
+		"systemd does not answer":        {"systemctl failed: Failed to connect to bus; repair that", []string{"unreadable", ""}},
 		"the folders in memory cannot be left out": {
 			"cannot find out what a restart of the host makes of ags, ars, egs, es: unshare failed: unshare: unshare failed: Operation not permitted; repair that",
 			[]string{"refused", ""},
 		},
-		"systemd cannot start a host like this": {"cannot find out what a restart of the host makes of ags, ars, egs, es: unshare failed: ", []string{"etc/default.target", mask}},
-	} {
+		"systemd cannot start a host like this": {"cannot find out what a restart of the host makes of ags, ars, egs, es: unshare failed: Unit rescue.target not found.; repair that", []string{"etc/default.target", mask}},
+	}
+	for _, asks := range []string{"Requires", "Wants", "BindsTo", "Upholds"} {
+		rows["a timer starts a unit with a second unit in its "+asks+"="] = nextStartRow{second, []string{
+			"etc/second.service", nextStartUnit("ags"), "etc/more.service", "[Unit]\n" + asks + "=second.service\n[Service]\nExecStart=/bin/true\n",
+			"etc/more.timer", "[Timer]\nOnBootSec=1\n", "etc/timers.target.wants/more.timer", "-> ../more.timer",
+		}}
+	}
+	for name, row := range rows {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			host := newNextStartHost(t)
@@ -330,34 +384,59 @@ func TestRemoteAlphaNextStartLeavesOutWhatIsInMemoryAsRoot(t *testing.T) {
 	}
 	definition, _, _ := strings.Cut(mustRead(t, remoteAlphaNextStartDefinitionPath), "\nproblems = ")
 	cmd := exec.Command("unshare", "--mount", "--propagation", "private", "sh", "-c", `
+mkdir "$0/usr"
+touch "$0/usr/marker"
+mount -t overlay -o "lowerdir=$0/usr:/usr" none /usr
 mount --bind /etc/group /etc/passwd
-exec python3 -I -`)
+exec python3 -I - "$0"`, t.TempDir())
 	cmd.Stdin = strings.NewReader(definition + `
 import tempfile
 
-mounts = open("/proc/self/mountinfo").read()
+says = lambda path: "{0.st_dev}:{0.st_ino}".format(os.stat(path))
+mounts, in_run = open("/proc/self/mountinfo").read(), sorted(os.listdir("/run"))
+# The disk's own /dev is under the one in memory.
+disk = f"{sys.argv[1]}/disk"
+os.mkdir(disk)
+in_dev = lambda: subprocess.run(["unshare", "--mount", "sh", "-c", 'mount --bind / "$0" && ls "$0/dev"', disk], check=True, stdout=subprocess.PIPE).stdout
+devices = in_dev()
 memory = [tempfile.NamedTemporaryFile(dir=folder) for folder in ("/run", "/tmp", "/dev/shm")]
 link = tempfile.mktemp(dir="/var/tmp")
-os.symlink(memory[0].name, link)
-kept = ["/usr/lib/systemd/systemd", "/etc/group"]
+name = os.path.basename(tempfile.mktemp(prefix="next-start-test-")) + ".service"
+planted = (f"/etc/systemd/system/{name}", f"/etc/systemd/system/sysinit.target.wants/{name}")
+os.makedirs(os.path.dirname(planted[1]), exist_ok=True)
+kept = [systemd := "/usr/lib/systemd/systemd", "/usr/marker", "/etc/group"]
 try:
+    os.symlink(memory[0].name, link)
+    # Only root can read this unit.
+    with open(planted[0], "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as unit:
+        unit.write("[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/bin/true\n")
+    os.symlink(planted[0], planted[1])
     files, units, starts, ring = next_start([*kept, "/etc/passwd", link, *(file.name for file in memory)])
 finally:
-    os.unlink(link)
-says = lambda path: "{0.st_dev}:{0.st_ino}".format(os.stat(path))
-assert files[:2] == [says(path) for path in kept], files
-assert files[2] not in ("gone", says("/etc/passwd")), "a file that is mounted over /etc/passwd was not left out"
-assert files[3:] == ["gone"] * 4, files
+    for path in (link, *planted):
+        if os.path.lexists(path):
+            os.unlink(path)
+    for file in memory:
+        file.close()
+assert files[:3] == [says(path) for path in kept], files
+assert files[3] not in ("gone", says("/etc/passwd")), "a file that is mounted over /etc/passwd was not left out"
+assert files[4:] == ["gone"] * 4, files
 assert open("/proc/self/mountinfo").read() == mounts, "the look left a mount"
+assert sorted(os.listdir("/run")) == in_run, "the look left something in /run"
+assert in_dev() == devices, "the look left something in the disk's /dev"
 assert not ring, ring
-assert "sysinit.target" in starts and "systemd-journald.service" in units, sorted(units)
-journald = units["systemd-journald.service"]
-assert values(journald, "Fragment Path") == ["/usr/lib/systemd/system/systemd-journald.service"], journald
-assert values(journald, "Command Line") == ["/usr/lib/systemd/systemd-journald"], journald
+assert name in starts, sorted(starts)
+assert values(units[name], "Fragment Path") == [planted[0]] and values(units[name], "Command Line") == ["/bin/true"], units[name]
 if os.path.isdir("/run/systemd/system"):
     # systemd runs this machine.
-    says = now("systemd-journald.service")
-    assert file_problem("systemd-journald.service", says, dict(zip(says["files"], next_start(says["files"])[0])), units) == "", says
+    unit = "systemd-journald.service"
+    shown = now(unit)
+    assert file_problem(unit, shown, dict(zip(shown["files"], next_start(shown["files"])[0])), units) == "", shown
+
+# Without the right to mount, the look ends before it has changed anything.
+refused = subprocess.run(["setpriv", "--bounding-set=-sys_admin", "sh", "-c", NEXT_START, "sh"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+assert refused.returncode and refused.stderr.startswith("mount: ") and refused.stderr.count("\n") < 3, refused
+assert sorted(os.listdir("/run")) == in_run, "a refused look left something in /run"
 `)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Errorf("%v:\n%s", err, output)
