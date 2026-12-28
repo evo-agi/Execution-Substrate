@@ -10141,7 +10141,11 @@ mounted there belongs to another account. So the account that runs the script
 must be able to enter the folder. One that cannot be entered does not pass:
 repair or end what mounts a file system there, and run the script again. Keep a
 payload and a backup in a folder in which no other account can write, and which
-lies below no folder in which one can.
+lies below no folder in which one can. Only a payload's folder may lie in a
+sticky folder of root's, such as `/tmp`.
+
+The list names the main folders of each tool, not every folder that it looks at
+twice.
 
 - The `build` of the ES upgrade, of the service upgrade and of the ES binary
   deployment: the folders below `/` that lead to Go, to `GOROOT`, to `git`, to
@@ -10278,8 +10282,8 @@ depends on the difference:
 - a link, a mount, an entry that does not belong there, a mask, settings beside
   the unit or an attribute: undo it as the line says;
 - a folder that cannot be entered: repair or end what mounts a file system there
-  (section "How The Scripts Judge A Folder"), then run `check` again, which until
-  then may leave out other differences;
+  (section "How The Scripts Judge A Folder"), then run `check` again: until then
+  its other lines may be incomplete or wrong;
 - something that another account can change: look at what it holds, and make it
   root's alone. That does not undo what the account did before. If you do not
   trust every account that could change it, set the host up again;

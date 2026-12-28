@@ -439,8 +439,11 @@ def entry_problem(path, *kinds, mounts=()):
             inside = os.stat(os.path.join(host(path), "."))
     except OSError as exc:
         # A folder that went away since its first look, as a running Nomad removes some, is "nothing there".
-        nothing = gone(path) if st else isinstance(exc, (FileNotFoundError, NotADirectoryError))
-        return None if nothing else f"{name} {SHUT}"
+        if gone(path) if st else isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            return None
+        if "folder" not in kinds:
+            raise  # nobody enters a file: the system's error says what is wrong with it
+        return f"{name} {SHUT}"
     try:
         kind = "folder" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "link" if stat.S_ISLNK(st.st_mode) else "special file"
         if kind not in kinds:
@@ -461,8 +464,14 @@ def entry_problem(path, *kinds, mounts=()):
 
 
 def root_wrote(path):
-    """Whether only root can have written a file, or put it there."""
-    return not any(entry_problem(folder, "folder") for folder in above(path)) and not entry_problem(path, "file")
+    """Whether only root can have written a file, or put it there. A folder on
+    the way that cannot be entered does not say, so that is no answer."""
+    for folder in above(path):
+        if problem := entry_problem(folder, "folder"):
+            if problem.endswith(SHUT):
+                raise Shut(problem)
+            return False
+    return not entry_problem(path, "file")
 
 
 def unit_folders():

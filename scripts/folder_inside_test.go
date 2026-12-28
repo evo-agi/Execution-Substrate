@@ -304,22 +304,14 @@ os.stat, os.lstat = go_in, look
 	}
 }
 
-// Each command names the folder that cannot be entered, never one below it, on
-// a host that has the layout otherwise. Whatever goes through the folder fails,
-// and for ENOTCONN, as at a dead FUSE mount, also the look at its name.
-func TestHostUpdatesStopAtAFolderThatCannotBeEntered(t *testing.T) {
-	t.Parallel()
-	h := newInstalledHost(t)
-	folders := []string{"/usr/local", "/usr/local/libexec", "/etc/systemd", "/etc/systemd/system", "/opt", "/opt/nomad", "/opt/nomad/data", "/var/backups", nomadBackups,
-		"/etc/nomad.d/tls", "/opt/nomad/data/server"} // the last is one that a listing finds
-	before := h.files()
-	cmd := exec.Command("python3", append([]string{"-I", "-B", "-u", "-c", `
+// failingAt has the tool answer as on a host where whatever goes through folder
+// fails with code, and with itself also the look at the folder's name.
+const failingAt = `
 import errno, importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
 tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 root = sys.argv[2]
-tool.take_user_identity_lock = lambda: None  # this process runs more than one command
 def failing(ask, itself):
     def asked(path, *given, **named):
         if os.fspath(path).startswith(root + folder + "/") or itself and os.fspath(path) == root + folder:
@@ -327,6 +319,19 @@ def failing(ask, itself):
         return ask(path, *given, **named)
     return asked
 real = {name: getattr(os, name) for name in ("stat", "lstat", "listdir", "open")}
+`
+
+// Each command names the folder that cannot be entered, never one below it, on
+// a host that has the layout otherwise. Whatever goes through the folder fails,
+// and for ENOTCONN, as at a dead FUSE mount, also the look at its name.
+func TestHostUpdatesStopAtAFolderThatCannotBeEntered(t *testing.T) {
+	t.Parallel()
+	h := newInstalledHost(t)
+	folders := []string{"/usr/local", "/usr/local/libexec", "/etc/systemd", "/etc/systemd/system", "/opt", "/opt/nomad", "/opt/nomad/data", "/var/backups", nomadBackups,
+		"/etc/nomad.d/tls", "/var/lib", "/opt/nomad/data/server"} // the last is one that a listing finds
+	before := h.files()
+	cmd := exec.Command("python3", append([]string{"-I", "-B", "-u", "-c", failingAt + `
+tool.take_user_identity_lock = lambda: None  # this process runs more than one command
 for folder in sys.argv[3:]:
     for code in errno.EHOSTDOWN, errno.EACCES, errno.ENOENT, errno.ENOTCONN:
         for name, ask in real.items():
@@ -353,13 +358,49 @@ for folder in sys.argv[3:]:
 			check, after, _ := strings.Cut(rest, "exit 1\n")
 			rest = after
 			if first := start + "check\nattention  " + shut + "\n"; !strings.HasPrefix(check, first) || strings.Contains(check, "rrno") ||
-				strings.Count(check, "cannot be entered") != strings.Count(check, shut) {
-				t.Errorf("got\n%s\nwant it to start with\n%s\nand to name no other folder that cannot be entered", check, first)
+				strings.Count(check, "cannot be entered") != strings.Count(check, shut) || strings.Contains(check, "someone other than root") {
+				t.Errorf("got\n%s\nwant it to start with\n%s\nto name no other folder that cannot be entered, and to blame nobody", check, first)
 			}
 		}
 	}
 	if h.files() != before {
 		t.Error("a command changed the host")
+	}
+}
+
+// The folders on the way to the time stamp of the daily updates are not all of
+// the layout. check names one that cannot be entered too, and says that another
+// account could write the stamp only if one could. A stamp that cannot be looked
+// at is no folder, so there the system's error says what is wrong.
+func TestHostUpdatesCheckNamesAFolderOnTheWayToAStamp(t *testing.T) {
+	t.Parallel()
+	h := newInstalledHost(t)
+	const folder, stamp = "/var/lib/apt/periodic", "/var/lib/apt/periodic/upgrade-stamp"
+	const shut = " cannot be entered; repair or end what mounts a file system there"
+	for _, at := range []struct{ path, code, want string }{
+		{"/var/lib/apt", "EHOSTDOWN", "/var/lib/apt" + shut},
+		{folder, "EHOSTDOWN", folder + shut},
+		{folder, "ENOENT", folder + shut},
+		{folder, "ENOTCONN", folder + shut},
+		{stamp, "ENOTCONN", "'" + h.root + stamp + "'"},
+	} {
+		cmd := exec.Command("python3", "-I", "-B", "-u", "-c", failingAt+`
+folder, code = sys.argv[3], getattr(errno, sys.argv[4])
+for name, ask in real.items():
+    setattr(os, name, failing(ask, name == "listdir" or code == errno.ENOTCONN))
+print("exit", tool.main(["--host-root", root, "check"]))
+`, h.tool, h.root, at.path, at.code)
+		cmd.Dir = h.root
+		output, err := cmd.CombinedOutput()
+		var wrong []string
+		for _, line := range strings.Split(string(output), "\n") {
+			if strings.HasPrefix(line, "attention  ") {
+				wrong = append(wrong, line)
+			}
+		}
+		if err != nil || len(wrong) != 1 || !strings.HasSuffix(wrong[0], at.want) || strings.Contains(wrong[0], "someone") || !strings.HasSuffix(string(output), "\nexit 1\n") {
+			t.Errorf("%s, %s: %v, got\n%s\nwant one line of attention, which ends in %q", at.path, at.code, err, output, at.want)
+		}
 	}
 }
 
