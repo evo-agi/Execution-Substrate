@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -379,7 +380,14 @@ func TestRemoteAlphaVaultMigrationKeepsItsPlanAndItsSummaryApart(t *testing.T) {
 			// Without a plan, the migration would make one there.
 			if tc.linked {
 				link := filepath.Join(folder, "link")
-				f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, "remote alpha output folder: "+link+" is not a directory or is a symbolic link (Not a directory)\n", folder)
+				// Linux and macOS give different reasons.
+				_, reason := os.OpenFile(link, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+				var errno syscall.Errno
+				if !errors.As(reason, &errno) {
+					t.Fatalf("opening the link as a folder ended with %v, want an error of the system", reason)
+				}
+				text := strings.ToUpper(errno.Error()[:1]) + errno.Error()[1:]
+				f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, "remote alpha output folder: "+link+" is not a directory or is a symbolic link ("+text+")\n", folder)
 			} else {
 				f.refusesPaths(t, folder, summary, plan, f.BackupRootDir, want, folder)
 			}
