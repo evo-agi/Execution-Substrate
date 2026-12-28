@@ -355,7 +355,7 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 			return false
 		}
 		parsed, body, stream, err := validateRuntimeMountArchiveWithinBudgets(
-			archive.compressedBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes-totalBody,
+			archive.compressedBytes, mount.targetPath, maxRuntimeMountBytes, maxRuntimeMountTotalBytes-totalBody,
 			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, remainingEntries, nil,
 		)
 		if err != nil || len(parsed.entries) != len(archive.entries) {

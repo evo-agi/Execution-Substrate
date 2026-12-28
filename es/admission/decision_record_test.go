@@ -1011,6 +1011,44 @@ func TestTheRecordHoldsNoFreeTextOfTheCaller(t *testing.T) {
 	}
 }
 
+// A mount archive entry path that is longer than the combined limit is shown
+// shortened in the answer, and the record leaves the path out.
+func TestTheRecordLeavesOutAMountArchiveEntryPath(t *testing.T) {
+	const canary = "CANARY_41c9"
+	const target = "/execution/mounts/config"
+	path := mountPathOfBytes(t, 4096-len(target)-1, "a")
+	path = canary + path[len(canary):]
+	archive := mustRuntimeMountArchiveBytes(t, mountFile(path))
+	f := newDecisionFixtureOf(t, newTrustRecheckFixtureWithMountArchives(t, [][]byte{archive}, target))
+	runID, refusal := f.run(OperationSubmit)
+	if runID != "" {
+		t.Fatalf("a refused Submit made run %q", runID)
+	}
+	assertAdmissionError(t, refusal, http.StatusConflict, codeMountArtifactInvalid)
+	shortened := shortenRuntimeMountMessagePath(path)
+	wantRecorded := "mount payload archive entry together with its mount target is longer than 4095 bytes: " +
+		"shorten the path or publish the artifact with a shorter mount target"
+	if !strings.Contains(refusal.Message, shortened) || strings.Contains(refusal.Message, path) {
+		t.Fatalf("the answer does not show the shortened entry path: %q", refusal.Message)
+	}
+	entries := recordedEntries(t, f.record)
+	if len(entries) != 1 || entries[0].Outcome != controlstate.DecisionRefuse || entries[0].Answer == nil {
+		t.Fatalf("the record holds %+v, want one refusal with an answer", entries)
+	}
+	answer := entries[0].Answer
+	if answer.Status != http.StatusConflict || answer.Code != codeMountArtifactInvalid || answer.Message != wantRecorded {
+		t.Fatalf("the record holds answer %+v, want %d %s %q", answer, http.StatusConflict, codeMountArtifactInvalid, wantRecorded)
+	}
+	if err := f.record.Decisions(context.Background(), 0, func(entry controlstate.StoredDecision) error {
+		if bytes.Contains(entry.Entry, []byte(canary)) || bytes.Contains(entry.Entry, []byte(shortened)) {
+			t.Errorf("the record holds the entry path: %s", entry.Entry)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // ES refuses a digest with white space around it, and the entry then names no
 // artifact by it. So that space brings no text of the caller into the record,
 // and no amount of it keeps the refusal out. ES looks at the digest of a mount
@@ -1313,6 +1351,7 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + mount.TargetPath`,
 			`quotingRequestError(quoted): " " + key`,
+			`quotingRequestError(quoted): " %q" of shortenRuntimeMountMessagePath(cleaned)`,
 			// A status number of a dependency's answer.
 			`fetchPayloadBytesWithin: "artifact payload read returned status %d" of fetchErr.status`,
 			`fetchJob: "execution runtime returned status %d" of response.StatusCode`,
@@ -1468,9 +1507,10 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 }
 
 // requireFixedErrors requires that every error made in the files whose errors
-// become messages is fixed text, a format that takes in nothing but constants,
-// that a content policy denies with a fixed message, and that the message for a
-// Submit that has ended is one of fixed ones.
+// become messages is fixed text or a quotingRequestError with fixed text
+// before and after its quoted text, that a content policy denies with a fixed
+// message, and that the message for a Submit that has ended is one of fixed
+// ones.
 func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 	t.Helper()
 	made, denials, endings := 0, 0, 0
@@ -1501,13 +1541,25 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			case called == "DenyAdmissionPolicyDecision":
 				denials++
 				arguments = call.Args[2:3]
+			case (base == "mounts.go" || base == "runtimeidentity.go") && called == "quotingRequestError":
+				made++
+				arguments = []ast.Expr{call.Args[2], call.Args[4]}
 			case (base == "mounts.go" || base == "runtimeidentity.go") && (called == "fmt.Errorf" || called == "errors.New"):
 				made++
 			default:
 				return true
 			}
 			for _, argument := range arguments {
-				if pkg.info.Types[argument].Value == nil {
+				fixed := pkg.info.Types[argument].Value != nil
+				if call, ok := argument.(*ast.CallExpr); ok && types.ExprString(call.Fun) == "fmt.Sprintf" {
+					fixed = true
+					for _, value := range call.Args {
+						if pkg.info.Types[value].Value == nil {
+							fixed = false
+						}
+					}
+				}
+				if !fixed {
 					t.Errorf("%s: a text that becomes a message takes in %s", base, types.ExprString(argument))
 				}
 			}

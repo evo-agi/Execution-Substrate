@@ -85,7 +85,7 @@ func replayRuleNewMountFixture(t *testing.T) replayRuleFixture {
 	t.Helper()
 	f := replayRuleNewFixture(t)
 	archiveBytes := mustRuntimeMountArchiveBytes(t, runtimeMountArchiveEntry{name: "config", typeflag: tar.TypeDir, mode: 0o755})
-	archive, _, err := validateRuntimeMountArchive(archiveBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
+	archive, _, err := validateRuntimeMountArchive(archiveBytes, "/execution/mounts/a", maxRuntimeMountBytes, maxRuntimeMountTotalBytes)
 	if err != nil {
 		t.Fatal(err)
 	}

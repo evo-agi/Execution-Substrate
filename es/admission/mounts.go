@@ -40,13 +40,22 @@ const (
 	// maxLinuxNameBytes is the longest file or folder name Linux creates
 	// (NAME_MAX).
 	maxLinuxNameBytes = 255
-	// maxRuntimeMountTargetBytes bounds a whole mount target. Linux takes a
-	// path of at most 4,095 bytes, and Docker creates the target below the
+	// maxLinuxPathBytes is the longest whole path Linux takes in one call:
+	// PATH_MAX is 4,096 bytes, less the NUL terminator. A mount target, a
+	// slash and the cleaned path of an entry in its archive are together at
+	// most this many bytes, so the workload can open each mounted file by its
+	// absolute path.
+	maxLinuxPathBytes = 4095
+	// maxRuntimeMountTargetBytes bounds a whole mount target. A target is held
+	// far below maxLinuxPathBytes because Docker creates it below the
 	// container's root folder on the host, whose own path counts too and
-	// differs between hosts, so the bound leaves room for it and for the
-	// paths below the target. The record of admission decisions names target
-	// paths too, and the bound keeps its entries short.
+	// differs between hosts, so the bound leaves room for it and for the paths
+	// below the target. The record of admission decisions names target paths
+	// too, and the bound keeps its entries short.
 	maxRuntimeMountTargetBytes = 512
+	// maxRuntimeMountMessagePathBytes bounds the part of an archive entry path
+	// that a refusal shows.
+	maxRuntimeMountMessagePathBytes = 64
 )
 
 func normalizedGovernedMountFileMode(mode os.FileMode) os.FileMode {
@@ -228,6 +237,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 		remainingStreamBytes := maxRuntimeMountTotalStreamBytes - totalStreamBytes
 		archive, extractedBytes, streamBytes, archiveErr := validateRuntimeMountArchiveWithinBudgets(
 			payloadBytes,
+			mount.TargetPath,
 			maxRuntimeMountBytes,
 			remainingTotalBytes,
 			maxRuntimeMountStreamBytes,
@@ -236,6 +246,9 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 			nil,
 		)
 		if archiveErr != nil {
+			if refusal, ok := archiveErr.(*Error); ok {
+				return nil, nil, nil, refusal
+			}
 			return nil, nil, nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, archiveErr.Error())
 		}
 		totalExtractedBytes += extractedBytes
@@ -567,9 +580,10 @@ func (ledger *mountArchiveRadixLedger) commit(plan mountArchiveRadixCommitPlan, 
 	}
 }
 
-func validateRuntimeMountArchive(archiveBytes []byte, perMountLimit int64, remainingTotalLimit int64) (validatedMountArchive, int64, error) {
+func validateRuntimeMountArchive(archiveBytes []byte, targetPath string, perMountLimit int64, remainingTotalLimit int64) (validatedMountArchive, int64, error) {
 	archive, extractedBytes, _, err := validateRuntimeMountArchiveWithinBudgets(
 		archiveBytes,
+		targetPath,
 		perMountLimit,
 		remainingTotalLimit,
 		maxRuntimeMountStreamBytes,
@@ -582,6 +596,7 @@ func validateRuntimeMountArchive(archiveBytes []byte, perMountLimit int64, remai
 
 func validateRuntimeMountArchiveWithinBudgets(
 	archiveBytes []byte,
+	targetPath string,
 	perMountBodyLimit int64,
 	remainingTotalBodyLimit int64,
 	perMountStreamLimit int64,
@@ -635,7 +650,7 @@ func validateRuntimeMountArchiveWithinBudgets(
 			continue
 		}
 
-		entryName, normalizeErr := normalizeArchiveEntryName(header.Name)
+		entryName, normalizeErr := normalizeArchiveEntryName(header.Name, targetPath)
 		if normalizeErr != nil {
 			_ = gzipReader.Close()
 			return validatedMountArchive{}, 0, 0, normalizeErr
@@ -778,7 +793,7 @@ func maximumInt() int {
 	return int(^uint(0) >> 1)
 }
 
-func normalizeArchiveEntryName(name string) (string, error) {
+func normalizeArchiveEntryName(name string, targetPath string) (string, error) {
 	trimmed := strings.TrimSpace(name)
 	trimmed = strings.TrimPrefix(trimmed, "./")
 	if trimmed == "" {
@@ -801,7 +816,25 @@ func normalizeArchiveEntryName(name string) (string, error) {
 	if hasNameLongerThanLinuxCreates(cleaned) {
 		return "", fmt.Errorf("mount payload archive has a file or folder name longer than %d bytes: shorten the name and publish it again", maxLinuxNameBytes)
 	}
+	if len(targetPath)+1+len(cleaned) > maxLinuxPathBytes {
+		return "", quotingRequestError(
+			http.StatusConflict,
+			codeMountArtifactInvalid,
+			"mount payload archive entry",
+			fmt.Sprintf(" %q", shortenRuntimeMountMessagePath(cleaned)),
+			fmt.Sprintf(
+				" together with its mount target is longer than %d bytes: "+
+					"shorten the path or publish the artifact with a shorter mount target",
+				maxLinuxPathBytes,
+			),
+		)
+	}
 	return cleaned, nil
+}
+
+func shortenRuntimeMountMessagePath(cleaned string) string {
+	end := min(len(cleaned), maxRuntimeMountMessagePathBytes)
+	return strings.ToValidUTF8(cleaned[:end], "") + "..."
 }
 
 func mountArtifactError(status int, code string, message string) *Error {
