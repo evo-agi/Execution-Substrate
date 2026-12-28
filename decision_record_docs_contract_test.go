@@ -104,8 +104,8 @@ var decisionRecordContract = []string{
 		"ES syncs an entry to the disk before it answers the request.",
 	"- ES never changes an entry, and adds one only after the newest one. " +
 		"Since each entry names the hash of the one before it, no entry can be changed, put in between two others or taken out from between them without changing every later one. " +
-		"ES checks the whole record each time it starts and refuses to start on one that does not add up. " +
-		"No later entry names the newest one yet: a change to that one shows only beside its hash in the log or in a printed copy.",
+		"ES checks the whole record each time it starts and refuses to start on one that does not add up. No later entry names the newest one yet. " +
+		"Of that one, ES's check looks only at the first fields, from `schema` to `installation`, so a change to a field after them shows only beside its hash in the log or in a printed copy.",
 	"- ES writes one log line for each entry that it stored: `es decision: entry <n>, <hash>: <operation>, <outcome>, trace <trace ID>`. " +
 		"The hash is the one the next entry names, so a log kept on another host can show that the record was changed or cut later.",
 	"- ES deletes no entry. " +
@@ -130,14 +130,14 @@ var decisionRecordContract = []string{
 	"- When the record is full, ES refuses every decision in the same way until the owner trims it. " +
 		"When one caller has no room left, ES refuses the requests of that caller in the same way until a trim has removed entries of it, and decides on those of the other callers as before.",
 	"- `GET /health` answers `\"ready\": false`, with `\"decision_record\": \"unavailable\"` under `readiness`, once ES knows that the record takes no entry from any caller: after a write of unknown outcome, while the record is full, while ES cannot read it, and after an entry that ES could not store because of an error of the disk or the database, until it has stored one again or the try below succeeds.",
-	"- When the disk refused to write that entry, `GET /health` also tries whether it takes writes again: it writes 128 KiB to a file of its own in `state.dir`, at the offset where the database ends, so that a limit on the size of a file counts too, syncs it and removes it. " +
+	"- When the disk refused to write that entry, `GET /health` also tries whether it takes writes again: it makes a file of its own in `state.dir`, removes its name at once, and writes and syncs 128 KiB to it at the offset where the database ends, so that a limit on the size of a file counts too. " +
 		"One try serves everyone who asks at about the same time. When it succeeds, `decision_record` is `available` again.",
 	"- `GET /health` cannot know whether the next entry will be stored. ES notices a full disk at the first entry it cannot store, not before. " +
 		"And the try does not write to the database's own files: when only such a write fails, as with an immutable attribute on `es-state.sqlite3-journal`, ES can be ready while it refuses every request.",
 	"- A caller that leaves while ES judges its request does not keep that request out of the record.",
 	"### Showing a decision to others",
 	"- An entry is private: it names callers, publishers and artifacts. ES signs none and sends none anywhere. " +
-		"ES's log lines about the record name only an entry's number, hash, operation, outcome and trace ID, the caller's SPIFFE ID once that caller has little room left in the record or none, and why ES could not store an entry or the record takes none.",
+		"ES's log lines about the record name only an entry's number, hash, operation, outcome and trace ID, how much room the record has left, in all or for one caller, once that is little, the caller's SPIFFE ID once that caller has little room left or none, and why ES could not store an entry or the record takes none.",
 	"- An entry is checked as a whole, so a copy with a field taken out no longer fits its hash, and would not fit a signature over it either. " +
 		"A statement about a decision that is signed or shown to others is therefore a document of its own. " +
 		"It holds only the fields that its readers may see, and can name the entry by its hash. ES makes no such document yet.",
@@ -257,6 +257,9 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 		"- No durable ES lifecycle record is created. The entry in the record of admission decisions (section 5C) says what ES decided, not what the run does.",
 		"| ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |",
 	)
+	assertContainsAll(t, "failure matrix", compactDocSection(t, contracts, "\n## 13. Failure and status-code matrix\n", "\n## 14. "),
+		"| ES cannot store its decision (section 5C) | `:prepare`, `:submit` | `503` | JSON | `decision_record_unavailable` |",
+	)
 	assertContainsAll(t, "implementation", compactText(mustRead(t, ".docs/execution_lifecycle/implementation.md")),
 		"| `es/admission/decision_record.go` | What ES puts into its record of admission decisions for one `:prepare` or `:submit`, the refusal when an entry cannot be stored, and the log line of each entry | How the record is stored, checked and trimmed (`es/controlstate/decision.go`), what a run does after its admission, any decision | This keeps admits and refusals in one record without letting an entry decide |",
 		"10. Store the admit in the record of admission decisions (contracts section 5C), then return the `PrepareResult`. "+
@@ -275,7 +278,7 @@ func TestTheDocsAroundTheDecisionRecordSayWhatItIs(t *testing.T) {
 	)
 	assertContainsAll(t, "lock inventory", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"| Lock | `es/controlstate:sqliteStore.mu:sync.Mutex` | The one connection to the installation database, which holds the database's lock for as long as it is open, its closed state, `decisionFailure error`, why the record of admission decisions did not take an entry, which stops further entries after one of unknown outcome, and `entriesOf map[string]int64`, how many entries of that record each caller has | `sqliteStore.Close`; "+
-			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
+			"`sqliteStore.AppendDecision`, which writes `decisionFailure` and `entriesOf`; `sqliteStore.CheckDecisionRecord`, which writes `decisionFailure`; `sqliteStore.TrimDecisions` and `sqliteStore.verify`, which write `entriesOf` | `sqliteStore.Installation`, `sqliteStore.Floor`, `sqliteStore.RaiseFloor`, `sqliteStore.ConfirmFloor`, `sqliteStore.AppendDecision`, `sqliteStore.CheckDecisionRecord`, `sqliteStore.DecisionRange`, `sqliteStore.Decisions`, `sqliteStore.TrimDecisions`, `sqliteStore.upgrade`, `sqliteStore.verify` | One open installation database, one ES process |",
 	)
 	assertContainsAll(t, "map beside a lock", compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md")),
 		"It also finds one map, `sqliteStore.entriesOf`: how many entries each caller has in the record of admission decisions. "+

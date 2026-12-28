@@ -617,8 +617,9 @@ func setStringFields(value reflect.Value, name string) {
 //   - a function of laneRecorders is not the pinned text.
 //
 // It looks for the names of these fields in the source. Code that prints,
-// encodes or reflects on a whole value that holds a lane, such as a grant
-// decision or an entry of the record, names none of them and passes.
+// encodes, compares or reflects on a whole value that holds a lane, such as a
+// grant decision or an entry of the record, names none of them and passes. So
+// does code that calls decide itself and keeps what that returns.
 //
 // Identity grants (WI-3) will keep the decision too. Then this test fails
 // early, and that change narrows it to lane reads. (Re-audit 18 of ES PR #73,

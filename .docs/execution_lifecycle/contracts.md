@@ -1051,13 +1051,14 @@ Rules for these policies:
   accepts `unrestricted`, they fail once an egress lane gains a field; once
   ES accepts another lane named by one of the tests' sample names, alone or
   listed in any other configuration list as well, or by any string written
-  in ES's source; once any code keeps the grant decision; or once any
-  non-test Go code other than the grant validation in `es/config` and the
-  grant code in admission reads a field that holds a lane. The code that hands a
-  run's lane to the record of admission decisions, which only stores it, is
-  pinned word for word. This last check looks for the names of those fields in
-  the source: code that prints or encodes a whole value that holds a lane, such
-  as an entry of the record, passes it.
+  in ES's source; once any code keeps the decision that a call of
+  `decideWorkloadGrants` returns; or once any non-test Go code other than the
+  grant validation in `es/config` and the grant code in admission reads a field
+  that holds a lane. The code that hands a run's lane to the record of admission
+  decisions, which only stores it, is pinned word for word. The check for code
+  that reads a lane looks for the names of those fields in the source: code that
+  prints, encodes or compares a whole value that holds a lane, such as an entry
+  of the record, passes it.
 
 ### Guardrails
 
@@ -1208,8 +1209,10 @@ one record can then have entries of more than one.
   entry names the hash of the one before it, no entry can be changed, put in
   between two others or taken out from between them without changing every later
   one. ES checks the whole record each time it starts and refuses to start on
-  one that does not add up. No later entry names the newest one yet: a change to
-  that one shows only beside its hash in the log or in a printed copy.
+  one that does not add up. No later entry names the newest one yet. Of that
+  one, ES's check looks only at the first fields, from `schema` to
+  `installation`, so a change to a field after them shows only beside its hash
+  in the log or in a printed copy.
 - ES writes one log line for each entry that it stored: `es decision: entry <n>,
   <hash>: <operation>, <outcome>, trace <trace ID>`. The hash is the one the
   next entry names, so a log kept on another host can show that the record was
@@ -1267,10 +1270,11 @@ one record can then have entries of more than one.
   an error of the disk or the database, until it has stored one again or the try
   below succeeds.
 - When the disk refused to write that entry, `GET /health` also tries whether it
-  takes writes again: it writes 128 KiB to a file of its own in `state.dir`, at
-  the offset where the database ends, so that a limit on the size of a file
-  counts too, syncs it and removes it. One try serves everyone who asks at about
-  the same time. When it succeeds, `decision_record` is `available` again.
+  takes writes again: it makes a file of its own in `state.dir`, removes its
+  name at once, and writes and syncs 128 KiB to it at the offset where the
+  database ends, so that a limit on the size of a file counts too. One try
+  serves everyone who asks at about the same time. When it succeeds,
+  `decision_record` is `available` again.
 - `GET /health` cannot know whether the next entry will be stored. ES notices a
   full disk at the first entry it cannot store, not before. And the try does not
   write to the database's own files: when only such a write fails, as with an
@@ -1283,9 +1287,10 @@ one record can then have entries of more than one.
 
 - An entry is private: it names callers, publishers and artifacts. ES signs none
   and sends none anywhere. ES's log lines about the record name only an entry's
-  number, hash, operation, outcome and trace ID, the caller's SPIFFE ID once
-  that caller has little room left in the record or none, and why ES could not
-  store an entry or the record takes none.
+  number, hash, operation, outcome and trace ID, how much room the record has
+  left, in all or for one caller, once that is little, the caller's SPIFFE ID
+  once that caller has little room left or none, and why ES could not store an
+  entry or the record takes none.
 - An entry is checked as a whole, so a copy with a field taken out no longer
   fits its hash, and would not fit a signature over it either. A statement about
   a decision that is signed or shown to others is therefore a document of its
@@ -1927,7 +1932,7 @@ Successful response is `202` JSON with these fields:
 | Payload unavailable | `503` | `payload_unavailable` |
 | Execution runtime unavailable | `503` | `execution_runtime_unavailable` |
 | Nomad submission failed | `503` | `submission_failed` |
-| Request ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands (below) | `500` | `submission_failed` |
+| Request ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands (below) | `500` | `submission_failed` |
 | ES cannot store its decision (section 5C) | `503` | `decision_record_unavailable` |
 
 B2 preserves every status and code above and the public
@@ -1940,9 +1945,9 @@ B2 preserves every status and code above and the public
 | Workload Vault trust capture or materialization | `500` | `submission_failed` | `stage workload vault trust material failed` |
 | Platform-state owner derivation | `500` | `submission_failed` | `derive execution platform state owner failed` |
 | Nomad submission transport, bounded read, decode, trailing document, or missing EvalID | `503` | `submission_failed` | `execution submission failed` |
-| The caller left while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
-| The Submit ran out of time while ES staged or checked the run's files, or earlier, when the step that ran gave no refusal | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
-| The caller sent more while ES resolved the run, checked Nomad's access control, or staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |
+| The caller left while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files | `500` | `submission_failed` | `the request ended before ES sent the run to Nomad, so no run was started: submit again` |
+| The Submit ran out of time while ES staged or checked the run's files, or at another step before ES sent the job to Nomad, when that step gave no refusal | `500` | `submission_failed` | `ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats` |
+| The caller sent more while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files | `500` | `submission_failed` | `more data arrived on the connection before ES answered, so no run was started: submit again, and send nothing more until the answer arrives` |
 | Nomad access control not enforced, an anonymous ACL policy present, or ES's own token not a client token | `503` | `execution_runtime_unavailable` | `execution runtime access control check failed` |
 
 A Submit ends before ES has answered it in three cases:
@@ -1960,22 +1965,23 @@ A Submit ends before ES has answered it in three cases:
 Once it has ended, ES stages no further mount entry and checks no further
 directory, reads no further trust model and sends no job to Nomad. The run root
 stays, like that of every other failed submission. A Submit that ends while ES
-resolves the run, checks Nomad's access control, or stages or checks the run's
-files gets the `500` `submission_failed` answer for its cause above, and no run
-was started. Two refusals stand instead: one that came before the end of the
-request, and, when the time limit ended it, the one of the step that ran then.
-If the limit cut off a request to EGS, ARS or Nomad's access control, that is
-the refusal ES gives whenever this request fails: for example `503`
-`trust_model_unavailable` for EGS, and `403`
-`admission_policy_input_unavailable` for the payload that the admission policy
-reads from ARS. No run was started then either. One that ends
+resolves the run, checks Nomad's access control, stores the run's admit (section
+5C), or stages or checks the run's files gets the `500` `submission_failed`
+answer for its cause above, and no run was started. Two refusals stand instead:
+one that came before the end of the request, and, when the time limit ended it,
+the one of the step that ran then. When ES cannot store its decision, it answers
+`503` `decision_record_unavailable` instead, as section 5C says. If the limit
+cut off a request to EGS, ARS or Nomad's access control, that is the refusal ES
+gives whenever this request fails: for example `503` `trust_model_unavailable`
+for EGS, and `403` `admission_policy_input_unavailable` for the payload that the
+admission policy reads from ARS. No run was started then either. One that ends
 while ES reads the second trust model, after it stages and checks the files,
 gets `503` `trust_model_unavailable`, and no run was started. One that ends
-while ES stores a newer trust floor from that read gets the refusal of the
-read, when ES could not store the floor or the newer lists refuse an artifact or
-a signer, and otherwise one of the three `500` messages above. No run was
-started in either case. One that ends while ES waits for Nomad's answer to the
-job gets `503` `execution submission failed`, like every submission Nomad did not
+while ES stores a newer trust floor from that read gets the refusal of the read,
+when ES could not store the floor or the newer lists refuse an artifact or a
+signer, and otherwise one of the three `500` messages above. No run was started
+in either case. One that ends while ES waits for Nomad's answer to the job gets
+`503` `execution submission failed`, like every submission Nomad did not
 confirm: the run may have started. A Prepare ends only when its caller closes
 the connection.
 
@@ -2945,7 +2951,8 @@ Successful response is `200` JSON with these fields:
 | Result over a result limit | `result` | `409` | JSON | `result_too_large` |
 | Terminal execution has no retained result bundle | `result` | `404` | JSON | `result_not_found` |
 | Aggregate artifact evidence unavailable after registration | `:prepare`, `:submit` | `503` | JSON | `artifact_evidence_unavailable` |
-| Submit ended while ES resolved the run, checked Nomad's access control, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |
+| ES cannot store its decision (section 5C) | `:prepare`, `:submit` | `503` | JSON | `decision_record_unavailable` |
+| Submit ended while ES resolved the run, checked Nomad's access control, stored the run's admit or a newer trust floor, or staged or checked the run's files, and no refusal of a step stands | `:submit` | `500` | JSON | `submission_failed`; no run was started |
 | Nomad unavailable or malformed runtime response, or a run folder or end record that ES cannot read (section 12) | `status`, `logs`, `result` when it still needs terminal lookup, `cancel`, and submit runtime path | `503` | JSON | `execution_runtime_unavailable` or `submission_failed` depending on operation |
 | Workload failure reflected in status | `status` | `200` | JSON | failure is expressed in Nomad-derived fields, not a separate HTTP error |
 
