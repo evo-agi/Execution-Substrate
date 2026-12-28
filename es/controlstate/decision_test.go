@@ -985,6 +985,11 @@ func (e codeError) Code() int     { return int(e) }
 // transaction, while they are set.
 type failures struct {
 	begin, insert, commit error
+	statement             string
+	statementErr          error
+	query                 string
+	queryErr              error
+	rowsAffectedErr       error
 }
 
 // failingStore opens the record in a fresh folder over a driver that fails as
@@ -1029,10 +1034,36 @@ func (c failingConn) ExecContext(ctx context.Context, query string, args []drive
 	if query == appendDecisionSQL && c.fail.insert != nil {
 		return nil, c.fail.insert
 	}
-	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+	if c.fail.statementErr != nil && query == c.fail.statement {
+		return nil, c.fail.statementErr
+	}
+	result, err := c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	if c.fail.rowsAffectedErr != nil && query == setHandoffSQL {
+		return failingResult{Result: result, err: c.fail.rowsAffectedErr}, nil
+	}
+	return result, nil
+}
+
+// failingResult answers RowsAffected with err while it is set.
+type failingResult struct {
+	driver.Result
+	err error
+}
+
+func (r failingResult) RowsAffected() (int64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	return r.Result.RowsAffected()
 }
 
 func (c failingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.fail.queryErr != nil && query == c.fail.query {
+		return nil, c.fail.queryErr
+	}
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 
@@ -1476,7 +1507,7 @@ func requireFormatOneKept(t *testing.T, store Database) {
 	}
 }
 
-// Open brings a database of format 1 to format 2 and changes nothing it held.
+// Open brings a database of format 1 to format 3 and changes nothing it held.
 func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 	ctx := context.Background()
 	dir := formatOne(t)
@@ -1487,7 +1518,7 @@ func TestOpenUpgradesADatabaseOfFormatOne(t *testing.T) {
 	}
 	appendTo(t, store, refused("first"))
 	// An ES that reads format 1 only judges the database like this.
-	if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 2") {
+	if err := store.verify(ctx, 1, floorSchema); !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "format 3") {
 		t.Fatalf("an older ES would answer %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -1570,7 +1601,7 @@ func TestAnUpgradeWithNoRoomLeavesFormatOne(t *testing.T) {
 	requireFormatOneKept(t, openAt(t, dir))
 }
 
-// ES killed at a random moment of an upgrade leaves format 1 or format 2,
+// ES killed at a random moment of an upgrade leaves format 1 or format 3,
 // each whole: the next open finishes.
 func TestAnUpgradeKilledAtAnyMomentIsFinishedByTheNextOpen(t *testing.T) {
 	ctx := context.Background()

@@ -215,10 +215,11 @@ var decisionRecordProcedures = []string{
 	"- `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller, and ES then logs the cause on a line that starts with `es health: the record of admission decisions takes no entry`. " +
 		"ES learns that the disk is full only from an entry that it cannot store, and it can say that it is ready while it still refuses every request (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
 		"So look for the `503` and its line in the log too.",
-	"- The database has a format, 2 since it holds the record. " +
-		"The first ES or `es state` command that reads the record and opens a database of format 1 brings it to format 2, and keeps the installation and the floor. " +
-		"An older ES refuses a database of format 2. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
-		"To go back, stop ES, keep the folder of format 2 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES.",
+	"- The database has a format, 3 since it holds the run records. " +
+		"The first ES or `es state` command that reads the record and opens a database of format 1 or 2 brings it to format 3, " +
+		"and keeps the installation, the floor and any entries of the record of admission decisions. " +
+		"An older ES refuses a database of format 3. So before you upgrade ES on a host where you may go back, stop ES and copy the folder. " +
+		"To go back, stop ES, keep the folder of format 3 elsewhere for its record, put the copy in its place, and apply the restore rule above with the older ES.",
 }
 
 func TestTheDecisionRecordContractIsPinned(t *testing.T) {
