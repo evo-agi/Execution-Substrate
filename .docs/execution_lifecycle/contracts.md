@@ -786,10 +786,12 @@ bytes. ES binds what it uses from it: its artifact digest must equal the
 requested one (the invocation's `artifact_digest`, or a governed mount's source
 `artifact_digest`), and its payload digest, artifact type and intent digest
 must equal the signature-verified evidence claims. Its evidence digest is used
-only to choose which evidence blob to read. That evidence must carry a valid
-seal from an allowed signer and claim the requested `artifact_digest`; for the
-primary artifact it must also claim the requested `derivation_spec_digest` and
-`output_id`. ES does not check that it is the only such document.
+only to choose which evidence blob to read, and to name that evidence in the
+record of admission decisions once ES has read it (section 5C). That evidence
+must carry a valid seal from an allowed signer and claim the requested
+`artifact_digest`; for the primary artifact it must also claim the requested
+`derivation_spec_digest` and `output_id`. ES does not check that it is the only
+such document.
 `artifact_digest` is derived from the payload digest, artifact type, intent
 digest and publisher (claims schema `v2`,
 `.docs/system_overview/contracts.md` section 3) and not from admission claims,

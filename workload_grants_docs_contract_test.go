@@ -229,7 +229,7 @@ func TestWorkstreamFF1IsPlannedAndPointedTo(t *testing.T) {
 		"Workload grants (`.docs/execution_lifecycle/contracts.md`, section 5B) read one of them, `claims.package.publication.invoker.principal`, as an exact-match fact against ES configuration; that read adds nothing to ES request or response grammar, and no other publication claim reaches ES admission.",
 	)
 	assertContainsAll(t, "shared kernel classification row for publication claims", compactText(mustRead(t, ".docs/system_overview/shared_kernel.md")),
-		"ES admission reads one of them, `invoker.principal`, only as an exact-match workload grant fact (`.docs/execution_lifecycle/contracts.md`, section 5B). |",
+		"ES admission reads one of them, `invoker.principal`, only as an exact-match workload grant fact and as the publisher that the record of admission decisions names (`.docs/execution_lifecycle/contracts.md`, sections 5B and 5C). |",
 	)
 	callerAuth := compactDocSection(t, contractsRaw, "## 3A. Caller Authentication Contract", "## 4. Workload-Zone Vault Runtime-Config Contract")
 	assertContainsAll(t, "caller authentication workload rule", callerAuth,

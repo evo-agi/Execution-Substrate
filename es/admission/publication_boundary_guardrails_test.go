@@ -139,11 +139,13 @@ func TestAdmissionTreatsPublicationAsSignedButNotESGrammar(t *testing.T) {
 	}
 
 	// The publisher principal is the one publication claim ES reads, as a
-	// workload grant match fact (.docs/execution_lifecycle/contracts.md,
-	// section 5B). Since claims schema v2 it is also an identity fact
+	// workload grant match fact and as the publisher that the record of
+	// admission decisions names (.docs/execution_lifecycle/contracts.md,
+	// sections 5B and 5C). Since claims schema v2 it is also an identity fact
 	// (claims.package.identity.publisher_principal, equal to it), so another
-	// publisher's copy is another artifact with another digest. It reaches
-	// that grant fact and the artifact digest, and nothing else.
+	// publisher's copy is another artifact with another digest. In the
+	// prepared artifact it reaches that grant fact and the artifact digest,
+	// and nothing else.
 	const otherPublisher = "spiffe://execution.internal/service/other-publisher"
 	publisherFixture := fixture.withPublisher(t, otherPublisher).resealed(t)
 	if publisherFixture.discovery.Artifact.ArtifactDigest == fixture.discovery.Artifact.ArtifactDigest {
@@ -206,8 +208,9 @@ func TestAdmissionDTOsExcludePublicationARSSupportAndCPGrammar(t *testing.T) {
 		"publication",
 		"builder_service",
 		"invoker",
-		// Workload grants read the publisher principal only to match a
-		// grant (.docs/execution_lifecycle/contracts.md, section 5B).
+		// ES reads the publisher principal only to match a workload grant and
+		// for the record of admission decisions, which no route serves
+		// (.docs/execution_lifecycle/contracts.md, sections 5B and 5C).
 		"publisher",
 		"publisher_principal",
 		"policy_decisions",
@@ -1433,8 +1436,9 @@ func allowedPublicationOccurrence(occurrence publicationSourceOccurrence) bool {
 
 // The record of admission decisions names the publisher of the artifact ES
 // judged (.docs/execution_lifecycle/contracts.md, section 5C). One statement
-// of decision_record.go writes it, from the grant fact, and nothing in ES
-// reads it back.
+// of decision_record.go writes it, from the grant fact, and no other code that
+// the guard reads names it. The guard looks for names: code that prints,
+// encodes or compares a whole entry names none and passes.
 const (
 	decisionRecordFile          = "decision_record.go"
 	decisionRecordWriteMethod   = "evidenceVerified"
@@ -1467,9 +1471,10 @@ func decisionRecordPublisher(occurrence publicationSourceOccurrence) bool {
 // principal claims.package.publication.invoker.principal, and on nothing
 // else from claims.package.publication (.docs/execution_lifecycle/contracts.md,
 // section 5B). ES reads it in one function of workload_grants.go, and keeps
-// it in one field of one grant-facts type there. Nothing else is allowed:
-// not another publication claim, not the same read elsewhere, and not a
-// publisher field of any other type.
+// it in one field of one grant-facts type there. Besides these and the one
+// statement that decisionRecordPublisher allows, nothing is allowed: not
+// another publication claim, not the same read elsewhere, and not a publisher
+// field of any other type.
 const (
 	workloadGrantFile          = "workload_grants.go"
 	workloadGrantReadFunction  = "workloadGrantEvidenceFactsFrom"
