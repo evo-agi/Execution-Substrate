@@ -610,6 +610,7 @@ func newDependencyClient(cfg config.DependencyConfig) (*dependencyClient, error)
 			DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 			TLSHandshakeTimeout: timeout,
 			IdleConnTimeout:     idleConnectionTimeout,
+			ReadBufferSize:      observability.ClientReadBufferBytes,
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
 				Certificates: []tls.Certificate{certificate},

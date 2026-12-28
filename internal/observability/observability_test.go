@@ -663,7 +663,7 @@ func TestOutboundWithoutTraceContextStartsNewTraceAndRequestID(t *testing.T) {
 	}
 }
 
-func TestWrapRoundTripperUsesGivenTransportAndDefaultsToDefaultTransport(t *testing.T) {
+func TestWrapRoundTripperUsesGivenTransportAndDefaultsToGosTransport(t *testing.T) {
 	base := &staticRoundTripper{}
 	wrapper := WrapRoundTripper("svc", "dep", false, base)
 	unwrapper, ok := wrapper.(interface{ Unwrap() http.RoundTripper })
@@ -672,8 +672,13 @@ func TestWrapRoundTripperUsesGivenTransportAndDefaultsToDefaultTransport(t *test
 	}
 	defaultWrapper := WrapRoundTripper("svc", "dep", false, nil)
 	unwrapper, ok = defaultWrapper.(interface{ Unwrap() http.RoundTripper })
-	if !ok || unwrapper.Unwrap() != http.DefaultTransport {
-		t.Fatalf("WrapRoundTripper did not default to http.DefaultTransport: %v", defaultWrapper)
+	if !ok {
+		t.Fatalf("WrapRoundTripper gave no wrapper without a transport: %v", defaultWrapper)
+	}
+	// The default is Go's default transport with the smaller read buffer.
+	transport, ok := unwrapper.Unwrap().(*http.Transport)
+	if !ok || transport == http.DefaultTransport || transport.Proxy == nil || !transport.ForceAttemptHTTP2 || transport.ReadBufferSize != ClientReadBufferBytes {
+		t.Fatalf("WrapRoundTripper did not default to Go's default transport with a read buffer of %d bytes: %+v", ClientReadBufferBytes, unwrapper.Unwrap())
 	}
 }
 

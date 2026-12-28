@@ -86,6 +86,7 @@ import (
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/knownkeys"
+	"execution-substrate/internal/observability"
 )
 
 const (
@@ -549,6 +550,7 @@ func servedRevocations(d esconfig.DependencyConfig) ([]string, error) {
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			RootCAs:      rootCAs,

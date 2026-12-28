@@ -146,7 +146,8 @@ func TestBuildsItsEGSClientWithTheFieldsESSets(t *testing.T) {
 		}},
 		{commandRel, "servedRevocations", map[string]string{
 			"base64": "encoding/base64", "egscontract": "execution-substrate/egs/contract", "errors": "errors", "esconfig": "execution-substrate/es/config",
-			"fmt": "fmt", "http": "net/http", "io": "io", "net": "net", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
+			"fmt": "fmt", "http": "net/http", "io": "io", "net": "net",
+			"observability": "execution-substrate/internal/observability", "os": "os", "rand": "crypto/rand", "time": "time", "tls": "crypto/tls", "url": "net/url",
 			"x509": "crypto/x509",
 		}},
 	} {
@@ -672,6 +673,7 @@ const wantDependencyClient = `func newDependencyClient(cfg esconfig.DependencyCo
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig:     tlsConfig,
 	}
 
@@ -711,6 +713,7 @@ const wantServedRevocations = `func servedRevocations(d esconfig.DependencyConfi
 	transport := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout: timeout,
+		ReadBufferSize:      observability.ClientReadBufferBytes,
 		TLSClientConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS12,
 			RootCAs:      rootCAs,
