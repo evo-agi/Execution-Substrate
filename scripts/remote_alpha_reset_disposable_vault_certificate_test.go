@@ -28,7 +28,8 @@ import (
 // ".no-sudo" sudo fails where the helper asks whose Vault answers, with ".busy"
 // as many looks after the unseal as it says get no answer, with ".mute" Vault
 // does not say whether it is initialized, with ".late" the guard's time
-// is over when Vault has started, with ".guard" an earlier run has left its
+// is over when Vault has started, with ".unloaded" systemd gives this load state
+// once Vault has stopped, with ".guard" an earlier run has left its
 // guard, with ".restarts" something is just restarting that guard, with
 // ".no-clock" the time cannot be read, with ".stops" Vault stops before the
 // helper knows whose Vault answers, and ".ends" says what goes wrong once the
@@ -64,7 +65,8 @@ const vaultResetGuardProgram = `while IFS=. read -r now rest <"$3" && [ "$now" -
 
 // vaultResetEnds is a shell function for the stand-ins. "ends <step>" reads
 // the file .ends, "<step> failure" or "<step> <signal>": at that step the
-// command fails, or the helper gets the signal. With "<step> all <signal>" the
+// command fails, or the helper gets the signal. With "<step> gone" it fails
+// because the Vault unit was removed. With "<step> all <signal>" the
 // command that the helper runs gets it too, as from a terminal. With "<step>
 // once" the command fails the first time only. The guard's time is over at that
 // step with "<step> late", where Vault has stopped, and "<step> stopping", where
@@ -84,6 +86,7 @@ ends() {
   case "$(cat "$CALLS.ends" 2>/dev/null)" in
     "$1 failure") exit 1 ;;
     "$1 once") [ -e "$CALLS.once" ] || { : >"$CALLS.once"; exit 1; } ;;
+    "$1 gone") : >"$CALLS.gone"; exit 1 ;;
     "$1 late") rm "$CALLS.guard" "$CALLS.up" ;;
     "$1 down") rm "$CALLS.up" ;;
     "$1 again") echo 2 >"$CALLS.up"; rm -f "$CALLS.down" ;;
@@ -168,6 +171,7 @@ ONE_SUDO=$$ SUDO_UID=1000 exec "$@"
 	writeExecutable(t, h.bin, "systemd-run", "#!/bin/sh\n"+vaultResetEnds+`
 [ -n "${SUDO_UID-}" ] || { echo "systemd-run needs sudo"; exit 1; }
 echo "systemd-run $*" >>"$CALLS"
+printf '%s\0' "$@" >"$CALLS.guard-program"
 [ ! -e "$CALLS.guard" ] || { echo "the guard is there already" >&2; exit 1; }
 waits "$PPID"
 for signal in HUP INT QUIT TERM; do kill -s "$signal" "$PPID" "$$"; done
@@ -182,7 +186,16 @@ echo "$ONE_SUDO" >"$CALLS.guard"
 	// shows there.
 	writeExecutable(t, h.bin, "systemctl", "#!/bin/sh\n"+vaultResetEnds+`
 guard="remote-alpha-vault-reset-guard-${GUARD-vault}.service"
+# The operator may give an alias. systemd knows it until it was asked for its own
+# name of the unit, and then no longer, unless ALIAS says it.
+if [ -e "$CALLS.id" ]; then unit="${UNIT_ID-vault.service}"; else unit="$GIVEN"; fi
 state() { if [ -e "$CALLS.$1" ]; then echo active; else echo inactive; fi; }
+case "$*" in
+  "show remote-alpha-"* | "show $unit "* | "show ${ALIAS-$unit} "*) ;;
+  "show "*"=LoadState "*) echo not-found; exit ;;
+  "show "*"=ActiveState"*) echo inactive; exit ;;
+  "show "*) exit ;;
+esac
 case "$*" in
   *--property=ExecStart*) echo "{ path=/usr/bin/vault ; argv[]=/usr/bin/vault server -config=$CONFIG ; }" ;;
   # In the middle of a restart: no process, but a job.
@@ -190,12 +203,14 @@ case "$*" in
   "show remote-alpha-"*) echo "another name of the guard" ;;
   *--property=ActiveState*)
     if [ -e "$CALLS.stopping" ]; then echo deactivating
+    elif [ -e "$CALLS.gone" ]; then state up
     elif [ -e "$CALLS.up" ] || [ "${ACTIVE_STATE-active}" = active ]; then state up
     else echo "$ACTIVE_STATE"; fi ;;
   # systemd says the name once in a run. Later, or without a name, it gives no
   # answer, as while it re-executes itself: systemctl fails.
   *--property=Id*) [ ! -e "$CALLS.id" ] && [ -n "${UNIT_ID-vault}" ] || exit 1; : >"$CALLS.id"; echo "${UNIT_ID-vault.service}" ;;
-  *--property=LoadState*) echo "${LOAD_STATE-loaded}" ;;
+  # Once Vault has stopped, systemd may read the unit's file again.
+  *--property=LoadState*) if [ -e "$CALLS.unloaded" ] && [ ! -e "$CALLS.up" ]; then cat "$CALLS.unloaded"; else echo "${LOAD_STATE-loaded}"; fi ;;
   *--property=MainPID*) echo 4711 ;;
   # An enabled unit that has stopped keeps the name of its last start.
   *--property=InvocationID*) [ -n "${NO_INVOCATION-}" ] || echo "start$(cat "$CALLS.up" 2>/dev/null)" ;;
@@ -210,6 +225,8 @@ case "$*" in
         [ "$1" != stop ] || { ends guard-stop; rm "$CALLS.guard"; }
         exit 0 ;;
       *" remote-alpha-"*) echo "another name of the guard" >&2; exit 5 ;;
+      *" $unit" | *" ${ALIAS-$unit}") [ ! -e "$CALLS.gone" ] || [ -e "$CALLS.up" ] || { echo "$unit is not loaded" >&2; exit 5; } ;;
+      *) echo "no unit of that name" >&2; exit 5 ;;
     esac
     [ "$1" != start ] || [ "$(cat "$CALLS.guard")" = "$ONE_SUDO" ] || { echo "the guard and the start are not in one sudo" >&2; exit 1; }
     # A guard that an earlier run has left is an empty file.
@@ -350,6 +367,13 @@ main "$@"
 		"HELPER=" + filepath.Join(executionSubstrateRepoRoot, "scripts", "remote_alpha_reset_disposable_vault.sh"),
 		"CONFIG=" + h.config, "CALLS=" + h.calls, "SUMMARY=" + h.summary, "LOCK=" + h.lock, "AT_STOP=" + h.atStop,
 	}, env...)
+	given := "vault"
+	for i, arg := range args {
+		if arg == "--service-name" {
+			given = args[i+1]
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIVEN="+strings.TrimSuffix(given, ".service")+".service")
 	for i, command := range h.atQuestion {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("AT_QUESTION_%d=%s", i+1, command))
 	}
@@ -689,9 +713,14 @@ func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *te
 		{name: "no answer and the stop fails", ends: "stop failure", mark: ".down",
 			calls: func(h vaultResetHost) string { return started(h) + h.status() + vaultResetStop },
 			output: func(h vaultResetHost) string {
-				return h.noAnswer() + why + "[ERROR] vault.service may still run; stop it with: sudo systemctl stop vault.service\n"
+				return h.noAnswer() + why + "[ERROR] vault.service may still run; the old data is in " + h.raft + ".remote-alpha-reset-backup-<time>; stop it with: sudo systemctl stop vault.service\n"
 			}},
 	}
+	// The stop fails too when the unit was removed, but Vault does not run.
+	rows = append(rows, row{name: "the unit is gone at the start", ends: "start gone", calls: startFails,
+		output: func(h vaultResetHost) string {
+			return why + "vault.service is not loaded\n" + strings.TrimPrefix(stopped(h), why)
+		}})
 	// With nobody left to read what the helper says, Vault is stopped all the same.
 	rows = append(rows, row{name: "start fails unread", ends: "start failure", atStop: "exec 2> >(exec true); command sleep 0.2", calls: startFails,
 		output: func(vaultResetHost) string { return "" }})
@@ -1002,7 +1031,7 @@ func TestRemoteAlphaResetDisposableVaultNamesTheGuardAfterTheUnit(t *testing.T) 
 
 	for name, tc := range map[string]struct{ given, id, unit, guard string }{
 		"another unit":              {"vault2", "vault2.service", "vault2.service", "vault2"},
-		"an alias":                  {"hashicorp-vault.service", "vault.service", "hashicorp-vault.service", "vault"},
+		"an alias":                  {"hashicorp-vault.service", "vault.service", "vault.service", "vault"},
 		"an instance of a template": {"vault@2", "vault@2.service", "vault@2.service", "vault@2"},
 	} {
 		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
@@ -1021,7 +1050,7 @@ func TestRemoteAlphaResetDisposableVaultNamesTheGuardAfterTheUnit(t *testing.T) 
 		h := newVaultResetHost(t)
 		h.mark(t, ".down", "")
 		output, ok, calls := h.run(t, nil, "--unseal-only", "--vault-cacert", h.ca, "--service-name", "hashicorp-vault")
-		if want := "systemctl stop hashicorp-vault.service\n" + vaultResetGuardOff; ok || !strings.HasSuffix(calls, want) {
+		if want := vaultResetStop + vaultResetGuardOff; ok || !strings.HasSuffix(calls, want) {
 			t.Fatalf("got ok=%v and the commands\n%s\nwant last\n%s\n%s", ok, calls, want, output)
 		}
 	})
@@ -1030,27 +1059,132 @@ func TestRemoteAlphaResetDisposableVaultNamesTheGuardAfterTheUnit(t *testing.T) 
 	// stop it, and would stop a Vault that is installed later.
 	const (
 		silent  = "[ERROR] systemd does not answer about hashicorp-vault.service, so nothing was changed; run this helper again\n"
-		unknown = "[ERROR] systemd has no usable unit hashicorp-vault.service (its load state is %s), so nothing was changed; give the name of this host's Vault unit with --service-name <name>\n"
+		unknown = "[ERROR] systemd knows no unit hashicorp-vault.service, so nothing was changed; give the name of this host's Vault unit with --service-name <name>\n"
+		// The name was right, so another one is no help.
+		broken = "[ERROR] systemd cannot start hashicorp-vault.service (its load state is %s), so nothing was changed; repair the unit, which is shown by: systemctl status hashicorp-vault.service\n"
 	)
 	for _, mode := range []string{"--unseal-only", "--execute-reset"} {
 		for _, activeState := range []string{"active", "inactive"} {
+			// The unit's file can also be removed while Vault runs.
+			missing := unknown
+			if activeState == "active" {
+				missing = fmt.Sprintf(broken, "not-found")
+			}
 			for name, tc := range map[string]struct{ env, want string }{
 				"no answer":            {"UNIT_ID=", silent},
 				"no answer the second": {"LOAD_STATE=", silent},
-				"not installed":        {"LOAD_STATE=not-found", fmt.Sprintf(unknown, "not-found")},
-				"masked":               {"LOAD_STATE=masked", fmt.Sprintf(unknown, "masked")},
-				"a broken unit file":   {"LOAD_STATE=bad-setting", fmt.Sprintf(unknown, "bad-setting")},
+				"not installed":        {"LOAD_STATE=not-found", missing},
+				"masked":               {"LOAD_STATE=masked", fmt.Sprintf(broken, "masked")},
+				"a broken unit file":   {"LOAD_STATE=bad-setting", fmt.Sprintf(broken, "bad-setting")},
 			} {
 				t.Run(strings.ReplaceAll(name, " ", "_")+"/"+mode+"/"+activeState, func(t *testing.T) {
 					t.Parallel()
 					h := newVaultResetHost(t)
-					output, ok, calls := h.run(t, []string{tc.env, "ACTIVE_STATE=" + activeState}, mode, "--vault-cacert", h.ca, "--service-name", "hashicorp-vault")
+					output, ok, calls := h.run(t, []string{"UNIT_ID=hashicorp-vault.service", tc.env, "ACTIVE_STATE=" + activeState}, mode, "--vault-cacert", h.ca, "--service-name", "hashicorp-vault")
 					if ok || output != tc.want || calls != "" {
 						t.Fatalf("got ok=%v, the commands %q and\n%s\nwant no command and\n%s", ok, calls, output, tc.want)
 					}
 				})
 			}
 		}
+		// "systemctl stop" takes a pattern, "systemctl start" does not.
+		for _, pattern := range []string{"vaul?", "*vault", "[v]ault.service"} {
+			t.Run("the_pattern_"+pattern+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				h := newVaultResetHost(t)
+				output, ok, calls := h.run(t, []string{"ACTIVE_STATE=active"}, mode, "--vault-cacert", h.ca, "--service-name", pattern)
+				want := "[ERROR] " + strings.TrimSuffix(pattern, ".service") + ".service is a pattern, so nothing was changed; give the name of this host's Vault unit with --service-name <name>\n"
+				if ok || output != want || calls != "" {
+					t.Fatalf("got ok=%v, the commands %q and\n%s\nwant no command and\n%s", ok, calls, output, want)
+				}
+			})
+		}
+	}
+}
+
+// The operator gives an alias of the Vault unit, the helper is killed before the
+// init, and the alias goes, or names another unit, while the guard waits. The
+// guard stops the Vault that the helper has started all the same, and no other unit.
+func TestRemoteAlphaResetDisposableVaultGuardStopsTheUnitBehindAnAlias(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"--unseal-only", "--execute-reset"} {
+		for name, alias := range map[string]string{"stays": "vault.service", "is removed": "", "names another unit": "other.service"} {
+			t.Run(mode+"/"+strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+				t.Parallel()
+				h := newVaultResetHost(t)
+				h.mark(t, ".ends", "start KILL")
+				output, ok, calls := h.run(t, []string{"ACTIVE_STATE=inactive", "ALIAS=hashicorp-vault.service"}, mode, "--vault-cacert", h.ca, "--service-name", "hashicorp-vault")
+				_, up := os.Stat(h.calls + ".up")
+				_, waits := os.Stat(h.calls + ".guard")
+				if ok || up != nil || waits != nil || strings.Contains(calls, "vault operator") {
+					t.Fatalf("got ok=%v and the commands\n%s\nwant a helper that was killed right after the start\n%s", ok, calls, output)
+				}
+				data, err := os.ReadFile(h.calls + ".guard-program")
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The program begins after the settings of systemd-run. The signals are one setting.
+				guard, signals := strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00"), false
+				for strings.HasPrefix(guard[0], "-") {
+					signals = signals || guard[0] == "--property=RestartForceExitStatus=SIGHUP SIGINT SIGPIPE SIGTERM"
+					guard = guard[1:]
+				}
+				if !signals {
+					t.Fatalf("the guard's settings do not name the signals as one:\n%q", data)
+				}
+
+				// Two units run: each has a file. The file alias says what the alias names.
+				bin, dir := t.TempDir(), t.TempDir()
+				for file, text := range map[string]string{"vault.service": "", "other.service": "", "alias": alias, "clock": "5000.00 1.00\n"} {
+					if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeExecutable(t, bin, "systemctl", `#!/bin/sh
+for unit; do :; done
+[ "$unit" != hashicorp-vault.service ] || unit="$(cat alias)"
+case "$1" in
+  stop) [ -f "./$unit" ] || exit 5; rm "$unit" ;;
+  show) if [ -f "./$unit" ]; then echo active; else echo inactive; fi ;;
+esac
+`)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, guard[0], guard[1:]...)
+				cmd.Dir = dir
+				cmd.Env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
+				said, err := cmd.CombinedOutput()
+				_, vault := os.Stat(filepath.Join(dir, "vault.service"))
+				_, other := os.Stat(filepath.Join(dir, "other.service"))
+				if err != nil || !os.IsNotExist(vault) || other != nil {
+					t.Fatalf("the guard ended with %v; Vault is stopped: %v, the other unit runs: %v; want a stopped Vault and an other unit that runs\n%q\n%s", err, os.IsNotExist(vault), other == nil, guard, said)
+				}
+			})
+		}
+	}
+}
+
+// While Vault runs, systemd may not know yet that the unit's file was removed,
+// masked or broken. It reads the file again once Vault has stopped, and could not
+// start a new one. So the reset asks again then, before it moves the data.
+func TestRemoteAlphaResetDisposableVaultMovesNothingWithoutAUnitToStart(t *testing.T) {
+	t.Parallel()
+
+	const (
+		silent = "[ERROR] systemd does not answer about vault.service, so nothing was moved and Vault stays stopped; run this helper again\n"
+		broken = "[ERROR] systemd cannot start vault.service (its load state is %s), so nothing was moved and Vault stays stopped; repair the unit, which is shown by: systemctl status vault.service\n"
+	)
+	for state, want := range map[string]string{"": silent, "not-found": fmt.Sprintf(broken, "not-found"), "masked": fmt.Sprintf(broken, "masked"), "bad-setting": fmt.Sprintf(broken, "bad-setting")} {
+		t.Run("load_state_"+state, func(t *testing.T) {
+			t.Parallel()
+			h := newVaultResetHost(t)
+			h.mark(t, ".unloaded", state)
+			output, ok, calls := h.run(t, []string{"ACTIVE_STATE=active"}, "--execute-reset", "--vault-cacert", h.ca)
+			if wantCalls := h.status() + vaultResetWhose + vaultResetStop + h.status(); ok || calls != wantCalls || !strings.HasSuffix(output, want) {
+				t.Fatalf("got ok=%v and the commands\n%s\nwant\n%s\n%s\nwant %q at the end", ok, calls, wantCalls, output, want)
+			}
+		})
 	}
 }
 
@@ -1131,7 +1265,7 @@ func TestRemoteAlphaResetDisposableVaultRefusesTheAddressOfAnotherVault(t *testi
 		stays = "[ERROR] another Vault answers at " + vaultResetAddr + " while vault.service is stopped; nothing was moved and vault.service stays stopped; give the address of this host's Vault with --vault-addr https://<host>:<port>\n"
 		// All that a reset says that has not begun.
 		notThisHosts = "[ERROR] the Vault that answers at " + vaultResetAddr + " is not vault.service of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>\n"
-		noLook       = "sudo: 3 incorrect password attempts\n[ERROR] could not look with sudo whether the Vault that answers at " + vaultResetAddr + " is vault.service of this host; run this helper again\n"
+		noLook       = "sudo: 3 incorrect password attempts\n[ERROR] could not find out whether the Vault that answers at " + vaultResetAddr + " is vault.service of this host; run this helper again\n"
 		stopped      = "[ERROR] vault.service has stopped again; run this helper again\n"
 	)
 	for name, tc := range map[string]struct {
@@ -1210,7 +1344,7 @@ func TestRemoteAlphaResetDisposableVaultUnsealOnlyRefusesTheAddressOfAnotherVaul
 
 	const (
 		refusal = "[ERROR] the Vault that answers at " + vaultResetAddr + " is not vault.service of this host; give the address of this host's Vault with --vault-addr https://<host>:<port>\n"
-		noLook  = "[ERROR] could not look with sudo whether the Vault that answers at " + vaultResetAddr + " is vault.service of this host; run this helper again\n"
+		noLook  = "[ERROR] could not find out whether the Vault that answers at " + vaultResetAddr + " is vault.service of this host; run this helper again\n"
 		stopped = "[ERROR] vault.service has stopped again; run this helper again\n"
 	)
 	for name, tc := range map[string]struct{ activeState, mark, before, after, refusal string }{
@@ -1258,23 +1392,36 @@ func TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault(t *testing.T) {
 	line := func(address string, vaultPort, callerPort int, socket string) string {
 		return fmt.Sprintf("  sl\n   0: %s:%04X %s:%04X 01 0:0 00:0 0 0 0 %s 1\n", address, vaultPort, mapped, callerPort, socket)
 	}
+	// The kernel shows a connection without a socket like this, in this state.
+	noSocket := func(state string) func(vaultPort, callerPort int, socket string) string {
+		return func(vaultPort, callerPort int, _ string) string {
+			return strings.Replace(line(mapped, vaultPort, callerPort, "0"), " 01 ", " "+state+" ", 1)
+		}
+	}
+	const untaken = "[ERROR] no process has taken the connection within 5 seconds\n"
 	for name, tc := range map[string]struct {
 		network, listen, host string
 		pid                   int
 		table                 func(vaultPort, callerPort int, socket string) string
-		// late says that Vault takes the connection only after a while, and ipv6
-		// that the connection goes to ::1 for the helper. failed says that the helper
-		// cannot look, and so doesn't say that it is another Vault.
-		late, ipv6, want, failed bool
+		// late says that Vault takes the connection only after a while, busy that
+		// nobody ever does, and ipv6 that the connection goes to ::1 for the helper.
+		// failed says that the helper cannot tell, and so doesn't say that it is
+		// another Vault, and says what the helper gives as the reason.
+		late, busy, ipv6, want, failed bool
+		says                           string
 	}{
-		"IPv4":                         {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), want: true},
-		"a listener for every address": {network: "tcp", listen: ":0", host: "127.0.0.1", pid: os.Getpid(), want: true},
-		"a name":                       {network: "tcp", listen: ":0", host: "localhost", pid: os.Getpid(), want: true},
-		"IPv6":                         {network: "tcp6", listen: "[::1]:0", host: "[::1]", pid: os.Getpid(), want: true},
-		"a slow Vault":                 {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), late: true, want: true},
-		"another process":              {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: other.Process.Pid},
-		"a unit that does not run":     {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", failed: true},
-		"nobody listens":               {host: "127.0.0.1", pid: os.Getpid(), failed: true},
+		"IPv4":                               {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), want: true},
+		"a listener for every address":       {network: "tcp", listen: ":0", host: "127.0.0.1", pid: os.Getpid(), want: true},
+		"a name":                             {network: "tcp", listen: ":0", host: "localhost", pid: os.Getpid(), want: true},
+		"IPv6":                               {network: "tcp6", listen: "[::1]:0", host: "[::1]", pid: os.Getpid(), want: true},
+		"a slow Vault":                       {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), late: true, want: true},
+		"another process":                    {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: other.Process.Pid},
+		"a unit that does not run":           {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", failed: true},
+		"nobody listens":                     {host: "127.0.0.1", pid: os.Getpid(), failed: true},
+		"a busy Vault":                       {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), busy: true, failed: true, says: untaken},
+		"a connection that nobody has taken": {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), failed: true, says: untaken, table: noSocket("01")},
+		"a connection that waits for room":   {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), failed: true, says: untaken, table: noSocket("03")},
+		"a connection that was closed again": {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), table: noSocket("05")},
 		"an IPv4 address in the table of IPv6": {network: "tcp4", listen: "127.0.0.1:0", host: "127.0.0.1", pid: os.Getpid(), want: true,
 			table: func(vaultPort, callerPort int, socket string) string {
 				return line(mapped, vaultPort, callerPort, socket)
@@ -1322,6 +1469,10 @@ func TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault(t *testing.T) {
 					}
 				})
 				go func() {
+					if tc.busy {
+						done <- nil
+						return
+					}
 					if tc.late {
 						time.Sleep(time.Second)
 					}
@@ -1361,8 +1512,8 @@ func TestRemoteAlphaResetDisposableVaultKnowsItsOwnVault(t *testing.T) {
 			} else if tc.failed {
 				status = 1
 			}
-			if got := cmd.ProcessState.ExitCode(); got != status {
-				t.Fatalf("got the exit status %d (%v), want %d\n%s", got, err, status, output)
+			if got := cmd.ProcessState.ExitCode(); got != status || tc.says != "" && string(output) != tc.says {
+				t.Fatalf("got the exit status %d (%v), want %d\n%s\nwant %q", got, err, status, output, tc.says)
 			}
 			ip := tc.host
 			if tc.ipv6 {
@@ -1414,14 +1565,16 @@ func TestRemoteAlphaResetDisposableVaultDocsNameTheCertificateRule(t *testing.T)
 		"when Vault runs, ask it for its status before the confirmation of `--execute-reset`, and refuse when no answer comes with that address and CA file, or when another Vault than this host's gives it.",
 		"When another Vault still answers there once the service has stopped, move nothing and leave the service stopped",
 		"Ask the operator to be ready for the new key and token before the stop, and ask nothing between the start and the init, because anyone who reaches a Vault that is not initialized can initialize it. Only `sudo` may still ask for a password there, on a host where it does so every time",
-		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of one set with `--on-active` from zero again when it reloads. A restart of the service, as after an update of a library, does not begin the 180 seconds again, and systemd starts it again when it was killed. `systemctl isolate` leaves it alone. It asks again when the stop fails, as it does while systemd re-executes itself, until Vault does not run. So it ends also when the unit was removed meanwhile, and does not stop a Vault that is installed after that. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault. The helper asks systemd once for the name of the unit, before it changes anything, and refuses without an answer, or when systemd has not loaded such a unit, as when its name is mistyped",
+		"stop the new Vault again when the reset ends before that init has succeeded, whatever ends it. A helper that was killed or suspended cannot do that, nor one that lost its connection where `sudo` needs a password. So before the start, in the same `sudo`, the helper gives systemd a small service that waits 180 seconds and then stops Vault, and takes it back after the init. It is no timer, because systemd counts the time of one set with `--on-active` from zero again when it reloads. A restart of the service, as after an update of a library, does not begin the 180 seconds again, and systemd starts it again when it was killed. `systemctl isolate` leaves it alone. It asks again when the stop fails, as it does while systemd re-executes itself, until Vault does not run. When the unit is gone at the end of the 180 seconds, it ends too, and does not stop a Vault that is installed after them. One that is installed under that name before their end is stopped. Each Vault unit has its own service, for example `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not start Vault",
+		"ask systemd once for its own name of the Vault unit, before anything changes, and use only that name from then on, also for that service: an alias can be removed, or name another unit, in the 180 seconds. Do not rename the unit's file in that time: the service may then not find Vault. Refuse without an answer, when given a pattern in place of a name, and unless systemd has loaded the unit: its name may be mistyped, or it is masked or has a broken file",
+		"stop the Vault systemd service before moving storage, and then move nothing unless systemd still has the unit loaded. While Vault runs, systemd may not have noticed that the unit's file was removed, masked or broken, and could not start Vault again",
 		"do the same when `--unseal-only` starts Vault, until Vault has said that it is initialized. Then take back that service also when an earlier run has left it",
 		"let one `--execute-reset` or `--unseal-only` at a time run on the host, and refuse while another one has not ended, also when that one waits for the operator, is suspended or has lost its connection: it could stop Vault later, or take back what stops the new Vault of the other. A run locks the folder `/run/systemd/system` from its beginning to its end. Every account on the host can lock it and so keep the helper out; `sudo fuser -v /run/systemd/system` shows the process",
 		"never end well while systemd still stops Vault, or has stopped it: say so after the init, before the operator stores the key, and again as the last thing, before asking for the key",
 		"verify the post-unseal state reports `sealed=false`, and look again for 60 seconds while Vault is too busy to answer",
 		"run the init and ask for the unseal key only when the process of this host's Vault unit holds the other end of a connection to the address, because another Vault's certificate can come from the same CA. Look right before the unseal and right after it whether that Vault has run ever since. Do not ask for the key when it has not, and when it ends while the Vault CLI asks for the key, say that another process may have the key - pause so the operator",
-		"After an `--execute-reset` that ended before the init, run it again without delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The stopped Vault starts again with the host when its service is enabled, and with another unit that wants it.",
-		"After an `--unseal-only` that ended early, systemd may stop Vault within 180 seconds. Run `--unseal-only` again, which prevents that. The `sudo vault operator unseal` below does not.",
+		"After an `--execute-reset` that ended before the init, run it again without delay, or keep Vault stopped with `sudo systemctl disable --now <unit>`. Give it the name that the helper shows as \"Vault unit\", not an alias: the command can remove an alias without stopping Vault. The stopped Vault starts again with the host when its service is enabled, and with another unit that wants it.",
+		"After an `--unseal-only` that ended early, systemd may stop Vault within 180 seconds. Run `--unseal-only` again, which prevents that, unless it refuses the unit, as when the unit was masked meanwhile: then repair the unit first. The `sudo vault operator unseal` below does not prevent it.",
 		"The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the helper refuses there, the operator runs it on the host with the option that its message names:",
 		"keep the copy in the operator's own home, where nobody else can replace it:",
 		"sudo vault operator unseal -address=https://<vault-host>:8200 -ca-cert=<vault-ca-file>",

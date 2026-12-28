@@ -7420,7 +7420,10 @@ Required behavior for this helper:
   `RESET DISPOSABLE REMOTE ALPHA VAULT` before moving any storage
 - reject empty, non-absolute, or broad raft paths such as `/`, `/var`,
   `/var/lib`, `/opt`, `/home`, `/etc`, `/usr`, or `/tmp`
-- stop the Vault systemd service before moving storage
+- stop the Vault systemd service before moving storage, and then move nothing
+  unless systemd still has the unit loaded. While Vault runs, systemd may not
+  have noticed that the unit's file was removed, masked or broken, and could not
+  start Vault again
 - move the old raft path to a timestamped sibling backup rather than deleting
   it
 - recreate the raft path for the Vault service user and group with restrictive
@@ -7460,12 +7463,17 @@ Required behavior for this helper:
   library, does not begin the 180 seconds again, and systemd starts it again when
   it was killed. `systemctl isolate` leaves it alone. It asks again when the stop
   fails, as it does while systemd re-executes itself, until Vault does not run.
-  So it ends also when the unit was removed meanwhile, and does not stop a Vault
-  that is installed after that. Each Vault unit has its own service, for example
+  When the unit is gone at the end of the 180 seconds, it ends too, and does not
+  stop a Vault that is installed after them. One that is installed under that name
+  before their end is stopped. Each Vault unit has its own service, for example
   `remote-alpha-vault-reset-guard-vault.service`. Without it the helper does not
-  start Vault. The helper asks systemd once for the name of the unit, before it
-  changes anything, and refuses without an answer, or when systemd has not
-  loaded such a unit, as when its name is mistyped
+  start Vault
+- ask systemd once for its own name of the Vault unit, before anything changes,
+  and use only that name from then on, also for that service: an alias can be
+  removed, or name another unit, in the 180 seconds. Do not rename the unit's
+  file in that time: the service may then not find Vault. Refuse without an answer,
+  when given a pattern in place of a name, and unless systemd has loaded the
+  unit: its name may be mistyped, or it is masked or has a broken file
 - do the same when `--unseal-only` starts Vault, until Vault has said that it is
   initialized. Then take back that service also when an earlier run has left it
 - let one `--execute-reset` or `--unseal-only` at a time run on the host, and
@@ -7525,13 +7533,15 @@ Infrastructure Manager refresh command. It must not move the raft path, run
 confirmation phrase.
 
 After an `--execute-reset` that ended before the init, run it again without
-delay, or keep Vault stopped with `sudo systemctl disable --now vault`. The
-stopped Vault starts again with the host when its service is enabled, and with
-another unit that wants it.
+delay, or keep Vault stopped with `sudo systemctl disable --now <unit>`. Give it
+the name that the helper shows as "Vault unit", not an alias: the command can
+remove an alias without stopping Vault. The stopped Vault starts again with the
+host when its service is enabled, and with another unit that wants it.
 
 After an `--unseal-only` that ended early, systemd may stop Vault within 180
-seconds. Run `--unseal-only` again, which prevents that. The
-`sudo vault operator unseal` below does not.
+seconds. Run `--unseal-only` again, which prevents that, unless it refuses the
+unit, as when the unit was masked meanwhile: then repair the unit first. The
+`sudo vault operator unseal` below does not prevent it.
 
 The operator routes pass neither `--vault-cacert` nor `--vault-addr`. When the
 helper refuses there, the operator runs it on the host with the option that
