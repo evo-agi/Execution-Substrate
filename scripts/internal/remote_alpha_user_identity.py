@@ -1161,8 +1161,7 @@ def restart_and_confirm(r: Runner, unit: str) -> str:
 
 def require_box_dir(L: Layout, path: str) -> None:
     """path must be a folder that only the box owner can change. It is judged by
-    its name first, so that no other account can put something else there, and
-    then from inside, by its entry ".", as its user finds it."""
+    its name and then from inside, by its entry ".", as its user finds it."""
     st = lstat_or_none(path)
     if st is None:
         raise Refusal(f"{path} does not exist")

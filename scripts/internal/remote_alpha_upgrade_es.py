@@ -533,9 +533,8 @@ def backup_files(backup_dir, paths):
 
 def is_own_folder(path, uid, mode=None):
     """Whether path is a folder, not a link, that belongs to uid, with exactly
-    this mode when one is given. It is judged by its name first, so that no
-    other account can put something else there, and then from inside, by its
-    entry ".", as its user finds it."""
+    this mode when one is given. It is judged by its name and then from inside,
+    by its entry ".", as its user finds it."""
     st = inside = os.lstat(path)
     if stat.S_ISDIR(st.st_mode):
         try:

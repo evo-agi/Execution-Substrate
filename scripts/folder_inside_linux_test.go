@@ -37,6 +37,13 @@ os.chmod = lambda *given: None  # tracefs has one top folder for the whole machi
 def upgrade():
     m.BACKUP_ROOT, m.SERVICE, m.folder_chain_problems = auto, types.SimpleNamespace(backup_root=auto), lambda path: []
     return m
+def rollback(root, backup):
+    """A rollback that only judges: what comes after a check would go in too."""
+    m.BACKUP_ROOT, m.SERVICE, m.INCOMPLETE_PREFIX = root, types.SimpleNamespace(backup_root=root, schema="test"), "tracing"
+    m.catch_signals = m.take_user_identity_lock = m.take_lock = m.sync_dir = m.read_backup = m.say = lambda *given: ([], [])
+    m.shutil = types.SimpleNamespace(rmtree=lambda path: None)
+    m.stale_problems = lambda entries: m.sys.exit(0)
+    m.cmd_rollback(types.SimpleNamespace(backup_dir=backup))
 try:
     print(` + body + `)
 except (m.Refusal, OSError) as exc:
@@ -45,6 +52,7 @@ except (m.Refusal, OSError) as exc:
 	}
 	const build, folders = `m.build_path_problems(auto, 0)`, `m.folder_chain_problems(auto)`
 	const backups = `upgrade().backup_root_ready()`
+	const rollback, unfinished = `rollback(auto, auto + "/none")`, `rollback(os.path.dirname(auto), auto)`
 	for _, tc := range []struct {
 		name    string
 		command []string
@@ -61,8 +69,12 @@ except (m.Refusal, OSError) as exc:
 		{"the ES upgrade's backup", python(upgradeESPython, `m.load_backup(auto)`), true},
 		{"the service upgrade's backups' folder", python(upgradeServicePython, backups), true},
 		{"the service upgrade's backup", python(upgradeServicePython, `m.read_backup(auto)`), true},
+		{"the service upgrade's rollback", python(upgradeServicePython, rollback), true},
+		{"the service upgrade's unfinished backup", python(upgradeServicePython, unfinished), true},
 		{"the key rotation's backups' folder", python(rotateSigningKeysPython, backups), true},
 		{"the key rotation's backup", python(rotateSigningKeysPython, `m.read_backup(auto)`), true},
+		{"the key rotation's rollback", python(rotateSigningKeysPython, rollback), true},
+		{"the key rotation's unfinished backup", python(rotateSigningKeysPython, unfinished), true},
 		{"the SPIRE agent helper's copy", python("scripts/internal/remote_alpha_spire_agent.py",
 			`m.helper_copy_dirs(types.SimpleNamespace(file_owner="root", file_group="root", installed_helper_dirs=(auto,)))`), true},
 		{"the user identity helper's config folder", python("scripts/internal/remote_alpha_user_identity.py",

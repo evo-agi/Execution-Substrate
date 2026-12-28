@@ -1741,21 +1741,21 @@ def helper_copy_dirs(L: Layout) -> tuple[list[str], list[str]]:
     the ones missing that pin may create, and a problem for each that exists
     but is not a directory owned by root or file_owner that no one else can
     write. Whoever can write one of them can replace the file root runs.
-    Each is judged by its name first, so that nobody else can put something
-    else there, and then from inside, by its entry ".", as its user finds it."""
+    Each is judged by its name and then from inside, by its entry ".", as its
+    user finds it. Nothing below one that cannot be entered is looked at."""
     uid, _ = resolve_ids(L.file_owner, L.file_group)
     missing, problems = [], []
     for d in (os.path.dirname(L.installed_helper_dirs[0]),) + tuple(L.installed_helper_dirs):
-        st = lstat_or_none(d)
-        if st is None and d in L.installed_helper_dirs:
-            missing.append(d)
-            continue
-        looks = [st]
-        if st is not None and stat.S_ISDIR(st.st_mode):
-            try:
+        try:
+            st = lstat_or_none(d)
+            if st is None and d in L.installed_helper_dirs:
+                missing.append(d)
+                continue
+            looks = [st]
+            if st is not None and stat.S_ISDIR(st.st_mode):
                 looks.append(os.stat(os.path.join(d, ".")))
-            except OSError as exc:
-                problems.append(f"{d} cannot be entered: {exc.strerror}")
+        except OSError as exc:
+            return missing, [*problems, f"{d} cannot be entered: {exc.strerror}"]
         for look in looks:
             if look is None or not stat.S_ISDIR(look.st_mode) or look.st_uid not in (0, uid) or stat.S_IMODE(look.st_mode) & 0o022:
                 what = describe(look) if look is not None else "missing"

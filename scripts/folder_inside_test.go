@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -42,7 +43,7 @@ def rollback(root, backup, building=".building-"):
     return said(m.cmd_rollback, types.SimpleNamespace(backup_dir=base + backup))
 def helper_copy():
     m.resolve_ids, m.describe = lambda *names: (me, 0), lambda st: f"{st.st_uid} {st.st_mode & 0o7777:04o}"
-    return m.helper_copy_dirs(types.SimpleNamespace(file_owner="root", file_group="root", installed_helper_dirs=(auto,)))[1]
+    return m.helper_copy_dirs(types.SimpleNamespace(file_owner="root", file_group="root", installed_helper_dirs=(auto, auto + "/deep")))[1]
 print(json.dumps("; ".join(eval(check)).replace(base, "")))
 `
 )
@@ -68,8 +69,9 @@ func insideTree(t *testing.T) (base string) {
 // The checks of the scripts judge a folder from inside, by its entry ".", as
 // its user finds it. Here whoever goes into way/auto comes into the folder
 // "open" or "sticky", into one of another account, or gets an error. "mounted"
-// is "open" on another file system, where it has way/auto's inode number. Last,
-// way/auto itself is another account's, and what is inside is not.
+// is "open" on another file system, where it has way/auto's inode number. For
+// "down", whatever goes through way/auto gets another error. Last, way/auto
+// itself is another account's, and what is inside is not.
 func TestScriptsJudgeAFolderFromInside(t *testing.T) {
 	t.Parallel()
 
@@ -96,6 +98,16 @@ def look(name, *given, **named):
     st = by_name(name, *given, **named)
     return but(st, 4, me + 4242) if inside == "theirs by name" and os.fspath(name) == auto else st
 os.stat, os.lstat, os.chmod = go_in, look, lambda name, *given, **named: change(entered(name), *given, **named)
+def down(ask):
+    def asked(name, *given, **named):
+        if os.fspath(name).startswith(auto + "/") or ask is through["scandir"] and os.fspath(name) == auto:
+            raise OSError(errno.EHOSTDOWN, os.strerror(errno.EHOSTDOWN), name)
+        return ask(name, *given, **named)
+    return asked
+if inside == "down":
+    through = {name: getattr(os, name) for name in ("stat", "lstat", "scandir", "open")}
+    for name, ask in through.items():
+        setattr(os, name, down(ask))
 ` + insideAnswer
 	const (
 		writable = "/way/auto is writable by its group or others "
@@ -161,8 +173,9 @@ os.stat, os.lstat, os.chmod = go_in, look, lambda name, *given, **named: change(
 			t.Run(filepath.Base(script)+", "+check.name, func(t *testing.T) {
 				t.Parallel()
 
+				down := strings.NewReplacer("Errno 2]", fmt.Sprintf("Errno %d]", syscall.EHOSTDOWN), "No such file or directory", "Host is down").Replace(check.failing)
 				for inside, want := range map[string]string{"": check.asItIs, "open": check.open, "mounted": check.open, "sticky": check.sticky,
-					"error": check.failing, "theirs": check.theirs, "theirs by name": check.theirs} {
+					"error": check.failing, "down": down, "theirs": check.theirs, "theirs by name": check.theirs} {
 					var got string
 					upgradeProbe(t, script, probe, &got, nil, insideTree(t), inside, check.check)
 					if got != want {
@@ -256,7 +269,9 @@ open(base + "/way/file", "w").close()
 }
 
 // Only a folder that went away is "nothing there" for the host updates. One
-// that is there and cannot be entered is named, whatever the error.
+// that is there and cannot be entered is named, whatever the error, also when
+// the look that asks whether it went away fails too ("down"), or already the
+// first look at it ("dead").
 func TestHostUpdatesNameAFolderThatCannotBeEntered(t *testing.T) {
 	t.Parallel()
 
@@ -268,18 +283,83 @@ def go_in(name, *given, **named):
         if inside == "gone":
             os.rename(auto, base + "/gone")
         else:
-            code = getattr(errno, inside)
+            down.append(inside == "down")
+            code = getattr(errno, inside, errno.EHOSTDOWN)
             raise OSError(code, os.strerror(code), name)
     return real(name, *given, **named)
-os.stat = go_in
+by_name, down = os.lstat, [inside == "dead"]
+def look(name, *given, **named):
+    if any(down) and os.fspath(name) == auto:
+        raise OSError(errno.EHOSTDOWN, os.strerror(errno.EHOSTDOWN), name)
+    return by_name(name, *given, **named)
+os.stat, os.lstat = go_in, look
 ` + insideAnswer
 	const shut = "/way/auto cannot be entered; repair or end what mounts a file system there"
-	for inside, want := range map[string]string{"gone": "", "ENOENT": shut, "ENOTDIR": shut, "ENODEV": shut, "EACCES": shut} {
+	for inside, want := range map[string]string{"gone": "", "ENOENT": shut, "ENOTDIR": shut, "ENODEV": shut, "EACCES": shut, "down": shut, "dead": shut} {
 		var got string
 		upgradeProbe(t, hostUpdatesTool, probe, &got, nil, insideTree(t), inside, `[m.entry_problem("/way/auto", "folder") or ""]`)
 		if got != want {
 			t.Errorf("%s: %q, want %q", inside, got, want)
 		}
+	}
+}
+
+// Each command names the folder that cannot be entered, never one below it, on
+// a host that has the layout otherwise. Whatever goes through the folder fails,
+// and for ENOTCONN, as at a dead FUSE mount, also the look at its name.
+func TestHostUpdatesStopAtAFolderThatCannotBeEntered(t *testing.T) {
+	t.Parallel()
+	h := newInstalledHost(t)
+	folders := []string{"/usr/local", "/usr/local/libexec", "/etc/systemd", "/etc/systemd/system", "/opt", "/opt/nomad", "/opt/nomad/data", "/var/backups", nomadBackups,
+		"/etc/nomad.d/tls", "/opt/nomad/data/server"} // the last is one that a listing finds
+	before := h.files()
+	cmd := exec.Command("python3", append([]string{"-I", "-B", "-u", "-c", `
+import errno, importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("tool", sys.argv[1])
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+root = sys.argv[2]
+tool.take_user_identity_lock = lambda: None  # this process runs more than one command
+def failing(ask, itself):
+    def asked(path, *given, **named):
+        if os.fspath(path).startswith(root + folder + "/") or itself and os.fspath(path) == root + folder:
+            raise OSError(code, os.strerror(code), path)
+        return ask(path, *given, **named)
+    return asked
+real = {name: getattr(os, name) for name in ("stat", "lstat", "listdir", "open")}
+for folder in sys.argv[3:]:
+    for code in errno.EHOSTDOWN, errno.EACCES, errno.ENOENT, errno.ENOTCONN:
+        for name, ask in real.items():
+            setattr(os, name, failing(ask, name == "listdir" or code == errno.ENOTCONN))
+        for command in "run-window", "check":
+            print(folder, errno.errorcode[code], command)
+            print("exit", tool.main(["--host-root", root, command]))
+`, h.tool, h.root}, folders...)...)
+	cmd.Dir = h.root
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	rest := string(output)
+	for _, folder := range folders {
+		shut := folder + " cannot be entered; repair or end what mounts a file system there"
+		for _, code := range []string{"EHOSTDOWN", "EACCES", "ENOENT", "ENOTCONN"} {
+			start := folder + " " + code + " "
+			if want := start + "run-window\nhost updates: refused, nothing was changed: " + anotherLayout + shut + "\nexit 1\n"; !strings.HasPrefix(rest, want) {
+				t.Fatalf("got\n%.1500s\nwant\n%s", rest, want)
+			} else {
+				rest = strings.TrimPrefix(rest, want)
+			}
+			check, after, _ := strings.Cut(rest, "exit 1\n")
+			rest = after
+			if first := start + "check\nattention  " + shut + "\n"; !strings.HasPrefix(check, first) || strings.Contains(check, "rrno") ||
+				strings.Count(check, "cannot be entered") != strings.Count(check, shut) {
+				t.Errorf("got\n%s\nwant it to start with\n%s\nand to name no other folder that cannot be entered", check, first)
+			}
+		}
+	}
+	if h.files() != before {
+		t.Error("a command changed the host")
 	}
 }
 
