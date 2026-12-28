@@ -27,6 +27,9 @@ const maxOperationalEvidenceBytes = reliablesubmit.OperationalEvidenceLimit
 
 var errOperationalAdmissionCommission = errors.New("private operational admission unavailable")
 
+const godebugSetLog = "es admission: GODEBUG is set in ES's environment, so the keyed submit stays off because of it; " +
+	"remove GODEBUG from ES's environment and restart ES to turn it on"
+
 // The view, the withdrawal and supersession latches and the confirmation time
 // live in the package admissionstate. This package holds only the handle
 // Service.operational and reaches the state through its methods.
@@ -241,12 +244,13 @@ func sha256OfFile(path string) (string, error) {
 
 // operationalAdmissionContent copies what this Service would enforce: the
 // newest trust lists it accepted, the verifier, the policies and the release
-// of its build. A build without a release has no admission content, so it
-// asks EGS nothing. The copy carries no sequence yet;
+// of its build. A build without a release or a process started with a
+// non-empty GODEBUG has no admission content, so it asks EGS nothing. The
+// copy carries no sequence yet;
 // sequencedOperationalAdmission adds it. The caller holds Service.mu.
 func (s *Service) operationalAdmissionContent() (admissionstate.Content, bool) {
 	release := s.operationalRelease
-	if release == "" {
+	if release == "" || s.godebugSet {
 		return admissionstate.Content{}, false
 	}
 	if !s.trustModelVerified || s.trustModelOwner != s || s.trustModel == nil || s.provenanceVerifier == nil ||

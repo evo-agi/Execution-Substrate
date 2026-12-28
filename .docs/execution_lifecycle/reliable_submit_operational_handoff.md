@@ -500,7 +500,11 @@ confirmation of that view's trust with EGS inside the deadline below.
   whose executable could be read has a release. Any other build has none, and
   its content has no digest: it cannot commission or advance. A host without
   `/proc/self/exe`, macOS included, gives no build a release. `NewService`
-  reads the release once, at start-up; tests supply a fixed one.
+  reads the release once, at start-up; tests supply a fixed one. It also reads
+  `GODEBUG` once, at start-up; a value that is not empty keeps the keyed path
+  closed. ES logs once at start that `GODEBUG` is set, that the keyed submit
+  stays off because of it, and to remove `GODEBUG` from ES's environment and
+  restart ES; the value is not printed.
 - **Admission digest** is SHA-256 over the label `ESOHADM3` followed by
   length-framed fields: the sequenced trust bytes (the v2 trust model's
   canonical bytes without its nonce, `.docs/system_overview/contracts.md`
@@ -526,9 +530,14 @@ release at its next first-effect cut. Through the executable's hash the
 digest covers the compiled behaviour of the built-in policies: two
 processes present one digest only when the executables they read at start-up
 are byte for byte the same.
-It does not cover what the executable reads when it runs and is not ES's
-configuration: a process of the same executable started with another
-`GODEBUG` setting presents the same digest.
+The digest does not cover other environment the executable reads when it runs
+and that is not ES's configuration. `GODEBUG` is not one of those: a process
+of the same executable started with a non-empty `GODEBUG` environment variable
+has no admission content and no digest, so it cannot commission or advance,
+as for a build without a release, and the keyed path stays closed; its release
+still names the build in the record of admission decisions. A `//go:debug`
+line and `DefaultGODEBUG` are part of the build, so changing one changes the
+executable and its release.
 
 Three private store operations are the only writers of the admission row.
 Each is one `BEGIN IMMEDIATE` transaction and is idempotent by content, so an
@@ -871,7 +880,9 @@ interface, a constraint or an embedded interface of these packages.
 Exact protected-field reads, assignments and keyed initializers cover verified
 trust ownership, the handle `Service.operational`, the release
 `Service.operationalRelease` (set once by `NewService`, read only for the
-admission content), and inside the admission
+admission content), the start-up `GODEBUG` flag `Service.godebugSet` (set once
+by `NewService`, read for the start log and the admission content), and
+inside the admission
 state package the installed view/withdrawal/supersession/confirmation and
 the view identity/token/content, then the handoff owner links and proof
 hooks; mutex
@@ -1925,7 +1936,7 @@ list, so the gate and this document cannot drift apart.
 | `CP-EPOCH` | An epoch-change procedure exists, with drain or terminal rules for unmarked claims and receipt reads under a historical realm. Until then the stored installation and epoch cannot change. |
 | `CP-POLICY-CUSTODY` | Who may commission, advance and withdraw, and where the installation policy is stored. |
 | `CP-NATIVE` | The native prerequisites of the paragraph above. |
-| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. Also open: on an overlay, FUSE or network file system the executable's hash can name bytes the process did not start from, so before the startup reference ES names no release when `/proc/self/exe` is on one, or records the file system in the release (red-team C of PR #111, RT111-1). |
+| `CP-RELEASE` | One qualified release per domain is enforced, or the admission digest covers the release. Answered for this path: the admission digest covers the release of the ES build, its build information with a clean git revision and the SHA-256 of its executable, and a build without one cannot commission or advance (§3 "Admission content, digest, token and view"). A process started with a non-empty `GODEBUG` environment variable has no admission content and no digest either, so it cannot commission or advance. Open for the startup reference: after an ES upgrade the domain stays closed to the new release until the owner advances it; the commissioning change's operator tool and runbook carry that step. Also open: on an overlay, FUSE or network file system the executable's hash can name bytes the process did not start from, so before the startup reference ES names no release when `/proc/self/exe` is on one, or records the file system in the release (red-team C of PR #111, RT111-1). |
 | `CP-NOMAD-ACL` | The provider's Nomad access under access control is settled: the provider's token is the one ES loads from `nomad.token_file` at startup for the current submit client; ES's token holds `submit-job` and `read-job` in the operational namespace and no other policy may write there, set up and checked by the Nomad ACL tool; registration runs the current submit path's access-control check over the provider's own pinned transport before `POST /v1/jobs`; what a 401 or 403 on registration means for the claim is selected; and the provider's endpoint and pin come from the same ES configuration as the current submit client's Nomad identity. Answered for this path: a 401 or 403 answer to the registration is recorded as a refusal and never sent again (§6, operation 9). Open for the startup reference: the observation template captured from the qualified Nomad version and the `NomadTokenID` comparison of the selected answers, which the commissioning change carries. |
 | `CP-PUBLIC-MAPPING` | The public mapping of the handoff's results and reasons is selected: what each private reason tells a caller of the public keyed path. It includes what a first delivery that ordinary resolution refuses tells its caller. The private result answers `OperationalUnavailable` there, whatever the cause, while ordinary Submit names a refusal by the rules (`signer_revoked`, `artifact_revoked`). |
 | `CP-DECISION-RECORD` | Every delivery that ES admits or refuses on this path has an entry in the record of ES's admission decisions (`.docs/execution_lifecycle/contracts.md`, section 5C), the admit before the provider can send the job, and ES admits nothing that it cannot record. Today this path stores no entry. A delivery that a stored claim answers is no admission decision and gets none. |
@@ -1956,7 +1967,9 @@ unchanged.
   Caller-scoped lifecycle access is the run-submitter rule, owned by its own
   change. Finite retained storage is the retention rule of section 18 there.
 - `CP-RELEASE`: the admission digest covers the ES build's build information,
-  VCS revision included, and the SHA-256 of its executable.
+  VCS revision included, and the SHA-256 of its executable. A process started
+  with a non-empty `GODEBUG` environment variable has no admission content and
+  no digest, so it cannot commission or advance.
 - `CP-NOMAD-ACL`: a 401 or 403 answer to the registration is a definite
   refusal. The claim records that Nomad did not accept it, which is positive
   evidence of no effect, and answers `rejected`; that registration is never

@@ -78,7 +78,7 @@ supersession latches and the confirmation time are one unexported struct of
 cannot open, so naming, copying or restoring that state does not compile
 outside the package, and every exported function of the package has an exact
 call-site inventory. The protected
-Service trust-owner, verified, state-handle, release and proof fields, all state and
+Service trust-owner, verified, state-handle, release, start-up GODEBUG and proof fields, all state and
 view fields inside that package, and handoff-owner
 Service/view links have exact typed read/write/initializer site inventories,
 which also count whole-value construction, assignment, conversion and

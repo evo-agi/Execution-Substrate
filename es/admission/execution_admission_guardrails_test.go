@@ -2975,6 +2975,11 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		{"Service", "operationalRelease", map[string]int{
 			service + "NewService|initializer": 1, service + "NewService|read": 1, admission + "Service.operationalAdmissionContent|read": 1,
 		}},
+		// Whether ES started with GODEBUG set is read once by NewService, which
+		// settles the start log and the admission content from it.
+		{"Service", "godebugSet", map[string]int{
+			service + "NewService|initializer": 1, service + "NewService|read": 1, admission + "Service.operationalAdmissionContent|read": 1,
+		}},
 		// The record of admission decisions, and what names es.json and the build
 		// in it, are set once, by NewService, and read only to begin a decision.
 		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2, "es/admission/decision_record.go:Service.checkDecisionRecord|read": 2}},

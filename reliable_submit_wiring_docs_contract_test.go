@@ -738,13 +738,19 @@ var reliableSubmitReleaseAnswer = []struct {
 		"Any other build has none, and its content has no digest: it cannot commission or advance.",
 		"A host without `/proc/self/exe`, macOS included, gives no build a release.",
 		"`NewService` reads the release once, at start-up; tests supply a fixed one.",
+		"It also reads `GODEBUG` once, at start-up; a value that is not empty keeps the keyed path closed.",
+		"ES logs once at start that `GODEBUG` is set, that the keyed submit stays off because of it, " +
+			"and to remove `GODEBUG` from ES's environment and restart ES; the value is not printed.",
 		"**Admission digest** is SHA-256 over the label `ESOHADM3` followed by length-framed fields:",
 		"every configured entry in order, and last the release.",
 		"The digest covers trust, verifier and policy configuration, and the release (`CP-RELEASE` in §8).",
 		"Two ES builds of different releases present different digests for the same configuration.",
 		"A process of another release finds the enabled row's digest different, so Commission refuses it, and only Advance enables the domain for it; the advance fences every process of the earlier release at its next first-effect cut.",
 		"Through the executable's hash the digest covers the compiled behaviour of the built-in policies: two processes present one digest only when the executables they read at start-up are byte for byte the same.",
-		"It does not cover what the executable reads when it runs and is not ES's configuration: a process of the same executable started with another `GODEBUG` setting presents the same digest.",
+		"`GODEBUG` is not one of those: a process of the same executable started with a non-empty `GODEBUG` " +
+			"environment variable has no admission content and no digest, so it cannot commission or advance, " +
+			"as for a build without a release, and the keyed path stays closed; its release still names the " +
+			"build in the record of admission decisions.",
 		"built-in policy entries, and the release; the digest is taken over exactly those retained values, so what is hashed is what is enforced.",
 		"Replacing trust, verifier, policy or the ES release advances the generation in the same epoch and does not invalidate any original:",
 		"Admission content crosses the package boundary as plain data: the normalized trust lists and their sequence, the verifier's algorithm, key ID and public key, each selected built-in policy by its identifier with its configured entries in order, and the release.",
@@ -754,6 +760,7 @@ var reliableSubmitReleaseAnswer = []struct {
 		// trips names RT111-1's hardening.
 		"Also open: on an overlay, FUSE or network file system the executable's hash can name bytes the process did not start from, so before the startup reference ES names no release when `/proc/self/exe` is on one, or records the file system in the release (red-team C of PR #111, RT111-1). |",
 		"the release `Service.operationalRelease` (set once by `NewService`, read only for the admission content),",
+		"the start-up `GODEBUG` flag `Service.godebugSet` (set once by `NewService`, read for the start log and the admission content),",
 	}, []string{
 		"One qualified release per domain therefore remains a premise",
 		"The digest covers configuration, not the compiled behaviour",
@@ -767,7 +774,7 @@ var reliableSubmitReleaseAnswer = []struct {
 	}},
 	{".docs/execution_lifecycle/es_execution_admission_model.md", []string{
 		"Service owns a view installed at most once by commissioning or advancing that row: the returned admission token with deep copies of the normalized trust lists and their sequence, the provenance verifier, the supported built-in policy entries and the release of the ES build, which the admission digest also covers.",
-		"Service trust-owner, verified, state-handle, release and proof fields",
+		"Service trust-owner, verified, state-handle, release, start-up GODEBUG and proof fields",
 		"Replacing trust, verifier, policy or the ES release does not change the epoch. A restarted process advances the generation;",
 	}, []string{
 		"Replacing trust, verifier or policy does not change the epoch.",
@@ -830,7 +837,10 @@ func TestReliableSubmitReleaseAnswerRejectsUnsafeMutants(t *testing.T) {
 		{"ReleaseNotHashed", "every configured entry in order, and last the release.", "every configured entry in order."},
 		{"ExecutableNotHashed", "It ends with the SHA-256 of the executable the process runs", "It ends with the git revision"},
 		{"UnreadExecutableReleased", "`vcs.modified=false`) whose executable could be read has a release", "`vcs.modified=false`) has a release"},
-		{"RuntimeSettingClaimed", "a process of the same executable started with another `GODEBUG` setting presents the same digest", "a process of the same executable presents the same digest whatever its environment"},
+		{"RuntimeSettingClaimed", "a process of the same executable started with a non-empty `GODEBUG` " +
+			"environment variable has no admission content and no digest",
+			"a process of the same executable started with another `GODEBUG` setting presents the same digest"},
+		{"GODEBUGValuePrinted", "the value is not printed", "ES logs its value"},
 		{"PremiseBack", "The digest covers trust, verifier and policy configuration, and the release", "One qualified release per domain therefore remains a premise. The digest covers trust, verifier and policy configuration, and the release"},
 		{"GateRowUnanswered", "Answered for this path: the admission digest covers the release of the ES build", "Open: the admission digest covers configuration only"},
 		{"OverlayHardeningDropped", "Also open: on an overlay, FUSE or network file system", "Answered: on any file system"},
