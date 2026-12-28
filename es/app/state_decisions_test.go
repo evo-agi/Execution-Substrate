@@ -1,9 +1,11 @@
 package app_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,6 +99,26 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 			entry := *request.recorded
 			entry.Request.TraceID = trace
 			want = append(want, entry)
+		}
+	}
+	// Go's HTTP server answers these itself, before ES's code sees them, so they
+	// leave no entry.
+	for header, status := range map[string]int{
+		"Expect: other":            http.StatusExpectationFailed,
+		"Transfer-Encoding: other": http.StatusNotImplemented,
+		"X-Long: " + strings.Repeat("a", http.DefaultMaxHeaderBytes+4<<10): http.StatusRequestHeaderFieldsTooLarge,
+	} {
+		conn, err := tls.Dial("tcp", stack.es.Addr(), stack.fixture.clientTLSConfig(t, "operator/local", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(conn, "POST /v1/executions:prepare HTTP/1.1\r\nHost: %s\r\n%s\r\n\r\n", stack.es.Addr(), header); err != nil {
+			t.Fatal(err)
+		}
+		response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		conn.Close()
+		if err != nil || response.StatusCode != status {
+			t.Fatalf("%.30s: %+v, %v; want %d", header, response, err, status)
 		}
 	}
 	if _, err := esapp.PrintDecisions(context.Background(), stack.esConfig, 0, io.Discard); !errors.Is(err, controlstate.ErrHeld) || !strings.HasSuffix(err.Error(), ": stop ES first") {

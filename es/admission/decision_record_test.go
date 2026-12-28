@@ -942,9 +942,9 @@ func (r roomyRecord) AppendDecision(ctx context.Context, decision controlstate.D
 	return stored, r.room, err
 }
 
-// The record holds no text that a caller chose. Each request here carries the
+// The record holds no free text of a caller. Each request here carries the
 // canary in one place that ES's answer quotes or could quote.
-func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
+func TestTheRecordHoldsNoFreeTextOfTheCaller(t *testing.T) {
 	const canary = "CANARY_41c9"
 	// The messages that quote the request: the quote, which only the answer has,
 	// and what stands before and after it, which the record holds too.
