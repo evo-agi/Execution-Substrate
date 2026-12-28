@@ -311,7 +311,7 @@ const MaxLogTextBytes = 4096
 // part of it, a caller for example: each character that is not printable ASCII
 // becomes its Go escape, such as \n or \u202e, and a text that is longer than
 // MaxLogTextBytes then ends there with "...". So it can neither begin another
-// line or journal entry nor change what a terminal shows of this one.
+// line or journal entry nor bring a terminal command with it.
 func LogText(text string) string {
 	var safe strings.Builder
 	for _, character := range text {

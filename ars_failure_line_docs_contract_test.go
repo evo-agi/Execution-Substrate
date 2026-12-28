@@ -72,8 +72,8 @@ func TestARSFailureLineDocsContract(t *testing.T) {
 // of each service uses the one error log that keeps to it.
 func TestCallerTextInLogsDocsContract(t *testing.T) {
 	assertContainsAll(t, "observability.md caller text in logs", compactText(mustRead(t, ".docs/system_overview/observability.md")),
-		"Text that a caller chose stands in a service's log only as short printable ASCII: every other character is written as an escape, such as `\\n` or `\\u202e`, and a text of more than 4,096 bytes is cut there and ends with `...`",
-		"So such a text cannot begin a log line of its own, not even in a journal that cuts long lines after 48 KiB, and it cannot change what a terminal shows of the line. This holds for `route`, for `digest` and `error` in ARS's failure line (below), and for the error log of each service's HTTP server",
+		"Text that a caller chose stands in a service's log only as short printable ASCII: every other character is written as an escape, such as `\\n` or `\\u202e`, and a text that is longer than 4,096 bytes then is cut there, or just before an escape that does not fit, and ends with `...`",
+		"So such a text cannot begin a log line of its own, not even in a journal that cuts long lines after 48 KiB, and it brings no terminal command with it. This holds for `route`, for `digest` and `error` in ARS's failure line (below), and for the error log of each service's HTTP server",
 		"The rule holds too for the reason that ES logs when it gets no trust model (after `trust model unavailable:` or `start app:`)",
 	)
 	if observability.MaxLogTextBytes != 4096 {
