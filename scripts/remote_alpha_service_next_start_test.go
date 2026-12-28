@@ -36,7 +36,8 @@ func TestRemoteAlphaNextStartCopiesMatch(t *testing.T) {
 
 // nextStartSystemctl stands in for systemctl show. It asks the real systemd,
 // in its test mode, what it loads for the unit while run/ is there. That does
-// not print the flags of a command, so they come from flags/.
+// not print the flags of a command, so they come from flags/. systemd refuses
+// its test mode to root.
 const nextStartSystemctl = `#!/usr/bin/env python3
 import os, re, subprocess, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[0])))
@@ -46,7 +47,7 @@ unit = sys.argv[-1]
 if os.path.exists(f"{root}/unreadable"):
     sys.exit("Failed to connect to bus")
 shown = subprocess.run([` + "\"" + systemdBinary + "\"" + `, "--test", "--system", f"--unit={unit}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
-    env={"SYSTEMD_UNIT_PATH": f"{root}/run/control:{root}/etc:{root}/run/system:{root}/lib", "XDG_RUNTIME_DIR": root}).stdout
+    user=None if os.geteuid() else 65534, env={"SYSTEMD_UNIT_PATH": f"{root}/run/control:{root}/etc:{root}/run/system:{root}/lib", "XDG_RUNTIME_DIR": root}).stdout
 block = re.split(r"\n(?=\t*-> Unit |-> )", shown.partition(f"-> Unit {unit}:")[2])[0]
 says = lambda name: re.findall(rf"\t{name}: (.*)", block)
 command = (says("Command Line") or ["?"])[0]
@@ -82,7 +83,7 @@ for path in sys.argv[8:]:
     except OSError:
         print("gone", flush=True)
 shown = subprocess.run([` + "\"" + systemdBinary + "\"" + `, "--test", "--system"], stdout=subprocess.PIPE, encoding="utf-8",
-    env={"SYSTEMD_UNIT_PATH": f"{root}/etc:{root}/lib", "SYSTEMD_LOG_TARGET": "console", "XDG_RUNTIME_DIR": root})
+    user=None if os.geteuid() else 65534, env={"SYSTEMD_UNIT_PATH": f"{root}/etc:{root}/lib", "SYSTEMD_LOG_TARGET": "console", "XDG_RUNTIME_DIR": root})
 os.rename(f"{root}/gone", f"{root}/run")
 for path in under:
     os.rename(path.replace("/under/", "/"), path)
@@ -105,6 +106,9 @@ func newNextStartHost(t *testing.T) nextStartHost {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	if err := os.Chmod(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	host := nextStartHost{root}
 	host.plant(t,
 		"lib/default.target", "-> multi-user.target",
