@@ -229,7 +229,12 @@ client_next_step_for_category() {
           printf '%s\n' "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result. ${diagnostics} ${reference}"
           ;;
         execution_timeout)
-          printf '%s\n' "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. ${diagnostics} ${reference}"
+          printf '%s%s%s%s%s\n' \
+            "The run may still start or be working: ask for its status again later. If that never changes, cancel the run: " \
+            "that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. " \
+            "If its status is still submitted, ES has not started it yet; if it is still running, the run may have ended without ES knowing, " \
+            "for example in a power cut. In either case, ask the operator to check for its container, and for its files under " \
+            "execution.staging_root_dir/<run_id>, before you submit it as a new run. ${diagnostics} ${reference}"
           ;;
         *)
           printf '%s\n' "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes. ${diagnostics} ${reference}"

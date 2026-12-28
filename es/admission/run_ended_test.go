@@ -67,7 +67,10 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		folder      string // "": no start
 		didTheWork  string // the allocation in the record of the end; "": the first
 		wantEnded   bool
-		wantExit    int // -1: no exit code
+		// wantStatus is the status when the run is not over; "" is running,
+		// except when Nomad shows no allocation, which is submitted.
+		wantStatus string
+		wantExit   int // -1: no exit code
 		// wantNoLogs: Nomad does not show the allocation that did the work, or
 		// the one that ES answers from never had a task.
 		wantNoLogs bool
@@ -78,9 +81,9 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 	}{
 		{name: "one runs", allocations: []allocationForTest{{"first", "running", running}}, wantExit: -1},
 		{name: "one is lost while its task runs", allocations: []allocationForTest{{"first", "lost", running}}, wantExit: -1},
-		{name: "one is lost and its client reported no task", allocations: []allocationForTest{{"first", "lost", noTaskSeen}}, wantExit: -1, wantNoLogs: true},
+		{name: "one is lost and its client reported no task", allocations: []allocationForTest{{"first", "lost", noTaskSeen}}, wantStatus: executionLifecycleStatusSubmitted, wantExit: -1, wantNoLogs: true},
 		{name: "one is unknown while its task runs", allocations: []allocationForTest{{"first", "unknown", running}}, wantExit: -1},
-		{name: "one is unknown and its client reported no task", allocations: []allocationForTest{{"first", "unknown", noTaskSeen}}, wantExit: -1, wantNoLogs: true},
+		{name: "one is unknown and its client reported no task", allocations: []allocationForTest{{"first", "unknown", noTaskSeen}}, wantStatus: executionLifecycleStatusSubmitted, wantExit: -1, wantNoLogs: true},
 		{name: "one is lost and its client reported the end", allocations: []allocationForTest{{"first", "lost", exited}}, folder: endedWith0, wantEnded: true, wantExit: 0},
 		{name: "one is complete", allocations: []allocationForTest{{"first", "complete", exited}}, folder: endedWith0, wantEnded: true, wantExit: 0},
 		{name: "one failed with Docker's message", allocations: []allocationForTest{{"first", "failed", failedWithMessage}}, folder: started, wantEnded: true, wantExit: 7},
@@ -89,7 +92,7 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "the first is lost, the second was refused", allocations: []allocationForTest{{"first", "lost", running}, {"second", "failed", refused}}, wantExit: -1},
 		{name: "the first still runs, the second was refused", allocations: []allocationForTest{{"first", "running", running}, {"second", "failed", refused}}, wantExit: -1},
 		{name: "the first is lost, the second waits", allocations: []allocationForTest{{"first", "lost", running}, {"second", "pending", noTaskSeen}}, wantExit: -1},
-		{name: "the first never started, the second waits", allocations: []allocationForTest{{"first", "lost", noTaskSeen}, {"second", "pending", noTaskSeen}}, wantExit: -1, wantNoLogs: true},
+		{name: "the first never started, the second waits", allocations: []allocationForTest{{"first", "lost", noTaskSeen}, {"second", "pending", noTaskSeen}}, wantStatus: executionLifecycleStatusSubmitted, wantExit: -1, wantNoLogs: true},
 		{name: "the first is lost with its end reported, the second runs", allocations: []allocationForTest{{"first", "lost", exited}, {"second", "running", running}}, wantExit: -1},
 		{name: "the first is lost with its end reported, the second was refused", allocations: []allocationForTest{{"first", "lost", exited}, {"second", "failed", refused}}, folder: endedWith0, wantEnded: true, wantExit: 0},
 		{name: "both have ended", allocations: []allocationForTest{{"first", "complete", exited}, {"second", "failed", refused}}, folder: endedWith0, wantEnded: true, wantExit: 0},
@@ -131,8 +134,8 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "the client was lost and had not seen the end", allocations: []allocationForTest{{"first", "lost", dockerDied}}, folder: started, wantExit: -1},
 		{name: "a process was killed for memory, and then Nomad lost Docker for a moment", allocations: []allocationForTest{{"first", "failed", outOfMemory}}, folder: started, wantExit: -1},
 		{name: "a process was killed for memory and the second start was refused", allocations: []allocationForTest{{"first", "failed", restartedAfterOOM}}, folder: started, wantEnded: true, wantExit: 125},
-		{name: "Docker died as it started the container", allocations: []allocationForTest{{"first", "failed", cannotStart}}, folder: started, wantExit: -1},
-		{name: "the client was lost before it reported the start", allocations: []allocationForTest{{"first", "complete", noTaskSeen}}, folder: started, wantExit: -1, wantNoLogs: true},
+		{name: "Docker died as it started the container", allocations: []allocationForTest{{"first", "failed", cannotStart}}, folder: started, wantStatus: executionLifecycleStatusSubmitted, wantExit: -1},
+		{name: "the client was lost before it reported the start", allocations: []allocationForTest{{"first", "complete", noTaskSeen}}, folder: started, wantStatus: executionLifecycleStatusSubmitted, wantExit: -1, wantNoLogs: true},
 		{name: "Docker died and Nomad no longer shows the start", allocations: []allocationForTest{{"first", "failed", diedStartGone}}, folder: started, wantExit: -1},
 
 		// Nomad no longer shows the start that it shows the end of.
@@ -142,7 +145,7 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 		{name: "only the end of a refused second start is shown", allocations: []allocationForTest{{"second", "failed", refusedStartGone}}, folder: started, wantForgotten: true},
 
 		// Nomad can still place an allocation.
-		{name: "one never started and Nomad holds its replacement back", job: "pending", allocations: []allocationForTest{{"first", "complete", noTaskSeen}}, wantExit: -1, wantNoLogs: true},
+		{name: "one never started and Nomad holds its replacement back", job: "pending", allocations: []allocationForTest{{"first", "complete", noTaskSeen}}, wantStatus: executionLifecycleStatusSubmitted, wantExit: -1, wantNoLogs: true},
 		{name: "one has ended and the job is pending", job: "pending", allocations: []allocationForTest{{"first", "complete", exited}}, folder: endedWith0, wantExit: -1},
 		{name: "one has ended and the job is running", job: "running", allocations: []allocationForTest{{"first", "complete", exited}}, folder: endedWith0, wantExit: -1},
 		{name: "nothing is placed yet", job: "pending", wantExit: -1, wantNoLogs: true},
@@ -209,12 +212,15 @@ func TestARunIsOverOnlyWhenEveryAllocationHasEnded(t *testing.T) {
 					if err != nil {
 						t.Fatalf("status: %+v", err)
 					}
-					wantStatus := executionLifecycleStatusRunning
-					switch {
-					case tc.wantEnded:
-						wantStatus = executionLifecycleStatusTerminal
-					case tc.allocations == nil:
+					wantStatus := tc.wantStatus
+					if wantStatus == "" {
+						wantStatus = executionLifecycleStatusRunning
+					}
+					if tc.allocations == nil && !tc.wantEnded {
 						wantStatus = executionLifecycleStatusSubmitted
+					}
+					if tc.wantEnded {
+						wantStatus = executionLifecycleStatusTerminal
 					}
 					if status.Terminal != tc.wantEnded || status.Status != wantStatus || *status.OutcomeEvidence.ProviderTerminalObserved != tc.wantEnded {
 						t.Fatalf("status %+v, evidence terminal=%v; want ended=%v", status, *status.OutcomeEvidence.ProviderTerminalObserved, tc.wantEnded)

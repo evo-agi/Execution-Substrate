@@ -126,7 +126,7 @@ func TestARunWhoseReplacementNomadHoldsBackIsNotOver(t *testing.T) {
 	setNodeEligibility(t, stack.nomad, "ineligible")
 	stopAllocation(t, stack.nomad, first.ID)
 	waitUntilRunEnded(t, stack.nomad, jobID, 1)
-	assertExecutionIsNotOver(t, stack, submitted.RunID)
+	assertExecutionIsNotOver(t, stack, submitted.RunID, "running")
 
 	setNodeEligibility(t, stack.nomad, "eligible")
 	waitUntilRunEnded(t, stack.nomad, jobID, 2)
@@ -202,10 +202,11 @@ func TestARunWhoseContainerWasLostOutOfSightIsNotOver(t *testing.T) {
 		lose       func(proxy *dockerProxy)
 		wantFailed bool
 		wantEvents string // what Nomad says of the task's start and end
+		wantStatus string // what ES reports while the run is not over
 	}{
-		{"the Docker daemon died", false, (*dockerProxy).cut, true, "Started, Terminated 0"},
-		{"Docker missed the end", false, (*dockerProxy).missTheEnd, false, "Started, Terminated 0"},
-		{"the Docker daemon died as it started the container", true, (*dockerProxy).cut, true, "Driver Failure"},
+		{"the Docker daemon died", false, (*dockerProxy).cut, true, "Started, Terminated 0", "running"},
+		{"Docker missed the end", false, (*dockerProxy).missTheEnd, false, "Started, Terminated 0", "running"},
+		{"the Docker daemon died as it started the container", true, (*dockerProxy).cut, true, "Driver Failure", "submitted"},
 	} {
 		// loseContainer returns the run and its container, which runs on although
 		// Nomad says otherwise.
@@ -247,7 +248,7 @@ exit 7
 			if state := containerState(t, container); state != "running 0" {
 				t.Fatalf("the workload's container is %q after Nomad lost it, want it to run on", state)
 			}
-			assertExecutionIsNotOver(t, stack, runID)
+			assertExecutionIsNotOver(t, stack, runID, test.wantStatus)
 			return stack, runID, container
 		}
 
@@ -272,7 +273,7 @@ exit 7
 				t.Fatalf("kill the container: %v output=%s", err, output)
 			}
 			waitForContainerState(t, container, "exited 137")
-			assertExecutionIsNotOver(t, stack, runID)
+			assertExecutionIsNotOver(t, stack, runID, test.wantStatus)
 		})
 	}
 }
@@ -328,7 +329,7 @@ func TestARunWithAProcessKilledForMemoryHasTheExitCodeOfItsEnd(t *testing.T) {
 				if _, err := os.Lstat(record); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("a supervisor that was killed left a record of the run's end: %v", err)
 				}
-				assertExecutionIsNotOver(t, stack, submitted.RunID)
+				assertExecutionIsNotOver(t, stack, submitted.RunID, "running")
 				return
 			}
 			status := fetchExecutionStatus(t, stack, submitted.RunID)
@@ -431,12 +432,12 @@ func waitForPath(t *testing.T, path string) {
 	}
 }
 
-func assertExecutionIsNotOver(t *testing.T, stack *submitStack, runID string) {
+func assertExecutionIsNotOver(t *testing.T, stack *submitStack, runID string, wantStatus string) {
 	t.Helper()
 
 	status := fetchExecutionStatus(t, stack, runID)
-	if status.Terminal || status.Status != "running" || status.ExitCode != nil {
-		t.Fatalf("ES reports the run as over: %+v", status)
+	if status.Terminal || status.Status != wantStatus || status.ExitCode != nil {
+		t.Fatalf("ES status = %+v, want non-terminal status %q", status, wantStatus)
 	}
 	response := doJSONRequest(t, stack.es.Addr(), http.MethodGet, "/v1/executions/"+runID+"/result", stack.fixture.clientTLSConfigForServer(t, stack.fixture.esServerName, "operator/local", false), nil)
 	defer response.Body.Close()

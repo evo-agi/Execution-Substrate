@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	esconfig "execution-substrate/es/config"
@@ -104,8 +105,14 @@ func TestStatusProjectsNomadLifecycleState(t *testing.T) {
 	}{
 		{"dead job without allocation", " dead ", `[]`, "terminal", outcomeObservationNomadJobProjection, true, nil},
 		{"running allocation and task", "running", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}]`, "running", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"running task with surrounding space", "running", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":" running "}}}]`, "running", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"allocation without task state", "running", `[{"ID":"alloc-1","ClientStatus":"pending","ModifyIndex":2,"TaskStates":{}}]`, "submitted", outcomeObservationNomadProjectedAllocation, false, nil},
+		{"pending task", "running", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"pending"}}}]`, "submitted", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"pending task with events before the start", "running", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":"pending","Events":[{"Type":"Received"},{"Type":"Task Setup"}]}}}]`, "submitted", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"dead task without a start in a job that is not dead", "running", `[{"ID":"alloc-1","ClientStatus":"failed","ModifyIndex":2,"TaskStates":{"task":{"State":"dead","Failed":true,"Events":[{"Type":"Driver Failure"},{"Type":"Not Restarting"}]}}}]`, "submitted", outcomeObservationNomadTaskStateProjection, false, nil},
+		{"dead task that started in a job that is not dead", "running", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}}]`, "running", outcomeObservationNomadTaskStateProjection, false, nil},
 		{"terminal allocation without task state", " dead ", `[{"ID":"alloc-1","ClientStatus":" complete ","ModifyIndex":2,"TaskStates":{}}]`, "terminal", outcomeObservationNomadProjectedAllocation, true, nil},
-		{"terminal allocation of a job that is not dead", "running", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{}}]`, "running", outcomeObservationNomadProjectedAllocation, false, nil},
+		{"terminal allocation of a job that is not dead", "running", `[{"ID":"alloc-1","ClientStatus":"complete","ModifyIndex":2,"TaskStates":{}}]`, "submitted", outcomeObservationNomadProjectedAllocation, false, nil},
 		{"dead task in non-terminal allocation", "dead", `[{"ID":"alloc-1","ClientStatus":"running","ModifyIndex":2,"TaskStates":{"task":{"State":" dead ","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7},{"Type":"Not Restarting"}]}}}]`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit7},
 		{"last terminated event wins", "dead", `[{"ID":"alloc-1","ClientStatus":"failed","ModifyIndex":2,"TaskStates":{"task":{"State":"dead","Events":[{"Type":"Terminated","ExitCode":3},{"Type":"Terminated","ExitCode":9}]}}}]`, "terminal", outcomeObservationNomadTaskStateProjection, true, &exit9},
 	} {
@@ -137,6 +144,122 @@ func TestStatusProjectsNomadLifecycleState(t *testing.T) {
 				t.Fatalf("exit code = %v, want %v", result.ExitCode, test.wantExit)
 			}
 		})
+	}
+}
+
+// TestStatusDoesNotReturnToSubmittedWhenANomadAllocationShowsAStart checks
+// that any allocation of the run that Nomad shows started keeps the status
+// running while the run is not over, including a start that Nomad no longer
+// lists because Nomad keeps only the last ten events of a task.
+func TestStatusDoesNotReturnToSubmittedWhenANomadAllocationShowsAStart(t *testing.T) {
+	deadStarted := `{"task":{"State":"dead","Events":[{"Type":"Started"},{"Type":"Terminated","ExitCode":7}]}}`
+	// More than ten task events have happened; the start is no longer listed,
+	// and the end shown without it counts as the start.
+	deadStartGone := `{"task":{"State":"dead","Events":[` +
+		strings.Repeat(`{"Type":"Not Restarting"},`, 10) + `{"Type":"Terminated","ExitCode":7}]}}`
+	for _, test := range []struct {
+		name, allocations, wantStatus, wantObservation string
+	}{
+		{
+			"a second allocation after the first one started",
+			`[{"ID":"first","ClientStatus":"complete","CreateIndex":1,"ModifyIndex":2,"TaskStates":` + deadStarted + `},{"ID":"second","ClientStatus":"pending","CreateIndex":5,"ModifyIndex":4,"TaskStates":{"task":{"State":"pending"}}}]`,
+			"running", outcomeObservationNomadTaskStateProjection,
+		},
+		{
+			"a second allocation after the first task runs without events",
+			`[{"ID":"first","ClientStatus":"running","CreateIndex":1,"ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}},{"ID":"second","ClientStatus":"pending","CreateIndex":5,"ModifyIndex":4,"TaskStates":{"task":{"State":"pending"}}}]`,
+			"running", outcomeObservationNomadTaskStateProjection,
+		},
+		{
+			"the start is no longer listed after the last ten events",
+			`[{"ID":"first","ClientStatus":"complete","CreateIndex":1,"ModifyIndex":2,"TaskStates":` + deadStartGone + `}]`,
+			"running", outcomeObservationNomadTaskStateProjection,
+		},
+		{
+			"an allocation that lost its contact while its task runs",
+			`[{"ID":"first","ClientStatus":"lost","ModifyIndex":2,"TaskStates":{"task":{"State":"running"}}}]`,
+			"running", outcomeObservationNomadTaskStateProjection,
+		},
+		{
+			"an allocation that lost its contact before its task started",
+			`[{"ID":"first","ClientStatus":"lost","ModifyIndex":2,"TaskStates":{"task":{"State":"pending","Events":[{"Type":"Received"}]}}}]`,
+			"submitted", outcomeObservationNomadTaskStateProjection,
+		},
+		{
+			"an allocation that lost its contact before it reported a task",
+			`[{"ID":"first","ClientStatus":"lost","ModifyIndex":2,"TaskStates":{}}]`,
+			"submitted", outcomeObservationNomadProjectedAllocation,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := Service{
+				cfg: minimalLifecycleConfig(t),
+				nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/v1/job/exec-run-0123456789abcdef":
+						_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+					case "/v1/job/exec-run-0123456789abcdef/allocations":
+						_, _ = w.Write([]byte(test.allocations))
+					default:
+						t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+					}
+				})),
+			}
+			result, err := service.Status(testCallerContext(), "run-0123456789abcdef")
+			if err != nil {
+				t.Fatalf("status: %+v", err)
+			}
+			if result.Status != test.wantStatus || result.Terminal || result.ExitCode != nil {
+				t.Fatalf("status result = %+v, want status %q terminal false", result, test.wantStatus)
+			}
+			if result.OutcomeEvidence.Observation != test.wantObservation {
+				t.Fatalf("outcome evidence = %+v, want observation %q", result.OutcomeEvidence, test.wantObservation)
+			}
+		})
+	}
+}
+
+// TestStatusDoesNotReturnToSubmittedAfterASecondAllocationIsPlaced checks
+// that a later status answer keeps running after Nomad has placed a second
+// allocation for a run whose task already started.
+func TestStatusDoesNotReturnToSubmittedAfterASecondAllocationIsPlaced(t *testing.T) {
+	const (
+		first = `{"ID":"first","ClientStatus":"running","CreateIndex":1,"ModifyIndex":2,` +
+			`"TaskStates":{"task":{"State":"running","Events":[{"Type":"Started"}]}}}`
+		second = `{"ID":"second","ClientStatus":"pending","CreateIndex":5,"ModifyIndex":4,` +
+			`"TaskStates":{"task":{"State":"pending"}}}`
+	)
+	var allocationReads atomic.Int32
+	service := Service{
+		cfg: minimalLifecycleConfig(t),
+		nomadClient: newTestNomadClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/job/exec-run-0123456789abcdef":
+				_, _ = w.Write([]byte(`{"ID":"exec-run-0123456789abcdef","Status":"running","ModifyIndex":10,` + testSubmitterJobMeta + `}`))
+			case "/v1/job/exec-run-0123456789abcdef/allocations":
+				if allocationReads.Add(1) == 1 {
+					_, _ = w.Write([]byte(`[` + first + `]`))
+					return
+				}
+				_, _ = w.Write([]byte(`[` + first + `,` + second + `]`))
+			default:
+				t.Fatalf("unexpected Nomad request %s %s", r.Method, r.URL.Path)
+			}
+		})),
+	}
+	before, err := service.Status(testCallerContext(), "run-0123456789abcdef")
+	if err != nil {
+		t.Fatalf("first status: %+v", err)
+	}
+	after, err := service.Status(testCallerContext(), "run-0123456789abcdef")
+	if err != nil {
+		t.Fatalf("second status: %+v", err)
+	}
+	if before.Status != "running" || after.Status != "running" || after.Terminal || after.ExitCode != nil {
+		t.Fatalf("status before = %+v, after = %+v; want running both times", before, after)
+	}
+	if before.LifecycleProjection == after.LifecycleProjection {
+		t.Fatalf("lifecycle projection did not change after the second allocation appeared: %+v", after.LifecycleProjection)
 	}
 }
 

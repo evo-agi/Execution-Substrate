@@ -185,7 +185,7 @@ func (s *Service) Status(ctx context.Context, runID string) (ExecutionStatusResu
 		result.OutcomeEvidence = statusOutcomeEvidence(outcomeObservationNomadJobProjection, result.LifecycleProjection, result.Terminal)
 		return result, nil
 	}
-	if !run.over {
+	if !run.over && allocation.anyTaskStartedOrRunning() {
 		result.Status = executionLifecycleStatusRunning
 	}
 	result.LifecycleProjection = lifecycleProjectionFromNomad(job.ModifyIndex, allocation.modifiedAt)
@@ -375,6 +375,23 @@ func (allocation nomadAllocation) starts() (started int, refused int) {
 func (allocation nomadAllocation) showsAStart() bool {
 	started, _ := allocation.starts()
 	return started > 0
+}
+
+// taskStartedOrRunning reports whether Nomad shows that the allocation's task
+// started, or says that it runs.
+func (allocation nomadAllocation) taskStartedOrRunning() bool {
+	return strings.TrimSpace(allocation.TaskStates[nomadTaskName].State) == "running" || allocation.showsAStart()
+}
+
+// anyTaskStartedOrRunning reports whether Nomad shows a start of one of the
+// run's allocations' task, or says that one runs.
+func (projected *projectedAllocation) anyTaskStartedOrRunning() bool {
+	for _, allocation := range projected.shown {
+		if allocation.taskStartedOrRunning() {
+			return true
+		}
+	}
+	return false
 }
 
 // hasTheStart reports whether one of the allocation's starts was the run's
