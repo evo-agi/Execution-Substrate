@@ -647,6 +647,10 @@ func TestRemoteAlphaVaultMigrationLeavesOutOnlyWhatASummaryMustNotHold(t *testin
 	if got := readJSONFile(t, path); !reflect.DeepEqual(got, want) {
 		t.Errorf("the summary is %v, want %v", got, want)
 	}
+	write(map[string]any{"text": "This is a governed execution proof."})
+	if output, err := check(""); err == nil || !strings.HasPrefix(output, "summary contains overclaim text matching ") {
+		t.Errorf("the check of a claim ended with %v and said %q, want a refusal", err, output)
+	}
 	// A name in the summary is the tool's own, so one like this means a fault.
 	write(map[string]any{"hvs.secretmaterial123456": "x"})
 	if output, err := check("leave_out"); err == nil || !strings.HasPrefix(output, "summary contains secret-like material matching ") {
