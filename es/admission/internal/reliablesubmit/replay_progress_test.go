@@ -1899,7 +1899,7 @@ func encodeProgressTreePayload(t *testing.T, root *progressTree) []byte {
 	return progressVectorPayload(values)
 }
 
-func invalidProgressTreeValue(kind byte) []byte {
+func invalidProgressTreeValue(kind byte, valid []byte) []byte {
 	switch kind {
 	case 's':
 		return []byte{0xff}
@@ -1908,7 +1908,7 @@ func invalidProgressTreeValue(kind byte) []byte {
 	case 'b':
 		return []byte{2}
 	case '1':
-		return []byte{1, 2}
+		return append(bytes.Clone(valid), 2)
 	case '2', '4', '8', 'd':
 		return []byte{1}
 	case 'o', 'q', 'm':
@@ -1937,7 +1937,7 @@ func TestPrivateReplayProgressStructureFieldRefusals(t *testing.T) {
 	}
 	var walk func(string, *progressTree)
 	walk = func(path string, node *progressTree) {
-		node.mutated, node.value = true, invalidProgressTreeValue(node.kind)
+		node.mutated, node.value = true, invalidProgressTreeValue(node.kind, encodeProgressTreeValue(t, node))
 		_, viewErr := progressView(context.Background(), encodeProgressTreePayload(t, root))
 		node.mutated, node.value = false, nil
 		if !errors.Is(viewErr, errReplayFormat) {
@@ -2237,6 +2237,12 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 		reject("plan_auth8", with(2, edit(rich[2], 14, func(p []replayField) {
 			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[8].value = []byte("x") })
 		}))),
+		reject("plan_auth7_value_two", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[7].value = []byte{2} })
+		}))),
+		reject("plan_auth8_value_two", with(2, edit(rich[2], 14, func(p []replayField) {
+			p[10].value = edit(p[10].value, 9, func(a []replayField) { a[8].value = []byte{2} })
+		}))),
 		reject("plan_job8", with(2, edit(rich[2], 14, func(p []replayField) {
 			p[13].value = edit(p[13].value, 17, func(job []replayField) { job[8].value = []byte{1} })
 		}))),
@@ -2262,6 +2268,7 @@ func TestPrivateReplayProgressNestedStructureTable(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := progressReplayFormat.parsePayload(tc.payload)
+			t.Logf("%s refusal: %v", tc.name, err)
 			replayRequireErr(t, err, errReplayFormat)
 		})
 	}

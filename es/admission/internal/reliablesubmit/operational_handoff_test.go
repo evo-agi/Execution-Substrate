@@ -1942,7 +1942,9 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 			raw  func() []byte
 		}{
 			{"short", func() []byte {
-				return raw(base, root)[:220]
+				prefixLength := len("ESOHSTG2") + len(p.original) + 4 + len(p.run) + len(p.intent) + len(project)
+				minimum := prefixLength + 13 + 2
+				return raw(base, root)[:minimum-1]
 			}},
 			{"tag", func() []byte {
 				return raw(entries(func(e []operationalStageTestEntry) {
@@ -1996,7 +1998,14 @@ func TestOperationalStagePreimageRules(t *testing.T) {
 		}
 		for _, row := range rows {
 			t.Run(row.name, func(t *testing.T) {
-				if proof, err := bind(row.raw()); err == nil || !errors.Is(err, errClaimStoreUnavailable) || proof != nil {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						t.Fatalf("stage binding panicked: %v", recovered)
+					}
+				}()
+				proof, err := bind(row.raw())
+				t.Logf("stage binding %s error: %v", row.name, err)
+				if err == nil || !errors.Is(err, errClaimStoreUnavailable) || proof != nil {
 					t.Fatalf("stage binding = %v", err)
 				}
 			})
@@ -3204,19 +3213,6 @@ func (s *retryingOperationalTurnStore) runOperationalTurn(ctx context.Context, t
 	return s.claimStore.runOperationalTurn(ctx, turn)
 }
 
-type recordOverrideClaimStore struct {
-	claimStore
-	override func(durableClaimRecord) durableClaimRecord
-}
-
-func (s *recordOverrideClaimStore) loadClaim(ctx context.Context, query loadClaimQuery) (durableClaimRecord, error) {
-	record, err := s.claimStore.loadClaim(ctx, query)
-	if err != nil || s.override == nil {
-		return record, err
-	}
-	return s.override(record), nil
-}
-
 func TestOperationalDNSNameLengthBoundary(t *testing.T) {
 	valid253 := strings.Join([]string{strings.Repeat("a", 63), strings.Repeat("b", 63),
 		strings.Repeat("c", 63), strings.Repeat("d", 61)}, ".")
@@ -3562,10 +3558,14 @@ func TestOperationalExpirySelectionRechecksRecordShape(t *testing.T) {
 			before := f.row(f.base)
 			original := f.c.base.store
 			mutate := tc.mutate
-			f.c.base.store = &recordOverrideClaimStore{claimStore: original, override: func(r durableClaimRecord) durableClaimRecord {
-				altered := r.clone()
+			f.c.base.store = &scriptedClaimStore{claimStore: original, loadFn: func(ctx context.Context, query loadClaimQuery) (durableClaimRecord, error) {
+				record, err := original.loadClaim(ctx, query)
+				if err != nil {
+					return record, err
+				}
+				altered := record.clone()
 				mutate(&altered)
-				return altered
+				return altered, nil
 			}}
 			selected, skips, reason := f.c.selectOperationalExpiry(ctx, future, 8, f.keys, f.expiryCheck())
 			f.c.base.store = original
