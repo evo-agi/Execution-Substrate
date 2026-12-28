@@ -52,14 +52,14 @@ ssh "$BOX_SSH" "sudo install -d -o root -g root -m 0755 '$TOOL_DIR' '$TOOL_DIR/i
 
 Expect no line from `git status`, the merged commit from `git log`, and two digests from your checkout. The two digests that the host prints must equal them. If they differ, stop.
 
-### 3. Find out which users the services run as
+### 3. Find out which users and groups the services run as
 
 ```bash
-ACCOUNTS="$(ssh "$BOX_SSH" 'for s in ags egs es; do u="$(systemctl show -p User --value $s.service)"; printf " --account %s=%s" $s "${u:-root}"; done')"
+ACCOUNTS="$(ssh "$BOX_SSH" 'for s in ags egs es; do u="$(systemctl show -p User --value $s.service)"; g="$(systemctl show -p Group --value $s.service)"; printf " --account %s=%s" $s "${u:-root}${g:+:$g}"; done')"
 echo "$ACCOUNTS"
 ```
 
-Expect one line like ` --account ags=ags --account egs=egs --account es=es`, or with `es=root`. Each service gets a private key for Vault that only root and its own user can read, so the names have to be right. A service that is not installed yet shows as `root`: write the name of the user it will run as in `ACCOUNTS` instead.
+Expect one line like ` --account ags=ags:ags --account egs=egs:egs --account es=es:es`, or with `es=root`. After the colon is the group, which is missing when the unit names none. Each service gets a private key for Vault that only root and its own group can read, so the names have to be right. A service that is not installed yet shows as `root`: write the user and the group it will run as in `ACCOUNTS` instead.
 
 Then look whether the ES on the host gives its runs a login for Vault:
 
@@ -205,7 +205,7 @@ NEW_STORE=''   # or '--new-store', see below
 ssh "$BOX_SSH" "sudo '$ROTATE' check $NEW_STORE"
 ```
 
-Expect `"result": "ready"`. The entries under `changes` say what will happen. Vault has then signed with both new keys, so a sealed Vault shows here, before a service stops. An agent can run both commands of this step, because no key is shown or asked for. Then:
+Expect `"result": "ready"`. The entries under `changes` say what will happen. Vault has then signed with both new keys, for the users and groups of the services and in the time that they wait, so a sealed Vault, a login that does not work and a slow Vault show here, before a service stops. An agent can run both commands of this step, because no key is shown or asked for. Then:
 
 ```bash
 UNIT="signing-key-rotation-$(date +%s)"
@@ -237,7 +237,7 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | Line | What to do |
 | --- | --- |
 | `[fail] Vault is open: it is sealed: run unseal` | step 7 |
-| `[fail] …: run configure` | step 8 |
+| `[fail] …: run configure`<br>`[fail] …: run this script's action configure` | step 8 |
 | `[fail] …: run unseal` | step 7 |
 | `[fail] <service> can do its work in Vault, and nothing else that was tried: …` | step 8. Someone has changed something in Vault: read the audit log (Notes) |
 | `[fail] going back did not work, look at vault.service: …` | the line says what failed. Put that right, then run step 4 again. If this script made the Vault from before, the next line names its configuration: step 9 |
@@ -275,11 +275,13 @@ The script ends with exit status 0 when everything is as it should be, 1 when so
 | `this needs a terminal: …` | use `ssh -t`, as in the steps |
 | `another run of this script is under way: …` | wait for it. If its window is gone, `sudo fuser -v /run/execution-substrate-vault-setup.lock` names it |
 | `<service> can use Vault, as the user <name>: …` | a wrong name in `ACCOUNTS` (step 3), or a folder above the files that this user cannot enter |
+| `… Vault took <number> seconds for the login and the signature, and the service waits 5. …` | the host or its disk is too slow for Vault at this moment, so the service would not start. `top` shows what else runs, and `journalctl -u vault` what Vault says about it. Run the step again when it is over |
 | `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, "When to use `--new-store`" |
 | `AGS and EGS could not sign with their new keys, so they would not start: …`<br>`could not ask the secret store whether AGS and EGS can sign with their newest keys: …` (step 13) | nothing was stopped or changed. The rest of the line says why, in the words of this table. If Vault is sealed, open it with the first command of step 7. Then run step 13 again |
 | `apply failed: …; result rolled_back_unhealthy; the secret store does not sign with the newest keys of AGS and EGS: …` (step 13) | Vault was closed or changed while the script ran. The old configurations are back, but AGS, EGS and ES do not run. The rest of the line says why, in the words of this table. If AGS and EGS had their keys in their configuration files until now, put the old programs back first, because the new ones refuse the old configurations. If Vault is sealed, do step 7, which also starts the services. Then run step 13 again, with the new programs in place |
 | `apply failed: …; result rolled_back_unhealthy; could not ask the secret store …` (step 13) | the same, but nobody knows yet whether Vault signs: step 6 says it |
 | `what vault_setup.sh wrote about the secret store changed while the keys were tried, …` (step 13) | somebody ran `vault_setup.sh` at the same moment. Nothing was stopped or changed. Find out what they did, then run step 13 again |
+| `cannot tell which keys the rotation with the backup <folder> took from AGS and EGS: …` (step 13) | its `es.json` or `manifest.json` is damaged or gone, or somebody changed it. Put both back from a copy of the folder. If there is none, compare the last key in `/etc/execution-substrate/secret-store/ags.json` and `egs.json` with those that you know to be given up, and only then move the folder away, as the line says |
 | `<service>.json would get <key> again, the key that the rotation with the backup <folder> replaced: …` (step 13) | this Vault is an earlier one that has no newer key for the service: do step 12, then step 13 again |
 
 One more line comes from another script. `scripts/remote_alpha_host_firewall.sh --probe` still expects that a container can reach Vault, so it prints `FAIL vault` and `FAIL host to Vault source: unknown` once the new Vault runs. That is as it should be: containers cannot reach the new Vault. Every other line of the probe has to say `PASS`.

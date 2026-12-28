@@ -53,7 +53,8 @@ AGS and EGS listen only once the store has signed with the key their config
 names, so both answering after the restart shows that the new keys work. A
 store that is sealed or does not take their login would show only then, with
 the services stopped. So check and apply have `scripts/vault_setup.sh check
---newest-signing-keys` try both keys first, as the users that the units name.
+--newest-signing-keys` try both keys first, as the users and the groups that
+the units name, and with all that the services ask for when they start.
 The keys that it tried are those that apply writes: both read the same files,
 and the rotation refuses when they changed meanwhile. When the services do not
 come back after a rollback, the store is asked about its newest keys again, and
@@ -635,10 +636,12 @@ def systemctl(*args, check=True):
     return proc.stdout.decode(errors="replace")
 
 
-def unit_user(unit):
-    """The user that unit's service runs as."""
-    lines = systemctl("show", f"{unit}.service", "-p", "User").splitlines()
-    return next((line[len("User="):] for line in lines if line.startswith("User=")), "") or "root"
+def unit_account(unit):
+    """The user that unit's service runs as, and the group if the unit names
+    one, as vault_setup.sh takes them."""
+    lines = systemctl("show", f"{unit}.service", "-p", "User,Group").splitlines()
+    named = dict(line.split("=", 1) for line in lines if "=" in line)
+    return (named.get("User") or "root") + (f":{named['Group']}" if named.get("Group") else "")
 
 
 STORE_NOT_ASKED = "could not ask the secret store whether AGS and EGS can sign with their newest keys: "
@@ -650,7 +653,7 @@ def store_fault():
     script = program("VAULT_SETUP", None if test_mode() else os.path.join(SCRIPTS_DIR, "vault_setup.sh"))
     if script is None:
         raise Refusal("a test has to name what stands in for scripts/vault_setup.sh")
-    accounts = [word for role, _ in STORE_SETTINGS for word in ("--account", f"{role}={unit_user(role)}")]
+    accounts = [word for role, _ in STORE_SETTINGS for word in ("--account", f"{role}={unit_account(role)}")]
     proc = run([script, "check", "--newest-signing-keys", *accounts], timeout=STORE_TRY_SECONDS)
     if proc.returncode == 0:
         return ""
@@ -1337,32 +1340,57 @@ def backup_entries():
     return [(name, os.path.join(root, name)) for name in names]
 
 
+def keys_before(path, shown):
+    """The public keys of AGS and EGS, by role, from before the rotation with
+    the backup folder path: ES trusted exactly these (consistency_problems).
+    Its es.json has no private key, so it stays when the operator deletes the
+    copies that have one. Damage must not pass for another key, so it has to
+    be the copy that the manifest describes."""
+    source = f"{shown}/es.json"
+    data, _ = read_regular_file(os.path.join(path, "es.json"), shown=source)
+    try:
+        described = [entry["sha256"] for entry in recorded(path, BACKUP_MANIFEST, shown)["files"] if entry["copy"] == "es.json"]
+    except (KeyError, TypeError):
+        described = []
+    if described != [sha256_hex(data)]:
+        raise Refusal(f"{source} is not the copy that {BACKUP_MANIFEST} there describes")
+    try:
+        keys = {role: parse_strict(data, source)["verification"][entry]["public_key_hex"] for entry, role in VERIFICATION_FROM}
+    except (KeyError, TypeError):
+        keys = {}
+    if not keys or not all(is_hex(key, 64) for key in keys.values()):
+        raise Refusal(f"{source} does not name the keys of AGS and EGS")
+    return keys
+
+
 def given_up_problems(new):
     """Keys that a service would get and that an earlier rotation took from
-    it: each backup holds the configs, and so the keys, from before its
-    rotation. That is so after a way back to an earlier store. EGS keeps no
-    list of the EGS keys that are given up, and its list of AGS keys has IDs,
-    which can have been given by hand."""
-    problems = []
-    for role, signer in new.items():
-        for name, path in backup_entries():
-            shown = os.path.join(BACKUP_ROOT, name)
-            try:
-                config = recorded(path, f"{role}.json", shown)
-                if config is None:
-                    continue  # deleted, as the page allows for a copy with a private key
-                before = config["signer"]["public_key_hex"]
-            except (Refusal, KeyError, TypeError) as exc:
-                problems.append(f"cannot tell which key the rotation with the backup {shown} took from {role.upper()}: "
-                                + (str(exc) if isinstance(exc, Refusal) else f"{shown}/{role}.json names no signing key")
-                                + f"; put that file right, or move {shown} out of {BACKUP_ROOT}")
-                continue
-            if before == signer["public_key_hex"]:
-                problems.append(f"{role}.json would get {signer['key_name']} again, the key that the rotation with the "
-                                f"backup {shown} replaced: make another with "
-                                f"`scripts/vault_setup.sh configure --new-signing-key {role}`")
-                break
-    return problems
+    it, as each backup says. That is so after a way back to an earlier store.
+    EGS keeps no list of the EGS keys that are given up, and its list of AGS
+    keys has IDs, which can have been given by hand."""
+    problems, again = [], {}
+    for name, path in backup_entries():
+        if name.startswith(INCOMPLETE_PREFIX) or not has_end(path):
+            continue  # refused already (unfinished_problems)
+        shown = os.path.join(BACKUP_ROOT, name)
+        try:
+            before = keys_before(path, shown)
+        except Refusal as exc:
+            problems.append(f"cannot tell which keys the rotation with the backup {shown} took from AGS and EGS: {exc}; put "
+                            f"that right. If nobody can, move {shown} out of {BACKUP_ROOT}, and see for yourself that "
+                            "neither service gets such a key again: no check can refuse it then")
+            continue
+        for role, signer in new.items():
+            if before[role] == signer["public_key_hex"]:
+                again.setdefault(role, shown)
+    return problems + [f"{role}.json would get {new[role]['key_name']} again, the key that the rotation with the backup "
+                       f"{shown} replaced: make another with `scripts/vault_setup.sh configure --new-signing-key {role}`"
+                       for role, shown in again.items()]
+
+
+def has_end(path):
+    """Whether an apply or a rollback recorded its end in the backup folder path."""
+    return any(os.path.lexists(os.path.join(path, name)) for name in (SUMMARY, ROLLBACK_RECORD))
 
 
 def recorded(path, name, shown):
@@ -1371,6 +1399,10 @@ def recorded(path, name, shown):
         return None
     data, _ = read_regular_file(os.path.join(path, name), shown=os.path.join(shown, name))
     return parse_strict(data, os.path.join(shown, name))
+
+
+# What apply and rollback can record as their result.
+ENDS = ("rotated", "rolled_back", "rolled_back_unhealthy", "rollback_failed")
 
 
 def last_outcome(path, shown):
@@ -1400,7 +1432,7 @@ def unfinished_problems():
             problems.append(f"{shown} is the backup of an apply that stopped before it changed anything; "
                             f"`rollback --backup-dir {shown}` removes it")
             continue
-        if not os.path.lexists(os.path.join(path, SUMMARY)) and not os.path.lexists(os.path.join(path, ROLLBACK_RECORD)):
+        if not has_end(path):
             problems.append(f"a rotation did not finish (it was stopped, or its summary could not be written): its "
                             f"backup is {shown}; " + rollback_advice(path, shown, "puts that backup back"))
             continue
@@ -1415,6 +1447,9 @@ def unfinished_problems():
         elif result == "rollback_failed":
             problems.append(f"the last rollback of {shown} could not put everything back (rollback_failed); "
                             + rollback_advice(path, shown, "tries again", or_settle=True))
+        elif result not in ENDS:
+            problems.append(f"the last record of {shown} does not say how its rotation or rollback ended; put that file "
+                            f"right, or, once the host is settled by hand, move {shown} out of {BACKUP_ROOT}")
     return problems
 
 
@@ -2338,8 +2373,7 @@ def cmd_rollback(args):
         # finish, then a failed one. Each says to put the backup's copy back
         # by hand first, as check does (Opus re-check 27 of ES PR #88, R27-1
         # and O27-1; re-check 24, Sonnet O24-1).
-        if not os.path.lexists(os.path.join(backup_dir, SUMMARY)) and \
-                not os.path.lexists(os.path.join(backup_dir, ROLLBACK_RECORD)):
+        if not has_end(backup_dir):
             # A config changed after the rotation that made this backup was
             # stopped: a unit wrote it when the rotation restarted it, or a
             # hand edit.

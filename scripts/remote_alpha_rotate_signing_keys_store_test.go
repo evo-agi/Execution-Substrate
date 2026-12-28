@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,6 +38,11 @@ func TestSigningKeyRotationTriesTheNewKeysBeforeItStopsAService(t *testing.T) {
 			h.markWith("user-ags", "sealer")
 			h.markWith("user-egs", "")
 		}, nil, "--account ags=sealer --account egs=root"},
+		"services with groups": {func(h *rotationHost) {
+			h.markWith("group-ags", "seals")
+			h.markWith("user-egs", "")
+			h.markWith("group-egs", "996")
+		}, nil, "--account ags=ags:seals --account egs=root:996"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -139,7 +145,9 @@ func TestSigningKeyRotationTriesTheKeysInVault(t *testing.T) {
 // earlier store, the newest key there can be one that a rotation has replaced,
 // for example because somebody else had it. EGS's list of revoked AGS keys
 // does not show that for an EGS key, nor for an AGS key whose ID was given by
-// hand, as in the example configuration.
+// hand, as in the example configuration. Every backup counts, not the latest
+// alone, and also one whose copies of AGS's and EGS's configuration are damaged
+// or were deleted by the operator.
 func TestSigningKeyRotationTakesNoKeyBackThatItReplaced(t *testing.T) {
 	t.Parallel()
 
@@ -156,23 +164,28 @@ func TestSigningKeyRotationTakesNoKeyBackThatItReplaced(t *testing.T) {
 		t.Fatalf("apply --new-store exit %d problems %v\nstderr %s", code, report["problems"], stderr)
 	}
 	backup := "/" + rotationBackupRoot + "/" + filepath.Base(report["backup_dir"].(string))
-	// An older backup, without the copies that held private keys.
-	older := h.path(rotationBackupRoot + "/20260101T000000Z-ags-0123456789abcdef")
-	if err := os.Mkdir(older, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(older, "summary.json"), []byte("{\"result\": \"rotated\"}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	h.makeNextKeys()
+	h.apply()
 	if err := os.Remove(filepath.Join(h.state, "calls.log")); err != nil {
 		t.Fatal(err)
 	}
 	for role, doc := range earlier {
 		h.writeJSON(rotationStorePaths[role], doc, 0o644)
 	}
-	for _, role := range []string{"ags", "egs"} {
-		h.refuses(role+".json would get "+role+"-signing-1 again, the key that the rotation with the backup "+backup+
-			" replaced: make another with `scripts/vault_setup.sh configure --new-signing-key "+role+"`", "check", "--new-store")
+	for _, change := range []func(path string) error{
+		func(string) error { return nil },
+		func(path string) error {
+			return os.WriteFile(path, []byte(`{"signer": {"public_key_hex": ""}}`), 0o600)
+		},
+		func(path string) error { return os.Remove(path) },
+	} {
+		for _, role := range []string{"ags", "egs"} {
+			if err := change(h.path(backup + "/" + role + ".json")); err != nil {
+				t.Fatal(err)
+			}
+			h.refuses(role+".json would get "+role+"-signing-1 again, the key that the rotation with the backup "+backup+
+				" replaced: make another with `scripts/vault_setup.sh configure --new-signing-key "+role+"`", "check", "--new-store")
+		}
 	}
 	h.makeNextKey("ags")
 	h.refuses("egs.json would get egs-signing-1 again", "apply", "--new-store")
@@ -183,40 +196,125 @@ func TestSigningKeyRotationTakesNoKeyBackThatItReplaced(t *testing.T) {
 	}
 }
 
-// TestSigningKeyRotationNamesACopyThatDoesNotSayWhichKeyItHolds: such a copy
-// could be the one of the key that a service would get again.
-func TestSigningKeyRotationNamesACopyThatDoesNotSayWhichKeyItHolds(t *testing.T) {
+// TestSigningKeyRotationNamesABackupThatDoesNotSayWhichKeysTheServicesHad: a
+// key that a service would get again could be among them. Damage must not make
+// one look like another key.
+func TestSigningKeyRotationNamesABackupThatDoesNotSayWhichKeysTheServicesHad(t *testing.T) {
+	t.Parallel()
+
+	h := newRotationHost(t)
+	backup := "/" + rotationBackupRoot + "/" + filepath.Base(h.apply()["backup_dir"].(string))
+	copied, manifest := backup+"/es.json", backup+"/manifest.json"
+	whole := map[string]string{copied: mustRead(t, h.path(copied)), manifest: mustRead(t, h.path(manifest))}
+	h.requireReady()
+	if err := os.Remove(filepath.Join(h.state, "calls.log")); err != nil {
+		t.Fatal(err)
+	}
+	put := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(h.path(name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireRefusals := func(why string) {
+		t.Helper()
+		for _, command := range []string{"check", "apply"} {
+			h.refuses("[cannot tell which keys the rotation with the backup "+backup+" took from AGS and EGS: "+why+
+				"; put that right. If nobody can, move "+backup+" out of /"+rotationBackupRoot+
+				", and see for yourself that neither service gets such a key again: no check can refuse it then]", command)
+		}
+	}
+	var doc struct {
+		Verification map[string]struct {
+			PublicKeyHex string `json:"public_key_hex"`
+		} `json:"verification"`
+	}
+	if err := json.Unmarshal([]byte(whole[copied]), &doc); err != nil {
+		t.Fatal(err)
+	}
+	key := doc.Verification["trust_model"].PublicKeyHex
+	other := "0" + key[1:]
+	if other == key {
+		other = "1" + key[1:]
+	}
+
+	const notThatCopy = "/es.json is not the copy that manifest.json there describes"
+	for _, damaged := range []string{"", key[:62], strings.ToUpper(key), other} {
+		put(copied, strings.ReplaceAll(whole[copied], key, damaged))
+		requireRefusals(backup + notThatCopy)
+	}
+	put(copied, whole[copied][:len(whole[copied])/2])
+	requireRefusals(backup + notThatCopy)
+	put(copied, whole[copied])
+	for _, damaged := range []string{"{}", `{"files": 1}`, `{"files": [1]}`, strings.ReplaceAll(whole[manifest], "es.json", "other.json")} {
+		put(manifest, damaged)
+		requireRefusals(backup + notThatCopy)
+	}
+	// Copies that their manifest describes, and that never named both keys.
+	for _, content := range []string{"{}", `{"verification": null}`, strings.ReplaceAll(whole[copied], "trust_model", "other"),
+		strings.ReplaceAll(whole[copied], key, ""), strings.ReplaceAll(whole[copied], key, strings.ToUpper(key))} {
+		put(copied, content)
+		put(manifest, strings.ReplaceAll(whole[manifest], sha256Hex([]byte(whole[copied])), sha256Hex([]byte(content))))
+		requireRefusals(copied + " does not name the keys of AGS and EGS")
+	}
+	put(manifest, whole[manifest])
+	if err := os.Remove(h.path(copied)); err != nil {
+		t.Fatal(err)
+	}
+	requireRefusals("cannot open " + copied + ": No such file or directory")
+	put(copied, whole[copied])
+	h.requireReady()
+}
+
+// TestSigningKeyRotationNamesARecordThatDoesNotSayHowItEnded: a rotation that
+// did not put everything back must not pass for one that did.
+func TestSigningKeyRotationNamesARecordThatDoesNotSayHowItEnded(t *testing.T) {
 	t.Parallel()
 
 	h := newRotationHost(t)
 	backup := "/" + rotationBackupRoot + "/" + filepath.Base(h.apply()["backup_dir"].(string))
 	h.makeNextKeys()
-	h.requireReady()
 	if err := os.Remove(filepath.Join(h.state, "calls.log")); err != nil {
 		t.Fatal(err)
 	}
-	for _, role := range []string{"ags", "egs"} {
-		file := backup + "/" + role + ".json"
-		whole := mustRead(t, h.path(file))
-		for content, why := range map[string]string{
-			whole[:len(whole)/2]:                  file + " is not JSON that every service reads the same way: ",
-			"{}":                                  file + " names no signing key; ",
-			`{"signer": null}`:                    file + " names no signing key; ",
-			`{"signer": {"key_id": "ags-local"}}`: file + " names no signing key; ",
-		} {
-			if err := os.WriteFile(h.path(file), []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			for _, command := range []string{"check", "apply"} {
-				h.refuses("cannot tell which key the rotation with the backup "+backup+" took from "+strings.ToUpper(role)+": "+why, command)
-				h.refuses("; put that file right, or move "+backup+" out of /"+rotationBackupRoot, command)
-			}
-		}
-		if err := os.WriteFile(h.path(file), []byte(whole), 0o600); err != nil {
+	summary := h.path(backup + "/summary.json")
+	whole := mustRead(t, summary)
+	for _, result := range []string{`""`, "null", `"rollback_faile"`, `["rotated"]`} {
+		if err := os.WriteFile(summary, []byte(strings.Replace(whole, `"result": "rotated"`, `"result": `+result, 1)), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		for _, command := range []string{"check", "apply"} {
+			h.refuses("[the last record of "+backup+" does not say how its rotation or rollback ended; put that file right, or, once the host is settled by hand, move "+
+				backup+" out of /"+rotationBackupRoot+"]", command)
+		}
+	}
+	if err := os.WriteFile(summary, []byte(whole), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	h.requireReady()
+}
+
+// TestSigningKeyRotationGivesOneAdviceForABackupWithoutAnEnd: no rotation used
+// it, or its end is not known. What it says about keys comes later.
+func TestSigningKeyRotationGivesOneAdviceForABackupWithoutAnEnd(t *testing.T) {
+	t.Parallel()
+
+	h := newRotationHost(t)
+	folder := h.path(rotationBackupRoot + "/.incomplete-20260101T000000Z-ags-0123456789abcdef")
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "egs.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.refuses("removes it]", "check")
+	if err := os.RemoveAll(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.path(rotationBackupRoot+"/notes"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.refuses("move /"+rotationBackupRoot+"/notes out of /"+rotationBackupRoot+"]", "check")
 }
 
 // TestSigningKeyRotationSaysWhenTheStoreKeepsTheServicesDown: a store that is

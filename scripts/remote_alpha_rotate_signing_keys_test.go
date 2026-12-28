@@ -48,8 +48,8 @@ const (
 //     here, as ARS reads its index when it starts;
 //   - execstart-<unit>: show prints this file instead of the unit's usual
 //     ExecStart;
-//   - user-<unit>: show says that the unit runs as this user, not as one named
-//     like the unit;
+//   - user-<unit>, group-<unit>: show says that the unit names this user, not
+//     one named like the unit, and this group, not none;
 //   - fail-<verb>-<unit>-once and fail-<verb>-<unit>-always: the job fails,
 //     and leaves the unit as systemd would: running after a failed stop,
 //     stopped after a failed start or restart;
@@ -151,7 +151,9 @@ case "$1" in
       elif [[ -e "$s/mainpid-$u" ]]; then echo "MainPID=$(cat "$s/mainpid-$u")"
       elif [[ -e "$s/inactive-$u" ]]; then echo MainPID=0
       else echo "MainPID=$(main_pid "$u")"; fi
-    elif [[ "${4:-}" == User ]]; then echo "User=$(cat "$s/user-$u" 2>/dev/null || echo "$u")"
+    elif [[ "${4:-}" == User,Group ]]; then
+      echo "User=$(cat "$s/user-$u" 2>/dev/null || echo "$u")"
+      echo "Group=$(cat "$s/group-$u" 2>/dev/null)"
     elif [[ -e "$s/execstart-$u" ]]; then cat "$s/execstart-$u"; else
       echo "ExecStart={ path=/usr/local/lib/execution-substrate/bin/$u ; argv[]=/usr/local/lib/execution-substrate/bin/$u -config /etc/execution-substrate/$u.json ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
     fi ;;
@@ -271,13 +273,18 @@ answer "$body" "$code"
 `
 
 // The fake vault_setup.sh logs its arguments. It says that all is well, or,
-// with store-says in the state folder, what that file holds, and fails.
+// with store-says in the state folder, what that file holds, and fails. As the
+// real one does, it says on stderr what ended it.
 const rotationFakeVaultSetup = `#!/usr/bin/env bash
 set -u
 s=%q
 echo "vault_setup $*" >> "$s/calls.log"
-if [[ -e "$s/store-says" ]]; then cat "$s/store-says"; exit 1; fi
-echo "Result: everything is as it should be"
+if [[ -e "$s/store-says" ]]; then
+  grep -v '^vault setup: ' "$s/store-says"
+  grep '^vault setup: ' "$s/store-says" >&2
+  exit 1
+fi
+echo "Result: AGS and EGS can sign with their newest keys"
 `
 
 type rotationHost struct {

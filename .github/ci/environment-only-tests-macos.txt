@@ -212,7 +212,9 @@ skips-itself execution-substrate/scripts TestVaultSetupRefusesSharedAccountsAsRo
 skips-itself execution-substrate/scripts TestVaultSetupRenewsCertificates
 skips-itself execution-substrate/scripts TestVaultSetupSeesThatVaultCannotReadItsFilesAsRoot
 skips-itself execution-substrate/scripts TestVaultSetupStopsWhileItWaits
+skips-itself execution-substrate/scripts TestVaultSetupTriesASlowVault
 skips-itself execution-substrate/scripts TestVaultSetupTriesTheNewestSigningKeys
+skips-itself execution-substrate/scripts TestVaultSetupTriesWhatAServiceAsksForWhenItStarts
 
 # The ES upgrade against a real Nomad, which the test starts on the box's own
 # nomad.hcl. That config's client settings are Linux's, so the test skips

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """Set up, open and check the Vault that keeps the services' secrets.
 
-usage: vault_setup.py init|configure|unseal|check [--account SERVICE=USER]...
+usage: vault_setup.py init|configure|unseal|check [--account SERVICE=USER[:GROUP]]...
        vault_setup.py configure --new-signing-key ags|egs... [--account ...]...
        vault_setup.py check --newest-signing-keys [--account ...]...
 
@@ -27,7 +27,9 @@ talks to Vault only at 127.0.0.1, over TLS, trusting only the CA it made.
              Only configure, which has a root token, compares all rights.
              Asks for nothing and changes nothing. With --newest-signing-keys
              it says only whether each service that signs can do so with its
-             newest key, which it may not use yet.
+             newest key, which it may not use yet. For that the files, the
+             token and Vault's speed have to be what the service takes when it
+             starts.
 
 Nothing secret is printed, logged, written to a file or put on a command line,
 except the private keys of the login certificates and of Vault's own
@@ -128,6 +130,9 @@ class Layout:
 SERVER_NAME = "127.0.0.1"
 AUDIT_DEVICE = "stdout"
 ROLE_TOKEN_SECONDS = 60
+# How long a service waits for Vault, for its login and the request after it
+# together (timeout_seconds in its settings).
+SERVICE_TIMEOUT_SECONDS = 5
 PROBE_TEXT = b"execution-substrate: this signature only shows that the setup of Vault works"
 UNSEAL_KEY = re.compile(r"[A-Za-z0-9+/]{43}=", re.ASCII)
 DATA_FOLDER = re.compile(r'^  path    = "([^"\n]+)"$', re.MULTILINE)
@@ -460,8 +465,9 @@ class Terminal:
 
 
 class Vault:
-    def __init__(self, L: Layout) -> None:
+    def __init__(self, L: Layout, timeout: int = 30) -> None:
         self.L = L
+        self.timeout = timeout  # for each step of a request
         self.token = ""
 
     def request(self, method: str, path: str, body: dict | None = None, token: str = "",
@@ -473,7 +479,7 @@ class Vault:
                 context.load_cert_chain(*login)
         except (OSError, ssl.SSLError) as exc:
             raise Failure(f"the certificate files for Vault cannot be used: {getattr(exc, 'strerror', None) or exc}") from None
-        connection = http.client.HTTPSConnection("127.0.0.1", self.L.port, timeout=30, context=context)
+        connection = http.client.HTTPSConnection("127.0.0.1", self.L.port, timeout=self.timeout, context=context)
         try:
             headers = {"X-Vault-Request": "true"}
             if token or self.token:
@@ -608,6 +614,15 @@ def root_access(vault: Vault, token: str):
 # --- certificates -----------------------------------------------------------
 
 
+ONE_CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+-----END CERTIFICATE-----\n")
+
+
+def more_than_a_certificate(*paths: str) -> str:
+    """The first of paths that holds something else than one certificate, or
+    ''. openssl and Python pass over some of that. The services do not."""
+    return next((f"{path} is not exactly one certificate" for path in paths if not ONE_CERTIFICATE.fullmatch(read_file(path) or b"")), "")
+
+
 def certificate_problem(L: Layout, files: tuple[str, str, str], san: str) -> str:
     """What is wrong with a certificate made by make_certificate, or ''.
     files are those of its CA, the certificate and its private key."""
@@ -615,6 +630,9 @@ def certificate_problem(L: Layout, files: tuple[str, str, str], san: str) -> str
     for path in files:
         if read_file(path) is None:
             return f"{path} is missing"
+    more = more_than_a_certificate(ca, certificate)
+    if more:
+        return more
     if run([L.openssl, "verify", "-CAfile", ca, "-no-CApath", "-no-CAstore", certificate], check=False).returncode != 0:
         return f"{certificate} is not valid under {ca}"
     if run([L.openssl, "x509", "-noout", "-in", certificate, "-checkend", str(L.renew_days * 86400)], check=False).returncode != 0:
@@ -732,11 +750,23 @@ def seconds_since_1970(text: str) -> float:
         return 0
 
 
-def find_account(name: str) -> pwd.struct_passwd:
+def find_account(name: str, group: str = "") -> pwd.struct_passwd:
+    """The account that a unit's User= and Group= name. Each can be a number.
+    Without group it has the user's own."""
+    def is_number(text: str) -> bool:
+        return text.isascii() and text.isdigit()
+
     try:
-        return pwd.getpwnam(name)
+        account = pwd.getpwuid(int(name)) if is_number(name) else pwd.getpwnam(name)
     except KeyError:
         raise Failure(f"the user {name} does not exist on this host") from None
+    if not group:
+        return account
+    try:
+        gid = (grp.getgrgid(int(group)) if is_number(group) else grp.getgrnam(group)).gr_gid
+    except KeyError:
+        raise Failure(f"the group {group} does not exist on this host") from None
+    return pwd.struct_passwd((*account[:3], gid, *account[4:]))
 
 
 def systemd_says(L: Layout, names: tuple[str, ...], *unit: str) -> dict[str, str]:
@@ -1419,7 +1449,7 @@ def settings_text(L: Layout, service: Service, keys: list[dict], unfinished: str
             "client_cert_file": certificate,
             "client_key_file": key,
             "role": service.name,
-            "timeout_seconds": 5,
+            "timeout_seconds": SERVICE_TIMEOUT_SECONDS,
         },
         "signing_keys": keys,
     }
@@ -1471,38 +1501,81 @@ def log_in(vault: Vault, service: Service, login: tuple[str, str]) -> dict:
     return document
 
 
-def try_signing_key(L: Layout, service: Service, key: str) -> str:
-    """Log in as the service and have Vault sign with key."""
-    vault = Vault(L)
-    vault.token = log_in(vault, service, login_files(L, service)[1:])["auth"]["client_token"]
-    status, document = vault.request("POST", f"transit/sign/{key}", {"input": base64.b64encode(PROBE_TEXT).decode("ascii")})
-    if status != 200:
-        raise Failure(f"Vault refused the signature with HTTP {status}: run this script's action configure")
-    return document["data"]["signature"]
-
-
-def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dict:
-    """Log in as the service and try what it may do, and a list of things that
-    it may not. Those are made so that they change nothing where they are
-    allowed by mistake."""
-    vault = Vault(L)
-    login = login_files(L, service)[1:]
-    document = log_in(vault, service, login)
-    auth = document["auth"]
-    token = auth["client_token"]
-    wrong, signatures = [], {}
-    # The services' client takes no other token.
+def token_problems(service: Service, auth: dict) -> list[str]:
+    """What is wrong with the token that the service's login gave. The
+    services' client refuses most other tokens too."""
+    wrong = []
     if auth["token_type"] != "batch" or auth["lease_duration"] != ROLE_TOKEN_SECONDS:
         wrong.append(f"its login gives a {auth['token_type']} token for {auth['lease_duration']} seconds, not a batch token for {ROLE_TOKEN_SECONDS}")
     # Vault names every policy of the token here, whoever gave it.
     if auth["policies"] != [service.name]:
         wrong.append(f"its login gives the policies {', '.join(auth['policies'] or ['(none)'])}, not only {service.name}")
+    return wrong
 
-    def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> dict:
-        found, answer = vault.request(method, path, body, token=token)
+
+def shared_files_problem(L: Layout) -> str:
+    """Why no service would take Vault's CA from the folder that they share,
+    or ''."""
+    try:
+        require_trusted_folder(L, L.services_dir)
+    except Failure as exc:
+        return str(exc)
+    return public_files_problem(L, L.server_ca) or more_than_a_certificate(L.server_ca)
+
+
+def login_problem(L: Layout, service: Service, account: pwd.struct_passwd) -> str:
+    """What is wrong with the files that the service logs in with, or ''."""
+    files = login_files(L, service)
+    return (certificate_problem(L, files, login_san(service))
+            or rights_problem(L, files[2], PRIVATE_KEY_MODE, account.pw_gid)
+            or public_files_problem(L, *files[:2]))
+
+
+def try_signing_key(L: Layout, service: Service, key: str) -> str:
+    """Log in as the service and have Vault sign with key. A service does the
+    same when it starts (internal/secretstore/vault), and what its client
+    refuses is refused here: another kind of token, and a Vault that is slow."""
+    vault, started = Vault(L, SERVICE_TIMEOUT_SECONDS), time.monotonic()
+    auth = log_in(vault, service, login_files(L, service)[1:])["auth"]
+    wrong = token_problems(service, auth)
+    if wrong:
+        raise Failure(f"{'; '.join(wrong)}: run this script's action configure")
+    vault.token = auth["client_token"]
+    status, document = vault.request("POST", f"transit/sign/{key}", {"input": base64.b64encode(PROBE_TEXT).decode("ascii")})
+    if status != 200:
+        raise Failure(f"Vault refused the signature with HTTP {status}: run this script's action configure")
+    took = time.monotonic() - started
+    if took > SERVICE_TIMEOUT_SECONDS:
+        raise Failure(f"Vault took {took:.1f} seconds for the login and the signature, and the service waits {SERVICE_TIMEOUT_SECONDS}. "
+                      f"See: journalctl -u {L.unit}")
+    return document["data"]["signature"]
+
+
+def signing_problem(L: Layout, service: Service, account: pwd.struct_passwd, key: dict) -> str:
+    """Why the service, as account, could not sign with key, or ''."""
+    try:
+        signature = as_account(account, lambda: try_signing_key(L, service, key["name"]))
+    except Failure as exc:
+        return str(exc)
+    if not signature_is_good(L, key["public_key_hex"], signature):
+        return f"the signature does not fit the public key in {settings_file(L, service)}"
+    return ""
+
+
+def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dict:
+    """Log in as the service and try what it may do besides signing, and a
+    list of things that it may not. Those are made so that they change nothing
+    where they are allowed by mistake."""
+    vault = Vault(L)
+    login = login_files(L, service)[1:]
+    document = log_in(vault, service, login)
+    token = document["auth"]["client_token"]
+    wrong = token_problems(service, document["auth"])
+
+    def expect(wanted: int, what: str, method: str, path: str, body: dict | None = None) -> None:
+        found = vault.request(method, path, body, token=token)[0]
         if found != wanted:
             wrong.append(f"{what}: HTTP {found}, not {wanted}")
-        return answer
 
     for other in SERVICES:
         if other != service:
@@ -1510,10 +1583,8 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
             if found not in (400, 403):
                 wrong.append(f"log in as {other.name}: HTTP {found}, not 400 or 403")
         for key in keys[other.name]:
-            answer = expect(200 if other == service else 403, f"sign with {key['name']}", "POST", f"transit/sign/{key['name']}",
-                            {"input": base64.b64encode(PROBE_TEXT).decode("ascii")})
-            if other == service:
-                signatures[key["name"]] = answer.get("data", {}).get("signature", "")
+            if other != service:
+                expect(403, f"sign with {key['name']}", "POST", f"transit/sign/{key['name']}", {"input": base64.b64encode(PROBE_TEXT).decode("ascii")})
             expect(403, f"change the settings of {key['name']}", "POST", f"transit/keys/{key['name']}/config", {})
             expect(403, f"export {key['name']}", "GET", f"transit/export/signing-key/{key['name']}")
             expect(403, f"back {key['name']} up", "GET", f"transit/backup/{key['name']}")
@@ -1526,16 +1597,21 @@ def try_service(L: Layout, service: Service, keys: dict[str, list[dict]]) -> dic
     expect(403, "list the secrets", "GET", "secrets/metadata?list=true")
     expect(403, "list the audit logs", "GET", "sys/audit")
     expect(403, "look at its own token", "GET", "auth/token/lookup-self")
-    return {"wrong": wrong, "signatures": signatures, "request_id": document["request_id"]}
+    return {"wrong": wrong, "request_id": document["request_id"]}
 
 
-def signature_is_good(L: Layout, public_key_hex: str, signature: str) -> bool:
+# The 64 bytes of an Ed25519 signature, made with the key's first version.
+SIGNATURE = re.compile(r"vault:v1:([A-Za-z0-9+/]{86}==)")
+
+
+def signature_is_good(L: Layout, public_key_hex: str, signature: object) -> bool:
     # The fixed start of an Ed25519 public key in DER (RFC 8410).
     der = bytes.fromhex("302a300506032b6570032100") + bytes.fromhex(public_key_hex)
-    if not signature.startswith("vault:v1:"):
+    found = SIGNATURE.fullmatch(signature) if isinstance(signature, str) else None
+    if found is None:
         return False
     with tempfile.TemporaryDirectory(prefix="execution-substrate-vault-", dir=L.scratch_parent) as scratch:
-        for name, data in (("key", der), ("text", PROBE_TEXT), ("signature", base64.b64decode(signature.removeprefix("vault:v1:")))):
+        for name, data in (("key", der), ("text", PROBE_TEXT), ("signature", base64.b64decode(found.group(1)))):
             with open(os.path.join(scratch, name), "wb") as handle:
                 handle.write(data)
         return run([L.openssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", f"{scratch}/key", "-rawin",
@@ -1578,10 +1654,16 @@ def written_keys(L: Layout, service: Service) -> list[dict] | None:
     return keys
 
 
+def for_configure(problem: str) -> str:
+    return problem and f"{problem}: run configure"
+
+
 def check_newest_signing_keys(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
-    """What a service does with its key when it starts, tried for the newest
-    key of each before a service is told to use it."""
-    if not report_line("Vault is open", closed_problem(Vault(L))):
+    """Whether each service that signs could start with its newest key, tried
+    before one is told to use it. All that a service asks of Vault, and of the
+    files that it reaches Vault with, has to be as configure leaves it. What a
+    unit takes away from its service, such as the network, is not seen here."""
+    if not report_line("Vault is open", closed_problem(Vault(L, SERVICE_TIMEOUT_SECONDS))):
         return False
     good = True
     for service in SERVICES:
@@ -1592,14 +1674,8 @@ def check_newest_signing_keys(L: Layout, accounts: dict[str, pwd.struct_passwd])
         if keys is None:
             good = False
             continue
-        newest, problem = keys[-1], ""
-        try:
-            signature = as_account(account, lambda service=service, newest=newest: try_signing_key(L, service, newest["name"]))
-            if not signature_is_good(L, newest["public_key_hex"], signature):
-                problem = f"the signature does not fit the public key in {settings_file(L, service)}"
-        except Failure as exc:
-            problem = str(exc)
-        good = report_line(f"{service.name} can sign with {newest['name']}, as the user {account.pw_name}", problem) and good
+        problem = for_configure(shared_files_problem(L) or login_problem(L, service, account)) or signing_problem(L, service, account, keys[-1])
+        good = report_line(f"{service.name} can sign with {keys[-1]['name']}, as the user {account.pw_name}", problem) and good
     return good
 
 
@@ -1609,9 +1685,6 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     def report(name: str, problem: str) -> None:
         nonlocal good
         good = report_line(name, problem) and good
-
-    def for_configure(problem: str) -> str:
-        return problem and f"{problem}: run configure"
 
     since = int(time.time())
     unit = read_unit(L)
@@ -1625,7 +1698,7 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     report("Vault's certificate", for_configure(
         certificate_problem(L, server_files(L), f"IP:{SERVER_NAME}")
         or rights_problem(L, server_files(L)[2], PRIVATE_KEY_MODE, unit.account.pw_gid)
-        or public_files_problem(L, *server_files(L)[:2])) or sharing_problem(L, "vault", everybody))
+        or public_files_problem(L, server_files(L)[1]) or shared_files_problem(L)) or sharing_problem(L, "vault", everybody))
 
     problem = closed_problem(Vault(L))
     report("Vault is open", problem)
@@ -1645,10 +1718,7 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
     for service in SERVICES:
         stop_if_asked()
         account = accounts[service.name]
-        report(f"{service.name}'s login certificate", for_configure(
-            certificate_problem(L, login_files(L, service), login_san(service))
-            or rights_problem(L, login_files(L, service)[2], PRIVATE_KEY_MODE, account.pw_gid)
-            or public_files_problem(L, *login_files(L, service)[:2])) or sharing_problem(L, service.name, everybody))
+        report(f"{service.name}'s login certificate", for_configure(login_problem(L, service, account)) or sharing_problem(L, service.name, everybody))
         try:
             answer = as_account(account, lambda service=service: try_service(L, service, keys))
         except Failure as exc:
@@ -1656,8 +1726,9 @@ def check(L: Layout, accounts: dict[str, pwd.struct_passwd]) -> bool:
             continue
         logins.append(answer["request_id"])
         for key in keys[service.name]:
-            if not signature_is_good(L, key["public_key_hex"], answer["signatures"].get(key["name"], "")):
-                answer["wrong"].append(f"the signature of {key['name']} does not fit the public key in {settings_file(L, service)}")
+            problem = signing_problem(L, service, account, key)
+            if problem:
+                answer["wrong"].append(f"sign with {key['name']}: {problem}")
         report(f"{service.name} can do its work in Vault, and nothing else that was tried", "; ".join(answer["wrong"]))
     for request_id in logins[-1:]:
         report("the audit log is written, without tokens", audit_log_problem(L, request_id, since))
@@ -1840,18 +1911,19 @@ def unseal(L: Layout, terminal: Terminal) -> None:
 def parse_accounts(values: list[str], services: list[Service]) -> dict[str, pwd.struct_passwd]:
     names = {service.name: service.name for service in SERVICES}
     for value in values:
-        service, separator, user = value.partition("=")
-        if service not in names or not separator or not user:
-            raise ValueError(f"--account {value}: write it as SERVICE=USER, with one of the services {', '.join(names)}")
-        names[service] = user
-    return {service.name: find_account(names[service.name]) for service in services}
+        service, _, account = value.partition("=")
+        user, separator, group = account.partition(":")
+        if service not in names or not user or separator and not group:
+            raise ValueError(f"--account {value}: write it as SERVICE=USER or SERVICE=USER:GROUP, with one of the services {', '.join(names)}")
+        names[service] = account
+    return {service.name: find_account(*names[service.name].split(":", 1)) for service in services}
 
 
 def main(argv: list[str], L: Layout = Layout()) -> int:
     parser = argparse.ArgumentParser(prog="vault_setup.sh", description="Set up, open and check the Vault that keeps the services' secrets.")
     parser.add_argument("action", choices=("init", "configure", "unseal", "check"))
-    parser.add_argument("--account", action="append", default=[], metavar="SERVICE=USER",
-                        help="the user that a service runs as, when it is not named like the service")
+    parser.add_argument("--account", action="append", default=[], metavar="SERVICE=USER[:GROUP]",
+                        help="the user that a service runs as, when it is not named like the service, and the group, when it is not the user's own")
     parser.add_argument("--new-signing-key", action="append", default=[], choices=[service.name for service in SERVICES if service.signs],
                         help="with configure: also make this service's next signing key")
     parser.add_argument("--newest-signing-keys", action="store_true",
@@ -1866,6 +1938,7 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
         return 1
     os.umask(0o022)
     note_signals()
+    result = "Result: everything is as it should be"
     try:
         keep_memory_private()
         require_trusted_code(L)
@@ -1874,6 +1947,7 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
         except ValueError as exc:
             parser.error(str(exc))
         if arguments.newest_signing_keys:
+            result = "Result: AGS and EGS can sign with their newest keys"
             good = check_newest_signing_keys(L, accounts)
         elif arguments.action == "check":
             good = check(L, accounts)
@@ -1898,7 +1972,7 @@ def main(argv: list[str], L: Layout = Layout()) -> int:
     except OSError as exc:
         say(f"vault setup: {exc.filename or 'the system'}: {exc.strerror}", sys.stderr)
         return 1
-    say("Result: everything is as it should be" if good else "Result: something needs attention, see the lines with [fail]")
+    say(result if good else "Result: something needs attention, see the lines with [fail]")
     return 0 if good else 1
 
 

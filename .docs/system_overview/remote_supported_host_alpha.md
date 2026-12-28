@@ -8977,17 +8977,26 @@ not do.
   not such a file of root's that nobody else can write, or names a key that is
   not finished;
 - the store does not sign with both keys that AGS and EGS would get, when the
-  user that each service's unit names logs in and asks for it: for example
-  because the store is sealed, or nobody can tell, because the question itself
-  fails. `scripts/vault_setup.sh check --newest-signing-keys` tries this, so
-  `apply` finds it before it stops a service;
+  user and the group that each service's unit names log in and ask for it as
+  the service does at its start: for example because the store is sealed,
+  because the files for the login do not have the rights that `configure` gives
+  them or a certificate there ends soon, because the login gives another token
+  than it should, or because the login and the signature together take longer
+  than the 5 seconds that the service waits. Or nobody can tell, because the
+  question itself fails. `scripts/vault_setup.sh check --newest-signing-keys`
+  tries this, so `apply` finds it before it stops a service. It does not see
+  what a unit takes away from its service, such as the network: then the
+  service does not come back, and `apply` rolls back;
 - that file changed while the store tried the keys, so the store may have signed
   with other keys than the rotation would write;
-- AGS or EGS would get a key that an earlier rotation replaced, as the configs
-  in the backups show. That is so after a way back to an earlier store, and
-  `check` names the command that makes another key;
-- a backup's copy of `ags.json` or `egs.json` is there but does not say which
-  key the service had, for example because it is damaged;
+- AGS or EGS would get a key that an earlier rotation replaced. The `es.json`
+  in the backup of each rotation shows it: it names the keys that AGS and EGS
+  had until then. That is so after a way back to an earlier store, and `check`
+  names the command that makes another key;
+- the `es.json` in a backup is missing, or is not the copy that the
+  `manifest.json` there describes, so that nobody can tell which keys that
+  rotation replaced;
+- the last record in a backup does not say how its rotation or rollback ended;
 - AGS or EGS signs with a key that is not in that file, and `--new-store` is
   not given;
 - AGS or EGS signs with a key that is in that file, and the file has another
@@ -9214,9 +9223,11 @@ rotated host has run its smoke test, delete those two files, and treat any
 copy of `/etc/execution-substrate` from that time as secret. Once they are
 deleted, the folder can no longer be rolled back. `check` and `apply` go on:
 of a finished rotation they need only the records (`summary.json`,
-`rollback-started.json`, `rollback.json`), and the store never had these keys.
+`rollback-started.json`, `rollback.json`), and `es.json` with `manifest.json`,
+which hold no private key and show which keys the rotation replaced.
 
-Keep the rest of the folder, of every rotation: the Revoke runbook's step 7
+Keep the rest of the folder, of every rotation. Without it `check` cannot
+refuse a key that the rotation replaced. And the Revoke runbook's step 7
 reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
 records this rotation retired. Without that `ars-index.json` and `es.json`,
