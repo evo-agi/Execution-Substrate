@@ -442,11 +442,11 @@ func TestSubmitStoresNeverTakenForEveryReturnBeforeRegister(t *testing.T) {
 					}
 					occupiedFD, err := unix.Openat(fd, "config.txt", unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0o600)
 					if err != nil {
-						t.Errorf("occupy the mount file: %v", err)
+						t.Fatalf("occupy the mount file: %v", err)
 						return
 					}
 					if err := unix.Close(occupiedFD); err != nil {
-						t.Errorf("close the occupied mount file: %v", err)
+						t.Fatalf("close the occupied mount file: %v", err)
 					}
 				}
 				return func() {
@@ -463,7 +463,7 @@ func TestSubmitStoresNeverTakenForEveryReturnBeforeRegister(t *testing.T) {
 				beforeStagingHandoffValidationForTest = func(custody *stagingCustody) {
 					path := filepath.Join(custody.stagingRootPath, custody.runID, "unexpected")
 					if err := os.WriteFile(path, []byte("outside"), 0o600); err != nil {
-						t.Errorf("inject an unexpected staging child: %v", err)
+						t.Fatalf("inject an unexpected staging child: %v", err)
 					}
 				}
 				return func() {
@@ -734,6 +734,8 @@ func submitWithNomadWorking(t *testing.T, withRuns bool) (SubmitResult, *Error, 
 	}()
 	select {
 	case <-entered:
+	case outcome := <-done:
+		t.Fatalf("Submit answered result %+v, refusal %+v before Nomad got the job", outcome.result, outcome.refusal)
 	case <-time.After(60 * time.Second):
 		t.Fatal("Nomad did not receive the job within 60 s")
 	}
@@ -987,6 +989,73 @@ func TestSubmitDoesNotStoreNeverTakenWhenAPanicEndsTheHandoff(t *testing.T) {
 	}
 }
 
+func TestSetRunHandoffWithoutARunStoresNothing(t *testing.T) {
+	runs := &submitRunRecords{openings: map[string]controlstate.RunOpening{}, handoffs: map[string]controlstate.RunHandoff{}}
+	d := &decision{runs: runs}
+	d.setRunHandoff(context.Background(), controlstate.HandoffConfirmed)
+	if calls := runs.callsOf("SetHandoff"); len(calls) != 0 {
+		t.Fatalf("SetHandoff calls %+v, want none without a run", calls)
+	}
+}
+
+func TestSubmitUnknownOutcomeEntryFailureKeepsItsAnswer(t *testing.T) {
+	const canary = "CANARY_UNKNOWN_ENTRY_8d"
+	logs := captureLog(t)
+	f := newRunRecordFixture(t)
+	f.onNomad("/v1/jobs", func(*http.Request, http.RoundTripper) (*http.Response, error) {
+		f.jobRequests.Add(1)
+		return nil, errors.New("the connection broke")
+	})
+	f.runs.appendDecision = func(context.Context, controlstate.Decision) (controlstate.StoredDecision, controlstate.DecisionRoom, error) {
+		return controlstate.StoredDecision{Sequence: 111111, Entry: []byte(canary)},
+			controlstate.DecisionRoom{Record: 222222, Caller: 333333},
+			errors.New("no room")
+	}
+	result, refusal := f.submit()
+	baselineResult, baselineRefusal := submitBrokenNomad(t, false)
+	if refusal == nil || baselineRefusal == nil || *refusal != *baselineRefusal {
+		t.Fatalf("refusal %+v, want the answer without a run record %+v", refusal, baselineRefusal)
+	}
+	if result != (SubmitResult{}) || baselineResult != (SubmitResult{}) {
+		t.Fatalf("result %+v, baseline %+v, want a refused submit", result, baselineResult)
+	}
+	admitCalls := f.runs.callsOf("AdmitRun")
+	if len(admitCalls) != 1 {
+		t.Fatalf("AdmitRun calls %+v, want one", admitCalls)
+	}
+	if handoffCalls := f.runs.callsOf("SetHandoff"); len(handoffCalls) != 0 {
+		t.Fatalf("SetHandoff calls %+v, want none", handoffCalls)
+	}
+	if _, ok := f.runs.handoffOf(admitCalls[0].opening.RunID); ok {
+		t.Fatalf("a failed unknown entry stored the handoff of run %q", admitCalls[0].opening.RunID)
+	}
+	appendCalls := f.runs.callsOf("AppendDecision")
+	if len(appendCalls) != 1 || appendCalls[0].entry.Outcome != controlstate.DecisionUnknown {
+		t.Fatalf("AppendDecision calls %+v, want one unknown outcome", appendCalls)
+	}
+	entries := recordedEntries(t, f.record)
+	if len(entries) != 1 || entries[0].Outcome != controlstate.DecisionAdmit {
+		t.Fatalf("decision record holds %+v, want the admit only", entries)
+	}
+	requireLogLine(t, logs.String(), "es decision: ES could not record a decision (submit, unknown, trace "+testTraceID+"): no room")
+	requireNoLogPrefixLine(t, logs.String(), "es run record: ")
+	if strings.Contains(logs.String(), canary) || strings.Contains(refusal.Message, canary) {
+		t.Fatalf("the answer or log holds data of the failed AppendDecision: %q, %+v", logs.String(), refusal)
+	}
+}
+
+func submitBrokenNomad(t *testing.T, withRuns bool) (SubmitResult, *Error) {
+	t.Helper()
+	result, refusal, _ := submitRunRecordCase(t, withRuns, func(t *testing.T, f *runRecordFixture) func() {
+		f.onNomad("/v1/jobs", func(*http.Request, http.RoundTripper) (*http.Response, error) {
+			f.jobRequests.Add(1)
+			return nil, errors.New("the connection broke")
+		})
+		return nil
+	})
+	return result, refusal
+}
+
 func TestSubmitStoresConfirmedHandoffWhenCallerLeavesAfterNomadAccepted(t *testing.T) {
 	t.Run("the caller leaves", func(t *testing.T) {
 		f, callerCtx := newCallerLeavingFixture(t)
@@ -1009,6 +1078,125 @@ func TestSubmitStoresConfirmedHandoffWhenCallerLeavesAfterNomadAccepted(t *testi
 			t.Fatalf("stored handoff %q (%t), want confirmed", handoff, ok)
 		}
 	})
+}
+
+func TestSubmitStoresConfirmedHandoffWhenCallerLeavesWhileStoring(t *testing.T) {
+	f := newRunRecordFixture(t)
+	callerCtx, cancel := context.WithCancel(f.context())
+	t.Cleanup(cancel)
+	f.ctx = callerCtx
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	letGo := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+	t.Cleanup(letGo)
+	var enteredOnce sync.Once
+	closeEntered := func() {
+		enteredOnce.Do(func() {
+			close(entered)
+		})
+	}
+	f.runs.setHandoff = func(ctx context.Context, _ string, _ controlstate.RunHandoff) error {
+		closeEntered()
+		<-release
+		if callerCtx.Err() == nil {
+			return errors.New("control: the caller had not left")
+		}
+		if ctx.Err() != nil {
+			return errors.New("the handoff context was canceled")
+		}
+		return nil
+	}
+	done := make(chan struct {
+		result  SubmitResult
+		refusal *Error
+	}, 1)
+	go func() {
+		result, refusal := f.service.Submit(f.ctx, f.request)
+		done <- struct {
+			result  SubmitResult
+			refusal *Error
+		}{result: result, refusal: refusal}
+	}()
+	select {
+	case <-entered:
+	case outcome := <-done:
+		t.Fatalf("Submit answered result %+v, refusal %+v before SetHandoff blocked", outcome.result, outcome.refusal)
+	case <-time.After(60 * time.Second):
+		t.Fatal("SetHandoff was not called within 60 s")
+	}
+	cancel()
+	letGo()
+	select {
+	case outcome := <-done:
+		if outcome.refusal != nil {
+			t.Fatalf("submit: %+v", outcome.refusal)
+		}
+		if outcome.result.RunID == "" || !outcome.result.Submitted {
+			t.Fatalf("result %+v, want a submitted run", outcome.result)
+		}
+		if callerCtx.Err() == nil {
+			t.Fatal("control: the caller did not leave while the handoff was stored")
+		}
+		calls := f.runs.callsOf("SetHandoff")
+		if len(calls) != 1 || calls[0].handoff != controlstate.HandoffConfirmed {
+			t.Fatalf("SetHandoff calls %+v, want one confirmed", calls)
+		}
+		handoff, ok := f.runs.handoffOf(outcome.result.RunID)
+		if !ok || handoff != controlstate.HandoffConfirmed {
+			t.Fatalf("stored handoff %q (%t), want confirmed", handoff, ok)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("Submit did not answer within 60 s")
+	}
+}
+
+func TestSubmitStoresConfirmedHandoffWhenDeadlinePassedAfterNomadAccepted(t *testing.T) {
+	f := newRunRecordFixture(t)
+	callerCtx := newControlledDeadlineContext(f.context(), time.Now().Add(time.Hour))
+	f.ctx = callerCtx
+	f.runs.setHandoff = func(ctx context.Context, _ string, _ controlstate.RunHandoff) error {
+		if callerCtx.Err() != context.DeadlineExceeded {
+			return errors.New("control: the deadline had not passed")
+		}
+		if ctx.Err() != nil {
+			return errors.New("the handoff context has an error")
+		}
+		if _, ok := ctx.Deadline(); ok {
+			return errors.New("the handoff context keeps a deadline")
+		}
+		return nil
+	}
+	f.onNomad("/v1/jobs", func(request *http.Request, next http.RoundTripper) (*http.Response, error) {
+		response, err := next.RoundTrip(request)
+		if err != nil {
+			return nil, err
+		}
+		response.Body = &onCloseBody{ReadCloser: response.Body, onClose: callerCtx.expire}
+		return response, nil
+	})
+	result, refusal := f.submit()
+	if refusal != nil {
+		t.Fatalf("submit: %+v", refusal)
+	}
+	if callerCtx.Err() != context.DeadlineExceeded {
+		t.Fatalf("control: the deadline is %v, want passed", callerCtx.Err())
+	}
+	if result.RunID == "" || !result.Submitted {
+		t.Fatalf("result %+v, want a submitted run", result)
+	}
+	calls := f.runs.callsOf("SetHandoff")
+	if len(calls) != 1 || calls[0].handoff != controlstate.HandoffConfirmed {
+		t.Fatalf("SetHandoff calls %+v, want one confirmed", calls)
+	}
+	handoff, ok := f.runs.handoffOf(result.RunID)
+	if !ok || handoff != controlstate.HandoffConfirmed {
+		t.Fatalf("stored handoff %q (%t), want confirmed", handoff, ok)
+	}
 }
 
 type cryptoRandReaderFunc func([]byte) (int, error)
@@ -1068,6 +1256,9 @@ func TestSubmitStoresOpeningAndNeverTakenWhenCallerLeavesBeforeAdmit(t *testing.
 	if !ok || handoff != controlstate.HandoffNeverTaken {
 		t.Fatalf("stored handoff %q (%t), want never_taken", handoff, ok)
 	}
+	if f.jobRequests.Load() != 0 || f.nomad.count() != 0 {
+		t.Fatalf("Nomad got %d job requests and %d jobs, want none", f.jobRequests.Load(), f.nomad.count())
+	}
 }
 
 func newCallerLeavingFixture(t *testing.T) (*runRecordFixture, context.Context) {
@@ -1090,21 +1281,63 @@ func newCallerLeavingFixture(t *testing.T) (*runRecordFixture, context.Context) 
 		if err != nil {
 			return nil, err
 		}
-		response.Body = &cancelOnCloseBody{ReadCloser: response.Body, cancel: cancel}
+		response.Body = &onCloseBody{ReadCloser: response.Body, onClose: cancel}
 		return response, nil
 	})
 	return f, callerCtx
 }
 
-type cancelOnCloseBody struct {
+type onCloseBody struct {
 	io.ReadCloser
-	once   sync.Once
-	cancel context.CancelFunc
+	once    sync.Once
+	onClose func()
 }
 
-func (b *cancelOnCloseBody) Close() error {
-	b.once.Do(b.cancel)
+func (b *onCloseBody) Close() error {
+	b.once.Do(b.onClose)
 	return b.ReadCloser.Close()
+}
+
+type controlledDeadlineContext struct {
+	context.Context
+	mu       sync.Mutex
+	deadline time.Time
+	expired  bool
+	done     chan struct{}
+}
+
+func newControlledDeadlineContext(parent context.Context, deadline time.Time) *controlledDeadlineContext {
+	return &controlledDeadlineContext{Context: parent, deadline: deadline, done: make(chan struct{})}
+}
+
+func (c *controlledDeadlineContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, true
+}
+
+func (c *controlledDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *controlledDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.expired {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *controlledDeadlineContext) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.expired {
+		return
+	}
+	c.expired = true
+	c.deadline = time.Now().Add(-time.Second)
+	close(c.done)
 }
 
 func TestSubmitWithoutRunRecordsUsesDecisionRecordAsBefore(t *testing.T) {
