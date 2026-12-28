@@ -2980,6 +2980,13 @@ func TestExecutionSubstrateSynchronizedMutableStateReferenceInventoryIsExact(t *
 		{"Service", "decisions", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 2, "es/admission/decision_record.go:Service.checkDecisionRecord|read": 2}},
 		{"Service", "decisionConfig", map[string]int{service + "NewService|initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
 		{"Service", "decisionRelease", map[string]int{service + "NewService|assignment": 1, service + "NewService|zero-initializer": 1, "es/admission/decision_record.go:Service.beginDecision|read": 1}},
+		// The port to the run records is set once by NewService from the
+		// installation database, and read only by the lifecycle routes' access
+		// check.
+		{"Service", "runs", map[string]int{
+			service + "NewService|zero-initializer": 1, service + "NewService|assignment": 1,
+			"es/admission/run_record_access.go:Service.accessRunRecord|read": 1,
+		}},
 		// What a confirmation, a commission and an advance ask, with which key
 		// each verifies the answer, and what commissioning reads its content
 		// from. Each is set once, by the literal in NewService.
