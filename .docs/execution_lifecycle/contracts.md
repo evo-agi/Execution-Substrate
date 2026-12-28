@@ -1293,9 +1293,9 @@ Container. ES submits the run with:
   seconds, after which Nomad stops the run even when the supervisor has not.
   Nomad counts from the time it creates the allocation, so pulling the image
   and staging count toward the 600 seconds. Nomad stops the run as on a cancel
-  (section 9). Unless the supervisor had recorded by then how the run ended
-  (section 12A), status reports exit code `143`, or `137` when Nomad had to kill
-  the container;
+  (section 9). When the workload was still running then, and within its
+  `timeout_seconds`, status reports exit code `143`, or `137` when Nomad had to
+  kill the container before the supervisor had recorded the end (section 12A);
 - a Nomad kill timeout of 30 seconds, so that a run that is told to stop has
   time to finish its result and the supervisor has time to hand it back
   (section 9);
@@ -1336,9 +1336,9 @@ read, normalized nor retained as a result, and stays in the staging tree like
 everything else there.
 
 Time to finish. At its time limit, and when it is told to stop, a run on this
-profile gets `SIGTERM` and then 20 seconds to finish its result, more than on
-`static-script/default` (section 9). The supervisor then stops it and hands back
-what it had written.
+profile gets `SIGTERM` and then up to 20 seconds to finish its result, more than
+on `static-script/default` (section 9). The supervisor then stops it and hands
+back what it had written.
 
 Not covered. The profile puts no limit on the disk the run's folders use. The
 private keyed submit path refuses the profile: its contract covers
@@ -2162,11 +2162,12 @@ How ES knows what the log of a run has to be:
   (section 9). When one of them cannot be killed, what it prints later can be
   left out, and the record does not count it then.
 - A run has no record when its supervisor refused to start it (section 12A),
-  when it could not prepare the run's folders or was told to stop before it
-  had, when the supervisor was killed before it could write one, for example by
-  Nomad after its wait (section 9), or when an ES from before this rule started
-  it. ES then answers `409 logs_incomplete`. A record about another start of the
-  run, or one whose content is not exactly as above, counts as none.
+  when it could not prepare the run's folders or a stop kept it from doing so,
+  when the supervisor could not write one, for example because the disk was
+  full, or was killed before it could, for example by Nomad after its wait
+  (section 9), or when an ES from before this rule started it. ES then answers
+  `409 logs_incomplete`. A record about another start of the run, or one whose
+  content is not exactly as above, counts as none.
 - When ES cannot read the record, or its size, owner or mode is not as above,
   ES tries again up to four times, because the host's mounts can change at that
   moment. When that does not help, ES answers `409 logs_unavailable`.
@@ -2236,8 +2237,9 @@ How ES knows what the log of a run has to be:
 **Bounded slice contract**
 
 While a run is on, `/execution/run/result` belongs to the workload. ES keeps a
-result only after the supervisor has handed the run's files back, and the
-supervisor does that in the same way however the run ends:
+result only after the supervisor has handed the run's files back. When something
+ends the supervisor before that, for example the kernel or a power cut, the run
+has no result. Otherwise the supervisor does the same however the workload ends:
 
 1. Unless the workload has ended by itself, the supervisor sends `SIGTERM` to
    every workload process and gives them time to finish. It goes on as soon as
@@ -2256,25 +2258,31 @@ supervisor does that in the same way however the run ends:
 A workload process is any process of the workload user `10000:10000`. The
 supervisor sends its signals with that user's rights, so one signal reaches all
 of them at once, also those that left the workload's session or process group,
-and no other process. When a workload process is still there 5 seconds after
-`SIGKILL`, or a step before the marker fails, the supervisor writes no marker.
+and no other process. When one of the steps 2 to 4 fails, for example because a
+workload process is still there 5 seconds after `SIGKILL`, the supervisor writes
+no marker.
 
 The marker says how the workload ended:
 
 | `workload_end` | The workload | Exit code in status | Time to finish on `agent/v1` | Time to finish on `static-script/default` |
 | --- | --- | --- | --- | --- |
-| `exited` | ended by itself, with any exit code | the workload's own (section 12A has one exception) | none needed | none needed |
+| `exited` | ended by itself, with any exit code | the workload's own | none needed | none needed |
 | `killed` | was ended by a signal that the supervisor did not send, for example because memory ran out | 128 plus the signal's number | none | none |
 | `timed_out` | was still running at its `timeout_seconds` | `124` | 20 seconds | 5 seconds |
 | `stopped` | was told to stop: a cancel, a stop by the operator, or Nomad's own limit on the run | `143` | 20 seconds | 2 seconds |
 | `identity_lost` | lost its identity: the identity helper ended, or had no token for it | `1` | has no identity | 5 seconds, or none needed when it has ended |
 
+- The exit codes in the table are those that the supervisor records (section
+  12A). Without its record status shows the code that Nomad reports, if any, and
+  that can be another one: for example `137` when the supervisor was killed after
+  it had written the marker, or `1` instead of `0` or `125` when it could not
+  write the record.
 - The first cause counts. A run that is cancelled while it finishes after its
   time limit stays `timed_out`, and gets at most the time a cancel leaves it.
 - A stop counts before the workload's own end: a run that is told to stop at
   the moment its workload ends, or within a quarter of a second after it, is
   `stopped`. A host that shuts down tells every process to stop at once, and a
-  workload that ends because of that has not finished its work.
+  workload that ends because of that may not have finished its work.
 - A lost identity counts before the workload's own end too. When a workload with
   an identity has ended by itself, the supervisor asks the identity endpoint
   (section 14) for a token. If it gets none, the run is `identity_lost`, with any
@@ -2286,45 +2294,55 @@ The marker says how the workload ended:
 - A workload has ended by itself once its first process has. The supervisor
   waits for no background process, so the entrypoint has to: what a background
   process had not written by then is missing from the result.
-- `exited` does not say that the work succeeded. A shell script ends by itself
-  also when a program it started failed or was killed. For that, read the exit
-  code in status and what the workload wrote.
+- `exited` does not say that the work succeeded. A workload that fails as it
+  starts has ended by itself too, and so has a shell script when a program it
+  started failed or was killed. For that, read the exit code in status and what
+  the workload wrote.
 - The supervisor and Docker's init process count toward a run's process limit,
-  with at most 20 processes and threads. The supervisor starts all it needs
-  before the workload, so a workload that has used up the limit cannot keep it
-  from stopping the run and handing the files back.
+  with about 20 processes and threads. They are more where a run may use many
+  CPUs and its package is large, for example about 30 with 64 CPUs. A limit that
+  leaves too little room can make the run fail before its workload has started.
+  The supervisor starts all it needs before the workload, so a workload that has
+  used up the limit cannot keep it from stopping the run and handing the files
+  back.
 - On a cancel Nomad waits for the supervisor before it kills the container: 30
   seconds on `agent/v1`, and Nomad's default of 5 seconds on
   `static-script/default`, whose Nomad job stays as it was. The time to finish
-  is shorter than that wait, so that the hand-back, the record of the end and
-  then at most 2 seconds for the log fit into the rest. If the hand-back does
-  not fit, or the host's Nomad caps the wait (`max_kill_timeout`), the run ends
-  without a marker.
+  is shorter than that wait, to leave room for the hand-back, the record of the
+  end and then at most 2 seconds for the log. If the hand-back does not fit, for
+  example because the host's Nomad caps the wait (`max_kill_timeout`), the run
+  ends without a marker.
 - Docker waits only about 10 seconds when it is itself stopped in an orderly
-  way. A workload that then needs longer to finish is killed, and the run ends
-  without a marker.
+  way. An `agent/v1` workload that then needs longer to finish is killed with
+  its supervisor, and the run ends without a marker.
 - An image can name the signal that stops its containers. The supervisor takes
   `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`, `SIGWINCH` and
   `SIGRTMIN+3` as a stop, and the workload gets `SIGTERM` for each of them.
-  With any other signal a stopped run ends without a marker. On `agent/v1` that
+  With any other signal a stopped run ends without a marker, unless it ends in
+  another of these ways before the container is killed. On `agent/v1` that
   concerns only a stop by Docker itself, because Nomad always sends `SIGTERM`
   there.
 - A stop that reaches the supervisor while it still prepares the run ends the
-  run at once, with exit code `143`. The workload then never starts, and there
-  is no marker and no result (`409 result_lost`). A stop that comes before the
-  supervisor has recorded the run's start (section 12A) can also end it without
-  any record: the run then never started (`404 result_not_found`).
-- When memory runs out, the kernel ends a process of the workload before the
-  supervisor: the workload's `oom_score_adj` is 500. That holds for the memory
-  of the host too, so a workload is among the first to go when that runs out.
+  run without the rest of the preparation, with exit code `143`. The workload
+  then never starts, and there is no marker and no result (`409 result_lost`).
+  When the stop comes just as the preparation ends, the workload can still start.
+  It is then told to finish, and the run is `stopped`. A stop that comes before
+  the supervisor has recorded the run's start (section 12A) can also end it
+  without any record: the run then never started (`404 result_not_found`).
+- When memory runs out, the kernel chooses the process that it ends by its memory
+  and its `oom_score_adj`. A workload starts with 500 and the supervisor has 0,
+  so the kernel usually ends a process of the workload, also when the memory of
+  the host runs out. A workload can lower its own value to 0. The kernel can then
+  end the supervisor instead, and a run whose files are not handed back yet loses
+  its result (`409 result_lost`).
 - Sockets and named pipes that a workload leaves in its working folder do not
   stop the hand-back. In `/execution/run/result` they do: a result holds only
   files and folders.
 
 ES calls the result of a run **incomplete** when its workload ended in any way
 but `exited`, or when the end was not recorded. Such a result is what the
-workload had written when it was stopped: a file can be missing, and the last
-one can be half written. ES never hands it out unless the caller asks for it.
+workload had written by its end: a file can be missing, and the last one can be
+half written. ES never hands it out unless the caller asks for it.
 
 The marker is one JSON object: `schema`
 (`{"name": "execution-substrate.es.runtime-ownership-normalization", "version": "v2"}`),
@@ -2388,8 +2406,8 @@ with a test that uses a result with such a setting.
   result. When it is gone, ES keeps nothing and answers
   `409 result_unavailable`.
 - Until the run is over, `result` answers `409 result_unavailable`: a result can
-  still come. When the run is over and left no marker, none can come, and asking
-  again gives the same answer:
+  still come. When the run is over and left no marker, none can come, and ES
+  answers:
   - `409 result_lost` when the supervisor recorded the run's start (section
     12A). The workload may have written something. Its files stay in the run's
     staging tree.
@@ -2408,10 +2426,10 @@ with a test that uses a result with such a setting.
   however the workload ended. An `allow_incomplete` with any other value, or
   given more than once, is `400 invalid_request`, and so is a query that ES
   cannot read whole (section 8).
-- A run that left no file in `/execution/run/result` answers
-  `404 result_not_found`, however it ended. So does a run without a kept result
-  whose staging folder is gone. A `404` never says that the workload finished;
-  its exit code in status does not either.
+- A run with a marker that left no file in `/execution/run/result` answers
+  `404 result_not_found`, however its workload ended. So does a run without a
+  kept result whose staging folder is gone. A `404` never says that the workload
+  finished; its exit code in status does not either.
 - The current route shape, public `run_id` lookup, `application/gzip` encoding, and successful outcome-evidence headers are the active bounded compatibility retrieval path for those ES-owned bundles.
 - Result retention is idempotent:
   - repeated terminal `status`, `logs`, and `result` calls are safe
@@ -2714,7 +2732,7 @@ Successful response is `200` JSON with these fields:
 - Cancel does not purge the Nomad job.
 - Cancel does not create a durable ES cancellation record.
 - Cancel does not return proof that the workload has stopped. Callers must use status reads for later terminal observation.
-- Cancel does not discard what the workload had written: the result of a cancelled run is handed back as an incomplete one (section 9).
+- Cancel does not discard what the workload had written. The supervisor hands it back as an incomplete result if it can do so within Nomad's wait (section 9).
 
 ### Reopened seams
 
@@ -2788,7 +2806,7 @@ Successful response is `200` JSON with these fields:
 - When something already has that name, the supervisor starts nothing, changes nothing the first start left behind, and exits with code `125`.
 - A run can start only within one hour of its admission. Nomad can hold a job for much longer until a client is there and has the memory and CPU for it, and nothing sees a revocation in between. The supervisor compares the host's clock with the modification time of its own program, which ES writes for each run before the last trust check of the admission. When more than an hour has passed, or the clock is more than a minute behind that time, it starts nothing and exits with code `123`. It has recorded the start by then, so the run never starts later.
 - When it cannot create or sync the file, or read that time, it starts nothing and exits with code `1`. The file can exist all the same, and a later start then exits with `125` although the workload never ran.
-- Once the run has ended, the supervisor writes its end record: `run-ended.json` in the same folder, with the exit code that the supervisor then exits with and the allocation it ran in. The record is there as a whole or not at all, and it is on stable storage before the supervisor exits. When the supervisor handed the run's files back (section 9), so are the files in `/execution/run/result` and the hand-back marker, without which ES hands no result out. Only the stdout record and the wait for the log come after the end record (section 8), so what kills the supervisor during that wait does not change how the run ended. A start that the supervisor refuses leaves no end record.
+- Once the run has ended, the supervisor writes its end record: `run-ended.json` in the same folder, with the run's exit code and the allocation it ran in. The record is there as a whole or not at all, and it is on stable storage before the supervisor exits. When the supervisor handed the run's files back (section 9), so are the files in `/execution/run/result` and the hand-back marker, without which ES keeps no result. Only the stdout record and the wait for the log come after the end record (section 8), so what kills the supervisor during that wait does not change how the run ended. A start that the supervisor refuses leaves no end record.
 - When the supervisor cannot write the end record, it exits with `1` where it would have exited with `0` or `125`: ES does not believe a `0` without the record, and would take the `125` for a refused start.
 - ES syncs every file and folder it staged for the run to stable storage before it hands the run to Nomad, so a start after a power cut finds its inputs whole.
 
@@ -2879,9 +2897,9 @@ Successful response is `200` JSON with these fields:
   runtime-config authority, or a secret payload.
 - The endpoint answers a request with the error `identity_unavailable` when it
   has no valid token, for example because SPIRE has not answered in time. From
-  then on it has none for any request, and the run ends as `identity_lost`
-  (section 9), also when SPIRE answers again: a workload may have given up work
-  because it got no token.
+  then on it has none for any request, also when SPIRE answers again: a workload
+  may have given up work because it got no token. The run ends as
+  `identity_lost` (section 9), unless something else ends it first.
 - ES derives the bounded workload-vault handoff from workload-zone vault runtime fields plus `workload_vault_auth.default_mode`.
 - If that runtime config supplies Vault CA trust material, ES stages it as workload-visible trust files and uses standard TLS environment rather than disabling verification.
 - ES does not turn runtime identity or Vault-auth failures into a distinct ES lifecycle phase.

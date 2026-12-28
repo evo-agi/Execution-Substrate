@@ -899,7 +899,7 @@ they were not passed or waived.
   - `execution.runtime_profiles.agent.max_timeout_seconds`: the longest time a run may ask for and the time a run gets that asks for none, 1 to 86,400 seconds
   - `execution.runtime_profiles.agent.max_cpu`: the most CPU a run may ask for, in Nomad's MHz, and what a run gets that asks for none; 100 to 2,147,483,647
   - `execution.runtime_profiles.agent.max_memory_mb`: the same for memory, in MiB; 64 to 2,147,483,647
-  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit, and ES's supervisor and Docker's init process take up to 20 of it
+  - `execution.runtime_profiles.agent.max_processes`: the most processes and threads one run may have at a time, 32 to 32,768; every run gets this limit, and ES's supervisor and Docker's init process take about 20 of it, and more where a run may use many CPUs (`.docs/execution_lifecycle/contracts.md`, section 9)
   - the image must be present in the Docker daemon used by Nomad before `scripts/10_health_check.sh` reports `submit-ready`, and Nomad must keep it (`gc { image = false }`)
   - Nomad must be 2.1.1 or later: Nomad never starts an agent run on an older client, so the run stays `submitted`
 - `execution.runtime_profiles.control_plane_normal_shell`, which configured the retired `control-plane-normal-shell/v1` profile, is no longer a key ES knows: ES refuses to start with an `es.json` that still has it. `sudo scripts/remote_alpha_upgrade_es.sh drop-retired-profile` takes it out of a Remote Alpha box's `es.json`, with the workload grants for that profile, and adds nothing.
