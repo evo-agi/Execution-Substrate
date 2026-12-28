@@ -129,7 +129,7 @@ func TestPolicyLayerDirectionReachesTheDocsThatForbadeIt(t *testing.T) {
 			"[Workstream D decision record](standing_rules/workstream_decisions.md#workstream-d-decision-record) "+
 			"accepts them, each in its own change, and neither is implemented",
 		"- the record of ES's admission decisions as proof to anyone but the owner: the user ES runs as, and root, can write a new one, "+
-			"which only a hash kept elsewhere shows ([contracts](execution_lifecycle/contracts.md), section 5C)",
+			"which only a hash kept elsewhere can show ([contracts](execution_lifecycle/contracts.md), section 5C)",
 	)
 }
 

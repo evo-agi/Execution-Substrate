@@ -1299,8 +1299,9 @@ one record can then have entries of more than one.
 
 - The record proves nothing by itself against someone who can write the
   database, which is the user ES runs as, and root: they can write a whole new
-  record that adds up. A hash kept elsewhere, in a printed copy or in logs on
-  another host, shows it.
+  record that adds up. Only a hash that they cannot change, in a printed copy or
+  in logs on another host, can show that, to someone who compares it with the
+  record, and only for the entries up to that one.
 - A record adds up as well when its newest entries are gone, as after the
   database was restored from a copy, or its oldest, as after a trim. ES cannot
   tell either from a cut by someone else: that shows only beside a longer copy

@@ -275,8 +275,8 @@ func (d *decision) close(ctx context.Context, refusal **Error) {
 }
 
 // write adds entry to the record and says in the log which entry it is: a log
-// kept elsewhere then shows a record that was changed or cut later. A caller
-// that has left does not stop it.
+// kept elsewhere can then show that the record was changed or cut later. A
+// caller that has left does not stop it.
 func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool {
 	stored, room, err := d.record.AppendDecision(context.WithoutCancel(ctx), entry)
 	if err != nil {

@@ -1080,11 +1080,11 @@ of the installation is to join this database rather than a second store.
   be, the entries of one caller alone can take about 3 GB. Each start of ES and
   each `es state` command but `init` reads all of it. For a full record that can
   take a minute or more after a reboot of the host, when the file is not in
-  memory, and `es state restore` reads it twice. `scripts/01_bringup.sh` and
-  `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher
-  `READY_TIMEOUT_SECONDS` when the record is large. Once there is room for fewer
-  than 100,000 more entries, ES says so in its log, every 1,000 entries. A full
-  record stops every admission until you trim it.
+  memory. `es state decisions` and `es state restore` read it twice.
+  `scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for
+  ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. Once
+  there is room for fewer than 100,000 more entries, ES says so in its log, every
+  1,000 entries. A full record stops every admission until you trim it.
 - At most 100,000 entries of the record are of one caller, which is one SPIFFE ID.
   Once a caller has room for fewer than 10,000 more, ES says so in its log, every
   1,000 entries of that caller, and names it. ES refuses a caller that has no

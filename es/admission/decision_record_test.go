@@ -812,7 +812,7 @@ func TestARequestWhoseCallerLeftIsStillRecorded(t *testing.T) {
 }
 
 // ES says in its log which entry it stored, with the entry's hash, so that a
-// log kept elsewhere shows a record that was changed or cut later.
+// log kept elsewhere can show that the record was changed or cut later.
 func TestTheLogNamesEachEntryAndItsHash(t *testing.T) {
 	f := newDecisionFixture(t)
 	logs := captureLog(t)

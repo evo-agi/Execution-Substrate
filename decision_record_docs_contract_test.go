@@ -145,7 +145,7 @@ var decisionRecordContract = []string{
 		"So do `request.digest` and `config.digest`: each is a digest, without a salt, of text that is private, and a guess at that text can be tested against it.",
 	"### Limits",
 	"- The record proves nothing by itself against someone who can write the database, which is the user ES runs as, and root: they can write a whole new record that adds up. " +
-		"A hash kept elsewhere, in a printed copy or in logs on another host, shows it.",
+		"Only a hash that they cannot change, in a printed copy or in logs on another host, can show that, to someone who compares it with the record, and only for the entries up to that one.",
 	"- A record adds up as well when its newest entries are gone, as after the database was restored from a copy, or its oldest, as after a trim. " +
 		"ES cannot tell either from a cut by someone else: that shows only beside a longer copy or a log. " +
 		"After `es state restore` the numbers go on from the restored record under a higher epoch, so the same `sequence` can be in two copies with two epochs. " +
@@ -196,7 +196,7 @@ var decisionRecordProcedures = []string{
 		"Full, it takes about 2 GB on the disk that holds `state.dir`, and about 5 GB when most entries are of runs with eight mounts. " +
 		"When their target paths are as long as they can be, the entries of one caller alone can take about 3 GB. " +
 		"Each start of ES and each `es state` command but `init` reads all of it. " +
-		"For a full record that can take a minute or more after a reboot of the host, when the file is not in memory, and `es state restore` reads it twice. " +
+		"For a full record that can take a minute or more after a reboot of the host, when the file is not in memory. `es state decisions` and `es state restore` read it twice. " +
 		"`scripts/01_bringup.sh` and `scripts/10_health_check.sh` wait 30 seconds for ES: give them a higher `READY_TIMEOUT_SECONDS` when the record is large. " +
 		"Once there is room for fewer than 100,000 more entries, ES says so in its log, every 1,000 entries. " +
 		"A full record stops every admission until you trim it.",

@@ -104,7 +104,7 @@ The current MVP does not claim:
   accepts them, each in its own change, and neither is implemented
 - the record of ES's admission decisions as proof to anyone but the owner: the
   user ES runs as, and root, can write a new one, which only a hash kept
-  elsewhere shows ([contracts](execution_lifecycle/contracts.md), section 5C)
+  elsewhere can show ([contracts](execution_lifecycle/contracts.md), section 5C)
 - configurable inputs for built-in ES admission policies as a broad policy
   engine, evaluator injection hook, OPA/Rego, DSL, regex engine,
   customer-authored policy bundles, external evaluator service, CP-defined ES
