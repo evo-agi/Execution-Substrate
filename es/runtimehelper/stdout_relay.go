@@ -38,7 +38,8 @@ const (
 // from where Docker and then Nomad copy it, and sums it up. ES needs the sum to
 // tell whether Nomad's copy is complete (contracts.md section 8).
 type stdoutRelay struct {
-	// writer is the stdout of the helper and the workload. It stays open.
+	// writer is the stdout of the workload; the helper's stdout is this file
+	// too, and it writes nothing there. It stays open.
 	writer *os.File
 	reader *os.File
 	// output is what reader gives, byte for byte.

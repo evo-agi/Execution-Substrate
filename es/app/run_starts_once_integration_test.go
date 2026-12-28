@@ -410,8 +410,19 @@ while ! test -e /execution/run/result/end; do :; done
 			if want := (runend.End{AllocationID: first.ID, ExitCode: test.wantExit}); err != nil || end != want || task.exitCode() != test.wantExit {
 				t.Fatalf("the record says %+v, %v and Nomad says %d; want %+v", end, err, task.exitCode(), want)
 			}
-			if stderr := stack.nomad.allocStderrLogs(t, first.ID); stderr != test.wantStderr {
-				t.Fatalf("the supervisor said %q, want %q", stderr, test.wantStderr)
+			stderr := stack.nomad.allocStderrLogs(t, first.ID)
+			lines := strings.SplitAfter(stderr, "\n")
+			starterPrefixes := []string{helperCapsLogPrefix, helperReadyLogMarker, workloadBoundaryLogPrefix}
+			if len(lines) != len(starterPrefixes)+1 || lines[len(lines)-1] != "" {
+				t.Fatalf("the supervisor said %q, want the starter lines and %q", stderr, test.wantStderr)
+			}
+			for index, prefix := range starterPrefixes {
+				if !strings.HasPrefix(lines[index], prefix) {
+					t.Fatalf("stderr line %d is %q, want it to start with %q", index, lines[index], prefix)
+				}
+			}
+			if rest := strings.Join(lines[len(starterPrefixes):], ""); rest != test.wantStderr {
+				t.Fatalf("the supervisor said %q after its starter lines, want %q", rest, test.wantStderr)
 			}
 			if status := fetchExecutionStatus(t, stack, submitted.RunID); !status.Terminal || status.ExitCode == nil || *status.ExitCode != test.wantExit {
 				t.Fatalf("ES does not report the run as over with exit code %d: %+v", test.wantExit, status)

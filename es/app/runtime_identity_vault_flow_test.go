@@ -84,12 +84,23 @@ func TestSubmitFlowUsesPlatformOwnedIdentityForVaultLoginAndSecretRead(t *testin
 	}
 	taskState := alloc.TaskStates["task"]
 	if taskState.Failed || taskState.exitCode() != 0 {
-		t.Fatalf("expected successful task state, got %+v logs=%q", taskState, stack.nomad.allocLogs(t, alloc.ID))
+		t.Fatalf(
+			"expected successful task state, got %+v logs=%q stderr=%q",
+			taskState,
+			stack.nomad.allocLogs(t, alloc.ID),
+			stack.nomad.allocStderrLogs(t, alloc.ID),
+		)
 	}
 
 	logs := stack.nomad.allocLogs(t, alloc.ID)
+	messages := stack.nomad.allocStderrLogs(t, alloc.ID)
+	if !strings.Contains(messages, helperReadyLogMarker) {
+		t.Fatalf("expected %q in Nomad's stderr log, got %q", helperReadyLogMarker, messages)
+	}
+	if strings.Contains(logs, helperReadyLogMarker) {
+		t.Fatalf("expected %q only in Nomad's stderr log, got logs=%q", helperReadyLogMarker, logs)
+	}
 	for _, marker := range []string{
-		helperReadyLogMarker,
 		"PLATFORM-ENDPOINT-USED",
 		"RAW-SPIRE-DENIED",
 		"IDENTITY-JWT-RECEIVED",

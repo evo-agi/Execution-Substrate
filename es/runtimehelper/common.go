@@ -3,6 +3,7 @@ package runtimehelper
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -111,4 +112,28 @@ func runtimePathsFromEnvironment() (runtimePaths, error) {
 
 func isNotExist(err error) bool {
 	return errors.Is(err, os.ErrNotExist)
+}
+
+// writeHelperStarterLines writes the helper's two lines about the privileges it
+// dropped and the endpoint it serves to stderr, one write for each line.
+func writeHelperStarterLines(stderr io.Writer, snapshot privilegeSnapshot, endpointPath string) {
+	_, _ = fmt.Fprintf(stderr, "%s cap_eff=%s cap_prm=%s cap_amb=%s cap_bnd=%s no_new_privs=%t\n",
+		helperCapsLogPrefix, snapshot.CapEff, snapshot.CapPrm, snapshot.CapAmb, snapshot.CapBnd, snapshot.NoNewPrivs)
+	_, _ = fmt.Fprintf(stderr, "%s endpoint=%s target=%s\n", helperReadyLogMarker, endpointPath, endpointRequestTargetWorkload)
+}
+
+func reportHelperStarterLines(snapshot privilegeSnapshot, endpointPath string) {
+	writeHelperStarterLines(os.Stderr, snapshot, endpointPath)
+}
+
+// writeWorkloadBoundaryLine writes the workload boundary line to stderr, in one
+// write.
+func writeWorkloadBoundaryLine(stderr io.Writer, snapshot privilegeSnapshot) {
+	_, _ = fmt.Fprintf(stderr, "%s uid=%d gid=%d groups=%v cap_eff=%s cap_prm=%s cap_amb=%s cap_bnd=%s no_new_privs=%t\n",
+		workloadBoundaryLogPrefix, os.Geteuid(), os.Getegid(), snapshot.SuppGroups,
+		snapshot.CapEff, snapshot.CapPrm, snapshot.CapAmb, snapshot.CapBnd, snapshot.NoNewPrivs)
+}
+
+func reportWorkloadBoundaryLine(snapshot privilegeSnapshot) {
+	writeWorkloadBoundaryLine(os.Stderr, snapshot)
 }

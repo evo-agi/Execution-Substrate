@@ -1061,8 +1061,7 @@ func runExecWorkload(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s uid=%d gid=%d groups=%v cap_eff=%s cap_prm=%s cap_amb=%s cap_bnd=%s no_new_privs=%t\n",
-		workloadBoundaryLogPrefix, os.Geteuid(), os.Getegid(), snapshot.SuppGroups, snapshot.CapEff, snapshot.CapPrm, snapshot.CapAmb, snapshot.CapBnd, snapshot.NoNewPrivs)
+	reportWorkloadBoundaryLine(snapshot)
 
 	if err := os.Chdir(workDir); err != nil {
 		return fmt.Errorf("chdir workload work dir: %w", err)
