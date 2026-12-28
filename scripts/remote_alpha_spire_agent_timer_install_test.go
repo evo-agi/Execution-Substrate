@@ -44,6 +44,19 @@ if args[:2] in (["enable", "--now"], ["disable", "--now"]):
     elif flag("enabled"):
         os.unlink(os.path.join(S, "enabled"))
     sys.exit(0)
+if len(args) == 2 and args[0] == "reset-failed":
+    starts = os.path.join(S, "starts-" + args[1])
+    if os.path.exists(starts):
+        os.unlink(starts)
+    sys.exit(0)
+if len(args) == 2 and args[0] in ("start", "restart"):
+    starts = os.path.join(S, "starts-" + args[1])
+    n = int(open(starts).read()) if os.path.exists(starts) else 0
+    if n >= 5:
+        sys.stderr.write("Job for " + args[1] + " failed because start was attempted too often.\\n")
+        sys.exit(1)
+    open(starts, "w").write(str(n + 1))
+    sys.exit(0)
 unit = args[1]
 loaded = os.path.exists(os.path.join(U, unit))
 timer = unit.endswith(".timer")

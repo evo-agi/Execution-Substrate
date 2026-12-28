@@ -1002,7 +1002,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyRestartFailureIsABlocker
 	if blocker["summary"] != "restart-err" {
 		t.Fatalf("restart failure blocker is %v, want stderr text", blocker)
 	}
-	if got := strings.Join(run.calls, "\n"); got != "systemctl show\nsystemctl restart" {
+	if got := strings.Join(run.calls, "\n"); got != "systemctl show es.service\nsystemctl reset-failed es.service\nsystemctl restart es.service" {
 		t.Fatalf("apply probed after a failed restart: calls %q", run.calls)
 	}
 	backup := nestedMap(t, run.summary, "backup")
@@ -1021,6 +1021,62 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyRestartFailureIsABlocker
 	}
 	if got := readIfExists(run.fixture.LiveRuntimePath); got != "new runtime payload\n" {
 		t.Fatalf("runtime support was not installed before the restart: %q", got)
+	}
+}
+
+func seedESBinaryDeploymentStarts(t *testing.T, fakeBin, unit string, count int) {
+	t.Helper()
+	state := filepath.Join(fakeBin, "systemctl-state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, unit+".starts"), []byte(fmt.Sprintf("%d\n", count)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A unit that systemd counts at its start limit is restarted after the
+// deployment forgets its earlier starts first.
+func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyRestartsAfterFiveStarts(t *testing.T) {
+	t.Parallel()
+	run := DeployESRulesRunApply(t, "5", func(t *testing.T, fakeBin string, _ esBinaryDeploymentFixture, _ string) []string {
+		seedESBinaryDeploymentStarts(t, fakeBin, "es.service", 5)
+		return nil
+	})
+	if run.err != nil || run.summary["overall_classification"] != "pass" {
+		t.Fatalf("apply after five starts: %v\n%s\nsummary=%v", run.err, run.output, run.summary)
+	}
+	wantCalls := "systemctl show es.service\nsystemctl reset-failed es.service\nsystemctl restart es.service\n" +
+		"curl https://127.0.0.1:8445/health\n" +
+		"curl https://127.0.0.1:8445/v1/executions:contract\n" +
+		"systemctl show es.service"
+	if got := strings.Join(run.calls, "\n"); got != wantCalls {
+		t.Fatalf("apply called\n%s\nwant\n%s", got, wantCalls)
+	}
+}
+
+// A reset-failed that fails is ignored and its output is not printed.
+func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyIgnoresResetFailedFailure(t *testing.T) {
+	t.Parallel()
+	const sentinel = "reset-failed sentinel"
+	run := DeployESRulesRunApply(t, "5", func(_ *testing.T, _ string, _ esBinaryDeploymentFixture, _ string) []string {
+		return []string{"REMOTE_ALPHA_TEST_SYSTEMCTL_RESET_FAIL=1"}
+	})
+	if run.err != nil || run.summary["overall_classification"] != "pass" {
+		t.Fatalf("apply with reset-failed failing: %v\n%s\nsummary=%v", run.err, run.output, run.summary)
+	}
+	if strings.Contains(string(run.output), sentinel) {
+		t.Fatalf("apply printed reset-failed's own error:\n%s", run.output)
+	}
+	if summary := readIfExists(run.summaryPath); strings.Contains(summary, sentinel) {
+		t.Fatalf("apply summary carries reset-failed's own error:\n%s", summary)
+	}
+	wantCalls := "systemctl show es.service\nsystemctl reset-failed es.service\nsystemctl restart es.service\n" +
+		"curl https://127.0.0.1:8445/health\n" +
+		"curl https://127.0.0.1:8445/v1/executions:contract\n" +
+		"systemctl show es.service"
+	if got := strings.Join(run.calls, "\n"); got != wantCalls {
+		t.Fatalf("apply called\n%s\nwant\n%s", got, wantCalls)
 	}
 }
 
@@ -1098,10 +1154,10 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWithoutDeploymentNeededC
 		contract["url"] != "https://127.0.0.1:8445/v1/executions:contract" {
 		t.Fatalf("contract of an already installed ES is %v", contract)
 	}
-	wantCalls := "systemctl show\n" +
+	wantCalls := "systemctl show es.service\n" +
 		"curl https://127.0.0.1:8445/health\n" +
 		"curl https://127.0.0.1:8445/v1/executions:contract\n" +
-		"systemctl show"
+		"systemctl show es.service"
 	if got := strings.Join(run.calls, "\n"); got != wantCalls {
 		t.Fatalf("apply without a needed deployment called %q, want %q", got, wantCalls)
 	}
@@ -1180,7 +1236,7 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyWritesModesAndPreApplySn
 	wantNotes := []string{
 		filepath.Join(backupPath, "es.pre-apply"),
 		filepath.Join(backupPath, "es-runtime-support.pre-apply"),
-		"Restart es.service once",
+		"Run `systemctl reset-failed es.service`, then `systemctl restart es.service`, once after restoring the old binaries.",
 	}
 	for _, want := range wantNotes {
 		if !strings.Contains(joined, want) {
@@ -1211,10 +1267,10 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyContractProbeFailureIsAB
 		t.Fatalf("contract blocker is %v", contract)
 	}
 	DeployESRulesBlockerFor(t, run.summary, "contract")
-	wantCalls := "systemctl show\nsystemctl restart\n" +
+	wantCalls := "systemctl show es.service\nsystemctl reset-failed es.service\nsystemctl restart es.service\n" +
 		"curl https://127.0.0.1:8445/health\n" +
 		"curl https://127.0.0.1:8445/v1/executions:contract\n" +
-		"systemctl show"
+		"systemctl show es.service"
 	if got := strings.Join(run.calls, "\n"); got != wantCalls {
 		t.Fatalf("apply called %q", run.calls)
 	}
@@ -1246,7 +1302,21 @@ func TestRemoteAlphaESBinaryDeploymentDeployESRulesApplyPostServicePostureFailur
 	t.Parallel()
 	run := DeployESRulesRunApply(t, "5", func(t *testing.T, fakeBin string, f esBinaryDeploymentFixture, _ string) []string {
 		script := fmt.Sprintf(`#!/bin/sh
+state=%q
+if [ "$1" = "reset-failed" ]; then
+  rm -f "$state/$2.starts"
+  exit 0
+fi
 if [ "$1" = "restart" ]; then
+  count=0
+  if [ -f "$state/$2.starts" ]; then
+    count=$(cat "$state/$2.starts")
+  fi
+  if [ "$count" -ge 5 ]; then
+    echo "Job for $2 failed because start of the service was attempted too often." >&2
+    exit 1
+  fi
+  echo $((count + 1)) > "$state/$2.starts"
   : > %q
   printf 'systemctl restart\n' >> %q
   exit 0
@@ -1264,7 +1334,8 @@ if [ "$1" = "show" ]; then
   exit 0
 fi
 exit 1
-`, filepath.Join(filepath.Dir(fakeBin), "restarted"), f.MutationLogPath, filepath.Join(filepath.Dir(fakeBin), "restarted"),
+`, filepath.Join(fakeBin, "systemctl-state"), filepath.Join(filepath.Dir(fakeBin), "restarted"),
+			f.MutationLogPath, filepath.Join(filepath.Dir(fakeBin), "restarted"),
 			f.LiveESBinaryPath, f.LiveESBinaryPath, f.ConfigPath, f.ServiceUnitPath)
 		writeExecutable(t, fakeBin, "systemctl", script)
 		return nil

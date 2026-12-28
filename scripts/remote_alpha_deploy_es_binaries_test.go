@@ -226,18 +226,44 @@ fi
 exec /usr/bin/id "$@"
 `)
 
-	// REMOTE_ALPHA_TEST_CALL_LOG, when set, gets one line per systemctl
-	// restart or show and per curl, in order; REMOTE_ALPHA_TEST_ON_RESTART
+	// REMOTE_ALPHA_TEST_CALL_LOG, when set, gets one line per systemctl call
+	// (its verb and unit) and per curl, in order; REMOTE_ALPHA_TEST_ON_RESTART
 	// is shell the restart runs, a change of the host as ES comes back.
 	// REMOTE_ALPHA_TEST_SYSTEMCTL_SUB_STATE_AFTER_PROBES is the SubState of
 	// each show after the first probe in that log. As systemctl does, show
-	// prints only the properties it is asked for.
+	// prints only the properties it is asked for. Starts of a unit are counted
+	// in its state folder and the sixth fails until reset-failed comes for it;
+	// REMOTE_ALPHA_TEST_SYSTEMCTL_RESET_FAIL makes reset-failed fail with a
+	// sentinel on both output streams.
 	writeExecutable(t, dir, "systemctl", fmt.Sprintf(`#!/bin/sh
+state=%q
+mkdir -p "$state"
 if [ -n "${REMOTE_ALPHA_TEST_CALL_LOG:-}" ]; then
-  printf 'systemctl %%s\n' "$1" >> "${REMOTE_ALPHA_TEST_CALL_LOG}"
+  printf 'systemctl %%s %%s\n' "$1" "$2" >> "${REMOTE_ALPHA_TEST_CALL_LOG}"
 fi
 case "$1" in
-  restart)
+  reset-failed)
+    if [ -n "${REMOTE_ALPHA_TEST_SYSTEMCTL_RESET_FAIL:-}" ]; then
+      printf 'reset-failed sentinel: Unit %%s not loaded.\n' "$2" >&2
+      printf 'reset-failed sentinel: Unit %%s not loaded.\n' "$2"
+      exit 1
+    fi
+    rm -f "$state/$2.starts"
+    exit 0
+    ;;
+  restart|start)
+    count=0
+    if [ -f "$state/$2.starts" ]; then
+      count="$(cat "$state/$2.starts")"
+    fi
+    if [ "$count" -ge 5 ]; then
+      printf 'Job for %%s failed because start of the service was attempted too often.\n' "$2" >&2
+      exit 1
+    fi
+    printf '%%s\n' "$((count + 1))" > "$state/$2.starts"
+    if [ "$1" = "start" ]; then
+      exit 0
+    fi
     if [ -n "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH:-}" ]; then
       printf '%%s\n' "systemctl restart" >> "${REMOTE_ALPHA_TEST_MUTATION_LOG_PATH}"
     fi
@@ -283,7 +309,9 @@ EOF
     ;;
 esac
 exit 1
-`, fixture.LiveESBinaryPath, fixture.LiveESBinaryPath, fixture.ConfigPath, "${REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE:-active}", fixture.ServiceUnitPath))
+`, filepath.Join(dir, "systemctl-state"), fixture.LiveESBinaryPath,
+		fixture.LiveESBinaryPath, fixture.ConfigPath,
+		"${REMOTE_ALPHA_TEST_SYSTEMCTL_ACTIVE_STATE:-active}", fixture.ServiceUnitPath))
 
 	// The fake curl answers /health as a ready ES does, unless
 	// REMOTE_ALPHA_TEST_HEALTH_FAILURES names how many of the first tries
@@ -936,11 +964,11 @@ const (
 // ES, probes /health until ES is ready, then the contract, and reads the
 // unit after that wait.
 func esBinaryDeploymentApplyCalls(healthTries int) []string {
-	calls := []string{"systemctl show", "systemctl restart"}
+	calls := []string{"systemctl show es.service", "systemctl reset-failed es.service", "systemctl restart es.service"}
 	for i := 0; i < healthTries; i++ {
 		calls = append(calls, esBinaryDeploymentHealthCall)
 	}
-	return append(calls, esBinaryDeploymentContractCall, "systemctl show")
+	return append(calls, esBinaryDeploymentContractCall, "systemctl show es.service")
 }
 
 // Box run 58: systemctl restart returns before ES listens, so the one probe
@@ -1141,7 +1169,9 @@ func TestRemoteAlphaESBinaryDeploymentApplyThatCannotProbeTheRestartedESIsABlock
 					t.Fatalf("%s is not the blocker %q: %v", probe, tc.want, status)
 				}
 			}
-			if want := []string{"systemctl show", "systemctl restart", "systemctl show"}; strings.Join(run.calls, "\n") != strings.Join(want, "\n") {
+			want := []string{"systemctl show es.service", "systemctl reset-failed es.service",
+				"systemctl restart es.service", "systemctl show es.service"}
+			if strings.Join(run.calls, "\n") != strings.Join(want, "\n") {
 				t.Fatalf("apply called %q, want %q", run.calls, want)
 			}
 		})

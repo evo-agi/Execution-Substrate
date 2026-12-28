@@ -1133,6 +1133,10 @@ class Runner:
         return props
 
     def restart(self, unit: str) -> None:
+        # systemd refuses to start a unit that started too often in a short
+        # time; forget its earlier starts first. A unit it has not loaded
+        # refuses this, which is ignored.
+        self.run([self.L.systemctl_bin, "reset-failed", unit], timeout=self.L.unit_timeout_seconds, check=False)
         self.run([self.L.systemctl_bin, "restart", unit], timeout=self.L.unit_timeout_seconds)
 
 
@@ -2661,7 +2665,8 @@ def mode_allow(r: Runner, rep: Report, apply: bool, name: str) -> None:
             ca_file = box.files["ags_ca" if config is box.ags else "es_ca"].path
             raise Refusal(f"{config.label} security.namespace_issuers {problem}, which AGS and ES refuse beside the user CA's binding. "
                           f"This helper never writes such an entry: take its CA out of {ca_file} first and only then the entry, "
-                          "by hand as \"Revoke by hand\" in the user identity runbook does, restart AGS then ES, and run allow again")
+                          f"by hand as \"Revoke by hand\" in the user identity runbook does, run `systemctl reset-failed {L.ags_unit} {L.es_unit}`, "
+                          f"then `systemctl restart {L.ags_unit}`, then `systemctl restart {L.es_unit}`, and run allow again")
     added_binding = False
     for config in (box.ags, box.es):
         if config.binds(L.path_namespace, sha):
