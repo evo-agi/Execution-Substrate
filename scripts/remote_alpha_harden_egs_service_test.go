@@ -211,6 +211,7 @@ for path in "$@"; do
   esac
 done
 `, formatFakeStatCases(ownerships)))
+	fakeNextStart(t, dir, "egs", egsUnitPath, egsBinaryPath, egsConfigPath)
 }
 
 func egsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath, sharedTLSDir, tlsDir, agsConfigPath, esConfigPath string) string {

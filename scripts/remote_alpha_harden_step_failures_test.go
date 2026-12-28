@@ -66,7 +66,9 @@ var hardeningToolSteps = map[string][]string{
 		"write_dropin: chmod 0644 DIR/ags.service.d/10-account.conf",
 		"main: systemctl daemon-reload",
 		"main: systemctl enable ags.service",
+		"check_next_start: python3 ags",
 		"main: systemctl restart ags.service",
+		"check_next_start: python3 ags",
 		"dropin_content: cat",
 	},
 	"ars": {
@@ -104,6 +106,7 @@ var hardeningToolSteps = map[string][]string{
 		"write_dropin: chmod 0644 DIR/ars.service.d/10-account.conf",
 		"main: systemctl daemon-reload",
 		"main: systemctl enable ars.service",
+		"check_next_start: python3 ars",
 		"main: systemctl stop --job-mode=ignore-dependencies ars.service",
 		"apply_state_permissions: read storage.state_root_dir again",
 		"apply_state_permissions: read storage.root_dir again",
@@ -113,6 +116,7 @@ var hardeningToolSteps = map[string][]string{
 		"apply_state_permissions: python3 state again",
 		"main: systemctl reset-failed ars.service",
 		"main: systemctl restart ars.service",
+		"check_next_start: python3 ars",
 		"dropin_content: cat",
 	},
 	"egs": {
@@ -144,7 +148,9 @@ var hardeningToolSteps = map[string][]string{
 		"write_dropin: chmod 0644 DIR/egs.service.d/10-account.conf",
 		"main: systemctl daemon-reload",
 		"main: systemctl enable egs.service",
+		"check_next_start: python3 egs",
 		"main: systemctl restart egs.service",
+		"check_next_start: python3 egs",
 		"dropin_content: cat",
 	},
 	"es": {
@@ -198,9 +204,9 @@ var hardeningToolSteps = map[string][]string{
 // hardeningToolFunctions are the functions whose commands the tests watch.
 // main is watched for systemctl only.
 var hardeningToolFunctions = map[string][]string{
-	"ags": {"verify_runtime_paths", "apply_permissions", "dropin_content", "write_dropin"},
-	"ars": {"verify_runtime_paths", "prepare_tls_material", "rewrite_config", "apply_state_permissions", "dropin_content", "write_dropin"},
-	"egs": {"verify_runtime_paths", "ensure_user", "prepare_tls_material", "rewrite_config", "dropin_content", "write_dropin"},
+	"ags": {"verify_runtime_paths", "apply_permissions", "dropin_content", "write_dropin", "check_next_start"},
+	"ars": {"verify_runtime_paths", "prepare_tls_material", "rewrite_config", "apply_state_permissions", "dropin_content", "write_dropin", "check_next_start"},
+	"egs": {"verify_runtime_paths", "ensure_user", "prepare_tls_material", "rewrite_config", "dropin_content", "write_dropin", "check_next_start"},
 	"es":  {"verify_runtime_paths", "create_backup_snapshot", "ensure_user", "prepare_tls_material", "rewrite_config"},
 }
 
@@ -232,7 +238,7 @@ hardening_test_step() {
   fi
 }
 python3() {
-  local caller="${FUNCNAME[1]}" step="python3 ${3:-}"
+  local caller="${FUNCNAME[1]}" step="${3:-}"
   step="python3 ${step##*/}"
   case "${caller}" in
     *_json_field) caller="${FUNCNAME[2]}"; step="read $4" ;;
@@ -816,6 +822,14 @@ func (host *hardeningToolHost) requireAccounts(t *testing.T, process, shown stri
 }
 
 // forEachHardeningTool runs a test once for each of the four tools.
+// requireSameAfterHostRestart compares what the summary says of the next start.
+func (host *hardeningToolHost) requireSameAfterHostRestart(t *testing.T, want bool) {
+	t.Helper()
+	if got := nestedMap(t, readJSONFile(t, host.summary), "service")["same_after_host_restart"]; got != want {
+		t.Errorf("the summary's service.same_after_host_restart is %v, want %v", got, want)
+	}
+}
+
 func forEachHardeningTool(t *testing.T, test func(t *testing.T, service string)) {
 	t.Helper()
 	for _, service := range []string{"ags", "ars", "egs", "es"} {
@@ -846,6 +860,7 @@ func TestRemoteAlphaHardeningToolStepsAndSummary(t *testing.T) {
 			return
 		}
 		host.requireAccounts(t, service+":"+service, service+":"+service)
+		host.requireSameAfterHostRestart(t, true)
 		if got := nestedMap(t, nestedMap(t, readJSONFile(t, host.summary), "validation"), "systemd_dropin"); got["status"] != "pass" {
 			t.Errorf("validation.systemd_dropin is %v, want a pass", got)
 		}
@@ -867,6 +882,9 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 				output, err := host.run(t, "HARDENING_TEST_FAIL="+inHost.Replace(step))
 				host.requireStopped(t, output, err, hardeningToolSteps[service][:index+1])
 				want := []string{"refused by the test: " + inHost.Replace(command)}
+				if function == "check_next_start" {
+					want = append(want, service+".service was not restarted\n")
+				}
 				if function == "main" {
 					want = []string{service + ".service was not restarted\n"}
 				}
@@ -920,6 +938,28 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 
 		if service == "es" {
 			return
+		}
+		for name, change := range map[string]struct{ env, want string }{
+			"a restart of the host does not start the service": {
+				"FAKE_NEXT_START_WITHOUT=" + service, "a restart of the host does not start " + service + ".service; ",
+			},
+			"a restart of the host gives ES another drop-in": {
+				"FAKE_NEXT_START_MORE=DropIn Path: /x.conf", "after a restart of the host systemd loads es.service with /x.conf; ",
+			},
+			"a restart of the host starts another unit with the same program": {
+				"FAKE_NEXT_START_MORE=-> Unit x.service:\nCommand Line: PROGRAM -config CONFIG\nAction: x.service -> start",
+				"x.service starts with the host too, and runs the same program with the same config file as " + service + ".service; ",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				own := strings.NewReplacer("PROGRAM", filepath.Join(host.dir, "fake-"+service), "CONFIG", filepath.Join(host.dir, service+".json"))
+				output, err := host.run(t, own.Replace(change.env))
+				steps := hardeningToolSteps[service]
+				host.requireStopped(t, output, err, steps[:slices.Index(steps, "check_next_start: python3 "+service)+1])
+				assertContainsAll(t, "output", output, change.want, service+".service was not restarted\n")
+			})
 		}
 		t.Run("a folder has the name of the drop-in", func(t *testing.T) {
 			t.Parallel()
@@ -1216,6 +1256,13 @@ func TestRemoteAlphaHardeningSummarySaysThatTheChecksFailed(t *testing.T) {
 					})
 				}
 			}
+			t.Run("another start of the host would differ by now", func(t *testing.T) {
+				t.Parallel()
+				host := newHardeningToolHost(t, service)
+				output, err := host.run(t, "HARDENING_TEST_AT_RESTART=HARDENING_TEST_FAIL='check_next_start: python3 "+service+"'")
+				host.requireFailedChecks(t, output, err)
+				host.requireSameAfterHostRestart(t, false)
+			})
 			for name, access := range map[string]string{
 				"ds is in the group docker":    "HARDENING_TEST_DS_GROUPS=ds docker adm",
 				"ds can use sudo":              "REMOTE_ALPHA_TEST_PASSWORDLESS_SUDO_FOR_DS=true",

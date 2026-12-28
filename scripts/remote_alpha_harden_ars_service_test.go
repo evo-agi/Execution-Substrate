@@ -207,6 +207,7 @@ for path in "$@"; do
   esac
 done
 `, formatFakeStatCases(ownerships)))
+	fakeNextStart(t, dir, "ars", arsUnitPath, arsBinaryPath, arsConfigPath)
 }
 
 func formatFakeStatCases(ownerships map[string]string) string {

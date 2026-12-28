@@ -169,6 +169,7 @@ if [ -n "$wformat" ]; then
   printf '%s' "${wformat//"$http_code"/200}"
 fi
 `)
+	fakeNextStart(t, dir, "ags", unitPath, binaryPath, configPath)
 }
 
 func agsHardeningExpectedSliceShell(binaryPath, configPath, healthcheckEnvPath, unitPath, dropInDir, dropInPath string) string {
