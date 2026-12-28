@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"execution-substrate/ars/index"
 	"execution-substrate/ars/store"
 	"execution-substrate/internal/callerauth/callerauthtest"
+	"execution-substrate/internal/observability"
 )
 
 // failureLineRequest is a request of the tests in this file.
@@ -349,37 +351,140 @@ func TestAnUploadBodyThatARSCannotReadLeavesOneLine(t *testing.T) {
 	}
 }
 
-// White space around the digest of a blob that a record names is the caller's
-// mistake like any other digest that is not valid, and no failure of ARS.
-func TestARegistrationWithWhiteSpaceAroundABlobDigestIsRefused(t *testing.T) {
-	for name, pad := range map[string]func(f *RequestRulesArtifactFixture) string{
-		"evidence": func(f *RequestRulesArtifactFixture) string {
-			f.Discovery["evidence"].(map[string]any)["digest"] = f.EvidenceDigest + " "
-			return f.EvidenceDigest + " "
-		},
-		"payload": func(f *RequestRulesArtifactFixture) string {
-			f.Discovery["payload"].(map[string]any)["digest"] = "\t" + f.PayloadDigest
-			return "\t" + f.PayloadDigest
-		},
-		"manifest": func(f *RequestRulesArtifactFixture) string {
-			f.Descriptor["package"].(map[string]any)["supporting"].([]any)[0].(map[string]any)["digest"] = f.ManifestDigest + "\n"
-			return f.ManifestDigest + "\n"
-		},
+// An upload to a path that names no digest is refused before ARS reads its
+// body, however the body goes on: ARS has nothing to log about it.
+func TestAnUploadToAPathWithoutADigestIsRefusedBeforeItsBody(t *testing.T) {
+	digest := store.DigestBytes([]byte("upload"))
+	for name, named := range map[string]string{
+		"text":              "not a digest",
+		"line break":        digest + "\n2026/12/28 00:00:00 not a digest",
+		"control character": digest + "\x1b[2J\u009b\u202e\x7f",
+		"long":              strings.Repeat(" ", 48<<10) + "not a digest" + strings.Repeat(" ", 48<<10),
+		"white space":       digest + " ",
+		"empty":             "",
 	} {
 		t.Run(name, func(t *testing.T) {
-			fixture := newRequestRulesArtifactFixture(t)
-			padded := pad(fixture)
-			fixture.RequestRulesStoreDiscovery(t)
-			fixture.RequestRulesStoreDescriptor(t)
-			handler := newRequestRulesHandler(fixture.Store, fixture.Index, nil)
-			register := failureLineRequest{http.MethodPost, registerPath, RequestRulesWriterPath, bytes.NewReader(fixture.RequestRulesRegisterRequest(t, true))}
-			recorder, events := serveFailureLineRequest(t, handler, register)
-			if want := RequestRulesArtifactErrorBody(t, "invalid referenced digest", fixture.ArtifactDigest, padded); recorder.Code != http.StatusBadRequest || recorder.Body.String() != want {
-				t.Fatalf("registration = %d %s, want 400 %s", recorder.Code, recorder.Body.String(), want)
+			blobStore := &RequestRulesStore{}
+			handler := newRequestRulesHandler(blobStore, &RequestRulesIndex{}, nil)
+			body := &countingBody{}
+			recorder, events := serveFailureLineRequest(t, handler, failureLineRequest{http.MethodPut, "/v1/blobs/" + url.PathEscape(named), RequestRulesWriterPath, body})
+			if want := RequestRulesBlobErrorBody(t, "invalid digest", named); recorder.Code != http.StatusBadRequest || recorder.Body.String() != want {
+				t.Fatalf("upload = %d %.300q, want 400 %.300q", recorder.Code, recorder.Body.String(), want)
 			}
 			wantFailureLine(t, events, failureEvent{})
+			if body.reads != 0 || len(blobStore.writes) != 0 {
+				t.Fatalf("ARS read the body %d times and wrote %d blobs, want neither", body.reads, len(blobStore.writes))
+			}
 		})
 	}
+}
+
+// countingBody is a request body that breaks off at once.
+type countingBody struct{ reads int }
+
+func (b *countingBody) Read([]byte) (int, error) {
+	b.reads++
+	return 0, io.ErrUnexpectedEOF
+}
+
+// Whatever a digest or an error holds, the failure line stays one short line
+// of printable ASCII.
+func TestAFailureLineIsOneShortLineOfPrintableASCII(t *testing.T) {
+	hostile := "a\nb\x1b[2J\u009b\u202e\u2028\x7f\xff" + strings.Repeat(" ", 48<<10) + "end"
+	var logged bytes.Buffer
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logged)
+	log.SetFlags(0)
+	status := logFailure("event", "operation", hostile, errors.New(hostile))
+	log.SetOutput(previousWriter)
+	log.SetFlags(previousFlags)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", status)
+	}
+	line := strings.TrimSuffix(logged.String(), "\n")
+	if len(line) > 10<<10 || strings.ContainsFunc(line, func(character rune) bool { return character < ' ' || character > '~' }) {
+		t.Fatalf("logged %d bytes, want one short line of printable ASCII: %.300q", len(line), line)
+	}
+	var event failureEvent
+	if err := json.Unmarshal([]byte(line), &event); err != nil {
+		t.Fatal(err)
+	}
+	if want := observability.LogText(hostile); event.Digest != want || event.Error != want {
+		t.Fatalf("logged %.300q, want the text as LogText gives it", line)
+	}
+}
+
+// White space around a digest or around the name of a blob in a record is the
+// caller's mistake, and no failure of ARS.
+func TestARegistrationWithWhiteSpaceInItsRecordsIsRefused(t *testing.T) {
+	identity := func(f *RequestRulesArtifactFixture, record map[string]any) map[string]any {
+		return record["artifact"].(map[string]any)
+	}
+	supporting := func(f *RequestRulesArtifactFixture) map[string]any {
+		return f.Descriptor["package"].(map[string]any)["supporting"].([]any)[0].(map[string]any)
+	}
+	for name, row := range map[string]struct {
+		field  func(f *RequestRulesArtifactFixture) (map[string]any, string)
+		answer func(t *testing.T, f *RequestRulesArtifactFixture, padded string) string
+	}{
+		"discovery artifact": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return identity(f, f.Discovery), "artifact_digest"
+		}, paddedArtifactDigest},
+		"discovery intent": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return identity(f, f.Discovery), "intent_digest"
+		}, paddedReferencedDigest},
+		"discovery evidence": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return f.Discovery["evidence"].(map[string]any), "digest"
+		}, paddedReferencedDigest},
+		"discovery payload": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return f.Discovery["payload"].(map[string]any), "digest"
+		}, paddedReferencedDigest},
+		"descriptor artifact": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return identity(f, f.Descriptor), "artifact_digest"
+		}, paddedArtifactDigest},
+		"descriptor intent": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return identity(f, f.Descriptor), "intent_digest"
+		}, paddedReferencedDigest},
+		"descriptor evidence": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return f.Descriptor["package"].(map[string]any)["evidence"].(map[string]any), "digest"
+		}, paddedReferencedDigest},
+		"descriptor payload": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			return f.Descriptor["package"].(map[string]any)["payload"].(map[string]any), "digest"
+		}, paddedReferencedDigest},
+		"manifest": {func(f *RequestRulesArtifactFixture) (map[string]any, string) { return supporting(f), "digest" }, paddedReferencedDigest},
+		"manifest name": {func(f *RequestRulesArtifactFixture) (map[string]any, string) { return supporting(f), "name" }, func(t *testing.T, f *RequestRulesArtifactFixture, _ string) string {
+			return RequestRulesArtifactErrorBody(t, "invalid registration request", f.ArtifactDigest, f.DescriptorDigest)
+		}},
+	} {
+		for _, space := range []struct{ name, before, after string }{{"before", "\t", ""}, {"after", "", "\n"}, {"long", "", strings.Repeat("\u2028", 1<<20)}} {
+			t.Run(name+" "+space.name, func(t *testing.T) {
+				fixture := newRequestRulesArtifactFixture(t)
+				record, key := row.field(fixture)
+				padded := space.before + record[key].(string) + space.after
+				record[key] = padded
+				fixture.RequestRulesStoreDiscovery(t)
+				fixture.RequestRulesStoreDescriptor(t)
+				handler := newRequestRulesHandler(fixture.Store, fixture.Index, nil)
+				register := failureLineRequest{http.MethodPost, registerPath, RequestRulesWriterPath, bytes.NewReader(fixture.RequestRulesRegisterRequest(t, true))}
+				recorder, events := serveFailureLineRequest(t, handler, register)
+				if want := row.answer(t, fixture, padded); recorder.Code != http.StatusBadRequest || recorder.Body.String() != want {
+					t.Fatalf("registration = %d %.400q, want 400 %.400q", recorder.Code, recorder.Body.String(), want)
+				}
+				wantFailureLine(t, events, failureEvent{})
+				if len(fixture.Index.registrations) != 0 {
+					t.Fatalf("the index got %d registrations, want none", len(fixture.Index.registrations))
+				}
+			})
+		}
+	}
+}
+
+func paddedArtifactDigest(t *testing.T, _ *RequestRulesArtifactFixture, padded string) string {
+	return RequestRulesArtifactErrorBody(t, "invalid artifact digest", padded, "")
+}
+
+func paddedReferencedDigest(t *testing.T, f *RequestRulesArtifactFixture, padded string) string {
+	return RequestRulesArtifactErrorBody(t, "invalid referenced digest", f.ArtifactDigest, padded)
 }
 
 // ARS takes the status 500 from logFailure alone, so an answer 500 always has

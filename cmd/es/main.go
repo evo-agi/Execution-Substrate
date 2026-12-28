@@ -11,6 +11,7 @@ import (
 
 	"execution-substrate/es/app"
 	"execution-substrate/es/config"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/pathtrust"
 )
 
@@ -46,7 +47,9 @@ func main() {
 
 	addr, err := service.Start(startCtx)
 	if err != nil {
-		log.Fatalf("start app: %v", err)
+		// The reason can quote a name in the certificate of whoever answers
+		// at EGS's address.
+		log.Fatalf("start app: %s", observability.LogText(err.Error()))
 	}
 
 	fmt.Fprintf(os.Stdout, "execution listening on %s\n", addr)

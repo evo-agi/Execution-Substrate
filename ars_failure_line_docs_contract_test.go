@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"execution-substrate/internal/observability"
 )
 
 // TestARSFailureLineDocsContract holds what the system pages say about the
@@ -53,11 +55,31 @@ func TestARSFailureLineDocsContract(t *testing.T) {
 	assertContainsAll(t, "observability.md ARS failure line", compactText(observability),
 		"ARS logs one more JSON event, its failure line, for each request that it answers `500`, whatever its route, and for each registration that it refuses with `409` because a blob it needs is damaged.",
 		"The event carries `event`, `service`, `operation`, `digest` and `error`, and nothing else.",
+		"No other answer leaves a failure line:",
 		"it carries no blob bytes and nothing from the request's headers or trailers. The caller's answer does not carry it.",
 		"The text of an `ARS stopped writing` line also stands in the `error` of the failure line (above) of each upload and registration that ARS then refuses because its writes are stopped",
 	)
 	assertContainsAll(t, "contracts.md section 6 ARS failure line", arsSection,
 		"For each request that ARS answers `500`, whatever its route, ARS logs one failure line, a JSON event that says why:",
-		"A registration that ARS refuses with `409` because a blob it needs is damaged leaves a `blob_store_failure` line too. The line carries the operation, the digest and the error, no blob bytes, and nothing from the request's headers or trailers; the caller's answer does not carry that error.",
+		"A registration that ARS refuses with `409` because a blob it needs is damaged leaves a `blob_store_failure` line too. The line carries the operation, the digest and the error, no blob bytes, and nothing from the request's headers or trailers; the caller's answer does not carry that error. No other answer leaves a failure line",
+		"ARS answers an upload to a path that names no digest `400` without reading its body.",
+		"checking digest syntax, also that the discovery record and the descriptor write no digest, and no name of a supporting blob, with white space around it (`400`)",
 	)
+}
+
+// TestCallerTextInLogsDocsContract pins what observability.md says about text
+// that a caller chose, against the code: the limit, and that the HTTP server
+// of each service uses the one error log that keeps to it.
+func TestCallerTextInLogsDocsContract(t *testing.T) {
+	assertContainsAll(t, "observability.md caller text in logs", compactText(mustRead(t, ".docs/system_overview/observability.md")),
+		"Text that a caller chose stands in a service's log only as short printable ASCII: every other character is written as an escape, such as `\\n` or `\\u202e`, and a text of more than 4,096 bytes is cut there and ends with `...`",
+		"So such a text cannot begin a log line of its own, not even in a journal that cuts long lines after 48 KiB, and it cannot change what a terminal shows of the line. This holds for `route`, for `digest` and `error` in ARS's failure line (below), and for the error log of each service's HTTP server",
+		"The rule holds too for the reason that ES logs when it gets no trust model (after `trust model unavailable:` or `start app:`)",
+	)
+	if observability.MaxLogTextBytes != 4096 {
+		t.Errorf("LogText keeps %d bytes, observability.md says 4,096", observability.MaxLogTextBytes)
+	}
+	for _, service := range []string{"ars", "ags", "egs", "es"} {
+		assertContainsAll(t, service+"/app/app.go error log", mustRead(t, service+"/app/app.go"), `observability.NewServerErrorLog("`+service+`-http: ")`)
+	}
 }

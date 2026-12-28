@@ -2,6 +2,8 @@ package admission
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	egscontract "execution-substrate/egs/contract"
+	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
 // Each admission asks EGS for the trust model with a nonce of its own and
@@ -316,6 +319,37 @@ func TestARestartedESStartsOnlyAtOrAboveItsTrustFloor(t *testing.T) {
 	}
 	if err := restarted.prepare(); err != nil {
 		t.Fatalf("control: an admission after the restart: %+v", err)
+	}
+}
+
+// Whoever answers at EGS's address cannot shape the lines that say why ES got
+// no trust model.
+func TestAnotherServerAtTheAddressOfEGSCannotShapeESsLog(t *testing.T) {
+	f := newAdmissionTrustFixture(t)
+	const serverName = "egs.test"
+	f.service.egsClient = &dependencyClient{
+		dependencyName: "execution-governance",
+		baseURL:        &url.URL{Scheme: "https", Host: callerauthtest.ServeCertificateNaming(t, serverName, callerauthtest.ForgingName())},
+		client: &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool(), ServerName: serverName},
+		}},
+	}
+	for name, row := range map[string]struct {
+		ask    func()
+		prefix string
+	}{
+		"admission": {func() { f.refused(http.StatusServiceUnavailable, "trust_model_unavailable") }, "es admission: "},
+		"submit": {func() {
+			refusal := f.service.recheckTrustBeforeRegister(context.Background(), []admittedTrustSubject{{}})
+			assertAdmissionError(t, refusal, http.StatusServiceUnavailable, "trust_model_unavailable")
+		}, "es admission: "},
+		"health": {func() { f.service.Health(context.Background()) }, "es health: "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLog(t)
+			row.ask()
+			callerauthtest.CheckRefusalLine(t, logs.String(), row.prefix+"trust model unavailable: ", "fetch trust model v2: ")
+		})
 	}
 }
 

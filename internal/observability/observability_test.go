@@ -458,6 +458,8 @@ func TestRouteLabelNormalizesMethodAndPath(t *testing.T) {
 		{"", "/entry", "/entry"},
 		{"", "", "/"},
 		{" POST ", " /entry ", "POST /entry"},
+		{"GET", "/" + strings.Repeat("a", MaxLogTextBytes), "GET /" + strings.Repeat("a", MaxLogTextBytes-5) + "..."},
+		{"", "/" + strings.Repeat("a", MaxLogTextBytes), "/" + strings.Repeat("a", MaxLogTextBytes-1) + "..."},
 	} {
 		if got := routeLabel(tc.method, tc.path); got != tc.want {
 			t.Fatalf("routeLabel(%q, %q) = %q, want %q", tc.method, tc.path, got, tc.want)

@@ -806,6 +806,13 @@ func (s *Service) currentTrustModel(ctx context.Context) (egscontract.RuntimeTru
 	return snapshotRuntimeTrustModel(served), nil
 }
 
+// logTrustModelUnavailable logs why ES got no trust model to judge by. Before
+// anything shows that EGS is the one who answers, the reason can quote a name
+// in the certificate of whoever does, so it passes through LogText.
+func logTrustModelUnavailable(asked string, err error) {
+	log.Printf("es %s: trust model unavailable: %s", asked, observability.LogText(err.Error()))
+}
+
 // acceptTrustModel judges a verified answer against the trust floor
 // (holdTrustFloor), which stores a higher sequence before anything uses it,
 // and then makes its lists the newest ones this Service accepted. The
@@ -860,7 +867,7 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 	}
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
-		log.Printf("es admission: trust model unavailable: %v", trustErr)
+		logTrustModelUnavailable("admission", trustErr)
 		return &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "trust_model_unavailable",
@@ -895,7 +902,7 @@ func (s *Service) Health(ctx context.Context) HealthSnapshot {
 
 	_, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
-		log.Printf("es health: trust model unavailable: %v", trustErr)
+		logTrustModelUnavailable("health", trustErr)
 	}
 	arsResult := <-arsCh
 
@@ -940,7 +947,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
-		log.Printf("es admission: trust model unavailable: %v", trustErr)
+		logTrustModelUnavailable("admission", trustErr)
 		return preparedAdmission{}, &Error{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "trust_model_unavailable",
