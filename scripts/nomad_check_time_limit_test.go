@@ -2081,6 +2081,12 @@ func NomadCheckTimeLimitLeaderRequestStandIn(t *testing.T, mode string) (*httpte
 			http.NotFound(w, r)
 			return
 		}
+		if mode == "status" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `"127.0.0.1:4647"`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", "40")
 		w.WriteHeader(http.StatusOK)
@@ -2092,6 +2098,41 @@ func NomadCheckTimeLimitLeaderRequestStandIn(t *testing.T, mode string) (*httpte
 			panic(http.ErrAbortHandler)
 		}
 		NomadCheckTimeLimitWait(r, 5*time.Second)
+	})
+	server, recorder := NomadCheckTimeLimitTLSServer(t, material, tls.VersionTLS13, tls.VersionTLS13, handler)
+	return server, material.CAFile, recorder
+}
+
+func NomadCheckTimeLimitLeaderSecondRequestStandIn(t *testing.T, firstMode, secondBody string) (*httptest.Server, string, *NomadCheckTimeLimitRecorder) {
+	t.Helper()
+	material := NomadCheckTimeLimitIssueTLSMaterial(t)
+	var requests atomic.Int64
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/status/leader" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if requests.Add(1) == 1 {
+			switch firstMode {
+			case "empty":
+				_, _ = io.WriteString(w, `""`+"\n")
+				return
+			case "status":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `"127.0.0.1:4647"`)
+				return
+			case "close":
+				w.Header().Set("Content-Length", "40")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `"127.0.0.1:4647"`)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			}
+		}
+		_, _ = io.WriteString(w, secondBody)
 	})
 	server, recorder := NomadCheckTimeLimitTLSServer(t, material, tls.VersionTLS13, tls.VersionTLS13, handler)
 	return server, material.CAFile, recorder
@@ -2178,6 +2219,69 @@ func TestNomadCheckTimeLimitLeaderRequestMustSucceed(t *testing.T) {
 			}
 			if _, err := os.Lstat(management); !os.IsNotExist(err) {
 				t.Fatalf("bootstrap saved a secret after a failed leader request (%s): %v", mode, err)
+			}
+		})
+	}
+}
+
+func TestNomadCheckTimeLimitBringupLeaderRequestMustSucceed(t *testing.T) {
+	for _, mode := range []string{"close", "stall", "status"} {
+		t.Run(mode, func(t *testing.T) {
+			NomadCheckTimeLimitRequireCurlTLS13(t)
+			server, caFile, recorder := NomadCheckTimeLimitLeaderRequestStandIn(t, mode)
+			script := NomadCheckTimeLimitBringupFunctions(t, "wait_for_nomad_leader") + "\nwait_for_nomad_leader 1 || exit $?\n"
+			output, err, elapsed := NomadCheckTimeLimitRunBashTimed(t, script, nil,
+				"NOMAD_ADDR="+server.URL,
+				"NOMAD_CACERT="+caFile,
+			)
+			NomadCheckTimeLimitRequireExitCode(t, "bringup leader request "+mode, err, 1)
+			NomadCheckTimeLimitRequireNoTraceback(t, "bringup leader request "+mode, output)
+			want := "nomad: no leader at " + server.URL + " within 1s"
+			if !strings.Contains(output, want) {
+				t.Fatalf("wait_for_nomad_leader accepted a %s answer: %v output=%s", mode, err, output)
+			}
+			requests := recorder.NomadCheckTimeLimitRequests()
+			if len(requests) == 0 {
+				t.Fatalf("wait_for_nomad_leader sent no leader request (%s)", mode)
+			}
+			for _, request := range requests {
+				if request.Target != "/v1/status/leader" {
+					t.Fatalf("wait_for_nomad_leader sent %s %s, want only leader requests", request.Method, request.Target)
+				}
+			}
+			bound := time.Second + 2*time.Second + NomadCheckTimeLimitWaitMargin
+			if elapsed >= bound {
+				t.Fatalf("wait_for_nomad_leader took %s on a %s answer, want less than %s", elapsed, mode, bound)
+			}
+		})
+	}
+}
+
+func TestNomadCheckTimeLimitBringupLeaderNamedAtSecondRequest(t *testing.T) {
+	for _, firstMode := range []string{"empty", "close", "status"} {
+		t.Run(firstMode, func(t *testing.T) {
+			NomadCheckTimeLimitRequireCurlTLS13(t)
+			server, caFile, recorder := NomadCheckTimeLimitLeaderSecondRequestStandIn(t, firstMode, "\"127.0.0.1:4647\"\n")
+			script := NomadCheckTimeLimitBringupFunctions(t, "wait_for_nomad_leader") + "\nwait_for_nomad_leader 5 || exit $?\n"
+			output, err := NomadCheckTimeLimitRunBash(t, script, nil,
+				"NOMAD_ADDR="+server.URL,
+				"NOMAD_CACERT="+caFile,
+			)
+			if err != nil {
+				t.Fatalf("wait_for_nomad_leader did not wait for a leader named at the second request: %v output=%s", err, output)
+			}
+			NomadCheckTimeLimitRequireNoTraceback(t, "bringup leader second request "+firstMode, output)
+			if strings.TrimSpace(output) != "" {
+				t.Fatalf("wait_for_nomad_leader printed %q on success, want no output", output)
+			}
+			requests := recorder.NomadCheckTimeLimitRequests()
+			if len(requests) != 2 {
+				t.Fatalf("wait_for_nomad_leader made %d leader request(s), want 2: %v", len(requests), requests)
+			}
+			for _, request := range requests {
+				if request.Target != "/v1/status/leader" {
+					t.Fatalf("wait_for_nomad_leader sent %s %s, want only leader requests", request.Method, request.Target)
+				}
 			}
 		})
 	}

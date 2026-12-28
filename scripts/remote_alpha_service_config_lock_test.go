@@ -168,6 +168,561 @@ func TestEveryServiceConfigWriterLimitsItsCurlCalls(t *testing.T) {
 	}
 }
 
+// nomadCurlCall is one curl command in a host script, with the function that
+// holds it and the reason it does not go through nomad_curl.
+type nomadCurlCall struct {
+	file     string
+	function string
+	call     string
+	reason   string
+}
+
+var hostScriptCurlCalls = []nomadCurlCall{
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "install_go_toolchain",
+		call:     `curl --fail --location --silent --show-error -o "${archive_path}" "${download_url}"`,
+		reason:   "downloads the pinned Go toolchain archive",
+	},
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "nomad_release_fetch",
+		call: `curl --fail --location --proto =https --silent --show-error -o "${dir}/nomad.zip" ` +
+			`"https://releases.hashicorp.com/nomad/${NOMAD_RELEASE}/nomad_${NOMAD_RELEASE}_linux_${arch}.zip"`,
+		reason: "downloads the pinned Nomad release archive, not a Nomad API request",
+	},
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "nomad_curl",
+		call:     `local -a curl=(curl)`,
+		reason:   "builds the curl command array for Nomad requests",
+	},
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "nomad_curl",
+		call:     `curl=(sudo curl --cert "${NOMAD_TLS_DIR}/server.pem" --key "${NOMAD_TLS_DIR}/server-key.pem")`,
+		reason:   "builds the root curl command array with Nomad's first-start server certificate",
+	},
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "nomad_curl",
+		call:     `"${curl[@]}" --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null --connect-timeout 5 --max-time 10 "$@"`,
+		reason:   "the one curl invocation for all Nomad API requests",
+	},
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "(top level)",
+		call:     `curl -fsSL https://apt.releases.hashicorp.com/gpg`,
+		reason:   "downloads HashiCorp's apt signing key",
+	},
+	{
+		file:     "scripts/70_linux_setup.sh",
+		function: "(top level)",
+		call:     `curl --version`,
+		reason:   "prints the installed curl version",
+	},
+	{
+		file:     "scripts/internal/nomad_acl.sh",
+		function: "nomad_curl",
+		call:     `curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null --connect-timeout 5 --max-time 10 "$@"`,
+		reason:   "the one curl invocation for all Nomad API requests",
+	},
+	{
+		file:     "scripts/internal/bringup.sh",
+		function: "curl_tls_get_to_file",
+		call:     `curl "${args[@]}" >"$output_path"`,
+		reason:   "calls a service health endpoint over TLS with its client certificate",
+	},
+}
+
+// TestServiceConfigWriterHostScriptCurlCallsAreListed holds the exact list of curl calls in the
+// three host scripts that talk to Nomad. A new curl call belongs in nomad_curl
+// when it talks to Nomad, or in the list with the function that holds it and
+// its reason.
+func TestServiceConfigWriterHostScriptCurlCallsAreListed(t *testing.T) {
+	var got []nomadCurlCall
+	for _, path := range []string{
+		"scripts/70_linux_setup.sh",
+		"scripts/internal/nomad_acl.sh",
+		"scripts/internal/bringup.sh",
+	} {
+		got = append(got, shellCurlCalls(t, path)...)
+	}
+	remaining := slices.Clone(hostScriptCurlCalls)
+	for _, call := range got {
+		found := -1
+		for index, listed := range remaining {
+			if listed.file == call.file && listed.function == call.function && listed.call == call.call {
+				found = index
+				break
+			}
+		}
+		if found < 0 {
+			t.Errorf("%s in %s calls curl outside the list:\n  %s\nuse nomad_curl for a call to Nomad, or add the call to the list with its reason",
+				call.file, call.function, call.call)
+			continue
+		}
+		remaining = slices.Delete(remaining, found, found+1)
+	}
+	for _, listed := range remaining {
+		t.Errorf("%s in %s no longer has the listed curl call:\n  %s (%s)\nremove it from the list or restore the call",
+			listed.file, listed.function, listed.call, listed.reason)
+	}
+}
+
+type shellCurlSpan struct {
+	start int
+	end   int
+}
+
+type shellCurlScanner struct {
+	text  string
+	calls []shellCurlSpan
+}
+
+var (
+	hostScriptFunctionDefinition = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)\(\) \{\s*$`)
+	hostScriptHereDocStart       = regexp.MustCompile(`(?:^|[^<])<<-?['"]?([A-Za-z_][A-Za-z0-9_]*)`)
+)
+
+func shellCurlCalls(t *testing.T, path string) []nomadCurlCall {
+	t.Helper()
+	lines := strings.Split(mustRead(t, path), "\n")
+	var calls []nomadCurlCall
+	currentFunction := "(top level)"
+	heredocEnd := ""
+	for index := 0; index < len(lines); index++ {
+		line := lines[index]
+		if heredocEnd != "" {
+			if strings.TrimSpace(line) == heredocEnd {
+				heredocEnd = ""
+			}
+			continue
+		}
+		definition := hostScriptFunctionDefinition.FindStringSubmatch(line)
+		if definition != nil {
+			currentFunction = definition[1]
+		}
+		logical := line
+		for strings.HasSuffix(logical, "\\") && index+1 < len(lines) {
+			logical = strings.TrimSuffix(logical, "\\")
+			index++
+			logical += " " + lines[index]
+		}
+		heredoc := hostScriptHereDocStart.FindStringSubmatch(logical)
+		if heredoc != nil {
+			heredocEnd = heredoc[1]
+		}
+		scanner := &shellCurlScanner{text: logical}
+		scanner.scanCommandList(0, 0)
+		for _, span := range scanner.calls {
+			calls = append(calls, nomadCurlCall{
+				file:     path,
+				function: currentFunction,
+				call:     compactShellCurlCall(logical[span.start:span.end]),
+			})
+		}
+		if strings.TrimSpace(line) == "}" && currentFunction != "(top level)" {
+			currentFunction = "(top level)"
+		}
+	}
+	return calls
+}
+
+func (s *shellCurlScanner) appendCall(start int, end int) {
+	for start < end && strings.ContainsRune(" \t\r\n", rune(s.text[start])) {
+		start++
+	}
+	for end > start && strings.ContainsRune(" \t\r\n", rune(s.text[end-1])) {
+		end--
+	}
+	if start < end {
+		s.calls = append(s.calls, shellCurlSpan{start: start, end: end})
+	}
+}
+
+func compactShellCurlCall(text string) string {
+	var builder strings.Builder
+	inSingle := false
+	inDouble := false
+	pendingSpace := false
+	writeCharacter := func(character byte) {
+		if pendingSpace && builder.Len() > 0 {
+			builder.WriteByte(' ')
+		}
+		pendingSpace = false
+		builder.WriteByte(character)
+	}
+	for index := 0; index < len(text); index++ {
+		character := text[index]
+		switch {
+		case character == '\'' && !inDouble:
+			inSingle = !inSingle
+			writeCharacter(character)
+		case character == '"' && !inSingle:
+			inDouble = !inDouble
+			writeCharacter(character)
+		case !inSingle && !inDouble && strings.ContainsRune(" \t\r\n", rune(character)):
+			pendingSpace = true
+		default:
+			writeCharacter(character)
+		}
+	}
+	return strings.TrimSpace(builder.String())
+}
+
+func isShellCurlWord(word string) bool {
+	if word == "curl" {
+		return true
+	}
+	return word == "$curl" || strings.HasPrefix(word, "${curl}") || strings.HasPrefix(word, "${curl[")
+}
+
+func isShellCurlWrapper(word string) bool {
+	switch word {
+	case "sudo", "env", "command", "exec", "nohup":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellCurlAssignment(word string) bool {
+	equals := strings.IndexByte(word, '=')
+	if equals <= 0 {
+		return false
+	}
+	name := word[:equals]
+	for index := 0; index < len(name); index++ {
+		character := name[index]
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_' {
+			continue
+		}
+		if index > 0 && character >= '0' && character <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isShellCurlPrefixKeyword(word string) bool {
+	switch word {
+	case "if", "then", "elif", "else", "while", "until", "do", "!", "time", "{":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellCurlEndKeyword(word string) bool {
+	switch word {
+	case "fi", "done", "esac", "}":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellCurlBoundary(character byte) bool {
+	switch character {
+	case ' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>':
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *shellCurlScanner) copyBraceExpansion(index int, word *strings.Builder) int {
+	start := index
+	index += 2
+	depth := 1
+	for index < len(s.text) && depth > 0 {
+		if s.text[index] == '\\' && index+1 < len(s.text) {
+			index += 2
+			continue
+		}
+		if s.text[index] == '{' {
+			depth++
+		}
+		if s.text[index] == '}' {
+			depth--
+		}
+		index++
+	}
+	word.WriteString(s.text[start:index])
+	return index
+}
+
+func (s *shellCurlScanner) copyDollarName(index int, word *strings.Builder) int {
+	start := index
+	index++
+	if index < len(s.text) {
+		character := s.text[index]
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_' {
+			index++
+			for index < len(s.text) {
+				character = s.text[index]
+				if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+					(character >= '0' && character <= '9') || character == '_' {
+					index++
+					continue
+				}
+				break
+			}
+		} else if character >= '0' && character <= '9' {
+			index++
+		} else if strings.ContainsRune("?$!#@*-", rune(character)) {
+			index++
+		}
+	}
+	word.WriteString(s.text[start:index])
+	return index
+}
+
+func (s *shellCurlScanner) skipBacktick(index int) int {
+	for index < len(s.text) {
+		if s.text[index] == '\\' && index+1 < len(s.text) {
+			index += 2
+			continue
+		}
+		if s.text[index] == '`' {
+			return index + 1
+		}
+		index++
+	}
+	return index
+}
+
+func (s *shellCurlScanner) readWord(index int) (string, int, int) {
+	start := index
+	var word strings.Builder
+	for index < len(s.text) {
+		character := s.text[index]
+		if isShellCurlBoundary(character) {
+			break
+		}
+		switch character {
+		case '\'':
+			index++
+			for index < len(s.text) && s.text[index] != '\'' {
+				word.WriteByte(s.text[index])
+				index++
+			}
+			if index < len(s.text) {
+				index++
+			}
+		case '"':
+			index++
+			for index < len(s.text) && s.text[index] != '"' {
+				inner := s.text[index]
+				switch {
+				case inner == '\\' && index+1 < len(s.text):
+					index++
+					if s.text[index] != '\n' {
+						word.WriteByte(s.text[index])
+					}
+					index++
+				case inner == '$' && index+1 < len(s.text) && s.text[index+1] == '(':
+					index = s.scanCommandList(index+2, ')')
+					word.WriteString("$()")
+				case inner == '$' && index+1 < len(s.text) && s.text[index+1] == '{':
+					index = s.copyBraceExpansion(index, &word)
+				case inner == '$':
+					index = s.copyDollarName(index, &word)
+				case inner == '`':
+					index = s.skipBacktick(index + 1)
+					word.WriteString("`...`")
+				default:
+					word.WriteByte(inner)
+					index++
+				}
+			}
+			if index < len(s.text) {
+				index++
+			}
+		case '$':
+			if index+1 < len(s.text) && s.text[index+1] == '(' {
+				index = s.scanCommandList(index+2, ')')
+				word.WriteString("$()")
+			} else if index+1 < len(s.text) && s.text[index+1] == '{' {
+				index = s.copyBraceExpansion(index, &word)
+			} else {
+				index = s.copyDollarName(index, &word)
+			}
+		case '`':
+			index = s.skipBacktick(index + 1)
+			word.WriteString("`...`")
+		case '\\':
+			if index+1 < len(s.text) {
+				index++
+				if s.text[index] != '\n' {
+					word.WriteByte(s.text[index])
+				}
+				index++
+			} else {
+				index++
+			}
+		default:
+			word.WriteByte(character)
+			index++
+		}
+	}
+	return word.String(), start, index
+}
+
+func (s *shellCurlScanner) scanArray(index int) (int, bool) {
+	found := false
+	expectCommand := true
+	wrapper := false
+	for index < len(s.text) {
+		character := s.text[index]
+		if strings.ContainsRune(" \t\r\n", rune(character)) {
+			index++
+			continue
+		}
+		if character == '#' {
+			return len(s.text), found
+		}
+		if character == ')' {
+			return index + 1, found
+		}
+		if character == '(' || character == ';' || character == '&' || character == '|' ||
+			character == '<' || character == '>' {
+			index++
+			continue
+		}
+		word, _, next := s.readWord(index)
+		index = next
+		if !expectCommand {
+			continue
+		}
+		if wrapper {
+			if strings.HasPrefix(word, "-") || isShellCurlAssignment(word) {
+				continue
+			}
+			wrapper = false
+		}
+		if isShellCurlWrapper(word) {
+			wrapper = true
+			continue
+		}
+		if isShellCurlAssignment(word) {
+			continue
+		}
+		if isShellCurlWord(word) {
+			found = true
+		}
+		expectCommand = false
+	}
+	return index, found
+}
+
+func (s *shellCurlScanner) scanCommandList(index int, stop byte) int {
+	expectCommand := true
+	wrapper := false
+	statementStart := -1
+	pendingStart := -1
+	closePending := func(end int) {
+		if pendingStart >= 0 {
+			s.appendCall(pendingStart, end)
+			pendingStart = -1
+		}
+	}
+	for index < len(s.text) {
+		character := s.text[index]
+		if strings.ContainsRune(" \t\r\n", rune(character)) {
+			index++
+			continue
+		}
+		if character == '#' {
+			closePending(index)
+			return len(s.text)
+		}
+		if stop != 0 && character == stop {
+			closePending(index)
+			return index + 1
+		}
+		if character == ';' || character == '&' || character == '|' {
+			closePending(index)
+			if index+1 < len(s.text) && (s.text[index+1] == character || character == '|' && s.text[index+1] == '&') {
+				index += 2
+			} else {
+				index++
+			}
+			expectCommand = true
+			wrapper = false
+			statementStart = -1
+			continue
+		}
+		if character == ')' || character == '(' {
+			closePending(index)
+			index++
+			expectCommand = true
+			wrapper = false
+			statementStart = -1
+			continue
+		}
+		if character == '<' || character == '>' {
+			for index < len(s.text) && strings.ContainsRune("<>-", rune(s.text[index])) {
+				index++
+			}
+			continue
+		}
+		word, start, next := s.readWord(index)
+		index = next
+		if index < len(s.text) && s.text[index] == '(' && strings.HasSuffix(word, "=") {
+			if statementStart < 0 {
+				statementStart = start
+			}
+			var found bool
+			index, found = s.scanArray(index + 1)
+			if found && pendingStart < 0 {
+				pendingStart = statementStart
+			}
+			continue
+		}
+		if !expectCommand {
+			continue
+		}
+		if isShellCurlPrefixKeyword(word) {
+			continue
+		}
+		if isShellCurlEndKeyword(word) {
+			expectCommand = false
+			continue
+		}
+		if wrapper {
+			if strings.HasPrefix(word, "-") || isShellCurlAssignment(word) {
+				continue
+			}
+			wrapper = false
+		}
+		if isShellCurlWrapper(word) {
+			if statementStart < 0 {
+				statementStart = start
+			}
+			wrapper = true
+			continue
+		}
+		if isShellCurlAssignment(word) {
+			if statementStart < 0 {
+				statementStart = start
+			}
+			continue
+		}
+		if statementStart < 0 {
+			statementStart = start
+		}
+		if isShellCurlWord(word) && pendingStart < 0 {
+			pendingStart = statementStart
+		}
+		expectCommand = false
+	}
+	closePending(len(s.text))
+	return len(s.text)
+}
+
 var (
 	curlWord      = regexp.MustCompile(`\b(?:curl|CURL)\b`)
 	curlNoCall    = regexp.MustCompile(`^\s*#|_require_command curl\b|^CURL = |"""curl's options`)
