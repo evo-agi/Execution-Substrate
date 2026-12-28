@@ -599,8 +599,8 @@ func setStringFields(value reflect.Value, name string) {
 // at configuration: a lane does nothing until code reads it, and realizing
 // lanes (WI-4) has to read the lane a run was granted. Today nothing does.
 // ES admission computes the decision and drops it. Only the grant code itself
-// reads a lane, and names it to the record of admission decisions, which
-// stores the name and does nothing with it (laneRecorders pins both places).
+// reads a lane, and hands its name to the record of admission decisions, which
+// stores it (laneRecorders pins the functions on that way, whole).
 // So, while ES still accepts the temporary lane, this
 // test fails when, in any non-test Go file of the module:
 //   - a call of decideWorkloadGrants keeps the decision instead of dropping
@@ -613,7 +613,12 @@ func setStringFields(value reflect.Value, name string) {
 //     WorkloadGrantRuleConfig.validate) and workloadGrantsFromConfig, so a
 //     new reader in es/config itself fails too (re-check 21, N-1);
 //   - the grant types gain a field, or decide or decideWorkloadGrants return
-//     something else.
+//     something else;
+//   - a function of laneRecorders is not the pinned text.
+//
+// It looks for the names of these fields in the source. Code that prints,
+// encodes or reflects on a whole value that holds a lane, such as a grant
+// decision or an entry of the record, names none of them and passes.
 //
 // Identity grants (WI-3) will keep the decision too. Then this test fails
 // early, and that change narrows it to lane reads. (Re-audit 18 of ES PR #73,
@@ -656,6 +661,7 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 	}
 	configuredLaneReads := 0
 	recorded := map[ast.Node]bool{}
+	recorders := map[string]bool{}
 	var decisionCalls, droppedDecisions, laneReads int
 	files := 0
 	pinned := map[string]bool{}
@@ -695,18 +701,22 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 			if rel == grantFile {
 				pinGrantDeclaration(t, decl, pinned, fail)
 			}
-			ast.Inspect(decl, func(node ast.Node) bool {
-				if stmt, ok := node.(ast.Stmt); ok {
-					var text strings.Builder
-					if want := laneRecorders[rel+" "+name]; want != "" && printer.Fprint(&text, fset, stmt) == nil && text.String() == want {
-						ast.Inspect(stmt, func(inner ast.Node) bool {
-							if selector, ok := inner.(*ast.SelectorExpr); ok && strings.EqualFold(selector.Sel.Name, "egressLane") {
-								recorded[selector] = true
-							}
-							return true
-						})
-					}
+			if want, ok := laneRecorders[rel+" "+name]; ok {
+				var text strings.Builder
+				if err := printer.Fprint(&text, fset, decl); err != nil {
+					return err
 				}
+				if text.String() == want {
+					recorders[rel+" "+name] = true
+					ast.Inspect(decl, func(node ast.Node) bool {
+						if selector, ok := node.(*ast.SelectorExpr); ok && strings.EqualFold(selector.Sel.Name, "egressLane") {
+							recorded[selector] = true
+						}
+						return true
+					})
+				}
+			}
+			ast.Inspect(decl, func(node ast.Node) bool {
 				switch node := node.(type) {
 				case *ast.AssignStmt:
 					if len(node.Rhs) == 1 && isCallOf(node.Rhs[0], "decideWorkloadGrants") {
@@ -755,21 +765,43 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 			fail("%s is no longer declared in %s", name, grantFile)
 		}
 	}
-	if len(recorded) != len(laneRecorders) {
-		fail("%d of the %d places that name a run's lane to the record of admission decisions read as laneRecorders says", len(recorded), len(laneRecorders))
+	for name := range laneRecorders {
+		if !recorders[name] {
+			fail("%s, through which the record of admission decisions learns a run's lane, does not read as laneRecorders says", name)
+		}
 	}
 	if droppedDecisions != decisionCalls {
 		fail("%d of %d calls of decideWorkloadGrants keep the decision", decisionCalls-droppedDecisions, decisionCalls)
 	}
 }
 
-// laneRecorders are the two functions through which the record of admission
-// decisions learns a run's lane, each with the one statement that may name it:
-// the call in the grant code, and the whole body of the method it calls, so
-// that the method can do nothing else with the name.
+// laneRecorders are the functions through which the record of admission
+// decisions learns a run's lane, each with its whole text without comments:
+// the grant code that names the lane, where that code has the decision from, and
+// the method that stores the name. So none of the three can do anything else
+// with the lane, and the grant code cannot name it to anything but this method.
 var laneRecorders = map[string]string{
-	"es/admission/workload_grants.go *Service.decideWorkloadGrants": "decision.lane(granted.egressLane)",
-	"es/admission/decision_record.go *decision.lane":                "{\n\tif d != nil {\n\t\td.known.EgressLane = name\n\t}\n}",
+	"es/admission/workload_grants.go *Service.decideWorkloadGrants": `func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (workloadGrantDecision, *Error) {
+	profile, profileErr := resolveExecutionRuntimeProfile(s.cfg.Execution, req, artifact)
+	if profileErr != nil {
+		return workloadGrantDecision{}, profileErr
+	}
+	decision := decisionFrom(ctx)
+	decision.profile(profile.name, profile.limits(req))
+	facts := newWorkloadGrantFacts(grantcaller.From(ctx), profile.name, artifact)
+	granted, refusal := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	decision.lane(granted.egressLane)
+	return granted, refusal
+}`,
+	"es/admission/decision_record.go decisionFrom": `func decisionFrom(ctx context.Context) *decision {
+	d, _ := ctx.Value(decisionContextKey{}).(*decision)
+	return d
+}`,
+	"es/admission/decision_record.go *decision.lane": `func (d *decision) lane(name string) {
+	if d != nil {
+		d.known.EgressLane = name
+	}
+}`,
 }
 
 func isCallOf(expr ast.Expr, name string) bool {
