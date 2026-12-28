@@ -750,11 +750,9 @@ func TestDiagnosticsRulesRunBundleCollectsSignalsAndStaging(t *testing.T) {
 	if got := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, "run/logs.txt")); got != "STUB-WORKLOAD-LOG\n" {
 		t.Errorf("run/logs.txt raw body %q", got)
 	}
-	httpStatusPattern := regexp.MustCompile(`^[0-9]{3}$`)
 	for _, rel := range []string{"run/status.http", "run/logs.http"} {
-		body := strings.TrimSpace(clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, rel)))
-		if body != "" && !httpStatusPattern.MatchString(body) {
-			t.Errorf("%s holds %q, want a three-digit HTTP status", rel, body)
+		if got := clientDiagnosticsRulesReadFile(t, filepath.Join(bundleDir, rel)); got != "200\n" {
+			t.Errorf("%s holds %q, want %q", rel, got, "200\n")
 		}
 	}
 	stagingSummary := strings.Join([]string{
