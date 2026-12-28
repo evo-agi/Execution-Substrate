@@ -746,16 +746,16 @@ func TestRemoteAlphaResetDisposableVaultStopsANewVaultThatIsNotInitialized(t *te
 		"the stop ends well": {"start failure", ""},
 		"the stop fails":     {"start gone", "vault.service is not loaded\n"},
 	} {
-		for folder, processes := range map[string]string{"system.slice/vault.service": "75", "a.slice/vault.service": "75 76", "a.slice/a-b.slice/vault.service": "75", "a.slice/a-b.slice/a-b-c.slice/vault.service": "75", "vault.service": "75"} {
-			rows = append(rows, row{name: "systemd has lost Vault in " + strings.ReplaceAll(folder, "/", " ") + " and " + name, ends: tc.ends, group: folder, processes: processes, calls: startFails,
+		for group, processes := range map[string]string{"system.slice/vault.service": "75", "a.slice/vault.service": "75 76", "a.slice/a-b.slice/vault.service": "75", "a.slice/a-b.slice/a-b-c.slice/vault.service": "75", "vault.service": "75"} {
+			rows = append(rows, row{name: "systemd has lost Vault in " + strings.ReplaceAll(group, "/", " ") + " and " + name, ends: tc.ends, group: group, processes: processes, calls: startFails,
 				output: func(h vaultResetHost) string {
 					return why + tc.said + "[ERROR] systemd says that vault.service does not run, but its process " + processes + " does; the old data is in " + h.raft + ".remote-alpha-reset-backup-<time>; end it with: sudo systemctl daemon-reexec && sudo kill " + processes + "\n"
 				}})
 		}
 	}
 	// The groups of another unit, and those that an account or a container makes, say nothing.
-	for _, folder := range []string{"system.slice/vault2.service", "system.slice/vault.service.d", "user.slice/user-1000.slice/user@1000.service/app.slice/vault.service", "system.slice/docker-1.scope/vault.service"} {
-		rows = append(rows, row{name: "a process in " + strings.ReplaceAll(folder, "/", " "), ends: "start failure", group: folder, processes: "75", calls: startFails, output: stopped})
+	for _, group := range []string{"system.slice/vault2.service", "system.slice/vault.service.d", "user.slice/user-1000.slice/user@1000.service/app.slice/vault.service", "system.slice/docker-1.scope/vault.service"} {
+		rows = append(rows, row{name: "a process in " + strings.ReplaceAll(group, "/", " "), ends: "start failure", group: group, processes: "75", calls: startFails, output: stopped})
 	}
 	rows = append(rows, row{name: "an empty control group", ends: "start failure", group: "system.slice/vault.service", calls: startFails, output: stopped})
 	// The name can become an alias while sudo waits for the password of the start.
