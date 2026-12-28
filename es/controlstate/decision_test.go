@@ -1005,6 +1005,11 @@ func failingStore(t *testing.T) (*sqliteStore, *failures) {
 	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		t.Fatal(err)
 	}
+	identity, err := pathIdentityOf(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.identity = identity
 	return store, fail
 }
 
@@ -1181,9 +1186,9 @@ func TestAFailureAfterTheRoomCameBackIsItsOwn(t *testing.T) {
 	requireTakesEntries(t, store)
 }
 
-// Without a folder that takes a new file the try fails, and so does one without
-// the database, or with less room past the end of the database than the longest
-// entry and what goes with it need.
+// Without a folder that takes a new file the try fails, and so does one whose
+// folder no longer names the database, or with less room past the end of the
+// database than the longest entry and what goes with it need.
 func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
 	if !inOwnProcess(t) {
 		return
@@ -1205,9 +1210,14 @@ func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
 	if err := tryWrite(filepath.Join(dir, "missing"), 0, 1); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a try without a folder: %v", err)
 	}
-	store.dir = t.TempDir()
-	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("a check in a folder without the database: %v", err)
+	missingDir := t.TempDir()
+	store.dir = missingDir
+	err = store.CheckDecisionRecord(ctx)
+	t.Logf("a check in a folder without the database: %v", err)
+	want := "the installation database's folder or file is not safe to use: another file is at " + filepath.Join(missingDir, FileName) +
+		" now; stop ES, look which of the two is the right one, and start it again"
+	if !errors.Is(err, ErrUnsafe) || err.Error() != want {
+		t.Fatalf("a check in a folder without the database: %v, want %q", err, want)
 	}
 	store.dir = dir
 	limitFileSize(t, size+2*MaxDecisionBytes)
