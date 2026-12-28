@@ -740,7 +740,15 @@ func (s *Service) Initialize(ctx context.Context) error {
 // It reads and changes no Service state but the dependency and the key, and
 // it holds no lock. currentTrustModel, Initialize, commission, advance and
 // the confirmation are its callers.
-func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, int64, error) {
+func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (_ egscontract.RuntimeTrustPolicy, _ int64, err error) {
+	// ES logs the reason why it has no trust model. Until the signature has
+	// verified, that reason can quote whoever answers at EGS's address: a name
+	// in a certificate, or any part of the answer.
+	defer func() {
+		if err != nil {
+			err = observability.LogTextError(err)
+		}
+	}()
 	if s.egsClient == nil || s.egsClient.client == nil || s.trustModelVerifier == nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2: no EGS client")
 	}
@@ -754,9 +762,7 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 	response, err := s.egsClient.getWithQuery(requestCtx, egscontract.NoncedTrustModelPath,
 		url.Values{egscontract.NoncedTrustModelNonceParameter: {nonce}})
 	if err != nil {
-		// ES logs this reason. Nothing has shown yet that EGS is the one who
-		// answers, and it can quote a name in the certificate of whoever does.
-		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", observability.LogTextError(err))
+		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("fetch trust model v2: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {

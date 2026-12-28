@@ -351,8 +351,9 @@ func TestAnUploadBodyThatARSCannotReadLeavesOneLine(t *testing.T) {
 	}
 }
 
-// An upload to a path that names no digest is refused before ARS reads its
-// body, however the body goes on: ARS has nothing to log about it.
+// ARS refuses an upload to a path that names no digest and reads none of its
+// body, however the body goes on: it has nothing to log about it. What Go's
+// HTTP server then reads of the body is no part of this test.
 func TestAnUploadToAPathWithoutADigestIsRefusedBeforeItsBody(t *testing.T) {
 	digest := store.DigestBytes([]byte("upload"))
 	for name, named := range map[string]string{
@@ -388,29 +389,37 @@ func (b *countingBody) Read([]byte) (int, error) {
 }
 
 // Whatever a digest or an error holds, the failure line stays one short line
-// of printable ASCII.
+// of printable ASCII. Docker cuts a line after 16 KiB, which an error of "<",
+// written by JSON as six bytes each, does not reach.
 func TestAFailureLineIsOneShortLineOfPrintableASCII(t *testing.T) {
 	hostile := "a\nb\x1b[2J\u009b\u202e\u2028\x7f\xff" + strings.Repeat(" ", 48<<10) + "end"
-	var logged bytes.Buffer
-	previousWriter, previousFlags := log.Writer(), log.Flags()
-	log.SetOutput(&logged)
-	log.SetFlags(0)
-	status := logFailure("event", "operation", hostile, errors.New(hostile))
-	log.SetOutput(previousWriter)
-	log.SetFlags(previousFlags)
-	if status != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500", status)
-	}
-	line := strings.TrimSuffix(logged.String(), "\n")
-	if len(line) > 10<<10 || strings.ContainsFunc(line, func(character rune) bool { return character < ' ' || character > '~' }) {
-		t.Fatalf("logged %d bytes, want one short line of printable ASCII: %.300q", len(line), line)
-	}
-	var event failureEvent
-	if err := json.Unmarshal([]byte(line), &event); err != nil {
-		t.Fatal(err)
-	}
-	if want := observability.LogText(hostile); event.Digest != want || event.Error != want {
-		t.Fatalf("logged %.300q, want the text as LogText gives it", line)
+	for name, row := range map[string]struct{ digest, err string }{
+		"hostile": {hostile, hostile},
+		"longest": {store.DigestBytes(nil), strings.Repeat("<", 48<<10)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged bytes.Buffer
+			previousWriter, previousFlags := log.Writer(), log.Flags()
+			log.SetOutput(&logged)
+			log.SetFlags(0)
+			status := logFailure(artifactIndexFailure, operationRegister, row.digest, errors.New(row.err))
+			log.SetOutput(previousWriter)
+			log.SetFlags(previousFlags)
+			if status != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", status)
+			}
+			line := strings.TrimSuffix(logged.String(), "\n")
+			if len(line) > 15<<10 || strings.ContainsFunc(line, func(character rune) bool { return character < ' ' || character > '~' }) {
+				t.Fatalf("logged %d bytes, want one short line of printable ASCII: %.300q", len(line), line)
+			}
+			var event failureEvent
+			if err := json.Unmarshal([]byte(line), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Digest != observability.LogText(row.digest) || event.Error != observability.LogText(row.err) {
+				t.Fatalf("logged %.300q, want each text as LogText gives it", line)
+			}
+		})
 	}
 }
 
@@ -453,6 +462,14 @@ func TestARegistrationWithWhiteSpaceInItsRecordsIsRefused(t *testing.T) {
 		}, paddedReferencedDigest},
 		"manifest": {func(f *RequestRulesArtifactFixture) (map[string]any, string) { return supporting(f), "digest" }, paddedReferencedDigest},
 		"manifest name": {func(f *RequestRulesArtifactFixture) (map[string]any, string) { return supporting(f), "name" }, func(t *testing.T, f *RequestRulesArtifactFixture, _ string) string {
+			return RequestRulesArtifactErrorBody(t, "invalid registration request", f.ArtifactDigest, f.DescriptorDigest)
+		}},
+		"name of another blob": {func(f *RequestRulesArtifactFixture) (map[string]any, string) {
+			notes := map[string]any{"name": "notes", "digest": supporting(f)["digest"]}
+			pkg := f.Descriptor["package"].(map[string]any)
+			pkg["supporting"] = append(pkg["supporting"].([]any), notes)
+			return notes, "name"
+		}, func(t *testing.T, f *RequestRulesArtifactFixture, _ string) string {
 			return RequestRulesArtifactErrorBody(t, "invalid registration request", f.ArtifactDigest, f.DescriptorDigest)
 		}},
 	} {

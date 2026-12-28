@@ -302,10 +302,11 @@ func isTimeout(err error) bool {
 	return errors.As(err, &netError) && netError.Timeout()
 }
 
-// MaxLogTextBytes is how much of a text LogText keeps. journald cuts a line
-// after 48 KiB and makes an entry of each part, so a line that carries such a
-// text must stay below that, also when JSON writes each byte as six.
-const MaxLogTextBytes = 4096
+// MaxLogTextBytes is how much of a text LogText keeps. Docker cuts a line after
+// 16 KiB and journald after 48 KiB, and a journal makes an entry of each part.
+// So a line that carries such a text must stay below 16 KiB, also when JSON
+// writes each byte of the text as six.
+const MaxLogTextBytes = 2048
 
 // LogText returns text as a log line may carry it when someone else chose any
 // part of it, a caller for example: each character that is not printable ASCII

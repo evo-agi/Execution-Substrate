@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -349,6 +351,40 @@ func TestAnotherServerAtTheAddressOfEGSCannotShapeESsLog(t *testing.T) {
 			logs := captureLog(t)
 			row.ask()
 			callerauthtest.CheckRefusalLine(t, logs.String(), row.prefix+"trust model unavailable: ", "fetch trust model v2: ")
+		})
+	}
+}
+
+// The same holds for what the answer says: ES has not checked its signature
+// when it finds that it cannot read it.
+func TestAnAnswerThatESCannotReadCannotShapeItsLog(t *testing.T) {
+	forging, err := json.Marshal(callerauthtest.ForgingName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, row := range map[string]struct{ answer, want string }{
+		"field name": {`{` + string(forging) + `:1}`, "decode trust model v2: json: unknown field "},
+		"number":     {`{"trust_model":{"sequence":1` + strings.Repeat("0", 48<<10) + `}}`, "decode trust model v2: json: cannot unmarshal number 1000"},
+		"digest": {`{"trust_model":{"format":"` + egscontract.NoncedTrustModelFormat + `","nonce":"NONCE","sequence":1,"runtime_trust":{"signer_policy":{"allowed_signers":["a"],"revoked_signers":[]},"artifact_policy":{"revoked_artifacts":[` + string(forging) + `]}}}}`,
+			"validate trust model v2: runtime_trust.artifact_policy.revoked_artifacts"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAdmissionTrustFixture(t)
+			f.service.egsClient = newResolvedPlanDependencyClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, strings.Replace(row.answer, "NONCE", r.URL.Query().Get(egscontract.NoncedTrustModelNonceParameter), 1))
+			}))
+			f.service.egsClient.client.Timeout = 10 * time.Second
+			logs := captureLog(t)
+			if f.service.Health(context.Background()).TrustModelLoaded {
+				t.Fatal("health reports a trust model from an answer that ES cannot read")
+			}
+			line, rest, _ := strings.Cut(logs.String(), "\n")
+			if rest != "" || !strings.HasPrefix(line, "es health: trust model unavailable: "+row.want) {
+				t.Fatalf("logged %.600q, want one line that begins with the reason %q", logs.String(), row.want)
+			}
+			if len(line) > 8<<10 || strings.ContainsFunc(line, func(character rune) bool { return character < ' ' || character > '~' }) {
+				t.Fatalf("logged %d bytes, want one short line of printable ASCII: %.600q", len(line), line)
+			}
 		})
 	}
 }
