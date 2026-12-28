@@ -172,8 +172,25 @@ func TestSigningKeyRotationTakesNoKeyBackThatItReplaced(t *testing.T) {
 	for role, doc := range earlier {
 		h.writeJSON(rotationStorePaths[role], doc, 0o644)
 	}
+	requireRefusals := func() {
+		t.Helper()
+		for _, role := range []string{"ags", "egs"} {
+			h.refuses(role+".json would get "+role+"-signing-1 again, the key that the rotation with the backup "+backup+
+				" replaced: make another with `scripts/vault_setup.sh configure --new-signing-key "+role+"`", "check", "--new-store")
+		}
+	}
+	// Whether it is the first backup or the last one makes no difference. Only
+	// the time in its name says which: two rotations here can share a second.
+	for _, at := range []string{"20000101T000000Z", "99991231T235959Z"} {
+		_, keyID, _ := strings.Cut(filepath.Base(backup), "-")
+		renamed := "/" + rotationBackupRoot + "/" + at + "-" + keyID
+		if err := os.Rename(h.path(backup), h.path(renamed)); err != nil {
+			t.Fatal(err)
+		}
+		backup = renamed
+		requireRefusals()
+	}
 	for _, change := range []func(path string) error{
-		func(string) error { return nil },
 		func(path string) error {
 			return os.WriteFile(path, []byte(`{"signer": {"public_key_hex": ""}}`), 0o600)
 		},
@@ -183,8 +200,7 @@ func TestSigningKeyRotationTakesNoKeyBackThatItReplaced(t *testing.T) {
 			if err := change(h.path(backup + "/" + role + ".json")); err != nil {
 				t.Fatal(err)
 			}
-			h.refuses(role+".json would get "+role+"-signing-1 again, the key that the rotation with the backup "+backup+
-				" replaced: make another with `scripts/vault_setup.sh configure --new-signing-key "+role+"`", "check", "--new-store")
+			requireRefusals()
 		}
 	}
 	h.makeNextKey("ags")
@@ -273,6 +289,13 @@ func TestSigningKeyRotationNamesARecordThatDoesNotSayHowItEnded(t *testing.T) {
 
 	h := newRotationHost(t)
 	backup := "/" + rotationBackupRoot + "/" + filepath.Base(h.apply()["backup_dir"].(string))
+	// Every backup counts: an older one and a newer one that are whole do not
+	// hide this one.
+	for _, at := range []string{"20000101T000000Z", "99991231T235959Z"} {
+		if err := os.CopyFS(h.path(rotationBackupRoot+"/"+at+"-ags-0123456789abcdef"), os.DirFS(h.path(backup))); err != nil {
+			t.Fatal(err)
+		}
+	}
 	h.makeNextKeys()
 	if err := os.Remove(filepath.Join(h.state, "calls.log")); err != nil {
 		t.Fatal(err)

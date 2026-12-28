@@ -2295,7 +2295,7 @@ func TestVaultSetupTriesTheNewestSigningKeys(t *testing.T) {
 			requireLines(t, try(t), 0, open, agsGood, egsGood)
 		}
 		for name, missing := range map[string]string{"4000000000": "user 4000000000", "no-such-user": "user no-such-user",
-			ags + ":4000000000": "group 4000000000", ags + ":no-such-group": "group no-such-group"} {
+			ags + ":4000000000": "group 4000000000", ags + ":no-such-group": "group no-such-group", ags + ":" + group.Name + ":more": "group " + group.Name + ":more"} {
 			h.accounts["ags"] = name
 			if run := try(t); run.code != 1 || run.output != "vault setup: the "+missing+" does not exist on this host\n" {
 				t.Errorf("exit status %d:\n%s", run.code, run.output)
@@ -3792,6 +3792,10 @@ func TestVaultSetupRefusals(t *testing.T) {
 			out, _ := command.CombinedOutput()
 			if command.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "usage: vault_setup.sh") {
 				t.Errorf("%q: %v\n%s", arguments, command.ProcessState, out)
+			}
+			if at := slices.Index(arguments, "--account"); at >= 0 && !strings.Contains(string(out),
+				"--account "+arguments[at+1]+": write it as SERVICE=USER or SERVICE=USER:GROUP, with one of the services ags, egs, es\n") {
+				t.Errorf("%q: %s", arguments, out)
 			}
 		}
 		layout := maps.Clone(h.layout)
