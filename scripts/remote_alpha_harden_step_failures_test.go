@@ -807,6 +807,8 @@ func (host *hardeningToolHost) requireAccounts(t *testing.T, process, shown stri
 	}
 	if host.service == "es" {
 		check("ownership_model.live_service_posture", nestedMap(t, ownership, "live_service_posture"), shown)
+		// The words of the unit, where root by default is no account.
+		check("validation.es_service_posture", nestedMap(t, nestedMap(t, summary, "validation"), "es_service_posture"), strings.ReplaceAll(shown, "root(default)", ""))
 		return
 	}
 	check("service", nestedMap(t, summary, "service"), process)
@@ -900,6 +902,22 @@ func TestRemoteAlphaHardeningToolStopsAtAFailedStep(t *testing.T) {
 			assertContainsAll(t, "output", output, "tls.cert_file", missing)
 		})
 
+		t.Run("the unit's command cannot be read", func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, service)
+			output, err := host.run(t, "HARDENING_TEST_UNIT_UNREADABLE=* -p ExecStart")
+			// Before the first change.
+			checked := slices.Index(hardeningToolSteps[service], "verify_runtime_paths: read health-env.json operator_key")
+			host.requireStopped(t, output, err, hardeningToolSteps[service][:checked+1])
+			want := "failed to read ExecStart for " + service + ".service\n"
+			assertContainsAll(t, "output", output, want)
+
+			output, err = host.call(t, host.prefix+"assert_unit_execstart\n", "HARDENING_TEST_UNIT_CHANGE=/^ExecStart=/d")
+			if err == nil || output != want {
+				t.Errorf("without a command the check ended with %v and printed:\n%s", err, output)
+			}
+		})
+
 		if service == "es" {
 			return
 		}
@@ -973,7 +991,7 @@ func TestRemoteAlphaHardeningSummaryShowsWhatTheFilesHave(t *testing.T) {
 			whole, umask = whole+"UMask=0027\n", "0027"
 		}
 		for i, dropIn := range []struct{ name, content, owner, mode, user, group, umask string }{
-			{"gives the service to root", "[Service]\nUser=root\nGroup=wheel\nUMask=0000\n", "root:root", "0644", "root", "wheel", "0000"},
+			{"gives the service to root", "[Service]\nUser=root\nGroup=wheel\nUMask=0000\n", "ds:wheel", "0600", "root", "wheel", "0000"},
 			{"has one more line", whole + "ExecStartPre=/bin/true\n", "root:root", "0644", service, service, umask},
 			{"is not UTF-8", "[Service]\nUser=\xff\n", "root:root", "0644", "\ufffd", "", ""},
 			{"has another owner", whole, "ds:root", "0644", service, service, umask},
@@ -993,7 +1011,9 @@ func TestRemoteAlphaHardeningSummaryShowsWhatTheFilesHave(t *testing.T) {
 					atRestart = fmt.Sprintf("rm %q", host.dropIn)
 				}
 				want := map[string]any{"path": host.dropIn, "owner": dropIn.owner, "mode": dropIn.mode, "user": dropIn.user, "group": dropIn.group, "umask": dropIn.umask, "status": "fail"}
-				if i > 0 {
+				// Only the check of the drop-in notices one more line, so the whole
+				// tool has to fail for it.
+				if i > 1 {
 					output, err := host.call(t, host.prefix+"write_dropin\nchange_dropin() { "+atRestart+"; }\nchange_dropin\n"+host.prefix+"dropin_meta\n")
 					var got map[string]any
 					if err != nil || json.Unmarshal([]byte(output), &got) != nil || !maps.Equal(got, want) {
@@ -1456,6 +1476,44 @@ func TestRemoteAlphaESConfigTLSPrepCheckOnlyShowsWhatTheFilesHave(t *testing.T) 
 	}
 	if got, want := host.ownershipModel(t), host.wantOwnershipModel(files); !slices.Equal(got, want) {
 		t.Errorf("the report says:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestRemoteAlphaESConfigTLSPrepCheckOnlyFailsWithItsReport(t *testing.T) {
+	t.Parallel()
+	for name, row := range map[string]struct {
+		blocker string
+		env     []string
+	}{
+		"the probe fails": {
+			"current ES producer-contract probe did not pass",
+			[]string{"HARDENING_TEST_ANSWER_AT=" + hardeningToolProbes["es"][0].address, "HARDENING_TEST_ANSWER=ok"},
+		},
+		"ES has another user": {
+			"es.service does not currently resolve to root(default), so this slice would not preserve the required live service posture",
+			[]string{"HARDENING_TEST_UNIT_CHANGE=s/^User=.*/User=other/"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			host := newHardeningToolHost(t, "es")
+			host.body = strings.TrimSuffix(host.body, "\n") + " --check-only\n"
+			output, err := host.run(t, row.env...)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Errorf("check-only ended with %v, want exit status 1", err)
+			}
+			var report struct {
+				Plan   struct{ Blockers []string }
+				Result struct{ OK bool }
+			}
+			if err := json.Unmarshal([]byte(output), &report); err != nil {
+				t.Fatalf("check-only printed no report: %v\n%s", err, output)
+			}
+			if want := []string{row.blocker}; report.Result.OK || !slices.Equal(report.Plan.Blockers, want) {
+				t.Errorf("the report has result.ok %v and the blockers %q, want false and %q", report.Result.OK, report.Plan.Blockers, want)
+			}
+		})
 	}
 }
 

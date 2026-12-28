@@ -5721,8 +5721,8 @@ summary's path that is not a summary of this helper stays too, and the helper
 stops there, before it has read or changed ES's config. At its end the helper
 saves the new summary only where nothing is: a file that the run itself has made
 there, such as a TLS file, stays, and the helper fails and says that it has no
-summary. The new summary can be written by nobody but root, whatever the
-caller's umask is.
+summary. Nobody but root can write to the new file, whatever the caller's umask
+is, but who owns its folder can put another file in its place.
 
 After the restart and the health checks, each helper reads from the files
 themselves what the earlier steps have set:
