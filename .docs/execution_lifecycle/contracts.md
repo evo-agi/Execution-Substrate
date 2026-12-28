@@ -2162,11 +2162,11 @@ How ES knows what the log of a run has to be:
   (section 9). When one of them cannot be killed, what it prints later can be
   left out, and the record does not count it then.
 - A run has no record when its supervisor refused to start it (section 12A),
-  could not prepare it or was told to stop before it had, when the supervisor
-  was killed before it could write one, for example by Nomad after its wait
-  (section 9), or when an ES from before this rule started it. ES then answers
-  `409 logs_incomplete`. A record about another start of the run, or one whose
-  content is not exactly as above, counts as none.
+  when it could not prepare the run's folders or was told to stop before it
+  had, when the supervisor was killed before it could write one, for example by
+  Nomad after its wait (section 9), or when an ES from before this rule started
+  it. ES then answers `409 logs_incomplete`. A record about another start of the
+  run, or one whose content is not exactly as above, counts as none.
 - When ES cannot read the record, or its size, owner or mode is not as above,
   ES tries again up to four times, because the host's mounts can change at that
   moment. When that does not help, ES answers `409 logs_unavailable`.
@@ -2257,13 +2257,13 @@ A workload process is any process of the workload user `10000:10000`. The
 supervisor sends its signals with that user's rights, so one signal reaches all
 of them at once, also those that left the workload's session or process group,
 and no other process. When a workload process is still there 5 seconds after
-`SIGKILL`, or a step fails, the supervisor writes no marker.
+`SIGKILL`, or a step before the marker fails, the supervisor writes no marker.
 
 The marker says how the workload ended:
 
 | `workload_end` | The workload | Exit code in status | Time to finish on `agent/v1` | Time to finish on `static-script/default` |
 | --- | --- | --- | --- | --- |
-| `exited` | ended by itself, with any exit code | the workload's own | none needed | none needed |
+| `exited` | ended by itself, with any exit code | the workload's own (section 12A has one exception) | none needed | none needed |
 | `killed` | was ended by a signal that the supervisor did not send, for example because memory ran out | 128 plus the signal's number | none | none |
 | `timed_out` | was still running at its `timeout_seconds` | `124` | 20 seconds | 5 seconds |
 | `stopped` | was told to stop: a cancel, a stop by the operator, or Nomad's own limit on the run | `143` | 20 seconds | 2 seconds |
