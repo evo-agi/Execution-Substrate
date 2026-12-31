@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,12 @@ const (
 	runID = "run-0123456789abcdef"
 	model = "claude-sonnet-5-5"
 	room  = 1 << 40
+)
+
+// home is where the runs of the tests are, and away is another place.
+var (
+	home = netip.MustParseAddr("10.0.0.7")
+	away = netip.MustParseAddr("10.0.0.8")
 )
 
 var asked = Asked{ModelAPI: "anthropic-messages", Path: "/v1/messages", Model: model, Bytes: 100}
@@ -65,7 +72,7 @@ const budget = 5 * usd
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{t: t, folder: t.TempDir(), clock: newClock()}
-	f.run = Run{ID: runID, Scope: "agents", ExpiresAt: f.clock.now().Add(time.Hour)}
+	f.run = Run{ID: runID, Scope: "agents", ExpiresAt: f.clock.now().Add(time.Hour), Address: home}
 	f.open()
 	t.Cleanup(func() { f.store.Close() })
 	// The first request begins the ledger. The restart takes the run out of
@@ -167,7 +174,7 @@ func TestTheLinesOfALedger(t *testing.T) {
 	third := f.reserve(usd)
 	third.End(Outcome{Status: 502, Refusal: "vendor_unreachable", Charge: usd, EndsBudget: "a reason"})
 
-	want := `{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}
+	want := `{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}
 {"event":"reserved","request":1,"started_at":"2026-12-23T12:00:00Z","model_api":"anthropic-messages","path":"/v1/messages","model":"claude-sonnet-5-5","request_bytes":100,"reserved_usd":"2.000000000"}
 {"event":"ended","request":1,"duration_ms":2500,"status":200,"response_bytes":321,"vendor":{"model":"claude-sonnet-5-5-20261001","request_id":"req_1"},"tokens":{"input_tokens":1,"cache_write_5m_tokens":2,"cache_write_1h_tokens":3,"cache_read_tokens":4,"output_tokens":5},"charged_usd":"0.250000000"}
 {"event":"refused","request":2,"started_at":"2026-12-23T12:00:02Z","duration_ms":0,"request_bytes":0,"status":400,"refusal":"request_not_supported"}
@@ -293,7 +300,7 @@ func TestTheFirstRequestOfARunBeginsItsLedger(t *testing.T) {
 
 	f := newFixture(t)
 	for _, id := range []string{"", "../x", "a/b", ".", "run-0123456789abcdef.jsonl", "Run-1", "run-1\x00", strings.Repeat("x", 64)} {
-		if request, err := f.store.Begin(Run{ID: id, Scope: "agents", ExpiresAt: f.run.ExpiresAt}, budget); err == nil || request != nil {
+		if request, err := f.store.Begin(Run{ID: id, Scope: "agents", ExpiresAt: f.run.ExpiresAt, Address: home}, budget); err == nil || request != nil {
 			t.Errorf("a run called %q: %v, %v", id, request, err)
 		}
 	}
@@ -310,7 +317,7 @@ func TestTheFirstRequestOfARunBeginsItsLedger(t *testing.T) {
 	if got := files(); !slices.Equal(got, []string{"lock", runID + ".jsonl"}) {
 		t.Fatalf("files %q", got)
 	}
-	other := Run{ID: "run-1", Scope: "research", ExpiresAt: f.clock.now().Add(time.Minute)}
+	other := Run{ID: "run-1", Scope: "research", ExpiresAt: f.clock.now().Add(time.Minute), Address: home}
 	for range 2 {
 		request, err := f.store.Begin(other, budget)
 		if err != nil {
@@ -319,7 +326,7 @@ func TestTheFirstRequestOfARunBeginsItsLedger(t *testing.T) {
 		request.Close()
 	}
 	content, err := os.ReadFile(filepath.Join(f.folder, "run-1.jsonl"))
-	if want := `{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-1"},"scope":"research","expires_at":"2026-12-23T12:01:00Z"}` + "\n"; err != nil || string(content) != want {
+	if want := `{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-1","address":"10.0.0.7"},"scope":"research","expires_at":"2026-12-23T12:01:00Z"}` + "\n"; err != nil || string(content) != want {
 		t.Errorf("ledger %s, %v", content, err)
 	}
 
@@ -339,6 +346,61 @@ func TestTheFirstRequestOfARunBeginsItsLedger(t *testing.T) {
 	if after, err := os.ReadFile(filepath.Join(f.folder, "run-1.jsonl")); err != nil || string(after) != string(content) {
 		t.Errorf("ledger %s, %v", after, err)
 	}
+}
+
+// The identity of a run is no use at another address, and what comes from there
+// takes nothing from the run.
+func TestARunIsServedAtOneAddress(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	stranger := f.run
+	stranger.Address = away
+	isRefused := func(when string) {
+		t.Helper()
+		for range MaxRequests + 1 {
+			if request, err := f.store.Begin(stranger, budget); !errors.Is(err, ErrOtherAddress) || request != nil {
+				t.Fatalf("%s: %v, %v", when, request, err)
+			}
+		}
+	}
+	for range MaxConcurrentRequests {
+		f.begin()
+	}
+	before := f.ledger()
+	isRefused("while the run is busy")
+	f.restart()
+	isRefused("first after a restart")
+	if after := f.ledger(); after != before {
+		t.Errorf("ledger: %s", after)
+	}
+	// Before MAGS has read the ledger, it cannot tell.
+	f.restart()
+	blocked := f.path() + ".new"
+	if err := os.MkdirAll(filepath.Join(blocked, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var record *RecordError
+	if _, err := f.store.Begin(stranger, budget); !errors.As(err, &record) || record.Permanent {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(blocked); err != nil {
+		t.Fatal(err)
+	}
+	isRefused("once the disk is well")
+	f.reserve(budget).End(Outcome{Status: 200, Charge: 0, EndsBudget: "test"})
+	isRefused("after the end of the budget")
+	f.hasEnded("at home")
+
+	// It is the first address, not a fixed one, and each run has its own.
+	stranger.ID = "run-1"
+	request, err := f.store.Begin(stranger, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Close()
+	stranger.Address = home
+	isRefused("at the address of another run")
 }
 
 // A changed cap counts for a run in progress, and what it has spent stays
@@ -520,6 +582,10 @@ func TestADamagedLedgerRefusesItsRun(t *testing.T) {
 		"another format name":       strings.Replace(whole, ".spend-ledger", ".other-ledger", 1),
 		"another run":               strings.Replace(whole, runID, "run-ffffffffffffffff", 1),
 		"another scope":             strings.Replace(whole, `"scope":"agents"`, `"scope":"other"`, 1),
+		"no address of the run":     strings.Replace(whole, `,"address":"10.0.0.7"`, ``, 1),
+		"an empty address":          strings.Replace(whole, `"address":"10.0.0.7"`, `"address":""`, 1),
+		"an address with a port":    strings.Replace(whole, `"address":"10.0.0.7"`, `"address":"10.0.0.7:80"`, 1),
+		"another form of address":   strings.Replace(whole, `"address":"10.0.0.7"`, `"address":"FD00::7"`, 1),
 		"an end that is no time":    strings.Replace(whole, `"expires_at":"2026-12-23T13:00:00Z"`, `"expires_at":"2026-12-23 13:00"`, 1),
 		"an end with a fraction":    strings.Replace(whole, `"expires_at":"2026-12-23T13:00:00Z"`, `"expires_at":"2026-12-23T13:00:00.5Z"`, 1),
 		"a missing line":            lines[0] + lines[2] + lines[3],
@@ -894,6 +960,15 @@ func TestWhatOnlyTheLogSays(t *testing.T) {
 	}
 
 	f := newFixture(t)
+	stranger := f.run
+	stranger.Address = away
+	for range 2 {
+		if _, err := f.store.Begin(stranger, budget); !errors.Is(err, ErrOtherAddress) {
+			t.Fatal(err)
+		}
+	}
+	says("mags: the identity of " + runID + " came from 10.0.0.8, but the run is at 10.0.0.7, so MAGS refuses it there")
+
 	refused, sent := f.begin(), f.reserve(usd)
 	f.store.sync = func(*os.File) error { return syscall.EIO }
 	refused.Refuse(Asked{}, 400, "x")
@@ -966,7 +1041,7 @@ func TestALedgerThatCannotBegin(t *testing.T) {
 	t.Parallel()
 
 	f := newFixture(t)
-	other := Run{ID: "run-1", Scope: "agents", ExpiresAt: f.run.ExpiresAt}
+	other := Run{ID: "run-1", Scope: "agents", ExpiresAt: f.run.ExpiresAt, Address: home}
 	path := filepath.Join(f.folder, "run-1.jsonl")
 	fails := func(why, want string) {
 		t.Helper()
@@ -1015,7 +1090,7 @@ func TestANewLedgerNeedsToSeeTheRoomThatIsTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(f.folder, 0o700) })
-	other := Run{ID: "run-1", Scope: "agents", ExpiresAt: f.run.ExpiresAt}
+	other := Run{ID: "run-1", Scope: "agents", ExpiresAt: f.run.ExpiresAt, Address: home}
 	if request, err := f.store.Begin(other, budget); request != nil || !errors.Is(err, os.ErrPermission) {
 		t.Errorf("Begin = %v, %v", request, err)
 	}
@@ -1028,7 +1103,7 @@ func TestTheRoomForLedgersIsBounded(t *testing.T) {
 	folder := t.TempDir()
 	// Room for the lock, exactly two runs in progress and one that has ended.
 	const inProgress = MaxLedgerBytes + 4<<10
-	first := int64(len(`{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}` + "\n"))
+	first := int64(len(`{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}` + "\n"))
 	store, err := Open(folder, 4<<10+2*inProgress+4<<10+first, clock.now)
 	if err != nil {
 		t.Fatal(err)
@@ -1039,7 +1114,7 @@ func TestTheRoomForLedgersIsBounded(t *testing.T) {
 		if ends[number].IsZero() {
 			ends[number] = clock.now().Add(time.Hour)
 		}
-		request, err := store.Begin(Run{ID: fmt.Sprintf("run-%016x", number), Scope: "agents", ExpiresAt: ends[number]}, budget)
+		request, err := store.Begin(Run{ID: fmt.Sprintf("run-%016x", number), Scope: "agents", ExpiresAt: ends[number], Address: home}, budget)
 		if err == nil {
 			request.Close()
 		}
@@ -1083,7 +1158,7 @@ func TestTwoLedgersCannotTakeTheSameRoom(t *testing.T) {
 	var wait sync.WaitGroup
 	for number := range 20 {
 		wait.Go(func() {
-			request, err := f.store.Begin(Run{ID: fmt.Sprintf("run-%d", number), Scope: "agents", ExpiresAt: f.run.ExpiresAt}, budget)
+			request, err := f.store.Begin(Run{ID: fmt.Sprintf("run-%d", number), Scope: "agents", ExpiresAt: f.run.ExpiresAt, Address: home}, budget)
 			switch {
 			case err == nil:
 				begun.Add(1)
@@ -1117,7 +1192,7 @@ func TestTheRoomOfOneFile(t *testing.T) {
 		"ended": {func(f *fixture) error {
 			f.clock.add(time.Hour)
 			return os.WriteFile(f.path(), []byte(f.ledger()+strings.Repeat("x", 5000)), 0o600)
-		}, block + 5000 + int64(len(`{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}`+"\n"))},
+		}, block + 5000 + int64(len(`{"schema":{"name":"model-access-governance.spend-ledger","version":"v1"},"run":{"id":"run-0123456789abcdef","address":"10.0.0.7"},"scope":"agents","expires_at":"2026-12-23T13:00:00Z"}`+"\n"))},
 		"removed": {func(f *fixture) error { return os.Remove(f.path()) }, 0},
 		"damaged": {func(f *fixture) error { f.clock.add(time.Hour); return os.WriteFile(f.path(), []byte("x\n"), 0o600) }, longest},
 		"empty":   {func(f *fixture) error { f.clock.add(time.Hour); return os.WriteFile(f.path(), nil, 0o600) }, longest},
@@ -1162,7 +1237,7 @@ func TestEndedRunsLeaveMemory(t *testing.T) {
 	held := f.begin()
 	begin := func(id string) {
 		t.Helper()
-		request, err := f.store.Begin(Run{ID: id, Scope: "agents", ExpiresAt: f.clock.now().Add(time.Hour)}, budget)
+		request, err := f.store.Begin(Run{ID: id, Scope: "agents", ExpiresAt: f.clock.now().Add(time.Hour), Address: home}, budget)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1185,7 +1260,7 @@ func TestEndedRunsLeaveMemory(t *testing.T) {
 	found := f.store.runs[runID]
 	held.Close()
 	f.store.forgetEnded()
-	if request, err := found.begin(budget); !errors.Is(err, ErrExpired) || len(f.store.runs) != 0 {
+	if request, err := found.begin(home, budget); !errors.Is(err, ErrExpired) || len(f.store.runs) != 0 {
 		t.Fatalf("begin = %v, %v, with %d runs in memory", request, err, len(f.store.runs))
 	}
 	if found.ledger != nil {

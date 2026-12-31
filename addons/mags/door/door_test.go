@@ -135,6 +135,7 @@ type fixture struct {
 	vendor http.HandlerFunc
 	seen   []*http.Request
 	bodies []string
+	client net.Addr // where the next connections seem to come from, if not from here
 }
 
 // now is a clock that starts on a day on which the models have a price, so that
@@ -211,7 +212,7 @@ func (f *fixture) use(client *vendorclient.Client) {
 	}
 	f.address = listener.Addr().String()
 	server := NewServer(f.door)
-	go server.Serve(Limit(listener, netip.MustParsePrefix("127.0.0.0/8")))
+	go server.Serve(Limit(elsewhere{listener, f}, netip.MustParsePrefix("127.0.0.0/8")))
 	f.t.Cleanup(func() { server.Close() })
 }
 
@@ -229,6 +230,36 @@ func (f *fixture) answerWith(handler http.HandlerFunc) {
 	defer f.mu.Unlock()
 	f.vendor = handler
 }
+
+// comeFrom gives the next connections another address, which macOS does not have
+// on the loopback interface.
+func (f *fixture) comeFrom(client net.Addr) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.client = client
+}
+
+type elsewhere struct {
+	net.Listener
+	f *fixture
+}
+
+func (e elsewhere) Accept() (net.Conn, error) {
+	connection, err := e.Listener.Accept()
+	e.f.mu.Lock()
+	defer e.f.mu.Unlock()
+	if err != nil || e.f.client == nil {
+		return connection, err
+	}
+	return connectionFrom{connection, e.f.client}, nil
+}
+
+type connectionFrom struct {
+	net.Conn
+	client net.Addr
+}
+
+func (c connectionFrom) RemoteAddr() net.Addr { return c.client }
 
 func (f *fixture) requests() []*http.Request {
 	f.mu.Lock()
@@ -562,6 +593,30 @@ func TestAnotherScopeRefusesTheRun(t *testing.T) {
 	f.refuses("a run of another scope", f.request(strings.NewReader(smallBody)), 403, "permission_error", runIdentityRefused)
 	if got := f.door.RefusedRunIdentities(); got != 1 || f.ledger() != nil {
 		t.Errorf("%d refused identities, ledger %+v", got, f.ledger())
+	}
+}
+
+// Whoever takes the identity of a run elsewhere gets nothing for it.
+func TestARunIdentityAtAnotherAddress(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t)
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+		t.Fatalf("%d %s, %v", status, body, err)
+	}
+	f.last(1)
+	before := len(f.ledger())
+	f.comeFrom(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 50000})
+	message := f.refuses("elsewhere", f.request(strings.NewReader(smallBody)), 403, "permission_error", runIdentityRefused)
+	if !strings.Contains(message, "at another address") || strings.Contains(message, "127.0.0") {
+		t.Errorf("message %q", message)
+	}
+	if got := f.door.RefusedRunIdentities(); got != 1 || len(f.ledger()) != before {
+		t.Errorf("%d refused identities, ledger %+v", got, f.ledger())
+	}
+	f.comeFrom(nil)
+	if status, _, body, err := f.do(f.request(strings.NewReader(smallBody))); err != nil || status != 200 {
+		t.Errorf("at home again: %d %s, %v", status, body, err)
 	}
 }
 

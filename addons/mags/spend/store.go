@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +45,9 @@ var (
 	ErrTooManyRequests = errors.New("too many requests at the same time")
 	// ErrBudgetEnded refuses every further request of a run.
 	ErrBudgetEnded = errors.New("the budget of the run has ended")
+	// ErrOtherAddress refuses a request from another address than that of the
+	// first request of its run.
+	ErrOtherAddress = errors.New("the run is known at another address")
 	// ErrSpendLimit refuses a reservation that does not fit under the cap.
 	ErrSpendLimit = errors.New("the reservation does not fit under the cap")
 )
@@ -67,6 +71,8 @@ type Run struct {
 	ID        string
 	Scope     string
 	ExpiresAt time.Time
+	// Address is where this request of the run came from.
+	Address netip.Addr
 }
 
 // Store is the folder of all ledgers.
@@ -121,9 +127,11 @@ func (s *Store) ledgerPath(runID string) string {
 }
 
 // Begin counts a request for its run, whose budget is most. The first request
-// of a run begins its ledger. With ErrTooManyRequests and ErrBudgetEnded it can
-// also return the request, which its caller then refuses. Any other error comes
-// without one. Every request it returns must be closed.
+// of a run begins its ledger, which keeps the address of the run. Begin refuses
+// a request from another one with ErrOtherAddress and does not count it. With
+// ErrTooManyRequests and ErrBudgetEnded it can also return the request, which
+// its caller then refuses. Any other error comes without one. Every request it
+// returns must be closed.
 func (s *Store) Begin(of Run, most money.Amount) (*Request, error) {
 	if !runlookup.ValidName(of.ID) {
 		return nil, fmt.Errorf("%q cannot be the name of a ledger", of.ID)
@@ -132,7 +140,7 @@ func (s *Store) Begin(of Run, most money.Amount) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.begin(most)
+	return r.begin(of.Address, most)
 }
 
 // find returns the run, in memory from here on.
@@ -175,7 +183,7 @@ func (s *Store) forgetEnded() {
 // beginLedger puts the first line of a new ledger on disk, if the longest
 // ledger there can be still fits.
 func (s *Store) beginLedger(of Run) error {
-	first, err := encodeLine(header{Schema: ledgerSchema, Run: headerRun{ID: of.ID}, Scope: of.Scope, ExpiresAt: formatTime(of.ExpiresAt)})
+	first, err := encodeLine(header{Schema: ledgerSchema, Run: headerRun{ID: of.ID, Address: of.Address}, Scope: of.Scope, ExpiresAt: formatTime(of.ExpiresAt)})
 	if err != nil {
 		return err
 	}
