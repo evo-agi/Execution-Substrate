@@ -455,6 +455,8 @@ func newHostMaterializationContext(stagingRootDir string, _ string, owner execut
 }
 
 func (s *Service) resolveExecutionForSubmit(ctx context.Context, request PrepareRequest) (resolvedExecution, *Error) {
+	decision := decisionFrom(ctx)
+	decision.at(stageRuntime)
 	if s.nomadClient == nil || !s.cfg.SubmitConfigured() {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusServiceUnavailable,
@@ -469,6 +471,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 	}
 	config := newSubmitConfigSnapshot(s.cfg)
 
+	decision.at(stageExecution)
 	if prepared.artifact.manifest.ArtifactType != "static-script" {
 		return resolvedExecution{}, &Error{
 			Status:  http.StatusBadRequest,
@@ -502,20 +505,17 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 			Message: "derive execution host context failed",
 		}
 	}
-	resources := resolvedTaskResources{}
-	resources.cpu, resources.memoryMB = resolveTaskResources(prepared.admittedRequest.Resources)
-	timeoutSeconds := prepared.admittedRequest.TimeoutSeconds
+	limits := runtimeProfile.limits(prepared.admittedRequest)
+	resources, timeoutSeconds := resolvedTaskResources{cpu: limits.cpu, memoryMB: limits.memoryMB}, limits.timeoutSeconds
 	workloadVaultPlan := prepared.workloadVaultPlan
 	workloadZoneVaultConfigDigest := strings.TrimSpace(prepared.workloadZoneVaultConfigRef.Digest)
 	runtimeIdentityTmpfsSize := config.runtimeIdentityTmpfsSize
 	var supervisorOptions []string
 	withoutIdentity := runtimeProfile.agent != nil
 	if withoutIdentity {
-		// The run gets the owner's limits, and from here on nothing of the
-		// workload-zone Vault that admission read: every value of the plan
-		// that would carry some of it is built from these empty ones.
-		resources.cpu, resources.memoryMB = runtimeProfile.agent.cpu, runtimeProfile.agent.memoryMB
-		timeoutSeconds = runtimeProfile.agent.timeoutSeconds
+		// From here on the run gets nothing of the workload-zone Vault that
+		// admission read: every value of the plan that would carry some of it is
+		// built from these empty ones.
 		workloadVaultPlan = esconfig.ResolvedWorkloadVaultAuthPlan{}
 		workloadZoneVaultConfigDigest = ""
 		runtimeIdentityTmpfsSize = 0
@@ -541,6 +541,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageMounts)
 	mountPlans, mountMaterial, mountSubjects, mountErr := s.resolveRuntimeMounts(ctx, prepared.trustModel, prepared.admittedRequest.Invocation.Mounts)
 	if mountErr != nil {
 		return resolvedExecution{}, mountErr
@@ -553,6 +554,7 @@ func (s *Service) resolveExecutionForSubmit(ctx context.Context, request Prepare
 		}
 	}
 
+	decision.at(stageExecution)
 	trust, trustErr := captureWorkloadTrustMaterial(workloadVaultPlan, s.cfg.SystemCABundleFile)
 	if trustErr != nil {
 		return resolvedExecution{}, &Error{
