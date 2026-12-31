@@ -406,6 +406,60 @@ func TestArtifactEvidenceReadReturnsRegisteredEvidence(t *testing.T) {
 	}
 }
 
+func TestARSStartsAndServesAStoredRecordWithALongArtifactType(t *testing.T) {
+	fixture := newTLSFixture(t)
+	state := seedStorageFixture(t)
+	longType := strings.Repeat("t", 120000)
+	withLongType := func(raw []byte) ([]byte, string) {
+		var document map[string]any
+		if err := json.Unmarshal(raw, &document); err != nil {
+			t.Fatal(err)
+		}
+		artifact, ok := document["artifact"].(map[string]any)
+		if !ok {
+			t.Fatalf("stored record has no artifact object: %s", raw)
+		}
+		artifact["artifact_type"] = longType
+		updated := mustMarshalJSON(t, document)
+		updatedDigest := store.DigestBytes(updated)
+		writeBlobAtDigest(t, state.RootDir, updatedDigest, updated)
+		return updated, updatedDigest
+	}
+	state.DiscoveryJSON, state.DiscoveryDigest = withLongType(state.DiscoveryJSON)
+	state.DescriptorJSON, state.DescriptorDigest = withLongType(state.DescriptorJSON)
+	indexPayload, err := json.MarshalIndent(map[string]index.Entry{
+		state.ArtifactDigest: {
+			ArtifactDigest:   state.ArtifactDigest,
+			DiscoveryDigest:  state.DiscoveryDigest,
+			DescriptorDigest: state.DescriptorDigest,
+			CreatedAt:        "2026-03-31T00:00:00Z",
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state.IndexPath, indexPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	service, seeded := startTestApp(t, fixture, state)
+	reader := fixture.clientTLSConfig(t, "service/execution")
+	for _, read := range []struct {
+		kind string
+		want []byte
+	}{
+		{"discovery", seeded.DiscoveryJSON},
+		{"descriptor", seeded.DescriptorJSON},
+	} {
+		response := doRequest(t, service.Addr(), http.MethodGet, "/v1/artifacts/"+seeded.ArtifactDigest+"/"+read.kind, reader)
+		body := mustReadBody(t, response.Body)
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK || !bytes.Equal(body, read.want) {
+			t.Fatalf("%s of the stored record answered %d with %d bytes, want 200 with %d bytes", read.kind, response.StatusCode, len(body), len(read.want))
+		}
+	}
+}
+
 func TestLegacyArtifactCompatibilityRoutesAreNotExposed(t *testing.T) {
 	fixture := newTLSFixture(t)
 	service, seeded := startTestApp(t, fixture, seedStorageFixture(t))

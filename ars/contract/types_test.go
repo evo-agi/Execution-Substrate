@@ -2,6 +2,7 @@ package contract
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -60,5 +61,42 @@ func TestWireTypesKeepTheirJSONShape(t *testing.T) {
 func TestBlobLimitsAreTheDocumentedSizes(t *testing.T) {
 	if MaxBlobBytes != 32<<20 || MaxJSONBlobBytes != 256<<10 {
 		t.Fatalf("blob limits = %d and %d, want 32 MiB and 256 KiB", MaxBlobBytes, MaxJSONBlobBytes)
+	}
+}
+
+func TestValidateArtifactType(t *testing.T) {
+	const wantError = "artifact.artifact_type must be 1 to 128 characters from A-Z, a-z, 0-9, \".\", \"_\", \"+\", \"/\" and \"-\""
+	if MaxArtifactTypeBytes != 128 {
+		t.Fatalf("MaxArtifactTypeBytes = %d, want 128", MaxArtifactTypeBytes)
+	}
+	for _, valid := range []string{
+		"a",
+		"static-script",
+		"AZaz09._+/-",
+		strings.Repeat("t", 128),
+	} {
+		if err := ValidateArtifactType(valid); err != nil {
+			t.Errorf("ValidateArtifactType(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []struct {
+		name  string
+		value string
+	}{
+		{"empty", ""},
+		{"one character over", strings.Repeat("t", 129)},
+		{"leading space", " static-script"},
+		{"control character", "static\x00script"},
+		{"control character at the end", "static-script\x00"},
+		{"line break in the middle", "static\nscript"},
+		{"space in the middle", "static script"},
+		{"character that is not ASCII", "static-é"},
+		{"quote", `static"script`},
+	} {
+		err := ValidateArtifactType(invalid.value)
+		t.Logf("%s: %v", invalid.name, err)
+		if err == nil || err.Error() != wantError {
+			t.Errorf("%s: ValidateArtifactType = %v, want %q", invalid.name, err, wantError)
+		}
 	}
 }

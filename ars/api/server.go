@@ -729,6 +729,13 @@ func (s *Server) loadDiscoveryForRegistration(discoveryDigest string) (contract.
 	if response, ok := refusePaddedDigests(discovery.Artifact, discovery.Evidence.Digest, discovery.Payload.Digest); !ok {
 		return contract.ArtifactDiscovery{}, nil, response, http.StatusBadRequest, false
 	}
+	if err := contract.ValidateArtifactType(strings.TrimSpace(discovery.Artifact.ArtifactType)); err != nil {
+		return contract.ArtifactDiscovery{}, nil, contract.ArtifactErrorResponse{
+			Error:          "invalid registration request",
+			ArtifactDigest: discovery.Artifact.ArtifactDigest,
+			Digest:         discoveryDigest,
+		}, http.StatusBadRequest, false
+	}
 
 	referencedDigests := []struct {
 		digest     string

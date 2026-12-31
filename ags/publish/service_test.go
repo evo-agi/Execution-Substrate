@@ -225,6 +225,71 @@ func TestPublishRefusesInvalidRequestsAndCallers(t *testing.T) {
 	}
 }
 
+func TestPublishValidatesArtifactTypeLengthAndCharacters(t *testing.T) {
+	const wantError = "artifact.artifact_type must be 1 to 128 characters from A-Z, a-z, 0-9, \".\", \"_\", \"+\", \"/\" and \"-\""
+	accepted := []struct {
+		name         string
+		artifactType string
+		wantStored   string
+	}{
+		{"longest artifact type", strings.Repeat("t", 128), strings.Repeat("t", 128)},
+		{"each allowed sign once", "AZaz09._+/-", "AZaz09._+/-"},
+		{
+			"longest artifact type with white space around it",
+			" \t" + strings.Repeat("t", 128) + "\n ",
+			strings.Repeat("t", 128),
+		},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			request := validPublishRequest()
+			request.Artifact.ArtifactType = tc.artifactType
+			capture, publishErr := publishCaptured(t, operatorTestCaller(), request, nil, http.StatusCreated, http.StatusCreated)
+			if publishErr != nil || !capture.result.Published || len(capture.uploaded) != 5 || capture.registerCalls != 1 {
+				t.Fatalf("publish = %+v, published %t, uploads %d, registrations %d", publishErr, capture.result.Published, len(capture.uploaded), capture.registerCalls)
+			}
+			var manifest Manifest
+			if err := json.Unmarshal(capture.uploaded[capture.result.ManifestDigest], &manifest); err != nil {
+				t.Fatal(err)
+			}
+			if manifest.ArtifactType != tc.wantStored {
+				t.Fatalf("manifest artifact_type = %q, want %q", manifest.ArtifactType, tc.wantStored)
+			}
+		})
+	}
+
+	refused := []struct {
+		name         string
+		artifactType string
+	}{
+		{"one character over the longest", strings.Repeat("t", 129)},
+		{"padded one character over the longest", "  " + strings.Repeat("t", 129) + "\n"},
+		{"control character", "static\x00script"},
+		{"line break in the middle", "static\nscript"},
+		{"space in the middle", "static script"},
+		{"character that is not ASCII", "static-é"},
+		{"double quote", `static"script`},
+		{"single quote", "static'script"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			request := validPublishRequest()
+			request.Artifact.ArtifactType = tc.artifactType
+			capture, publishErr := publishCaptured(t, operatorTestCaller(), request, nil, http.StatusCreated, http.StatusCreated)
+			t.Logf("%s: %v", tc.name, publishErr)
+			if publishErr == nil || publishErr.Status != http.StatusBadRequest || publishErr.Code != "invalid_request" || publishErr.Message != wantError {
+				t.Fatalf("publish = %+v, want 400 invalid_request %q", publishErr, wantError)
+			}
+			if capture.calls != 0 || len(capture.uploaded) != 0 || capture.registerCalls != 0 {
+				t.Fatalf(
+					"a refused artifact type made %d registry calls, uploaded %d blobs and registered %d times",
+					capture.calls, len(capture.uploaded), capture.registerCalls,
+				)
+			}
+		})
+	}
+}
+
 // Every request field reaches the records, and blobs upload under their digests.
 func TestPublishAssemblesSignsAndUploadsTheRequest(t *testing.T) {
 	request := validPublishRequest()
