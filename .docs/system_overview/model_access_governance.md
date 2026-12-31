@@ -119,7 +119,9 @@ in progress too, and what they have spent stays spent.
   from another address gets `403` with `run_identity_refused`. It counts neither
   as a request of the run nor against its cap, leaves no line in the ledger, and
   MAGS writes one line about it into its log. When the address of the run itself
-  changes, the same happens: the run has to be started anew.
+  changes, the same happens: the run has to be started anew. Until MAGS has read
+  the ledger once after its start, it cannot tell the addresses apart. It then
+  refuses, and counts, every request.
 - When ES gives no answer, a run that ES has called active goes on until its
   last answer is `max_answer_age_seconds` old. Then MAGS refuses it and cuts
   off what is in progress. A run that MAGS does not know is refused at once.
