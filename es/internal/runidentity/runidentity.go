@@ -68,7 +68,7 @@ type Identity struct {
 // at once.
 type Reader struct {
 	namespace, task string
-	now             func() time.Time
+	algorithms      map[jose.SignatureAlgorithm]func(key any) bool
 	ask             *sharedcheck.Check[keys]
 
 	mu     sync.Mutex
@@ -79,14 +79,14 @@ type Reader struct {
 // namespace. fetch asks Nomad for its key set, a JSON document (RFC 7517), and
 // has to end by itself.
 func New(namespace, task string, fetch func(ctx context.Context) ([]byte, error)) *Reader {
-	reader := &Reader{namespace: namespace, task: task, now: time.Now}
+	reader := &Reader{namespace: namespace, task: task, algorithms: algorithms()}
 	reader.ask = sharedcheck.New(func(ctx context.Context) keys {
-		asked := reader.now()
+		asked := time.Now()
 		document, err := fetch(ctx)
 		if err != nil {
 			return keys{}
 		}
-		return parseKeys(document, asked)
+		return keys{asked: asked, byID: reader.parseKeys(document)}
 	})
 	return reader
 }
@@ -98,14 +98,14 @@ func (r *Reader) Read(ctx context.Context, value string) (Identity, error) {
 	if len(value) > MaxBytes {
 		return Identity{}, ErrInvalid
 	}
-	token, err := jwt.ParseSigned(value, slices.Collect(maps.Keys(algorithms())))
+	token, err := jwt.ParseSigned(value, slices.Collect(maps.Keys(r.algorithms)))
 	if err != nil {
 		return Identity{}, ErrInvalid
 	}
 	r.mu.Lock()
 	known := r.newest
 	r.mu.Unlock()
-	if age := r.now().Sub(known.asked); known.byID != nil && 0 <= age && age < keysMaxAge {
+	if known.byID != nil && time.Since(known.asked) < keysMaxAge {
 		if identity, err := r.verify(known, token); err != errUnknownKey {
 			return identity, err
 		}
@@ -115,9 +115,7 @@ func (r *Reader) Read(ctx context.Context, value string) (Identity, error) {
 		return Identity{}, ErrNoKeys
 	}
 	r.mu.Lock()
-	if known.asked.After(r.newest.asked) {
-		r.newest = known
-	}
+	r.newest = known
 	r.mu.Unlock()
 	identity, err := r.verify(known, token)
 	if err == errUnknownKey {
@@ -147,7 +145,7 @@ func (r *Reader) verify(known keys, token *jwt.JSONWebToken) (Identity, error) {
 	if err := token.Claims(key.Key, &registered, &run); err != nil {
 		return Identity{}, ErrInvalid
 	}
-	if err := registered.ValidateWithLeeway(jwt.Expected{Time: r.now()}, 0); err != nil {
+	if err := registered.ValidateWithLeeway(jwt.Expected{Time: time.Now()}, 0); err != nil {
 		return Identity{}, ErrInvalid
 	}
 	if len(registered.Audience) != 1 || registered.Audience[0] != Audience ||
@@ -165,23 +163,24 @@ type keys struct {
 }
 
 // parseKeys keeps the keys that ES can use and passes over the others, such as
-// one for an algorithm that it does not know: Nomad can have several.
-func parseKeys(document []byte, asked time.Time) keys {
+// one for an algorithm that it does not know: Nomad can have several. It
+// returns nil when the document is no key set.
+func (r *Reader) parseKeys(document []byte) map[string]jose.JSONWebKey {
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
 	if err := json.Unmarshal(document, &set); err != nil || set.Keys == nil {
-		return keys{}
+		return nil
 	}
-	found := keys{asked: asked, byID: map[string]jose.JSONWebKey{}}
+	found := map[string]jose.JSONWebKey{}
 	for _, raw := range set.Keys {
 		var key jose.JSONWebKey
 		if err := json.Unmarshal(raw, &key); err != nil {
 			continue
 		}
-		fits, accepted := algorithms()[jose.SignatureAlgorithm(key.Algorithm)]
+		fits, accepted := r.algorithms[jose.SignatureAlgorithm(key.Algorithm)]
 		if accepted && fits(key.Key) && key.Use == "sig" && key.KeyID != "" {
-			found.byID[key.KeyID] = key
+			found[key.KeyID] = key
 		}
 	}
 	return found

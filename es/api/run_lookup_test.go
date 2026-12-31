@@ -108,7 +108,7 @@ func TestTheAnswerAboutARunHasTheFormOfTheContract(t *testing.T) {
 func TestOnlyAQuestionOfTheContractsFormIsAsked(t *testing.T) {
 	secret := "eyJ-secret.part.signature"
 	defer log.SetOutput(log.Writer())
-	longest := "token=" + strings.Repeat("a", maxLookupRequestBytes-len("token="))
+	longest := "token=" + strings.Repeat("a", 65536-len("token="))
 	for _, tc := range []struct {
 		name, target, contentType, body string
 		want                            *lookupCall
@@ -185,7 +185,7 @@ func TestOnlyAnAddonAsksAndAnAddonDoesNothingElse(t *testing.T) {
 	routes := other.WithAddons(&lookups, Addon{Name: "mags", SPIFFEID: callerauthtest.SPIFFEID(testAddonPath)}).Handler()
 
 	for _, caller := range []string{"operator/local", "service/release-bot", testAddonPath + "/sub", "service", "service/model-access"} {
-		if got := ask(t, handler, caller, testLookupPath, formType, "token=x"); got.Code != http.StatusForbidden || lookups.calls.Load() != 0 {
+		if got := ask(t, handler, caller, testLookupPath, formType, "token=x"); got.Code != http.StatusForbidden || got.Body.String() != "Caller not authorized for this operation" || lookups.calls.Load() != 0 {
 			t.Errorf("a question of %s: %d %s, want 403", caller, got.Code, got.Body.String())
 		}
 	}
@@ -289,6 +289,19 @@ func TestAHeldAnswerOutlivesTheServersTimeLimits(t *testing.T) {
 	}
 }
 
+// Where the time limits of a connection cannot be moved, an answer that is held
+// back would be cut off without a word.
+func TestAnAnswerThatCannotBeHeldBackIsRefused(t *testing.T) {
+	var lookups fakeLookups
+	recorder := httptest.NewRecorder() // it knows no time limits
+	request := lifecycleRequestWithCallerAndBody(http.MethodPost, testLookupPath, testAddonPath, "token=x&wait=5")
+	request.Header.Set("Content-Type", formType)
+	lookupServer(&lookups).Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusInternalServerError || recorder.Body.String() != "The answer cannot be held back" || lookups.calls.Load() != 0 {
+		t.Errorf("%d %s, asked %d times", recorder.Code, recorder.Body.String(), lookups.calls.Load())
+	}
+}
+
 func TestAnAddonThatLeavesEndsItsQuestion(t *testing.T) {
 	t.Parallel()
 	lookups := &fakeLookups{release: make(chan struct{}), ended: make(chan error, 1)}
@@ -311,33 +324,34 @@ func TestAnAddonThatLeavesEndsItsQuestion(t *testing.T) {
 
 func TestAnAddonHas256QuestionsUnderWayAtMost(t *testing.T) {
 	t.Parallel()
+	const most = 256
 	lookups := &fakeLookups{release: make(chan struct{})}
 	question := lookupsOverHTTP(t, lookups, 10*time.Second)
-	answers := make(chan string, maxLookupsPerAddon)
-	for range maxLookupsPerAddon {
+	answers := make(chan string, most)
+	for range most {
 		go func() {
 			status, body, err := question(t.Context(), testAddonPath, "token=x&wait=15")
 			answers <- fmt.Sprint(status, " ", body, " ", err)
 		}()
 	}
-	for began := time.Now(); lookups.calls.Load() < maxLookupsPerAddon; time.Sleep(5 * time.Millisecond) {
+	for began := time.Now(); lookups.calls.Load() < most; time.Sleep(5 * time.Millisecond) {
 		if time.Since(began) > 8*time.Second {
 			t.Fatalf("only %d questions arrived", lookups.calls.Load())
 		}
 	}
 	status, body, err := question(t.Context(), testAddonPath, "token=x")
-	if err != nil || status != http.StatusTooManyRequests || !strings.Contains(body, `"code":"too_many_requests"`) || lookups.calls.Load() != maxLookupsPerAddon {
+	if err != nil || status != http.StatusTooManyRequests || body != `{"success":false,"error":"256 questions of this add-on are under way: ask again when one of them has its answer","code":"too_many_requests"}` || lookups.calls.Load() != most {
 		t.Errorf("one more question: %d %s, %v; want 429 too_many_requests", status, body, err)
 	}
 	other := make(chan int, 1)
 	go func() { status, _, _ := question(t.Context(), secondAddon, "token=x&wait=15"); other <- status }()
-	for began := time.Now(); lookups.calls.Load() < maxLookupsPerAddon+1; time.Sleep(5 * time.Millisecond) {
+	for began := time.Now(); lookups.calls.Load() < most+1; time.Sleep(5 * time.Millisecond) {
 		if time.Since(began) > 5*time.Second {
 			t.Fatal("the question of another add-on did not arrive")
 		}
 	}
 	close(lookups.release)
-	for range maxLookupsPerAddon {
+	for range most {
 		if answer := <-answers; answer != `200 {"active":false} <nil>` {
 			t.Fatalf("a question under way: %s", answer)
 		}

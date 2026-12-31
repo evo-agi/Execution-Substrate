@@ -29,11 +29,12 @@ const (
 )
 
 var (
-	nomadKey   = mustRSA(2048)
-	otherKey   = mustRSA(2048)
-	shortKey   = mustRSA(1024)
-	curveKey   = must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
-	edwardsKey = func() ed25519.PrivateKey { _, key, err := ed25519.GenerateKey(rand.Reader); return must(key, err) }()
+	nomadKey     = mustRSA(2048)
+	otherKey     = mustRSA(2048)
+	shortKey     = mustRSA(2047)
+	curveKey     = must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+	longCurveKey = must(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+	edwardsKey   = func() ed25519.PrivateKey { _, key, err := ed25519.GenerateKey(rand.Reader); return must(key, err) }()
 )
 
 func must[T any](value T, err error) T {
@@ -162,16 +163,22 @@ func TestTheIdentityOfARunIsReadAndEveryOtherValueIsRefused(t *testing.T) {
 		"a time that is no number":            withClaims(map[string]any{"exp": "tomorrow"}),
 		"a job that is no text":               withClaims(map[string]any{"nomad_job_id": 7}),
 	} {
-		identity, err := readerOf(keys).Read(t.Context(), value)
-		if err != ErrInvalid || identity != (Identity{}) {
-			t.Errorf("%s: %+v, %v; want ErrInvalid", name, identity, err)
+		reader := readerOf(keys)
+		for _, when := range []string{"to a reader that asks for the keys", "to one that has them"} {
+			identity, err := reader.Read(t.Context(), value)
+			if err != ErrInvalid || identity != (Identity{}) {
+				t.Errorf("%s, %s: %+v, %v; want ErrInvalid", name, when, identity, err)
+			}
+			if _, err := reader.Read(t.Context(), good); err != nil {
+				t.Fatalf("the good identity after it: %v", err)
+			}
 		}
 	}
 	// It is the key that is too short, not the name of the algorithm.
 	if signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: shortKey}, (&jose.SignerOptions{}).WithHeader("kid", "short")); err == nil {
 		value := must(jwt.Signed(signer).Claims(nomadClaims(nil)).Serialize())
 		if _, err := readerOf(keys).Read(t.Context(), value); err != ErrInvalid {
-			t.Errorf("a key of 1024 bits: %v, want ErrInvalid", err)
+			t.Errorf("a key of 2047 bits: %v, want ErrInvalid", err)
 		}
 	}
 }
@@ -179,18 +186,27 @@ func TestTheIdentityOfARunIsReadAndEveryOtherValueIsRefused(t *testing.T) {
 // A signature of an algorithm that resists quantum computers is several KiB
 // long, and an identity with one still has to be read.
 func TestAnIdentityOfSixteenKiBIsRead(t *testing.T) {
-	keys := keySet(t, publicKey("nomad", jose.RS256, &nomadKey.PublicKey))
-	length := func(padding int) string {
-		return sign(t, jose.RS256, nomadKey, "nomad", nomadClaims(map[string]any{"extra_claims": strings.Repeat("a", padding)}))
+	var keys []byte
+	// Base64 has no text of every length, but two parts of it together do.
+	signed := func(length int) string {
+		for id := "nomad"; ; id += "d" {
+			part := func(padding int) string {
+				return sign(t, jose.RS256, nomadKey, id, nomadClaims(map[string]any{"extra_claims": strings.Repeat("a", padding)}))
+			}
+			padding := (length-len(part(0)))*3/4 - 3
+			for ; len(part(padding)) < length; padding++ {
+			}
+			if value := part(padding); len(value) == length {
+				keys = keySet(t, publicKey(id, jose.RS256, &nomadKey.PublicKey))
+				return value
+			}
+		}
 	}
-	padding := (MaxBytes - len(length(0))) * 3 / 4
-	for len(length(padding)) > MaxBytes {
-		padding--
-	}
-	if value := length(padding); len(value) < MaxBytes-2 {
-		t.Fatalf("the test's longest identity has %d bytes", len(value))
-	} else if _, err := readerOf(keys).Read(t.Context(), value); err != nil {
-		t.Fatalf("an identity of %d bytes: %v", len(value), err)
+	for length, want := range map[int]error{MaxBytes: nil, MaxBytes + 1: ErrInvalid} {
+		value := signed(length)
+		if _, err := readerOf(keys).Read(t.Context(), value); err != want {
+			t.Errorf("an identity of %d bytes: %v, want %v", len(value), err, want)
+		}
 	}
 }
 
@@ -326,4 +342,42 @@ func TestACallerWhoLeavesGetsNoAnswerFromTheKeys(t *testing.T) {
 			t.Errorf("the second caller: %v", err)
 		}
 	})
+}
+
+// Both are promises: whoever writes a run's job names the audience
+// (.docs/execution_lifecycle/contracts.md, section 10A), and an add-on knows how
+// long an identity may be (.docs/system_overview/addons.md, section 5).
+func TestTheAudienceAndTheLengthOfTheContract(t *testing.T) {
+	if Audience != "execution-substrate.run-lookup" || MaxBytes != 16384 {
+		t.Errorf("audience %q, %d bytes", Audience, MaxBytes)
+	}
+}
+
+// A new algorithm is one more entry of the list, and from then on an identity is
+// checked with the algorithm of its key and not with the one that it names.
+func TestANewAlgorithmIsOneMoreEntry(t *testing.T) {
+	document := keySet(t,
+		publicKey("nomad", jose.RS256, &nomadKey.PublicKey), publicKey("curve", jose.ES384, &longCurveKey.PublicKey), publicKey("pss", jose.PS256, &otherKey.PublicKey),
+	)
+	for name, tc := range map[string]struct {
+		value    string
+		want     error // of the reader as it is
+		wantMore error // of one whose list has two entries more
+	}{
+		"the present algorithm":                    {sign(t, jose.RS256, nomadKey, "nomad", nomadClaims(nil)), nil, nil},
+		"a new one":                                {sign(t, jose.ES384, longCurveKey, "curve", nomadClaims(nil)), ErrInvalid, nil},
+		"a new one with the same kind of key":      {sign(t, jose.PS256, otherKey, "pss", nomadClaims(nil)), ErrInvalid, nil},
+		"the present one with a key for a new one": {sign(t, jose.RS256, otherKey, "pss", nomadClaims(nil)), ErrInvalid, ErrInvalid},
+		"a new one with a key for the present one": {sign(t, jose.PS256, nomadKey, "nomad", nomadClaims(nil)), ErrInvalid, ErrInvalid},
+	} {
+		if _, err := readerOf(document).Read(t.Context(), tc.value); err != tc.want {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+		more := readerOf(document)
+		more.algorithms[jose.ES384] = func(key any) bool { _, ok := key.(*ecdsa.PublicKey); return ok }
+		more.algorithms[jose.PS256] = more.algorithms[jose.RS256]
+		if _, err := more.Read(t.Context(), tc.value); err != tc.wantMore {
+			t.Errorf("%s, once the list has it: %v, want %v", name, err, tc.wantMore)
+		}
+	}
 }

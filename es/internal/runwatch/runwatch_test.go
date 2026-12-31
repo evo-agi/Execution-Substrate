@@ -308,6 +308,38 @@ func TestABusySchedulerIsAskedTwentyTimesASecondAtMost(t *testing.T) {
 	})
 }
 
+// Whoever leaves at the moment of its answer takes the answer no more, and
+// needs the lock that the one who answers holds.
+func TestAnAnswerToSomebodyWhoLeavesBlocksNobody(t *testing.T) {
+	watch := New(newScheduler(7, "a").ask)
+	ctx, leave := context.WithCancel(t.Context())
+	left := make(chan error, 1)
+	go func() { left <- watch.Wait(ctx, runOf("a", 7)) }()
+	for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
+		watch.mu.Lock()
+		waiting = len(watch.waiting)
+		watch.mu.Unlock()
+	}
+
+	watch.mu.Lock()
+	leave()
+	time.Sleep(20 * time.Millisecond) // it wants the lock now
+	answered := make(chan struct{})
+	go func() {
+		watch.answerLocked(func(Run) bool { return true }, nil)
+		watch.mu.Unlock()
+		close(answered)
+	}()
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the answer waits for somebody who has left")
+	}
+	if err := <-left; !errors.Is(err, context.Canceled) {
+		t.Errorf("%v, want %v", err, context.Canceled)
+	}
+}
+
 func TestManyWhoComeAndGoAtTheSameTime(t *testing.T) {
 	nomad := newScheduler(10, "a")
 	watch := New(nomad.ask)
