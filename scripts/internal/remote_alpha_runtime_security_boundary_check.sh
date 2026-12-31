@@ -89,8 +89,11 @@ text = summary_path.read_text(encoding="utf-8")
 
 secret_patterns = [
     re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-    re.compile(r"(?:^|[^A-Za-z0-9])(?:hvs|s|b)\.[A-Za-z0-9._-]{12,}"),
+    # Vault's service, batch and recovery tokens; before Vault 1.10 without "hv".
+    re.compile(r"(?:^|[^A-Za-z0-9])(?:hv)?[sbr]\.[A-Za-z0-9._-]{12,}"),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    # API keys that name their kind, such as sk-ant-... and sk-proj-...
+    re.compile(r"(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"),
     re.compile(r"-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----"),
     re.compile(r'(?i)(?:unseal[_ -]?key|root[_ -]?token|client[_ -]?token)["' + "'" + r']?\s*[:=]\s*["' + "'" + r']?[A-Za-z0-9+/=._-]{8,}'),
     re.compile(r'(?i)raw[_ -]?secret[_ -]?payload["' + "'" + r']?\s*[:=]\s*["' + "'" + r']?[A-Za-z0-9+/=._-]{8,}'),
@@ -107,8 +110,11 @@ overclaim_patterns = [
     re.compile(r"production safety proof", re.IGNORECASE),
 ]
 
+# JSON writes a line break as \n. That "n" would make a key at the start of a line
+# look like the end of a word, so every escape becomes a space first.
+unescaped = re.sub(r"\\(?:u[0-9a-fA-F]{4}|.)", " ", text)
 for pattern in secret_patterns:
-    if pattern.search(text):
+    if pattern.search(unescaped):
         raise SystemExit(f"summary contains secret-like material matching {pattern.pattern}: {summary_path}")
 for pattern in overclaim_patterns:
     if pattern.search(text):
