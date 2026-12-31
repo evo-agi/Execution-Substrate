@@ -15,7 +15,7 @@ import (
 // movedAway is how a message ends that offers to move a backup away: without
 // the backup nothing refuses the keys that its rotation replaced.
 func movedAway(backup string) string {
-	return "move " + backup + " out of /" + rotationBackupRoot + ", and see for yourself that neither service gets a key again that this rotation replaced: no check can refuse it then"
+	return "move " + backup + " out of /" + rotationBackupRoot + ", and see for yourself that neither service gets a key again that this rotation replaced: after that a check can miss it"
 }
 
 // TestSigningKeyRotationTakesNoKeyBackThatItReplaced: after a way back to an
@@ -156,6 +156,11 @@ func TestSigningKeyRotationNamesABackupThatDoesNotSayWhichKeysTheServicesHad(t *
 	}
 	requireRefusals("cannot open " + copied + ": No such file or directory")
 	put(copied, whole[copied])
+	if err := os.Remove(h.path(manifest)); err != nil {
+		t.Fatal(err)
+	}
+	requireRefusals(backup + notThatCopy)
+	put(manifest, whole[manifest])
 	h.requireReady()
 }
 

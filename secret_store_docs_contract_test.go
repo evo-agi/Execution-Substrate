@@ -474,7 +474,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"### 9. Go back to the Vault from before Never go back to a Vault that you left because of step 11: whoever has its unseal key can still sign there.",
 		"| `apply failed: …; result rolled_back_unhealthy; …` (step 13) | the old configurations are back, but a service does not answer. If AGS and EGS had their keys in their configuration files until now, put the old programs back, because the new programs refuse the old configurations. Step 6 says whether Vault is sealed. If it is, run the first command of step 7. Then start the services with the second command of step 7, and run step 13 again, with the new programs in place |",
 		"| `cannot tell which keys the rotation with the backup <folder> took from AGS and EGS: …` (step 13) | its `es.json` or `manifest.json` is damaged or gone, or somebody changed it. Put both back from a copy of the folder. If there is none, compare the last key in `/etc/execution-substrate/secret-store/ags.json` and `egs.json` with those that you know to be given up, and only then move the folder away, as the line says |",
-		"| `<service>.json would get <key> again, the key that the rotation with the backup <folder> replaced: …` (step 13) | this Vault is an earlier one that has no newer key for the service: do step 12, then step 13 again |",
+		"| `<service>.json would get <key> again, the key that the rotation with the backup <folder> replaced: …` (step 13) | this Vault is an earlier one that has no newer key for the service, or `/etc/execution-substrate/secret-store/<service>.json` is an old copy. Do step 12: it makes a newer key, or says that the file is old and what to do then. After that do step 13 again |",
 		"If AGS and EGS had moved to the keys of the Vault that you leave, do step 12 and then step 13 with `--new-store`. EGS has the earlier AGS key on its list of revoked ones, so it takes a new key.",
 		"So make a new Vault: step 4. It makes new signing keys. Then do steps 5 and 6, and step 13 with `--new-store`. From then on ES accepts nothing that the old keys sign, and what AGS signed before has to be published again.",
 		"This writes the newest keys of `ags.json` and `egs.json` into the configurations of AGS, EGS and ES, revokes the AGS key that was in use, empties ARS's index and restarts the four services. What AGS signed before has to be published again.",
@@ -485,7 +485,7 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 		"If you did not, somebody else changed the file or Vault: look in the audit log (Notes) first.",
 		"It also says what else a host needs whose AGS and EGS still have their keys in their configuration files.",
 		"It runs from an Execution-Substrate checkout of the merged commit on the host, which only root can change:",
-		"The entries under `changes` say what will happen. The script does not ask Vault for a signature, so run step 6 too: a sealed Vault shows there, and in this step only once the services are down. An agent can run both commands of this step, because no key is shown or asked for.",
+		"The entries under `changes` say what will happen. The script does not ask Vault for a signature, so run step 6 too: it says whether Vault is sealed. If AGS already signs through this Vault, and it is sealed when you run them, both commands of this step refuse with `ARS, EGS, AGS and ES must all run, …`. When AGS and EGS still have their keys in their configuration files, and with `--new-store`, a sealed Vault shows in this step only once the services are down. An agent can run both commands of this step, because no key is shown or asked for.",
 		"Then wait a minute and run the last command again: it shows what the rotation said. Expect `\"result\": \"rotated\"`. With any other result it has put the configurations back, or says what it could not put back.",
 		"| `<service>.json signs with <key>, which is not among the keys in <file>. …` (step 13) | step 13, \"When to use `--new-store`\" |",
 		"After step 13 this way is closed, because they could not sign any more.",
@@ -493,7 +493,8 @@ func TestSecretStoreDocsMatchTheSetupOfVault(t *testing.T) {
 	)
 	rotation := mustRead(t, "scripts/internal/remote_alpha_rotate_signing_keys.py")
 	assertContainsAll(t, "scripts/internal/remote_alpha_rotate_signing_keys.py", rotation, `add_argument("--new-store"`, "with --new-store\"", ", which is not among the keys in {path}. ",
-		`"apply failed: {failure}; result {report['result']}{tail}"`, " again, the key that the rotation with the backup ", "cannot tell which keys the rotation with the backup ")
+		`"apply failed: {failure}; result {report['result']}{tail}"`, " again, the key that the rotation with the backup ", "cannot tell which keys the rotation with the backup ",
+		`"ARS, EGS, AGS and ES must all run, `)
 	assertContainsAll(t, vaultSetupScript, script, "`"+rotationWrapper+" apply --new-store`")
 	// The commands between these two are run by the script's own tests.
 	assertContainsAll(t, vaultSetupRunbook, compactText(runbook),

@@ -51,9 +51,11 @@ is the role, a hyphen, and the first 16 hex digits of the SHA-256 of the
 public key. The old key stays in the store, so a rollback can sign with it.
 AGS and EGS listen only once the store has signed with the key their config
 names, so both answering after the restart shows that the new keys work.
-Neither check nor apply asks the store before that: when it is sealed, or does
-not take a service's login, the services do not come back, and apply rolls
-back.
+Neither check nor apply asks the store for a signature before that. While the
+store is sealed, an AGS that signs through it already is not ready, so without
+--new-store both refuse. On the move to the store and with --new-store neither
+notices a sealed store, nor does apply when the store is sealed between its
+look and the restarts: the services do not come back, and apply rolls back.
 
 After `scripts/vault_setup.sh init` has made a new store, AGS and EGS name keys
 that it does not have. They cannot sign any more, and after a restart they,
@@ -1316,7 +1318,8 @@ def keys_before(path, shown):
 
 def given_up_problems(new):
     """Keys that a service would get and that an earlier rotation took from
-    it, as each backup says. That is so after a way back to an earlier store.
+    it, as each backup says. That can be so after a way back to an earlier
+    store, or with an old copy of the file that names its keys.
     EGS keeps no list of the EGS keys that are given up, and its list of AGS
     keys has IDs, which can have been given by hand."""
     problems, again = [], {}
@@ -1341,7 +1344,7 @@ def given_up_problems(new):
 def move_away(shown):
     """The advice to take a backup out of the way, with what is lost by it."""
     return (f"move {shown} out of {BACKUP_ROOT}, and see for yourself that neither service gets a key again that this "
-            "rotation replaced: no check can refuse it then")
+            "rotation replaced: after that a check can miss it")
 
 
 def has_end(path):

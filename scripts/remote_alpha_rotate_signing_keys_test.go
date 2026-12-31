@@ -1941,6 +1941,9 @@ func TestSigningKeyRotationRefuses(t *testing.T) {
 			h.waitAccepting("egs", false)
 		}, "must all run", false, false},
 		{"ES does not answer", func(t *testing.T, h *rotationHost) { h.mark("unhealthy") }, "must all run", false, false},
+		{"AGS cannot sign, because the store is sealed", func(t *testing.T, h *rotationHost) {
+			h.markWith("health-body-8444", `{"status":"unhealthy","ready":false}`)
+		}, "must all run", false, false},
 		{"AGS uses the newest key", func(t *testing.T, h *rotationHost) {
 			h.editStore("ags", func(d map[string]any) { d["signing_keys"] = d["signing_keys"].([]any)[:1] })
 		}, "ags.json signs with ags-signing-1, the newest key in /etc/execution-substrate/secret-store/ags.json: make the next one with `scripts/vault_setup.sh configure --new-signing-key ags`", false, false},

@@ -8977,8 +8977,10 @@ not do.
   not finished;
 - AGS or EGS would get a key that an earlier rotation replaced. The `es.json`
   in the backup of each rotation shows it: it names the keys that AGS and EGS
-  had until then. That is so after a way back to an earlier store, and `check`
-  names the command that makes another key;
+  had until then. That can be so after a way back to an earlier store, or with
+  an old copy of that service's file in
+  `/etc/execution-substrate/secret-store/`, and `check` names the command that
+  makes another key;
 - the `es.json` in a backup is missing, or is not the copy that the
   `manifest.json` there describes, so that nobody can tell which keys that
   rotation replaced;
@@ -9102,10 +9104,13 @@ index the failure names the copy and the index it replaced, which is kept), with
 the failure and each step's outcome; `apply` exits 1 on any but
 the first. Neither `check` nor `apply` asks the store for a signature, so
 `ready` does not say that AGS and EGS can start with their new keys. While the
-store is sealed, AGS and EGS that sign through it start with neither the new
-nor the old configs: `apply` then ends `rolled_back_unhealthy`, and they stay
-down until the store is open and they are started again. The report is printed
-before `summary.json` is written, so a
+store is sealed, an AGS that signs through it already is not ready, so without
+`--new-store` both refuse. On the move to the store and with `--new-store`
+neither notices a sealed store, nor does `apply` when the store is sealed
+between its look and the restarts. As long as it stays sealed, AGS and EGS then
+start with neither the new nor the old configs, and `apply` ends
+`rolled_back_unhealthy`. The report is printed before `summary.json` is
+written, so a
 summary that cannot be written is said on its own line without hiding the
 result; `check` then names that backup as unfinished until the printed
 report is saved there.
@@ -9168,8 +9173,8 @@ that a `SIGKILL` or a crash stops leaves the first without the second, and
 `check` and `apply` name it and the folder whose `rollback --backup-dir`
 finishes it. A rollback that ends `rollback_failed` is named the same way
 until a later rollback of that folder ends otherwise, or, once the host is
-settled by hand, the folder is moved out of the backup root. From then on no
-check refuses the keys that its rotation replaced. For a folder
+settled by hand, the folder is moved out of the backup root. From then on
+`check` can miss a key that its rotation replaced. For a folder
 whose rotation or rollback did not finish, and for one whose last rollback
 failed, `check` reads that folder's manifest and copies, and the configs, as
 a rollback first does: when a config now holds neither the config the
@@ -9214,8 +9219,8 @@ of a finished rotation they need only the records (`summary.json`,
 `rollback-started.json`, `rollback.json`), and `es.json` with `manifest.json`,
 which hold no private key and show which keys the rotation replaced.
 
-Keep the rest of the folder, of every rotation. Without it `check` cannot
-refuse a key that the rotation replaced. And the Revoke runbook's step 7
+Keep the rest of the folder, of every rotation. Without it `check` can miss a
+key that the rotation replaced. And the Revoke runbook's step 7
 reads its `ars-index.json` and its
 `es.json`, which hold no private key, to carry over the revocations of the
 records this rotation retired. Without that `ars-index.json` and `es.json`,
