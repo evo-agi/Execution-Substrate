@@ -300,7 +300,7 @@ func TestAnUnreadableRevisionIsNotAMissingOne(t *testing.T) {
 // decision, an entry of version v1.
 func formatTwo(t *testing.T) string {
 	t.Helper()
-	requireSchemaKept(t, 2, "5efc5b065693cd6e06d14fd8afa44b95504e47d96b7d63671d508910243ea018")
+	requireSchemaKept(t, 2, "3a493fb26ce68ba7731685d8216edb23692632ff10ecd6ec0d0c9b9d960eba33")
 	dir := newFolder(t)
 	controlstatetest.Write(t, filepath.Join(dir, FileName), 2)
 	return dir

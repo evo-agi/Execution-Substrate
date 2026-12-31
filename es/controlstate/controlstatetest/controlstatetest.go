@@ -59,7 +59,7 @@ PRAGMA user_version = 1;
 // one refusal in it.
 const formatTwo = `CREATE TABLE es_decision (
     sequence INTEGER PRIMARY KEY CHECK (sequence >= 1),
-    entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 32768)
+    entry BLOB NOT NULL CHECK (length(entry) BETWEEN 1 AND 65536)
 ) STRICT;
 CREATE TRIGGER es_decision_kept BEFORE UPDATE ON es_decision
 BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END;

@@ -16,9 +16,9 @@ const initialClaimRevision claimRevision = 1
 // A store implementation is a pointer; permits are bound to the store value
 // itself and compared as the interface's pointer value, never by a name or a
 // path. The port exposes no backend connection, transaction handle, SQL text
-// or backend error classification. Custody still opens and checks the local
-// database file itself (openOperationalDatabaseAnchor and
-// OperationalCustody.qualify), so a store that is not one local file needs
+// or backend error classification. Custody still checks the local database
+// file itself and has the store keep it open (OperationalCustody.qualify and
+// openOperationalDatabaseAnchor), so a store that is not one local file needs
 // more than this port.
 type claimStore interface {
 	// establishClaim atomically establishes a claim when no claim with the

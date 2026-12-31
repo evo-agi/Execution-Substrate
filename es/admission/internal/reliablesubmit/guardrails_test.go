@@ -3,10 +3,13 @@ package reliablesubmit_test
 import (
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -742,6 +745,122 @@ func assertContainsNoneInSource(t *testing.T, label string, source string, forbi
 	}
 }
 
+// SQLite's locks on the database file end when this process closes any other
+// descriptor of that file, see claimDatabaseName. So the package lists here
+// every import, every call that can open a file, every use of the file's name
+// and every start of a transaction. A new one fails until somebody has looked
+// at it: does it open the database file beside SQLite, or write in a
+// transaction that startWrite did not start?
+func TestOnlySQLiteOpensTheDatabaseFile(t *testing.T) {
+	// What gives nobody a descriptor of a named file, besides the constants.
+	opensNothing := strings.Fields(`os.Chmod os.ErrNotExist os.Getgid os.Getuid os.Lstat os.MkdirAll os.ModeSymlink os.NewFile
+		os.PathSeparator os.Truncate syscall.Stat_t unix.Close unix.Fchmod unix.Fstat unix.Fstatat unix.Fsync unix.Lstat unix.Read
+		unix.Seek unix.Stat_t unix.Write`)
+	// Our own function that opens the file it is given.
+	const candidate = "openReplayReadOnlyCandidate"
+	want := []string{
+		`allocateReplayObject: unix.Openat(c.parentFD, name, unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)`,
+		`beginRead: conn.ExecContext(ctx, "BEGIN")`,
+		`checkObjectBudget: unix.Openat(c.parentFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`checkParents: unix.Open(c.rootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`checkParents: unix.Openat(visibleObjects, "v1", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`checkParents: unix.Openat(visibleRoot, "objects", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`checkPublishedRef: openReplayReadOnlyCandidate(c.parentFD, basename)`,
+		`checkPublishedRef: openReplayReadOnlyCandidate(c.parentFD, basename)`,
+		`openObject: openReplayReadOnlyCandidate(a.issuer.base.parentFD, a.record.replay.ref[11:])`,
+		`openReplayClaimStore: filepath.Join(root, claimDatabaseName)`,
+		`openReplayCustody: openReplayReadOnlyCandidate(rootFD, "synthetic-replay-v1.marker")`,
+		`openReplayCustody: unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`openReplayCustody: unix.Openat(objectsFD, "v1", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`openReplayCustody: unix.Openat(rootFD, "objects", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`openReplayReadOnlyCandidate: openReplayReadOnlyCandidate`,
+		`openReplayReadOnlyCandidate: unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)`,
+		`outside a function: "reliable-submit.sqlite3"`,
+		`outside a function: claimDatabaseName`,
+		`publishReplayOriginal: openReplayReadOnlyCandidate(c.parentFD, visibleName)`,
+		`qualify: unix.Fstatat(c.base.rootFD, claimDatabaseName, &visible, unix.AT_SYMLINK_NOFOLLOW)`,
+		`qualifyOperationalOpening: conn.ExecContext(ctx, "BEGIN")`,
+		`startWrite: conn.ExecContext(ctx, "BEGIN IMMEDIATE")`,
+	}
+	wantImports := strings.Fields(`bytes context crypto/aes crypto/cipher crypto/hmac crypto/rand crypto/sha256 crypto/subtle
+		database/sql database/sql/driver encoding/binary encoding/hex errors fmt golang.org/x/sys/unix io math modernc.org/sqlite
+		net/url os path/filepath strconv strings sync sync/atomic syscall time unicode/utf8`)
+	var got []string
+	imports := map[string]bool{}
+	names, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		files := token.NewFileSet()
+		file, err := parser.ParseFile(files, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imported := range file.Imports {
+			if imported.Name != nil && imported.Name.Name != "_" {
+				t.Errorf("%s imports %s under another name", name, imported.Path.Value)
+			}
+			imports[unquoteImportPath(t, imported)] = true
+		}
+		for _, declaration := range file.Decls {
+			where := "outside a function"
+			if function, ok := declaration.(*ast.FuncDecl); ok {
+				where = function.Name.Name
+			}
+			// The call that the node is in, or the node when it is in none.
+			record := func(node ast.Node, calls []*ast.CallExpr) {
+				if len(calls) != 0 {
+					node = calls[len(calls)-1]
+				}
+				var text strings.Builder
+				if err := format.Node(&text, files, node); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, where+": "+text.String())
+			}
+			var calls []*ast.CallExpr // the calls around the node, the innermost last
+			ast.PreorderStack(declaration, nil, func(node ast.Node, stack []ast.Node) bool {
+				calls = calls[:0]
+				for _, outer := range stack {
+					if call, ok := outer.(*ast.CallExpr); ok {
+						calls = append(calls, call)
+					}
+				}
+				switch node := node.(type) {
+				case *ast.SelectorExpr:
+					pkg, _ := node.X.(*ast.Ident)
+					may := pkg != nil && (pkg.Name == "os" || pkg.Name == "unix" || pkg.Name == "syscall") &&
+						strings.ToUpper(node.Sel.Name) != node.Sel.Name && !slices.Contains(opensNothing, pkg.Name+"."+node.Sel.Name)
+					if may || node.Sel.Name == "Begin" || node.Sel.Name == "BeginTx" {
+						record(node, calls)
+					}
+				case *ast.Ident:
+					if node.Name == candidate || node.Name == "claimDatabaseName" {
+						record(node, calls)
+					}
+				case *ast.BasicLit:
+					value, _ := strconv.Unquote(node.Value)
+					if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), "BEGIN") || strings.Contains(value, "reliable-submit.sqlite3") {
+						record(node, calls)
+					}
+				}
+				return true
+			})
+		}
+	}
+	slices.Sort(got)
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("the calls are now:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if now := slices.Sorted(maps.Keys(imports)); !slices.Equal(now, wantImports) {
+		t.Errorf("the imports are now %q, want %q", now, wantImports)
+	}
+}
+
 var allowedSQLitePortNames = map[string]bool{
 	"PrivateReplayKeys":             true,
 	"privateSealPermit":             true,
@@ -1162,17 +1281,23 @@ func assertNoSQLiteOutsideReliableSubmitPackage(t *testing.T, repoRoot string) {
 			t.Fatalf("read %s: %v", path, err)
 		}
 		source := string(data)
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			t.Fatalf("rel %s: %v", path, err)
+		}
+		rel = filepath.ToSlash(rel)
+		// Product code outside the package does not know the claim database's
+		// name, so it cannot open that file beside SQLite.
+		if !strings.HasSuffix(rel, "_test.go") && !strings.HasPrefix(rel, "es/admission/internal/reliablesubmit/") &&
+			strings.Contains(source, "reliable-submit.sqlite3") {
+			t.Fatalf("%s names the claim database", rel)
+		}
 		if importsModernCSQLite(t, path, data) || strings.Contains(source, `sql.Open("sqlite"`) {
-			rel, err := filepath.Rel(repoRoot, path)
-			if err != nil {
-				t.Fatalf("rel %s: %v", path, err)
-			}
-			rel = filepath.ToSlash(rel)
 			// The operational proof provisions and observes only the owned
 			// temporary file at this named test fixture site.
 			if rel == "es/admission/reliable_submit_operational_handoff_test.go" &&
 				!importsModernCSQLite(t, path, data) &&
-				strings.Count(source, `sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3"))`) == 1 &&
+				strings.Count(source, `sql.Open("sqlite", filepath.Join(root, "reliable-submit.sqlite3")+"?_pragma=busy_timeout(5000)")`) == 1 &&
 				strings.Count(source, `sql.Open("sqlite"`) == 1 {
 				return nil
 			}

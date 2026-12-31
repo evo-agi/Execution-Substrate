@@ -79,7 +79,10 @@ type decision struct {
 	record controlstate.DecisionRecord
 	// known holds everything but the outcome, the stage and the answer.
 	known controlstate.Decision
-	stage string
+	// judging is the mount that ES judges now, or nil while it judges the
+	// artifact to run.
+	judging *controlstate.DecisionMount
+	stage   string
 	// unrecorded says that the admit could not be written, so the answer
 	// already says so and there is nothing further to record.
 	unrecorded bool
@@ -121,26 +124,42 @@ func (d *decision) at(stage string) {
 }
 
 // artifact names the artifact that the request asks to run, once its digest
-// has the form of one. The check of that form lets white space around the
-// digest pass, and the record takes the digest alone.
+// has the form of one. That form allows nothing beside the digest, so no other
+// text of the caller gets into the record with it.
 func (d *decision) artifact(digest string) {
 	if d != nil {
 		d.known.Artifact = &controlstate.DecisionArtifact{Digest: digest}
 	}
 }
 
-// mount names the next mount artifact that ES judges.
-func (d *decision) mount(digest string) {
-	if d != nil {
-		d.known.Mounts = append(d.known.Mounts, controlstate.DecisionArtifact{Digest: digest})
+// mounts names every mount of the request, also those that ES never comes to
+// judge. The request has been checked against the artifact's evidence by then:
+// each digest has the form of one and each target path is one that the evidence
+// declares, so neither is free text of the caller.
+func (d *decision) mounts(mounts []RuntimeMount) {
+	if d == nil {
+		return
+	}
+	for _, mount := range mounts {
+		d.known.Mounts = append(d.known.Mounts, controlstate.DecisionMount{
+			DecisionArtifact: controlstate.DecisionArtifact{Digest: mount.Source.ArtifactDigest},
+			TargetPath:       mount.TargetPath,
+		})
 	}
 }
 
-// judged is the artifact that ES judges now: the newest mount's, or the one to
-// run while no mount has been named.
+// judgeMount says that ES now judges the artifact of the mount with this place
+// in the request.
+func (d *decision) judgeMount(index int) {
+	if d != nil {
+		d.judging = &d.known.Mounts[index]
+	}
+}
+
+// judged is the artifact that ES judges now.
 func (d *decision) judged() *controlstate.DecisionArtifact {
-	if last := len(d.known.Mounts) - 1; last >= 0 {
-		return &d.known.Mounts[last]
+	if d.judging != nil {
+		return &d.judging.DecisionArtifact
 	}
 	return d.known.Artifact
 }
@@ -173,10 +192,18 @@ func (d *decision) evidenceVerified(artifactType string, facts workloadGrantEvid
 	}
 }
 
-// profile names the runtime profile the run gets.
-func (d *decision) profile(name string) {
+// profile names the runtime profile the run gets, and its limits.
+func (d *decision) profile(name string, limits runLimits) {
 	if d != nil {
 		d.known.RuntimeProfile = name
+		d.known.Limits = &controlstate.DecisionLimits{CPUMHz: limits.cpu, MemoryMB: limits.memoryMB, TimeoutSeconds: limits.timeoutSeconds}
+	}
+}
+
+// lane names the egress lane the run gets, or none for a run without a network.
+func (d *decision) lane(name string) {
+	if d != nil {
+		d.known.EgressLane = name
 	}
 }
 
@@ -275,8 +302,8 @@ func (d *decision) close(ctx context.Context, refusal **Error) {
 }
 
 // write adds entry to the record and says in the log which entry it is: a log
-// kept elsewhere then shows a record that was changed or cut later. A caller
-// that has left does not stop it.
+// kept elsewhere can then show that the record was changed or cut later. A
+// caller that has left does not stop it.
 func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool {
 	stored, room, err := d.record.AppendDecision(context.WithoutCancel(ctx), entry)
 	if err != nil {
@@ -285,16 +312,16 @@ func (d *decision) write(ctx context.Context, entry controlstate.Decision) bool 
 	}
 	log.Printf("es decision: entry %d, %s: %s, %s, trace %s", stored.Sequence, controlstate.DigestText(stored.Hash), entry.Operation, entry.Outcome, entry.Request.TraceID)
 	if room.Record < decisionRoomWarning && room.Record%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room.Record)
+		log.Printf("es decision: the record has room for %d more entries, and without room ES admits nothing: copy the oldest entries elsewhere and remove them with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", max(room.Record, 0))
 	}
 	if room.Caller < callerRoomWarning && room.Caller%decisionRoomStep == 0 {
-		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", room.Caller, entry.Caller)
+		log.Printf("es decision: the record has room for %d more entries of the caller %s, and without room ES refuses that caller: check why it sends so many requests, and trim the record with es state trim-decisions (.docs/system_overview/configuration.md, \"state\")", max(room.Caller, 0), entry.Caller)
 	}
 	return true
 }
 
-// checkDecisionRecord says why the record takes no entry, or nil when it does.
-// A caller that has left does not change the answer.
+// checkDecisionRecord says why the record takes no entry, or nil when it knows
+// of no reason. A caller that has left does not change the answer.
 func (s *Service) checkDecisionRecord(ctx context.Context) error {
 	if s.decisions == nil {
 		return nil

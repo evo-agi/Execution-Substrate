@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/httpx"
 	"execution-substrate/internal/observability"
+	"execution-substrate/internal/sharedcheck"
 )
 
 const serviceName = "execution"
@@ -25,6 +27,7 @@ type preparationService interface {
 	RefuseRequest(ctx context.Context, operation string, refusal *admission.Error) *admission.Error
 	Status(ctx context.Context, runID string) (admission.ExecutionStatusResult, *admission.Error)
 	Logs(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
+	LogsAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error)
 	Result(ctx context.Context, runID string) (admission.ExecutionResultBundle, *admission.Error)
 	Cancel(ctx context.Context, runID string) (admission.ExecutionCancelResult, *admission.Error)
 }
@@ -43,6 +46,8 @@ type Server struct {
 	callers             callerauth.Authenticator
 	allowedPathPrefixes []string
 	isStarted           func() bool
+	// health is what GET /health finds out about what an admission needs.
+	health *sharedcheck.Check[admission.HealthSnapshot]
 }
 
 // NewServer returns the server. namespaceIssuers are the caller namespace
@@ -54,6 +59,11 @@ func NewServer(service preparationService, bootstrapIssuerCN string, allowedPath
 		callers:             callerauth.NewAuthenticator(bootstrapIssuerCN).WithNamespaceIssuers(namespaceIssuers...),
 		allowedPathPrefixes: append([]string(nil), allowedPathPrefixes...),
 		isStarted:           isStarted,
+		health: sharedcheck.New(func(ctx context.Context) admission.HealthSnapshot {
+			ctx, stop := httpx.LeaveTimeToAnswer(ctx)
+			defer stop()
+			return service.Health(ctx)
+		}),
 	}
 }
 
@@ -74,7 +84,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/executions/", s.handleLifecycleGet)
 	mux.HandleFunc("POST /v1/executions/", s.handleLifecyclePost)
-	return observability.WrapHandler(serviceName, mux)
+	return observability.WrapHandler(serviceName, httpx.WithAnswerDeadline(mux))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +93,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		started = s.isStarted()
 	}
 
-	snapshot := s.service.Health(r.Context())
+	snapshot := s.health.Do(r.Context())
 	ready := started && snapshot.TrustModelLoaded && snapshot.ArtifactRegistryHealthy && snapshot.DecisionRecordAvailable
 	status := "unhealthy"
 	if ready {
@@ -135,7 +145,9 @@ func (s *Server) handlePrepare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
-	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r, admission.OperationSubmit)
+	submitCtx, stop := submitContext(r)
+	defer stop()
+	ctx, request, ok := s.decodeAuthorizedExecutionRequest(w, r.WithContext(submitCtx), admission.OperationSubmit)
 	if !ok {
 		return
 	}
@@ -151,6 +163,26 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpx.WriteJSON(w, http.StatusAccepted, result)
+}
+
+// submitContext returns the context of a Submit, which must not start a run
+// once its caller can no longer get the answer. Besides when the caller leaves,
+// it ends when the caller sends more on the connection, after which Go's HTTP
+// server no longer notices that the caller leaves, and at four fifths of the
+// server's write timeout, after which the server closes the connection without
+// an answer. A write timeout of zero sets no limit, as in net/http. Call it
+// before r's body is read.
+func submitContext(r *http.Request) (context.Context, context.CancelFunc) {
+	ctx, stop := callerauth.UntilMoreData(r)
+	server, ok := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if !ok || server.WriteTimeout <= 0 {
+		return ctx, stop
+	}
+	ctx, cancel := context.WithTimeout(ctx, server.WriteTimeout-server.WriteTimeout/5)
+	return ctx, func() {
+		cancel()
+		stop()
+	}
 }
 
 func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +210,20 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		httpx.WriteJSON(w, http.StatusOK, result)
 	case "logs":
-		result, err := s.service.Logs(ctx, runID)
+		allowIncomplete, queryErr := allowIncompleteFromQuery(r.URL.RawQuery)
+		if queryErr != nil {
+			httpx.WriteJSON(w, http.StatusBadRequest, admission.ErrorResponse{
+				Success: false,
+				Error:   queryErr.Error(),
+				Code:    "invalid_request",
+			})
+			return
+		}
+		fetchLogs := s.service.Logs
+		if allowIncomplete {
+			fetchLogs = s.service.LogsAllowingIncomplete
+		}
+		result, err := fetchLogs(ctx, runID)
 		if err != nil {
 			httpx.WriteJSON(w, err.Status, admission.ErrorResponse{
 				Success: false,
@@ -189,6 +234,7 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", admission.LogsMediaType)
 		writeOutcomeEvidenceHeaders(w.Header(), result.OutcomeEvidence)
+		w.Header().Set(admission.LogsHeaderComplete, strconv.FormatBool(result.Complete))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(result.Payload)
 	case "result":
@@ -206,6 +252,29 @@ func (s *Server) handleLifecycleGet(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bundle.Payload)
 	}
+}
+
+// queryAllowIncomplete is the query parameter of a request that also takes a
+// log with parts missing.
+const queryAllowIncomplete = "allow_incomplete"
+
+// allowIncompleteFromQuery reads queryAllowIncomplete. "true" is its only
+// value: a misspelled one must not look like a request for a complete log.
+// url.ParseQuery leaves out each part that it cannot read, which could be this
+// parameter, so ES refuses the whole query then.
+func allowIncompleteFromQuery(rawQuery string) (bool, error) {
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return false, fmt.Errorf("the query cannot be read: give %s=true, or no query", queryAllowIncomplete)
+	}
+	values, given := query[queryAllowIncomplete]
+	if !given {
+		return false, nil
+	}
+	if len(values) != 1 || values[0] != "true" {
+		return false, fmt.Errorf("%s must be given once, as %s=true, or left out", queryAllowIncomplete, queryAllowIncomplete)
+	}
+	return true, nil
 }
 
 func writeOutcomeEvidenceHeaders(header http.Header, evidence admission.ExecutionOutcomeEvidence) {

@@ -100,13 +100,12 @@ type ExecutionOutcomeEvidence struct {
 // avoids live credential, lease, approval, scheduler identifier, or lifecycle
 // store claims.
 type ExecutionAuthorityHandoff struct {
-	AuthorityPath           string                              `json:"authority_path"`
-	RuntimeProfile          ExecutionAuthorityRuntimeProfile    `json:"runtime_profile"`
-	IdentityHandoff         ExecutionAuthorityIdentityHandoff   `json:"identity_handoff"`
-	WorkloadVault           ExecutionAuthorityWorkloadVault     `json:"workload_vault"`
-	RuntimeConfigRefs       ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs"`
-	CodexCredentialLocation *ExecutionAuthorityCodexCredential  `json:"codex_credential_location,omitempty"`
-	Evidence                ExecutionAuthorityEvidence          `json:"evidence"`
+	AuthorityPath     string                              `json:"authority_path"`
+	RuntimeProfile    ExecutionAuthorityRuntimeProfile    `json:"runtime_profile"`
+	IdentityHandoff   ExecutionAuthorityIdentityHandoff   `json:"identity_handoff"`
+	WorkloadVault     ExecutionAuthorityWorkloadVault     `json:"workload_vault,omitzero"`
+	RuntimeConfigRefs ExecutionAuthorityRuntimeConfigRefs `json:"runtime_config_refs,omitzero"`
+	Evidence          ExecutionAuthorityEvidence          `json:"evidence"`
 }
 
 type ExecutionAuthorityRuntimeProfile struct {
@@ -115,9 +114,9 @@ type ExecutionAuthorityRuntimeProfile struct {
 
 type ExecutionAuthorityIdentityHandoff struct {
 	Mode          string `json:"mode"`
-	EndpointEnv   string `json:"endpoint_env"`
-	EndpointURI   string `json:"endpoint_uri"`
-	JWTSVIDTarget string `json:"jwt_svid_target"`
+	EndpointEnv   string `json:"endpoint_env,omitempty"`
+	EndpointURI   string `json:"endpoint_uri,omitempty"`
+	JWTSVIDTarget string `json:"jwt_svid_target,omitempty"`
 }
 
 type ExecutionAuthorityWorkloadVault struct {
@@ -140,20 +139,12 @@ type ExecutionAuthorityRuntimeConfigRef struct {
 	Digest string `json:"digest"`
 }
 
-type ExecutionAuthorityCodexCredential struct {
-	CLIPath          string `json:"cli_path"`
-	CredentialSource string `json:"credential_source"`
-	VaultSecretPath  string `json:"vault_secret_path"`
-	VaultSecretField string `json:"vault_secret_field"`
-}
-
 type ExecutionAuthorityEvidence struct {
-	Source                  string `json:"source"`
-	RuntimeProfile          string `json:"runtime_profile"`
-	IdentityHandoff         string `json:"identity_handoff"`
-	WorkloadVault           string `json:"workload_vault"`
-	RuntimeConfigRefs       string `json:"runtime_config_refs"`
-	CodexCredentialLocation string `json:"codex_credential_location,omitempty"`
+	Source            string `json:"source"`
+	RuntimeProfile    string `json:"runtime_profile"`
+	IdentityHandoff   string `json:"identity_handoff"`
+	WorkloadVault     string `json:"workload_vault,omitempty"`
+	RuntimeConfigRefs string `json:"runtime_config_refs,omitempty"`
 }
 
 // ExecutionCancelResult is the bounded cancellation receipt for the Nomad-
@@ -168,7 +159,10 @@ type ExecutionCancelResult struct {
 
 type ExecutionLogsResult struct {
 	OutcomeEvidence ExecutionOutcomeEvidence
-	Payload         []byte
+	// Complete says that Payload is everything the run printed. It is false
+	// when ES cannot tell.
+	Complete bool
+	Payload  []byte
 }
 
 type ExecutionResultBundle struct {
@@ -186,8 +180,8 @@ type ErrorResponse struct {
 // HealthSnapshot is what Service.Health found while answering one request.
 // TrustModelLoaded is true when EGS answered with a trust model that an
 // admission would have accepted at that moment. DecisionRecordAvailable is
-// true when the record of admission decisions takes entries: without one ES
-// refuses every request.
+// false when ES knows that the record of admission decisions takes no entry:
+// ES then refuses every request.
 type HealthSnapshot struct {
 	ArtifactRegistryHealthy bool
 	TrustModelLoaded        bool

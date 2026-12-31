@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -297,6 +298,18 @@ func TestIsNotInEffectWhileEGSOrESIsNotActive(t *testing.T) {
 		t.Fatalf("EGS stopped: got %q:\n%s", got, out)
 	}
 	requireLines(t, out, notInEffectVerdict)
+
+	// A unit that was never started has no start time: inactive with start
+	// time 0 is not active, not an error.
+	f.writeUnit(egsUnit, "ActiveState=inactive\nExecMainStartTimestampMonotonic=0\n")
+	code, out, errOut = f.run()
+	if code != 1 || errOut != "" {
+		t.Fatalf("EGS never started: exit %d, stderr %q, want 1:\n%s", code, errOut, out)
+	}
+	if got := linesWithPrefix(out, "not in effect: "); len(got) != 1 || got[0] != "not in effect: egs.service is inactive, not active" {
+		t.Fatalf("EGS never started: got %q:\n%s", got, out)
+	}
+	requireLines(t, out, notInEffectVerdict)
 }
 
 // egsAnswer is a v2 trust-model answer in EGS's shape to a request with
@@ -363,6 +376,9 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 		{"no client key", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { delete(egs, "client_key_file") }) }, "dependencies.execution_governance.client_key_file is required"},
 		{"no timeout", func(f *fixture) { f.changeESConfig(func(egs map[string]any) { egs["timeout_seconds"] = 0 }) }, "dependencies.execution_governance.timeout_seconds must be greater than 0"},
 		{"ES's client key missing", func(f *fixture) { os.Remove(f.pki.esKeyPath) }, "ask EGS for its list: load ES's client certificate"},
+		{"a root CA file that cannot be read", func(f *fixture) {
+			f.changeESConfig(func(egs map[string]any) { egs["root_ca_file"] = filepath.Join(f.dir, "missing-ca.pem") })
+		}, "ask EGS for its list: read the root CA: open "},
 		{"a root CA file without a certificate", func(f *fixture) {
 			f.changeESConfig(func(egs map[string]any) { egs["root_ca_file"] = f.pki.esKeyPath })
 		}, "holds no certificate"},
@@ -381,6 +397,14 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 		{"an answer with trailing data", func(f *fixture) {
 			f.serveAsEGS(answer(f, func(nonce string) []byte { return append(shaped(f, nil)(nonce), []byte("{}")...) }))
 		}, "ask EGS for its list: decode the answer: trailing data"},
+		{"an answer that ends before its Content-Length", func(f *fixture) {
+			f.serveAsEGS(func(w http.ResponseWriter, r *http.Request) {
+				body := shaped(f, nil)(r.URL.Query().Get(egscontract.NoncedTrustModelNonceParameter))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(body)+1))
+				_, _ = w.Write(body)
+			})
+		}, "ask EGS for its list: read the answer: unexpected EOF"},
 		{"an answer larger than ES reads", func(f *fixture) {
 			f.serveAsEGS(answer(f, func(nonce string) []byte {
 				body := shaped(f, nil)(nonce)
@@ -438,6 +462,7 @@ func TestRefusesUnitStatesAndEGSAnswersItCannotRead(t *testing.T) {
 			f.revoke(carriedOverRevocations...)
 			tc.change(f)
 			code, out, errOut := f.run()
+			t.Logf("%s: exit %d, stderr %q", tc.name, code, errOut)
 			if code != 2 || !strings.Contains(errOut, tc.want) || out != "" {
 				t.Fatalf("exit %d, stdout %q, stderr %q; want 2, no stdout and %q", code, out, errOut, tc.want)
 			}

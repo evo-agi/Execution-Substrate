@@ -30,7 +30,7 @@ bringup_profile() {
 managed_service_uses_container() {
   local service=$1
   case "${service}" in
-    ars|ags|egs|es|cgs)
+    ars|ags|egs|es)
       return 0
       ;;
     *)
@@ -402,7 +402,10 @@ import pathlib
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+
+HTTP_TIMEOUT_SECONDS = 10
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -455,6 +458,24 @@ def node_display_name(node):
     return "unknown"
 
 
+def detail_unavailable_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    reason = getattr(error, "reason", error)
+    text = " ".join(str(reason).split())
+    shown = []
+    length = 0
+    for character in text:
+        piece = character if character.isprintable() else ascii(character)[1:-1]
+        if length + len(piece) > 200:
+            break
+        shown.append(piece)
+        length += len(piece)
+    if shown:
+        return "".join(shown)
+    return type(error).__name__
+
+
 ready_nodes = [node for node in nodes if node.get("Status") == "ready"]
 if not ready_nodes:
     print("nomad: no ready client nodes", file=sys.stderr)
@@ -484,16 +505,42 @@ for node in ready_nodes:
         reasons.append(f"{node_name}=missing-id")
         continue
     try:
-        request = urllib.request.Request(f"{base_url}/v1/node/{node_id}", headers={"X-Nomad-Token": nomad_token})
-        with nomad_opener.open(request) as response:
+        node_path = urllib.parse.quote(node_id, safe="")
+        request = urllib.request.Request(
+            f"{base_url}/v1/node/{node_path}",
+            headers={"X-Nomad-Token": nomad_token},
+        )
+        with nomad_opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             detail = json.load(response)
-    except urllib.error.URLError as exc:
-        reasons.append(f"{node_name}=detail-unavailable:{exc.reason}")
+    except Exception as exc:
+        reasons.append(f"{node_name}=detail-unavailable:{detail_unavailable_reason(exc)}")
+        continue
+    if not isinstance(detail, dict):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
         continue
 
-    attrs = detail.get("Attributes") or {}
-    drivers = detail.get("Drivers") or {}
-    docker = drivers.get("docker") or {}
+    attrs = detail.get("Attributes")
+    drivers = detail.get("Drivers")
+    docker = None
+    node_resources = detail.get("NodeResources")
+    networks = None
+    if isinstance(drivers, dict):
+        docker = drivers.get("docker")
+    if isinstance(node_resources, dict):
+        networks = node_resources.get("Networks")
+    if (
+        (attrs is not None and not isinstance(attrs, dict))
+        or (drivers is not None and not isinstance(drivers, dict))
+        or (docker is not None and not isinstance(docker, dict))
+        or (node_resources is not None and not isinstance(node_resources, dict))
+        or (networks is not None and not isinstance(networks, list))
+        or any(not isinstance(network, dict) for network in (networks or []))
+    ):
+        reasons.append(f"{node_name}=detail-unavailable:not a JSON object")
+        continue
+    attrs = attrs or {}
+    docker = docker or {}
+    networks = networks or []
     cpu_total_compute = parse_int(attrs.get("cpu.totalcompute"))
 
     if cpu_total_compute <= 0:
@@ -505,7 +552,6 @@ for node in ready_nodes:
     # ES's jobs (network mode none, or bridge, and no Nomad network block)
     # need a host-mode network on the node; without one, every plan fails
     # with "missing network".
-    networks = (detail.get("NodeResources") or {}).get("Networks") or []
     if not any(isinstance(network, dict) and network.get("Mode") == "host" for network in networks):
         reasons.append(f"{node_name}=no-host-network")
         continue
@@ -599,13 +645,16 @@ check_nomad_ready_once() {
   return "${status}"
 }
 
+# wait_for_nomad_leader [seconds [curl option...]]: wait until Nomad names a
+# leader, 30 seconds when nothing is said, asking with the given curl options.
 wait_for_nomad_leader() {
   local timeout_seconds=${1:-30}
   local deadline=$((SECONDS + timeout_seconds))
   local leader=""
+  (($# == 0)) || shift
 
   while ((SECONDS < deadline)); do
-    if leader="$(nomad_curl --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
+    if leader="$(nomad_curl "$@" --fail --silent "${NOMAD_ADDR}/v1/status/leader" 2>/dev/null)" && (LC_ALL=C; [[ "${leader}" =~ ^\"[^\"]+\"$ ]]); then
       return 0
     fi
     sleep 1
@@ -635,6 +684,86 @@ PY
 # use it.
 bringup_nomad_acl_dir() {
   printf '%s/nomad-acl\n' "${BRINGUP_DIR:-$(bringup_repo_root)/.tmp/bringup}"
+}
+
+# private_folder <folder>: make the folder, or take one that exists, for its
+# owner only: mode 0700 and no access control list. What is made in a folder
+# inherits its list, and then the umask does not count. A link is not followed,
+# and a folder of another user is refused, also when root asks.
+private_folder() {
+  (umask g-w,o-w && mkdir -p -m 0700 -- "$1") && python3 -I -X utf8 - "$1" <<'PY'
+import errno
+import os
+import subprocess
+import sys
+
+folder = sys.argv[1]
+try:
+    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if os.fstat(opened).st_uid != os.geteuid():
+        raise PermissionError(errno.EPERM, "it belongs to another user")
+    os.fchmod(opened, 0o700)
+except OSError as err:
+    sys.exit(f"bring-up: cannot keep {folder} for its owner only ({err.strerror}): it must be a folder of yours and no link")
+if sys.platform == "darwin":
+    sys.exit(subprocess.run(["/bin/chmod", "-N", folder]).returncode)
+for name in ("system.posix_acl_default", "system.posix_acl_access"):
+    try:
+        os.removexattr(opened, name)
+    except OSError as err:
+        # The folder has no such list, or its file system knows none.
+        if err.errno not in (errno.ENODATA, errno.EOPNOTSUPP):
+            raise
+PY
+}
+
+# make_bringup_dir makes BRINGUP_DIR, where bring-up keeps its Nomad's config
+# and tokens, the services' process IDs and their logs, for its owner only. It
+# does so at every start, also for the folders that an earlier one left in it. A
+# folder that the caller names is first held to the rule for the paths that a
+# service trusts (configuration.md). The default one lies in this repository,
+# beside the scripts that use it, so only .tmp is not left to others.
+make_bringup_dir() {
+  local default_dir
+  default_dir="$(bringup_repo_root)/.tmp/bringup"
+  (umask g-w,o-w && mkdir -p -m 0700 -- "${BRINGUP_DIR}") || return 1
+  if [[ "${BRINGUP_DIR}" == "${default_dir}" ]]; then
+    chmod go-w "${default_dir%/*}" || return 1
+  else
+    python3 -I -X utf8 "$(bringup_repo_root)/scripts/internal/service_paths_host_check.py" --folder BRINGUP_DIR "${BRINGUP_DIR}" "${EUID}" || return 1
+  fi
+  private_folder "${BRINGUP_DIR}" && private_folder "${BRINGUP_DIR}/pids" && private_folder "${BRINGUP_DIR}/logs"
+}
+
+# write_nomad_provisioning_files <folder>: make the folder (owner only) for the
+# start in which bring-up provisions Nomad's ACLs. With its nomad.json as
+# NOMAD_PROVISIONING_CONFIG, 06_start_nomad.sh starts a Nomad that takes HTTP
+# and RPC only over TLS and only from clients with a certificate of the CA in
+# ca.pem. That CA is made for this start alone and signs client.pem only; its
+# key is removed at once. Nomad's own CA is not in ca.pem, so Nomad's node
+# registers in the next start. To Nomad an empty config file is a valid one, so
+# nomad.json appears whole.
+write_nomad_provisioning_files() {
+  local dir=$1
+
+  if ! (
+    umask 077 &&
+      rm -rf "${dir}" &&
+      mkdir -p "${dir}" &&
+      cd "${dir}" &&
+      nomad tls ca create -days 1 >/dev/null &&
+      nomad tls cert create -cli -region global -days 1 >/dev/null &&
+      rm nomad-agent-ca-key.pem &&
+      mv nomad-agent-ca.pem ca.pem &&
+      mv global-cli-nomad.pem client.pem &&
+      mv global-cli-nomad-key.pem client-key.pem &&
+      python3 -I -c 'import json, sys; print(json.dumps({"tls": {"http": True, "rpc": True, "ca_file": sys.argv[1], "verify_https_client": True}}))' \
+        "${PWD}/ca.pem" >nomad.json.new &&
+      mv nomad.json.new nomad.json
+  ); then
+    echo "nomad: could not make the certificate that provisioning Nomad's ACLs needs in ${dir}" >&2
+    return 1
+  fi
 }
 
 default_bringup_nomad_token_file() {
@@ -670,6 +799,8 @@ check_docker_ready() {
   echo "docker: ready (docker info succeeded)"
 }
 
+# runtime_profile_images_from_es_config prints one line for each enabled
+# runtime profile that names an image: its configuration key and the image.
 runtime_profile_images_from_es_config() {
   local config_path=$1
   python3 -I - <<'PY' "$config_path"
@@ -680,13 +811,14 @@ import sys
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 execution = cfg.get("execution") or {}
 runtime_profiles = execution.get("runtime_profiles") or {}
-normal_shell = runtime_profiles.get("control_plane_normal_shell") or {}
 
-if normal_shell.get("enabled") is True:
-    image = normal_shell.get("image")
-    if not isinstance(image, str) or not image.strip():
-        raise SystemExit("runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
-    print(image.strip())
+for key in ("agent",):
+    profile = runtime_profiles.get(key) or {}
+    if profile.get("enabled") is True:
+        image = profile.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise SystemExit(f"runtime profile image: missing execution.runtime_profiles.{key}.image")
+        print(f"{key} {image.strip()}")
 PY
 }
 
@@ -755,6 +887,7 @@ PY
 check_runtime_profile_images_once() {
   local config_path=$1
   local images
+  local key
   local image
   local status=0
 
@@ -764,12 +897,12 @@ check_runtime_profile_images_once() {
     return 0
   fi
 
-  while IFS= read -r image; do
+  while read -r key image; do
     if [[ -z "${image}" ]]; then
       continue
     fi
     if ! docker image inspect "${image}" >/dev/null 2>&1; then
-      echo "runtime profile image: missing ${image} (execution.runtime_profiles.control_plane_normal_shell.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
+      echo "runtime profile image: missing ${image} (execution.runtime_profiles.${key}.image); build or pull it in the Docker daemon used by Nomad before submit" >&2
       status=1
       continue
     fi
@@ -788,7 +921,7 @@ import pathlib
 import sys
 
 payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-images = [line.strip() for line in sys.argv[2].splitlines() if line.strip()]
+images = [line.split(None, 1)[1].strip() for line in sys.argv[2].splitlines() if line.strip()]
 config = payload.get("config") or {}
 # The supported Nomad sets image garbage collection in its explicit Docker
 # plugin block, so readiness reads it there (the older client option

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -27,6 +28,26 @@ const (
 	maxRuntimeMountTotalBytes       int64 = 32 << 20
 	maxRuntimeMountStreamBytes      int64 = 16 << 20
 	maxRuntimeMountTotalStreamBytes       = 64 << 20
+
+	// maxRuntimeMountEntries bounds what ES stages for all mounts of one
+	// request: their archives' entries, and the folders that only the
+	// entries' paths name. ES creates each of them on its own and syncs each
+	// file, so without a bound a small archive could make ES work for a long
+	// time.
+	maxRuntimeMountEntries = 4096
+	// maxRuntimeMountPathNames bounds the folder and file names in one
+	// archive path. ES holds open each folder on the way to an entry.
+	maxRuntimeMountPathNames = 64
+	// maxLinuxNameBytes is the longest file or folder name Linux creates
+	// (NAME_MAX).
+	maxLinuxNameBytes = 255
+	// maxRuntimeMountTargetBytes bounds a whole mount target. Linux takes a
+	// path of at most 4,095 bytes, and Docker creates the target below the
+	// container's root folder on the host, whose own path counts too and
+	// differs between hosts, so the bound leaves room for it and for the
+	// paths below the target. The record of admission decisions names target
+	// paths too, and the bound keeps its entries short.
+	maxRuntimeMountTargetBytes = 512
 )
 
 func normalizedGovernedMountFileMode(mode os.FileMode) os.FileMode {
@@ -109,6 +130,12 @@ func normalizeRuntimeMountTargetPath(targetPath string) (string, error) {
 	if cleaned == runtimeMountRoot || !strings.HasPrefix(cleaned, runtimeMountRoot+"/") {
 		return "", fmt.Errorf("mount target_path must remain under %s", runtimeMountRoot)
 	}
+	if len(cleaned) > maxRuntimeMountTargetBytes {
+		return "", fmt.Errorf("mount target_path is longer than %d bytes: publish the artifact with a shorter mount target", maxRuntimeMountTargetBytes)
+	}
+	if hasNameLongerThanLinuxCreates(cleaned) {
+		return "", fmt.Errorf("mount target_path has a name longer than %d bytes: publish the artifact with a shorter mount target", maxLinuxNameBytes)
+	}
 	if !nomadPassesAsWritten(cleaned) {
 		return "", fmt.Errorf("mount target_path %s", nomadEvaluatedText)
 	}
@@ -116,6 +143,17 @@ func normalizeRuntimeMountTargetPath(targetPath string) (string, error) {
 		return "", fmt.Errorf("mount target_path %s", nomadRewrittenText)
 	}
 	return cleaned, nil
+}
+
+// hasNameLongerThanLinuxCreates reports whether one of the names between the
+// slashes of cleaned is too long for Linux to create.
+func hasNameLongerThanLinuxCreates(cleaned string) bool {
+	for name := range strings.SplitSeq(cleaned, "/") {
+		if len(name) > maxLinuxNameBytes {
+			return true
+		}
+	}
+	return false
 }
 
 func hasOverlappingRuntimeMountTargets(targets []string) bool {
@@ -133,14 +171,6 @@ func hasOverlappingRuntimeMountTargets(targets []string) bool {
 		}
 	}
 	return false
-}
-
-func stagedRuntimeMountTargets(mounts []stagedRuntimeMount) []string {
-	targets := make([]string, 0, len(mounts))
-	for _, mount := range mounts {
-		targets = append(targets, mount.targetPath)
-	}
-	return targets
 }
 
 func resolvedRuntimeMountTargets(mounts []resolvedMountPlan) []string {
@@ -166,12 +196,13 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 	var totalArchiveBytes int64
 	var totalExtractedBytes int64
 	var totalStreamBytes int64
+	remainingEntries := maxRuntimeMountEntries
 	plans := make([]resolvedMountPlan, 0, len(mounts))
 	archives := make([]validatedMountArchive, 0, len(mounts))
 	subjects := make([]admittedTrustSubject, 0, len(mounts))
 
-	for _, mount := range mounts {
-		decisionFrom(ctx).mount(strings.TrimSpace(mount.Source.ArtifactDigest))
+	for index, mount := range mounts {
+		decisionFrom(ctx).judgeMount(index)
 		remainingArchiveBytes := maxRuntimeMountTotalBytes - totalArchiveBytes
 		if remainingArchiveBytes <= 0 {
 			return nil, nil, nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, "mount payloads exceed the total size limit")
@@ -203,6 +234,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 			remainingTotalBytes,
 			maxRuntimeMountStreamBytes,
 			remainingStreamBytes,
+			remainingEntries,
 			nil,
 		)
 		if archiveErr != nil {
@@ -210,6 +242,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 		}
 		totalExtractedBytes += extractedBytes
 		totalStreamBytes += streamBytes
+		remainingEntries -= archive.countedEntries
 		plans = append(plans, resolvedMountPlan{
 			artifactDigest:         mount.Source.ArtifactDigest,
 			verifiedArtifactDigest: verifiedArtifactDigest,
@@ -224,7 +257,7 @@ func (s *Service) resolveRuntimeMounts(ctx context.Context, trustModel egscontra
 	return plans, archives, subjects, nil
 }
 
-func materializeValidatedRuntimeMounts(custody *stagingCustody, layout executionPackageLayout, plans []resolvedMountPlan, archives []validatedMountArchive) ([]stagedRuntimeMount, *Error) {
+func materializeValidatedRuntimeMounts(ctx context.Context, custody *stagingCustody, layout executionPackageLayout, plans []resolvedMountPlan, archives []validatedMountArchive) ([]stagedRuntimeMount, *Error) {
 	if len(plans) == 0 && len(archives) == 0 {
 		return nil, nil
 	}
@@ -243,7 +276,10 @@ func materializeValidatedRuntimeMounts(custody *stagingCustody, layout execution
 		if err := custody.ensureDirectory(mountContentsRelative, governedMountDirMode); err != nil {
 			return nil, mountArtifactError(http.StatusInternalServerError, codeSubmissionFailed, "create runtime mount staging directory failed")
 		}
-		if err := materializeValidatedMountEntries(custody, mountContentsRelative, archive.entries); err != nil {
+		if err := materializeValidatedMountEntries(ctx, custody, mountContentsRelative, archive.entries); err != nil {
+			if ctx.Err() != nil {
+				return nil, requestEndedSubmissionError(ctx, nil)
+			}
 			return nil, mountArtifactError(http.StatusConflict, codeMountArtifactInvalid, err.Error())
 		}
 		staged = append(staged, stagedRuntimeMount{sourceDir: mountContentsDir, targetPath: plan.targetPath, readOnly: plan.readOnly})
@@ -364,7 +400,10 @@ type mountArchiveRadixProbe struct {
 	regularAncestor bool
 	exactKind       mountArchiveRadixKind
 	hasDescendant   bool
-	commit          mountArchiveRadixCommitPlan
+	// created counts what staging the name creates: the name itself and each
+	// folder on its path, unless an earlier entry created it already.
+	created int
+	commit  mountArchiveRadixCommitPlan
 }
 
 func newMountArchiveRadixLedger(work *mountArchiveRadixWork) *mountArchiveRadixLedger {
@@ -396,9 +435,14 @@ func (ledger *mountArchiveRadixLedger) probe(name string) mountArchiveRadixProbe
 			if node.kind != mountArchiveRadixNone {
 				commitKind = mountArchiveRadixCommitExisting
 			}
+			created := 1
+			if node.kind != mountArchiveRadixNone || hasDescendant {
+				created = 0
+			}
 			return mountArchiveRadixProbe{
 				exactKind:     node.kind,
 				hasDescendant: hasDescendant,
+				created:       created,
 				commit: mountArchiveRadixCommitPlan{
 					kind: commitKind,
 					node: node,
@@ -412,7 +456,13 @@ func (ledger *mountArchiveRadixLedger) probe(name string) mountArchiveRadixProbe
 		}
 		child := node.children[name[offset]]
 		if child == nil {
-			return mountArchiveRadixProbe{commit: mountArchiveRadixCommitPlan{
+			// Every slash from here on ends a folder that no earlier entry
+			// names, except a first one right after a folder's own entry.
+			created := 1 + strings.Count(name[offset:], "/")
+			if node.kind == mountArchiveRadixDirectory && name[offset] == '/' {
+				created--
+			}
+			return mountArchiveRadixProbe{created: created, commit: mountArchiveRadixCommitPlan{
 				kind:       mountArchiveRadixCommitChild,
 				parent:     node,
 				name:       name,
@@ -441,8 +491,14 @@ func (ledger *mountArchiveRadixLedger) probe(name string) mountArchiveRadixProbe
 			continue
 		}
 		if offset+common == len(name) {
+			hasDescendant := child.label[common] == '/'
+			created := 1
+			if hasDescendant {
+				created = 0
+			}
 			return mountArchiveRadixProbe{
-				hasDescendant: child.label[common] == '/',
+				hasDescendant: hasDescendant,
+				created:       created,
 				commit: mountArchiveRadixCommitPlan{
 					kind:       mountArchiveRadixCommitSplitTerminal,
 					parent:     node,
@@ -453,7 +509,7 @@ func (ledger *mountArchiveRadixLedger) probe(name string) mountArchiveRadixProbe
 				},
 			}
 		}
-		return mountArchiveRadixProbe{commit: mountArchiveRadixCommitPlan{
+		return mountArchiveRadixProbe{created: 1 + strings.Count(name[offset+common:], "/"), commit: mountArchiveRadixCommitPlan{
 			kind:       mountArchiveRadixCommitSplitBranch,
 			parent:     node,
 			child:      child,
@@ -523,6 +579,7 @@ func validateRuntimeMountArchive(archiveBytes []byte, perMountLimit int64, remai
 		remainingTotalLimit,
 		maxRuntimeMountStreamBytes,
 		maxRuntimeMountTotalStreamBytes,
+		maxRuntimeMountEntries,
 		nil,
 	)
 	return archive, extractedBytes, err
@@ -534,6 +591,7 @@ func validateRuntimeMountArchiveWithinBudgets(
 	remainingTotalBodyLimit int64,
 	perMountStreamLimit int64,
 	remainingTotalStreamLimit int64,
+	remainingEntries int,
 	radixWork *mountArchiveRadixWork,
 ) (validatedMountArchive, int64, int64, error) {
 	if remainingTotalBodyLimit < 0 {
@@ -552,6 +610,7 @@ func validateRuntimeMountArchiveWithinBudgets(
 	streamReader := &io.LimitedReader{R: gzipReader, N: effectiveStreamLimit + 1}
 	tarReader := tar.NewReader(streamReader)
 	var extractedBytes int64
+	countedEntries := 0
 	entries := make([]validatedMountEntry, 0)
 	namespace := newMountArchiveRadixLedger(radixWork)
 
@@ -590,6 +649,13 @@ func validateRuntimeMountArchiveWithinBudgets(
 		if probe.regularAncestor {
 			_ = gzipReader.Close()
 			return validatedMountArchive{}, 0, 0, fmt.Errorf("mount payload directory creation failed")
+		}
+		// An entry that repeats a folder creates nothing, but ES still walks
+		// to it, so it counts as one.
+		countedEntries += max(1, probe.created)
+		if countedEntries > remainingEntries {
+			_ = gzipReader.Close()
+			return validatedMountArchive{}, 0, 0, fmt.Errorf("mounts have more than %d files and folders in total: mount fewer, or pack them into one archive file inside the mount", maxRuntimeMountEntries)
 		}
 
 		switch header.Typeflag {
@@ -656,6 +722,7 @@ func validateRuntimeMountArchiveWithinBudgets(
 	return validatedMountArchive{
 		compressedBytes: archiveBytes,
 		entries:         entries,
+		countedEntries:  countedEntries,
 	}, extractedBytes, streamBytes, nil
 }
 
@@ -680,19 +747,32 @@ func readCheckedMountEntry(reader io.Reader, size checkedMountEntrySize) ([]byte
 	return contents, nil
 }
 
-func materializeValidatedMountEntries(custody *stagingCustody, destinationRoot string, entries []validatedMountEntry) error {
-	for _, entry := range entries {
-		relativePath := destinationRoot + "/" + entry.name
+// materializeValidatedMountEntries stages entries below destinationRoot, all
+// that lies below a folder together, so that ES opens each folder once. It
+// stops at the next entry once ctx has ended.
+func materializeValidatedMountEntries(ctx context.Context, custody *stagingCustody, destinationRoot string, entries []validatedMountEntry) (resultErr error) {
+	ordered := slices.Clone(entries)
+	slices.SortFunc(ordered, func(a, b validatedMountEntry) int { return compareTreePaths(a.name, b.name) })
+	writer, err := custody.newTreeWriter(destinationRoot, governedMountDirMode)
+	if err != nil {
+		return fmt.Errorf("mount payload directory creation failed")
+	}
+	defer func() {
+		if err := writer.close(); err != nil && resultErr == nil {
+			resultErr = fmt.Errorf("mount payload directory creation failed")
+		}
+	}()
+	for _, entry := range ordered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.directory {
-			if err := custody.ensureDirectory(relativePath, governedMountDirMode); err != nil {
+			if err := writer.enterDirectory(entry.name); err != nil {
 				return fmt.Errorf("mount payload directory creation failed")
 			}
 			continue
 		}
-		if err := custody.ensureDirectory(pathDir(relativePath), governedMountDirMode); err != nil {
-			return fmt.Errorf("mount payload directory creation failed")
-		}
-		if err := custody.writeFileWithParentMode(relativePath, entry.contents, entry.mode, governedMountDirMode); err != nil {
+		if err := writer.writeFile(entry.name, entry.contents, entry.mode); err != nil {
 			return fmt.Errorf("mount payload file creation failed")
 		}
 	}
@@ -719,6 +799,12 @@ func normalizeArchiveEntryName(name string) (string, error) {
 	}
 	if cleaned == "" {
 		return "", fmt.Errorf("mount payload archive contains an empty path")
+	}
+	if strings.Count(cleaned, "/") >= maxRuntimeMountPathNames {
+		return "", fmt.Errorf("mount payload archive has a path of more than %d names: nest its folders less deeply and publish it again", maxRuntimeMountPathNames)
+	}
+	if hasNameLongerThanLinuxCreates(cleaned) {
+		return "", fmt.Errorf("mount payload archive has a file or folder name longer than %d bytes: shorten the name and publish it again", maxLinuxNameBytes)
 	}
 	return cleaned, nil
 }

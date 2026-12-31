@@ -2,14 +2,19 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"execution-substrate/es/admission"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
@@ -20,7 +25,8 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 				Source:                   "nomad",
 				Observation:              "nomad_task_stdout",
 				AccessClass:              "plaintext_stdout",
-				ProviderTerminalObserved: boolPtr(false),
+				ProviderTerminalObserved: boolPtr(true),
+				LifecycleProjection:      &admission.LifecycleProjection{Source: "nomad", Revision: "opaque-read-token"},
 			},
 			Payload: []byte("hello\n"),
 		},
@@ -45,7 +51,9 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 	assertHeader(t, logsRecorder.Result(), headerOutcomeSource, "nomad")
 	assertHeader(t, logsRecorder.Result(), headerOutcomeObservation, "nomad_task_stdout")
 	assertHeader(t, logsRecorder.Result(), headerOutcomeAccessClass, "plaintext_stdout")
-	assertHeader(t, logsRecorder.Result(), headerProviderTerminalObserved, "false")
+	assertHeader(t, logsRecorder.Result(), headerProviderTerminalObserved, "true")
+	assertHeader(t, logsRecorder.Result(), headerLifecycleProjectionSource, "nomad")
+	assertHeader(t, logsRecorder.Result(), headerLifecycleProjectionRev, "opaque-read-token")
 	if logsRecorder.Body.String() != "hello\n" {
 		t.Fatalf("expected logs payload to remain plain text, got %q", logsRecorder.Body.String())
 	}
@@ -61,6 +69,70 @@ func TestLifecycleHeadersExposeOutcomeEvidenceForLogsAndResult(t *testing.T) {
 	assertHeader(t, resultRecorder.Result(), headerOutcomeAccessClass, "opaque_result_bundle")
 	if resultRecorder.Body.String() != "bundle" {
 		t.Fatalf("expected result payload bytes unchanged, got %q", resultRecorder.Body.String())
+	}
+}
+
+// Only allow_incomplete=true asks for a log that may have parts missing. A
+// request that says it in any other way is refused, so nobody believes to have
+// asked for the one kind of log and gets the other. Every log says what it is.
+func TestLogsReadAllowIncompleteFromTheQuery(t *testing.T) {
+	for _, test := range []struct {
+		query      string
+		allowed    bool
+		refused    bool
+		unreadable bool
+	}{
+		{query: ""},
+		{query: "?"},
+		{query: "?other=1"},
+		{query: "?allow_incomplete=true", allowed: true},
+		{query: "?other=1&allow_incomplete=true", allowed: true},
+		{query: "?allow_incomplete=%74rue", allowed: true},
+		{query: "?allow_incomplete", refused: true},
+		{query: "?allow_incomplete=", refused: true},
+		{query: "?allow_incomplete=false", refused: true},
+		{query: "?allow_incomplete=1", refused: true},
+		{query: "?allow_incomplete=TRUE", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=true", refused: true},
+		{query: "?allow_incomplete=true&allow_incomplete=false", refused: true},
+		// url.ParseQuery leaves out what it cannot read, and goes on.
+		{query: "?allow_incomplete=%ZZ", unreadable: true},
+		{query: "?allow_incomplete=false%ZZ", unreadable: true},
+		{query: "?allow_incomplete=true&allow_incomplete=%ZZ", unreadable: true},
+		{query: "?allow_incomplete=%ZZ&allow_incomplete=true", unreadable: true},
+		{query: "?allow_incomplete=true&allow_incomplete=false;x", unreadable: true},
+		{query: "?allow_incomplete=true;allow_incomplete=true", unreadable: true},
+		{query: "?allow_%ZZ=false&allow_incomplete=true", unreadable: true},
+		{query: "?other=%ZZ", unreadable: true},
+	} {
+		for _, complete := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s complete=%t", test.query, complete), func(t *testing.T) {
+				calls, incompleteAllowed := 0, 0
+				server := NewServer(fakeLifecycleService{
+					logsResult:        admission.ExecutionLogsResult{Complete: complete, Payload: []byte("log")},
+					logsCalls:         &calls,
+					incompleteAllowed: &incompleteAllowed,
+				}, "bootstrap", []string{"operator/local"}, func() bool { return true })
+				recorder := httptest.NewRecorder()
+				server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"+test.query))
+				if test.refused || test.unreadable {
+					message := "allow_incomplete must be given once, as allow_incomplete=true, or left out"
+					if test.unreadable {
+						message = "the query cannot be read: give allow_incomplete=true, or no query"
+					}
+					if recorder.Code != http.StatusBadRequest || calls != 0 ||
+						!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) ||
+						!strings.Contains(recorder.Body.String(), message) {
+						t.Fatalf("HTTP %d after %d calls: %s", recorder.Code, calls, recorder.Body.String())
+					}
+					return
+				}
+				if recorder.Code != http.StatusOK || recorder.Body.String() != "log" || calls != 1 || (incompleteAllowed == 1) != test.allowed {
+					t.Fatalf("HTTP %d, %q, %d calls, %d of them allow an incomplete log", recorder.Code, recorder.Body.String(), calls, incompleteAllowed)
+				}
+				assertHeader(t, recorder.Result(), "Execution-Substrate-Logs-Complete", strconv.FormatBool(complete))
+			})
+		}
 	}
 }
 
@@ -301,9 +373,12 @@ func TestRetainedResultRouteStaysSeparateFromSubmitStatusLogsAndCancel(t *testin
 }
 
 func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T) {
-	resultCalls := 0
+	statusCalls, logsCalls, resultCalls, cancelCalls := 0, 0, 0, 0
 	service := fakeLifecycleService{
+		statusCalls: &statusCalls,
+		logsCalls:   &logsCalls,
 		resultCalls: &resultCalls,
+		cancelCalls: &cancelCalls,
 		resultBundle: admission.ExecutionResultBundle{
 			MediaType: "application/gzip",
 			Payload:   []byte("bundle"),
@@ -311,19 +386,27 @@ func TestRetainedResultRouteRejectsPathLikeReferencesBeforeService(t *testing.T)
 	}
 	server := NewServer(service, "bootstrap", []string{"operator/local"}, func() bool { return true })
 
-	for _, target := range []string{
-		"/v1/executions/run-0123456789abcdef/result.tar.gz/result",
-		"/v1/executions/run-0123456789abcdef/retained/run-fedcba9876543210/result",
-		"/v1/executions/run-0123456789abcdef/result/extra",
+	for _, tt := range []struct{ name, method, target string }{
+		{"result path-like", http.MethodGet, "/v1/executions/run-0123456789abcdef/result.tar.gz/result"},
+		{"result path-like", http.MethodGet, "/v1/executions/run-0123456789abcdef/retained/run-fedcba9876543210/result"},
+		{"result path-like", http.MethodGet, "/v1/executions/run-0123456789abcdef/result/extra"},
+		{"GET cancel", http.MethodGet, "/v1/executions/run-1:cancel"},
+		{"POST status", http.MethodPost, "/v1/executions/run-1/status"},
+		{"POST logs", http.MethodPost, "/v1/executions/run-1/logs"},
+		{"POST result", http.MethodPost, "/v1/executions/run-1/result"},
+		{"GET unknown action", http.MethodGet, "/v1/executions/run-1/unknown"},
+		{"POST empty run id", http.MethodPost, "/v1/executions/:cancel"},
+		{"GET path in run id", http.MethodGet, "/v1/executions/run/one/status"},
 	} {
 		recorder := httptest.NewRecorder()
-		server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, target))
+		server.Handler().ServeHTTP(recorder, authorizedLifecycleRequest(tt.method, tt.target))
 		if recorder.Code != http.StatusNotFound {
-			t.Fatalf("expected path-like result reference %q to fail with 404, got %d body=%s", target, recorder.Code, recorder.Body.String())
+			t.Fatalf("expected %s %s (%s) to fail with 404, got %d body=%s", tt.method, tt.target, tt.name, recorder.Code, recorder.Body.String())
 		}
 	}
-	if resultCalls != 0 {
-		t.Fatalf("path-like result references must not reach result service, got %d calls", resultCalls)
+	if statusCalls+logsCalls+resultCalls+cancelCalls != 0 {
+		t.Fatalf("refused lifecycle requests reached service: status=%d logs=%d result=%d cancel=%d",
+			statusCalls, logsCalls, resultCalls, cancelCalls)
 	}
 }
 
@@ -331,7 +414,7 @@ func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMat
 	handoff := &admission.ExecutionAuthorityHandoff{
 		AuthorityPath: "workload_identity_endpoint/workload_vault",
 		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
-			Name: "control-plane-normal-shell/v1",
+			Name: "static-script/default",
 		},
 		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{
 			Mode:          "workload_identity_endpoint",
@@ -353,19 +436,12 @@ func TestPublicRuntimeIdentityVaultResponsesExcludeCredentialLeaseAndRawSPIREMat
 				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
 		},
-		CodexCredentialLocation: &admission.ExecutionAuthorityCodexCredential{
-			CLIPath:          "/usr/local/bin/codex",
-			CredentialSource: "workload_vault",
-			VaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-			VaultSecretField: "runtime_profile_key_label",
-		},
 		Evidence: admission.ExecutionAuthorityEvidence{
-			Source:                  "submitted_runtime_spec",
-			RuntimeProfile:          "es_selected_runtime_profile",
-			IdentityHandoff:         "submitted_runtime_environment",
-			WorkloadVault:           "submitted_runtime_environment",
-			RuntimeConfigRefs:       "submitted_runtime_metadata",
-			CodexCredentialLocation: "submitted_runtime_environment",
+			Source:            "submitted_runtime_spec",
+			RuntimeProfile:    "es_selected_runtime_profile",
+			IdentityHandoff:   "submitted_runtime_environment",
+			WorkloadVault:     "submitted_runtime_environment",
+			RuntimeConfigRefs: "submitted_runtime_metadata",
 		},
 	}
 	service := fakeLifecycleService{
@@ -419,7 +495,7 @@ func TestLifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialFields(t *tes
 	handoff := &admission.ExecutionAuthorityHandoff{
 		AuthorityPath: "workload_identity_endpoint/workload_vault",
 		RuntimeProfile: admission.ExecutionAuthorityRuntimeProfile{
-			Name: "control-plane-normal-shell/v1",
+			Name: "static-script/default",
 		},
 		IdentityHandoff: admission.ExecutionAuthorityIdentityHandoff{
 			Mode:          "workload_identity_endpoint",
@@ -439,19 +515,12 @@ func TestLifecycleEnvelopesAndHeadersExcludeRunControlAndCredentialFields(t *tes
 				Digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			},
 		},
-		CodexCredentialLocation: &admission.ExecutionAuthorityCodexCredential{
-			CLIPath:          "/usr/local/bin/codex",
-			CredentialSource: "workload_vault",
-			VaultSecretPath:  "proof-secrets/data/codex-runtime-profile",
-			VaultSecretField: "runtime_profile_key_label",
-		},
 		Evidence: admission.ExecutionAuthorityEvidence{
-			Source:                  "submitted_runtime_spec",
-			RuntimeProfile:          "es_selected_runtime_profile",
-			IdentityHandoff:         "submitted_runtime_environment",
-			WorkloadVault:           "submitted_runtime_environment",
-			RuntimeConfigRefs:       "submitted_runtime_metadata",
-			CodexCredentialLocation: "submitted_runtime_environment",
+			Source:            "submitted_runtime_spec",
+			RuntimeProfile:    "es_selected_runtime_profile",
+			IdentityHandoff:   "submitted_runtime_environment",
+			WorkloadVault:     "submitted_runtime_environment",
+			RuntimeConfigRefs: "submitted_runtime_metadata",
 		},
 	}
 	logPayload := "raw log payload keeps review/checkpoint/vault_token words as content only\n"
@@ -775,7 +844,7 @@ func TestHealthIsReadyOnlyWhenEveryPartIs(t *testing.T) {
 			either(started, "started", "not_started"),
 			either(snapshot.TrustModelLoaded, "loaded", "missing"),
 			either(snapshot.DecisionRecordAvailable, "available", "unavailable"))
-		server := NewServer(fakeLifecycleService{health: snapshot}, "", nil, func() bool { return started })
+		server := NewServer(fakeLifecycleService{healthSnapshot: snapshot}, "", nil, func() bool { return started })
 		recorder := httptest.NewRecorder()
 		server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
 		if recorder.Code != http.StatusOK || recorder.Body.String() != want {
@@ -810,7 +879,6 @@ func TestProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) 
 				Enabled:  true,
 				RuntimeProfiles: []admission.ProducerRuntimeProfileDeclaration{
 					{Name: "static-script/default", Status: "enabled"},
-					{Name: "control-plane-normal-shell/v1", Status: "enabled"},
 				},
 				OutcomeEvidence: admission.ProducerOutcomeEvidenceDeclaration{
 					Required: true,
@@ -919,7 +987,7 @@ func TestProducerContractEndpointStaysReadOnlyProducerDeclaration(t *testing.T) 
 		"not_submit_readiness",
 		"not_run_existence_proof",
 		"not_scheduler_api",
-		"control-plane-normal-shell/v1",
+		"static-script/default",
 	} {
 		if !strings.Contains(body, required) {
 			t.Fatalf("expected contract declaration to include %q, got %s", required, body)
@@ -967,7 +1035,7 @@ func TestContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *testing.T) {
 		t.Fatalf("contract must not imply prepare or submit, got contract=%d prepare=%d submit=%d", contractCalls, prepareCalls, submitCalls)
 	}
 
-	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"control-plane-normal-shell/v1"}},"mode":"async"}`
+	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"requested-profile/v1"}},"mode":"async"}`
 	prepareRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(prepareRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:prepare", body))
 	if prepareRecorder.Code != http.StatusOK {
@@ -976,7 +1044,7 @@ func TestContractPrepareAndSubmitRemainSeparatedAtAPIBoundary(t *testing.T) {
 	if prepareCalls != 1 || submitCalls != 0 {
 		t.Fatalf("prepare must not submit, got prepare=%d submit=%d", prepareCalls, submitCalls)
 	}
-	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "control-plane-normal-shell/v1" {
+	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "requested-profile/v1" {
 		t.Fatalf("prepare must preserve runtime-profile annotation, got %+v", prepareRequest.Invocation.Annotations)
 	}
 	assertJSONFieldsExactForAPI(t, prepareRecorder.Body.Bytes(), "success")
@@ -1110,8 +1178,8 @@ func TestPrepareRejectsUpstreamAndControlPlaneGrammarFields(t *testing.T) {
 			if err := json.NewDecoder(recorder.Result().Body).Decode(&payload); err != nil {
 				t.Fatalf("decode error response: %v", err)
 			}
-			if payload.Code != "invalid_request" {
-				t.Fatalf("expected invalid_request for rejected public grammar, got %+v", payload)
+			if payload.Success || payload.Error != "invalid request body" || payload.Code != "invalid_request" {
+				t.Fatalf("expected invalid_request envelope for rejected public grammar, got %+v", payload)
 			}
 		})
 	}
@@ -1166,8 +1234,8 @@ func TestSubmitRejectsControlPlaneRunControlGrammarBeforeServiceCall(t *testing.
 			if err := json.NewDecoder(recorder.Result().Body).Decode(&payload); err != nil {
 				t.Fatalf("decode error response: %v", err)
 			}
-			if payload.Code != "invalid_request" {
-				t.Fatalf("expected invalid_request for rejected submit grammar, got %+v", payload)
+			if payload.Success || payload.Error != "invalid request body" || payload.Code != "invalid_request" {
+				t.Fatalf("expected invalid_request envelope for rejected submit grammar, got %+v", payload)
 			}
 		})
 	}
@@ -1205,7 +1273,7 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 		t.Fatalf("expected contract compatibility route 200, got %d body=%s", contractRecorder.Code, contractRecorder.Body.String())
 	}
 
-	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"control-plane-normal-shell/v1"}},"mode":"async"}`
+	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"execution_substrate.runtime_profile":"requested-profile/v1"}},"mode":"async"}`
 	prepareRecorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(prepareRecorder, authorizedLifecycleRequestWithBody(http.MethodPost, "/v1/executions:prepare", body))
 	if prepareRecorder.Code != http.StatusOK {
@@ -1218,7 +1286,7 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 	if !preparePayload.Success {
 		t.Fatalf("expected prepare success payload, got %+v", preparePayload)
 	}
-	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "control-plane-normal-shell/v1" {
+	if prepareRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "requested-profile/v1" {
 		t.Fatalf("expected runtime profile annotation to remain accepted by decode boundary, got %+v", prepareRequest.Invocation.Annotations)
 	}
 
@@ -1234,7 +1302,7 @@ func TestExecutionCompatibilityRoutesRemainAvailable(t *testing.T) {
 	if !submitPayload.Success || !submitPayload.Submitted || submitPayload.Status != "submitted" {
 		t.Fatalf("expected bounded submit compatibility receipt, got %+v", submitPayload)
 	}
-	if submitRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "control-plane-normal-shell/v1" {
+	if submitRequest.Invocation.Annotations["execution_substrate.runtime_profile"] != "requested-profile/v1" {
 		t.Fatalf("expected runtime profile annotation to remain accepted by submit decode boundary, got %+v", submitRequest.Invocation.Annotations)
 	}
 }
@@ -1268,16 +1336,16 @@ func TestAdmissionPolicyPrepareAndSubmitErrorsUseTheBoundedEnvelope(t *testing.T
 }
 
 func TestExecutionCallerAuthorizationMatchesExactOrSubpathOnly(t *testing.T) {
-	server := NewServer(fakeLifecycleService{}, "bootstrap", []string{"service/control-plane"}, func() bool { return true })
+	server := NewServer(fakeLifecycleService{}, "bootstrap", []string{"service/release-bot"}, func() bool { return true })
 
 	tests := []struct {
 		name       string
 		callerPath string
 		wantStatus int
 	}{
-		{name: "exact match", callerPath: "service/control-plane", wantStatus: http.StatusOK},
-		{name: "subpath match", callerPath: "service/control-plane/provider", wantStatus: http.StatusOK},
-		{name: "same prefix text without path boundary", callerPath: "service/control-plane-evil", wantStatus: http.StatusForbidden},
+		{name: "exact match", callerPath: "service/release-bot", wantStatus: http.StatusOK},
+		{name: "subpath match", callerPath: "service/release-bot/provider", wantStatus: http.StatusOK},
+		{name: "same prefix text without path boundary", callerPath: "service/release-bot-evil", wantStatus: http.StatusForbidden},
 	}
 
 	for _, tt := range tests {
@@ -1297,7 +1365,7 @@ func TestExecutionCallerAuthorizationMatchesExactOrSubpathOnly(t *testing.T) {
 // admitted it, and never a caller named in the body, a header or the
 // request's TLS state.
 func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
-	const otherCaller = "spiffe://execution.internal/service/control-plane"
+	const otherCaller = "spiffe://execution.internal/service/release-bot"
 	body := `{"schema_version":"v1","invocation":{"schema_version":"v1","artifact_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","derivation_spec_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","output_id":"runtime","annotations":{"caller":"` + otherCaller + `","caller_principal":"` + otherCaller + `","zz_caller":"` + otherCaller + `"}},"mode":"async"}`
 	for _, route := range []string{"prepare", "submit"} {
 		for _, callerPath := range []string{"operator/local", "operator/local/x", "operator/local/x/y"} {
@@ -1312,7 +1380,7 @@ func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 				} else {
 					service.submitContextSink = &captured
 				}
-				server := NewServer(service, "bootstrap", []string{"operator/local", "service/control-plane"}, func() bool { return true })
+				server := NewServer(service, "bootstrap", []string{"operator/local", "service/release-bot"}, func() bool { return true })
 				request := lifecycleRequestWithCallerAndBody(http.MethodPost, "/v1/executions:"+route, callerPath, body)
 				for _, header := range []string{"X-Caller", "X-Caller-Principal", "X-Forwarded-Client-Cert", "X-SPIFFE-ID"} {
 					request.Header.Set(header, otherCaller)
@@ -1345,7 +1413,7 @@ func TestPrepareAndSubmitHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 // SPIFFE ID, never a caller named in a header or the request's TLS state.
 // A request the API refuses reaches no route.
 func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
-	const otherCaller = "spiffe://execution.internal/service/control-plane"
+	const otherCaller = "spiffe://execution.internal/service/release-bot"
 	routes := []struct{ name, method, target string }{
 		{"status", http.MethodGet, "/v1/executions/run-0123456789abcdef/status"},
 		{"logs", http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"},
@@ -1362,7 +1430,7 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 					cancelResult:         admission.ExecutionCancelResult{Success: true, RunID: "run-0123456789abcdef", Status: "cancel_requested"},
 					lifecycleContextSink: &captured,
 				}
-				server := NewServer(service, "bootstrap", []string{"operator/local", "service/control-plane"}, func() bool { return true })
+				server := NewServer(service, "bootstrap", []string{"operator/local", "service/release-bot"}, func() bool { return true })
 				request := lifecycleRequestWithCaller(route.method, route.target, callerPath)
 				for _, header := range []string{"X-Caller", "X-Caller-Principal", "X-Forwarded-Client-Cert", "X-SPIFFE-ID"} {
 					request.Header.Set(header, otherCaller)
@@ -1382,11 +1450,180 @@ func TestLifecycleRoutesHandAdmissionTheCallerOfTheConnection(t *testing.T) {
 			var captured context.Context
 			server := NewServer(fakeLifecycleService{lifecycleContextSink: &captured}, "bootstrap", []string{"operator/local"}, func() bool { return true })
 			recorder := httptest.NewRecorder()
-			server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(route.method, route.target, "service/control-plane"))
+			server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(route.method, route.target, "service/release-bot"))
 			if recorder.Code != http.StatusForbidden || captured != nil {
 				t.Fatalf("%s: a caller outside the allowlist got status %d and reached the service: %t", route.name, recorder.Code, captured != nil)
 			}
 		})
+	}
+}
+
+func TestHealthReportsReadinessFromStartedTrustAndRegistry(t *testing.T) {
+	yes, no := func() bool { return true }, func() bool { return false }
+	healthy := admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}
+	for _, tt := range []struct {
+		name, wantStatus, wantStarted, wantTrust, wantRegistry string
+		isStarted                                              func() bool
+		snapshot                                               admission.HealthSnapshot
+		wantReady                                              bool
+	}{
+		{"ready", "healthy", "started", "loaded", "healthy", yes, healthy, true},
+		{"not started", "unhealthy", "not_started", "loaded", "healthy", no, healthy, false},
+		{"trust missing", "unhealthy", "started", "missing", "healthy", yes, admission.HealthSnapshot{ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}, false},
+		{"registry unhealthy", "unhealthy", "started", "loaded", "unhealthy", yes, admission.HealthSnapshot{TrustModelLoaded: true, DecisionRecordAvailable: true}, false},
+		{"no starter probe", "unhealthy", "not_started", "loaded", "healthy", nil, healthy, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			NewServer(fakeLifecycleService{healthSnapshot: tt.snapshot}, "bootstrap", []string{"operator/local"}, tt.isStarted).Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/health"))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("health answered %d, want 200 even when not ready: %s", recorder.Code, recorder.Body.String())
+			}
+			var got map[string]any
+			if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+				t.Fatalf("decode health answer %q: %v", recorder.Body.String(), err)
+			}
+			want := map[string]any{
+				"status": tt.wantStatus, "ready": tt.wantReady, "service": "execution",
+				"additional_properties": map[string]any{
+					"dependencies": map[string]any{"artifact_registry": tt.wantRegistry},
+					"readiness":    map[string]any{"server_started": tt.wantStarted, "trust_model": tt.wantTrust, "decision_record": "available"},
+				},
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("health answer = %s, want %v", recorder.Body.String(), want)
+			}
+		})
+	}
+}
+
+func TestNewServerCopiesAllowedCallerPathPrefixes(t *testing.T) {
+	prefixes := make([]string, 1, 2)
+	prefixes[0] = "operator/local"
+	server := NewServer(fakeLifecycleService{}, "bootstrap-ca", prefixes, func() bool { return true })
+	prefixes[0] = "service/release-bot"
+	prefixes = append(prefixes, "service/release-bot/provider")
+	for _, tc := range []struct {
+		caller string
+		want   int
+	}{
+		{"operator/local", http.StatusOK},
+		{"service/release-bot", http.StatusForbidden},
+		{"service/release-bot/provider", http.StatusForbidden},
+	} {
+		recorder := httptest.NewRecorder()
+		server.Handler().ServeHTTP(recorder, lifecycleRequestWithCaller(http.MethodGet, "/v1/executions:contract", tc.caller))
+		if recorder.Code != tc.want {
+			t.Fatalf("caller %q answered %d %q, want %d", tc.caller, recorder.Code, recorder.Body.String(), tc.want)
+		}
+	}
+}
+
+func TestNewServerCopiesNamespaceIssuerList(t *testing.T) {
+	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{}, callerauthtest.SPIFFEID("operator/local"))
+	sum := sha256.Sum256(credential.CA.Raw)
+	digest := hex.EncodeToString(sum[:])
+	bound, err := callerauth.ParseNamespaceIssuer("operator", digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := callerauth.ParseNamespaceIssuer("service", digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuers := make([]callerauth.NamespaceIssuer, 1, 2)
+	issuers[0] = bound
+	server := NewServer(fakeLifecycleService{}, "bootstrap-ca", []string{"operator/local"}, func() bool { return true }, issuers...)
+	issuers[0] = other
+	issuers = append(issuers, other)
+	response := callerauthtest.ServeConnection(t, server.Handler(), http.MethodGet, "/v1/executions:contract", "", credential)
+	if response.Code != http.StatusOK {
+		t.Fatalf("caller under the copied namespace issuer got %d %q, want 200", response.Code, response.Body.String())
+	}
+}
+
+func TestNewServerUsesLiveServiceAndStartedProbe(t *testing.T) {
+	started := false
+	service := &fakeLifecycleService{healthSnapshot: admission.HealthSnapshot{TrustModelLoaded: true, ArtifactRegistryHealthy: true, DecisionRecordAvailable: true}}
+	server := NewServer(service, "bootstrap-ca", []string{"operator/local"}, func() bool { return started })
+	health := func() (string, bool) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
+		var got HealthResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode health answer %q: %v", recorder.Body.String(), err)
+		}
+		return got.Status, got.Ready
+	}
+	if status, ready := health(); status != "unhealthy" || ready {
+		t.Fatalf("health before start = %q %t, want unhealthy false", status, ready)
+	}
+	started = true
+	if status, ready := health(); status != "healthy" || !ready {
+		t.Fatalf("health after start = %q %t, want healthy true", status, ready)
+	}
+	service.healthSnapshot = admission.HealthSnapshot{TrustModelLoaded: true, DecisionRecordAvailable: true}
+	if status, ready := health(); status != "unhealthy" || ready {
+		t.Fatalf("health after service change = %q %t, want unhealthy false", status, ready)
+	}
+}
+
+func TestLifecycleServiceErrorsUseAdmissionEnvelopeWithoutPayloadOrEvidenceHeaders(t *testing.T) {
+	tests := []struct {
+		name, method, target string
+		err                  *admission.Error
+	}{
+		{"status", http.MethodGet, "/v1/executions/run-0123456789abcdef/status", &admission.Error{Status: http.StatusConflict, Code: "status_unavailable", Message: "status is unavailable"}},
+		{"logs", http.MethodGet, "/v1/executions/run-0123456789abcdef/logs", &admission.Error{Status: http.StatusGone, Code: "logs_unavailable", Message: "logs are unavailable"}},
+		{"result", http.MethodGet, "/v1/executions/run-0123456789abcdef/result", &admission.Error{Status: http.StatusPreconditionFailed, Code: "result_unavailable", Message: "result is unavailable"}},
+		{"cancel", http.MethodPost, "/v1/executions/run-0123456789abcdef:cancel", &admission.Error{Status: http.StatusUnprocessableEntity, Code: "cancel_unavailable", Message: "cancel is unavailable"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := fakeLifecycleService{
+				statusErr: tt.err, logsErr: tt.err, resultErr: tt.err, cancelErr: tt.err,
+				statusResult: admission.ExecutionStatusResult{Success: true, RunID: "status payload must not appear", Status: "running"},
+				logsResult:   admission.ExecutionLogsResult{OutcomeEvidence: admission.ExecutionOutcomeEvidence{Source: "nomad", Observation: "nomad_task_stdout"}, Payload: []byte("logs payload must not appear")},
+				resultBundle: admission.ExecutionResultBundle{MediaType: "application/gzip", OutcomeEvidence: admission.ExecutionOutcomeEvidence{Source: "es_retained_result_store"}, Payload: []byte("result payload must not appear")},
+				cancelResult: admission.ExecutionCancelResult{Success: true, RunID: "cancel payload must not appear", Status: "cancel_requested"},
+			}
+			recorder := httptest.NewRecorder()
+			NewServer(service, "bootstrap", []string{"operator/local"}, func() bool { return true }).Handler().ServeHTTP(recorder, authorizedLifecycleRequest(tt.method, tt.target))
+			if recorder.Code != tt.err.Status || recorder.Result().Header.Get("Content-Type") != "application/json" {
+				t.Fatalf("%s answered %d %q, want %d application/json", tt.name, recorder.Code, recorder.Body.String(), tt.err.Status)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode %s error envelope %q: %v", tt.name, recorder.Body.String(), err)
+			}
+			want := map[string]any{"success": false, "error": tt.err.Message, "code": tt.err.Code}
+			if !reflect.DeepEqual(payload, want) {
+				t.Fatalf("%s error envelope = %s, want %v", tt.name, recorder.Body.String(), want)
+			}
+			for _, key := range []string{headerOutcomeSource, headerOutcomeObservation, headerOutcomeAccessClass, headerProviderTerminalObserved, headerLifecycleProjectionSource, headerLifecycleProjectionRev} {
+				if _, ok := recorder.Result().Header[http.CanonicalHeaderKey(key)]; ok {
+					t.Fatalf("%s error wrote outcome header %s", tt.name, key)
+				}
+			}
+		})
+	}
+}
+
+func TestOutcomeEvidenceHeadersOmitBlankValuesAndNilPointers(t *testing.T) {
+	service := fakeLifecycleService{logsResult: admission.ExecutionLogsResult{
+		OutcomeEvidence: admission.ExecutionOutcomeEvidence{Source: "   ", Observation: "\t", AccessClass: " ", LifecycleProjection: &admission.LifecycleProjection{Source: " ", Revision: "\n"}},
+		Payload:         []byte("hello\n"),
+	}}
+	recorder := httptest.NewRecorder()
+	NewServer(service, "bootstrap", []string{"operator/local"}, func() bool { return true }).Handler().ServeHTTP(recorder, authorizedLifecycleRequest(http.MethodGet, "/v1/executions/run-0123456789abcdef/logs"))
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "hello\n" {
+		t.Fatalf("logs answered %d %q", recorder.Code, recorder.Body.String())
+	}
+	for _, key := range []string{headerOutcomeSource, headerOutcomeObservation, headerOutcomeAccessClass, headerProviderTerminalObserved, headerLifecycleProjectionSource, headerLifecycleProjectionRev} {
+		if _, ok := recorder.Result().Header[http.CanonicalHeaderKey(key)]; ok {
+			t.Fatalf("blank outcome field wrote header %s=%q", key, recorder.Result().Header.Get(key))
+		}
 	}
 }
 
@@ -1395,10 +1632,12 @@ type fakeLifecycleService struct {
 	// refuseWith, when set, answers in its place.
 	refusals              *[]fakeRefusal
 	refuseWith            *admission.Error
-	health                admission.HealthSnapshot
 	logsResult            admission.ExecutionLogsResult
 	resultBundle          admission.ExecutionResultBundle
 	resultErr             *admission.Error
+	statusErr             *admission.Error
+	logsErr               *admission.Error
+	cancelErr             *admission.Error
 	statusResult          admission.ExecutionStatusResult
 	cancelResult          admission.ExecutionCancelResult
 	producerContract      admission.ProducerContractDeclaration
@@ -1406,6 +1645,7 @@ type fakeLifecycleService struct {
 	submitResult          admission.SubmitResult
 	prepareErr            *admission.Error
 	submitErr             *admission.Error
+	healthSnapshot        admission.HealthSnapshot
 	prepareRequestSink    *admission.PrepareRequest
 	submitRequestSink     *admission.PrepareRequest
 	prepareContextSink    *context.Context
@@ -1417,6 +1657,7 @@ type fakeLifecycleService struct {
 	submitCalls           *int
 	statusCalls           *int
 	logsCalls             *int
+	incompleteAllowed     *int
 	resultCalls           *int
 	cancelCalls           *int
 }
@@ -1425,7 +1666,7 @@ func (f fakeLifecycleService) Health(context.Context) admission.HealthSnapshot {
 	if f.healthCalls != nil {
 		*f.healthCalls = *f.healthCalls + 1
 	}
-	return f.health
+	return f.healthSnapshot
 }
 
 func (f fakeLifecycleService) ProducerContract(context.Context) admission.ProducerContractDeclaration {
@@ -1446,7 +1687,7 @@ func (f fakeLifecycleService) Prepare(ctx context.Context, request admission.Pre
 		*f.prepareRequestSink = request
 	}
 	if f.prepareErr != nil {
-		return admission.PrepareResult{}, f.prepareErr
+		return f.prepareResult, f.prepareErr
 	}
 	return f.prepareResult, nil
 }
@@ -1462,7 +1703,7 @@ func (f fakeLifecycleService) Submit(ctx context.Context, request admission.Prep
 		*f.submitRequestSink = request
 	}
 	if f.submitErr != nil {
-		return admission.SubmitResult{}, f.submitErr
+		return f.submitResult, f.submitErr
 	}
 	return f.submitResult, nil
 }
@@ -1490,6 +1731,9 @@ func (f fakeLifecycleService) Status(ctx context.Context, _ string) (admission.E
 	if f.statusCalls != nil {
 		*f.statusCalls = *f.statusCalls + 1
 	}
+	if f.statusErr != nil {
+		return f.statusResult, f.statusErr
+	}
 	return f.statusResult, nil
 }
 
@@ -1500,7 +1744,17 @@ func (f fakeLifecycleService) Logs(ctx context.Context, _ string) (admission.Exe
 	if f.logsCalls != nil {
 		*f.logsCalls = *f.logsCalls + 1
 	}
+	if f.logsErr != nil {
+		return f.logsResult, f.logsErr
+	}
 	return f.logsResult, nil
+}
+
+func (f fakeLifecycleService) LogsAllowingIncomplete(ctx context.Context, runID string) (admission.ExecutionLogsResult, *admission.Error) {
+	if f.incompleteAllowed != nil {
+		*f.incompleteAllowed = *f.incompleteAllowed + 1
+	}
+	return f.Logs(ctx, runID)
 }
 
 func (f fakeLifecycleService) Result(ctx context.Context, _ string) (admission.ExecutionResultBundle, *admission.Error) {
@@ -1519,6 +1773,9 @@ func (f fakeLifecycleService) Cancel(ctx context.Context, _ string) (admission.E
 	}
 	if f.cancelCalls != nil {
 		*f.cancelCalls = *f.cancelCalls + 1
+	}
+	if f.cancelErr != nil {
+		return f.cancelResult, f.cancelErr
 	}
 	return f.cancelResult, nil
 }

@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,6 +47,15 @@ func refused(code string) Decision {
 		Answer: &DecisionAnswer{Status: 403, Code: code, Message: "artifact is revoked"},
 		Caller: "spiffe://example.org/agent/caller",
 	}
+}
+
+// stopped is what became of the admitted run id: ES did not start it, or Nomad
+// did not confirm it.
+func stopped(id, outcome string) Decision {
+	decision := admitted(id)
+	decision.Outcome, decision.Stage = outcome, "stage"
+	decision.Answer = &DecisionAnswer{Status: 503, Code: "code", Message: "message"}
+	return decision
 }
 
 // of is decision about a request of caller.
@@ -215,7 +226,7 @@ func (c recordConformance) run(t *testing.T) {
 			if err == nil || errors.Is(err, ErrCommitUnknown) {
 				t.Errorf("%s: %v", name, err)
 			} else if name == "too long" {
-				if !errors.Is(err, ErrDecisionTooLong) || errors.Is(err, ErrUnavailable) || !regexp.MustCompile(`^the entry is too long for the record of admission decisions: it has 3[0-9]{4} bytes, and the record takes at most 32768$`).MatchString(err.Error()) {
+				if !errors.Is(err, ErrDecisionTooLong) || errors.Is(err, ErrUnavailable) || !regexp.MustCompile(`^the entry is too long for the record of admission decisions: it has 6[0-9]{4} bytes, and the record takes at most 65536$`).MatchString(err.Error()) {
 					t.Errorf("%s: %v", name, err)
 				}
 			}
@@ -401,8 +412,14 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		Request: DecisionRequest{Digest: digest("1"), TraceID: "0123456789abcdef0123456789abcdef"},
 		Artifact: &DecisionArtifact{Digest: digest("2"), EvidenceDigest: digest("3"), Type: "static-script",
 			Publisher: "spiffe://example.org/publisher", SignerKeyID: "ags-key-1", NetworkAccess: true},
-		Mounts:         []DecisionArtifact{{Digest: digest("4"), EvidenceDigest: digest("5")}},
+		Mounts: []DecisionMount{
+			{DecisionArtifact: DecisionArtifact{Digest: digest("4"), EvidenceDigest: digest("5"), Type: "folder",
+				Publisher: "spiffe://example.org/publisher", SignerKeyID: "ags-key-1", NetworkAccess: true}, TargetPath: "/execution/mounts/a"},
+			{DecisionArtifact: DecisionArtifact{Digest: digest("a")}, TargetPath: "/execution/mounts/<b>"},
+		},
 		RuntimeProfile: "default-static-script/v1",
+		Limits:         &DecisionLimits{CPUMHz: 500, MemoryMB: 256, TimeoutSeconds: 60},
+		EgressLane:     "unrestricted",
 		Policy: &DecisionPolicy{Revision: 3, Digest: digest("a"), Permits: []DecisionPermit{
 			{Effect: "run", Rules: []string{"r1", "r2"}, MoreRules: 4}, {Effect: "mount", Mount: digest("4"), Rules: []string{"r3"}}}},
 		Trust:   &DecisionTrust{Sequence: 12, ListsDigest: digest("6")},
@@ -422,8 +439,11 @@ func TestAnEntryIsWrittenInTheDocumentedFormat(t *testing.T) {
 		`"request":{"digest":"` + digest("1") + `","trace_id":"0123456789abcdef0123456789abcdef"},` +
 		`"artifact":{"digest":"` + digest("2") + `","evidence_digest":"` + digest("3") + `","type":"static-script",` +
 		`"publisher":"spiffe://example.org/publisher","signer_key_id":"ags-key-1","network_access":true},` +
-		`"mounts":[{"digest":"` + digest("4") + `","evidence_digest":"` + digest("5") + `"}],` +
-		`"runtime_profile":"default-static-script/v1",` +
+		`"mounts":[{"digest":"` + digest("4") + `","evidence_digest":"` + digest("5") + `","type":"folder",` +
+		`"publisher":"spiffe://example.org/publisher","signer_key_id":"ags-key-1","network_access":true,"target_path":"/execution/mounts/a"},` +
+		`{"digest":"` + digest("a") + `","target_path":"/execution/mounts/\u003cb\u003e"}],` +
+		`"runtime_profile":"default-static-script/v1","limits":{"cpu_mhz":500,"memory_mb":256,"timeout_seconds":60},` +
+		`"egress_lane":"unrestricted",` +
 		`"policy":{"revision":3,"digest":"` + digest("a") + `","permits":[{"effect":"run","rules":["r1","r2"],"more_rules":4},` +
 		`{"effect":"mount","mount":"` + digest("4") + `","rules":["r3"]}]},"trust":{"sequence":12,"lists_digest":"` + digest("6") + `"},` +
 		`"config":{"digest":"` + digest("7") + `"},"release":{"revision":"` + strings.Repeat("8", 40) + `","executable":"` + digest("9") + `"}}`
@@ -697,6 +717,63 @@ func TestAFullRecordTakesNoEntryUntilItIsTrimmed(t *testing.T) {
 	}
 }
 
+// What became of a run whose admit took the last places is stored all the same,
+// at the end of the chain, and counts. The record then takes no other entry
+// until a trim has made room for one.
+func TestAFullRecordTakesWhatBecameOfAnAdmittedRun(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	open := func() *sqliteStore {
+		store := openAt(t, dir).(*sqliteStore)
+		store.maxDecisions = 3
+		return store
+	}
+	store := open()
+	requireFull := func(entries string) {
+		t.Helper()
+		full := "the record of admission decisions is full: it holds " + entries + " entries"
+		for _, decision := range []Decision{refused("code"), admitted("run-0000000000000009")} {
+			if _, _, err := store.AppendDecision(ctx, decision); !errors.Is(err, ErrRecordFull) || err.Error() != full {
+				t.Fatalf("a decision for a full record: %v", err)
+			}
+		}
+		if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrRecordFull) || err.Error() != full {
+			t.Fatalf("a check of a full record: %v", err)
+		}
+	}
+	appendTo(t, store, refused("code"))
+	appendTo(t, store, admitted("run-0000000000000001"))
+	appendTo(t, store, admitted("run-0000000000000002"))
+	requireFull("3")
+	for i, outcome := range []string{DecisionRefuse, DecisionUnknown} {
+		_, room, err := store.AppendDecision(ctx, stopped(fmt.Sprintf("run-000000000000000%d", i+1), outcome))
+		if want := -1 - int64(i); err != nil || room.Record != want {
+			t.Fatalf("what became of run %d: room %+v, %v, want %d", i+1, room, err, want)
+		}
+		requireFull(strconv.Itoa(4 + i))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store = open()
+	requireFull("5")
+	entries := decisionsOf(t, store, 0) // checks the chain
+	if got := sequencesOf(entries); got != "1 2 3 4 5" {
+		t.Fatalf("the record holds the entries %q", got)
+	}
+	if _, err := store.TrimDecisions(ctx, 2, entries[1].Hash); err != nil {
+		t.Fatal(err)
+	}
+	requireFull("3")
+	if _, err := store.TrimDecisions(ctx, 3, entries[2].Hash); err != nil {
+		t.Fatal(err)
+	}
+	if next := appendTo(t, store, refused("code")); next.Sequence != 6 {
+		t.Fatalf("the entry after the trim is %d", next.Sequence)
+	}
+}
+
 // A caller that has used its room is refused, and the others are not, until a
 // trim removes entries of that caller. What became of an admitted run is
 // stored all the same, and counts.
@@ -741,9 +818,7 @@ func TestACallerWithoutRoomIsRefusedAndTheOthersAreNot(t *testing.T) {
 	// ES could not stage one of the admitted runs, and Nomad did not confirm
 	// the other.
 	for i, outcome := range []string{DecisionRefuse, DecisionUnknown} {
-		stopped := of(a, admitted(fmt.Sprintf("run-000000000000000%d", i+1)))
-		stopped.Outcome, stopped.Stage, stopped.Answer = outcome, "stage", &DecisionAnswer{Status: 503, Code: "code", Message: "message"}
-		requireRoom(stopped, 0)
+		requireRoom(of(a, stopped(fmt.Sprintf("run-000000000000000%d", i+1), outcome)), -1-int64(i))
 	}
 	requireRefused("5")
 	// The message of b's refusal looks like the caller field of an entry of a.
@@ -845,6 +920,24 @@ CREATE TRIGGER removal INSTEAD OF DELETE ON es_decision BEGIN DELETE FROM kept W
 	}
 	if held, err := store.DecisionRange(ctx); err != nil || held.Count() != 4 {
 		t.Fatalf("the record has the range %+v, %v, want 4 entries", held, err)
+	}
+}
+
+// Only a full record is passed over for what became of an admitted run: when ES
+// cannot read what the entry follows, it stores nothing.
+func TestWhatBecameOfARunIsNotStoredWithoutTheInstallation(t *testing.T) {
+	ctx := context.Background()
+	dir := newFolder(t)
+	initAt(t, dir, 0)
+	store := openAt(t, dir).(*sqliteStore)
+	if _, err := store.conn.ExecContext(ctx, `ALTER TABLE es_installation RENAME TO gone`); err != nil {
+		t.Fatal(err)
+	}
+	if stored, _, err := store.AppendDecision(ctx, stopped("run-0000000000000001", DecisionRefuse)); err == nil {
+		t.Fatalf("ES stored %s", stored.Entry)
+	}
+	if held, err := store.DecisionRange(ctx); err != nil || held.Count() != 0 {
+		t.Fatalf("the record has the range %+v, %v, want no entry", held, err)
 	}
 }
 
@@ -1097,25 +1190,36 @@ func TestAFailureAfterTheRoomCameBackIsItsOwn(t *testing.T) {
 	requireTakesEntries(t, store)
 }
 
-// Without a folder that takes a new file the try fails, and so does one with
-// less room than the longest entry and what goes with it need.
+// Without a folder that takes a new file the try fails, and so does one without
+// the database, or with less room past the end of the database than the longest
+// entry and what goes with it need.
 func TestTheTryNeedsAFileAndTheRoomOfAnEntry(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
 	ctx := context.Background()
 	store, _ := failingStore(t)
+	size, err := fileSize(filepath.Join(store.dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
 	store.decisionFailure = errWriteRefused
-	lift := limitFileSize(t, 2*MaxDecisionBytes-1)
-	err := store.CheckDecisionRecord(ctx)
+	lift := limitFileSize(t, size+2*MaxDecisionBytes-1)
+	err = store.CheckDecisionRecord(ctx)
 	lift()
 	if !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a check with one byte too little room: %v", err)
 	}
 	dir := store.dir
-	store.dir = filepath.Join(dir, "missing")
+	if err := tryWrite(filepath.Join(dir, "missing"), 0, 1); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a try without a folder: %v", err)
+	}
+	store.dir = t.TempDir()
 	if err := store.CheckDecisionRecord(ctx); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("a check without a folder: %v", err)
+		t.Fatalf("a check in a folder without the database: %v", err)
 	}
 	store.dir = dir
-	limitFileSize(t, 2*MaxDecisionBytes)
+	limitFileSize(t, size+2*MaxDecisionBytes)
 	requireTakesEntries(t, store)
 }
 
@@ -1137,28 +1241,33 @@ func TestARefusedCommitOfARaiseIsOfUnknownOutcome(t *testing.T) {
 }
 
 // A real write that the operating system refuses at a commit, here for a limit
-// on the size of a file, which SQLite reports as it reports a used-up quota. While the limit holds, the record takes no entry and
-// CheckDecisionRecord says so. Once it is gone, both go on, on the open
-// database, and nothing of the try stays in the folder.
+// on the size of a file, which SQLite reports as it reports a used-up quota. The
+// limit stops only the database from growing: a small file stays far below it.
+// While it holds, the record takes no entry and CheckDecisionRecord says so.
+// Once it is gone, both go on, on the open database, and nothing of the try
+// stays in the folder.
 func TestTheRecordGoesOnOnceTheDiskTakesWritesAgain(t *testing.T) {
+	if !inOwnProcess(t) {
+		return
+	}
 	ctx := context.Background()
 	for _, first := range []string{"check", "append"} {
 		t.Run(first+" first", func(t *testing.T) {
 			dir := newFolder(t)
 			initAt(t, dir, 0)
 			store := openAt(t, dir)
-			stored := appendTo(t, store, refused("before"))
-			info, err := os.Stat(filepath.Join(dir, FileName))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if info.Size() >= 2*MaxDecisionBytes {
-				t.Fatalf("the database has %d bytes: the limit would not stop the try", info.Size())
+			stored, size := StoredDecision{}, int64(0)
+			for size < 4*MaxDecisionBytes {
+				stored = appendTo(t, store, refused("before"))
+				var err error
+				if size, err = fileSize(filepath.Join(dir, FileName)); err != nil {
+					t.Fatal(err)
+				}
 			}
 
-			lift := limitFileSize(t, info.Size())
+			lift := limitFileSize(t, size)
 			var refusal error
-			for refusal == nil && stored.Sequence < 100 {
+			for last := stored.Sequence + 100; refusal == nil && stored.Sequence < last; {
 				var next StoredDecision
 				if next, _, refusal = store.AppendDecision(ctx, refused("fills_the_page")); refusal == nil {
 					stored = next
@@ -1223,10 +1332,39 @@ func TestAStoredEntryEndsAnEarlierFailure(t *testing.T) {
 	requireTakesEntries(t, store)
 }
 
+// ownProcessEnv names the test that a process started by inOwnProcess runs.
+const ownProcessEnv = "CONTROLSTATE_TEST_OWN_PROCESS"
+
+// inOwnProcess says whether this process runs only the test t. In any other
+// process it runs t again in one of its own, fails t when that fails, and
+// returns false: t then has nothing left to do.
+func inOwnProcess(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(ownProcessEnv) == t.Name() {
+		return true
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), ownProcessEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()+" ") {
+		t.Fatalf("in a process of its own: %v\n%s", err, out)
+	}
+	return false
+}
+
 // limitFileSize lets this process write no file beyond size bytes until the
-// returned function is called.
+// returned function is called. Only a test inOwnProcess may call it: the limit
+// also holds for the log of opened files that go test has a test process write,
+// and a write of that log that fails fails the whole run.
 func limitFileSize(t *testing.T, size int64) (lift func()) {
 	t.Helper()
+	if name, _, _ := strings.Cut(t.Name(), "/"); os.Getenv(ownProcessEnv) != name {
+		t.Fatal("a limit on the size of a file outside a process of its own")
+	}
 	var before syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &before); err != nil {
 		t.Fatal(err)

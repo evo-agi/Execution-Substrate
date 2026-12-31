@@ -1222,7 +1222,7 @@ func TestOperationalExpiryVerifiesTerminalEvidenceFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 		count, _, check := f.c.ExpireOperational(ctx, future, 8, f.keys, counting)
-		if err := os.Chmod(f.path, 0o600); err != nil {
+		if err := chmodSQLiteStoreFiles(f.path); err != nil {
 			t.Fatal(err)
 		}
 		if count != 0 || check.Disposition() != OperationalRefused || check.Reason() != OperationalIntegrity || opened != 0 {
@@ -1801,6 +1801,7 @@ provider_observation_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=9`
 		{"an empty write to an expired row", "UPDATE reliable_submit_claims SET unavailable_reason=unavailable_reason WHERE claim_rowid=?", "expired operational claim is immutable", expired},
 		{"a disposal for an active row", "INSERT INTO reliable_submit_custody_disposal SELECT envelope_ref, claim_rowid, updated_at_unix_ns FROM reliable_submit_claims WHERE claim_rowid=?", "custody disposal names no expired claim", marked},
 		{"a second disposal for an expired row", "INSERT INTO reliable_submit_custody_disposal SELECT 'objects/v1/' || hex(randomblob(32)), claim_rowid, updated_at_unix_ns FROM reliable_submit_claims WHERE claim_rowid=?", "custody disposal names no expired claim", expired},
+		{"a disposal with another time", "INSERT INTO reliable_submit_custody_disposal SELECT envelope_ref, claim_rowid, updated_at_unix_ns+1 FROM reliable_submit_claims WHERE claim_rowid=?", "custody disposal names no expired claim", expired},
 		{"a disposal change", "UPDATE reliable_submit_custody_disposal SET queued_at_unix_ns=queued_at_unix_ns+1 WHERE claim_rowid=?", "custody disposal is immutable", expired},
 		{"a disposal deletion", "DELETE FROM reliable_submit_custody_disposal WHERE claim_rowid=?", "custody disposal deletion is forbidden", expired},
 		{"a claim deletion", "DELETE FROM reliable_submit_claims WHERE claim_rowid=?", "reliable submit claim deletion is forbidden", expired},
@@ -1920,6 +1921,69 @@ dispatch_at_unix_ns=updated_at_unix_ns+1, latest_operation_kind=5 WHERE claim_ro
 	}
 }
 
+func TestOperationalRetentionOperationalSQLShapeGuards(t *testing.T) {
+	ctx := context.Background()
+	validRun := []byte("esoh-" + strings.Repeat("b", 64))
+	advance := func(fields string) string {
+		return `UPDATE reliable_submit_claims SET revision=revision+1,
+updated_at_unix_ns=updated_at_unix_ns+1, latest_operation_input_digest=randomblob(32), ` + fields + ` WHERE claim_rowid=?`
+	}
+	for _, tc := range []struct {
+		name      string
+		revision  int64
+		statement string
+		args      []any
+		retire    string
+	}{
+		{"run reference length 70", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{[]byte("esoh-" + strings.Repeat("a", 65))}, ""},
+		{"wrong run prefix", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{[]byte("esohX" + strings.Repeat("a", 64))}, ""},
+		{"uppercase run hex", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{[]byte("esoh-" + strings.Repeat("A", 64))}, ""},
+		{"zero run suffix", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{[]byte("esoh-" + strings.Repeat("0", 64))}, ""},
+		{"zero mutation reference", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=zeroblob(32)`), []any{validRun}, ""},
+		{"repeated mutation reference", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=last_mutation_ref`), []any{validRun}, ""},
+		{"phase 6 without receipt", 5, advance(`phase_tag=6, latest_operation_kind=8, receipt_ref=NULL, provider_observation_kind=3, provider_observation_ref=randomblob(32), provider_observation_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"zero effect intent reference", 2, advance(`phase_tag=3, latest_operation_kind=3, effect_intent_ref=zeroblob(32), effect_intent_at_unix_ns=updated_at_unix_ns+1, staging_ref=NULL, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"zero staging reference", 3, advance(`phase_tag=3, latest_operation_kind=4, staging_ref=zeroblob(32), staging_at_unix_ns=updated_at_unix_ns+1, dispatch_ref=NULL, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"zero dispatch reference", 4, advance(`phase_tag=3, latest_operation_kind=5, dispatch_ref=zeroblob(32), dispatch_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"zero receipt reference", 5, advance(`phase_tag=6, latest_operation_kind=8, receipt_ref=zeroblob(32), provider_observation_kind=3, provider_observation_ref=randomblob(32), provider_observation_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"zero provider observation reference", 5, advance(`phase_tag=7, latest_operation_kind=9, receipt_ref=NULL, provider_observation_kind=4, provider_observation_ref=zeroblob(32), provider_observation_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"reconciliation kind on codec 5", 2, advance(`phase_tag=3, latest_operation_kind=3, effect_intent_ref=randomblob(32), effect_intent_at_unix_ns=updated_at_unix_ns+1, staging_ref=NULL, reconciliation_kind=1, reconciliation_ref=randomblob(32), reconciliation_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), nil, ""},
+		{"retired binding key write", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{validRun}, "binding"},
+		{"retired envelope key write", 1, advance(`phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{validRun}, "envelope"},
+		{"immutable run reference", 2, advance(`phase_tag=3, latest_operation_kind=3, effect_intent_ref=randomblob(32), effect_intent_at_unix_ns=updated_at_unix_ns+1, staging_ref=NULL, run_ref=?, last_mutation_ref=randomblob(32)`), []any{[]byte("esoh-" + strings.Repeat("c", 64))}, ""},
+		{"immutable effect intent reference", 3, advance(`phase_tag=3, latest_operation_kind=4, staging_ref=randomblob(32), staging_at_unix_ns=updated_at_unix_ns+1, dispatch_ref=NULL, effect_intent_ref=randomblob(32), last_mutation_ref=randomblob(32)`), nil, ""},
+		{"immutable staging reference", 4, advance(`phase_tag=3, latest_operation_kind=5, dispatch_ref=randomblob(32), dispatch_at_unix_ns=updated_at_unix_ns+1, staging_ref=randomblob(32), last_mutation_ref=randomblob(32)`), nil, ""},
+		{"claim rowid update", 1, advance(`claim_rowid=claim_rowid+1, phase_tag=3, latest_operation_kind=2, run_ref=?, assigned_at_unix_ns=updated_at_unix_ns+1, last_mutation_ref=randomblob(32)`), []any{validRun}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOperationalStoreFixture(t, fixtureReplayRoot(t))
+			if f.establish(f.base) != OperationalApplied {
+				t.Fatal("establish")
+			}
+			if tc.revision > 1 {
+				f.driveOperational(f.base, tc.revision, "")
+			}
+			if tc.retire != "" {
+				id := f.keys.bindingID
+				if tc.retire == "envelope" {
+					id = f.keys.envelopeID
+				}
+				if err := f.c.base.store.transitionReplayKeyState(ctx, id, replayKeyStateRetired); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := append(append([]any(nil), tc.args...), f.row(f.base)["claim_rowid"].(int64))
+			_, err := f.c.base.sqliteStore().db.ExecContext(ctx, tc.statement, args...)
+			if err == nil {
+				t.Fatal("invalid operational claim write accepted")
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "syntax error") {
+				t.Fatalf("statement syntax: %v", err)
+			}
+		})
+	}
+}
+
 // Migration 7 carries codec-5 rows of every active revision from schema 6
 // column for column, and the migrated store records a refusal and expires.
 func TestOperationalMigration7CarriesSchema6Rows(t *testing.T) {
@@ -1946,7 +2010,7 @@ func TestOperationalMigration7CarriesSchema6Rows(t *testing.T) {
 	// Rebuild the same store at schema 6: the migrations up to 6, then every
 	// row of every table that schema 6 has, copied with its rowid.
 	source := f.path + ".schema7"
-	for _, suffix := range []string{"", "-wal", "-shm"} {
+	for _, suffix := range []string{"", "-journal"} {
 		if err := os.Rename(f.path+suffix, source+suffix); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
@@ -2006,10 +2070,10 @@ func TestOperationalMigration7CarriesSchema6Rows(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(f.path, 0o600); err != nil {
+	if err := chmodSQLiteStoreFiles(f.path); err != nil {
 		t.Fatal(err)
 	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
+	for _, suffix := range []string{"", "-journal"} {
 		if err := os.Remove(source + suffix); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}

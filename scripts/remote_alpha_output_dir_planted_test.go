@@ -4,7 +4,7 @@ package scripts_test
 // before they write anything into it. TestRemoteAlphaRootHelperRefusesPlantedArtifactFolder
 // covers the runtime identity summary and scripts/remote_alpha_deploy_es_binaries.sh
 // (TestRemoteAlphaESBinaryDeploymentApplyChecksItsFoldersBeforeItWrites); the
-// table below covers eleven other scripts that carry the check, each run
+// table below covers ten other scripts that carry the check, each run
 // through the part of the script that uses its output path.
 
 import (
@@ -111,7 +111,8 @@ func TestRemoteAlphaOutputDirRootHelpersRefusePlantedOutputFolder(t *testing.T) 
 			run: func(t *testing.T, fakeBin, outputPath string) (string, error) {
 				return runRemoteAlphaOutputDirMain(t, fakeBin,
 					"scripts/internal/remote_alpha_harden_ars_service.sh",
-					"remote_alpha_ars_hardening_main", nil,
+					"remote_alpha_ars_hardening_main",
+					[]string{"remote_alpha_ars_hardening_expected_user_identity_lock_path=" + filepath.Join(t.TempDir(), "user-identity.lock")},
 					"--summary-path", outputPath)
 			},
 		},
@@ -120,16 +121,8 @@ func TestRemoteAlphaOutputDirRootHelpersRefusePlantedOutputFolder(t *testing.T) 
 			run: func(t *testing.T, fakeBin, outputPath string) (string, error) {
 				return runRemoteAlphaOutputDirMain(t, fakeBin,
 					"scripts/internal/remote_alpha_harden_egs_service.sh",
-					"remote_alpha_egs_hardening_main", nil,
-					"--summary-path", outputPath)
-			},
-		},
-		{
-			name: "normal-shell runtime image check",
-			run: func(t *testing.T, fakeBin, outputPath string) (string, error) {
-				return runRemoteAlphaOutputDirMain(t, fakeBin,
-					"scripts/internal/remote_alpha_normal_shell_runtime_image_check.sh",
-					"remote_alpha_runtime_image_check_main", nil,
+					"remote_alpha_egs_hardening_main",
+					[]string{"remote_alpha_egs_hardening_expected_user_identity_lock_path=" + filepath.Join(t.TempDir(), "user-identity.lock")},
 					"--summary-path", outputPath)
 			},
 		},

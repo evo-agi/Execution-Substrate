@@ -13,6 +13,15 @@
 // reason. Main gives every test of a test binary, and every process those
 // tests start, the same directory by its physical path.
 //
+// Test files also depend on the process umask. ES, ARS, EGS and AGS refuse
+// roots whose mode lets the group or others write, and many tests check the
+// mode of folders and files they create. On many Linux systems a normal user
+// has umask 0002, which makes new folders group-writable and fails those
+// tests although nothing is wrong with the code; CI and macOS use 0022. Main
+// sets the process umask to 0022 before any test runs, so every test and
+// every process it starts begins from the same value, whatever the
+// developer's shell has. A test that is about another umask sets it itself.
+//
 // The rule and its guard are described in
 // .docs/system_overview/capability_probing.md, section "Test Harness Use".
 package testtmpdir
@@ -21,6 +30,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -28,15 +38,24 @@ import (
 // directory cannot be resolved. No test runs then.
 const ExitResolveFailed = 2
 
-// Main resolves the temporary directory, then runs the tests and returns
-// their exit status. Every package of the module that has tests calls it
-// from its TestMain, in exactly this form:
+// Main sets the process umask to 0022, resolves the temporary directory,
+// then runs the tests and returns their exit status. Every package of the
+// module that has tests calls it from its TestMain, in exactly this form:
 //
 //	func TestMain(m *testing.M) { os.Exit(testtmpdir.Main(m)) }
+//
+// The umask belongs to the process and every child process inherits it.
+// Setting it before m.Run gives each test, and each process a test starts,
+// the same starting value whatever the developer's shell has; many Linux
+// user accounts have umask 0002, under which a new folder is writable by the
+// user's group and ES, ARS, EGS and AGS refuse the roots tests build. A
+// test that is about another umask sets it itself after Main has started
+// the tests.
 //
 // When the directory cannot be resolved, Main runs no test, writes the
 // reason to standard error and returns ExitResolveFailed.
 func Main(m *testing.M) int {
+	syscall.Umask(0o022)
 	if err := Resolve(); err != nil {
 		fmt.Fprintf(os.Stderr, "testtmpdir: %v\n", err)
 		return ExitResolveFailed

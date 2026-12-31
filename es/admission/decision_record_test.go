@@ -29,6 +29,7 @@ import (
 	"execution-substrate/es/controlstate"
 	"execution-substrate/es/ownerpolicy"
 	"execution-substrate/es/ownerpolicy/ownerpolicytest"
+	"execution-substrate/internal/callerauth"
 	"execution-substrate/internal/contracts/evidence"
 	"execution-substrate/internal/observability"
 )
@@ -106,7 +107,12 @@ type decisionFixture struct {
 
 func newDecisionFixture(t *testing.T) *decisionFixture {
 	t.Helper()
-	f := &decisionFixture{trustRecheckFixture: newTrustRecheckFixture(t), body: []byte(" {\"the\":\"exact bytes of the request\"}\r\n")}
+	return newDecisionFixtureOf(t, newTrustRecheckFixture(t))
+}
+
+func newDecisionFixtureOf(t *testing.T, fixture *trustRecheckFixture) *decisionFixture {
+	t.Helper()
+	f := &decisionFixture{trustRecheckFixture: fixture, body: []byte(" {\"the\":\"exact bytes of the request\"}\r\n")}
 	record, err := controlstate.Open(context.Background(), newTestStateDir(t))
 	if err != nil {
 		t.Fatal(err)
@@ -145,11 +151,12 @@ const (
 	knowsTrust
 	knowsEvidence
 	knowsPublisher
+	knowsMounts
 	knowsProfile
+	knowsLane
 	knowsOwnerPolicy
 	knowsRunPermitted
 	knowsPermitted
-	knowsMount
 	knowsMountEvidence
 	knowsMountPublisher
 	knowsMountPermitted
@@ -191,8 +198,21 @@ func (f *decisionFixture) entry(operation string, known int) controlstate.Decisi
 	if known >= knowsTrust {
 		entry.Trust = &controlstate.DecisionTrust{Sequence: 1, ListsDigest: controlstate.DigestText(lists)}
 	}
+	if known >= knowsMounts {
+		for _, mount := range f.request.Invocation.Mounts {
+			entry.Mounts = append(entry.Mounts, controlstate.DecisionMount{
+				DecisionArtifact: named(f.mount, known >= knowsMountEvidence, known >= knowsMountPublisher),
+				TargetPath:       mount.TargetPath,
+			})
+		}
+	}
 	if known >= knowsProfile {
+		// What a run gets whose request names no limits.
 		entry.RuntimeProfile = runtimeProfileDefaultStaticScript
+		entry.Limits = &controlstate.DecisionLimits{CPUMHz: 10, MemoryMB: 128}
+	}
+	if known >= knowsLane {
+		entry.EgressLane = "unrestricted"
 	}
 	if known >= knowsOwnerPolicy {
 		// The fixture's policy permits everything with one rule.
@@ -206,9 +226,6 @@ func (f *decisionFixture) entry(operation string, known int) controlstate.Decisi
 		permit("run", "", knowsRunPermitted)
 		permit("use_network", "", knowsPermitted)
 		permit("mount", f.mount.discovery.Artifact.ArtifactDigest, knowsMountPermitted)
-	}
-	if known >= knowsMount {
-		entry.Mounts = []controlstate.DecisionArtifact{named(f.mount, known >= knowsMountEvidence, known >= knowsMountPublisher)}
 	}
 	return entry
 }
@@ -291,16 +308,19 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 		{"an environment key the artifact does not declare", both, func(f *decisionFixture) {
 			f.request.Invocation.Env = map[string]string{"CALLER_CHOSEN": "x"}
 		}, knowsPublisher, "artifact", http.StatusBadRequest, codeInvalidRequest, "environment key is not allowed by the runtime interface"},
+		{"a mount target the artifact does not declare", both, func(f *decisionFixture) {
+			f.request.Invocation.Mounts[0].TargetPath = "/execution/mounts/caller-chosen"
+		}, knowsPublisher, "artifact", http.StatusBadRequest, codeInvalidRequest, "mount target_path is not declared by the runtime interface"},
 		{"no workload vault configuration", both, func(f *decisionFixture) {
 			f.arsFailing("/v1/blobs/"+testWorkloadZoneVaultConfigDigest+":json", http.StatusInternalServerError)
-		}, knowsPublisher, "workload_vault", http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable, "artifact registry workload-zone vault blob is unavailable"},
+		}, knowsMounts, "workload_vault", http.StatusServiceUnavailable, codeWorkloadZoneVaultUnavailable, "artifact registry workload-zone vault blob is unavailable"},
 		{"an unknown runtime profile", both, func(f *decisionFixture) {
 			f.request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: "caller-chosen/v1"}
-		}, knowsPublisher, "network_grant", http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile"},
+		}, knowsMounts, "network_grant", http.StatusBadRequest, codeUnsupportedRuntimeProfile, "unsupported runtime profile"},
 		{"no network grant", both, func(f *decisionFixture) { f.service.cfg.AdmissionPolicy = nil },
 			knowsProfile, "network_grant", http.StatusForbidden, codeNetworkAccessNotGranted, "network access not granted by admission policy"},
 		{"no owner policy", both, func(f *decisionFixture) { f.service.ownerPolicy = nil },
-			knowsProfile, "owner_policy", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyRunRefusedMessage},
+			knowsLane, "owner_policy", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyRunRefusedMessage},
 		{"a run no rule permits", both, func(f *decisionFixture) {
 			f.policy(ownerpolicytest.Rule("everything", "", ownerpolicy.EffectUseNetwork, ownerpolicy.EffectMount))
 		}, knowsOwnerPolicy, "owner_policy", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyRunRefusedMessage},
@@ -313,7 +333,7 @@ func TestEveryRefusalIsRecordedWithWhatESKnewWhenItStopped(t *testing.T) {
 			knowsPermitted, "payload", http.StatusServiceUnavailable, codePayloadUnavailable, "artifact payload read returned status 500"},
 		{"a mount artifact ARS does not serve", submit, func(f *decisionFixture) {
 			f.arsFailing("/v1/artifacts/"+f.mount.discovery.Artifact.ArtifactDigest+"/discovery", http.StatusInternalServerError)
-		}, knowsMount, "mounts", http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable, "artifact evidence is unavailable"},
+		}, knowsPermitted, "mounts", http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable, "artifact evidence is unavailable"},
 		{"a mount no rule permits", submit, func(f *decisionFixture) {
 			f.policy(ownerpolicytest.Rule("everything", "", ownerpolicy.EffectRun, ownerpolicy.EffectUseNetwork))
 		}, knowsMountPublisher, "mounts", http.StatusForbidden, codeOwnerPolicyRefused, ownerPolicyMountRefusedMessage},
@@ -359,7 +379,8 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 		if _, refusal := f.run(OperationPrepare); refusal != nil {
 			t.Fatal(refusal)
 		}
-		// :prepare reads no mount artifact, and admits no run.
+		// :prepare names the mounts and reads none of their artifacts, and it
+		// admits no run.
 		requireEntries(t, f.record, f.entry(OperationPrepare, knowsPermitted))
 	})
 	t.Run("submit", func(t *testing.T) {
@@ -372,6 +393,118 @@ func TestAnAdmitIsRecordedWithEverythingItRestsOn(t *testing.T) {
 		want.Run = &controlstate.DecisionRun{ID: runID}
 		requireEntries(t, f.record, want)
 	})
+}
+
+// Every mount of the request is named in its place, also one that ES never came
+// to, and the evidence of each is recorded with that mount and no other.
+func TestEachMountIsRecordedInItsPlace(t *testing.T) {
+	targets := []string{"/execution/mounts/c", "/execution/mounts/a", "/execution/mounts/b"}
+	for failing := range len(targets) + 1 {
+		f := newDecisionFixtureOf(t, newTrustRecheckFixtureWithMountArtifacts(t, len(targets), targets...))
+		if failing < len(targets) {
+			f.arsFailing("/v1/blobs/"+f.mounts[failing].discovery.Payload.Digest+":bytes", http.StatusInternalServerError)
+		}
+		runID, refusal := f.run(OperationSubmit)
+		want := f.entry(OperationSubmit, knowsPermitted)
+		for index, target := range targets {
+			// ES has read the evidence of the mount whose payload it did not
+			// get, and the owner's rules have permitted it.
+			known := knowsMountPermitted
+			if index > failing {
+				known = knowsPermitted
+			}
+			f.mount = f.mounts[index]
+			of := f.entry(OperationSubmit, known)
+			want.Mounts[index] = of.Mounts[index]
+			want.Policy.Permits = append(want.Policy.Permits, of.Policy.Permits[2:]...)
+			if want.Mounts[index].TargetPath != target {
+				t.Fatalf("control: mount %d is at %q, want %q", index, want.Mounts[index].TargetPath, target)
+			}
+		}
+		if failing < len(targets) {
+			assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codePayloadUnavailable)
+			want = refusedAt(want, "mounts", refusal.Status, refusal.Code, refusal.Message)
+		} else if refusal != nil {
+			t.Fatal(refusal)
+		} else {
+			want.Run = &controlstate.DecisionRun{ID: runID}
+		}
+		requireEntries(t, f.record, want)
+	}
+}
+
+// The limits in an entry are the ones that Nomad gets with the job, whether the
+// request names them or not. A run without a time limit has no timeout_seconds.
+func TestAnEntryNamesTheLimitsThatTheJobGets(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		agent     bool
+		timeout   int
+		resources *ExecutionResources
+		want      string
+	}{
+		{"none asked for", false, 0, nil, `{"cpu_mhz":10,"memory_mb":128}`},
+		{"all asked for", false, 7, &ExecutionResources{CPU: 250, MemoryMB: 64}, `{"cpu_mhz":250,"memory_mb":64,"timeout_seconds":7}`},
+		{"the owner's maxima", true, 0, nil, `{"cpu_mhz":1500,"memory_mb":2048,"timeout_seconds":900}`},
+		{"less than the owner's maxima", true, 7, &ExecutionResources{CPU: 250, MemoryMB: 64}, `{"cpu_mhz":250,"memory_mb":64,"timeout_seconds":7}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			run := newAgentRun(t, false)
+			if !test.agent {
+				run.request.Invocation.Annotations = nil
+			}
+			run.request.TimeoutSeconds, run.request.Resources = test.timeout, test.resources
+			record, err := controlstate.Open(context.Background(), newTestStateDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer record.Close()
+			run.service.decisions = record
+			if _, refusal := run.service.Prepare(testCallerContext(), run.request); refusal != nil {
+				t.Fatal(refusal)
+			}
+			run.submit(t)
+			var job struct {
+				Job struct {
+					TaskGroups []struct {
+						Tasks []struct {
+							Config    struct{ Args []string }
+							Resources struct{ CPU, MemoryMB int }
+						}
+					}
+				}
+			}
+			if err := json.Unmarshal(run.submitted[0], &job); err != nil {
+				t.Fatal(err)
+			}
+			task := job.Job.TaskGroups[0].Tasks[0]
+			at := slices.Index(task.Config.Args, "--timeout-seconds") + 1
+			if at == 0 {
+				t.Fatalf("the job has no time limit argument: %q", task.Config.Args)
+			}
+			got := fmt.Sprintf(`{"cpu_mhz":%d,"memory_mb":%d,"timeout_seconds":%s}`, task.Resources.CPU, task.Resources.MemoryMB, task.Config.Args[at])
+			if got = strings.Replace(got, `,"timeout_seconds":0}`, "}", 1); got != test.want {
+				t.Fatalf("the job gets %s, want %s", got, test.want)
+			}
+			entries := 0
+			if err := record.Decisions(context.Background(), 0, func(stored controlstate.StoredDecision) error {
+				entries++
+				if got := string(fieldValue(t, stored.Entry, "limits")); got != test.want {
+					t.Errorf("entry %d has the limits %s, want %s", stored.Sequence, got, test.want)
+				}
+				// The run asks for no network.
+				if bytes.Contains(stored.Entry, []byte("egress_lane")) {
+					t.Errorf("entry %d names an egress lane: %s", stored.Sequence, stored.Entry)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if entries != 2 {
+				t.Fatalf("the record holds %d entries, want one of each request", entries)
+			}
+		})
+	}
 }
 
 // A run that ES admitted and then did not start gets a second entry with its
@@ -435,6 +568,77 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 		after.Trust = nil
 		requireEntries(t, f.record, admit, refusedAt(after, "trust_recheck", refusal.Status, refusal.Code, refusal.Message))
 	})
+	// The admit is on the disk, and then the Submit has ended: its caller has
+	// left, or its time is over because the disk was slow. ES starts no run.
+	for name, ended := range map[string]struct {
+		cause   error
+		message string
+	}{
+		"the caller leaves": {context.Canceled, "the request ended before ES sent the run to Nomad, so no run was started: submit again"},
+		"the time is over":  {context.DeadlineExceeded, "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"},
+	} {
+		for _, mounts := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s/%d mounts", name, mounts), func(t *testing.T) {
+				f := newDecisionFixture(t)
+				ctx, end := context.WithCancelCause(f.context())
+				f.service.decisions = scriptedRecord{f.record, func(context.Context, controlstate.Decision) error {
+					end(ended.cause)
+					return nil
+				}}
+				request := f.request
+				request.Invocation.Mounts = request.Invocation.Mounts[:mounts]
+				_, refusal := f.service.Submit(ctx, request)
+				if refusal == nil || refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed || refusal.Message != ended.message {
+					t.Fatalf("ES answered %+v", refusal)
+				}
+				if f.nomad.count() != 0 {
+					t.Error("ES sent Nomad the job of a Submit that had ended")
+				}
+				admit, after := admitted(t, f)
+				if mounts == 0 {
+					// Without the mount, the rules permitted the run and its network only.
+					policy := *admit.Policy
+					policy.Permits = policy.Permits[:2]
+					admit.Mounts, after.Mounts = nil, nil
+					admit.Policy, after.Policy = &policy, &policy
+				}
+				requireEntries(t, f.record, admit, refusedAt(after, "staging", refusal.Status, refusal.Code, refusal.Message))
+			})
+		}
+		// The disk is slow later, when ES stores the newer trust floor that
+		// its second trust read brought.
+		t.Run(name+"/trust floor", func(t *testing.T) {
+			f := newDecisionFixture(t)
+			attachTrustFloor(t, f.service, newTestStateDir(t))
+			newer := f.revoking(func(trust *egscontract.RuntimeTrustPolicy) {
+				trust.ArtifactPolicy.RevokedArtifacts = []string{labeledDigest("99")}
+			})
+			f.onNomad("/v1/acl/token/self", func(request *http.Request, next http.RoundTripper) (*http.Response, error) {
+				f.egs.serve(newer)
+				return next.RoundTrip(request)
+			})
+			ctx, end := context.WithCancelCause(f.context())
+			f.service.trustFloor = slowTrustFloor{f.service.trustFloor, func(sequence int64) {
+				if sequence == 2 {
+					end(ended.cause)
+				}
+			}}
+			_, refusal := f.service.Submit(ctx, f.request)
+			if refusal == nil || refusal.Status != http.StatusInternalServerError || refusal.Code != codeSubmissionFailed || refusal.Message != ended.message {
+				t.Fatalf("ES answered %+v", refusal)
+			}
+			if f.nomad.count() != 0 {
+				t.Error("ES sent Nomad the job of a Submit that had ended")
+			}
+			admit, after := admitted(t, f)
+			lists, err := trustListsDigest(newer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after.Trust = &controlstate.DecisionTrust{Sequence: 2, ListsDigest: controlstate.DigestText(lists)}
+			requireEntries(t, f.record, admit, refusedAt(after, "trust_recheck", refusal.Status, refusal.Code, refusal.Message))
+		})
+	}
 	for name, answer := range map[string]func() (*http.Response, error){
 		"nomad breaks the connection": func() (*http.Response, error) { return nil, errors.New("the connection broke") },
 		"nomad cannot be reached": func() (*http.Response, error) {
@@ -455,6 +659,65 @@ func TestWhatStopsAnAdmittedRunIsRecordedAfterItsAdmit(t *testing.T) {
 			requireEntries(t, f.record, admit, after)
 		})
 	}
+}
+
+// A Submit can also end before its admit. The record then holds one refusal,
+// at the step that it ended in, with the answer that ES gives: when the time is
+// over, that is the answer of a step that could not finish in it.
+func TestASubmitThatEndsBeforeItsAdmitIsRecordedAsRefused(t *testing.T) {
+	const left = "the request ended before ES sent the run to Nomad, so no run was started: submit again"
+	const late = "ES ran out of time before it sent the run to Nomad, so no run was started: submit again, with fewer files in the mounts if this repeats"
+	for _, test := range []struct {
+		name    string
+		cause   error
+		inNomad bool
+		status  int
+		code    string
+		message string
+	}{
+		{"the caller leaves before ES judges the request", context.Canceled, false, http.StatusInternalServerError, codeSubmissionFailed, left},
+		{"the time is over before ES judges the request", context.DeadlineExceeded, false, http.StatusInternalServerError, codeSubmissionFailed, late},
+		{"the caller leaves while ES asks Nomad", context.Canceled, true, http.StatusInternalServerError, codeSubmissionFailed, left},
+		{"the time is over while ES asks Nomad", context.DeadlineExceeded, true, http.StatusServiceUnavailable, codeExecutionRuntimeUnavailable, "execution runtime is unavailable"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newDecisionFixture(t)
+			ctx, end := context.WithCancelCause(f.context())
+			defer end(nil)
+			known, stage := knowsRequest, "request"
+			if test.inNomad {
+				known, stage = knowsMountPermitted, "nomad_access"
+				f.onNomad("/v1/acl/token/self", func(*http.Request, http.RoundTripper) (*http.Response, error) {
+					end(test.cause)
+					return nil, test.cause
+				})
+			} else {
+				end(test.cause)
+			}
+			_, refusal := f.service.Submit(ctx, f.request)
+			if refusal == nil || refusal.Status != test.status || refusal.Code != test.code || refusal.Message != test.message {
+				t.Fatalf("ES answered %+v, want %d %s %q", refusal, test.status, test.code, test.message)
+			}
+			if f.nomad.count() != 0 {
+				t.Error("ES sent Nomad the job of a Submit that had ended")
+			}
+			requireEntries(t, f.record, refusedAt(f.entry(OperationSubmit, known), stage, test.status, test.code, test.message))
+			assertDirectoryEmpty(t, f.stagingRoot)
+		})
+	}
+}
+
+// slowTrustFloor is a trust floor on a disk that takes its time: stored runs
+// after each new floor is stored and before ES goes on.
+type slowTrustFloor struct {
+	controlstate.Store
+	stored func(sequence int64)
+}
+
+func (s slowTrustFloor) RaiseFloor(ctx context.Context, name controlstate.FloorName, revision, value int64, digest [32]byte) (controlstate.Floor, error) {
+	floor, err := s.Store.RaiseFloor(ctx, name, revision, value, digest)
+	s.stored(value)
+	return floor, err
 }
 
 // scriptedRecord lets a test look at each entry before it is stored, or stop
@@ -586,7 +849,7 @@ func TestARequestWhoseCallerLeftIsStillRecorded(t *testing.T) {
 }
 
 // ES says in its log which entry it stored, with the entry's hash, so that a
-// log kept elsewhere shows a record that was changed or cut later.
+// log kept elsewhere can show that the record was changed or cut later.
 func TestTheLogNamesEachEntryAndItsHash(t *testing.T) {
 	f := newDecisionFixture(t)
 	logs := captureLog(t)
@@ -632,12 +895,16 @@ func TestESSaysInItsLogWhenTheRecordIsNearlyFull(t *testing.T) {
 		{controlstate.DecisionRoom{Record: 98_999, Caller: plenty}, ""},
 		{controlstate.DecisionRoom{Record: 1_000, Caller: plenty}, fmt.Sprintf(recordLine, "1000")},
 		{controlstate.DecisionRoom{Record: 0, Caller: plenty}, fmt.Sprintf(recordLine, "0")},
+		{controlstate.DecisionRoom{Record: -1, Caller: plenty}, ""},
+		{controlstate.DecisionRoom{Record: -1_000, Caller: plenty}, fmt.Sprintf(recordLine, "0")},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 11_000}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 10_000}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 9_001}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 9_000}, fmt.Sprintf(callerLine, "9000")},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 8_999}, ""},
 		{controlstate.DecisionRoom{Record: 500_000, Caller: 0}, fmt.Sprintf(callerLine, "0")},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: -1}, ""},
+		{controlstate.DecisionRoom{Record: 500_000, Caller: -1_000}, fmt.Sprintf(callerLine, "0")},
 	} {
 		t.Run(fmt.Sprintf("%d and %d", test.room.Record, test.room.Caller), func(t *testing.T) {
 			f := newDecisionFixture(t)
@@ -712,18 +979,19 @@ func (r roomyRecord) AppendDecision(ctx context.Context, decision controlstate.D
 	return stored, r.room, err
 }
 
-// The record holds no text that a caller chose. Each request here carries the
+// The record holds no free text of a caller. Each request here carries the
 // canary in one place that ES's answer quotes or could quote.
-func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
+func TestTheRecordHoldsNoFreeTextOfTheCaller(t *testing.T) {
 	const canary = "CANARY_41c9"
-	// The messages that quote the request: what the record holds, and the quote
-	// that only the answer has after it.
-	quoting := map[string][2]string{
-		"environment key":   {"environment key is not allowed by the runtime interface", ": " + canary},
-		"malformed env key": {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`},
-		"reserved env key":  {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary},
-		"runtime profile":   {"unsupported runtime profile", ` "` + canary + `"`},
-		"mount target":      {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary},
+	// The messages that quote the request: the quote, which only the answer has,
+	// and what stands before and after it, which the record holds too.
+	quoting := map[string]struct{ before, quote, after string }{
+		"environment key":   {"environment key is not allowed by the runtime interface", ": " + canary, ""},
+		"malformed env key": {"environment key must be ASCII letters, digits and underscores, not starting with a digit", `: "` + canary + `-"`, ""},
+		"reserved env key":  {"environment key is reserved for runtime identity or control-plane use", ": EXEC_" + canary, ""},
+		"runtime profile":   {"unsupported runtime profile", ` "` + canary + `"`, ""},
+		"mount target":      {"mount target_path is not declared by the runtime interface", ": /execution/mounts/" + canary, ""},
+		"long env entry":    {"environment entry", " APP_MODE", " is longer than 131071 bytes, which Linux cannot start a program with: put the value in a mount"},
 	}
 	for name, change := range map[string]func(*PrepareRequest){
 		"schema version":    func(r *PrepareRequest) { r.SchemaVersion = canary },
@@ -736,6 +1004,9 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 		"malformed env key": func(r *PrepareRequest) { r.Invocation.Env = map[string]string{canary + "-": "x"} },
 		"reserved env key":  func(r *PrepareRequest) { r.Invocation.Env = map[string]string{"EXEC_" + canary: "x"} },
 		"env value":         func(r *PrepareRequest) { r.Invocation.Env = map[string]string{"APP_MODE": canary + "${env}"} },
+		"long env entry": func(r *PrepareRequest) {
+			r.Invocation.Env = map[string]string{"APP_MODE": canary + strings.Repeat("x", maxProcessStringBytes)}
+		},
 		"runtime profile": func(r *PrepareRequest) {
 			r.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: canary}
 		},
@@ -768,8 +1039,8 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 				}
 				if want, quotes := quoting[name]; quotes {
 					answer := recordedEntries(t, f.record)[0].Answer
-					if refusal == nil || refusal.Message != want[0]+want[1] || answer == nil || answer.Message != want[0] {
-						t.Errorf("ES answered %+v and recorded %+v, want the message %q, with %q after it in the answer alone", refusal, answer, want[0], want[1])
+					if refusal == nil || refusal.Message != want.before+want.quote+want.after || answer == nil || answer.Message != want.before+want.after {
+						t.Errorf("ES answered %+v and recorded %+v, want the message %q, with %q after its first %d bytes in the answer alone", refusal, answer, want.before+want.after, want.quote, len(want.before))
 					}
 				}
 			})
@@ -777,43 +1048,36 @@ func TestTheRecordHoldsNoTextTheCallerChose(t *testing.T) {
 	}
 }
 
-// The check of a digest's form lets white space around it pass. The entry holds
-// the digest alone, so that space brings no text of the caller into the record,
-// and no amount of it keeps a request out.
-func TestTheRecordHoldsADigestWithoutTheSpaceAroundIt(t *testing.T) {
+// ES refuses a digest with white space around it, and the entry then names no
+// artifact by it. So that space brings no text of the caller into the record,
+// and no amount of it keeps the refusal out. ES looks at the digest of a mount
+// once it has verified the artifact.
+func TestADigestWithSpaceAroundItIsRefusedAndNotRecorded(t *testing.T) {
 	for name, space := range map[string]string{
 		"a little": " \t \t\t\n\u2003\u2028\u00a0",
 		"a lot":    strings.Repeat(" ", controlstate.MaxDecisionBytes+1),
 		"escaped":  strings.Repeat("\u2028", controlstate.MaxDecisionBytes/6+1),
 	} {
-		for _, operation := range []string{OperationPrepare, OperationSubmit} {
-			t.Run(name+"/artifact/"+operation, func(t *testing.T) {
-				for _, around := range [][2]string{{space, ""}, {"", space}} {
-					f := newDecisionFixture(t)
-					f.request.Invocation.ArtifactDigest = around[0] + f.request.Invocation.ArtifactDigest + around[1]
-					f.arsFailing("/v1/artifacts/"+f.request.Invocation.ArtifactDigest+"/discovery", http.StatusNotFound)
-					_, refusal := f.run(operation)
-					assertAdmissionError(t, refusal, http.StatusServiceUnavailable, codeArtifactEvidenceUnavailable)
-					requireEntries(t, f.record, refusedAt(f.entry(operation, knowsTrust), "artifact", refusal.Status, refusal.Code, "artifact evidence is unavailable"))
-				}
-			})
-			t.Run(name+"/mount/"+operation, func(t *testing.T) {
-				for _, around := range [][2]string{{space, ""}, {"", space}} {
-					f := newDecisionFixture(t)
-					source := &f.request.Invocation.Mounts[0].Source
-					source.ArtifactDigest = around[0] + source.ArtifactDigest + around[1]
-					runID, refusal := f.run(operation)
-					if refusal != nil {
-						t.Fatal(refusal)
+		for _, test := range []struct {
+			field, stage string
+			known        int
+			digestOf     func(*PrepareRequest) *string
+		}{
+			{"invocation.artifact_digest", "request", knowsRequest, func(r *PrepareRequest) *string { return &r.Invocation.ArtifactDigest }},
+			{"mount source.artifact_digest", "artifact", knowsPublisher, func(r *PrepareRequest) *string { return &r.Invocation.Mounts[0].Source.ArtifactDigest }},
+		} {
+			for _, operation := range []string{OperationPrepare, OperationSubmit} {
+				t.Run(name+"/"+test.field+"/"+operation, func(t *testing.T) {
+					for _, around := range [][2]string{{space, ""}, {"", space}} {
+						f := newDecisionFixture(t)
+						digest := test.digestOf(&f.request)
+						*digest = around[0] + *digest + around[1]
+						_, refusal := f.run(operation)
+						assertAdmissionError(t, refusal, http.StatusBadRequest, codeInvalidRequest)
+						requireEntries(t, f.record, refusedAt(f.entry(operation, test.known), test.stage, refusal.Status, refusal.Code, test.field+" must be a labeled sha256 digest"))
 					}
-					want := f.entry(operation, knowsPermitted)
-					if operation == OperationSubmit {
-						want = f.entry(operation, knowsMountPermitted)
-						want.Run = &controlstate.DecisionRun{ID: runID}
-					}
-					requireEntries(t, f.record, want)
-				}
-			})
+				})
+			}
 		}
 	}
 }
@@ -919,8 +1183,7 @@ func TestTheRecordedArtifactTypeIsAShortName(t *testing.T) {
 func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	f := newDecisionFixture(t)
 	longestID := "spiffe://" + strings.Repeat("i", 2048-len("spiffe://"))
-	const longestGrantValueBytes = 256 // the longest signer key ID that es/config takes in a grant
-	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: strings.Repeat("k", longestGrantValueBytes)}
+	facts := workloadGrantEvidenceFacts{publisherPrincipal: longestID, signerKeyID: longestSignerKeyID(t)}
 	judge := func(d *decision) {
 		d.evidenceRead(labeledDigest("e1"))
 		d.evidenceVerified(strings.Repeat("t", 128), facts, true)
@@ -928,14 +1191,17 @@ func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 			t.Fatal("control: the longest type is left out")
 		}
 	}
-	d := &decision{record: f.record, known: f.entry(OperationSubmit, knowsProfile)}
+	d := &decision{record: f.record, known: f.entry(OperationSubmit, knowsTrust)}
 	d.known.Caller = longestID
 	d.artifact(labeledDigest("a1"))
 	judge(d)
-	for range maxRuntimeMounts {
-		d.mount(labeledDigest("a1"))
+	d.mounts(longestMounts(t))
+	for index := range maxRuntimeMounts {
+		d.judgeMount(index)
 		judge(d)
 	}
+	d.profile(runtimeProfileDefaultStaticScript, runLimits{timeoutSeconds: esconfig.MaximumRunLimit, cpu: esconfig.MaximumRunLimit, memoryMB: esconfig.MaximumRunLimit})
+	d.lane(strings.Repeat("l", 63))
 	rules := make([]string, ownerpolicy.MaxRules)
 	for i := range rules {
 		rules[i] = fmt.Sprintf("%064d", i)
@@ -961,6 +1227,58 @@ func TestTheLongestEntryFitsTheRecord(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// longestMounts are as many mounts as a request can have, each at a target path
+// that is as long as ES takes and holds characters that JSON writes in six
+// bytes each.
+func longestMounts(t *testing.T) []RuntimeMount {
+	t.Helper()
+	at := func(index, length int) RuntimeMount {
+		target := fmt.Sprintf("%s/%d", runtimeMountRoot, index)
+		for len(target) < length {
+			target += "/" + strings.Repeat("\x01", min(255, length-len(target)-1))
+		}
+		return RuntimeMount{Source: MountSource{ArtifactDigest: labeledDigest("a1")}, TargetPath: target, ReadOnly: true}
+	}
+	var longest, longer []RuntimeMount
+	for index := range maxRuntimeMounts {
+		longest = append(longest, at(index, 512))
+		longer = append(longer, at(index, 513))
+	}
+	if err := validateRuntimeMounts(longest); err != nil {
+		t.Fatalf("control: mounts at the longest target paths: %+v", err)
+	}
+	for _, mount := range longer {
+		if validateRuntimeMounts([]RuntimeMount{mount}) == nil {
+			t.Fatal("control: ES takes a longer target path")
+		}
+	}
+	return longest
+}
+
+// longestSignerKeyID is a signer key ID of 256 bytes, the most that es/config
+// lets a workload grant name.
+func longestSignerKeyID(t *testing.T) string {
+	t.Helper()
+	validate := func(keyID string) error {
+		return esconfig.WorkloadGrantsConfig{Rules: []esconfig.WorkloadGrantRuleConfig{{
+			ID:                 "longest",
+			PublisherPrincipal: "spiffe://" + callerauth.TrustDomain + "/operator/local",
+			CallerPrincipal:    "spiffe://" + callerauth.TrustDomain + "/operator/local",
+			SignerKeyID:        keyID,
+			ArtifactType:       "static-script",
+			RuntimeProfile:     esconfig.WorkloadGrantRuntimeProfileDefault,
+		}}}.Validate("grants")
+	}
+	longest := strings.Repeat("k", 256)
+	if err := validate(longest); err != nil {
+		t.Fatalf("control: a grant with a signer key ID of %d bytes: %v", len(longest), err)
+	}
+	if validate(longest+"k") == nil {
+		t.Fatalf("control: a grant can name a signer key ID longer than %d bytes", len(longest))
+	}
+	return longest
 }
 
 // NewService opens the record in the installation database and names the
@@ -1042,13 +1360,19 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + key`,
 			`quotingRequestError(quoted): ": " + mount.TargetPath`,
+			`quotingRequestError(quoted): " " + key`,
 			// A status number of a dependency's answer.
 			`fetchPayloadBytesWithin: "artifact payload read returned status %d" of fetchErr.status`,
-			`fetchAllocation: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchJob: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchProjectedAllocation: "execution runtime returned status %d" of response.StatusCode`,
 			`fetchTaskLogs: "execution logs returned status %d" of response.StatusCode`,
 			`stopJob: "execution cancel returned status %d" of response.StatusCode`,
+			// The name of a field, and a limit of ES or of its owner.
+			`aboveRunLimitError: "%s must be at most %d" of field`,
+			`resourceLimitExceededError: "%s is above the owner's maximum for runtime profile agent/v1: ask for at most %d" of field, maximum`,
+			// Why a log may have parts missing: one of two fixed texts, and no
+			// answer to a prepare or a submit.
+			`logsIncompleteError: reason + ": ask again with ?allow_incomplete=true to get what is there"`,
 			// Another ES error's message, itself one of these.
 			`remapMountArtifactPreparationError: err.Message`,
 			// Errors of functions whose errors are all fixed text
@@ -1057,6 +1381,9 @@ func TestEveryMessageThatIsNotFixedIsKnown(t *testing.T) {
 			`resolveExecutionForSubmit: reservedErr.Error()`,
 			`resolveRuntimeMounts: archiveErr.Error()`,
 			`validateRuntimeMounts: err.Error()`,
+			// One of the fixed messages for a Submit that has ended
+			// (requireFixedErrors).
+			`requestEndedSubmissionError: message`,
 		}
 		sortedWant := append([]string(nil), want...)
 		slices.Sort(sortedWant)
@@ -1166,7 +1493,7 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 					}
 					for i := range signature.Params().Len() {
 						switch signature.Params().At(i).Name() {
-						case "message":
+						case "message", "before", "after":
 							add(function.Name.Name, node.Args[i])
 						case "quoted":
 							if text := message(node.Args[i]); text != "" {
@@ -1187,12 +1514,28 @@ func messagesNotFixed(t *testing.T, pkg *typedProductionPackage) []string {
 }
 
 // requireFixedErrors requires that every error made in the files whose errors
-// become messages is fixed text, a format that takes in nothing but constants.
+// become messages is fixed text, a format that takes in nothing but constants,
+// and that the message for a Submit that has ended is one of fixed ones.
 func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 	t.Helper()
-	made := 0
+	made, endings := 0, 0
 	for name, file := range pkg.files {
 		base := filepath.Base(name)
+		for _, declaration := range file.Decls {
+			if function, ok := declaration.(*ast.FuncDecl); ok && function.Name.Name == "requestEndedSubmissionError" {
+				ast.Inspect(function, func(node ast.Node) bool {
+					assignment, ok := node.(*ast.AssignStmt)
+					if !ok || types.ExprString(assignment.Lhs[0]) != "message" {
+						return true
+					}
+					endings++
+					if len(assignment.Rhs) != 1 || pkg.info.Types[assignment.Rhs[0]].Value == nil {
+						t.Errorf("%s: a text for a Submit that has ended is not fixed", base)
+					}
+					return true
+				})
+			}
+		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			call, ok := node.(*ast.CallExpr)
 			if !ok {
@@ -1210,7 +1553,7 @@ func requireFixedErrors(t *testing.T, pkg *typedProductionPackage) {
 			return true
 		})
 	}
-	if made < 30 {
-		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go", made)
+	if made < 30 || endings != 3 {
+		t.Errorf("control: read %d errors in mounts.go and runtimeidentity.go and %d texts for a Submit that has ended", made, endings)
 	}
 }

@@ -448,9 +448,8 @@ that emits `<private execution value redacted>` for content-bearing formatting.
 
 Current successful Submit always constructs `authority_handoff`. Its current
 semantic plan therefore has no applicability flag: structural presence means
-applicable. The optional Codex credential-location subcomponent retains its
-real applicability flag. The unwired reliable witness/model and SQLite masks
-are unchanged. The new producer resolves current authority category 14 as
+applicable. The unwired reliable witness/model and SQLite masks are
+unchanged. The new producer resolves current authority category 14 as
 applicable. The generic model's allowance for future execution-kind
 inapplicability is not current Submit truth or runtime authority.
 
@@ -520,14 +519,15 @@ For the current static-script kind, the named validation-to-category map is:
 | `EnvironmentAdditions` | Exact effective environment key/value map after current precedence, including required platform/Vault keys coherent with plan and authority; empty caller additions are concrete. No trim/casefold of effective keys. |
 | `Mounts` | Ordered one-to-one mount plan/material pairing, requested/verified signed artifact equality, signed payload digest versus captured compressed bytes, existing bounded parser revalidation and ordered parsed-entry equality. Empty list remains concrete. |
 | `NetworkPosture` | Concrete admitted network-access flag. |
-| `AuthorityHandoffApplicability` | Current unconditional authority plan and coherent profile, Vault reference, optional Codex credential location, and captured trust flags; category is always resolved. |
+| `AuthorityHandoffApplicability` | Current unconditional authority plan and coherent profile, Vault reference, and captured trust flags; category is always resolved. |
 
 Runtime-support digest/bytes, runtime-identity tmpfs size, fixed job envelope,
 and trust presence/bytes are mandatory additional effect-shaping checks; they
 do not add model categories or change its masks. The builder applies the
 existing aggregate captured-material budget first. It revalidates each
 already captured compressed mount sequentially with the existing governed
-mount parser and the same per-mount and aggregate body/stream limits, and
+mount parser and the same per-mount and aggregate body/stream limits and shared
+file-and-folder limit, and
 compares ordered parsed names, kinds, full normalized modes, content lengths
 and bytes. It does not refetch, reread signed evidence, write staging, invent
 a signed digest, run a third archive interpreter, or reinterpret a stored name
@@ -608,7 +608,7 @@ The eighteen top-level fields and complete nested record field IDs are:
 | `11` map | Exact effective semantic environment key/value strings. |
 | `12` sequence of mount records | Each mount: `1` requested artifact digest; `2` signature-verified returned artifact digest; `3` signed payload digest; `4` source-normalized target string; `5` read-only boolean; `6` compressed material descriptor; `7` ordered sequence of parsed-entry records. Each entry: `1` once-normalized name string; `2` kind string (`directory` or `regular`); `3` full normalized mode integer; `4` content material descriptor. |
 | `13` boolean | Admitted network-access flag. |
-| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` Codex credential-location record; `4` workload Vault record; `5` workload-zone Vault config digest; `6` trust-flag record. Codex record: `1` state (present or inapplicable), and only when present `2` CLI path, `3` credential source, `4` Vault secret path, `5` Vault secret field (strings). Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |
+| `14` authority record | `1` applicability state (present for current Submit); `2` runtime profile name; `3` workload Vault record; `4` workload-zone Vault config digest; `5` trust-flag record. Vault record: `1` mode, `2` address, `3` auth mount, `4` auth role, `5` JWT audience (strings). Trust-flag record: `1` Vault-CA present and `2` combined-TLS present (booleans). |
 | `15` record | `1` captured runtime-support digest string; `2` captured support material descriptor. |
 | `16` integer | Runtime-identity tmpfs size in **bytes**. |
 | `17` job-envelope record | `1` job type, `2` group name, `3` group count, `4` task name, `5` driver, `6` user (strings except count integer); `7` privileged boolean; `8` ordered security-option sequence of strings; `9` restart record; `10` reschedule record. Restart record: `1` attempts integer, `2` mode string, `3` interval integer in **nanoseconds**, `4` delay integer in **nanoseconds**. Reschedule record: `1` attempts integer, `2` unlimited boolean, `3` delay integer in **nanoseconds**, `4` delay-function string, `5` max-delay integer in **nanoseconds**. |
@@ -700,10 +700,9 @@ and image reference; (5) artifact and payload digests; (6) derivation digest
 and output ID; (7) executable and ordered runtime arguments. ID8 is the
 semantic-environment map; ID9 is ordered mounts, each count-5 with requested
 artifact, verified artifact, signed payload digest, normalized target and
-read-only bool. ID10 is network bool; ID11 authority count-14; ID12 support
+read-only bool. ID10 is network bool; ID11 authority count-9; ID12 support
 digest; ID13 identity tmpfs u64; ID14 job envelope count-17. Authority
-leaves, in order, are profile, Codex applicability, CLI path, credential
-source, Vault secret path/field, Vault mode/address/auth mount/auth role/JWT
+leaves, in order, are profile, Vault mode/address/auth mount/auth role/JWT
 audience, zone-config digest and CA/TLS applicability. Job leaves, in order,
 are job/group/count/task/driver/user/privileged/security-option sequence,
 restart attempts/mode/interval/delay and reschedule attempts/unlimited/delay/
@@ -983,7 +982,7 @@ missing, revoked or mixed keys and unauthorized callers remain nondisclosing
 refusals. A refused unmarked first-effect cut withholds run/receipt and
 reports denied or unavailable while its
 earlier acknowledged or uncertain write disposition remains accurate. A retry
-that attempts no cut, such as recovery or a stamped-but-unmarked retry,
+that attempts no cut, such as recovery or the retry of a marked claim,
 returns the stored run to its authenticated original caller and sends no
 trust request.
 
@@ -1128,7 +1127,7 @@ Section 18 selects the retention rule, tombstones and garbage collection of cust
 
 Current submit without the new key remains valid current behavior. Current no-key submit does not gain reliable replay or recovery claims.
 
-Reliable Coordinator-backed dispatch must use the future explicit opt-in. `control-plane-normal-shell/v1` remains unchanged. Current submit, status, logs, result, cancel, `authority_handoff`, and `outcome_evidence` compatibility remain unchanged by this tranche.
+Reliable Coordinator-backed dispatch must use the future explicit opt-in. Current submit, status, logs, result, cancel, `authority_handoff`, and `outcome_evidence` compatibility remain unchanged by this tranche.
 
 Selected target (section 18): once keyed submit is commissioned and proven on the native target, a submit body without `reliable_submit` is refused. The statements above describe current behavior until that change.
 
@@ -1210,7 +1209,7 @@ Disabling the future reliable mode must fail closed for reliable dispatch, not s
 
 Current `POST /v1/executions:prepare` remains the current bounded preflight surface. This tranche does not select a reliable prepare variant, claim creation during prepare, `run_id` allocation during prepare, persistence during prepare, or prepare-to-submit claim transfer.
 
-Current CP/demo and `control-plane-normal-shell/v1` compatibility remains unchanged. Current CP and IM consumers may ignore the additive reliable-submit sub-declaration, while future reliable clients must require it explicitly. CP and IM compatibility evidence does not make CP or IM part of the target autonomous-development topology.
+Current consumers may ignore the additive reliable-submit sub-declaration, while future reliable clients must require it explicitly. IM compatibility evidence does not make IM part of the target autonomous-development topology.
 
 ## 14. Safe Projection And Privacy
 
@@ -1242,9 +1241,10 @@ one-document because no rule bounds Nomad's echo of the job, which carries
 ES's own job fields and environment entries besides caller-environment
 aggregates (those are bounded by the 256 KiB `:prepare` and `:submit` request
 body); and
-successful authenticated public Logs remain unbounded opaque workload output.
+successful authenticated public Logs are opaque workload output of at most
+64 MiB (contracts.md section 8).
 Non-success Nomad bodies are not public or ordinary-log diagnostics. B2 does
-not select a universal provider-response or workload-output limit.
+not select a universal provider-response limit.
 `preparedAdmission` is fixed-redacted under ordinary formatting and remains
 `{}` under ordinary JSON; that bounded defense does not cover reflection,
 `unsafe`, malicious same-package code, arbitrary serialization, or secure
@@ -1395,6 +1395,19 @@ The section 10 classes map as follows.
 | expired or unavailable correlation | 410 | the class its tombstone recorded (`accepted`, `rejected` or `unknown`); `unknown` for a key that names another installation | `submit_key_expired` | no |
 | unauthorized | the current caller-authorization refusal | none | none | no claim disclosed |
 
+After a `pending` answer the caller resends the same body and key. The resend
+goes on with the same run where the earlier attempt stopped, also after the
+end of the ES process
+([Operational Handoff](reliable_submit_operational_handoff.md) section 5).
+There is one exception: a claim that was stored for another Nomad or job
+template than ES is set up for now, for example before an upgrade of Nomad. ES
+sends nothing for it and cannot read what became of it, so it answers `pending`
+even if Nomad accepted the job. A claim with a receipt or a recorded refusal
+keeps that answer. Any other one answers `submit_key_expired` with `unknown`
+once it has expired. For such a claim `pending` does not prove that the work
+did not run, so the caller checks that in Nomad before sending it under a new
+key.
+
 A 410 answer does not change on resend; with `unknown`, the caller checks
 whether the work ran before sending it under a new key. Another body under an
 expired key answers 409 `submit_key_conflict`, judged from the intent
@@ -1488,7 +1501,11 @@ execution existed, and a key is never reused.
   receipt on positive proof only. Its timer runs well inside Nomad's
   garbage-collection windows. It sends nothing and adds no claim; it is
   neither a lifecycle store nor a capability probe, and status, logs and
-  results stay projected from Nomad.
+  results stay projected from Nomad. The [run record](run_record.md), which is
+  not implemented either, uses the same pass (its section 6) and changes where
+  they come from once a run has ended or Nomad no longer holds it (its section
+  7). It stays open while the claim can still send the run and the run has no
+  end record (its section 5).
 - Where ES proves that no request byte reached Nomad, because no connection
   was ever obtained, it records that durably and may dispatch again under a
   new first marker with the same `run_id` and job ID. Nomad's register-if-new
@@ -1505,8 +1522,8 @@ Once keyed submit is commissioned and proven on the native target, ES refuses
 a submit body without `reliable_submit` with HTTP 400 `submit_key_required`
 and `submission_outcome: rejected`.
 Until that change, the current-behavior statements of section 13 hold. With it,
-these stop being accepted until the keyed shape widens: the `control-plane-normal-shell/v1`
-profile, `sync` mode, caller mounts, workload network access under a grant,
+these stop being accepted until the keyed shape widens: `sync` mode, caller
+mounts, workload network access under a grant,
 and images other than the installation's pinned image. No caller outside this
 repository uses the submit route (checked 2026-12-10 against
 `governed-execution-bridge-core` and `governed-execution-coordinator`

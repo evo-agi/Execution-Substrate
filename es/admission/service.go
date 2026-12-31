@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -66,13 +67,17 @@ const (
 	codeUnsupportedArtifactType         = "unsupported_artifact_type"
 	codeUnsupportedCapabilities         = "unsupported_capabilities"
 	codeUnsupportedRuntimeProfile       = "unsupported_runtime_profile"
+	codeResourceLimitExceeded           = "resource_limit_exceeded"
 	codePayloadUnavailable              = "payload_unavailable"
 	codeSubmissionFailed                = "submission_failed"
 	codeInvalidRunID                    = "invalid_run_id"
 	codeExecutionNotFound               = "execution_not_found"
 	codeLogsUnavailable                 = "logs_unavailable"
+	codeLogsTooLarge                    = "logs_too_large"
+	codeLogsIncomplete                  = "logs_incomplete"
 	codeResultUnavailable               = "result_unavailable"
 	codeResultNotFound                  = "result_not_found"
+	codeResultTooLarge                  = "result_too_large"
 	codeMountConflict                   = "mount_conflict"
 	codeMountArtifactInvalid            = "mount_artifact_invalid"
 )
@@ -363,8 +368,8 @@ var (
 		"NPM_CONFIG_",
 		// the scheduler's own task variables;
 		"NOMAD_",
-		// the agent CLI the control-plane image installs: its configuration
-		// directory, and the address it sends requests and its credential to;
+		// the Codex CLI and OpenAI clients: the configuration directory, and
+		// the address requests and the credential go to;
 		"CODEX_",
 		"OPENAI_",
 		// Python's package installer and test runner;
@@ -422,14 +427,14 @@ type Error struct {
 	Message string
 	// record is Message without the text it quotes from the request. It goes
 	// into the record of admission decisions in place of Message: that record
-	// holds no text a caller chose. quotingRequestError alone sets it.
+	// holds no free text of a caller. quotingRequestError alone sets it.
 	record string
 }
 
-// quotingRequestError is a 400 whose message ends in quoted, a text of the
-// request. Every message that holds such a text is made here.
-func quotingRequestError(code, message, quoted string) *Error {
-	return &Error{Status: http.StatusBadRequest, Code: code, Message: message + quoted, record: message}
+// quotingRequestError is a 400 whose message has quoted, a text of the request,
+// between before and after. Every message that holds such a text is made here.
+func quotingRequestError(code, before, quoted, after string) *Error {
+	return &Error{Status: http.StatusBadRequest, Code: code, Message: before + quoted + after, record: before + after}
 }
 
 func (e *Error) Error() string {
@@ -776,7 +781,15 @@ func (s *Service) Initialize(ctx context.Context) error {
 // It reads and changes no Service state but the dependency and the key, and
 // it holds no lock. currentTrustModel, Initialize, commission, advance and
 // the confirmation are its callers.
-func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontract.RuntimeTrustPolicy, int64, error) {
+func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (_ egscontract.RuntimeTrustPolicy, _ int64, err error) {
+	// ES logs the reason why it has no trust model. Until the signature has
+	// verified, that reason can quote whoever answers at EGS's address: a name
+	// in a certificate, or any part of the answer.
+	defer func() {
+		if err != nil {
+			err = observability.LogTextError(err)
+		}
+	}()
 	if s.egsClient == nil || s.egsClient.client == nil || s.trustModelVerifier == nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2: no EGS client")
 	}
@@ -803,13 +816,13 @@ func (s *Service) fetchVerifiedNoncedTrustModel(ctx context.Context) (egscontrac
 	if payload.TrustModel.Nonce != nonce {
 		return egscontract.RuntimeTrustPolicy{}, 0, errors.New("trust model v2 answers another nonce")
 	}
-	// CanonicalBytes validates the format, the nonce's spelling, the
-	// sequence's range and the lists before it encodes them.
-	canonical, err := payload.TrustModel.CanonicalBytes()
+	// SignedBytes validates the format, the nonce's spelling, the sequence's
+	// range and the lists before it makes the statement about them.
+	signed, err := payload.TrustModel.SignedBytes()
 	if err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("validate trust model v2: %w", err)
 	}
-	if err := s.trustModelVerifier.verifyDetached(canonical, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
+	if err := s.trustModelVerifier.verifyDetached(signed, payload.KeyID, payload.Algorithm, payload.Signature); err != nil {
 		return egscontract.RuntimeTrustPolicy{}, 0, fmt.Errorf("verify trust model v2: %w", err)
 	}
 	return payload.TrustModel.RuntimeTrust.Normalized(), payload.TrustModel.Sequence, nil
@@ -885,9 +898,11 @@ type admittedTrustSubject struct {
 // admission still fetches artifacts, asks Nomad or stages files stops the run
 // before Nomad has it. A refused main artifact keeps its own code; a refused
 // mount artifact gets 409 mount_artifact_invalid, as at its first check. An
-// unreadable trust model refuses with 503 trust_model_unavailable. Submit
-// always has the main artifact as a subject: none at all is a defect and
-// refuses.
+// unreadable trust model refuses with 503 trust_model_unavailable. The disk
+// can hold the read up while it stores a new trust floor: a Submit that has
+// ended by then is refused here, because Nomad's client would send nothing and
+// ES would answer that the run may have started. Submit always has the main
+// artifact as a subject: none at all is a defect and refuses.
 func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []admittedTrustSubject) *Error {
 	if len(subjects) == 0 || subjects[0].mount {
 		return &Error{
@@ -914,13 +929,16 @@ func (s *Service) recheckTrustBeforeRegister(ctx context.Context, subjects []adm
 			return err
 		}
 	}
+	if ctx.Err() != nil {
+		return requestEndedSubmissionError(ctx, nil)
+	}
 	return nil
 }
 
 // Health asks ARS whether it is ready and asks EGS for the trust model the way
 // an admission does, so TrustModelLoaded says whether an admission could get
 // a trust model now. It asks the record of admission decisions whether it
-// takes entries.
+// knows a reason to take no entry.
 func (s *Service) Health(ctx context.Context) HealthSnapshot {
 	type result struct {
 		ok bool
@@ -989,7 +1007,7 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 	if err := validatePrepareRequest(&req); err != nil {
 		return preparedAdmission{}, err
 	}
-	decision.artifact(strings.TrimSpace(req.Invocation.ArtifactDigest))
+	decision.artifact(req.Invocation.ArtifactDigest)
 
 	trustModel, trustErr := s.currentTrustModel(ctx)
 	if trustErr != nil {
@@ -1023,9 +1041,9 @@ func (s *Service) prepareAdmission(ctx context.Context, req PrepareRequest, inte
 		}
 	}
 
-	// Only the owner's rules read the egress lane that the grant gives: ES
-	// realizes the one lane there is as the network mode that the signed
-	// network_access already selects.
+	// Only the owner's rules and the decision record read the egress lane that
+	// the grant gives: ES realizes the one lane there is as the network mode
+	// that the signed network_access already selects.
 	decision.at(stageNetworkGrant)
 	runtimeProfile, grant, err := s.decideWorkloadGrants(ctx, req, artifact)
 	if err != nil {
@@ -1209,6 +1227,7 @@ func (s *Service) prepareArtifactFromDiscovery(ctx context.Context, req PrepareR
 	if err := validateInvocationAgainstManifest(req.Invocation, artifact.manifest); err != nil {
 		return preparedArtifact{}, err
 	}
+	decisionFrom(ctx).mounts(req.Invocation.Mounts)
 	return artifact, nil
 }
 
@@ -1379,12 +1398,21 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if req.TimeoutSeconds < 0 {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "timeout_seconds must be non-negative"}
 	}
+	if req.TimeoutSeconds > esconfig.MaximumRunLimit {
+		return aboveRunLimitError("timeout_seconds")
+	}
 	if req.Resources != nil {
 		if req.Resources.CPU <= 0 {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "resources.cpu must be greater than 0"}
 		}
 		if req.Resources.MemoryMB < nomadMinimumMemoryMB {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("resources.memory_mb must be at least %d, the least memory Nomad registers a task with", nomadMinimumMemoryMB)}
+		}
+		if req.Resources.CPU > esconfig.MaximumRunLimit {
+			return aboveRunLimitError("resources.cpu")
+		}
+		if req.Resources.MemoryMB > esconfig.MaximumRunLimit {
+			return aboveRunLimitError("resources.memory_mb")
 		}
 	}
 
@@ -1398,7 +1426,18 @@ func validatePrepareRequest(req *PrepareRequest) *Error {
 	if strings.TrimSpace(invocation.OutputID) == "" {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id is required"}
 	}
+	if len(invocation.OutputID) > maxOutputIDBytes {
+		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.output_id is longer than %d bytes: publish the artifact with a shorter output_id", maxOutputIDBytes)}
+	}
 	return nil
+}
+
+func aboveRunLimitError(field string) *Error {
+	return &Error{
+		Status:  http.StatusBadRequest,
+		Code:    codeInvalidRequest,
+		Message: fmt.Sprintf("%s must be at most %d", field, esconfig.MaximumRunLimit),
+	}
 }
 
 // nomadPassesAsWritten reports whether Nomad hands s to the workload exactly
@@ -1458,6 +1497,18 @@ const nomadRewrittenText = "must be in Unicode Normalization Form C, use only co
 // Nomad for good.
 const nomadMinimumMemoryMB = 10
 
+// maxProcessStringBytes is the longest single argument, and the longest single
+// environment entry (key, equals sign and value), that Linux starts a program
+// with: 32 pages of 4 KiB less the closing NUL (MAX_ARG_STRLEN). ES would
+// accept, stage and register a run with a longer one, and the run could never
+// start.
+const maxProcessStringBytes = 131071
+
+// maxOutputIDBytes bounds invocation.output_id. Nomad puts job meta in the
+// environment of the run's processes, so without a bound a run whose output ID
+// is longer than Linux takes there would be registered and never start.
+const maxOutputIDBytes = 256
+
 func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest Manifest) *Error {
 	if manifest.ArtifactDigest != invocation.ArtifactDigest {
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "artifact digest mismatch between request and manifest"}
@@ -1469,6 +1520,9 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 		return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.output_id " + nomadEvaluatedText}
 	}
 	for _, arg := range invocation.Argv {
+		if len(arg) > maxProcessStringBytes {
+			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: fmt.Sprintf("invocation.argv has an argument longer than %d bytes, which Linux cannot start a program with: put the data in a mount", maxProcessStringBytes)}
+		}
 		if !nomadPassesAsWritten(arg) {
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.argv " + nomadEvaluatedText}
 		}
@@ -1485,13 +1539,16 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 			return &Error{Status: http.StatusBadRequest, Code: codeInvalidRequest, Message: "invocation.env " + nomadEvaluatedText}
 		}
 		if !isPortableEnvironmentKey(key) {
-			return quotingRequestError(codeInvalidRequest, "environment key must be ASCII letters, digits and underscores, not starting with a digit", fmt.Sprintf(": %q", key))
+			return quotingRequestError(codeInvalidRequest, "environment key must be ASCII letters, digits and underscores, not starting with a digit", fmt.Sprintf(": %q", key), "")
 		}
 		if isReservedRuntimeEnvKey(key) {
-			return quotingRequestError(codeInvalidRequest, "environment key is reserved for runtime identity or control-plane use", ": "+key)
+			return quotingRequestError(codeInvalidRequest, "environment key is reserved for runtime identity or control-plane use", ": "+key, "")
 		}
 		if _, ok := allowedEnv[key]; !ok {
-			return quotingRequestError(codeInvalidRequest, "environment key is not allowed by the runtime interface", ": "+key)
+			return quotingRequestError(codeInvalidRequest, "environment key is not allowed by the runtime interface", ": "+key, "")
+		}
+		if len(key)+len("=")+len(value) > maxProcessStringBytes {
+			return quotingRequestError(codeInvalidRequest, "environment entry", " "+key, fmt.Sprintf(" is longer than %d bytes, which Linux cannot start a program with: put the value in a mount", maxProcessStringBytes))
 		}
 	}
 	if err := validateRuntimeMounts(invocation.Mounts); err != nil {
@@ -1500,7 +1557,7 @@ func validateInvocationAgainstManifest(invocation ArtifactInvocation, manifest M
 	allowedMountTargets := declaredStringSet(manifest.RuntimeInterface.MountTargets)
 	for _, mount := range invocation.Mounts {
 		if _, ok := allowedMountTargets[mount.TargetPath]; !ok {
-			return quotingRequestError(codeInvalidRequest, "mount target_path is not declared by the runtime interface", ": "+mount.TargetPath)
+			return quotingRequestError(codeInvalidRequest, "mount target_path is not declared by the runtime interface", ": "+mount.TargetPath, "")
 		}
 	}
 	return nil
@@ -1573,15 +1630,20 @@ func newDependencyClient(cfg esconfig.DependencyConfig, dependencyName string) (
 		Certificates: []tls.Certificate{certificate},
 	}
 
+	// The client's Timeout does not end a connection that is being made:
+	// net/http goes on with it for a later request. These two limits do.
+	timeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	transport := &http.Transport{
-		TLSClientConfig: tlsConfig,
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		TLSHandshakeTimeout: timeout,
+		TLSClientConfig:     tlsConfig,
 	}
 
 	return &dependencyClient{
 		dependencyName: strings.TrimSpace(dependencyName),
 		baseURL:        baseURL,
 		client: &http.Client{
-			Timeout:   time.Duration(cfg.TimeoutSeconds) * time.Second,
+			Timeout:   timeout,
 			Transport: observability.WrapRoundTripper("execution", strings.TrimSpace(dependencyName), true, transport),
 			// A redirect is the dependency's answer, never an instruction:
 			// following one would let a compromised ARS or EGS make ES send
@@ -1643,7 +1705,7 @@ func newEd25519Verifier(cfg esconfig.SignerVerifierConfig) (*ed25519Verifier, er
 	}, nil
 }
 
-func (v *ed25519Verifier) verifyDetached(canonical []byte, keyID string, algorithm string, signatureB64 string) error {
+func (v *ed25519Verifier) verifyDetached(message []byte, keyID string, algorithm string, signatureB64 string) error {
 	if strings.TrimSpace(keyID) != v.keyID {
 		return fmt.Errorf("unexpected signing key id")
 	}
@@ -1654,7 +1716,7 @@ func (v *ed25519Verifier) verifyDetached(canonical []byte, keyID string, algorit
 	if err != nil {
 		return fmt.Errorf("decode signature: %w", err)
 	}
-	if !ed25519.Verify(v.publicKey, canonical, signature) {
+	if !ed25519.Verify(v.publicKey, message, signature) {
 		return fmt.Errorf("signature verification failed")
 	}
 	return nil

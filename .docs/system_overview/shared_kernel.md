@@ -41,9 +41,8 @@ or the Workstream F runtime-identity redesign.
   and documented. AGS publication claims and ARS descriptor/manifest/index/support
   tuples do not replace that identity surface.
 - The current runtime-profile compatibility key is
-  `execution_substrate.runtime_profile`, and the current bounded opt-in profile
-  name is `control-plane-normal-shell/v1`. Both remain outside the shared
-  kernel and retain only temporary compatibility status.
+  `execution_substrate.runtime_profile`. It remains outside the shared kernel
+  and retains only temporary compatibility status.
 - AGS publication claims, ARS discoverability/index shapes, ES public
   execution/lifecycle grammar, and the long-term workload-zone Vault
   runtime-config owner remain service-owned or reopened elsewhere.
@@ -52,9 +51,8 @@ or the Workstream F runtime-identity redesign.
   evidence, support bundles, retained bundles, reports, traces, logs,
   summaries, proof artifacts, and semantic interpretation of retained-result
   contents remain outside the shared kernel and outside ES run authority.
-- This A0 decision preserves the current `control-plane-normal-shell/v1`
-  compatibility edge. It does not change the runtime path, runtime-profile
-  selection mechanism, or `static-script` overlay behavior.
+- This A0 decision does not change the runtime path or the runtime-profile
+  selection mechanism.
 
 ## 3. Surface classes used here
 
@@ -72,16 +70,17 @@ or the Workstream F runtime-identity redesign.
 
 | Surface | Class | Current rule | Guardrail |
 | --- | --- | --- | --- |
-| `internal/contracts/evidence.ArtifactEvidence` envelope, canonicalization, and `seal` verification | `kernel-level shared contract` | AGS signs canonical aggregate evidence bytes; ES reconstructs those bytes and verifies `schema_version`, `algorithm`, `key_id`, `content_digest`, and detached signature before admission succeeds. | Keep the shared kernel evidence-owned. Do not let storage/discoverability, proof harnesses, or CP runtime expectations expand this envelope by convenience. |
+| `internal/contracts/evidence.ArtifactEvidence` envelope, canonicalization, and `seal` verification | `kernel-level shared contract` | AGS signs a statement about the canonical aggregate evidence bytes; ES reconstructs those bytes and the statement and verifies `schema_version`, `algorithm`, `key_id`, `content_digest`, and detached signature before admission succeeds. | Keep the shared kernel evidence-owned. Do not let storage/discoverability, proof harnesses, or CP runtime expectations expand this envelope by convenience. |
+| `internal/contracts/signedstatement`, the message AGS and EGS sign | `kernel-level shared contract` | One format for the statement about a document: its kind and the SHA-256 of its canonical bytes (`contracts.md`, section 3, "Signed statements"). | It holds the format and the list of kinds, nothing about what a document means. A new kind needs its own line in the contract. |
 | `claims.package.identity` | `kernel-level shared contract` | `artifact_digest`, `payload_digest`, `artifact_type`, `intent_digest`, and `publisher_principal` are the current shared package-identity facts (claims schema `v2`): `artifact_digest` is derived from the other four, and `publisher_principal` must equal the publication invoker principal. ARS discoverability and ES admission cross-check them today. | Preserve visible separation between artifact identity and payload identity. Do not collapse payload reference into package identity or vice versa by shortcut. |
 | `claims.admission.authorization.derivation` | `kernel-level shared contract` | Shared derivation authorization is intentionally limited to `derivation_spec_digest` and `output_id`. ES compares only those request-binding facts from the evidence record when admitting a request. | Do not add workload binding, policy linkage, producer traces, derivation constraints, or CP task-attempt grammar here without a separate documented redesign. |
-| `claims.admission.execution` | `kernel-level shared contract` | The live shared execution/runtime contract is intentionally limited to runtime environment allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`. ES uses those claims when preparing and selecting runtime behavior. The environment allowlist and the declared mount targets are the publisher's signed statement of what a caller may set or mount; they are shared because only the signed evidence can carry a per-artifact publisher statement to ES, and ES alone decides what it admits from them (`.docs/execution_lifecycle/contracts.md`, section 5). `mount_targets` is omitted from the canonical bytes when empty, so evidence signed before it existed verifies unchanged. | Do not absorb CP orchestration, review, checkpoint, finalization, task-attempt, proof-harness, or retained-result semantics into shared execution/runtime claims. |
+| `claims.admission.execution` | `kernel-level shared contract` | The live shared execution/runtime contract is intentionally limited to runtime environment allowlist, declared mount targets, required capabilities, `target_platform`, and `network_access`. ES uses those claims when preparing and selecting runtime behavior. The environment allowlist and the declared mount targets are the publisher's signed statement of what a caller may set or mount; they are shared because only the signed evidence can carry a per-artifact publisher statement to ES, and ES alone decides what it admits from them (`.docs/execution_lifecycle/contracts.md`, section 5). `mount_targets` is omitted from the canonical bytes when empty, so the canonical bytes of a record from before it existed are the same. | Do not absorb CP orchestration, review, checkpoint, finalization, task-attempt, proof-harness, or retained-result semantics into shared execution/runtime claims. |
 
 ### 4B. Service-owned contracts
 
 | Surface | Class | Current owner | Current rule |
 | --- | --- | --- | --- |
-| `claims.package.publication` | `service-owned contract` | `AGS` | `builder_service`, caller-derived `invoker`, `policy_decisions`, and `build_log_digest` remain AGS-owned publish-time facts carried inside the signed evidence record. ES verifies the signed record but must not treat publication claims as public ES admission grammar. ES admission reads one of them, `invoker.principal`, only as an exact-match workload grant fact (`.docs/execution_lifecycle/contracts.md`, section 5B). |
+| `claims.package.publication` | `service-owned contract` | `AGS` | `builder_service`, caller-derived `invoker`, `policy_decisions`, and `build_log_digest` remain AGS-owned publish-time facts carried inside the signed evidence record. ES verifies the signed record but must not treat publication claims as public ES admission grammar. ES admission reads one of them, `invoker.principal`, only as an exact-match workload grant fact and as the publisher that the record of admission decisions names (`.docs/execution_lifecycle/contracts.md`, sections 5B and 5C). |
 | `POST /v1/artifacts:publish` request grammar and AGS manifest/support-data assembly | `service-owned contract` | `AGS` | AGS accepts the publish request, derives artifact identity, builds aggregate evidence, signs it, uploads payload/evidence/supporting blobs, and registers the artifact through ARS. |
 | ARS blob, registration, discovery, descriptor, manifest routes, index helpers, and support-read mechanics | `service-owned contract` | `ARS` | ARS owns blob storage, integrity enforcement, artifact registration, runtime-facing discoverability, index behavior, descriptor/manifest support reads, and support-read mechanics. ES consumes designed ARS outputs; ARS route/index/descriptor/manifest/support tuple shapes are not themselves the shared kernel or ES public grammar. |
 | EGS runtime-trust payload and signed response wrapper | `service-owned contract` | `EGS` | EGS owns signer/artifact trust policy publication. ES consumes that trust output but the EGS payload does not become part of the shared artifact kernel. |
@@ -93,8 +92,8 @@ In the code, the types of a service-owned contract that another service's Go cod
 
 | Surface | Reason | Scope | Removal condition |
 | --- | --- | --- | --- |
-| Current CP governed execution consumer path | Preserve the first repo-owned non-operator governed execution path while Workstream C remains open. | AGS publish plus ES `:prepare`, `:submit`, `status`, `logs`, `result`, and `cancel` over HTTPS+mTLS for the current CP consumer path only. | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |
-| `invocation.annotations["execution_substrate.runtime_profile"]` plus `control-plane-normal-shell/v1` | Preserve the accepted CP normal-shell runtime selection path without widening it into the shared kernel. | Annotation-selected ES runtime-profile choice and the bounded `static-script` overlay behavior for the current CP normal-shell attempt slice only. | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and a coordinated compatibility/versioning plan are documented. |
+| Current governed execution client path | Preserve the governed execution path that clients use while Workstream C remains open. | AGS publish plus ES `:prepare`, `:submit`, `status`, `logs`, `result`, and `cancel` over HTTPS+mTLS only. | Remove or change only with an explicit compatibility, drain, migration, or versioning plan that documents the replacement consumer path first. |
+| `invocation.annotations["execution_substrate.runtime_profile"]` | Preserve runtime-profile selection by annotation without widening it into the shared kernel. | Annotation-selected ES runtime-profile choice only. | Remove or change only after an ES-owned replacement runtime-profile/package-selection contract and a coordinated compatibility/versioning plan are documented. |
 | ES evidence verification reuses the AGS artifact-signer trust settings already configured for provenance verification | Keep the current verifier setup coherent while the long-term evidence-verifier split remains under review. | Current `key_id` and algorithm reuse for ES evidence verification only. It does not merge AGS publication ownership with ES admission ownership. | Remove when a separate documented evidence-verifier contract or config split is adopted and migrated. |
 
 ### 4D. Implementation-only/current-slice details
@@ -136,9 +135,9 @@ In the code, the types of a service-owned contract that another service's Go cod
 - Do not treat generated evidence, support bundles, retained bundles, reports,
   traces, logs, summaries, proof artifacts, or `.out` workspaces as shared
   kernel authority.
-- Do not change or remove the bounded `control-plane-normal-shell/v1`
-  compatibility path in Workstream A. Runtime-profile replacement belongs to an
-  ES-owned compatibility/versioning plan in a later slice.
+- Do not change runtime-profile selection in Workstream A. Runtime-profile
+  replacement belongs to an ES-owned compatibility/versioning plan in a later
+  slice.
 - Do not use Workstream A to widen the workload-zone Vault runtime-config
   surface. That surface is active and adjacent, but its long-term owner remains
   a separate reopened seam.

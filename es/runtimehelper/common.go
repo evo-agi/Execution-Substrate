@@ -109,10 +109,6 @@ func runtimePathsFromEnvironment() (runtimePaths, error) {
 	}, nil
 }
 
-func normalizeUnixSocketPath(pathValue string) string {
-	return filepath.Clean(strings.TrimSpace(pathValue))
-}
-
 func isNotExist(err error) bool {
 	return errors.Is(err, os.ErrNotExist)
 }

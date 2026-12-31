@@ -75,17 +75,17 @@ func openOwnerPolicy(ctx context.Context, database controlstate.Database, stateD
 }
 
 // newOwnerRun states a run for the owner's rules. Its limits are what the run
-// gets, also when the request leaves them out: :submit builds the job from
-// them, not from the request.
-func newOwnerRun(caller grantcaller.Caller, runtimeProfile string, artifact preparedArtifact, req PrepareRequest) ownerpolicy.Run {
-	cpu, memoryMB := resolveTaskResources(req.Resources)
+// gets under profile, also when the request leaves them out: :submit builds the
+// job from them, not from the request.
+func newOwnerRun(caller grantcaller.Caller, profile executionRuntimeProfile, artifact preparedArtifact, req PrepareRequest) ownerpolicy.Run {
+	limits := profile.limits(req)
 	return ownerpolicy.Run{
 		Caller:         caller.Principal(),
 		Package:        ownerPackage(artifact),
-		RuntimeProfile: runtimeProfile,
-		CPU:            cpu,
-		MemoryMB:       memoryMB,
-		TimeoutSeconds: req.TimeoutSeconds,
+		RuntimeProfile: profile.name,
+		CPU:            limits.cpu,
+		MemoryMB:       limits.memoryMB,
+		TimeoutSeconds: limits.timeoutSeconds,
 	}
 }
 

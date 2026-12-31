@@ -108,7 +108,7 @@ func TestARSBlobVerificationContractNamesEveryCoveredReadAndRule(t *testing.T) {
 		"No digest value, byte count, or received byte is exposed.",
 		"Staged files after the Submit freeze point are protected by the Tranche A staging custody contract, not re-hashed.",
 		"The ARS discovery record (`GET /v1/artifacts/{artifact_digest}/discovery`) is not read by digest. ES has no trusted digest for it and does not verify its bytes.",
-		"its artifact digest must equal the requested one (the invocation's `artifact_digest`, or a governed mount's source `artifact_digest`), and its payload digest, artifact type and intent digest must equal the signature-verified evidence claims. Its evidence digest is used only to choose which evidence blob to read.",
+		"its artifact digest must equal the requested one (the invocation's `artifact_digest`, or a governed mount's source `artifact_digest`), and its payload digest, artifact type and intent digest must equal the signature-verified evidence claims. Its evidence digest is used only to choose which evidence blob to read, and to name that evidence in the record of admission decisions once ES has read it (section 5C).",
 		"claim the requested `artifact_digest`; for the primary artifact it must also claim the requested `derivation_spec_digest` and `output_id`.",
 		"ES does not check that it is the only such document.",
 		"When more than one exists, ARS chooses which of them ES admits.",

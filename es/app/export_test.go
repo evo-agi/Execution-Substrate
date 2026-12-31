@@ -24,3 +24,7 @@ func InstallPolicyInto(database controlstate.Database, document []byte, role, si
 func ShowPolicyOf(database controlstate.Database, wanted int64, stdout, stderr io.Writer) error {
 	return showPolicy(context.Background(), database, wanted, stdout, stderr)
 }
+
+// TrimmedMessage is trimmedMessage: a record past its limit has too many
+// entries for a test to store.
+var TrimmedMessage = trimmedMessage

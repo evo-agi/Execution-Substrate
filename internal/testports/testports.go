@@ -66,9 +66,9 @@ func (r Range) String() string {
 }
 
 // The parts of the test port range. No part reaches the default ports of the
-// supported-local scripts, which start at SUPPORTED_LOCAL_PORT_BASE (18440
-// in scripts/72_supported_local_setup.sh): the es/app test of that setup
-// leaves its SPIRE server on the default port 18470.
+// supported-local setup, which start at SUPPORTED_LOCAL_PORT_BASE (18440 in
+// scripts/72_supported_local_setup.sh): the es/app test of that setup leaves
+// its SPIRE server on the default port 18470.
 var (
 	ESApp  = Range{low: 10000, high: 15000, owner: "es/app"}
 	AGSApp = Range{low: 15000, high: 16000, owner: "ags/app"}
@@ -76,12 +76,14 @@ var (
 	ownTests = Range{low: 16000, high: 16500, owner: "internal/testports"}
 	// Scripts is the part of the tests of the scripts package.
 	Scripts = Range{low: 16500, high: 17000, owner: "scripts"}
+	// SecretStores is the part of the tests that run every secret store.
+	SecretStores = Range{low: 17000, high: 17200, owner: "internal/secretstore/secretstoretest"}
 )
 
 // parts holds every part. Its test checks that each lies inside the test port
 // range and below the supported-local default ports, and that no two
 // overlap.
-var parts = []Range{ESApp, AGSApp, ownTests, Scripts}
+var parts = []Range{ESApp, AGSApp, ownTests, Scripts, SecretStores}
 
 var testPorts = struct {
 	sync.Mutex

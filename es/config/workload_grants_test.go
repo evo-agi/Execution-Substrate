@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"go/types"
 	"io/fs"
@@ -34,12 +35,12 @@ func validWorkloadGrantsConfig() *WorkloadGrantsConfig {
 				EgressLane:         WorkloadEgressLaneUnrestricted,
 			},
 			{
-				ID:                 "cp-codex",
-				PublisherPrincipal: "spiffe://execution.internal/service/control-plane",
-				CallerPrincipal:    "spiffe://execution.internal/service/control-plane",
+				ID:                 "alice-default",
+				PublisherPrincipal: "spiffe://execution.internal/user/alice",
+				CallerPrincipal:    "spiffe://execution.internal/user/alice",
 				SignerKeyID:        "test-key",
 				ArtifactType:       "static-script",
-				RuntimeProfile:     WorkloadGrantRuntimeProfileControlPlaneNormalShell,
+				RuntimeProfile:     WorkloadGrantRuntimeProfileDefault,
 				EgressLane:         WorkloadEgressLaneUnrestricted,
 			},
 		},
@@ -48,7 +49,7 @@ func validWorkloadGrantsConfig() *WorkloadGrantsConfig {
 
 func configWithWorkloadGrants(grants *WorkloadGrantsConfig) Config {
 	cfg := validTestConfig()
-	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{"operator/local", "service/control-plane"}
+	cfg.Authorization.AllowedSPIFFEPathPrefixes = []string{"operator/local", "user/alice"}
 	cfg.AdmissionPolicy = &AdmissionPolicyConfig{WorkloadGrants: grants}
 	return cfg
 }
@@ -174,18 +175,20 @@ func TestWorkloadGrantsRefuseInvalidConfiguration(t *testing.T) {
 			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/claude"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
 		"caller above an allowed prefix": {func(g *WorkloadGrantsConfig) {
-			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/service/control"
+			g.Rules[0].CallerPrincipal = "spiffe://execution.internal/user/al"
 		}, "rules[0].caller_principal must be a caller authorization.allowed_spiffe_path_prefixes admits"},
-		"missing signer":    {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "" }, "signer_key_id is required"},
-		"padded signer":     {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "test-key " }, "signer_key_id must not contain leading or trailing whitespace"},
-		"missing type":      {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "" }, "artifact_type is required"},
-		"invisible in type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static​-script" }, "artifact_type must contain only printable non-control text"},
-		"control in type":   {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\x00script" }, "artifact_type must contain only printable non-control text"},
-		"invalid utf8 type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\xffscript" }, "artifact_type must be valid UTF-8 text"},
+		"missing signer":     {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "" }, "signer_key_id is required"},
+		"padded signer":      {func(g *WorkloadGrantsConfig) { g.Rules[0].SignerKeyID = "test-key " }, "signer_key_id must not contain leading or trailing whitespace"},
+		"missing type":       {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "" }, "artifact_type is required"},
+		"invisible in type":  {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static​-script" }, "artifact_type must contain only printable non-control text"},
+		"unassigned in type": {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\u0378-script" }, "artifact_type must contain only printable non-control text"},
+		"control in type":    {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\x00script" }, "artifact_type must contain only printable non-control text"},
+		"invalid utf8 type":  {func(g *WorkloadGrantsConfig) { g.Rules[0].ArtifactType = "static\xffscript" }, "artifact_type must be valid UTF-8 text"},
 		"long type": {func(g *WorkloadGrantsConfig) {
 			g.Rules[0].ArtifactType = strings.Repeat("a", maxWorkloadGrantMatchValueBytes+1)
 		}, "artifact_type must not exceed"},
-		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, "runtime_profile must be"},
+		"unknown profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "static-script/other" }, `runtime_profile must be "static-script/default" or "agent/v1"`},
+		"retired profile":     {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "control-plane-normal-shell/v1" }, "runtime_profile must be"},
 		"profile case":        {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "Static-Script/Default" }, "runtime_profile must be"},
 		"empty profile":       {func(g *WorkloadGrantsConfig) { g.Rules[0].RuntimeProfile = "" }, "runtime_profile must be"},
 		"invalid rule lane":   {func(g *WorkloadGrantsConfig) { g.Rules[0].EgressLane = "Unrestricted" }, "rules[0].egress_lane must be 1 to 63 characters"},
@@ -266,6 +269,32 @@ func TestWorkloadGrantsAtTheRuleLimitValidate(t *testing.T) {
 	}
 	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
 		t.Fatalf("%d rules: %v", maxWorkloadGrantRules, err)
+	}
+}
+
+func TestWorkloadGrantMatchValueLengthLimitIsPinned(t *testing.T) {
+	grants := validWorkloadGrantsConfig()
+	grants.Rules[0].ArtifactType = strings.Repeat("a", 256)
+	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
+		t.Fatalf("256-byte artifact_type refused: %v", err)
+	}
+	grants.Rules[0].ArtifactType = strings.Repeat("a", 257)
+	if err := configWithWorkloadGrants(grants).Validate(); err == nil || !strings.Contains(err.Error(), "must not exceed 256 bytes") {
+		t.Fatalf("257-byte artifact_type: %v, want the 256-byte refusal", err)
+	}
+}
+
+func TestWorkloadGrantMatchKeyKeepsPublisherAndCallerSeparate(t *testing.T) {
+	grants := validWorkloadGrantsConfig()
+	grants.Rules[0].PublisherPrincipal = "spiffe://execution.internal/operator/local/publisher"
+	grants.Rules[0].CallerPrincipal = "spiffe://execution.internal/operator/local/caller"
+	if err := configWithWorkloadGrants(grants).Validate(); err != nil {
+		t.Fatalf("rule with distinct publisher and caller: %v", err)
+	}
+	rule := grants.Rules[0]
+	want := [5]string{rule.PublisherPrincipal, rule.CallerPrincipal, rule.SignerKeyID, rule.ArtifactType, rule.RuntimeProfile}
+	if got := rule.MatchKey(); got != want {
+		t.Fatalf("MatchKey() = %q, want %q", got, want)
 	}
 }
 
@@ -602,22 +631,29 @@ func setStringFields(value reflect.Value, name string) {
 
 // The last part of the unrestricted lane's machine trigger looks at use, not
 // at configuration: a lane does nothing until code reads it, and realizing
-// lanes (WI-4) has to read the lane a run was granted. Today only the owner's
-// rules are told the lane, so that a rule can name it: prepareAdmission hands
-// it to permitRun, which hands it to PermitNetwork. So, while ES still accepts
-// the temporary lane, this test fails when, in any non-test Go file of the
-// module:
+// lanes (WI-4) has to read the lane a run was granted. Today two things are
+// told the lane. The owner's rules are, so that a rule can name it:
+// prepareAdmission hands it to permitRun, which hands it to PermitNetwork. And
+// the record of admission decisions is, which stores its name (laneRecorders
+// pins the functions on that way, whole). So, while ES still accepts the
+// temporary lane, this test fails when, in any non-test Go file of the module:
 //   - a function other than prepareAdmission calls decideWorkloadGrants;
 //   - egressLane is named anywhere but in the grant code
-//     (es/admission/workload_grants.go) and, exactly as often as today, on
-//     that way to the owner's rules;
+//     (es/admission/workload_grants.go), in the functions of laneRecorders
+//     and, exactly as often as today, on the way to the owner's rules;
 //   - a lane field of the configuration (EgressLane, EgressLanes,
 //     ReachesWorkloadVault) is read anywhere but the two validation methods
 //     in es/config (WorkloadGrantsConfig.Validate and
 //     WorkloadGrantRuleConfig.validate) and workloadGrantsFromConfig, so a
 //     new reader in es/config itself fails too (re-check 21, N-1);
 //   - the grant types gain a field, or decide or decideWorkloadGrants return
-//     something else.
+//     something else;
+//   - a function of laneRecorders is not the pinned text.
+//
+// It looks for the names of these fields in the source. Code that prints,
+// encodes, compares or reflects on a whole value that holds a lane, such as a
+// grant decision or an entry of the record, names none of them and passes. So
+// does code that calls decide itself and keeps what that returns.
 //
 // Identity grants (WI-3) will keep the decision too. Then this test fails
 // early, and that change narrows it to lane reads. (Re-audit 18 of ES PR #73,
@@ -667,6 +703,8 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 		grantFile + " workloadGrantsFromConfig":                         true,
 	}
 	configuredLaneReads := 0
+	recorded := map[ast.Node]bool{}
+	recorders := map[string]bool{}
 	var decisionCalls, laneReads int
 	files := 0
 	pinned := map[string]bool{}
@@ -706,6 +744,21 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 			if rel == grantFile {
 				pinGrantDeclaration(t, decl, pinned, fail)
 			}
+			if want, ok := laneRecorders[rel+" "+name]; ok {
+				var text strings.Builder
+				if err := printer.Fprint(&text, fset, decl); err != nil {
+					return err
+				}
+				if text.String() == want {
+					recorders[rel+" "+name] = true
+					ast.Inspect(decl, func(node ast.Node) bool {
+						if selector, ok := node.(*ast.SelectorExpr); ok && strings.EqualFold(selector.Sel.Name, "egressLane") {
+							recorded[selector], recorded[selector.Sel] = true, true
+						}
+						return true
+					})
+				}
+			}
 			ast.Inspect(decl, func(node ast.Node) bool {
 				switch node := node.(type) {
 				case *ast.CallExpr:
@@ -716,7 +769,7 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 						}
 					}
 				case *ast.Ident:
-					if node.Name != "egressLane" {
+					if node.Name != "egressLane" || recorded[node] {
 						return true
 					}
 					where := rel + " " + name
@@ -728,6 +781,9 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 						fail("%s names egressLane in %s", fset.PositionFor(node.Pos(), false), where)
 					}
 				case *ast.SelectorExpr:
+					if recorded[node] {
+						return true
+					}
 					switch node.Sel.Name {
 					case "EgressLane", "EgressLanes", "ReachesWorkloadVault":
 						if !configuredLaneReaders[rel+" "+name] {
@@ -755,9 +811,43 @@ func TestNoCodeUsesAnEgressLaneWhileUnrestrictedStillIs(t *testing.T) {
 			fail("%s is no longer declared in %s", name, grantFile)
 		}
 	}
+	for name := range laneRecorders {
+		if !recorders[name] {
+			fail("%s, through which the record of admission decisions learns a run's lane, does not read as laneRecorders says", name)
+		}
+	}
 	if !maps.Equal(laneToOwnerRulesReads, laneToOwnerRules) {
 		fail("egressLane is named %v times on the way to the owner's rules, not %v", laneToOwnerRulesReads, laneToOwnerRules)
 	}
+}
+
+// laneRecorders are the functions through which the record of admission
+// decisions learns a run's lane, each with its whole text without comments:
+// the grant code that names the lane, where that code has the decision from, and
+// the method that stores the name. So none of the three can do anything else
+// with the lane, and the grant code cannot name it to anything but this method.
+var laneRecorders = map[string]string{
+	"es/admission/workload_grants.go *Service.decideWorkloadGrants": `func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, workloadGrantDecision, *Error) {
+	profile, profileErr := resolveExecutionRuntimeProfile(s.cfg.Execution, req, artifact)
+	if profileErr != nil {
+		return executionRuntimeProfile{}, workloadGrantDecision{}, profileErr
+	}
+	decision := decisionFrom(ctx)
+	decision.profile(profile.name, profile.limits(req))
+	facts := newWorkloadGrantFacts(grantcaller.From(ctx), profile.name, artifact)
+	granted, refusal := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	decision.lane(granted.egressLane)
+	return profile, granted, refusal
+}`,
+	"es/admission/decision_record.go decisionFrom": `func decisionFrom(ctx context.Context) *decision {
+	d, _ := ctx.Value(decisionContextKey{}).(*decision)
+	return d
+}`,
+	"es/admission/decision_record.go *decision.lane": `func (d *decision) lane(name string) {
+	if d != nil {
+		d.known.EgressLane = name
+	}
+}`,
 }
 
 func isCallOf(expr ast.Expr, name string) bool {
@@ -814,7 +904,7 @@ func pinGrantDeclaration(t *testing.T, decl ast.Decl, seen map[string]bool, fail
 	case *ast.FuncDecl:
 		want, pinned := map[string][]string{
 			"decide":               {"workloadGrantDecision", "*Error"},
-			"decideWorkloadGrants": {"string", "workloadGrantDecision", "*Error"},
+			"decideWorkloadGrants": {"executionRuntimeProfile", "workloadGrantDecision", "*Error"},
 		}[decl.Name.Name]
 		if !pinned {
 			return

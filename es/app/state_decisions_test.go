@@ -1,9 +1,11 @@
 package app_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,7 +66,8 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 	noRuntime := answer{http.StatusServiceUnavailable, "execution_runtime_unavailable", "execution runtime is unavailable"}
 	requests := []sent{
 		{"operator/local", http.MethodPost, "/v1/executions:prepare", prepare, answer{status: http.StatusOK},
-			&controlstate.Decision{Operation: "prepare", Outcome: "admit", Caller: caller, Request: controlstate.DecisionRequest{Digest: digestOf(prepare)}, RuntimeProfile: "static-script/default"}},
+			&controlstate.Decision{Operation: "prepare", Outcome: "admit", Caller: caller, Request: controlstate.DecisionRequest{Digest: digestOf(prepare)}, RuntimeProfile: "static-script/default",
+				Limits: &controlstate.DecisionLimits{CPUMHz: 10, MemoryMB: 128}}},
 		{"operator/local", http.MethodPost, "/v1/executions:prepare", unknown, otherOutput, refused("prepare", "artifact", digestOf(unknown), otherOutput)},
 		{"operator/local", http.MethodPost, "/v1/executions:submit", prepare, noRuntime, refused("submit", "runtime", digestOf(prepare), noRuntime)},
 		{"operator/local", http.MethodPost, "/v1/executions:prepare", malformed, invalidBody, refused("prepare", "request", digestOf(malformed), invalidBody)},
@@ -96,6 +99,26 @@ func TestARunningESRecordsItsAnswersToPrepareAndSubmit(t *testing.T) {
 			entry := *request.recorded
 			entry.Request.TraceID = trace
 			want = append(want, entry)
+		}
+	}
+	// Go's HTTP server answers these itself, before ES's code sees them, so they
+	// leave no entry.
+	for header, status := range map[string]int{
+		"Expect: other":            http.StatusExpectationFailed,
+		"Transfer-Encoding: other": http.StatusNotImplemented,
+		"X-Long: " + strings.Repeat("a", http.DefaultMaxHeaderBytes+4<<10): http.StatusRequestHeaderFieldsTooLarge,
+	} {
+		conn, err := tls.Dial("tcp", stack.es.Addr(), stack.fixture.clientTLSConfig(t, "operator/local", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(conn, "POST /v1/executions:prepare HTTP/1.1\r\nHost: %s\r\n%s\r\n\r\n", stack.es.Addr(), header); err != nil {
+			t.Fatal(err)
+		}
+		response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		conn.Close()
+		if err != nil || response.StatusCode != status {
+			t.Fatalf("%.30s: %+v, %v; want %d", header, response, err, status)
 		}
 	}
 	if _, err := esapp.PrintDecisions(context.Background(), stack.esConfig, 0, io.Discard); !errors.Is(err, controlstate.ErrHeld) || !strings.HasSuffix(err.Error(), ": stop ES first") {
@@ -321,6 +344,21 @@ func TestRunStateTrimsTheRecordUpToAnEntryItIsShown(t *testing.T) {
 	code, stdout, stderr = runState("decisions", "-config", configPath, "-after", "1")
 	if code != 0 || stdout != entryLines(entries[2:]) || !strings.Contains(stderr, "the record has entries 3 to 4 ") {
 		t.Fatalf("after the trim: exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}
+
+// A record that holds more than its limit has no room, also when a trim
+// removes fewer entries than it holds too many.
+func TestATrimNamesNoNegativeRoom(t *testing.T) {
+	for last, room := range map[int64]string{
+		controlstate.MaxDecisions:     "1",
+		controlstate.MaxDecisions + 1: "0",
+		controlstate.MaxDecisions + 5: "0",
+	} {
+		want := fmt.Sprintf("es state trim-decisions: removed entries 1 to 1; the record has entries 2 to %d and room for %s more", last, room)
+		if got := esapp.TrimmedMessage(1, 1, controlstate.DecisionRange{First: 2, Last: last}); got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
 	}
 }
 

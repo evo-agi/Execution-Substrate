@@ -493,7 +493,7 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 	if err != nil {
 		return p, err
 	}
-	a, err := r.object(f[10].value, 14, 3, 3)
+	a, err := r.object(f[10].value, 9, 3, 3)
 	if err != nil {
 		return p, err
 	}
@@ -506,55 +506,35 @@ func (r *privateReplayReader) plan(raw []byte) (resolvedPlanFacts, error) {
 	if err != nil {
 		return p, err
 	}
-	p.authority.codexCredential.applicable, err = r.bool(a, 2)
+	p.authority.workloadVault.mode, err = r.string(a, 2, 4096)
 	if err != nil {
 		return p, err
 	}
-	p.authority.codexCredential.cliPath, err = r.string(a, 3, 4096)
+	p.authority.workloadVault.address, err = r.string(a, 3, 4096)
 	if err != nil {
 		return p, err
 	}
-	p.authority.codexCredential.credentialSource, err = r.string(a, 4, 4096)
+	p.authority.workloadVault.authMount, err = r.string(a, 4, 4096)
 	if err != nil {
 		return p, err
 	}
-	p.authority.codexCredential.vaultSecretPath, err = r.string(a, 5, 4096)
+	p.authority.workloadVault.authRole, err = r.string(a, 5, 4096)
 	if err != nil {
 		return p, err
 	}
-	p.authority.codexCredential.vaultSecretField, err = r.string(a, 6, 4096)
+	p.authority.workloadVault.jwtAudience, err = r.string(a, 6, 4096)
 	if err != nil {
 		return p, err
 	}
-	p.authority.workloadVault.mode, err = r.string(a, 7, 4096)
+	p.authority.workloadZoneVaultConfigDigest, err = r.string(a, 7, 4096)
 	if err != nil {
 		return p, err
 	}
-	p.authority.workloadVault.address, err = r.string(a, 8, 4096)
+	p.authority.trustMaterial.vaultCACert, err = r.bool(a, 8)
 	if err != nil {
 		return p, err
 	}
-	p.authority.workloadVault.authMount, err = r.string(a, 9, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.authRole, err = r.string(a, 10, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadVault.jwtAudience, err = r.string(a, 11, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.workloadZoneVaultConfigDigest, err = r.string(a, 12, 4096)
-	if err != nil {
-		return p, err
-	}
-	p.authority.trustMaterial.vaultCACert, err = r.bool(a, 13)
-	if err != nil {
-		return p, err
-	}
-	p.authority.trustMaterial.workloadTLSBundle, err = r.bool(a, 14)
+	p.authority.trustMaterial.workloadTLSBundle, err = r.bool(a, 9)
 	if err != nil {
 		return p, err
 	}

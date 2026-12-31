@@ -210,8 +210,8 @@ func TestCheckRefusesExactlyThePublicKeysAnyoneCanSignFor(t *testing.T) {
 	}
 	for encoding := range forgeable {
 		err := knownkeys.Check("verification.provenance.public_key_hex", []byte(encoding))
-		if err == nil || !strings.Contains(err.Error(), "verification.provenance.public_key_hex is a key anyone can sign for") {
-			t.Errorf("Check(%x) = %v, want the small-order refusal", encoding, err)
+		if err == nil || !strings.Contains(err.Error(), "verification.provenance.public_key_hex is a key anyone can sign for") || !strings.Contains(err.Error(), "give this host its own key") {
+			t.Errorf("Check(%x) = %v, want the small-order refusal with host-own-key advice", encoding, err)
 		}
 	}
 	// The forgery needs a point of small order: under a generated key the same

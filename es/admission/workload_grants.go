@@ -207,16 +207,19 @@ func AuthenticatedCallerPrincipal(ctx context.Context) string {
 // admission with a grant decision or a refusal, and a request that names a
 // profile ES refuses reads no payload, whoever the caller is (red-team 2,
 // RT73B-2). Prepare and submit run the same gate again later with the same
-// inputs. The name of the profile is returned for the owner's rules.
-func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (string, workloadGrantDecision, *Error) {
+// inputs. The profile is returned for the owner's rules: its name, and the limits
+// that the run gets under it.
+func (s *Service) decideWorkloadGrants(ctx context.Context, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, workloadGrantDecision, *Error) {
 	profile, profileErr := resolveExecutionRuntimeProfile(s.cfg.Execution, req, artifact)
 	if profileErr != nil {
-		return "", workloadGrantDecision{}, profileErr
+		return executionRuntimeProfile{}, workloadGrantDecision{}, profileErr
 	}
-	decisionFrom(ctx).profile(profile.name)
+	decision := decisionFrom(ctx)
+	decision.profile(profile.name, profile.limits(req))
 	facts := newWorkloadGrantFacts(grantcaller.From(ctx), profile.name, artifact)
-	decision, grantErr := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
-	return profile.name, decision, grantErr
+	granted, refusal := workloadGrantsFromConfig(s.cfg.AdmissionPolicy).decide(facts)
+	decision.lane(granted.egressLane)
+	return profile, granted, refusal
 }
 
 // networkAccessNotGrantedError is the denial of the network grant policy,

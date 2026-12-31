@@ -3,11 +3,14 @@ package scripts_test
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -46,7 +49,11 @@ const (
 	submitLostAnswerAdvice     = "No answer to submit arrived, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
 )
 
-const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status, and ask again once it runs."
+const executionFailureCategory = "execution failure after successful submit"
+
+const logsIncompleteAdvice = "ES cannot show that the run's log is complete, and asking again gives the same answer. To see what there is of it, request /v1/executions/<run_id>/logs?allow_incomplete=true; to get all of it, run the work again with less output, or write the output to /execution/run/result."
+
+const logsUnavailableAdvice = "The run has not started yet or its logs are gone: check the run's status; if the run has not ended, ask again later, and if it has ended, the lifecycle helpers report that its logs are gone and how the run ended."
 
 // clientFailureAdviceEnd is how every next step ends: with the diagnostics
 // command of its category and the runbook that holds the failure matrix.
@@ -101,12 +108,17 @@ func TestAdmissionPolicyRefusalsGetTheirOwnCategory(t *testing.T) {
 		// about the request's artifact; an unavailable registry is readiness.
 		{"publish", "409", "artifact_fact_conflict", inputCategory},
 		{"publish", "503", "artifact_registry_unavailable", readinessCategory},
+		{"publish", "503", "secret_store_unavailable", readinessCategory},
 		// A request or payload larger than AGS, ARS or ES reads or stores
 		// (413 request_too_large) is about the request; the 4xx fallback
 		// files it so.
 		{"publish", "413", "request_too_large", inputCategory},
 		{"prepare", "413", "request_too_large", inputCategory},
 		{"submit", "413", "request_too_large", inputCategory},
+		// A run on agent/v1 that asks for more than its owner allows: the
+		// caller asks for less.
+		{"prepare", "403", "resource_limit_exceeded", inputCategory},
+		{"submit", "403", "resource_limit_exceeded", inputCategory},
 	} {
 		got, err := runClientFailuresFunction(t, "client_category_for_http_failure", tc.phase, tc.status, tc.code, `{"code":"`+tc.code+`"}`)
 		if err != nil {
@@ -130,6 +142,7 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		inputRetry     = "Check request JSON, env vars, readable file paths, and run_id values before retrying "
 	)
 	logsAdvice := logsUnavailableAdvice + clientFailureAdviceEnd("readiness")
+	forgottenAdvice := "Check the run_id, and ask with the caller identity that submitted the run: ES gives every other caller this answer. If both are right, Nomad no longer shows the run, and its workload may still be running: ask the operator to check that before you submit it as a new run." + clientFailureAdviceEnd("input")
 	for _, tc := range []struct {
 		name         string
 		phase        string
@@ -148,6 +161,8 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 		{"prepare decision_record_unavailable", "prepare", "503", "decision_record_unavailable", readinessCategory, readinessRetry + "prepare.", ""},
 		{"submit decision_record_unavailable", "submit", "503", "decision_record_unavailable", readinessCategory, readinessRetry + "submit.", "may have started this run"},
 		{"logs_unavailable", "logs", "409", "logs_unavailable", readinessCategory, logsAdvice, "restore service health"},
+		{"status execution_not_found", "lifecycle", "404", "execution_not_found", inputCategory, forgottenAdvice, "request JSON"},
+		{"logs execution_not_found", "logs", "404", "execution_not_found", inputCategory, forgottenAdvice, "request JSON"},
 		// Unchanged neighbours: what the registry does not hold, or holds in
 		// a form ES refuses, is still about the artifact, and a refused
 		// request is about the request, not about CA_CERT.
@@ -175,11 +190,11 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), could not record its decision (`503 decision_record_unavailable`), or has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`).",
-		"; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`.",
+		"ES could not read the artifact's payload or aggregate evidence from the artifact registry, or what it read does not match its digest (`503 payload_unavailable`, `503 artifact_evidence_unavailable`), got no trust model it accepts from EGS at prepare or submit (`503 trust_model_unavailable`), could not record its decision (`503 decision_record_unavailable`), has no logs because the run has not started yet or its logs are gone (`409 logs_unavailable`), or has no result to hand out for a run right now (`409 result_unavailable`).",
+		"; for `409 logs_unavailable`, the run's status from `scripts/50_lifecycle.sh`; for `409 result_unavailable`, the response message and `scripts/50_lifecycle.sh`, plus `es.log` when ES could not store the result.",
 		"A `503 trust_model_unavailable` answer at submit has started nothing: ES sends the job to Nomad only after its last trust read succeeds. It can have staged the run's files by then: see the staging guidance below this table.",
-		"A `503 decision_record_unavailable` answer has started and staged nothing: `es.log` names the cause on a line that starts with `es decision: ES could not record a decision`. Trim the record when it is full or the caller has no room left in it. When the disk that holds `state.dir` refused a write, make room there, and ES goes on by itself. When the outcome of an earlier write is unknown, or the log names another error of the disk, check that disk and restart ES ([configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\"). Then send the request again. While the record takes no entry from any caller, `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`.",
-		"For `409 logs_unavailable`, the service is fine. The run has not started yet or its logs are gone: check the run's status, and ask again once it runs.",
+		"A `503 decision_record_unavailable` answer has started and staged nothing: `es.log` names the cause on a line that starts with `es decision: ES could not record a decision`. Trim the record when it is full or the caller has no room left in it. When the disk that holds `state.dir` refused a write, make room there, and ES goes on by itself. When the outcome of an earlier write is unknown, or the log names another error of the disk, check that disk and restart ES ([configuration.md](../../.docs/system_overview/configuration.md), ES, \"state\"). Then send the request again. `GET /health` says that ES is not ready, with `\"decision_record\": \"unavailable\"`, once ES knows that the record takes no entry from any caller.",
+		"For `409 logs_unavailable`, the service is fine. " + logsUnavailableAdvice,
 	} {
 		if row := bringupMatrixRow(t, readinessCategory); !strings.Contains(row, want) {
 			t.Errorf("Bring-Up readiness row lacks %q", want)
@@ -196,6 +211,70 @@ func TestServiceReadAndLogsFailuresGetTheirRightAdvice(t *testing.T) {
 	if row := bringupMatrixRow(t, authCategory); !strings.Contains(row, "curl exit `35` or `58`, or exit `55` or `56` with a TLS alert about the certificate") {
 		t.Errorf("Bring-Up auth row lacks the curl exits that keep the caller-certificate advice")
 	}
+}
+
+// Logs or a result over an ES limit stay over it, so neither a retry nor a
+// look at the service helps: the caller runs the work again with less output.
+// Without the codes in the category list, the 4xx fallback would send the
+// caller to check the request.
+func TestOutputOverALimitSaysToRunAgainWithLess(t *testing.T) {
+	const advice = "The run's output is over a limit of ES, so asking again gives the same answer: run it again with less output, as the message says. The files of a result that is too large are still in the host staging folder execution.staging_root_dir/<run_id>. "
+	for _, tc := range []struct{ phase, code string }{{"logs", "logs_too_large"}, {"result", "result_too_large"}} {
+		responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"`+tc.code+`","message":"print less"}`)
+		output, err := runClientFailuresFunction(t, "client_report_http_failure", tc.phase, "409", responsePath)
+		if err != nil {
+			t.Fatalf("report: %v\n%s", err, output)
+		}
+		if !strings.Contains(output, "failure category: execution failure after successful submit\n") || !strings.Contains(output, "message: print less\n") {
+			t.Errorf("%s: output lacks the category or the message:\n%s", tc.code, output)
+		}
+		if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, advice) {
+			t.Errorf("%s: next step = %q, want it to start with %q", tc.code, next, advice)
+		}
+	}
+	other, err := runClientFailuresFunction(t, "client_next_step_for_category", executionFailureCategory, "lifecycle")
+	if err != nil {
+		t.Fatalf("next step: %v %s", err, other)
+	}
+	if !strings.HasPrefix(other, "Inspect lifecycle status/logs for the run. ") {
+		t.Errorf("next step of another execution failure = %q", other)
+	}
+
+	// The runbook's matrix names this category by its longer label.
+	requireRunbookAdvice(t, "execution outcome after successful submit",
+		[]string{
+			"or ES refused to return its output because it is over a limit (`409 logs_too_large`, `409 result_too_large`)",
+			"For `409 logs_too_large` and `409 result_too_large`, asking again gives the same answer: run it again with less output, as the message says; the files of a result that is too large are still in the retained staging.",
+		},
+		"operator misuse / invalid input |")
+	requireRunbookAdvice(t, inputCategory,
+		[]string{
+			"or ES refused a run on `agent/v1` that asks for more time, CPU or memory than its owner allows (`403 resource_limit_exceeded`)",
+			"For `resource_limit_exceeded`, ask for at most what its message says.",
+		},
+		"operator misuse / invalid input |")
+}
+
+// ES refuses the log of a run that has ended when parts of it are missing.
+// Asking again does not bring them back, and the request is fine.
+func TestIncompleteLogSaysHowToSeeWhatThereIs(t *testing.T) {
+	responsePath := writeClientFailureTextFile(t, "response.json", `{"code":"logs_incomplete","message":"parts of the run's log are missing"}`)
+	output, err := runClientFailuresFunction(t, "client_report_http_failure", "logs", "409", responsePath)
+	if err != nil {
+		t.Fatalf("report: %v\n%s", err, output)
+	}
+	if !strings.Contains(output, "failure category: "+executionFailureCategory+"\n") || !strings.Contains(output, "message: parts of the run's log are missing\n") {
+		t.Errorf("output lacks the category or the message:\n%s", output)
+	}
+	if next := clientFailureNextStep(t, output); !strings.HasPrefix(next, logsIncompleteAdvice+" ") {
+		t.Errorf("next step = %q, want it to start with %q", next, logsIncompleteAdvice)
+	}
+	requireRunbookAdvice(t, "execution outcome after successful submit",
+		[]string{
+			"or because it cannot show that the log is complete (`409 logs_incomplete`).",
+			"For `409 logs_incomplete`, asking again gives the same answer too: to see what there is of the log, request `/v1/executions/<run_id>/logs?allow_incomplete=true`; to get all of it, run the work again with less output, or write the output to `/execution/run/result`.",
+		},
+		"operator misuse / invalid input |")
 }
 
 func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testing.T) {
@@ -217,6 +296,7 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 		"publish the artifact again without network access under a new intent digest and run that one",
 		"under the same intent digest that publish is refused with artifact_fact_conflict",
 		"the artifact ES just refused",
+		"No grant gives a run on agent/v1 the network yet, so for such a run only publishing again helps.",
 		"For owner_policy_refused, no rule of the owner policy permits the run, its network or one of its mounts: only the owner of this ES can permit it, with a new revision of the owner policy.",
 		"For owner_policy_rule_failed, a rule of the owner policy failed on this request: the owner must correct the rule, which es.log names.",
 		"For payload_invalid, the artifact's payload is not a static-script ES can run: publish it again with a payload that is.",
@@ -237,6 +317,7 @@ func TestAdmissionPolicyRefusalNamesTheOperatorsGrantAndItsDiagnostics(t *testin
 	requireRunbookAdvice(t, policyRefusalCategory,
 		[]string{
 			"otherwise publish the artifact again without network access under a new intent digest, and run that one: under the same intent digest that publish is refused with `artifact_fact_conflict`",
+			"No grant gives a run on `agent/v1` the network yet, so for such a run only publishing again helps.",
 			// O09-2 and check 10's O10-3: what es.log shows for a refusal.
 			"`es.log` shows only a `client_error` line for the prepare or submit, never the reason code; " +
 				"for `owner_policy_rule_failed` it also has a line `es policy: refused a run`, with the rule that failed and why, " +
@@ -521,6 +602,24 @@ func TestSubmitHTTPFailureAdviceSaysWhenTheRunMayHaveStarted(t *testing.T) {
 			mayStarted:   true,
 		},
 		{
+			name:         "502 submission_failed",
+			phase:        "submit",
+			status:       "502",
+			body:         `{"success":false,"error":"bad gateway","code":"submission_failed"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
+			name:         "504 submission_failed",
+			phase:        "submit",
+			status:       "504",
+			body:         `{"success":false,"error":"gateway timeout","code":"submission_failed"}`,
+			wantCategory: substrateCategory,
+			wantAdvice:   submitMayHaveStartedAdvice,
+			mayStarted:   true,
+		},
+		{
 			name:         "500 submission_failed",
 			phase:        "submit",
 			status:       "500",
@@ -783,8 +882,8 @@ func TestLogsUnavailableAdviceNeedsAReadableServiceCode(t *testing.T) {
 	}
 }
 
-// 50_lifecycle.sh is the only helper that reports a 409 from the logs route,
-// and only for a run that has ended: until then it says to retry later.
+// A run that has ended with its logs gone still reports how it ended: the
+// lifecycle helper says the logs are gone and succeeds when the exit code is 0.
 func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 	ws := newClientStubWorkspace(t)
 	run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
@@ -792,19 +891,202 @@ func TestLifecycleScriptReportsLogsThatAreNotThere(t *testing.T) {
 		"STUB_LOGS_STATUS": "409",
 		"STUB_LOGS_BODY":   `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
 	})
-	if run.exitCode != 22 {
-		t.Fatalf("exit code %d, want 22:\n%s", run.exitCode, run.output)
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
 	}
 	for _, want := range []string{
-		"logs: failed",
-		"failure category: " + readinessCategory,
-		"http status: 409",
-		"service code: logs_unavailable",
-		"next: " + logsUnavailableAdvice + clientFailureAdviceEnd("readiness"),
+		"logs: the run has ended and its logs are gone",
+		"lifecycle: execution completed successfully",
 	} {
 		if !strings.Contains(run.output, want+"\n") {
 			t.Errorf("output lacks the line %q:\n%s", want, run.output)
 		}
+	}
+	if strings.Contains(run.output, "logs: failed") {
+		t.Errorf("ended run with gone logs is reported as a failure:\n%s", run.output)
+	}
+}
+
+// While a run goes on, only logs that are not there yet are worth asking for
+// again. 50_lifecycle.sh reports every other refusal of ES and exits 22, and
+// still sends a cancel that was asked for: a run could otherwise keep itself
+// from being canceled with what it prints.
+func TestLifecycleScriptReportsRefusedLogsOfARunThatGoesOn(t *testing.T) {
+	const runPath = "/v1/executions/run-0123456789abcdef"
+	refusal := func(code string) string {
+		return `{"success":false,"error":"refused by ES","code":"` + code + `"}`
+	}
+	for _, tc := range []struct {
+		name, status, body string
+		wantExit           int
+		wantOut            []string
+	}{
+		{"not there yet", "409", refusal("logs_unavailable"), 0, []string{
+			"logs: not ready yet (current execution status is running); retry later or set WAIT_FOR_TERMINAL=1"}},
+		{"too large", "409", refusal("logs_too_large"), 22, []string{
+			"logs: failed", "failure category: " + executionFailureCategory, "http status: 409", "service code: logs_too_large", "message: refused by ES"}},
+		// The run can end between the request for its status and this one.
+		{"incomplete", "409", refusal("logs_incomplete"), 22, []string{
+			"logs: failed", "failure category: " + executionFailureCategory, "http status: 409", "service code: logs_incomplete", "message: refused by ES"}},
+		{"no code", "409", "", 22, []string{"logs: failed", "http status: 409"}},
+		{"no runtime", "503", refusal("execution_runtime_unavailable"), 22, []string{
+			"logs: failed", "failure category: " + substrateCategory, "http status: 503", "service code: execution_runtime_unavailable"}},
+	} {
+		for _, cancel := range []bool{false, true} {
+			t.Run(tc.name+"/cancel="+strconv.FormatBool(cancel), func(t *testing.T) {
+				ws := newClientStubWorkspace(t)
+				env := map[string]string{
+					"RUN_ID":           "run-0123456789abcdef",
+					"STUB_RUNNING":     "1",
+					"STUB_LOGS_STATUS": tc.status,
+					"STUB_LOGS_BODY":   tc.body,
+				}
+				wantCalls := []string{"GET " + runPath + "/status", "GET " + runPath + "/logs"}
+				if cancel {
+					env["DO_CANCEL"] = "1"
+					wantCalls = append(wantCalls, "POST "+runPath+":cancel")
+				}
+				run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, env)
+				if run.exitCode != tc.wantExit {
+					t.Errorf("exit code %d, want %d:\n%s", run.exitCode, tc.wantExit, run.output)
+				}
+				if got := stubCallPaths(run.calls); strings.Join(got, "\n") != strings.Join(wantCalls, "\n") {
+					t.Errorf("made requests %q, want %q", got, wantCalls)
+				}
+				for _, want := range tc.wantOut {
+					if !strings.Contains(run.output, want+"\n") {
+						t.Errorf("output lacks the line %q:\n%s", want, run.output)
+					}
+				}
+				if tc.wantExit != 0 && strings.Contains(run.output, "not ready yet") {
+					t.Errorf("output says to retry later:\n%s", run.output)
+				}
+				// The Revoke runbook tells the operator to look for this at the end.
+				if cancel && !strings.HasSuffix(run.output, "{\n    \"status\": \"cancel_requested\"\n}\n") {
+					t.Errorf("output does not end with the answer to the cancel:\n%s", run.output)
+				}
+			})
+		}
+	}
+}
+
+// Two exit codes come from the runtime supervisor and not from the workload:
+// 123 for a run that came too late to start and 125 for a second start that it
+// refused (es/runtimehelper). The run's log does not explain them, so the
+// helpers do.
+func TestHelpersExplainTheExitCodesOfAStartThatWasRefused(t *testing.T) {
+	const (
+		late      = "Unless the workload itself exits with 123, it never ran: a run may start only within an hour of its admission, and this one could start only later. Submit it as a new run."
+		again     = "Unless the workload itself exits with 125, ES cannot tell how it ended: the runtime started the run a second time, and ES refused that start. Check what the workload did before you submit it as a new run."
+		otherwise = "Inspect lifecycle status/logs for the run. Every post-claim outcome retains host staging under execution.staging_root_dir/<run_id>, including successful, failed, canceled, lost, and ambiguous outcomes."
+	)
+	adviceEnd := " Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	for exitCode, advice := range map[string]string{"123": late, "125": again, "7": otherwise, "12": otherwise} {
+		t.Run(exitCode, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{"RUN_ID": "run-0123456789abcdef", "STUB_EXIT_CODE": exitCode})
+			loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_EXIT_CODE": exitCode})
+			for _, run := range []struct {
+				clientScriptRun
+				message string
+			}{
+				{lifecycle, "message: execution run-0123456789abcdef reached terminal state with exit_code=" + exitCode + "\n"},
+				{loop, "message: terminal exit code is " + exitCode + "\n"},
+			} {
+				if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
+					t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
+				}
+				if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, advice+adviceEnd) {
+					t.Errorf("next step %q, want %q", next, advice+adviceEnd)
+				}
+			}
+		})
+	}
+}
+
+// ES refuses the log of a run that failed when it cannot show that the log is
+// complete, and always for a start that was refused, which leaves no record of
+// its log. 50_lifecycle.sh still says how the run ended.
+func TestLifecycleScriptExplainsHowARunEndedWhoseLogsAreRefused(t *testing.T) {
+	for _, tc := range []struct {
+		exitCode string
+		wantExit int
+		// wantNext is the start of each next step, in order.
+		wantNext []string
+	}{
+		{"0", 22, []string{"ES cannot show that the run's log is complete"}},
+		{"7", 1, []string{"ES cannot show that the run's log is complete", "Inspect lifecycle status/logs for the run."}},
+		{"123", 1, []string{"ES cannot show that the run's log is complete", "Unless the workload itself exits with 123, it never ran"}},
+		{"125", 1, []string{"ES cannot show that the run's log is complete", "Unless the workload itself exits with 125, ES cannot tell how it ended"}},
+	} {
+		t.Run(tc.exitCode, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			run := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil, map[string]string{
+				"RUN_ID":           "run-0123456789abcdef",
+				"STUB_EXIT_CODE":   tc.exitCode,
+				"STUB_LOGS_STATUS": "409",
+				"STUB_LOGS_BODY":   `{"success":false,"error":"refused by ES","code":"logs_incomplete"}`,
+			})
+			if run.exitCode != tc.wantExit {
+				t.Errorf("exit code %d, want %d", run.exitCode, tc.wantExit)
+			}
+			next := regexp.MustCompile(`(?m)^next: .*`).FindAllString(run.output, -1)
+			if len(next) != len(tc.wantNext) {
+				t.Fatalf("%d next steps, want %d:\n%s", len(next), len(tc.wantNext), run.output)
+			}
+			for i, want := range tc.wantNext {
+				if !strings.HasPrefix(next[i], "next: "+want) {
+					t.Errorf("next step %q, want %q", next[i], want)
+				}
+			}
+			message := "message: execution run-0123456789abcdef reached terminal state with exit_code=" + tc.exitCode + "\n"
+			if strings.Contains(run.output, message) != (tc.exitCode != "0") || strings.Contains(run.output, "completed successfully") {
+				t.Errorf("output does not say how the run ended:\n%s", run.output)
+			}
+		})
+	}
+}
+
+// ES reports a run as running also when it cannot know that the run ended. A
+// caller who waited in vain must learn that, and that the workload may be done.
+func TestHelpersSayWhyARunMayNeverBecomeTerminal(t *testing.T) {
+	const advice = "The run may still be working: ask for its status again later. If that never changes, cancel the run: that stops it if it still works, and if it had ended before, ES then gives the exit code and the result it ended with. If its status is still running after that, the run may have ended without ES knowing, for example in a power cut: ask the operator to check for its container, and for its files under execution.staging_root_dir/<run_id>, before you submit it as a new run. Run scripts/70_diagnostics.sh --run-id <run_id> if you have the run_id"
+	ws := newClientStubWorkspace(t)
+	specPath := executeLoopSpec(t, t.TempDir(), false)
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The loop waits for as long as the run may take.
+	short := strings.Replace(string(spec), `"timeout_seconds":60`, `"timeout_seconds":1`, 1)
+	if short == string(spec) {
+		t.Fatalf("the input sets no timeout_seconds of 60: %s", spec)
+	}
+	if err := os.WriteFile(specPath, []byte(short), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const running = "the workload runs"
+	lifecycle := ws.run(t, "bash", "scripts/50_lifecycle.sh", nil,
+		map[string]string{"RUN_ID": "run-0123456789abcdef", "WAIT_FOR_TERMINAL": "1", "TIMEOUT_SECONDS": "0", "STUB_RUNNING_LOGS": running})
+	loop := ws.run(t, "bash", "scripts/60_execute_loop.sh", []string{"--artifact-digest", stubRunDigest, specPath},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": "", "STUB_RUNNING_LOGS": running})
+	for _, run := range []struct {
+		clientScriptRun
+		message string
+	}{
+		{lifecycle, "message: timed out waiting for execution run-0123456789abcdef to become terminal within 0s\n"},
+		{loop, "message: execution status polling timed out\n"},
+	} {
+		if run.exitCode != 1 || !strings.Contains(run.output, run.message) || !strings.Contains(run.output, "failure category: execution failure after successful submit\n") {
+			t.Errorf("exit code %d, want 1, the execution category and %q:\n%s", run.exitCode, run.message, run.output)
+		}
+		if next := clientFailureNextStep(t, run.output); !strings.HasPrefix(next, advice) {
+			t.Errorf("next step %q, want %q", next, advice)
+		}
+	}
+	if !strings.Contains(loop.output, "execution_timeout") {
+		t.Errorf("the loop names no execution_timeout:\n%s", loop.output)
 	}
 }
 
@@ -859,6 +1141,155 @@ func TestExecuteLoopReportsTheLogsRoutesOwnAnswer(t *testing.T) {
 	}
 }
 
+// A log that ES refuses as incomplete or too large stays refused, so the loop
+// reports it at once, also when it has a part of the log from while the run went
+// on. A run that failed is reported as that. When ES refuses the log while the
+// run goes on, the loop waits for the end of the run.
+func TestExecuteLoopNeverTakesPartOfALogForTheWholeLog(t *testing.T) {
+	const firstPart = "the first lines\n"
+	// what the loop gets when it asks for the log while the run goes on
+	const (
+		notAsked = iota
+		part
+		refused
+	)
+	for _, tc := range []struct {
+		name, code, exitCode string
+		whileRunning         int
+		wantPhase, wantCode  string
+		wantHTTPStatus       int
+		wantOut              string
+	}{
+		{"incomplete", "logs_incomplete", "0", notAsked, "logs", "logs_incomplete", 409, logsIncompleteAdvice},
+		{"incomplete after a part", "logs_incomplete", "0", part, "logs", "logs_incomplete", 409, logsIncompleteAdvice},
+		{"too large after a part", "logs_too_large", "0", part, "logs", "logs_too_large", 409, "run it again with less output"},
+		{"incomplete, failed run", "logs_incomplete", "3", notAsked, "execution", "execution_failed", 200, "terminal exit code is 3"},
+		{"incomplete after a part, failed run", "logs_incomplete", "3", part, "execution", "execution_failed", 200, "terminal exit code is 3"},
+		{"too large from the start", "logs_too_large", "0", refused, "logs", "logs_too_large", 409, "run it again with less output"},
+		{"too large from the start, failed run", "logs_too_large", "3", refused, "execution", "execution_failed", 200, "terminal exit code is 3"},
+		{"incomplete from the start, failed run", "logs_incomplete", "3", refused, "execution", "execution_failed", 200, "terminal exit code is 3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			env := map[string]string{
+				"WORKDIR_BASE":     filepath.Join(ws.dir, "workdirs"),
+				"AGS_URL":          "",
+				"STUB_LOGS_STATUS": "409",
+				"STUB_LOGS_BODY":   `{"success":false,"error":"refused by ES","code":"` + tc.code + `"}`,
+				"STUB_EXIT_CODE":   tc.exitCode,
+			}
+			wantLogRequests := 1
+			if tc.whileRunning != notAsked {
+				env["STUB_RUNNING"] = "1"
+				env["STUB_ENDS_AFTER_RUNNING_LOGS"] = "1"
+				wantLogRequests = 2
+			}
+			if tc.whileRunning == part {
+				env["STUB_RUNNING_LOGS"] = firstPart
+			}
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)}, env)
+			if run.exitCode != 1 {
+				t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+			}
+			if !strings.Contains(run.output, tc.wantOut) {
+				t.Errorf("output lacks %q:\n%s", tc.wantOut, run.output)
+			}
+			if got := countStubRequests(run.calls, "/logs"); got != wantLogRequests {
+				t.Errorf("%d requests for the log, want %d", got, wantLogRequests)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if summary.OK || summary.FailedPhase != tc.wantPhase || summary.FailureCategory != executionFailureCategory || summary.ErrorCode != tc.wantCode || summary.HTTPStatus == nil || *summary.HTTPStatus != tc.wantHTTPStatus || summary.LogsAvailable != (tc.whileRunning == part) {
+				t.Errorf("summary %+v, want failed phase %s, code %s, http status %d, logs available %v", summary, tc.wantPhase, tc.wantCode, tc.wantHTTPStatus, tc.whileRunning == part)
+			}
+		})
+	}
+}
+
+// The log of a run that has just ended can be unavailable for a moment. The
+// loop asks until it has the whole log, not only the part from before the end.
+func TestExecuteLoopWaitsForTheWholeLog(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+		map[string]string{
+			"WORKDIR_BASE":                 filepath.Join(ws.dir, "workdirs"),
+			"AGS_URL":                      "",
+			"STUB_RUNNING_LOGS":            "the first lines\n",
+			"STUB_ENDS_AFTER_RUNNING_LOGS": "1",
+			"STUB_LOGS_STATUS":             "409",
+			"STUB_LOGS_BODY":               `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
+			"STUB_LOGS_REFUSED_UP_TO":      "2",
+		})
+	if run.exitCode != 0 {
+		t.Fatalf("exit code %d, want 0:\n%s", run.exitCode, run.output)
+	}
+	if got := countStubRequests(run.calls, "/logs"); got != 3 {
+		t.Errorf("%d requests for the log, want 3", got)
+	}
+	logs, err := os.ReadFile(filepath.Join(run.workdirs[0], "logs.txt"))
+	if err != nil || string(logs) != "STUB-WORKLOAD-LOG\n" {
+		t.Errorf("logs.txt holds %q (%v), want the whole log", logs, err)
+	}
+	if summary := readExecuteLoopSummary(t, run); !summary.OK || !summary.LogsAvailable {
+		t.Errorf("summary %+v, want ok with a log", summary)
+	}
+}
+
+// A result that is too large stays too large, so the loop reports it at once.
+// One that is not there yet is worth asking for again.
+func TestExecuteLoopAsksAgainOnlyForAResultThatIsNotThereYet(t *testing.T) {
+	for _, tc := range []struct {
+		code, refusedUpTo            string
+		wantExit, wantResultRequests int
+	}{
+		{"result_too_large", "1", 1, 1},
+		{"result_unavailable", "1", 0, 2},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, executeLoopSpec(t, t.TempDir(), false)},
+				map[string]string{
+					"WORKDIR_BASE":              filepath.Join(ws.dir, "workdirs"),
+					"AGS_URL":                   "",
+					"FETCH_RESULT":              "1",
+					"STUB_RESULT_CODE":          tc.code,
+					"STUB_RESULT_REFUSED_UP_TO": tc.refusedUpTo,
+				})
+			if run.exitCode != tc.wantExit {
+				t.Fatalf("exit code %d, want %d:\n%s", run.exitCode, tc.wantExit, run.output)
+			}
+			if got := countStubRequests(run.calls, "/result"); got != tc.wantResultRequests {
+				t.Errorf("%d requests for the result, want %d", got, tc.wantResultRequests)
+			}
+			summary := readExecuteLoopSummary(t, run)
+			if tc.wantExit == 0 {
+				if !summary.OK || !strings.Contains(run.output, "result: success bytes=12\n") {
+					t.Errorf("summary %+v, want ok with the result:\n%s", summary, run.output)
+				}
+				return
+			}
+			if summary.OK || summary.FailedPhase != "result" || summary.FailureCategory != executionFailureCategory || summary.ErrorCode != tc.code || summary.HTTPStatus == nil || *summary.HTTPStatus != 409 {
+				t.Errorf("summary %+v, want failed phase result, code %s, http status 409", summary, tc.code)
+			}
+			if !strings.Contains(run.output, "run it again with less output") {
+				t.Errorf("output does not say what helps:\n%s", run.output)
+			}
+		})
+	}
+}
+
+func countStubRequests(calls []stubCurlCall, suffix string) int {
+	count := 0
+	for _, path := range stubCallPaths(calls) {
+		if strings.HasSuffix(path, suffix) {
+			count++
+		}
+	}
+	return count
+}
+
 // A curl exit that is not on the list of "the request was never sent" says
 // that the run may have started, also one that the client does not know. The
 // exits here are a sample of those: curl's own, and the shell's for a curl
@@ -872,7 +1303,11 @@ func TestSubmitTransportFailureMayHaveStartedUnlessTheRequestWasNeverSent(t *tes
 			if err != nil {
 				t.Fatalf("report: %v\n%s", err, output)
 			}
-			if got := strings.HasPrefix(clientFailureNextStep(t, output), submitLostAnswerAdvice); got == never[exit] {
+			wantAdvice := submitLostAnswerAdvice
+			if exit == 18 || exit == 23 {
+				wantAdvice = "The answer to submit did not arrive in full or could not be saved, so ES may have started this run."
+			}
+			if got := strings.HasPrefix(clientFailureNextStep(t, output), wantAdvice); got == never[exit] {
 				t.Errorf("curl exit %d: may have started = %t:\n%s", exit, got, output)
 			}
 		})
@@ -1226,6 +1661,12 @@ func (ws clientStubWorkspace) runUntilRequestAndInterrupt(t *testing.T, bash str
 }
 
 const interruptedSubmitMessage = "interrupted before an answer to submit arrived"
+
+const stoppedAfterAcceptedMessage = "the execution loop stopped before it saw how the run ended"
+
+func stoppedAfterAcceptedNextStep(runID string) string {
+	return "ES accepted the submit, so the run goes on. Do not submit it again. Follow it with RUN_ID=" + runID + " scripts/50_lifecycle.sh."
+}
 
 func interruptedSubmitNextStep() string {
 	return submitLostAnswerAdvice + clientFailureAdviceEnd("readiness")
@@ -2013,6 +2454,306 @@ func (ws clientStubWorkspace) runAfterClosingOutputPipeAfterFirstLine(t *testing
 	return run
 }
 
+// runAfterClosingOutputPipeDuringRequest starts a client helper with stdout
+// and stderr on a pipe, waits for the stand-in curl to write markerEnv's
+// marker while the request is waiting, closes the reading end without sending
+// a signal, then writes releaseEnv's release file so the request can finish.
+// It checks that the helper ends on its own within the limit.
+func (ws clientStubWorkspace) runAfterClosingOutputPipeDuringRequest(t *testing.T, bash string, script string, args []string, extra map[string]string, markerEnv string, releaseEnv string) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(ws.dir, "request-waiting")
+	release := filepath.Join(ws.dir, "request-release")
+	for _, path := range []string{marker, release} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	envExtra := map[string]string{markerEnv: marker, releaseEnv: release}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	}()
+	writeEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended before its request waited: %v", script, err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%s: request did not wait within %s", script, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := readEnd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after its output reader left", script, limit)
+	}
+	run := clientScriptRun{}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("%s after its output reader left: %v", script, waitErr)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+// runWithClosedOutputFromStart starts a client helper with stdout and stderr
+// on a pipe whose reading end is closed before the helper starts.
+func (ws clientStubWorkspace) runWithClosedOutputFromStart(t *testing.T, bash string, script string, args []string, extra map[string]string) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := readEnd.Close(); err != nil {
+		writeEnd.Close()
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(extra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	if err := writeEnd.Close(); err != nil {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after its output reader was gone", script, limit)
+	}
+	run := clientScriptRun{}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("%s: %v", script, waitErr)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
+// pauseBeforeScriptCommand returns a BASH_ENV file with which bash pauses
+// the script just before the first command whose text starts with prefix,
+// until the test writes the release file.
+func pauseBeforeScriptCommand(t *testing.T, ws clientStubWorkspace, prefix string) string {
+	t.Helper()
+	entered := filepath.Join(ws.dir, "pause-entered")
+	release := filepath.Join(ws.dir, "pause-release")
+	script := fmt.Sprintf(`set -T
+pause_before_command() {
+  if [[ "$1" == "${STUB_PAUSE_BEFORE}"* && ! -e %[1]q ]]; then
+    : > %[1]q
+    while [ ! -e %[2]q ]; do sleep 0.05; done
+  fi
+  return 0
+}
+trap 'pause_before_command "${BASH_COMMAND}"' DEBUG
+`, entered, release)
+	path := filepath.Join(ws.dir, "pause-before-command.sh")
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// runAfterClosingOutputPipeBeforeCommand starts a client helper with its
+// output on a pipe, pauses it just before the command whose text starts with
+// prefix, closes the reading end, releases the command, and checks that the
+// helper ends on its own within the limit.
+func (ws clientStubWorkspace) runAfterClosingOutputPipeBeforeCommand(
+	t *testing.T,
+	bash string,
+	script string,
+	args []string,
+	extra map[string]string,
+	prefix string,
+) clientScriptRun {
+	t.Helper()
+	if err := os.WriteFile(ws.log, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entered := filepath.Join(ws.dir, "pause-entered")
+	release := filepath.Join(ws.dir, "pause-release")
+	for _, path := range []string{entered, release} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	envExtra := map[string]string{
+		"STUB_PAUSE_BEFORE": prefix,
+		"BASH_ENV":          pauseBeforeScriptCommand(t, ws, prefix),
+	}
+	for name, value := range extra {
+		envExtra[name] = value
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, append([]string{repoPath(script)}, args...)...)
+	cmd.Dir = executionSubstrateRepoRoot
+	cmd.Env = ws.env(envExtra)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	if err := cmd.Start(); err != nil {
+		writeEnd.Close()
+		readEnd.Close()
+		t.Fatalf("start %s: %v", script, err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+	}()
+	writeEnd.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	const limit = 60 * time.Second
+	deadline := time.Now().Add(limit)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("%s ended before the paused command: %v", script, err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			<-done
+			t.Fatalf("%s did not reach command %q within %s", script, prefix, limit)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := readEnd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(release, []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var waitErr error
+	timer := time.NewTimer(limit)
+	select {
+	case waitErr = <-done:
+		timer.Stop()
+	case <-timer.C:
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-done
+		t.Fatalf("%s did not end within %s after its output reader left", script, limit)
+	}
+	run := clientScriptRun{}
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("%s after its output reader left: %v", script, waitErr)
+		}
+		run.exitCode = exitErr.ExitCode()
+	}
+	run.calls = readStubCurlCalls(t, ws.log)
+	if base, ok := extra["WORKDIR_BASE"]; ok {
+		entries, err := os.ReadDir(base)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			run.workdirs = append(run.workdirs, filepath.Join(base, entry.Name()))
+		}
+	}
+	return run
+}
+
 func TestSubmitScriptsFinishCleanupWhenOutputPipeIsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -2100,6 +2841,307 @@ func TestExecuteLoopEndsWhenOutputReaderLeavesAfterFirstLine(t *testing.T) {
 	summary := readExecuteLoopSummary(t, run)
 	if summary.Message == interruptedSubmitMessage {
 		t.Fatalf("summary after the reader left reports an interrupted submit: %+v", summary)
+	}
+	if summary.OK || !strings.Contains(summary.Message, "output could not be written") {
+		t.Fatalf("summary %+v, want a failure saying the output could not be written", summary)
+	}
+	switch summary.FailedPhase {
+	case "publish", "prepare", "submit", "execution", "result":
+	default:
+		t.Fatalf("summary %+v, want the phase the loop was in", summary)
+	}
+	if summary.FailureCategory == inputCategory || strings.Contains(summary.NextStep, "Check request JSON") {
+		t.Fatalf("summary %+v files a closed output reader as invalid input", summary)
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func executeLoopSummaryJSON(t *testing.T, run clientScriptRun) map[string]any {
+	t.Helper()
+	if len(run.workdirs) != 1 {
+		t.Fatalf("expected one workdir, found %v", run.workdirs)
+	}
+	body, err := os.ReadFile(filepath.Join(run.workdirs[0], "summary.json"))
+	if err != nil {
+		t.Fatalf("read summary: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatalf("decode summary %s: %v", body, err)
+	}
+	return fields
+}
+
+func TestExecuteLoopWritesSameFailureSummaryWithoutOutputReader(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		env        map[string]string
+		markerEnv  string
+		releaseEnv string
+		wantPhase  string
+	}{
+		{
+			name:       "submit without an answer",
+			env:        map[string]string{"STUB_SUBMIT_CURL_EXIT": "28", "STUB_SUBMIT_STDERR": "Operation timed out after 300 seconds\n"},
+			markerEnv:  "STUB_SUBMIT_WAIT_MARKER",
+			releaseEnv: "STUB_SUBMIT_WAIT_RELEASE",
+			wantPhase:  "submit",
+		},
+		{
+			name:       "submit refused with an HTTP error",
+			env:        map[string]string{"STUB_SUBMIT_STATUS": "503", "STUB_SUBMIT_BODY": `{"success":false,"error":"execution submission failed","code":"submission_failed"}`},
+			markerEnv:  "STUB_SUBMIT_WAIT_MARKER",
+			releaseEnv: "STUB_SUBMIT_WAIT_RELEASE",
+			wantPhase:  "submit",
+		},
+		{
+			name:       "status refused with an HTTP error",
+			env:        map[string]string{"STUB_STATUS_STATUS": "503", "STUB_STATUS_BODY": `{"success":false,"error":"execution status unavailable","code":"execution_runtime_unavailable"}`},
+			markerEnv:  "STUB_STATUS_WAIT_MARKER",
+			releaseEnv: "STUB_STATUS_WAIT_RELEASE",
+			wantPhase:  "execution",
+		},
+		{
+			name:       "submit answer refused by the script",
+			env:        map[string]string{"STUB_SUBMIT_STATUS": "202", "STUB_SUBMIT_BODY": `{"status":"submitted"}`},
+			markerEnv:  "STUB_SUBMIT_WAIT_MARKER",
+			releaseEnv: "STUB_SUBMIT_WAIT_RELEASE",
+			wantPhase:  "submit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			readerEnv := map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "reader-workdirs"), "AGS_URL": ""}
+			closedEnv := map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "closed-workdirs"), "AGS_URL": ""}
+			for name, value := range tc.env {
+				readerEnv[name] = value
+				closedEnv[name] = value
+			}
+			reader := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec}, readerEnv)
+			closed := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+				[]string{"--artifact-digest", stubRunDigest, spec}, closedEnv, tc.markerEnv, tc.releaseEnv)
+			if reader.exitCode != 1 || closed.exitCode != reader.exitCode {
+				t.Fatalf("exit codes: with a reader %d, without one %d; want 1 and 1", reader.exitCode, closed.exitCode)
+			}
+			if got, want := strings.Join(stubCallPaths(closed.calls), "\n"), strings.Join(stubCallPaths(reader.calls), "\n"); got != want {
+				t.Fatalf("requests without a reader\n  %s\nwith a reader\n  %s", got, want)
+			}
+			readerSummary := readExecuteLoopSummary(t, reader)
+			closedSummary := readExecuteLoopSummary(t, closed)
+			if readerSummary.FailedPhase != tc.wantPhase || closedSummary.FailedPhase != tc.wantPhase {
+				t.Fatalf("failed phases: with a reader %q, without one %q; want %q", readerSummary.FailedPhase, closedSummary.FailedPhase, tc.wantPhase)
+			}
+			readerFields := executeLoopSummaryJSON(t, reader)
+			closedFields := executeLoopSummaryJSON(t, closed)
+			for _, field := range []string{"ok", "failed_phase", "failure_category", "message", "error_code", "http_status", "next_step"} {
+				if !reflect.DeepEqual(closedFields[field], readerFields[field]) {
+					t.Errorf("summary %s without a reader = %#v, with a reader = %#v", field, closedFields[field], readerFields[field])
+				}
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestExecuteLoopKeepsSummaryWithoutOutputReaderWhenLogsAreGone(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		exitCode       string
+		wantReaderExit int
+		wantOK         bool
+		wantMessage    string
+	}{
+		{
+			name:           "exit 0",
+			wantReaderExit: 0,
+			wantOK:         true,
+			wantMessage:    "execution completed successfully",
+		},
+		{
+			name:           "exit 7",
+			exitCode:       "7",
+			wantReaderExit: 1,
+			wantOK:         false,
+			wantMessage:    "terminal exit code is 7",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := newClientStubWorkspace(t)
+			isolateMktemp(t, ws)
+			spec := executeLoopSpec(t, t.TempDir(), false)
+			common := map[string]string{
+				"AGS_URL":               "",
+				"POLL_INTERVAL_SECONDS": "1",
+				"STUB_LOGS_STATUS":      "409",
+				"STUB_LOGS_BODY":        `{"success":false,"error":"execution logs are not available","code":"logs_unavailable"}`,
+			}
+			if tc.exitCode != "" {
+				common["STUB_STATUS_STATUS"] = "200"
+				common["STUB_STATUS_BODY"] = `{"status":"terminal","terminal":true,"exit_code":` + tc.exitCode + `}`
+			}
+			readerEnv := map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "reader-workdirs")}
+			closedEnv := map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "closed-workdirs")}
+			for name, value := range common {
+				readerEnv[name] = value
+				closedEnv[name] = value
+			}
+			args := []string{"--artifact-digest", stubRunDigest, spec}
+			reader := ws.run(t, "bash", "scripts/60_execute_loop.sh", args, readerEnv)
+			closed := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh", args, closedEnv,
+				"STUB_STATUS_WAIT_MARKER", "STUB_STATUS_WAIT_RELEASE")
+			if reader.exitCode != tc.wantReaderExit {
+				t.Fatalf("reader exit code %d, want %d:\n%s", reader.exitCode, tc.wantReaderExit, reader.output)
+			}
+			readerSummary := readExecuteLoopSummary(t, reader)
+			if readerSummary.OK != tc.wantOK || readerSummary.Message != tc.wantMessage {
+				t.Fatalf("reader summary %+v, want ok %v and message %q", readerSummary, tc.wantOK, tc.wantMessage)
+			}
+			readerFields := executeLoopSummaryJSON(t, reader)
+			closedFields := executeLoopSummaryJSON(t, closed)
+			for _, field := range []string{"ok", "failed_phase", "failure_category", "message", "error_code", "http_status", "next_step"} {
+				if !reflect.DeepEqual(closedFields[field], readerFields[field]) {
+					t.Errorf("summary %s without a reader = %#v, with a reader = %#v", field, closedFields[field], readerFields[field])
+				}
+			}
+			wantNoLeftoverTempFiles(t, ws.dir)
+		})
+	}
+}
+
+func TestExecuteLoopProgressOutputFailureKeepsThePhase(t *testing.T) {
+	checkPhase := func(t *testing.T, run clientScriptRun, phase string) {
+		t.Helper()
+		if run.exitCode != 1 {
+			t.Fatalf("exit code %d, want 1", run.exitCode)
+		}
+		summary := readExecuteLoopSummary(t, run)
+		wantNext := "Restore the script's output reader and retry " + phase + "."
+		if summary.OK ||
+			summary.FailedPhase != phase ||
+			summary.FailureCategory != "output write failure" ||
+			summary.Message != "progress output could not be written" ||
+			summary.NextStep != wantNext {
+			t.Fatalf("summary %+v, want output write failure at phase %q with next step %q", summary, phase, wantNext)
+		}
+		for _, wrong := range []string{"ES accepted the submit", "run goes on", "Check request JSON"} {
+			if strings.Contains(summary.NextStep, wrong) {
+				t.Errorf("next step before submit contains %q: %s", wrong, summary.NextStep)
+			}
+		}
+	}
+
+	t.Run("reader gone before start", func(t *testing.T) {
+		ws := newEndedRunStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runWithClosedOutputFromStart(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""})
+		if len(run.calls) != 0 {
+			t.Fatalf("requests %v, want none before the first progress line", stubCallPaths(run.calls))
+		}
+		checkPhase(t, run, "publish")
+	})
+
+	t.Run("reader gone before publish skipped", func(t *testing.T) {
+		ws := newEndedRunStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runAfterClosingOutputPipeBeforeCommand(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			`ARTIFACT_DIGEST="${`)
+		if len(run.calls) != 0 {
+			t.Fatalf("requests %v, want none before the publish skipped line", stubCallPaths(run.calls))
+		}
+		checkPhase(t, run, "publish")
+	})
+
+	t.Run("reader gone during publish request", func(t *testing.T) {
+		ws := newEndedRunStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), true)
+		run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs")},
+			"STUB_PUBLISH_WAIT_MARKER", "STUB_PUBLISH_WAIT_RELEASE")
+		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/artifacts:publish"; got != want {
+			t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+		}
+		checkPhase(t, run, "publish")
+	})
+
+	t.Run("reader gone during prepare request", func(t *testing.T) {
+		ws := newEndedRunStubWorkspace(t)
+		spec := executeLoopSpec(t, t.TempDir(), false)
+		run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+			[]string{"--artifact-digest", stubRunDigest, spec},
+			map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+			"STUB_PREPARE_WAIT_MARKER", "STUB_PREPARE_WAIT_RELEASE")
+		if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare"; got != want {
+			t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+		}
+		checkPhase(t, run, "prepare")
+	})
+}
+
+func TestExecuteLoopReportsOutputFailureWhenSubmitIsAccepted(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+		"STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1 without termination by SIGPIPE", run.exitCode)
+	}
+	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if summary.OK || summary.FailedPhase != "submit" || !strings.Contains(summary.Message, "output could not be written") {
+		t.Fatalf("summary %+v, want failed submit saying the output could not be written", summary)
+	}
+	if summary.FailureCategory == inputCategory || strings.Contains(summary.NextStep, "Check request JSON") {
+		t.Fatalf("summary %+v files a closed output reader as invalid input", summary)
+	}
+	if summary.RunID != "run-0123456789abcdef" {
+		t.Fatalf("summary run_id %q, want run-0123456789abcdef", summary.RunID)
+	}
+	for _, want := range []string{"run goes on", "scripts/50_lifecycle.sh", "RUN_ID=" + summary.RunID} {
+		if !strings.Contains(summary.NextStep, want) {
+			t.Errorf("next step lacks %q: %s", want, summary.NextStep)
+		}
+	}
+	for _, wrong := range []string{"may have started", "Do not submit again yet"} {
+		if strings.Contains(summary.NextStep, wrong) {
+			t.Errorf("next step for an accepted submit contains %q: %s", wrong, summary.NextStep)
+		}
+	}
+	wantNoLeftoverTempFiles(t, ws.dir)
+}
+
+func TestExecuteLoopWritesOKSummaryWhenOutputReaderLeavesAtTheEnd(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	isolateMktemp(t, ws)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.runAfterClosingOutputPipeDuringRequest(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{"WORKDIR_BASE": filepath.Join(ws.dir, "workdirs"), "AGS_URL": ""},
+		"STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1 without termination by SIGPIPE", run.exitCode)
+	}
+	if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status\nGET /v1/executions/run-0123456789abcdef/logs"; got != want {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	if !summary.OK || summary.FailedPhase != "" || summary.FailureCategory != "" || summary.Message != "execution completed successfully" {
+		t.Fatalf("summary %+v, want ok true with no failure", summary)
+	}
+	if summary.RunID != "run-0123456789abcdef" {
+		t.Fatalf("summary run_id %q, want run-0123456789abcdef", summary.RunID)
 	}
 	wantNoLeftoverTempFiles(t, ws.dir)
 }
@@ -2195,6 +3237,14 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:prepare" {
 			t.Fatalf("requests\n  %s\nwant only POST /v1/executions:prepare\n%s", got, run.output)
 		}
+		summary := readExecuteLoopSummary(t, run)
+		if summary.OK ||
+			summary.FailedPhase == "execution" ||
+			summary.FailedPhase != "internal" ||
+			summary.Message == stoppedAfterAcceptedMessage ||
+			strings.Contains(summary.NextStep, "ES accepted the submit") {
+			t.Fatalf("summary %+v before the run ID is known claims an accepted run", summary)
+		}
 	})
 	t.Run("40_submit_submit", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
@@ -2211,7 +3261,8 @@ func TestSubmitHelpersHonorSIGINTToScriptAloneDuringRequest(t *testing.T) {
 }
 
 func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
-	wantNext := submitLostAnswerAdvice + clientFailureAdviceEnd("readiness")
+	const partialAnswerAdvice = "The answer to submit did not arrive in full or could not be saved, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first."
+	wantNext := partialAnswerAdvice + clientFailureAdviceEnd("readiness")
 	t.Run("40_submit", func(t *testing.T) {
 		ws := newClientStubWorkspace(t)
 		run := ws.run(t, "bash", "scripts/40_submit.sh", nil, map[string]string{
@@ -2224,7 +3275,7 @@ func TestSubmitHelpersTreatAnEmptyStatusAsAnUnconfirmedAnswer(t *testing.T) {
 		if got := strings.Join(stubCallPaths(run.calls), "\n"); got != "POST /v1/executions:submit" {
 			t.Fatalf("requests\n  %s\nwant POST /v1/executions:submit\n%s", got, run.output)
 		}
-		if next := clientFailureNextStep(t, run.output); !strings.Contains(next, submitLostAnswerAdvice) || strings.Contains(next, "before retrying submit") {
+		if next := clientFailureNextStep(t, run.output); !strings.Contains(next, partialAnswerAdvice) || strings.Contains(next, "before retrying submit") {
 			t.Fatalf("next step does not take the may-have-started path: %s", next)
 		}
 	})
@@ -2354,10 +3405,53 @@ func TestExecuteLoopInterruptAfterRunIDIsNotASubmitInterrupt(t *testing.T) {
 			if summary.Message == interruptedSubmitMessage || strings.Contains(summary.NextStep, "No answer to submit arrived") {
 				t.Fatalf("summary after an interrupt once the run ID is known reports an interrupted submit: %+v", summary)
 			}
+			wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+			if summary.OK ||
+				summary.FailedPhase != "execution" ||
+				summary.FailureCategory != endedRunExecutionFailureCategory ||
+				summary.Message != stoppedAfterAcceptedMessage ||
+				summary.NextStep != wantNext {
+				t.Fatalf("summary %+v, want execution failure at phase execution with next step %q", summary, wantNext)
+			}
+			if strings.Contains(summary.NextStep, "Check request JSON") {
+				t.Fatalf("summary after an interrupt once the run ID is known offers a request retry: %+v", summary)
+			}
 			if strings.Contains(run.output, interruptedSubmitMessage) || strings.Contains(run.output, "No answer to submit arrived") {
 				t.Fatalf("output after an interrupt once the run ID is known reports an interrupted submit:\n%s", run.output)
 			}
 		})
+	}
+}
+
+func TestExecuteLoopRecordsExecutionFailureWhenStatusIsNotJSONObject(t *testing.T) {
+	ws := newClientStubWorkspace(t)
+	spec := executeLoopSpec(t, t.TempDir(), false)
+	run := ws.run(t, "bash", "scripts/60_execute_loop.sh",
+		[]string{"--artifact-digest", stubRunDigest, spec},
+		map[string]string{
+			"WORKDIR_BASE":       filepath.Join(ws.dir, "workdirs"),
+			"AGS_URL":            "",
+			"STUB_STATUS_STATUS": "200",
+			"STUB_STATUS_BODY":   "[]",
+		})
+	if run.exitCode != 1 {
+		t.Fatalf("exit code %d, want 1:\n%s", run.exitCode, run.output)
+	}
+	wantCalls := "POST /v1/executions:prepare\nPOST /v1/executions:submit\nGET /v1/executions/run-0123456789abcdef/status"
+	if got := strings.Join(stubCallPaths(run.calls), "\n"); got != wantCalls {
+		t.Fatalf("requests\n  %s\nwant\n  %s", got, wantCalls)
+	}
+	summary := readExecuteLoopSummary(t, run)
+	wantNext := stoppedAfterAcceptedNextStep("run-0123456789abcdef")
+	if summary.OK ||
+		summary.FailedPhase != "execution" ||
+		summary.FailureCategory != endedRunExecutionFailureCategory ||
+		summary.Message != stoppedAfterAcceptedMessage ||
+		summary.NextStep != wantNext {
+		t.Fatalf("summary %+v, want execution failure with next step %q", summary, wantNext)
+	}
+	if strings.Contains(summary.NextStep, "Check request JSON") || strings.Contains(run.output, "Check request JSON") {
+		t.Fatalf("summary or output offers a request retry:\n%s", run.output)
 	}
 }
 
@@ -2415,9 +3509,15 @@ func TestExecuteLoopReportsAnUnconfirmedSubmissionMayHaveStartedARun(t *testing.
 			if got, want := strings.Join(stubCallPaths(run.calls), "\n"), "POST /v1/executions:prepare\nPOST /v1/executions:submit"; got != want {
 				t.Fatalf("requests\n  %s\nwant\n  %s", got, want)
 			}
-			wantNext, err := runClientFailuresFunction(t, "client_next_step_for_submit_ambiguity", tc.wantCategory)
-			if err != nil {
-				t.Fatalf("expected next step: %v %s", err, wantNext)
+			wantNext := ""
+			if tc.wantErrorCode == "invalid_submit_response" {
+				wantNext = "ES accepted the submit, but its answer names no run_id that can be read, so ES may have started this run. Do not submit again yet: that can start a second run. Ask the operator to check Nomad for a new exec-run-... job first." + clientFailureAdviceEnd("readiness")
+			} else {
+				var err error
+				wantNext, err = runClientFailuresFunction(t, "client_next_step_for_submit_ambiguity", tc.wantCategory)
+				if err != nil {
+					t.Fatalf("expected next step: %v %s", err, wantNext)
+				}
 			}
 			if !strings.Contains(run.output, "next: "+wantNext+"\n") {
 				t.Errorf("output lacks the next step %q:\n%s", wantNext, run.output)
@@ -2508,7 +3608,7 @@ func TestExecuteLoopTrustModelUnavailableSubmitIsAReadinessFailure(t *testing.T)
 // from when and for how long a missing job counts. The substrate row, which
 // holds 503 submission_failed, points there.
 func TestBringUpRunbookPutsTheMayHaveStartedAdviceBeforeTheMatrix(t *testing.T) {
-	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` without a service code, and when no answer to the submit arrived, unless curl's error shows that the request was not sent or that the service refused the certificate; `scripts/60_execute_loop.sh` also says so after a `202` without a `run_id`."
+	const whenItApplies = "If the `next:` line of `scripts/40_submit.sh` or `scripts/60_execute_loop.sh` says that ES may have started the run, follow it before the row of its category: do not submit again yet, because that can start a second run. As the operator, first look in Nomad, in the namespace `es-submit-v1`, for a new `exec-run-...` job. Both scripts say so after a `503 submission_failed`, after a `5xx` with a service code other than one ES sends before it hands the job to Nomad (`execution_runtime_unavailable`, `trust_model_unavailable`, `artifact_evidence_unavailable`, `workload_zone_vault_unavailable`, `payload_unavailable`, `decision_record_unavailable`, or `submission_failed`, sent as `500 submission_failed`), or with no service code, after a `2xx` other than `202`, after a `202` whose answer names no `run_id` of the form `run-` and 16 lower-case hex characters, and when no answer to the submit arrived or the answer did not arrive in full or could not be saved, unless curl's error shows that the request was not sent or that the service refused the certificate. Both also say so when they are stopped, for example with Ctrl-C, after they sent the submit and before they reported what became of it."
 	const whatToLookFor = "The run is the job there that was submitted after the failed submit began, with that submit's artifact digest and with its caller as the run submitter. If you find it, do not submit again: the run ID is the job's name without `exec-`, and only the caller that submitted the run can follow it, with `scripts/50_lifecycle.sh`. If there is no such job, do not submit again at once: ES can still hand the run to Nomad, and Nomad can still record it, after the submit failed. Look again two minutes after the submit failed and, if ES or Nomad was slow, restarted or did not answer at any time since the submit, two minutes after both answer normally again. Submit again only if there is still no such job. If a second run must not happen, look once more an hour later first: a Nomad that answers reads while it commits slowly does not look slow. Look within 4 hours of the submit: after that Nomad can have dropped a run that has finished, so a missing job is no longer a reason to submit again. A host set up by `scripts/70_linux_setup.sh` keeps a finished run for 24 hours. Step 5 of [Governed Execution ES Revoke An Artifact Or Signer](Governed%20Execution%20ES%20Revoke%20An%20Artifact%20Or%20Signer.md#5-cancel-runs-that-must-not-finish) has a command that lists these jobs with their run ID, artifact digest and run submitter, but not when they were submitted: `nomad job status`, run with the same settings as that command, shows each job's submit date."
 	runbook, err := os.ReadFile(repoPath(".runbooks/system/Governed Execution ES System Bring-Up.md"))
 	if err != nil {

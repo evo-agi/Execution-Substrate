@@ -2761,7 +2761,11 @@ recovery_session_operator_healthcheck_tls_run_remote() {
       ;;
   esac
 
-  printf -v remote_command 'set -euo pipefail; stage_dir=%q; helper_path=%q; internal_helper_path=%q; [[ -d "${stage_dir}" && ! -L "${stage_dir}" && -O "${stage_dir}" && -n "$(find "${stage_dir}" -maxdepth 0 -perm 0700 -print)" ]] || { printf "%%s\n" "the staged helper folder is not a private folder of this user; not running it" >&2; exit 1; }; cleanup() { rm -rf -- "${stage_dir}" || true; }; trap cleanup EXIT; chmod 0700 "${helper_path}"; chmod 0600 "${internal_helper_path}" 2>/dev/null || true; if [[ "$(id -u)" == "0" ]]; then "${helper_path}" %q; else sudo "${helper_path}" %q; fi' "${remote_stage_dir}" "${remote_public_helper_path}" "${remote_internal_helper_path}" "${helper_mode}" "${helper_mode}"
+  # The step enters the stage folder and starts the helper by a name inside it,
+  # so it stays with the folder it checked until sudo has asked its question.
+  # The name is an argument of /bin/bash: some versions of sudo turn the name of
+  # the command itself into a full path before they ask.
+  printf -v remote_command 'set -euo pipefail; stage_dir=%q; helper_path=%q; internal_helper_path=%q; [[ -d "${stage_dir}" && ! -L "${stage_dir}" && -O "${stage_dir}" && -n "$(find "${stage_dir}" -maxdepth 0 -perm 0700 -print)" ]] || { printf "%%s\n" "the staged helper folder is not a private folder of this user; not running it" >&2; exit 1; }; cleanup() { rm -rf -- "${stage_dir}" || true; }; trap cleanup EXIT; cd -P -- "${stage_dir}"; [[ -O . && "$(pwd -P)" == */"${stage_dir##*/}" ]] || { printf "%%s\n" "the staged helper folder is not the folder that this run made; not running it" >&2; exit 1; }; chmod 0700 "${helper_path}"; chmod 0600 "${internal_helper_path}" 2>/dev/null || true; if [[ "$(id -u)" == "0" ]]; then "${helper_path}" %q; else sudo /bin/bash "${helper_path}" %q; fi' "${remote_stage_dir}" "./${remote_public_helper_path#"${remote_stage_dir}/"}" "./${remote_internal_helper_path#"${remote_stage_dir}/"}" "${helper_mode}" "${helper_mode}"
   printf -v remote_shell_command 'exec /bin/bash -c %q' "${remote_command}"
   ssh -tt "${ssh_target}" "${remote_shell_command}"
 }

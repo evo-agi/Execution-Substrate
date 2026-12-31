@@ -460,7 +460,7 @@ func (s *Service) qualifyOperationalRetained(ctx context.Context, original verif
 	// delivery, which the claim is bound to. validateOperationalPlan has
 	// refused a plan with a mount or the network, so there is one question.
 	plan := original.resolved.plan
-	run := newOwnerRun(grantcaller.From(ctx), plan.runtimeProfile.name, preparedArtifact{
+	run := newOwnerRun(grantcaller.From(ctx), executionRuntimeProfile{name: plan.runtimeProfile.name}, preparedArtifact{
 		manifest:   manifestFromEvidence(artifactEvidence),
 		grantFacts: workloadGrantEvidenceFactsFrom(artifactEvidence),
 	}, PrepareRequest{

@@ -157,7 +157,9 @@ func buildReliableSubmitAdmissionBinding(resolved resolvedExecution, family reli
 		{category: reliablesubmit.EffectivePlanCategoryCommandAndArgv, complete: bindingCommandValid(resolved)},
 		{category: reliablesubmit.EffectivePlanCategoryEnvironmentAdditions, complete: bindingEnvironmentValid(resolved)},
 		{category: reliablesubmit.EffectivePlanCategoryMounts, complete: bindingMountsValid(resolved)},
-		{category: reliablesubmit.EffectivePlanCategoryNetworkPosture, complete: bindingNetworkValid(resolved)},
+		// The admitted network-access flag is a plain boolean: both values
+		// are concrete.
+		{category: reliablesubmit.EffectivePlanCategoryNetworkPosture, complete: true},
 		{category: reliablesubmit.EffectivePlanCategoryAuthorityHandoffApplicability, complete: bindingAuthorityValid(resolved)},
 	}
 	for _, check := range checks {
@@ -269,7 +271,7 @@ func bindingProfileValid(resolved resolvedExecution) bool {
 		profile.name != resolved.plan.authority.runtimeProfileName {
 		return false
 	}
-	return profile.name == runtimeProfileDefaultStaticScript || profile.name == runtimeProfileControlPlaneNormalShell
+	return profile.name == runtimeProfileDefaultStaticScript
 }
 
 func bindingPrimaryValid(resolved resolvedExecution) bool {
@@ -325,22 +327,6 @@ func bindingEnvironmentValid(resolved resolvedExecution) bool {
 	if auth.trustMaterial.workloadTLSBundle && env["SSL_CERT_FILE"] != executionRuntimePlatformDir+"/"+executionWorkloadTLSBundleName {
 		return false
 	}
-	location := auth.codexCredential
-	for key, expected := range map[string]string{
-		codexCLIPathEnvKey:                    location.cliPath,
-		codexCredentialSourceEnvKey:           location.credentialSource,
-		codexCredentialVaultSecretPathEnvKey:  location.vaultSecretPath,
-		codexCredentialVaultSecretFieldEnvKey: location.vaultSecretField,
-	} {
-		value, exists := env[key]
-		if location.applicable {
-			if !exists || value != expected {
-				return false
-			}
-		} else if exists {
-			return false
-		}
-	}
 	return true
 }
 
@@ -349,6 +335,7 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 		return false
 	}
 	var totalCompressed, totalBody, totalStream int64
+	remainingEntries := maxRuntimeMountEntries
 	targets := make([]string, 0, len(resolved.plan.mounts))
 	for index, mount := range resolved.plan.mounts {
 		archive := resolved.material.mounts[index]
@@ -369,13 +356,14 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 		}
 		parsed, body, stream, err := validateRuntimeMountArchiveWithinBudgets(
 			archive.compressedBytes, maxRuntimeMountBytes, maxRuntimeMountTotalBytes-totalBody,
-			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, nil,
+			maxRuntimeMountStreamBytes, maxRuntimeMountTotalStreamBytes-totalStream, remainingEntries, nil,
 		)
 		if err != nil || len(parsed.entries) != len(archive.entries) {
 			return false
 		}
 		totalBody += body
 		totalStream += stream
+		remainingEntries -= parsed.countedEntries
 		for entryIndex, expected := range parsed.entries {
 			captured := archive.entries[entryIndex]
 			if captured.name != expected.name || captured.directory != expected.directory || captured.mode != expected.mode ||
@@ -393,13 +381,9 @@ func bindingMountsValid(resolved resolvedExecution) bool {
 	return true
 }
 
-func bindingNetworkValid(resolved resolvedExecution) bool {
-	return resolved.plan.runtimeProfile.name != runtimeProfileControlPlaneNormalShell || resolved.plan.networkAccess
-}
-
 func bindingAuthorityValid(resolved resolvedExecution) bool {
 	auth := resolved.plan.authority
-	if auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !isLabeledSHA256Digest(auth.workloadZoneVaultConfigDigest) ||
+	if auth.withoutIdentity || auth.runtimeProfileName != resolved.plan.runtimeProfile.name || !isLabeledSHA256Digest(auth.workloadZoneVaultConfigDigest) ||
 		auth.workloadVault.mode != "vault_identity_jwt" || strings.TrimSpace(auth.workloadVault.address) == "" ||
 		strings.TrimSpace(auth.workloadVault.authMount) == "" || strings.TrimSpace(auth.workloadVault.authRole) == "" ||
 		strings.TrimSpace(auth.workloadVault.jwtAudience) == "" ||
@@ -409,17 +393,7 @@ func bindingAuthorityValid(resolved resolvedExecution) bool {
 		auth.workloadVault.jwtAudience != strings.TrimSpace(auth.workloadVault.jwtAudience) {
 		return false
 	}
-	location := auth.codexCredential
-	if !location.applicable {
-		return location.cliPath == "" && location.credentialSource == "" && location.vaultSecretPath == "" && location.vaultSecretField == "" &&
-			resolved.plan.runtimeProfile.name != runtimeProfileControlPlaneNormalShell
-	}
-	return resolved.plan.runtimeProfile.name == runtimeProfileControlPlaneNormalShell &&
-		location.credentialSource == codexCredentialSourceWorkloadVault &&
-		strings.TrimSpace(location.cliPath) != "" && strings.TrimSpace(location.vaultSecretPath) != "" && strings.TrimSpace(location.vaultSecretField) != "" &&
-		location.cliPath == strings.TrimSpace(location.cliPath) &&
-		location.vaultSecretPath == strings.TrimSpace(location.vaultSecretPath) &&
-		location.vaultSecretField == strings.TrimSpace(location.vaultSecretField)
+	return true
 }
 
 func bindingSupportValid(resolved resolvedExecution) bool {
@@ -431,9 +405,27 @@ func bindingTmpfsValid(resolved resolvedExecution) bool {
 	return resolved.plan.runtimeIdentityTmpfsSize > 0
 }
 
+// bindingExpectedJobEnvelope returns the job settings a bound run on the named
+// profile must have. It lists the profiles by name: the binding and the
+// private replay format record no agent container and no run without an
+// identity, so a run on the agent profile has no expected envelope and is
+// never bound.
+func bindingExpectedJobEnvelope(profileName string) (resolvedJobEnvelope, bool) {
+	switch profileName {
+	case runtimeProfileDefaultStaticScript:
+		return defaultResolvedJobEnvelope(), true
+	default:
+		return resolvedJobEnvelope{}, false
+	}
+}
+
 func bindingJobEnvelopeValid(resolved resolvedExecution) bool {
-	actual, fixed := resolved.plan.jobEnvelope, defaultResolvedJobEnvelope()
-	return actual.jobType == fixed.jobType && actual.groupName == fixed.groupName && actual.groupCount == fixed.groupCount &&
+	fixed, ok := bindingExpectedJobEnvelope(resolved.plan.runtimeProfile.name)
+	if !ok {
+		return false
+	}
+	actual := resolved.plan.jobEnvelope
+	return actual.agentContainer == fixed.agentContainer && actual.jobType == fixed.jobType && actual.groupName == fixed.groupName && actual.groupCount == fixed.groupCount &&
 		actual.taskName == fixed.taskName && actual.driver == fixed.driver && actual.user == fixed.user &&
 		actual.privileged == fixed.privileged && slices.Equal(actual.securityOptions, fixed.securityOptions) &&
 		actual.restartPolicy == fixed.restartPolicy && actual.reschedulePolicy == fixed.reschedulePolicy

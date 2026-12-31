@@ -5,7 +5,7 @@
 //
 // RefusedCallers is the shared list of caller credentials that every ES
 // service must refuse with 401. Each service's own tests run the list
-// against that service's handler, so one list pins the rule at all five
+// against that service's handler, so one list pins the rule at all four
 // call sites. CheckRoute runs it on the request's TLS state, for the
 // services that call callerauth's Authenticate; CheckConnectionRoute runs it
 // over real TLS connections, for ES, which calls AuthenticateConnection.
@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -236,6 +237,126 @@ func issueCredential(issuerCommonName string, profile LeafProfile, uris []string
 		return nil, errors.New("callerauthtest: the leaf and its CA are never valid at the same time")
 	}
 	return &Credential{Leaf: leaf, CA: ca, der: der, key: leafPrivate, verifyAt: from.Add(until.Sub(from) / 2)}, nil
+}
+
+// CertificateNaming returns a certificate for serverName that no one accepts.
+// It comes with its issuer, a CA of its own that has commonName as its name.
+// Go's reason for refusing the certificate quotes that name.
+func CertificateNaming(t testing.TB, serverName string, commonName string) tls.Certificate {
+	t.Helper()
+	newKey := func() ed25519.PrivateKey {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	from, until := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "root.callerauthtest"}, NotBefore: from, NotAfter: until, KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true}
+	issuer := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: commonName}, NotBefore: from, NotAfter: until, KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: serverName}, DNSNames: []string{serverName}, NotBefore: from, NotAfter: until, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	issuerKey, leafKey := newKey(), newKey()
+	issuerDER, err := x509.CreateCertificate(rand.Reader, issuer, root, issuerKey.Public(), newKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another key than the issuer's signs the leaf: Go names a candidate for
+	// the issuer only when it had to refuse it.
+	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, issuer, leafKey.Public(), newKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{leafDER, issuerDER}, PrivateKey: leafKey}
+}
+
+// SendCertificateNaming connects to the TLS server at address with a
+// CertificateNaming commonName, which the server must refuse.
+func SendCertificateNaming(t testing.TB, address string, commonName string) {
+	t.Helper()
+	certificate := CertificateNaming(t, "client.callerauthtest", commonName)
+	config := &tls.Config{
+		InsecureSkipVerify: true,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &certificate, nil
+		},
+	}
+	raw, err := net.DialTimeout("tcp", address, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+	// The server ends the connection once it has read the certificate. How the
+	// client learns of it depends on how much it had sent by then.
+	if _, err := tls.Client(raw, config).Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the server answered the certificate with %v, want an end of the connection", err)
+	}
+}
+
+// ServeCertificateNaming answers on a loopback address, which it returns, as a
+// server whose certificate is a CertificateNaming commonName, until the test
+// ends.
+func ServeCertificateNaming(t testing.TB, serverName string, commonName string) string {
+	t.Helper()
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{CertificateNaming(t, serverName, commonName)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			// The client ends the handshake once it has seen the certificate.
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			_ = conn.(*tls.Conn).Handshake()
+			_ = conn.Close()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// ForgingName is a certificate name that tries to stand in a log as a line of
+// its own: with line breaks, terminal commands and marks that turn the
+// direction of text, and with so much white space that a journal which cuts
+// lines after 48 KiB makes the text in the middle an entry.
+func ForgingName() string {
+	return "x\r\n" + ForgedLogLine + "\n\x1b[2J\u009b2J\u202e\u2028\x7f" + strings.Repeat(" ", 48<<10) + ForgedLogLine + strings.Repeat(" ", 48<<10)
+}
+
+// ForgedLogLine is the line that ForgingName tries to forge.
+const ForgedLogLine = "2026/12/28 00:00:00 ARS stopped writing after a sync of its storage failed (sync x: input/output error); reboot the host, then restart ARS"
+
+// CheckRefusalLine checks the log of a service that refused a certificate
+// naming ForgingName: one line, which begins with prefix and holds from, says
+// why, none is the forged one or long enough to be cut, and all but the
+// service's JSON events, which give durations in µs, are printable ASCII.
+func CheckRefusalLine(t testing.TB, logged string, prefix string, from string) {
+	t.Helper()
+	refusals := 0
+	for line := range strings.Lines(logged) {
+		line = strings.TrimSuffix(line, "\n")
+		if len(line) > 8<<10 {
+			t.Errorf("a log line has %d bytes: %.300q", len(line), line)
+		}
+		if strings.HasPrefix(line, ForgedLogLine) {
+			t.Errorf("the client's text stands as a line of its own: %.300q", line)
+		}
+		if !strings.Contains(line, `{"event":"`) && strings.ContainsFunc(line, func(character rune) bool { return character < ' ' || character > '~' }) {
+			t.Errorf("a log line holds more than printable ASCII: %.300q", line)
+		}
+		if strings.Contains(line, "certificate signed by unknown authority") {
+			refusals++
+			if !strings.HasPrefix(line, prefix) || !strings.Contains(line, from) {
+				t.Errorf("the refusal is logged as %.300q, want the prefix %q and %q", line, prefix, from)
+			}
+		}
+	}
+	if refusals != 1 {
+		t.Errorf("%d lines say that the server refused the certificate, want 1: %.600q", refusals, logged)
+	}
 }
 
 // subjectAltNameValue encodes a GeneralNames value with one DNS name and the

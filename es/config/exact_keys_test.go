@@ -73,3 +73,12 @@ func TestLoadRefusesRepeatedKeysAndKeysNotSpelledExactly(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadKeyErrorsNameTheExactKeyPath(t *testing.T) {
+	raw := strings.Replace(validTestConfigJSON(), `"workload_vault_auth"`,
+		`"admission_policy": {"workload_grants": {"egress_lanes": [], "rules": [], "rules": []}}, "workload_vault_auth"`, 1)
+	_, err := Load(writeTempConfig(t, raw))
+	if err == nil || !strings.HasPrefix(err.Error(), `decode config: admission_policy.workload_grants: the key "rules" appears more than once`) {
+		t.Fatalf("Load = %v, want the exact key path without a leading dot", err)
+	}
+}

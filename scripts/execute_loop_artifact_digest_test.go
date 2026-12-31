@@ -74,6 +74,25 @@ path = "/" + url.split("://", 1)[1].split("/", 1)[1]
 with open(os.environ["STUB_CURL_LOG"], "a", encoding="utf-8") as log:
     log.write(json.dumps({"method": method, "path": path, "body": body, "cert": cert, "key": key, "connect_timeout": connect_timeout, "max_time": max_time}) + "\n")
 
+def wait_for_release(marker_env, release_env):
+    marker = os.environ.get(marker_env)
+    if not marker:
+        return
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write("request waiting\n")
+    release = os.environ.get(release_env)
+    while not release or not os.path.exists(release):
+        time.sleep(0.02)
+
+if path == "/v1/executions:submit":
+    wait_for_release("STUB_SUBMIT_WAIT_MARKER", "STUB_SUBMIT_WAIT_RELEASE")
+if path.endswith("/status"):
+    wait_for_release("STUB_STATUS_WAIT_MARKER", "STUB_STATUS_WAIT_RELEASE")
+if path.endswith("/logs"):
+    wait_for_release("STUB_LOGS_WAIT_MARKER", "STUB_LOGS_WAIT_RELEASE")
+if path.endswith("/result"):
+    wait_for_release("STUB_RESULT_WAIT_MARKER", "STUB_RESULT_WAIT_RELEASE")
+
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_HANG_MARKER"):
     with open(os.environ["STUB_SUBMIT_HANG_MARKER"], "w", encoding="utf-8") as marker:
         marker.write("submit request arrived\n")
@@ -95,6 +114,10 @@ if path.endswith("/status") and os.environ.get("STUB_STATUS_HANG_MARKER"):
         marker.write("status request arrived\n")
     while True:
         time.sleep(1)
+
+def requests_of(wanted):
+    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
+        return sum(1 for line in log if json.loads(line)["path"] == wanted)
 
 if path == "/v1/executions:submit" and os.environ.get("STUB_SUBMIT_CURL_EXIT"):
     detail = os.environ.get("STUB_SUBMIT_STDERR", "")
@@ -123,21 +146,37 @@ elif path == "/v1/executions:submit":
     else:
         status, answer = 202, {"run_id": "run-0123456789abcdef", "status": "submitted"}
 elif path.endswith("/status"):
-    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": 0}
-    if os.environ.get("STUB_RUNNING_LOGS"):
+    status, answer = 200, {"status": "terminal", "terminal": True, "exit_code": int(os.environ.get("STUB_EXIT_CODE", "0"))}
+    ended = os.environ.get("STUB_ENDS_AFTER_RUNNING_LOGS") and requests_of(path[:-len("/status")] + "/logs") > 0
+    if (os.environ.get("STUB_RUNNING_LOGS") or os.environ.get("STUB_RUNNING")) and not ended:
         status, answer = 200, {"status": "running", "terminal": False}
     if os.environ.get("STUB_STATUS_SUBMITTED_MARKER"):
         status, answer = 200, {"status": "submitted", "terminal": False}
+    if os.environ.get("STUB_STATUS_STATUS"):
+        status = int(os.environ["STUB_STATUS_STATUS"])
+        answer = os.environ.get("STUB_STATUS_BODY", "")
 elif path.endswith("/logs"):
-    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
-        logs_requests = sum(1 for line in log if json.loads(line)["path"] == path)
+    logs_requests = requests_of(path)
+    refused_up_to = int(os.environ.get("STUB_LOGS_REFUSED_UP_TO", sys.maxsize))
     if os.environ.get("STUB_RUNNING_LOGS") and logs_requests == 1:
         status, answer = 200, os.environ["STUB_RUNNING_LOGS"]
-    elif os.environ.get("STUB_LOGS_STATUS"):
+    elif os.environ.get("STUB_LOGS_STATUS") and logs_requests <= refused_up_to:
         status = int(os.environ["STUB_LOGS_STATUS"])
         answer = os.environ.get("STUB_LOGS_BODY", "")
     else:
         status, answer = 200, "STUB-WORKLOAD-LOG\n"
+elif path.endswith("/result") and os.environ.get("STUB_RESULT_ANSWERS"):
+    # One [status, body] per request; the last one repeats.
+    answers = json.loads(os.environ["STUB_RESULT_ANSWERS"])
+    with open(os.environ["STUB_CURL_LOG"], encoding="utf-8") as log:
+        result_requests = sum(1 for line in log if json.loads(line)["path"] == path)
+    status, answer = answers[min(result_requests, len(answers)) - 1]
+elif path.endswith("/result") and os.environ.get("STUB_RESULT_CODE"):
+    status, answer = 200, "STUB-RESULT\n"
+    if requests_of(path) <= int(os.environ.get("STUB_RESULT_REFUSED_UP_TO", sys.maxsize)):
+        status, answer = 409, {"success": False, "error": "refused by ES", "code": os.environ["STUB_RESULT_CODE"]}
+elif path.endswith("/result"):
+    status, answer = 200, "STUB-RESULT\n"
 elif path.endswith(":cancel") and method == "POST":
     status, answer = 200, {"status": "cancel_requested"}
 if isinstance(answer, str):
@@ -199,7 +238,7 @@ type clientStubWorkspace struct {
 
 func newClientStubWorkspace(t *testing.T) clientStubWorkspace {
 	t.Helper()
-	dir := t.TempDir()
+	dir := clientPrivateTempDir(t)
 	ws := clientStubWorkspace{dir: dir, bin: filepath.Join(dir, "bin"), log: filepath.Join(dir, "curl-requests.jsonl")}
 	if err := os.Mkdir(ws.bin, 0o700); err != nil {
 		t.Fatal(err)
@@ -362,6 +401,7 @@ type executeLoopSummary struct {
 	FailureCategory      string `json:"failure_category"`
 	Message              string `json:"message"`
 	ErrorCode            string `json:"error_code"`
+	HTTPStatus           *int   `json:"http_status"`
 	NextStep             string `json:"next_step"`
 	ArtifactDigest       string `json:"artifact_digest"`
 	IntentDigest         string `json:"intent_digest"`
@@ -369,6 +409,9 @@ type executeLoopSummary struct {
 	BuildLogDigest       string `json:"build_log_digest"`
 	RunID                string `json:"run_id"`
 	LogsAvailable        bool   `json:"logs_available"`
+	ResultPath           string `json:"result_path"`
+	ResultAvailable      bool   `json:"result_available"`
+	ResultBytes          int    `json:"result_bytes"`
 }
 
 func readExecuteLoopSummary(t *testing.T, run clientScriptRun) executeLoopSummary {
@@ -541,12 +584,13 @@ func TestExecuteLoopRefusesABadArtifactDigestOptionBeforeAnyRequest(t *testing.T
 }
 
 // The loop refuses a malformed --artifact-digest locally only so that it
-// does not send ES what ES would refuse, so it must check the value with ES
-// admission's own pattern (es/admission/service.go
-// labeledSHA256DigestPattern), in the C locale, where the pattern means what
-// it means to Go's regexp (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale).
-// ES trims surrounding space before matching and the loop does not, so the
-// loop is stricter only there.
+// does not send ES what ES would refuse, and it uses the same shared rule
+// for the digest in a publish answer. That rule must be ES admission's own
+// pattern (es/admission/service.go labeledSHA256DigestPattern), in the C
+// locale, where the pattern means what it means to Go's regexp
+// (TestExecuteLoopRefusesANonASCIIDigestCharacterInAUTF8Locale). ES trims
+// surrounding space before matching and the client does not, so the client
+// is stricter only there.
 func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T) {
 	read := func(rel string) string {
 		body, err := os.ReadFile(repoPath(rel))
@@ -555,13 +599,13 @@ func TestExecuteLoopChecksTheArtifactDigestWithESAdmissionsPattern(t *testing.T)
 		}
 		return string(body)
 	}
-	loop := regexp.MustCompile(`(?m)^if \[\[ "\$\{RUN_BY_DIGEST\}" == "true" \]\] && ! \(LC_ALL=C; \[\[ "\$\{ARTIFACT_DIGEST_OPTION\}" =~ (\S+) \]\]\); then$`).FindAllStringSubmatch(read("scripts/60_execute_loop.sh"), -1)
+	client := regexp.MustCompile(`(?m)^  \(LC_ALL=C; \[\[ "\$\{digest\}" =~ (\S+) \]\]\)$`).FindAllStringSubmatch(read("scripts/internal/client_failures.sh"), -1)
 	es := regexp.MustCompile("(?m)^\\s*labeledSHA256DigestPattern\\s*=\\s*regexp\\.MustCompile\\(`([^`]+)`\\)$").FindAllStringSubmatch(read("es/admission/service.go"), -1)
-	if len(loop) != 1 || len(es) != 1 {
-		t.Fatalf("found %d digest checks in scripts/60_execute_loop.sh and %d labeledSHA256DigestPattern in es/admission/service.go, want 1 and 1", len(loop), len(es))
+	if len(client) != 1 || len(es) != 1 {
+		t.Fatalf("found %d digest checks in scripts/internal/client_failures.sh and %d labeledSHA256DigestPattern in es/admission/service.go, want 1 and 1", len(client), len(es))
 	}
-	if loop[0][1] != es[0][1] {
-		t.Fatalf("scripts/60_execute_loop.sh checks --artifact-digest with %q, ES admission with %q", loop[0][1], es[0][1])
+	if client[0][1] != es[0][1] {
+		t.Fatalf("scripts/internal/client_failures.sh checks artifact_digest with %q, ES admission with %q", client[0][1], es[0][1])
 	}
 }
 

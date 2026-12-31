@@ -36,8 +36,9 @@ nomad_token_from_file() {
 }
 
 # nomad_curl <curl args...>: run curl for a request to Nomad: HTTPS only,
-# TLS 1.3, only NOMAD_CACERT trusted (no system CAs), no proxy. curl follows
-# no redirect unless asked to.
+# TLS 1.3, only NOMAD_CACERT trusted (no system CAs), no proxy; waits at most
+# 5 seconds to connect and 10 seconds for the whole request. curl follows no
+# redirect unless asked to.
 nomad_curl() {
   if [[ "${NOMAD_ADDR:-}" != https://* ]]; then
     echo "nomad: NOMAD_ADDR must be Nomad's https:// address (got ${NOMAD_ADDR:-<unset>})" >&2
@@ -47,7 +48,8 @@ nomad_curl() {
     echo "nomad: NOMAD_CACERT must name Nomad's CA certificate file (for example /etc/nomad.d/tls/ca.pem)" >&2
     return 1
   fi
-  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null "$@"
+  curl --noproxy '*' --proto =https --tlsv1.3 --cacert "${NOMAD_CACERT}" --capath /dev/null \
+    --connect-timeout 5 --max-time 10 "$@"
 }
 
 # nomad_api_get <api-path> <output-file>: GET ${NOMAD_ADDR}<api-path> with the
@@ -198,8 +200,8 @@ PY
 
 # nomad_acl_validate_dir_placement <acl-dir> <scope>...: refuse unless
 # <acl-dir> is a clean absolute path below the root that overlaps none of the
-# given scopes (for example a proof directory a cleanup step may remove) and
-# is not under /tmp/es-proof-*. Metadata only: nothing is opened or created.
+# given scopes (for example a proof directory). Metadata only: nothing is
+# opened or created.
 nomad_acl_validate_dir_placement() {
   local acl_dir=$1
   shift
@@ -230,9 +232,6 @@ valid = clean_absolute(acl_dir) and acl_dir != "/" and not any(c.isspace() for c
 for scope in scopes:
     if not clean_absolute(scope) or scope == "/" or (valid and overlaps(acl_dir, scope)):
         valid = False
-parts = acl_dir.split("/")
-if len(parts) > 2 and parts[1] == "tmp" and parts[2].startswith("es-proof-"):
-    valid = False
 if not valid:
     raise SystemExit("nomad: the Nomad ACL token directory must be a clean absolute path outside the proof, staging, results and SPIRE socket directories")
 PY

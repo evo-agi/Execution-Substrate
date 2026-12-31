@@ -94,7 +94,7 @@ func TestTheOwnersRulesSeeTheRunThatStarts(t *testing.T) {
 		{"another package", func(r *exactRules) { r.artifact = otherDigest }, refusedRun},
 		{"another publisher", func(r *exactRules) { r.publisher = other }, refusedRun},
 		{"another artifact type", func(r *exactRules) { r.artifactType = "other" }, refusedRun},
-		{"another runtime profile", func(r *exactRules) { r.profile = runtimeProfileControlPlaneNormalShell }, refusedRun},
+		{"another runtime profile", func(r *exactRules) { r.profile = runtimeProfileAgent }, refusedRun},
 		{"another cpu", func(r *exactRules) { r.cpu++ }, refusedRun},
 		{"another memory", func(r *exactRules) { r.memoryMB++ }, refusedRun},
 		{"another time limit", func(r *exactRules) { r.timeout = "context has timeout_seconds && context.timeout_seconds == 78" }, refusedRun},
@@ -145,11 +145,9 @@ func TestTheOwnersRulesJudgeTheLimitsOfARunThatNamesNone(t *testing.T) {
 			f := newTrustRecheckFixture(t)
 			return f.service, f.request
 		},
-		runtimeProfileControlPlaneNormalShell: func(t *testing.T) (*Service, PrepareRequest) {
-			f := newTrustRecheckFixture(t)
-			f.service.cfg.Execution.RuntimeProfiles = controlPlaneNormalShellProfileExecutionConfig().RuntimeProfiles
-			f.request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell}
-			return f.service, f.request
+		runtimeProfileAgent: func(t *testing.T) (*Service, PrepareRequest) {
+			run := newAgentRun(t, false)
+			return run.service, run.request
 		},
 	}
 	for _, profile := range producerRuntimeProfileDeclarations(esconfig.Config{}, true) {
@@ -399,7 +397,7 @@ func TestAnArtifactOfAnotherTypeHasNoPayloadCheck(t *testing.T) {
 		f.policy(ownerpolicytest.Rule("trees", `resource.artifact_type == "source-tree"`, "run"))
 		_, refusal := f.run(operation)
 		entry := f.entry(operation, knowsRunPermitted)
-		entry.Artifact.Type, entry.Artifact.NetworkAccess = "source-tree", false
+		entry.Artifact.Type, entry.Artifact.NetworkAccess, entry.EgressLane = "source-tree", false, ""
 		entry.Policy.Permits[0].Rules = []string{"trees"}
 		if operation == OperationSubmit {
 			assertAdmissionError(t, refusal, http.StatusBadRequest, codeUnsupportedArtifactType)

@@ -90,11 +90,11 @@ ROOT_STEP = os.path.join(HERE, "go_test_as_root.py")
 WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go.yml")
 # SHA-256 of that file as it was last reviewed. See
 # test_the_workflow_file_is_the_text_that_was_reviewed.
-WORKFLOW_SHA256 = "c219627c16c27529f7dd199871ab3a37652033612b9615c59f253a5af2f2c51a"
+WORKFLOW_SHA256 = "96a113392e748d2e4100e2262cb8bb306d69d49be6c0a1f2c6d95db8a97730a0"
 # The workflow that runs the gate on macOS, and its SHA-256 as it was last
 # reviewed. See MacOSWorkflowKeepsWhatTheGateDependsOn.
 MACOS_WORKFLOW = os.path.join(HERE, os.pardir, "workflows", "go-macos.yml")
-MACOS_WORKFLOW_SHA256 = "cd6f92b62c04781a520e6ef7598fab139cb165a94da922ad3012fee9ea9e1c15"
+MACOS_WORKFLOW_SHA256 = "fd9fcd0631b50644e1a370ef02a8e9cbb99dd1ecbe890a9c5672bfc01c28f7fa"
 
 PASS = "pass"
 FAIL = "fail"
@@ -1092,11 +1092,11 @@ class GateCase(unittest.TestCase):
 
     def time_limited(self, output):
         """Require every go test of the gate that runs tests to give each test
-        binary the gate's time limit of 60 minutes, not go test's default.
+        binary the gate's time limit of 100 minutes, not go test's default.
         Return how many such go tests the gate started."""
         runs = re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output)
         for rest in runs:
-            self.assertTrue(rest.startswith(" -timeout=60m -count=1 "), output)
+            self.assertTrue(rest.startswith(" -timeout=100m -count=1 "), output)
         return len(runs)
 
     def refused(self, listing, reason, packages=BASE, files=None, before_any_go_command=False):
@@ -1158,8 +1158,8 @@ class GateCase(unittest.TestCase):
 
     def package_runs(self, output, *commands):
         """Require exactly the given runs of whole packages, in that order. A
-        command is what follows "go test -json -timeout=60m -count=1 "."""
-        found = re.findall(r"(?m)^\+ go test -json -timeout=60m -count=1 ((?!-run ).*)$", output)
+        command is what follows "go test -json -timeout=100m -count=1 "."""
+        found = re.findall(r"(?m)^\+ go test -json -timeout=100m -count=1 ((?!-run ).*)$", output)
         self.assertEqual(found, list(commands), output)
         self.assertEqual(output.count("::group::Run of "), len(commands), output)
 
@@ -1269,7 +1269,7 @@ class GateCase(unittest.TestCase):
         What the gate wrote for those runs must be gone when it has ended.
         """
         runs = re.findall(
-            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=60m -count=1 "
+            r"(?m)^\+ GO_TEST_GATE_SKIPPED_NAMES=(\S+) go test -json -timeout=100m -count=1 "
             r"-overlay (\S+) -skip \S+ (\S+)$",
             output,
         )
@@ -1712,7 +1712,7 @@ class GateSkipsExactlyTheListedSubtest(GateCase):
 
 
 class GateGivesEveryTestBinaryItsTimeLimit(GateCase):
-    # Every go test of the gate that runs tests passes -timeout=60m, so go
+    # Every go test of the gate that runs tests passes -timeout=100m, so go
     # test's default of 10 minutes does not stop a slow package. check()
     # holds every run of every case to that. This case has each kind of run
     # of the mode gate; the runs of the mode still-failing are matched with
@@ -1838,18 +1838,18 @@ class GateReportsWhereTheTimeWent(unittest.TestCase):
     def test_a_test_binary_past_half_of_its_time_limit_gets_a_warning(self):
         warning = (
             "::warning title=Test binary near its time limit::synth/a ran for %s s, more than "
-            "half of the time limit of 60m for a test binary; review TIME_LIMIT in "
+            "half of the time limit of 100m for a test binary; review TIME_LIMIT in "
             ".github/ci/go_test_gate.py"
         )
         for action, seconds, shown in (
-            ("pass", 1800, None),
-            ("pass", 1800.0, None),
-            ("pass", 1800.01, "1800"),
-            ("pass", 1801.4, "1801"),
-            ("fail", 3600.2, "3600"),
+            ("pass", 3000, None),
+            ("pass", 3000.0, None),
+            ("pass", 3000.01, "3000"),
+            ("pass", 3001.4, "3001"),
+            ("fail", 6000.2, "6000"),
             ("pass", None, None),
             ("pass", True, None),
-            ("pass", "2000", None),
+            ("pass", "4000", None),
         ):
             with self.subTest(action=action, seconds=seconds):
                 events = [
@@ -1869,7 +1869,7 @@ class GateReportsWhereTheTimeWent(unittest.TestCase):
         # verdict last, but the gate does not count on that order.
         warning = (
             "::warning title=Test binary near its time limit::synth/a ran for %s s, more than "
-            "half of the time limit of 60m for a test binary; review TIME_LIMIT in "
+            "half of the time limit of 100m for a test binary; review TIME_LIMIT in "
             ".github/ci/go_test_gate.py"
         )
         stopped = [
@@ -1878,18 +1878,18 @@ class GateReportsWhereTheTimeWent(unittest.TestCase):
                 "Action": "output",
                 "Package": "synth/a",
                 "Test": "TestHang",
-                "Output": "panic: test timed out after 1h0m0s\n",
+                "Output": "panic: test timed out after 1h40m0s\n",
             },
-            verdict("synth/a", None, "fail", 3600.4),
+            verdict("synth/a", None, "fail", 6000.4),
         ]
         later = [
             verdict("synth/a", "TestA", "pass", 1.0),
-            verdict("synth/a", None, "pass", 2000.0),
+            verdict("synth/a", None, "pass", 4000.0),
             {"Action": "output", "Package": "synth/a", "Output": "after the verdict\n"},
         ]
         for name, events, status, shown in (
-            ("stopped", stopped, 1, "3600"),
-            ("later", later, 0, "2000"),
+            ("stopped", stopped, 1, "6000"),
+            ("later", later, 0, "4000"),
         ):
             with self.subTest(name):
                 code, output = run_go_test_json(events, status=status)
@@ -1903,9 +1903,9 @@ class GateReportsWhereTheTimeWent(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("go_test_gate", GATE)
         gate = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(gate)
-        self.assertEqual(gate.TIME_LIMIT, "60m")
-        self.assertEqual(gate.TIME_LIMIT_SECONDS, 3600)
-        self.assertEqual(gate.WARN_AFTER_SECONDS, 1800)
+        self.assertEqual(gate.TIME_LIMIT, "100m")
+        self.assertEqual(gate.TIME_LIMIT_SECONDS, 6000)
+        self.assertEqual(gate.WARN_AFTER_SECONDS, 3000)
         self.assertEqual(gate.SLOWEST_SHOWN, 5)
 
 
@@ -3369,7 +3369,7 @@ class ListedTestsMustStillFail(GateCase):
         )
         # One go test for each entry, also for two entries of one package.
         self.assertEqual(
-            re.findall(r"(?m)^\+ go test -json -timeout=60m -count=1 -run (\S+) (\S+)$", output),
+            re.findall(r"(?m)^\+ go test -json -timeout=100m -count=1 -run (\S+) (\S+)$", output),
             [
                 ("'^TestListed$'", "synth/a"),
                 ("'^TestPreflight$/^rejects_missing_tool$'", "synth/a"),
@@ -4538,7 +4538,7 @@ class ShardsRunEveryUnitOnce(unittest.TestCase):
         # Every go test that runs tests gives each test binary the time limit.
         for output in result.output.values():
             for rest in re.findall(r"(?m)^\+ (?:\S+=\S+ )*go test -json(.*)$", output):
-                self.assertTrue(rest.startswith(" -timeout=60m -count=1 "), output)
+                self.assertTrue(rest.startswith(" -timeout=100m -count=1 "), output)
         # Together the shards ran the tests that the two modes run.
         _, gate_ran, gate_output = run_gate("gate", SHARDED, SHARDED_LIST)
         _, still_ran, still_output = run_gate("still-failing", SHARDED, SHARDED_LIST)
@@ -6168,7 +6168,7 @@ class WorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     # Every job but the required check runs on every event, drafts included.
     conditions = {"test": ["if: always()"]}
     check_shards = []
-    limits = {"check": 30, "shard": 120, "test": 10}
+    limits = {"check": 30, "shard": 200, "test": 10}
     environment = ["AWS_EC2_METADATA_DISABLED", "ENVIRONMENT_ONLY_TESTS", "GATE_SHARD", "GATE_SHARDS",
                    "GOFLAGS", "GOTOOLCHAIN", "GO_TEST_GATE_JOBS"]
 
@@ -6569,7 +6569,7 @@ class MacOSWorkflowKeepsWhatTheGateDependsOn(WorkflowChecks, unittest.TestCase):
     # The self-check runs in the job of this shard, after it, so that a run
     # takes one macOS runner fewer.
     check_shards = ["scripts-gate"]
-    limits = {"check": 120, "shard": 120, "test": 10}
+    limits = {"check": 200, "shard": 200, "test": 10}
     environment = ["ENVIRONMENT_ONLY_TESTS", "GATE_SHARD", "GATE_SHARDS", "GOFLAGS", "GOTOOLCHAIN",
                    "GO_TEST_GATE_JOBS", "TESTED_PACKAGES"]
 

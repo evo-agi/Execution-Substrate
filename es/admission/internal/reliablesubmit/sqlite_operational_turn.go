@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"net/url"
 	"time"
 
@@ -18,12 +19,16 @@ func openProvisionedOperationalSQLite(ctx context.Context, path string) (*sqlite
 	query := u.Query()
 	query.Set("mode", "rw")
 	u.RawQuery = query.Encode()
+	var file unix.Stat_t
+	if unix.Lstat(path, &file) != nil {
+		return nil, errClaimStoreUnavailable
+	}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, errClaimStoreUnavailable
 	}
 	db.SetMaxOpenConns(sqliteDefaultMaxOpenConns)
-	s := &sqliteClaimStore{db: db, path: path, dsn: u.String()}
+	s := &sqliteClaimStore{db: db, path: path, dsn: u.String(), provisioned: file}
 	conn, err := s.checkedConn(ctx)
 	if err != nil {
 		_ = db.Close()
@@ -66,22 +71,40 @@ func qualifyOperationalOpening(ctx context.Context, conn *sql.Conn) (out error) 
 }
 
 func (c *OperationalCustody) qualify() error {
-	if c == nil || c.self != c || c.base == nil || c.dbFD < 0 ||
+	if c == nil || c.self != c || c.base == nil || c.open == nil ||
 		c.base.checkParents() != nil || c.base.checkFixtureDBBudget() != nil {
 		return errClaimStoreUnavailable
 	}
-	var held, visible unix.Stat_t
-	if unix.Fstat(c.dbFD, &held) != nil ||
-		unix.Fstatat(c.base.rootFD, "reliable-submit.sqlite3", &visible, unix.AT_SYMLINK_NOFOLLOW) != nil ||
-		!replayFileQualified(held) || !replayFileQualified(visible) || !sameReplayIdentity(held, c.db) ||
-		!sameReplayIdentity(held, visible) || held.Dev != c.base.rootStat.Dev {
+	var visible unix.Stat_t
+	if unix.Fstatat(c.base.rootFD, claimDatabaseName, &visible, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+		!replayFileQualified(visible) || !sameReplayIdentity(visible, c.db) || visible.Dev != c.base.rootStat.Dev {
 		return errClaimStoreUnavailable
 	}
 	return nil
 }
 
-func openOperationalDatabaseAnchor(base *PrivateReplayCustody) (int, error) {
-	return openReplayReadOnlyCandidate(base.rootFD, "reliable-submit.sqlite3")
+// openOperationalDatabaseAnchor returns what the store saw at the name of the
+// database file before SQLite opened it, and one connection of SQLite that
+// keeps that file open. The custody opens no descriptor of the file itself,
+// see claimDatabaseName. The connection stays out of the pool, so the pool
+// gets one more.
+func openOperationalDatabaseAnchor(ctx context.Context, base *PrivateReplayCustody) (unix.Stat_t, io.Closer, error) {
+	store, ok := base.store.(*sqliteClaimStore)
+	if !ok {
+		return unix.Stat_t{}, nil, errClaimStoreUnavailable
+	}
+	store.db.SetMaxOpenConns(sqliteDefaultMaxOpenConns + 1)
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		return unix.Stat_t{}, nil, errClaimStoreUnavailable
+	}
+	// The last statement on this connection. One that read a write-ahead log
+	// would keep a shared lock, and with it the log, until the custody closes.
+	if leaveSQLiteLog(ctx, conn) != nil {
+		_ = conn.Close()
+		return unix.Stat_t{}, nil, errClaimStoreUnavailable
+	}
+	return store.provisioned, conn, nil
 }
 
 type sqliteClaimWriter struct {

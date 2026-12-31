@@ -54,7 +54,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 	const launchEvents = idCalls + "docker image\ndocker rm\ndocker run\n"
 	// ARS runs its storage check container before its own container. The
 	// launcher removes the ARS container it replaces first, because the
-	// check uses ARS's container name.
+	// check uses ARS's container name, and lets it end by itself before that
+	// (docker stop; see testARSLauncherEvents).
 	const arsLaunchEvents = launchEvents + "docker run\n"
 	const hostRefusalEvents = idCalls + "docker image\ndocker rm\n"
 	const checkRefusalEvents = hostRefusalEvents + "docker run\n"
@@ -80,7 +81,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// for a recursive chown of the storage root, "index", "index
 		// directory" or "runtime directory" for a non-recursive chown of that
 		// one path, because the index may share its directory with other
-		// state.
+		// state, and "runtime record" for the chown that hands the record over
+		// with the mark it may hold.
 		fix string
 		// hintUser is the UID:GID the hint must name; empty means the caller's.
 		hintUser string
@@ -88,10 +90,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// with passwordless sudo; needsSupplementaryGroup and needsSetfacl
 		// mark the other fixture requirements.
 		needsSudo, needsSupplementaryGroup, needsSetfacl bool
-		// checkRefusesChmod runs the storage check's container under a
-		// seccomp profile that refuses every chmod, as a file system that
-		// refuses a chmod by the file's owner would.
-		checkRefusesChmod bool
+		// checkRefusesCalls runs the storage check's container under a
+		// seccomp profile that refuses these system calls, as a file system
+		// that refuses a chmod by the file's owner, or has no locks, would.
+		checkRefusesCalls []string
 		// refusalTail, when set, is more text the refusal must contain.
 		refusalTail string
 		// after, when set, runs after the launcher with the index as it was
@@ -133,6 +135,8 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		// noRuntimeSetting leaves storage.runtime_dir out of the config.
 		runtimeSetting   func(runtime string) string
 		noRuntimeSetting bool
+		// configMode, when set, is the mode of the config file.
+		configMode os.FileMode
 	}
 	identityCases := []testCase{
 		{name: "caller's IDs", idMode: "real", wantUser: callerUser, wantEvents: launchEvents},
@@ -164,48 +168,73 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot create files in this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
 		},
 		{
-			// The identity may write to the index directory through the
-			// other class but not search it, so ARS could not reach the
-			// index. The index itself is readable through the other class.
+			// The identity owns the index directory and may write to it but
+			// not search it, so ARS could not reach the index. The caller,
+			// who checks ARS's paths on the host, gets the other class.
 			name: "index directory the container identity cannot search refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot search this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
-			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o772, index: 0o644} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
-			},
+			arrange: lendTestIndexDir("4242:4343", 0o655),
 		},
 		{
-			// The identity may create files in the index directory and search
-			// it through the other class, but not list it. ARS opens that
-			// directory for reading to sync it after every write of the
-			// index, so it could not register an artifact.
+			// The identity owns the index directory and may create files in
+			// it and search it, but not list it. ARS opens that directory for
+			// reading to sync it after every write of the index, so it could
+			// not register an artifact.
 			name: "index directory the container identity cannot list refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot list this directory as 4242:4343", fix: "index directory", hintUser: "4242:4343",
-			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o773, index: 0o644} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
-			},
+			arrange: lendTestIndexDir("4242:4343", 0o355),
 		},
 		{
-			// Storage the caller owns and shares with the identity's GID,
-			// which is the caller's primary GID. The identity is another UID,
-			// so only the group class lets it in. Python cannot read ACLs
-			// here, as on every host but Linux; the check no longer reads
-			// them, so that changes nothing.
-			name: "storage shared through the identity's GID accepted where Python cannot read ACLs", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
+			// Storage of the identity, which is another UID than the caller.
+			// Python cannot read ACLs here, as on every host but Linux. The
+			// storage check and the check of ARS's paths do not read them, so
+			// that changes nothing.
+			name: "storage of the identity accepted where Python cannot read ACLs", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
 			wantUser: "4242:" + callerGID, wantEvents: launchEvents, pythonHook: "no-acl-reads",
-			arrange: shareTestStorageThroughGroup,
+			arrange: lendTestStorage("4242:" + callerGID),
 		},
 		{
-			name: "storage shared through the identity's GID accepted where reading an ACL fails", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
+			name: "storage of the identity accepted where reading an ACL fails", idMode: "fake", fakeUID: "4242", fakeGID: callerGID,
 			wantUser: "4242:" + callerGID, wantEvents: launchEvents, pythonHook: "acl-read-error",
-			arrange: shareTestStorageThroughGroup,
+			arrange: lendTestStorage("4242:" + callerGID),
+		},
+		// ARS's paths are held to the rule for them before the check starts
+		// its container, which would write into them (configuration.md,
+		// "Paths a service trusts").
+		{
+			name: "storage shared through the caller's group refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: ", refusalTailFor: testSharedIndexDirRefusalTail,
+			arrange: shareTestStorageThroughGroup, after: requireTestIndexUntouched,
+		},
+		{
+			// The check would write the index anew as a 0600 file of ARS's
+			// identity, so the index has to be judged as it is before that.
+			name: "index that another account owns refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.index_file ",
+			refusalTailFor: func(storage, index string) string {
+				return index + " on this host belongs to user 4242: give it to root or to user " + strconv.Itoa(os.Getuid()) + ", the user ARS runs as (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
+			},
+			arrange: func(t *testing.T, storage, index string) {
+				lendTestPaths(t, requireTestStorageCheckDocker(t), "4242:4343", 0o644, index)
+			},
+			after: requireTestIndexUntouched, needsNonRoot: true,
+		},
+		{
+			name: "index that group can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.index_file ", refusalTailFor: testIndexModeRefusalTail("0620"),
+			arrange: chmodTestIndex(0o620), after: requireTestIndexUntouched,
+		},
+		{
+			name: "index that others can write refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.index_file ", refusalTailFor: testIndexModeRefusalTail("0602"),
+			arrange: chmodTestIndex(0o602), after: requireTestIndexUntouched,
+		},
+		{
+			// The config names what the check mounts and writes, so it is
+			// judged before that too.
+			name: "config that others can write refused", idMode: "real", wantEvents: hostRefusalEvents, configMode: 0o606,
+			refusal: "ARS start refused: the config file ", refusalTail: " on this host has mode 0606: remove its group and other write permission (chmod go-w)",
+			after: requireTestIndexUntouched,
 		},
 		{
 			name: "missing index file refused", idMode: "real", wantEvents: hostRefusalEvents,
@@ -559,7 +588,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
 			},
 			refusalTailFor: func(storage, index string) string {
-				return testRuntimeDir(index) + "; use a directory that ARS's identity " + callerUser + " owns"
+				return testRuntimeDir(index) + "; if an ARS ran since the host started, reboot the host first; use a directory that ARS's identity " + callerUser + " owns"
 			},
 			after: requireTestIndexUntouched,
 		},
@@ -583,10 +612,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					"--entrypoint", "/bin/chown", testStorageCheckImage, "4242:4343", "/runtime/ars-sync-state")
 				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
 			},
-			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove it, and the check creates the record"
-			},
-			after: requireTestRuntimeRecordUntouched(0o644),
+			fix: "runtime record", after: requireTestRuntimeRecordUntouched(0o644),
 		},
 		{
 			// Root may own the runtime directory, but not the record, which
@@ -601,10 +627,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					"--entrypoint", "/bin/chown", testStorageCheckImage, "0:0", "/runtime/ars-sync-state")
 				t.Cleanup(func() { giveTestRuntimeDir(t, docker, testRuntimeDir(index), callerUser) })
 			},
-			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; remove it, and the check creates the record"
-			},
-			after: requireTestRuntimeRecordUntouched(0o644),
+			fix: "runtime record", after: requireTestRuntimeRecordUntouched(0o644),
 		},
 		{
 			// The owner rule binds only a regular record: a link that another
@@ -625,12 +648,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			// a runtime directory of the identity that the caller can search.
 			name: "runtime record of a container identity other than the caller accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
-				}
 				docker := requireTestStorageCheckDocker(t)
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				lendTestDirs(t, docker, "4242:4343", filepath.Dir(index), storage)
 				docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", testRuntimeDir(index)+":/runtime",
 					"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", "chmod 0755 /runtime && umask 077 && : > /runtime/ars-sync-state && chown 4242:4343 /runtime/ars-sync-state")
 			},
@@ -646,7 +668,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			// A failed chmod of the record the check just created is refused,
 			// not ignored: under a default ACL the record would keep mode 0660
 			// (check 05, mutant C5).
-			name: "runtime record the check creates but cannot chmod refused", idMode: "real", wantEvents: checkRefusalEvents, needsSetfacl: true, checkRefusesChmod: true,
+			name: "runtime record the check creates but cannot chmod refused", idMode: "real", wantEvents: checkRefusalEvents, needsSetfacl: true, checkRefusesCalls: []string{"chmod", "fchmod", "fchmodat", "fchmodat2"},
 			refusal: "ARS storage check failed: ARS cannot set the mode of its runtime record as " + callerUser + ": ",
 			arrange: func(t *testing.T, storage, index string) {
 				if output, err := exec.Command("setfacl", "-d", "-m", "u:4242:rwx", testRuntimeDir(index)).CombinedOutput(); err != nil {
@@ -654,7 +676,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				}
 			},
 			refusalTailFor: func(storage, index string) string {
-				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS's identity created it a moment ago and owns it, so ownership is not the cause; use a runtime directory where the owner of a file may set its mode"
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + ". ARS's identity created it a moment ago and owns it, so ownership is not the cause; if an ARS ran since the host started, reboot the host first; use a runtime directory where the owner of a file may set its mode"
 			},
 			after: requireTestIndexUntouched,
 		},
@@ -671,6 +693,54 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 					t.Fatalf("runtime record = %v (err=%v), want the empty file of mode 0600 ARS would create", info, err)
 				}
 			},
+		},
+		// ARS holds the lock of its runtime record while it runs, also an ARS
+		// that Docker cannot tell from this one by its container name. The
+		// check takes that lock before it touches the storage, so beside a
+		// running ARS it changes nothing.
+		{
+			name: "runtime record that a running ARS holds refused before the storage is touched", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal: "ARS storage check failed: another ARS, or another storage check, uses this runtime record: ",
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o600)(t, storage, index)
+				record, err := os.OpenFile(filepath.Join(testRuntimeDir(index), "ars-sync-state"), os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = record.Close() })
+				if err := syscall.Flock(int(record.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+				for _, dir := range []string{storage, filepath.Dir(index)} {
+					if err := os.Chtimes(dir, testUntouchedTime, testUntouchedTime); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; stop that ARS, or wait for that check to end, and start ARS again\n"
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestRuntimeRecordUntouched(0o600)(t, storage, index, before)
+				for _, dir := range []string{storage, filepath.Dir(index)} {
+					if info, err := os.Stat(dir); err != nil || !info.ModTime().Equal(testUntouchedTime) {
+						t.Fatalf("%s changed at %v (err=%v), want nothing created or removed there", dir, info.ModTime(), err)
+					}
+				}
+			},
+		},
+		{
+			name: "runtime record that cannot be locked refused", idMode: "real", wantEvents: checkRefusalEvents, checkRefusesCalls: []string{"flock"},
+			refusal: "ARS storage check failed: ARS cannot lock its runtime record (flock: Operation not permitted) as " + callerUser + ": ",
+			arrange: writeTestRuntimeRecord(0o600),
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Join(testRuntimeDir(index), "ars-sync-state") + "; if an ARS ran since the host started, reboot the host first; use a runtime directory on a file system with file locks (flock)\n"
+			},
+			after: requireTestRuntimeRecordUntouched(0o600),
+		},
+		{
+			name: "runtime record as ARS leaves it lets the check write the index", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: writeTestRuntimeRecord(0o600), after: requireTestIndexRewrittenLikeARS,
 		},
 		{
 			name: "relative runtime directory refused", idMode: "real", wantEvents: hostRefusalEvents,
@@ -883,13 +953,15 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot search this directory", fix: "storage",
 			needsNonRoot: true, needsSudo: true, needsSupplementaryGroup: true,
 			arrange: func(t *testing.T, storage, index string) {
-				giveTestStorageToRoot(t, storage, testSupplementaryGroup(t), 0o770, 0o660)
+				giveTestStorageToRoot(t, storage, testSupplementaryGroup(t), 0o750, 0o640)
 			},
 		},
 		{
 			// Root owns the storage and shares it with the caller's primary
-			// group, which the container keeps.
-			name: "storage shared through the primary group accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			// group, which the container keeps, so ARS could use it, but so
+			// could everyone else in the group.
+			name: "storage shared through the primary group refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.root_dir ", refusalTailFor: testSharedStorageRefusalTail,
 			needsNonRoot: true, needsSudo: true,
 			arrange: func(t *testing.T, storage, index string) {
 				giveTestStorageToRoot(t, storage, os.Getegid(), 0o770, 0o640)
@@ -898,8 +970,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 		{
 			// Root owns the storage with a group the caller is not in, so the
 			// mode bits deny the caller, and an access ACL entry for the
-			// caller's UID grants it. The kernel decides by the ACL.
-			name: "storage with an access ACL that grants the identity accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			// caller's UID grants it. The kernel decides by the ACL, and the
+			// group bits of the mode show the ACL's mask, so they tell that
+			// someone other than the owner can write.
+			name: "storage with an access ACL that grants the identity refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: storage.root_dir ", refusalTailFor: testSharedStorageRefusalTail,
 			needsNonRoot: true, needsSudo: true, needsSetfacl: true,
 			arrange: func(t *testing.T, storage, index string) {
 				giveTestStorageToRoot(t, storage, 0, 0o770, 0o640)
@@ -914,7 +989,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot search this directory", fix: "storage",
 			needsNonRoot: true, needsSudo: true, needsSetfacl: true,
 			arrange: func(t *testing.T, storage, index string) {
-				giveTestStorageToRoot(t, storage, os.Getegid(), 0o770, 0o640)
+				giveTestStorageToRoot(t, storage, os.Getegid(), 0o750, 0o640)
 				runTestSudo(t, "setfacl", "-m", "u:"+strconv.Itoa(os.Getuid())+":---", storage)
 			},
 		},
@@ -938,11 +1013,12 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			refusal: "ARS storage check failed: ARS cannot search this directory on its way to storage.root_dir as 4242:4343: ", storageUnderIndexDir: "data",
 			refusalTail: ". ARS runs as 4242:4343, your UID and primary group, with no supplementary groups; give that identity search permission on this directory, or choose a path it can reach",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o700, storage: 0o777} {
+				for path, mode := range map[string]os.FileMode{index: 0o644, filepath.Dir(storage): 0o700} {
 					if err := os.Chmod(path, mode); err != nil {
 						t.Fatal(err)
 					}
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
@@ -951,11 +1027,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			name: "storage root below the index directory accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
 			storageUnderIndexDir: "data",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o755, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
@@ -965,11 +1040,10 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			name: "storage root behind a directory named - accepted", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantUser: "4242:4343", wantEvents: launchEvents,
 			storageUnderIndexDir: "-",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o755, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
@@ -981,41 +1055,62 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				return ": " + filepath.Dir(storage) + ". ARS runs as 4242:4343, your UID and primary group, with no supplementary groups; give that identity search permission on this directory, or choose a path it can reach"
 			},
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777, index: 0o644, filepath.Dir(storage): 0o700, storage: 0o777} {
+				for path, mode := range map[string]os.FileMode{index: 0o644, filepath.Dir(storage): 0o700} {
 					if err := os.Chmod(path, mode); err != nil {
 						t.Fatal(err)
 					}
 				}
+				lendTestDirs(t, requireTestStorageCheckDocker(t), "4242:4343", storage, filepath.Dir(index))
 			},
 		},
 		{
-			// Audit finding A12-2 (a): the index directory has the sticky
-			// bit, and the identity owns neither it nor the index. It may
-			// create files there and read the index, but the kernel refuses
-			// to let it rename a file over the index, which is how ARS writes
-			// it. The refusal leaves the index as it was.
-			name: "index in a sticky directory the identity owns neither of refused", idMode: "fake", fakeUID: "4242", fakeGID: "4343", wantEvents: checkRefusalEvents,
-			refusal: "ARS storage check failed: ARS cannot rename a new file over the index file as 4242:4343: ", fix: "index", hintUser: "4242:4343",
-			refusalTail: ". ARS writes the index that way. In a directory with the sticky bit, only the owner of the file or of the directory may, and an immutable or append-only attribute on the index or its directory prevents it for everyone. ARS runs as 4242:4343,",
+			// Audit finding A12-2 (a): the identity may create files in the
+			// index directory and read the index, but the kernel refuses to
+			// let it rename a file over an immutable index, which is how ARS
+			// writes it. The refusal leaves the index as it was.
+			name: "index that cannot be replaced refused", idMode: "real", wantEvents: checkRefusalEvents, needsSudo: true,
+			refusal: "ARS storage check failed: ARS cannot rename a new file over the index file as " + callerUser + ": ",
+			refusalTailFor: func(storage, index string) string {
+				return ": " + index + ". ARS writes the index that way, and an immutable or append-only attribute on the index or its directory prevents it for everyone"
+			},
+			arrange: func(t *testing.T, storage, index string) { setTestAttribute(t, "i", index) },
+			after:   requireTestIndexUntouched,
+		},
+		{
+			// A sync of the new index copy that fails is refused before the
+			// rename: the old index stays, and the copy is removed.
+			name: "index whose new copy cannot be synced refused", idMode: "real", wantEvents: checkRefusalEvents,
+			refusal:     "ARS storage check failed: ARS cannot sync the new index file before it replaces the old one (",
+			refusalTail: "Operation not permitted",
+			refusalTailFor: func(storage, index string) string {
+				return ") as " + callerUser + ": " + index + ". ARS syncs a new copy of the index before it renames " +
+					"that copy over the index, so the old index is still in place; the storage device or file system " +
+					"refused the sync"
+			},
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{filepath.Dir(index): 0o777 | os.ModeSticky, index: 0o644, storage: 0o777} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(index, 0o644); err != nil {
+					t.Fatal(err)
 				}
 			},
-			after: requireTestIndexUntouched,
+			checkRefusesCalls: []string{"fsync", "fdatasync", "syncfs"},
+			after:             requireTestIndexUntouched,
 		},
 		{
 			// The identity owns the index, so the sticky rule lets it replace
-			// it (C24 of the audit).
-			name: "index the identity owns in a sticky directory accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			// it (C24 of the audit). But anyone could put a record of a failed
+			// sync beside the index, so the check of ARS's paths refuses the
+			// folder.
+			name: "index the identity owns in a sticky directory refused", idMode: "real", wantEvents: hostRefusalEvents,
+			refusal: "ARS start refused: the folder of storage.index_file ",
+			refusalTailFor: func(storage, index string) string {
+				return filepath.Dir(index) + " on this host is a folder that other users can write, and its sticky bit does not protect the state in it: name a folder that other users cannot write (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
+			},
 			arrange: func(t *testing.T, storage, index string) {
 				if err := os.Chmod(filepath.Dir(index), 0o777|os.ModeSticky); err != nil {
 					t.Fatal(err)
 				}
 			},
-			after: requireTestIndexRewrittenLikeARS,
+			after: requireTestIndexUntouched,
 		},
 		{
 			// O-12-2 (Q07): GID 0 is not root. 4242:0 gets the other class on
@@ -1024,17 +1119,21 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			name: "identity with GID 0 refused on storage only its owner may use", idMode: "fake", fakeUID: "4242", fakeGID: "0", wantEvents: checkRefusalEvents,
 			refusal: "ARS storage check failed: ARS cannot search this directory as 4242:0", fix: "storage", hintUser: "4242:0",
 			arrange: func(t *testing.T, storage, index string) {
-				for path, mode := range map[string]os.FileMode{storage: 0o700, filepath.Dir(index): 0o777, index: 0o644} {
-					if err := os.Chmod(path, mode); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Chmod(storage, 0o700); err != nil {
+					t.Fatal(err)
 				}
+				lendTestIndexDir("4242:0", 0o755)(t, storage, index)
 			},
 		},
 		{
-			// O-12-2 (Q27): Docker resolves a bind source that is a symbolic
-			// link, so a symlinked storage root works for ARS and passes.
-			name: "symlinked storage root accepted", idMode: "real", wantUser: callerUser, wantEvents: launchEvents, symlinkedStorage: true,
+			// Docker resolves a bind source that is a symbolic link, so ARS
+			// would work, but whoever owns the link or a folder above its
+			// target could give ARS another storage at its next start.
+			name: "symlinked storage root refused", idMode: "real", wantEvents: hostRefusalEvents, symlinkedStorage: true,
+			refusal: "ARS start refused: storage.root_dir ",
+			refusalTailFor: func(storage, index string) string {
+				return "storage.root_dir " + storage + " is a symbolic link on this host: name storage.root_dir by a path with no link in it (.docs/system_overview/configuration.md, \"Paths a service trusts\")"
+			},
 		},
 		{
 			// ARS never creates a symbolic link in its storage, but it would
@@ -1093,7 +1192,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, "sha256:ab"), []byte("blob"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				makeTestDirectoryAppendOnly(t, dir)
+				setTestAttribute(t, "a", dir)
 			},
 			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
 				requireTestIndexUntouchedLeavingOneFileIn(t, storage, index, before, filepath.Join(storage, "sha256", "ab"))
@@ -1107,7 +1206,7 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 			},
 			needsSudo: true,
 			arrange: func(t *testing.T, storage, index string) {
-				makeTestDirectoryAppendOnly(t, filepath.Dir(index))
+				setTestAttribute(t, "a", filepath.Dir(index))
 			},
 			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
 				requireTestIndexUntouchedLeavingOneFileIn(t, storage, index, before, filepath.Dir(index))
@@ -1193,11 +1292,60 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				arrange:        linkTestRuntimeDir(link.targetSuffix, link.owner, link.elsewhereOwner, link.relative),
 				runtimeSetting: func(runtime string) string { return runtime + "-link" },
 				refusalTailFor: func(storage, index string) string {
-					return testRuntimeDir(index) + "-link; write the path of a directory that ARS's identity owns"
+					return testRuntimeDir(index) + "-link; if an ARS ran since the host started, reboot the host first; write the path of a directory that ARS's identity owns"
 				},
 				after: requireTestRuntimeDirLinkKept(link.targetSuffix, link.owner, link.elsewhereOwner, link.relative),
 			})
 		}
+	}
+
+	// An ARS whose writes are stopped never writes the index and serves the
+	// one it finds, so the check passes, so that this ARS still serves reads,
+	// but leaves the index alone. It takes a record for one that stops ARS as
+	// ARS does (OpenSyncFailureRecords in ars/store/durable.go): anything but
+	// an empty one or 4096 spaces. The run mark of an ARS that did not end in
+	// order can stop ARS too.
+	for name, stop := range map[string]struct {
+		record string
+		marker func(storage, index string) string
+	}{
+		"a runtime record with a sync under way":           {record: fmt.Sprintf("%-4096s", `{"boot_id":"x","error":"","sync_under_way":"/x"}`)},
+		"a runtime record whose last byte is no space":     {record: strings.Repeat(" ", 4095) + "x"},
+		"a runtime record of zero bytes":                   {record: strings.Repeat("\x00", 4096)},
+		"a runtime record of fewer spaces than ARS writes": {record: strings.Repeat(" ", 4095)},
+		"a runtime record of more spaces than ARS writes":  {record: strings.Repeat(" ", 4097)},
+		"a marker in the storage root": {
+			record: testRuntimeRecordContent, marker: func(storage, index string) string { return filepath.Join(storage, ".ars-sync-failed") },
+		},
+		"a marker in the index directory": {
+			record: testRuntimeRecordContent, marker: func(storage, index string) string {
+				return filepath.Join(filepath.Dir(index), ".ars-sync-failed")
+			},
+		},
+		"a run mark": {
+			record: testRuntimeRecordContent, marker: func(storage, index string) string { return filepath.Join(storage, ".ars-running") },
+		},
+	} {
+		arsStorageCases = append(arsStorageCases, testCase{
+			name: "index left alone beside " + name, idMode: "real", wantUser: callerUser, wantEvents: launchEvents,
+			arrange: func(t *testing.T, storage, index string) {
+				writeTestRuntimeRecord(0o600)(t, storage, index)
+				if err := os.WriteFile(filepath.Join(testRuntimeDir(index), "ars-sync-state"), []byte(stop.record), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if stop.marker != nil {
+					if err := os.WriteFile(stop.marker(storage, index), []byte("{}\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			after: func(t *testing.T, storage, index string, before testIndexSnapshot) {
+				requireTestIndexUntouched(t, storage, index, before)
+				if got, err := os.ReadFile(filepath.Join(testRuntimeDir(index), "ars-sync-state")); err != nil || string(got) != stop.record {
+					t.Fatalf("the check changed the runtime record to %q (err=%v)", got, err)
+				}
+			},
+		})
 	}
 
 	for _, service := range []struct {
@@ -1218,6 +1366,9 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				wantEvents := test.wantEvents
 				if service.name == "ars" && test.refusal == "" && wantEvents == launchEvents {
 					wantEvents = arsLaunchEvents
+				}
+				if service.name == "ars" {
+					wantEvents = testARSLauncherEvents(wantEvents)
 				}
 				var docker testStorageCheckDocker
 				if service.name == "ars" && strings.HasSuffix(wantEvents, "docker run\n") {
@@ -1321,6 +1472,11 @@ func TestServiceLaunchersContainerUser(t *testing.T) {
 				if err := os.WriteFile(config, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
+				if test.configMode != 0 {
+					if err := os.Chmod(config, test.configMode); err != nil {
+						t.Fatal(err)
+					}
+				}
 				dockerfile := filepath.Join(proof, "Dockerfile")
 				if err := os.WriteFile(dockerfile, []byte("synthetic fixture\n"), 0o600); err != nil {
 					t.Fatal(err)
@@ -1354,7 +1510,7 @@ exit 96
 					"docker": `#!/bin/sh
 printf 'docker %s\n' "$1" >> "$LAUNCHER_EVENTS"
 case "$1 $2" in
-  "image inspect"|"rm -f") exit 0 ;;
+  "image inspect"|"stop "*|"rm -f") exit 0 ;;
   "run --rm")
     for arg in "$@"; do
       if [ "$arg" = ars-storage-probe ]; then
@@ -1386,15 +1542,18 @@ exit 97
 					t.Cleanup(func() { _ = exec.Command(docker.path, "rm", "-f", name).Run() })
 				}
 				checkSeccomp := ""
-				if test.checkRefusesChmod {
-					checkSeccomp = filepath.Join(t.TempDir(), "refuse-chmod.json")
-					profile := `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["chmod","fchmod","fchmodat","fchmodat2"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}`
+				if len(test.checkRefusesCalls) > 0 {
+					checkSeccomp = filepath.Join(t.TempDir(), "refuse-calls.json")
+					profile := `{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["` + strings.Join(test.checkRefusesCalls, `","`) + `"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}`
 					if err := os.WriteFile(checkSeccomp, []byte(profile), 0o644); err != nil {
 						t.Fatal(err)
 					}
 				}
 				configVar := strings.ToUpper(service.name) + "_CONFIG"
-				command := exec.Command("/bin/bash", filepath.Join(repo, "scripts", service.script))
+				// The storage check makes missing directories that its group
+				// cannot write, as ARS needs, although the caller's umask
+				// would let it.
+				command := exec.Command("/bin/bash", "-c", `umask 002; exec /bin/bash "$1"`, "bash", filepath.Join(repo, "scripts", service.script))
 				command.Dir = workspace
 				command.Env = auditControlledScriptEnv(t, append([]string{
 					"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
@@ -1473,6 +1632,9 @@ exit 97
 						wantFix = chownHint + "chown " + hintUser + " " + indexDir + "\n"
 					case "runtime directory":
 						wantFix = chownHint + "chown " + hintUser + " " + testRuntimeDir(index) + "\n"
+					case "runtime record":
+						record := filepath.Join(testRuntimeDir(index), "ars-sync-state")
+						wantFix = record + "; do not remove it, because it may hold a failed or interrupted sync; hand it over with: sudo chown " + hintUser + " " + record + "\n"
 					}
 					if wantFix != "" && !strings.Contains(string(output), wantFix) {
 						t.Fatalf("launcher output = %q, want the ownership hint %q", output, wantFix)
@@ -1571,6 +1733,71 @@ func TestBringupUpChecksARSStorageBeforeStartingServices(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			testBringupUpARSStorageRefusal(t, scenario.fakeID, scenario.withIndex, scenario.refusal, scenario.beforeAnyEffect, scenario.runsCheck)
+		})
+	}
+}
+
+// testARSLauncherEvents is events, the Docker calls of a service launcher, for
+// ARS's launcher: it stops the container it replaces before it removes it.
+func testARSLauncherEvents(events string) string {
+	return strings.Replace(events, "docker rm\n", "docker stop\ndocker rm\n", 1)
+}
+
+// An ARS that is killed while it syncs its storage leaves the next one with
+// its writes stopped until the host reboots, so the scripts that replace or
+// stop an ARS container let it end by itself first: 02_start_ars.sh, which
+// replaces a container that still runs, and 01_bringup.sh down when ARS's
+// launcher is gone but its container is not. A real container with ARS's
+// name, which records the SIGTERM it gets before it ends, stands in for ARS.
+func TestTheScriptsLetARunningARSContainerEndByItself(t *testing.T) {
+	docker := requireTestStorageCheckDocker(t)
+	for name, script := range map[string][]string{
+		"02_start_ars.sh":                          {"02_start_ars.sh"},
+		"01_bringup.sh down, the launcher is gone": {"01_bringup.sh", "down"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := newTestBringupUp(t, true, docker)
+			// The new ARS container is not started; everything else is real.
+			up.writeFakes(t, map[string]string{"docker": `#!/bin/sh
+probe=
+for arg in "$@"; do [ "$arg" != ars-storage-probe ] || probe=1; done
+[ "$1 $2 $3$probe" != "run --rm --name" ] || exit 0
+exec "$ROOT_REAL_DOCKER" "$@"
+`})
+			ended := filepath.Join(filepath.Dir(up.bin), "ended")
+			if err := os.Mkdir(ended, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(ended, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			container := testControlPlaneContainerName(up.bringupDir, "ars")
+			docker.run(t, "run", "-d", "--rm", "--name", container, "--network", "none", "--user", strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()),
+				"-v", ended+":/ended", "--entrypoint", "/bin/sh", testStorageCheckImage, "-c",
+				`trap 'sleep 1; : > /ended/by-itself; exit 0' TERM; : > /ended/started; while :; do sleep 0.1; done`)
+			t.Cleanup(func() { _ = docker.command("rm", "-f", container).Run() })
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+				if _, err := os.Stat(filepath.Join(ended, "started")); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the container did not start in a minute")
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			command := exec.CommandContext(ctx, "/bin/bash", append([]string{filepath.Join(up.repo, "scripts", script[0])}, script[1:]...)...)
+			command.Dir = filepath.Dir(up.bin)
+			command.Env = auditControlledScriptEnv(t, up.env...)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %v\n%s", script, err, output)
+			}
+			if _, err := os.Stat(filepath.Join(ended, "by-itself")); err != nil {
+				t.Fatalf("%v killed the running ARS container instead of letting it end by itself: %v", script, err)
+			}
+			if output, err := docker.command("container", "inspect", container).CombinedOutput(); err == nil {
+				t.Fatalf("%v left the container it was to remove:\n%s", script, output)
+			}
 		})
 	}
 }
@@ -1837,7 +2064,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "info "|"image inspect"|"rm -f") exit 0 ;;
+  "info "|"image inspect"|"stop "*|"rm -f") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
@@ -1897,7 +2124,7 @@ fi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(eventBytes), "docker storage-check\ndocker image\ndocker rm\ndocker launcher-storage-check\ndocker ars\n") {
+	if !strings.Contains(string(eventBytes), "docker storage-check\ndocker image\ndocker stop\ndocker rm\ndocker launcher-storage-check\ndocker ars\n") {
 		t.Fatalf("bring-up up events = %q, want its own storage check, then the launcher's, then ARS", eventBytes)
 	}
 	if elapsed < 6*time.Second {
@@ -1935,7 +2162,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "info "|"image inspect"|"rm -f") exit 0 ;;
+  "info "|"image inspect"|"stop "*|"rm -f") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
 exit 97
@@ -2185,12 +2412,404 @@ func (namespace testPIDNamespace) pidMaxOnThisKernel(t *testing.T) int {
 // interrupted and exit with 130, as a process stopped by SIGINT does.
 func TestARSStorageCheckInterruptedLeavesNothingBehind(t *testing.T) {
 	check := startTestARSStorageCheck(t)
+	// No ARS and no other check runs beside the check while it walks, not even
+	// one that would share the lock, and an ARS can start afterwards.
+	if err := check.tryLock(syscall.LOCK_SH); err != syscall.EWOULDBLOCK {
+		t.Fatalf("lock of the runtime record while the check walks the storage = %v, want %v: %s", err, syscall.EWOULDBLOCK, check.kill())
+	}
 	if err := syscall.Kill(-check.command.Process.Pid, syscall.SIGINT); err != nil {
 		t.Fatalf("interrupt the storage check: %v: %s", err, check.kill())
 	}
 	check.requireStoppedLeavingNothingBehind(t, "interrupted")
 	if code := check.command.ProcessState.ExitCode(); code != 130 {
 		t.Fatalf("the interrupted storage check exited with %d, want 130: %s", code, check.output.String())
+	}
+	if err := check.tryLock(syscall.LOCK_EX); err != nil {
+		t.Fatalf("lock of the runtime record after the check = %v", err)
+	}
+}
+
+// TestARSStorageCheckKeepsTheLockUntilItWroteTheIndex requires that no ARS can
+// start between the check's walk and its write of the index, which would take
+// back a registration such an ARS had already confirmed: whoever gets the lock
+// of the runtime record finds the check's new index in place.
+func TestARSStorageCheckKeepsTheLockUntilItWroteTheIndex(t *testing.T) {
+	check := startTestARSStorageCheck(t)
+	old, err := os.Stat(check.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(60 * time.Second); ; {
+		err := check.tryLock(syscall.LOCK_SH)
+		if err == nil {
+			break
+		}
+		if err != syscall.EWOULDBLOCK || time.Now().After(deadline) {
+			t.Fatalf("lock of the runtime record = %v: %s", err, check.kill())
+		}
+	}
+	index, err := os.Stat(check.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(old, index) {
+		t.Fatalf("the check gave the lock back before it wrote the index: %s", check.kill())
+	}
+	if err := check.wait(t, "the storage check"); err != nil {
+		t.Fatalf("the storage check failed: %v: %s", err, check.output.String())
+	}
+	requireTestIndexRewrittenLikeARS(t, check.storage, check.index, check.before)
+}
+
+// TestARSStorageCheckHandsOverARecordWithItsMark follows the storage check's
+// advice for a runtime record that another account owns and that holds the mark
+// of a sync ARS was killed in: root runs the chown that the refusal gives, and
+// the next check passes and leaves the record and the index as they were, so
+// that the ARS it is for still starts with its writes stopped.
+func TestARSStorageCheckHandsOverARecordWithItsMark(t *testing.T) {
+	docker := requireTestStorageCheckDocker(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The space shows that the chown quotes the path.
+	workspace := filepath.Join(parent, "work space")
+	storage, runtime := filepath.Join(workspace, "ars-storage"), filepath.Join(workspace, "ars-runtime")
+	index, record := filepath.Join(workspace, "ars-index", "index.json"), filepath.Join(runtime, "ars-sync-state")
+	for _, dir := range []string{storage, filepath.Dir(index)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(index, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mark := fmt.Sprintf("%-4096s", `{"boot_id":"x","error":"","sync_under_way":"/x"}`)
+	if err := os.WriteFile(record, []byte(mark), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asRoot := func(command string) {
+		t.Helper()
+		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", runtime+":"+runtime,
+			"--entrypoint", "/bin/sh", testStorageCheckImage, "-c", command)
+	}
+	asRoot("chown 4242:4343 '" + record + "'")
+	identity := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	t.Cleanup(func() { giveTestRuntimeDir(t, docker, runtime, identity) })
+	before := snapshotTestIndex(t, index)
+	check := func() (string, error) {
+		output, err := testARSStorageCheckCommand(t, docker, executionPlatformRepoRoot(t), workspace, storage, index).CombinedOutput()
+		return string(output), err
+	}
+
+	output, err := check()
+	advice, handOver, found := strings.Cut(output, "; hand it over with: sudo ")
+	if err == nil || !found || !strings.HasSuffix(advice, "; do not remove it, because it may hold a failed or interrupted sync") {
+		t.Fatalf("storage check of a record that another account owns: %v: %s", err, output)
+	}
+	asRoot(handOver)
+	if output, err := check(); err != nil {
+		t.Fatalf("storage check after %q: %v: %s", handOver, err, output)
+	}
+	if got, err := os.ReadFile(record); err != nil || string(got) != mark {
+		t.Fatalf("runtime record after the check = %q (%v), want the mark kept", got, err)
+	}
+	requireTestIndexUntouched(t, storage, index, before)
+}
+
+// testARSStorageCheckProbe is a workspace in which the ARS storage check runs
+// with a stand-in docker that runs the probe locally, and stand-in sync, mv
+// and flock tools that record what the probe did instead of using Docker.
+type testARSStorageCheckProbe struct {
+	storage  string
+	index    string
+	indexDir string
+	config   string
+	eventLog string
+	snapshot string
+	identity string
+	content  string
+	env      []string
+	before   testIndexSnapshot
+}
+
+func newTestARSStorageCheckProbe(t *testing.T, syncFail bool, extraEnv ...string) testARSStorageCheckProbe {
+	t.Helper()
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage := filepath.Join(workspace, "ars-storage")
+	indexDir := filepath.Join(workspace, "ars-index")
+	index := filepath.Join(indexDir, "index.json")
+	runtime := filepath.Join(workspace, "ars-runtime")
+	if err := os.MkdirAll(storage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(indexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "{\"old\":true}\n"
+	if err := os.WriteFile(index, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(index, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(workspace, "ars.json")
+	settings := map[string]any{
+		"storage": map[string]any{
+			"root_dir":    storage,
+			"index_file":  index,
+			"runtime_dir": runtime,
+		},
+	}
+	configData, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, configData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(workspace, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(workspace, "snapshot")
+	if err := os.Mkdir(snapshot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	eventLog := filepath.Join(workspace, "events")
+	realMv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	realWc, err := exec.LookPath("wc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeShell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeOperatorTestExecutable(t, bin, "docker", `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-c" ]; then
+    shift
+    break
+  fi
+  shift
+done
+[ "$#" -ge 2 ] || exit 97
+probe=$1
+shift
+[ "$1" = "ars-storage-probe" ] || exit 97
+exec "$TEST_PROBE_SHELL" -c "$probe" "$@"
+`)
+	writeOperatorTestExecutable(t, bin, "flock", "#!/bin/sh\nexit 0\n")
+	writeOperatorTestExecutable(t, bin, "mktemp", `#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "-p" ] && [ "$3" = "/" ]; then
+  shift 3
+  exec "$TEST_REAL_MKTEMP" -u -p "$TEST_SYNC_SNAPSHOT" "$@"
+fi
+exec "$TEST_REAL_MKTEMP" "$@"
+`)
+	writeOperatorTestExecutable(t, bin, "wc", `#!/bin/sh
+out=$("$TEST_REAL_WC" "$@") || exit $?
+printf '%s\n' "$out" | tr -d ' '
+`)
+	writeOperatorTestExecutable(t, bin, "sync", `#!/bin/sh
+path=
+for arg in "$@"; do
+  if [ "$arg" = "--" ]; then
+    continue
+  fi
+  path=$arg
+done
+printf 'sync %s\n' "$path" >> "$TEST_EVENT_LOG"
+if [ -n "${TEST_SYNC_FAIL:-}" ]; then
+  if [ -z "${TEST_SYNC_FAIL_QUIET:-}" ]; then
+    printf 'sync: %s: synthetic input/output error\n' "$path" >&2
+  fi
+  exit 1
+fi
+cat -- "$path" > "$TEST_SYNC_SNAPSHOT/copy-content-at-sync" || exit 97
+ln -- "$path" "$TEST_SYNC_SNAPSHOT/copy-at-sync" || exit 97
+ln -- "$TEST_INDEX" "$TEST_SYNC_SNAPSHOT/index-at-sync" || exit 97
+`)
+	writeOperatorTestExecutable(t, bin, "mv", `#!/bin/sh
+printf 'mv %s\n' "$*" >> "$TEST_EVENT_LOG"
+exec "$TEST_REAL_MV" "$@"
+`)
+	identity := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
+	env := []string{
+		"PATH=" + bin + string(os.PathListSeparator) + auditSafeScriptPath(t),
+		"BRINGUP_DIR=" + filepath.Join(workspace, "bringup"),
+		"CONTROL_PLANE_IMAGE=" + testStorageCheckImage,
+		"TEST_EVENT_LOG=" + eventLog,
+		"TEST_SYNC_SNAPSHOT=" + snapshot,
+		"TEST_INDEX=" + index,
+		"TEST_REAL_MV=" + realMv,
+		"TEST_REAL_MKTEMP=" + realMktemp,
+		"TEST_REAL_WC=" + realWc,
+		"TEST_PROBE_SHELL=" + probeShell,
+	}
+	if syncFail {
+		env = append(env, "TEST_SYNC_FAIL=1")
+	}
+	env = append(env, extraEnv...)
+	return testARSStorageCheckProbe{
+		storage:  storage,
+		index:    index,
+		indexDir: indexDir,
+		config:   config,
+		eventLog: eventLog,
+		snapshot: snapshot,
+		identity: identity,
+		content:  content,
+		env:      env,
+		before:   snapshotTestIndex(t, index),
+	}
+}
+
+func (probe testARSStorageCheckProbe) run(t *testing.T) (string, error) {
+	t.Helper()
+	const body = `source "$1/scripts/internal/bringup.sh" && source "$1/scripts/internal/control_plane.sh" && ` +
+		`verify_ars_storage_for_operator "$2" "$3"`
+	command := exec.Command("/bin/bash", "-c", body, "verify", executionPlatformRepoRoot(t), probe.config, probe.identity)
+	command.Env = auditControlledScriptEnv(t, probe.env...)
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+func readTestToolEvents(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"), nil
+}
+
+// TestARSStorageCheckSyncsIndexCopyBeforeRenaming requires the check to write
+// the new index copy, sync that copy, and only then rename it over the index.
+// The stand-in tools record the order; at the sync, the old index is still in
+// place and the copy already holds the index content.
+func TestARSStorageCheckSyncsIndexCopyBeforeRenaming(t *testing.T) {
+	probe := newTestARSStorageCheckProbe(t, false)
+	beforeInfo, err := os.Lstat(probe.index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := probe.run(t)
+	if err != nil {
+		t.Fatalf("the storage check failed: %v: %s", err, output)
+	}
+	events, err := readTestToolEvents(probe.eventLog)
+	if err != nil {
+		t.Fatalf("read the storage check's tool calls: %v: %s", err, output)
+	}
+	if len(events) != 2 {
+		t.Fatalf("the storage check's tool calls = %q, want a sync and a rename: %s", events, output)
+	}
+	const syncPrefix = "sync "
+	if !strings.HasPrefix(events[0], syncPrefix) {
+		t.Fatalf("first tool call = %q, want a sync first: %s", events[0], output)
+	}
+	temp := strings.TrimPrefix(events[0], syncPrefix)
+	if !strings.HasPrefix(temp, filepath.Join(probe.indexDir, ".artifact-index-check.")) {
+		t.Fatalf("the synced path = %q, want a new index copy: %s", temp, output)
+	}
+	wantRename := "mv -f -- " + temp + " " + probe.index
+	if events[1] != wantRename {
+		t.Fatalf("second tool call = %q, want %q: %s", events[1], wantRename, output)
+	}
+	copyAtSync, err := os.Lstat(filepath.Join(probe.snapshot, "copy-at-sync"))
+	if err != nil {
+		t.Fatalf("the new index copy at sync time: %v", err)
+	}
+	if os.SameFile(beforeInfo, copyAtSync) {
+		t.Fatalf("the check synced the old index instead of a new copy")
+	}
+	indexAtSync, err := os.Lstat(filepath.Join(probe.snapshot, "index-at-sync"))
+	if err != nil {
+		t.Fatalf("the index at sync time: %v", err)
+	}
+	if !os.SameFile(beforeInfo, indexAtSync) {
+		t.Fatalf("the index was renamed before the sync of the new copy")
+	}
+	contentAtSync, err := os.ReadFile(filepath.Join(probe.snapshot, "copy-content-at-sync"))
+	if err != nil {
+		t.Fatalf("read the copied index content at sync time: %v", err)
+	}
+	if string(contentAtSync) != probe.content {
+		t.Fatalf("copied index content at sync time = %q, want %q", contentAtSync, probe.content)
+	}
+	requireTestIndexRewrittenLikeARS(t, probe.storage, probe.index, probe.before)
+}
+
+// TestARSStorageCheckFailedIndexSyncLeavesOldIndex requires a failed sync of
+// the new index copy to be refused with its cause, to leave the old index in
+// place, to remove the copy, and to attempt no rename.
+func TestARSStorageCheckFailedIndexSyncLeavesOldIndex(t *testing.T) {
+	for _, row := range []struct {
+		name  string
+		quiet bool
+	}{
+		{name: "error text from sync"},
+		{name: "exit status when sync says nothing", quiet: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var extraEnv []string
+			if row.quiet {
+				extraEnv = append(extraEnv, "TEST_SYNC_FAIL_QUIET=1")
+			}
+			probe := newTestARSStorageCheckProbe(t, true, extraEnv...)
+			output, err := probe.run(t)
+			if err == nil {
+				t.Fatalf("the storage check passed although the sync of the new index copy failed: %s", output)
+			}
+			exitErr, ok := err.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 1 {
+				t.Fatalf("the refused storage check ended with %v, want exit status 1: %s", err, output)
+			}
+			events, err := readTestToolEvents(probe.eventLog)
+			if err != nil {
+				t.Fatalf("read the storage check's tool calls: %v: %s", err, output)
+			}
+			if len(events) != 1 || !strings.HasPrefix(events[0], "sync ") {
+				t.Fatalf("the storage check's tool calls = %q, want only the failed sync: %s", events, output)
+			}
+			temp := strings.TrimPrefix(events[0], "sync ")
+			if !strings.HasPrefix(temp, filepath.Join(probe.indexDir, ".artifact-index-check.")) {
+				t.Fatalf("the synced path = %q, want a new index copy: %s", temp, output)
+			}
+			cause := fmt.Sprintf("sync: %s: synthetic input/output error", temp)
+			if row.quiet {
+				cause = "exit status 1"
+			}
+			want := fmt.Sprintf(
+				"ARS storage check failed: ARS cannot sync the new index file before it replaces the old one (%s) as %s: %s. "+
+					"ARS syncs a new copy of the index before it renames that copy over the index, so the old index is still in place; "+
+					"the storage device or file system refused the sync",
+				cause, probe.identity, probe.index)
+			if strings.TrimSpace(output) != want {
+				t.Fatalf("refusal = %q, want %q", output, want)
+			}
+			requireTestIndexUntouched(t, probe.storage, probe.index, probe.before)
+		})
 	}
 }
 
@@ -2245,7 +2864,7 @@ case "$1 $2 $3" in
     exec sleep 600 ;;
 esac
 case "$1 $2" in
-  "image inspect"|"rm -f") exit 0 ;;
+  "image inspect"|"stop "*|"rm -f") exit 0 ;;
 esac
 printf 'docker %s\n' "$*" >> "$ROOT_EVENTS"
 exit 97
@@ -2366,8 +2985,8 @@ func TestBringupUpInterruptedDuringLauncherCheckLeavesNothingBehind(t *testing.T
 	writeTestARSShards(t, storage, 64)
 	container := testControlPlaneContainerName(up.bringupDir, "ars")
 	t.Cleanup(func() { _ = docker.command("rm", "-f", container).Run() })
-	// Both storage checks and removing ARS's container by name go to the real
-	// daemon; ARS itself would only be recorded.
+	// Both storage checks and stopping and removing ARS's container by name go
+	// to the real daemon; ARS itself would only be recorded.
 	up.writeFakes(t, map[string]string{
 		"docker": `#!/bin/sh
 for arg in "$@"; do
@@ -2387,7 +3006,7 @@ case "$1 $2 $3" in
 esac
 printf 'docker %s\n' "$1" >> "$ROOT_EVENTS"
 case "$1 $2" in
-  "rm -f") exec "$ROOT_REAL_DOCKER" "$@" ;;
+  "stop "*|"rm -f") exec "$ROOT_REAL_DOCKER" "$@" ;;
   "info "|"image inspect") exit 0 ;;
   "run --rm") printf 'bringup-host-loopback-ok\n'; exit 0 ;;
 esac
@@ -2515,6 +3134,17 @@ func startTestARSStorageCheck(t *testing.T) *testRunningStorageCheck {
 		t.Fatalf("the storage check created no file in storage within 60 s: %s", check.kill())
 	}
 	return check
+}
+
+// tryLock tries to take the lock of the runtime record, as how says, and gives
+// it back at once.
+func (check *testRunningStorageCheck) tryLock(how int) error {
+	record, err := os.OpenFile(filepath.Join(filepath.Dir(check.storage), "ars-runtime", "ars-sync-state"), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer record.Close()
+	return syscall.Flock(int(record.Fd()), how|syscall.LOCK_NB)
 }
 
 // kill ends what is left of the check's process group and returns its output,
@@ -2683,7 +3313,7 @@ func testARSStorageCheckCommand(t *testing.T, docker testStorageCheckDocker, rep
 	if err := os.WriteFile(config, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command("/bin/bash", "-c", `source "$1/scripts/internal/control_plane.sh" && verify_ars_storage_for_operator "$2" "$3"`,
+	command := exec.Command("/bin/bash", "-c", `source "$1/scripts/internal/bringup.sh" && source "$1/scripts/internal/control_plane.sh" && verify_ars_storage_for_operator "$2" "$3"`,
 		"verify", repo, config, strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()))
 	command.Env = auditControlledScriptEnv(t, append([]string{
 		"PATH=" + auditSafeScriptPath(t),
@@ -2876,6 +3506,10 @@ func chmodTestRuntimeDir(mode os.FileMode) func(t *testing.T, storage, index str
 // record: a page of spaces, as ARS writes it at startup.
 var testRuntimeRecordContent = strings.Repeat(" ", 4096)
 
+// testUntouchedTime is a modification time that nothing sets by itself, for a
+// directory in which a check must create and remove nothing.
+var testUntouchedTime = time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+
 // writeTestRuntimeRecord returns an arrange that puts a runtime record of mode
 // in the fixture's runtime directory.
 func writeTestRuntimeRecord(mode os.FileMode) func(t *testing.T, storage, index string) {
@@ -2910,7 +3544,7 @@ func requireTestRuntimeRecordUntouched(mode os.FileMode) func(t *testing.T, stor
 // ends of the storage check's refusals of a runtime directory and of a runtime
 // record that group or others can write.
 func testRuntimeDirModeRefusalTail(storage, index string) string {
-	return testRuntimeDir(index) + "; use a directory that only you can write"
+	return testRuntimeDir(index) + "; if an ARS ran since the host started, reboot the host first; use a directory that only you can write"
 }
 
 func testRuntimeRecordModeRefusalTail(storage, index string) string {
@@ -2923,6 +3557,83 @@ func giveTestRuntimeDir(t *testing.T, docker testStorageCheckDocker, runtime, ow
 	t.Helper()
 	docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", runtime+":/runtime",
 		"--entrypoint", "/bin/chown", testStorageCheckImage, "-R", owner, "/runtime")
+}
+
+// lendTestIndexDir arranges an index that everyone can read in a folder of
+// owner with mode.
+func lendTestIndexDir(owner string, mode os.FileMode) func(*testing.T, string, string) {
+	return func(t *testing.T, storage, index string) {
+		t.Helper()
+		if err := os.Chmod(index, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lendTestPaths(t, requireTestStorageCheckDocker(t), owner, mode, filepath.Dir(index))
+	}
+}
+
+// lendTestStorage arranges storage and the index's folder of owner.
+func lendTestStorage(owner string) func(*testing.T, string, string) {
+	return func(t *testing.T, storage, index string) {
+		t.Helper()
+		lendTestIndexDir(owner, 0o755)(t, storage, index)
+		lendTestDirs(t, requireTestStorageCheckDocker(t), owner, storage)
+	}
+}
+
+func lendTestDirs(t *testing.T, docker testStorageCheckDocker, owner string, dirs ...string) {
+	t.Helper()
+	lendTestPaths(t, docker, owner, 0o755, dirs...)
+}
+
+// lendTestPaths gives each path alone, not what a folder holds, mode and to
+// owner, as root in a container, and hands it back to the caller for the
+// cleanup, in the reverse order, so that a folder inside another comes first.
+func lendTestPaths(t *testing.T, docker testStorageCheckDocker, owner string, mode os.FileMode, paths ...string) {
+	t.Helper()
+	give := func(owner, path string) {
+		docker.run(t, "run", "--rm", "--network", "none", "--user", "0:0", "-v", path+":/lent",
+			"--entrypoint", "/bin/chown", testStorageCheckImage, owner, "/lent")
+	}
+	for _, path := range paths {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		give(owner, path)
+		t.Cleanup(func() {
+			give(strconv.Itoa(os.Getuid())+":"+strconv.Itoa(os.Getgid()), path)
+			if err := os.Chmod(path, 0o755); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func chmodTestIndex(mode os.FileMode) func(*testing.T, string, string) {
+	return func(t *testing.T, storage, index string) {
+		t.Helper()
+		if err := os.Chmod(index, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// testIndexModeRefusalTail is what the check of ARS's paths says about an
+// index with a mode that lets others write it.
+func testIndexModeRefusalTail(mode string) func(storage, index string) string {
+	return func(storage, index string) string {
+		return index + " on this host has mode " + mode + ": remove its group and other write permission (chmod go-w)"
+	}
+}
+
+// testSharedIndexDirRefusalTail and testSharedStorageRefusalTail are what
+// the check of ARS's paths on the host says about an index directory and a
+// storage root that a group shares with mode 0770.
+func testSharedIndexDirRefusalTail(storage, index string) string {
+	return filepath.Dir(index) + ", above storage.index_file " + index + " on this host, has mode 0770: remove its group and other write permission, or move storage.index_file"
+}
+
+func testSharedStorageRefusalTail(storage, index string) string {
+	return "storage.root_dir " + storage + " on this host has mode 0770: remove its group and other write permission (chmod go-w)"
 }
 
 // linkTestRuntimeDir arranges a link beside the runtime directory, named
@@ -3122,25 +3833,25 @@ func requireTestIndexUntouched(t *testing.T, storage, index string, before testI
 	requireNoTestStorageCheckLeftovers(t, storage, index)
 }
 
-// makeTestDirectoryAppendOnly gives dir the append-only attribute through
-// passwordless sudo, so that nobody can remove a file from it, and takes it
-// away again when the test ends. It skips where the file system has no such
-// attribute.
-func makeTestDirectoryAppendOnly(t *testing.T, dir string) {
+// setTestAttribute gives path the attribute "a" (append-only: nobody can
+// remove a file from a directory) or "i" (immutable: nobody can replace a
+// file) through passwordless sudo, and takes it away again when the test
+// ends. It skips where the file system has no such attribute.
+func setTestAttribute(t *testing.T, attribute, path string) {
 	t.Helper()
 	if _, err := exec.LookPath("chattr"); err != nil {
-		t.Skip("needs chattr to make a directory append-only")
+		t.Skip("needs chattr to make a path append-only or immutable")
 	}
-	output, err := exec.Command("sudo", "-n", "chattr", "+a", dir).CombinedOutput()
+	output, err := exec.Command("sudo", "-n", "chattr", "+"+attribute, path).CombinedOutput()
 	if err != nil {
 		if strings.Contains(string(output), "Operation not supported") || strings.Contains(string(output), "Inappropriate ioctl") {
-			t.Skipf("the test file system has no append-only attribute: %s", strings.TrimSpace(string(output)))
+			t.Skipf("the test file system has no attribute %s: %s", attribute, strings.TrimSpace(string(output)))
 		}
-		t.Fatalf("sudo chattr +a %s: %v: %s", dir, err, output)
+		t.Fatalf("sudo chattr +%s %s: %v: %s", attribute, path, err, output)
 	}
 	t.Cleanup(func() {
-		if output, err := exec.Command("sudo", "-n", "chattr", "-a", dir).CombinedOutput(); err != nil {
-			t.Errorf("sudo chattr -a %s: %v: %s", dir, err, output)
+		if output, err := exec.Command("sudo", "-n", "chattr", "-"+attribute, path).CombinedOutput(); err != nil {
+			t.Errorf("sudo chattr -%s %s: %v: %s", attribute, path, err, output)
 		}
 	})
 }

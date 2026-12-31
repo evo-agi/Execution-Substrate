@@ -40,8 +40,8 @@ var policyLayerRecordBullets = []string{
 		"An error in any rule refuses the whole request, because Cedar alone would skip that rule and decide from the others. " +
 		"ES's fixed safety checks stay in Go, and no rule can change one, turn one off or overrule its refusal. Section 5D of the contracts lists those checks. " +
 		"ES asks one question for each effect a run would have, so that silence never grants a network or a mount. " +
-		"ES reads Cedar text and no other form of a rule. " +
-		"Whether the owner writes that text or fills in a table that is turned into it before signing is open, and changes nothing in ES.",
+		"ES reads Cedar text and no other form of a rule. That text is also the only thing the owner signs. " +
+		"A table of the rules, for the owner to read before signing, is computed from it and is never a source of rules.",
 	"- Owner-signed rules: ES uses rules only after it has verified the owner's signature on them. " +
 		"No request, caller, publisher or other service can supply, select or change a rule. " +
 		"The owner signs one document that holds the rules, the owner's public keys, the installation it is for and the number of the revision, each revision naming the one before it. " +
@@ -51,18 +51,19 @@ var policyLayerRecordBullets = []string{
 		"It takes a new one when it starts, from its installation database, where only `es policy install` on ES's host puts one. " +
 		"A way to take one while ES runs is open.",
 	"- Decision record: " +
-		"ES records every admission decision it makes on a `:prepare` or a `:submit`, each refusal as well as each admit, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
+		"ES records its admission decisions on a `:prepare` or a `:submit`, refusals as well as admits, in its installation database (`.docs/execution_lifecycle/contracts.md`, section 5C). " +
 		"The record is evidence and gives no permission: " +
-		"ES never reads it to admit or refuse a request or to answer a resent one, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
-		"It says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. " +
-		"That store stays prohibited, and Nomad stays the lifecycle authority. The record never holds a secret or payload text. " +
+		"ES admits or refuses no request, and answers no resent one, by what an entry says, so a recorded admit permits nothing and no delivery of a keyed submit is judged by it. " +
+		"ES only counts the entries, to know whether there is room for one more. " +
+		"The record says what ES decided and nothing about what the run did afterwards, so it is not a broad ES lifecycle store. " +
+		"That store stays prohibited, and Nomad stays the lifecycle authority. ES puts no secret and no payload text into it. " +
 		"It names the revision of the owner policy and the rules that permitted, and not what they say. " +
-		"ES admits nothing that it cannot record: when an entry cannot be written it answers 503 `decision_record_unavailable`, because an admission without a trace is what the record is there to rule out. " +
+		"ES admits nothing that it cannot record: it answers 503 `decision_record_unavailable` instead, because an admission without a trace is what the record is there to rule out. " +
 		"ES deletes no entry; the owner reads and trims the record on the host, with ES stopped. " +
 		"A route that serves the record, who else may read it, and a signature of ES over it are open.",
 	"- Cedar rules and reliable submit: the reliable-submit admission content holds the exact bytes of the owner policy's document and takes no other evaluator (`.docs/execution_lifecycle/reliable_submit_operational_handoff.md`, section 3, \"Admission content, digest, token and view\"), so that what is hashed is what is enforced. " +
 		"Another revision is other content, and the owner advances the domain to it.",
-	"- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, CGS `id.conf` reuse, user-defined reason codes and user-defined API messages. " +
+	"- Still excluded from ES: an external policy-decision or evaluator service, evaluator injection, OPA/Rego, any language other than Cedar for the rules ES evaluates, user-defined reason codes and user-defined API messages. " +
 		"The workload grants keep exact matching.",
 }
 
@@ -157,7 +158,7 @@ var ownerPolicyContract = []string{
 	"- the EGS trust model: a signer it does not allow, a revoked signer, a revoked artifact, and trust older than ES's trust floor;",
 	"- the signature of the artifact's evidence, by the one signing key that ES is configured with, and every digest (section 5A);",
 	"- what the evidence declares: the environment keys, mount targets, capabilities and platform that the publisher signed;",
-	"- the runtime profiles ES knows and has enabled, and the workload grants (section 5B);",
+	"- the runtime profiles ES knows and has enabled, the owner's maxima on `agent/v1` (section 6), and the workload grants (section 5B);",
 	"- the shape of a `static-script` payload (section 5);",
 	"- the reserved paths, and that every mount is read-only (section 6);",
 	"- the isolation of the job, which no request and no rule can loosen;",
@@ -223,8 +224,9 @@ var ownerPolicyContract = []string{
 		"The user ES runs as, and root, can replace the ES program, or the whole database with one of another owner or with an older copy of its own. " +
 		"The digest of the policy in ES's log and in the decision record, compared with the owner's own record, shows that.",
 	"- The rules are as good as the facts. `publisher` is what AGS signed about who published.",
-	"- `cpu_mhz` is the `cpu` of the request's `resources`, in MHz as Nomad counts it.",
-	"- A time limit is what the request asks for. The rules decide whether ES admits a run without one (\"What a rule looks like\" above).",
+	"- `cpu_mhz` is the `cpu` of the request's `resources`, in MHz as Nomad counts it, or what the runtime profile gives a run whose request leaves it out.",
+	"- A time limit is what the request asks for. A run on `agent/v1` always has one (section 6, agent runtime profile). " +
+		"On `static-script/default` the rules decide whether ES admits a run without one (\"What a rule looks like\" above).",
 	"### Guardrails",
 	"- There is no other rule language, no evaluator outside ES's process, no rule in a request or in `es.json`, and no reason code or message that the owner or a caller defines.",
 	"- Nothing in ES reads the text of a rule except to check and evaluate it.",
@@ -321,7 +323,7 @@ func TestTheOwnerPolicyContractIsPinned(t *testing.T) {
 }
 
 func TestTheOwnersProceduresForTheOwnerPolicyArePinned(t *testing.T) {
-	requireDocSection(t, "\"The owner policy\"", compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### The owner policy\n", "\n### Retired Remote Alpha existing-host ES helpers\n"), ownerPolicyProcedures)
+	requireDocSection(t, "\"The owner policy\"", compactDocSection(t, mustRead(t, ".docs/system_overview/configuration.md"), "\n### The owner policy\n", "\n### Folders that runs reach\n"), ownerPolicyProcedures)
 }
 
 // shownRules are the blocks of rules that section 5D shows.
@@ -563,7 +565,7 @@ func second(_ []string, err error) error { return err }
 func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T) {
 	workstreamD := compactDocSection(t, mustRead(t, "PLANS.md"), "### Workstream D - Policy And Authorization Reset", "### Workstream E - Lookup And Config Indirection Reset")
 	assertContainsAll(t, "PLANS Workstream D", workstreamD,
-		"- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of each admit and each refusal. "+
+		"- Give ES an admission policy the owner sets: rules in Cedar that the owner signs and ES evaluates itself, and an ES-owned record of its admission decisions. "+
 			"Both are implemented (`.docs/execution_lifecycle/contracts.md`, sections 5D and 5C); the conditions, and what stays excluded, are in the Workstream D decision record.",
 		"- `es/ownerpolicy/`, `es/controlstate/` and `es/admission/`, for ES's own admission policy",
 		"- ES admits a run only under rules the owner signed, and keeps a record of each admission decision.",
@@ -575,13 +577,13 @@ func TestPolicyLayerDirectionIsRecordedInPlansAndTheDecisionRecord(t *testing.T)
 	)
 
 	assertContainsAll(t, "Workstream C decision record", workstreamRecord(t, "C"),
-		"- C6 is ES's admission policy, a Workstream C admission extension, not the Workstream D CGS/EGS policy-language redesign. "+
+		"- C6 is ES's admission policy, a Workstream C admission extension, not the Workstream D policy-language redesign. "+
 			"ES remains the final admission-policy gate for ES-bound executions. "+
-			"Control Plane may later preflight or render ES policy decisions, but CP is not the final ES admission gate. "+
+			"A client may preflight or render ES policy decisions, but no client is the final ES admission gate. "+
 			"IM remains readiness, provenance, and diagnostics only. "+
 			"C6 began as ES Admission Policy Layer v0: a policy seam with two built-in content policies that compared text in one file of a script. "+
 			"They protected nothing, because other text with the same effect passed, and the owner policy of the Workstream D decision record has replaced them. "+
-			"Outside that decision record's conditions C6 must not add OPA/Rego or another rule language, customer regex configuration, CGS `id.conf` reuse, customer policy bundles, "+
+			"Outside that decision record's conditions C6 must not add OPA/Rego or another rule language, customer regex configuration, customer policy bundles, "+
 			"an external policy-decision service, CP prompt/workspace parsing, workspace archive decoding, binary payload inspection, retained bundle scanning, support-bundle scanning, or raw payload disclosure. "+
 			"No check of ES searches the text of a script for bad commands. Denials remain redacted.",
 	)
@@ -624,8 +626,8 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 
 	model := compactText(mustRead(t, ".docs/execution_lifecycle/es_execution_admission_model.md"))
 	assertContainsAll(t, "ES admission model", model,
-		"- C6 is ES's admission policy, a Workstream C admission extension, not the Workstream D CGS/EGS policy-language redesign. ES owns final admission policy for ES-bound executions. "+
-			"Control Plane may later preflight or render ES policy decisions, but CP is not the final ES admission gate. IM remains readiness, provenance, and diagnostics only.",
+		"- C6 is ES's admission policy, a Workstream C admission extension, not the Workstream D policy-language redesign. ES owns final admission policy for ES-bound executions. "+
+			"A client may preflight or render ES policy decisions, but no client is the final ES admission gate. IM remains readiness, provenance, and diagnostics only.",
 		"- What ES may run is decided by the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D): rules in the Cedar language that the owner signs, that ES verifies each time it starts and that ES evaluates itself in the shared `:prepare`/`:submit` admission path. "+
 			"ES asks one question for each effect a run would have: that it runs, that it uses the network, and each artifact it mounts. "+
 			"What no rule permits is refused with `owner_policy_refused`, and a rule that fails refuses the whole request with `owner_policy_rule_failed`. "+
@@ -638,17 +640,17 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 		"The check reads the archive's structure and that the script is text. It is not CP prompt parsing, CP workspace parsing, a package-grammar redesign, arbitrary binary inspection, or recursive workspace archive decoding, and it says nothing about what the script does.",
 		"| ES owner policy | `bounded slice rule` | ES evaluates the owner's signed Cedar rules in its own process during the shared `:prepare`/`:submit` admission path ([contracts](contracts.md), section 5D). "+
 			"The public API keeps the current redacted error envelope and never says what a rule says. "+
-			"ES adds no evaluator injection, CP-supplied or request-supplied rules, rules in `es.json`, CGS `id.conf` reuse, or external policy service. |",
+			"ES adds no evaluator injection, CP-supplied or request-supplied rules, rules in `es.json`, or external policy service. |",
 		"decides the workload grants, asks the owner policy, reads a `static-script` payload through the explicit ARS payload digest already cross-checked by admission to check its shape, and returns bounded preflight success only. "+
 			"The owner policy is not asked about mounts here, only on submit. It still creates no run object, staging root, scheduler handoff, or proto-execution state.",
 		"Submit cannot bypass the admission policy path used by prepare, and asks the owner policy about each mount as well. Policy denial occurs before payload staging or Nomad submission.",
 		"| Long-term ES admission policy model | `reopened seam` | The three additions that the "+policyLayerRecordLink+" accepts are implemented: Cedar rules that ES evaluates itself and that the owner signs ([contracts](contracts.md), section 5D), "+
 			"and an ES-owned record of each admission decision (section 5C). "+
-			"What that decision record leaves open stays open, and so do customer policy distribution, CGS/EGS policy redesign and the audit model. An external policy service stays excluded. |",
+			"What that decision record leaves open stays open, and so do customer policy distribution, EGS policy redesign and the audit model. An external policy service stays excluded. |",
 		"- Do not let the owner policy become another rule language, regex, glob or shell-expression configuration, evaluator injection, customer policy bundles, request-supplied rules, CP-defined ES policy, an external policy decision service, "+
-			"user-defined reason codes, user-defined API messages, or CGS `id.conf` reuse. "+
+			"user-defined reason codes, or user-defined API messages. "+
 			"Do not let ES use a rule whose signature it has not verified, take a `forbid` for a safety check that belongs in Go, or go on after a rule failed.",
-		"- The record of ES's admission decisions ([contracts](contracts.md), section 5C) takes no part in them. Do not let ES read it to decide anything, and do not add to it what a run did.",
+		"- What an entry of the record of ES's admission decisions says has no part in them ([contracts](contracts.md), section 5C). Do not let ES decide anything by what an entry says, and do not add to the record what a run did.",
 		"- Do not let ES cause a new effect without a question to the owner policy for it.",
 		"Do not count a script as checked because ES admitted it.",
 		"- Do not bring back a check that searches a script's text for bad commands: other text with the same effect passes it.",
@@ -669,7 +671,7 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 	assertContainsAll(t, "system contracts", compactText(mustRead(t, ".docs/system_overview/contracts.md")),
 		"- ES owns final admission policy for ES-bound executions. What ES may run is decided by the owner policy, rules in Cedar that the owner signs and that ES evaluates itself in the shared `:prepare`/`:submit` admission path (`.docs/execution_lifecycle/contracts.md`, section 5D), "+
 			"under the conditions of the "+policyLayerRecordLink+". ES keeps a record of each admission decision (section 5C there). "+
-			"This is not a CGS/EGS policy-language redesign, OPA/Rego surface, customer regex configuration, customer policy-bundle system or external policy service, and ES reads no recorded decision to make another.",
+			"This is not a policy-language redesign, OPA/Rego surface, customer regex configuration, customer policy-bundle system or external policy service, and ES decides nothing by what a recorded decision says.",
 		"- `:prepare` asks the owner policy before success, and then reads the payload of a `static-script` through the explicit ARS payload digest already discovered and cross-checked by ES admission, to check its shape.",
 		"- `:submit` asks the owner policy the same questions as `:prepare`, and one more for each mount; policy denial happens before run ID creation, payload staging, and Nomad submission.",
 		"- The long-term ES admission policy model is explicitly reopened in `PLANS.md` (Workstream D). ## 8. EGS Policy Contract",
@@ -678,9 +680,9 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 
 	assertContainsAll(t, "system boundaries", compactText(mustRead(t, ".docs/system_overview/boundaries.md")),
 		"- The owner policy is ES-owned final admission policy for ES-bound executions: Cedar rules that the owner signs and ES evaluates itself (`.docs/execution_lifecycle/contracts.md`, section 5D), under the conditions of the "+policyLayerRecordLink+". "+
-			"It is local to ES admission and does not make CP the final ES gate, make IM policy/run/runtime authority, or import CGS `id.conf`, OPA/Rego, customer regex config, customer policy bundles or an external policy service into ES. "+
+			"It is local to ES admission and does not make a client the final ES gate, make IM policy/run/runtime authority, or import OPA/Rego, customer regex config, customer policy bundles or an external policy service into ES. "+
 			"The owner's private keys stay with the owner: no service holds one, and only the owner's signature brings a rule into ES. "+
-			"The record of each admission decision (section 5C there) is evidence, and ES decides nothing by it.",
+			"The record of each admission decision (section 5C there) is evidence, and ES decides nothing by what it says.",
 		"- The long-term ES request model and package-resolution shape - The long-term ES admission policy model - The current division",
 		"- ES admission surface and runtime package boundary, including prepare/submit partitioning, the admission policy model and package-resolution assumptions",
 	)
@@ -695,15 +697,15 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 	assertContainsAll(t, "MVP non-claims", compactDocSection(t, mvp, "The current MVP does not claim:", "## Surface classes"),
 		"- the owner policy, or anything else ES checks before a run, as universal malware detection, complete command sandboxing, proof that all destructive behavior is impossible,",
 		"- that a run the owner policy permits is harmless: the rules see who asks, whose package it is, its limits, network and mounts, and not what is in the package",
-		"- the owner policy as a policy service for others, evaluator injection hook, OPA/Rego, regex engine, customer policy bundles, external evaluator service, CP-defined ES policy input, request-supplied rules, CGS `id.conf` reuse, user-defined reason codes, or user-defined API messages",
+		"- the owner policy as a policy service for others, evaluator injection hook, OPA/Rego, regex engine, customer policy bundles, external evaluator service, CP-defined ES policy input, request-supplied rules, user-defined reason codes, or user-defined API messages",
 		"- the record of ES's admission decisions as proof to anyone but the owner: the user ES runs as, and root, can write a new one, "+
-			"which only a hash kept elsewhere shows ([contracts](execution_lifecycle/contracts.md), section 5C)",
+			"which only a hash kept elsewhere can show ([contracts](execution_lifecycle/contracts.md), section 5C)",
 	)
 	assertContainsAll(t, "MVP owner policy row", compactText(mvp),
 		"| ES owner policy | `stable contract` | ES remains the final admission-policy gate for ES-bound executions, and runs only what a rule of the owner policy permits: Cedar rules that the owner signs with their own keys, and that ES verifies when it starts and evaluates itself. "+
 			"A rule can only permit, a rule that fails refuses the request, and ES's fixed checks stay in Go, where no rule reaches them. Denials are redacted. "+
-			"CP may preflight or render ES decisions later, but CP does not become the final ES gate; IM remains readiness/provenance/diagnostics only. "+
-			"This is not OPA/Rego, regex policy config, a customer policy bundle path, an external evaluator service, CP-defined ES policy input, a request-supplied rule path, or CGS `id.conf` reuse. |",
+			"A client may preflight or render ES decisions, but no client becomes the final ES gate; IM remains readiness/provenance/diagnostics only. "+
+			"This is not OPA/Rego, regex policy config, a customer policy bundle path, an external evaluator service, CP-defined ES policy input, or a request-supplied rule path. |",
 	)
 
 	configuration := compactText(mustRead(t, ".docs/system_overview/configuration.md"))
@@ -713,7 +715,7 @@ func TestTheDocsAroundTheOwnerPolicySayWhatItIs(t *testing.T) {
 	)
 	assertContainsAll(t, "example configs", compactText(mustRead(t, ".examples/config/README.md")),
 		"`owner_policy.cedar` is a start for the rules of the owner policy, which says what an ES may run. It is a template too: no config names it, and it does nothing until the owner has changed it, signed it and installed it with `es policy` (`.docs/system_overview/configuration.md`, \"The owner policy\"). "+
-			"CP may receive and render ES admission outcomes, but CP does not define, configure, or supply rules.",
+			"A client may receive and render ES admission outcomes, but it does not define, configure, or supply rules.",
 	)
 	assertContainsAll(t, "observability", compactText(mustRead(t, ".docs/system_overview/observability.md")),
 		"ES logs two more plain lines outside this event model, about the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D): when it starts, `es policy: ES decides by revision <n> of the owner policy, digest <digest>, <count> rules, owner keys: <keys>`, "+
@@ -763,7 +765,7 @@ var ownerPolicyMentions = map[string][]string{
 	},
 	".docs/execution_lifecycle/reliable_submit_operational_handoff.md": {
 		"* is the normalized trust model, the sequence of the v2 trust model that carried it, the provenance verifier (algorithm, key ID, public key) and the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D) a process would use to admit, and the release of the ES build it runs.",
-		"- **Admission digest** is SHA-256 over the label `ESOHADM4` followed by length-framed fields: the sequenced trust bytes (the v2 trust model's signed bytes without its nonce, `.docs/system_overview/contracts.md` section 8), the verifier algorithm, key ID and public key, the document of the owner policy, and last the release.",
+		"- **Admission digest** is SHA-256 over the label `ESOHADM4` followed by length-framed fields: the sequenced trust bytes (the v2 trust model's canonical bytes without its nonce, `.docs/system_overview/contracts.md` section 8), the verifier algorithm, key ID and public key, the document of the owner policy, and last the release.",
 		"run bounded local evidence verification, the trust check, the payload's shape check and the owner policy's rules, then sample the view, latches, deadline and identity again before positive return.",
 		"A retry after a changed owner policy, artifact revocation or signer revocation is refused at its first remaining cut, after a committed run assignment or intent, without advancing or disclosing the claim.",
 		"An eligible retained cut observes the run that the owner policy is asked about: the caller of the delivery, the artifact and its publisher from the authenticated evidence, and the profile and limits of the bound plan.",
@@ -774,13 +776,13 @@ var ownerPolicyMentions = map[string][]string{
 		"It is not the owner policy, which the installation database holds (`.docs/execution_lifecycle/contracts.md`, section 5D) and which the owner changes by signing a revision.",
 	},
 	".docs/standing_rules/execution_admission_and_custody.md": {
-		"* `:prepare` and `:submit` request bodies, dependency JSON and `static-script` payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
+		"* `:prepare` and `:submit` request bodies, dependency JSON and `static-script` payloads are each limited to 256 KiB; primary Submit payload to 32 MiB, the most ARS stores as one blob; per-mount compressed transport and extracted regular-file bodies to 8 MiB, with 32 MiB aggregate limits for each; complete decompressed tar streams to 16 MiB per mount and 64 MiB aggregate, including headers and trailing bytes; all mounts together to 4,096 files and folders, and each path in a mount archive to 64 names of at most 255 bytes; runtime support to one stable no-follow regular file of at most 32 MiB; normalized Vault and selected system CA inputs to 256 KiB each, with a combined bundle limit of 524,289 bytes.",
 	},
 	".docs/standing_rules/workstream_decisions.md": {
 		"ES admission composition remains limited to caller auth/allowlist plus ARS discovery/evidence/payload refs, narrow `internal/contracts/evidence` execution claims, EGS runtime-trust output, the configured workload-zone Vault runtime-config reference/blob, and the owner policy.",
 	},
 	".docs/system_overview/configuration.md": {
-		"With `1` the setup also writes the ES workload grants for `service/control-plane` (`.docs/execution_lifecycle/contracts.md` section 5B), puts that caller in the rules of the owner policy it signs, as it does each caller of ES's config, and makes that caller's client certificate (Submit Static Script Workload runbook, \"Notes\").",
+		"The setup also names each caller of ES's config in the rules of the owner policy that it signs.",
 	},
 	".docs/system_overview/go_toolchain_baseline.md": {
 		"`github.com/cedar-policy/cedar-go v1.9.5` evaluates the rules of the owner policy (`.docs/execution_lifecycle/contracts.md`, section 5D), and brings `github.com/go-json-experiment/json` with it. " +

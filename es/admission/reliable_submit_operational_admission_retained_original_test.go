@@ -184,12 +184,12 @@ func TestOperationalAdmissionOwnerRunStatesOnlyTiedFacts(t *testing.T) {
 	request := PrepareRequest{Mode: "async", TimeoutSeconds: 9, Resources: &ExecutionResources{CPU: 7, MemoryMB: 8}, Invocation: ArtifactInvocation{
 		ArtifactDigest: "sha256:" + strings.Repeat("a", 64), Argv: []string{"x"}, Env: map[string]string{"UNTIED": "value"},
 		Annotations: map[string]string{"untied": "value"}}}
-	run := newOwnerRun(grantcaller.From(testCallerContext()), runtimeProfileDefaultStaticScript, preparedArtifact{}, request)
+	run := newOwnerRun(grantcaller.From(testCallerContext()), executionRuntimeProfile{name: runtimeProfileDefaultStaticScript}, preparedArtifact{}, request)
 	changed := request
 	changed.Mode = ""
 	changed.Invocation = ArtifactInvocation{ArtifactDigest: "sha256:" + strings.Repeat("b", 64), Argv: []string{"y"},
 		Env: map[string]string{"UNTIED": "other"}, Annotations: map[string]string{"untied": "other"}}
-	if run != newOwnerRun(grantcaller.From(testCallerContext()), runtimeProfileDefaultStaticScript, preparedArtifact{}, changed) {
+	if run != newOwnerRun(grantcaller.From(testCallerContext()), executionRuntimeProfile{name: runtimeProfileDefaultStaticScript}, preparedArtifact{}, changed) {
 		t.Fatal("a run states a request member that validateOperationalPlan does not tie to the bound plan")
 	}
 	if run.TimeoutSeconds != 9 || run.CPU != 7 || run.MemoryMB != 8 {

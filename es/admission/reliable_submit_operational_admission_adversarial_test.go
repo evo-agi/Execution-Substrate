@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"math/rand"
 	"net/netip"
@@ -22,6 +21,7 @@ import (
 	"execution-substrate/es/admission/internal/admissionstate"
 	"execution-substrate/es/admission/internal/reliablesubmit"
 	"execution-substrate/internal/contracts/evidence"
+	"execution-substrate/internal/contracts/evidence/evidencetest"
 )
 
 // Red-team regression tests for the PR #12 retained current-admission repair
@@ -155,7 +155,9 @@ func interruptedWrites() []interruptedWrite {
 		{"assign committed reply lost", reliablesubmit.OperationalAssign, false, 2, false, false, true},
 		{"intent rolled back", reliablesubmit.OperationalIntent, true, 2, false, false, true},
 		{"intent committed reply lost", reliablesubmit.OperationalIntent, false, 3, false, false, true},
-		{"stamp committed reply lost", reliablesubmit.OperationalStamp, false, 4, true, false, false},
+		{"stamp rolled back", reliablesubmit.OperationalStamp, true, 3, false, false, true},
+		{"stamp committed reply lost", reliablesubmit.OperationalStamp, false, 4, true, false, true},
+		{"marker rolled back", reliablesubmit.OperationalMark, true, 4, true, false, true},
 		{"marker committed reply lost", reliablesubmit.OperationalMark, false, 5, true, true, false},
 	}
 }
@@ -183,9 +185,9 @@ func retryEffects(s operationalPrestageState) [6]any {
 
 // A retry after a crash at every writer, under every changed or missing
 // current authority that the writer's own matrix does not cover, must not
-// advance, stage, mark or POST. Where the claim had not staged, a later
+// advance, stage, mark or POST. Where the claim had no marker, a later
 // retry under the original allowing authority must still complete exactly
-// once; a stamped or marked claim must never dispatch again.
+// once; a marked claim must never dispatch again.
 func TestOperationalAdmissionDenialMatrixAcrossCrashPoints(t *testing.T) {
 	type change struct {
 		name    string
@@ -288,9 +290,9 @@ func TestOperationalAdmissionDenialMatrixAcrossCrashPoints(t *testing.T) {
 						t.Fatalf("%s/%s gained an effect: kind=%d op=%d write=%d reason=%d before=%+v after=%+v",
 							change.name, entry, out.kind, out.operation, out.write, out.reason, seeded, after)
 					}
-					// Before any stamp, the handoff entry must also withhold the run.
-					if entry == "handoff" && !seed.stamped && (out.kind != operationalUnavailable || out.run != "") {
-						t.Fatalf("%s/handoff disclosed an unstamped claim: kind=%d run=%q reason=%d", change.name, out.kind, out.run, out.reason)
+					// Before the marker, the handoff entry must also withhold the run.
+					if entry == "handoff" && !seed.marked && (out.kind != operationalUnavailable || out.run != "") {
+						t.Fatalf("%s/handoff disclosed an unmarked claim: kind=%d run=%q reason=%d", change.name, out.kind, out.run, out.reason)
 					}
 				}
 			}
@@ -306,7 +308,7 @@ func TestOperationalAdmissionDenialMatrixAcrossCrashPoints(t *testing.T) {
 				return
 			}
 			if final.kind == operationalAccepted || state.Posts != 0 || retryEffects(state) != retryEffects(seeded) {
-				t.Fatalf("stamped or marked claim dispatched again: kind=%d reason=%d before=%+v after=%+v", final.kind, final.reason, seeded, state)
+				t.Fatalf("marked claim dispatched again: kind=%d reason=%d before=%+v after=%+v", final.kind, final.reason, seeded, state)
 			}
 		})
 	}
@@ -555,8 +557,10 @@ func TestOperationalAdmissionConcurrentDenyingAuthorityNeverWrites(t *testing.T)
 	}
 }
 
-// A retry must not follow, adopt or write through a planted object at the
-// assigned run's stage name, under a denying or an allowing authority.
+// A retry must not follow or write through a planted object at the assigned
+// run's stage name, under a denying or an allowing authority. ES says that the
+// submit failed, not that it is pending, and once the object is gone the same
+// key completes.
 func TestOperationalAdmissionPlantedStageNameOnRetry(t *testing.T) {
 	for _, plant := range []string{"symlink to directory", "dangling symlink", "directory with symlinked payload", "regular file"} {
 		t.Run(plant, func(t *testing.T) {
@@ -608,12 +612,18 @@ func TestOperationalAdmissionPlantedStageNameOnRetry(t *testing.T) {
 				// arm stopped at the planted name itself.
 				want := reliablesubmit.OperationalDenied
 				if label == "allowing" {
-					want = reliablesubmit.OperationalOccupiedReason
+					want = reliablesubmit.OperationalIntegrity
 				}
-				if out.reason != want {
-					t.Fatalf("%s retry stopped for reason %d, want %d", label, out.reason, want)
+				if out.kind != operationalUnavailable || out.reason != want {
+					t.Fatalf("%s retry stopped with kind %d for reason %d, want %d", label, out.kind, out.reason, want)
 				}
 			}
+			if err := os.RemoveAll(name); err != nil {
+				t.Fatal(err)
+			}
+			last := operationalProofService(t, f, nil)
+			assertOperationalCompleted(t, f, last.handoffOperational(context.Background(), f.reopen(), f.domain.caller, f.raw),
+				"the retry after the planted object was removed")
 		})
 	}
 }
@@ -782,8 +792,7 @@ func TestOperationalAdmissionChangedEvidenceNeverQualifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sibling.Seal = evidence.NewSeal(siblingCanonical, verifier.KeyID, verifier.Algorithm,
-		base64.StdEncoding.EncodeToString(ed25519.Sign(ed25519.PrivateKey(f.signerPrivateKey), siblingCanonical)))
+	sibling.Seal = evidencetest.Seal(t, siblingCanonical, verifier.KeyID, ed25519.PrivateKey(f.signerPrivateKey))
 	if err := evidence.Verify(sibling, verifier.KeyID, verifier.Algorithm, verifier.PublicKey); err != nil ||
 		sibling.Claims.Package.Identity.ArtifactDigest == artifactEvidence.Claims.Package.Identity.ArtifactDigest {
 		t.Fatalf("sibling artifact precondition: %v", err)

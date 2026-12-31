@@ -178,7 +178,15 @@ func TestValidNoncedTrustModelNonceAcceptsOnlyTheOneSpelling(t *testing.T) {
 			t.Errorf("last character %q: accepted %t", last, got)
 		}
 	}
-	for _, other := range []string{"", modelTestNonce[:42], modelTestNonce + "A", modelTestNonce[:42] + "+", modelTestNonce[:42] + "/", " " + modelTestNonce[1:], strings.Repeat("+", 42) + "8", strings.Repeat("/", 42) + "8"} {
+	for _, other := range []string{
+		"", modelTestNonce[:42], modelTestNonce + "A", modelTestNonce[:42] + "+", modelTestNonce[:42] + "/", " " + modelTestNonce[1:], strings.Repeat("+", 42) + "8", strings.Repeat("/", 42) + "8",
+		// Go's base64 decoder skips \r and \n: the first two have 44
+		// characters and decode to 32 bytes, the last has 43 characters and
+		// decodes to 31 bytes.
+		modelTestNonce[:10] + "\n" + modelTestNonce[10:],
+		modelTestNonce + "\r",
+		strings.Repeat("A", 42) + "\n",
+	} {
 		if contract.ValidNoncedTrustModelNonce(other) {
 			t.Errorf("%q accepted", other)
 		}
@@ -197,9 +205,11 @@ func TestNoncedTrustModelRouteNamesArePinned(t *testing.T) {
 // update_revision is the v2 trust model's sequence, so EGS refuses to start
 // with one outside that model's range.
 func TestPublicationUpdateRevisionFitsTheTrustModelSequenceRange(t *testing.T) {
-	ok := contract.PublicationMetadata{Version: "v1", UpdateRevision: contract.MaxTrustModelSequence}
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("largest update_revision refused: %v", err)
+	for _, revision := range []int{1, contract.MaxTrustModelSequence} {
+		ok := contract.PublicationMetadata{Version: "v1", UpdateRevision: revision}
+		if err := ok.Validate(); err != nil {
+			t.Fatalf("update_revision %d refused: %v", revision, err)
+		}
 	}
 	over := contract.PublicationMetadata{Version: "v1", UpdateRevision: contract.MaxTrustModelSequence + 1}
 	if err := over.Validate(); err == nil || err.Error() != "publication.update_revision must be at most 9007199254740991" {

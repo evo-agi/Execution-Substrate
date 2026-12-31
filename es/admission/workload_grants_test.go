@@ -39,7 +39,7 @@ func testWorkloadGrantFacts() workloadGrantFacts {
 
 func testWorkloadGrants(egressLane string) workloadGrants {
 	return workloadGrants{rules: []workloadGrantRule{
-		{id: "other", match: [5]string{"spiffe://execution.internal/service/control-plane", "spiffe://execution.internal/service/control-plane", "ags-artifact-signer", "static-script", runtimeProfileDefaultStaticScript}, egressLane: esconfig.WorkloadEgressLaneUnrestricted},
+		{id: "other", match: [5]string{"spiffe://execution.internal/service/release-bot", "spiffe://execution.internal/service/release-bot", "ags-artifact-signer", "static-script", runtimeProfileDefaultStaticScript}, egressLane: esconfig.WorkloadEgressLaneUnrestricted},
 		{id: "operator-default", match: testWorkloadGrantFacts().matchKey(), egressLane: egressLane},
 	}}
 }
@@ -100,18 +100,18 @@ func TestWorkloadGrantDecisionFollowsTheNetworkGrantPolicy(t *testing.T) {
 				f.evidence.publisherPrincipal = "spiffe://execution.internal/operator/local/x"
 			},
 			"caller": func(f *workloadGrantFacts) {
-				f.caller = grantCaller("spiffe://execution.internal/service/control-plane")
+				f.caller = grantCaller("spiffe://execution.internal/service/release-bot")
 			},
 			"caller sub-path": func(f *workloadGrantFacts) { f.caller = grantCaller(testGrantCaller + "/x") },
 			"caller case":     func(f *workloadGrantFacts) { f.caller = grantCaller("spiffe://execution.internal/Operator/local") },
 			"no caller":       func(f *workloadGrantFacts) { f.caller = grantcaller.Caller{} },
 			"publisher and caller": func(f *workloadGrantFacts) {
-				f.evidence.publisherPrincipal, f.caller = "spiffe://execution.internal/service/control-plane", grantCaller("spiffe://execution.internal/operator/local")
+				f.evidence.publisherPrincipal, f.caller = "spiffe://execution.internal/service/release-bot", grantCaller("spiffe://execution.internal/operator/local")
 			},
 			"signer":            func(f *workloadGrantFacts) { f.evidence.signerKeyID = "other-signer" },
 			"signer padded":     func(f *workloadGrantFacts) { f.evidence.signerKeyID = "ags-artifact-signer " },
 			"artifact type":     func(f *workloadGrantFacts) { f.artifactType = "Static-Script" },
-			"runtime profile":   func(f *workloadGrantFacts) { f.runtimeProfile = runtimeProfileControlPlaneNormalShell },
+			"runtime profile":   func(f *workloadGrantFacts) { f.runtimeProfile = "other-profile/v1" },
 			"empty publisher":   func(f *workloadGrantFacts) { f.evidence.publisherPrincipal = "" },
 			"invisible in type": func(f *workloadGrantFacts) { f.artifactType = "static​-script" },
 			"publisher and signer": func(f *workloadGrantFacts) {
@@ -160,6 +160,19 @@ func TestWorkloadGrantRuleKeysAgreeWithRunFacts(t *testing.T) {
 	}
 }
 
+func TestWorkloadGrantFactsTrimArtifactTypeAndKeepResolvedFacts(t *testing.T) {
+	base := testWorkloadGrantFacts()
+	facts := newWorkloadGrantFacts(base.caller, "future-runtime/v1", preparedArtifact{
+		manifest:      Manifest{ArtifactType: " static-script\t"},
+		networkAccess: true,
+		grantFacts:    base.evidence,
+	})
+	if facts.artifactType != "static-script" || facts.runtimeProfile != "future-runtime/v1" ||
+		!facts.networkAccess || facts.evidence != base.evidence || facts.caller != base.caller {
+		t.Fatalf("grant facts = %+v", facts)
+	}
+}
+
 // The grant decision takes the effective runtime profile from the
 // runtime-profile gate, so every profile the gate resolves gets a grant
 // decision on that name, and a request the gate refuses gets the gate's own
@@ -170,12 +183,12 @@ func TestWorkloadGrantRuleKeysAgreeWithRunFacts(t *testing.T) {
 // with the network and no grant.)
 func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 	if esconfig.WorkloadGrantRuntimeProfileDefault != runtimeProfileDefaultStaticScript ||
-		esconfig.WorkloadGrantRuntimeProfileControlPlaneNormalShell != runtimeProfileControlPlaneNormalShell {
-		t.Fatalf("config profile names %q and %q differ from admission's %q and %q",
-			esconfig.WorkloadGrantRuntimeProfileDefault, esconfig.WorkloadGrantRuntimeProfileControlPlaneNormalShell,
-			runtimeProfileDefaultStaticScript, runtimeProfileControlPlaneNormalShell)
+		esconfig.WorkloadGrantRuntimeProfileAgent != runtimeProfileAgent {
+		t.Fatalf("config's profile names %q and %q differ from admission's %q and %q",
+			esconfig.WorkloadGrantRuntimeProfileDefault, esconfig.WorkloadGrantRuntimeProfileAgent,
+			runtimeProfileDefaultStaticScript, runtimeProfileAgent)
 	}
-	candidates := map[string]struct{}{"": {}, " " + runtimeProfileControlPlaneNormalShell + "\t": {}, "Control-Plane-Normal-Shell/v1": {}}
+	candidates := map[string]struct{}{"": {}, " \t": {}, retiredControlPlaneNormalShellProfile: {}, " " + runtimeProfileDefaultStaticScript + "\t": {}, " " + runtimeProfileAgent + "\t": {}}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -203,19 +216,20 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 	if production < 10 || len(candidates) < 100 {
 		t.Fatalf("read %d production files and %d string literals: the scan no longer sees the package", production, len(candidates))
 	}
-	for _, mustSee := range []string{runtimeProfileControlPlaneNormalShell, runtimeProfileDefaultStaticScript} {
+	for _, mustSee := range []string{runtimeProfileDefaultStaticScript, runtimeProfileAgent, runtimeProfileAnnotationKey} {
 		if _, ok := candidates[mustSee]; !ok {
-			t.Fatalf("the scan does not see the profile name %q", mustSee)
+			t.Fatalf("the scan does not see the string literal %q", mustSee)
 		}
 	}
 
 	const publisher, signer = "spiffe://execution.internal/operator/local", "ags-artifact-signer"
-	resolvedWithNetwork := 0
-	for _, enabled := range []bool{true, false} {
+	resolvedWithNetwork, resolvedAgent := 0, 0
+	for _, agentEnabled := range []bool{true, false} {
 		for _, artifactType := range []string{"static-script", "archive"} {
 			for _, network := range []bool{true, false} {
 				execution := esconfig.ExecutionConfig{BaseImage: "alpine:3.20"}
-				execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled = enabled
+				execution.RuntimeProfiles.Agent = agentTestProfileConfig()
+				execution.RuntimeProfiles.Agent.Enabled = agentEnabled
 				artifact := preparedArtifact{
 					manifest:      Manifest{ArtifactType: artifactType},
 					networkAccess: network,
@@ -224,19 +238,27 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 				for candidate := range candidates {
 					req := PrepareRequest{Invocation: ArtifactInvocation{Annotations: map[string]string{runtimeProfileAnnotationKey: candidate}}}
 					ungranted := &Service{cfg: esconfig.Config{Execution: execution}}
-					name, decision, grantErr := ungranted.decideWorkloadGrants(testCallerContext(), req, artifact)
+					profile, decision, grantErr := ungranted.decideWorkloadGrants(testCallerContext(), req, artifact)
 					resolved, resolveErr := resolveExecutionRuntimeProfile(execution, req, artifact)
 					if resolveErr != nil {
 						// The gate refuses: no grant decision, and the
-						// grant step returns the gate's own 400.
-						if grantErr == nil || *grantErr != *resolveErr || name != "" || decision != (workloadGrantDecision{}) || resolveErr.Code != codeUnsupportedRuntimeProfile {
-							t.Errorf("profile %q (enabled=%t, %s, network=%t): grant decision %+v, %+v; gate %+v",
-								candidate, enabled, artifactType, network, decision, grantErr, resolveErr)
+						// grant step returns the gate's own answer. It is a 400,
+						// except for an agent run that asks for the network.
+						want := codeUnsupportedRuntimeProfile
+						if agentEnabled && network && artifactType == "static-script" && strings.TrimSpace(candidate) == runtimeProfileAgent {
+							want = codeNetworkAccessNotGranted
+						}
+						if grantErr == nil || *grantErr != *resolveErr || !reflect.DeepEqual(profile, executionRuntimeProfile{}) || decision != (workloadGrantDecision{}) || resolveErr.Code != want {
+							t.Errorf("profile %q (agent enabled=%t, %s, network=%t): grant decision %+v, %+v; gate %+v",
+								candidate, agentEnabled, artifactType, network, decision, grantErr, resolveErr)
 						}
 						continue
 					}
-					if name != resolved.name {
-						t.Errorf("profile %q resolves to %q and the owner's rules are told %q", candidate, resolved.name, name)
+					if !reflect.DeepEqual(profile, resolved) {
+						t.Errorf("profile %q resolves to %+v and the owner's rules are told %+v", candidate, resolved, profile)
+					}
+					if resolved.name == runtimeProfileAgent {
+						resolvedAgent++
 					}
 					if !network {
 						if grantErr != nil {
@@ -251,11 +273,7 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 					}
 					granted := &Service{cfg: esconfig.Config{Execution: execution}}
 					grantNetworkTo(&granted.cfg, publisher, signer, artifactType)
-					for i := range granted.cfg.AdmissionPolicy.WorkloadGrants.Rules {
-						granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[i].RuntimeProfile = resolved.name
-						granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[i].ID = "rule-" + strconv.Itoa(i)
-					}
-					granted.cfg.AdmissionPolicy.WorkloadGrants.Rules = granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[:1]
+					granted.cfg.AdmissionPolicy.WorkloadGrants.Rules[0].RuntimeProfile = resolved.name
 					if _, decision, err := granted.decideWorkloadGrants(testCallerContext(), req, artifact); err != nil || decision.egressLane != esconfig.WorkloadEgressLaneUnrestricted {
 						t.Errorf("profile %q: a grant on the resolved name %q gave %+v, %+v", candidate, resolved.name, decision, err)
 					}
@@ -265,6 +283,9 @@ func TestEveryRuntimeProfileTheGateResolvesHasAGrantDecision(t *testing.T) {
 	}
 	if resolvedWithNetwork == 0 {
 		t.Fatal("no candidate resolved for a network run: the test no longer exercises the gate")
+	}
+	if resolvedAgent == 0 {
+		t.Fatal("no candidate resolved to the agent profile: the test no longer exercises it")
 	}
 }
 
@@ -281,13 +302,12 @@ func TestARequestTheRuntimeProfileGateRefusesGetsItsRefusalNotAGrantDenial(t *te
 		"with grant": granted.AdmissionPolicy.WorkloadGrants,
 	} {
 		for profile, want := range map[string]string{
-			runtimeProfileControlPlaneNormalShell: "runtime profile control-plane-normal-shell/v1 is not enabled",
+			retiredControlPlaneNormalShellProfile: `unsupported runtime profile "control-plane-normal-shell/v1"`,
 			"unsupported/v1":                      `unsupported runtime profile "unsupported/v1"`,
 		} {
 			for _, operation := range []string{"prepare", "submit"} {
 				t.Run(name+"/"+profile+"/"+operation, func(t *testing.T) {
 					service, stagingRoot, resultsRoot := workloadGrantsTestService(t, fixture, grants)
-					service.cfg.Execution.RuntimeProfiles.ControlPlaneNormalShell.Enabled = false
 					service.arsClient = newResolvedPlanDependencyClient(t, newSignedPayloadHandler(t, fixture, payload))
 					nomad := &nomadRegistrationLog{}
 					service.nomadClient = newCountingNomadClient(t, nomad)
@@ -348,9 +368,9 @@ func TestNetworkRunWithoutAGrantIsRefusedOnPrepareAndSubmitBeforeAnyEffect(t *te
 		}},
 	}
 	otherPublisher := esconfig.Config{}
-	grantNetworkTo(&otherPublisher, "spiffe://execution.internal/service/control-plane", fixture.keyID, "static-script")
+	grantNetworkTo(&otherPublisher, "spiffe://execution.internal/service/release-bot", fixture.keyID, "static-script")
 	otherCaller := esconfig.Config{}
-	grantNetworkToCaller(&otherCaller, publisher, "spiffe://execution.internal/service/control-plane", fixture.keyID, "static-script")
+	grantNetworkToCaller(&otherCaller, publisher, "spiffe://execution.internal/service/release-bot", fixture.keyID, "static-script")
 	granted := esconfig.Config{}
 	grantFixtureNetwork(&granted, fixture)
 
@@ -637,14 +657,14 @@ func TestPublisherPrincipalReachesNoOutputOfARun(t *testing.T) {
 // its claim is bound to, in place of any caller its context carried, and a
 // bound caller that callerauth would not accept leaves it with none.
 func TestPrivateDeliveryMatchesGrantsOnTheCallerItIsBoundTo(t *testing.T) {
-	controlPlane := "spiffe://execution.internal/service/control-plane"
+	releaseBot := "spiffe://execution.internal/service/release-bot"
 	for name, test := range map[string]struct {
 		ctx   context.Context
 		bound string
 		want  string
 	}{
 		"bound caller, no context caller":     {context.Background(), testGrantCaller, testGrantCaller},
-		"bound caller replaces another":       {callerContext(context.Background(), controlPlane), testGrantCaller, testGrantCaller},
+		"bound caller replaces another":       {callerContext(context.Background(), releaseBot), testGrantCaller, testGrantCaller},
 		"foreign bound caller clears context": {testCallerContext(), "spiffe://synthetic.test/ns/admission", ""},
 		"bound caller without a path":         {testCallerContext(), "spiffe://execution.internal/", ""},
 		"padded bound caller":                 {testCallerContext(), " " + testGrantCaller, ""},
@@ -669,7 +689,7 @@ func TestPrivateDeliveryMatchesGrantsOnTheCallerItIsBoundTo(t *testing.T) {
 		admitted bool
 	}{
 		{testGrantCaller, true},
-		{controlPlane, false},
+		{releaseBot, false},
 	} {
 		service, raw, _, keys, image := privateReplayServiceFixture(t)
 		caller, err := newSyntheticCallerFact(test.bound)
@@ -746,8 +766,8 @@ func TestARunNoGrantNamesReachesNoOwnerRuleWhateverItsRuntimeProfile(t *testing.
 		}
 		for name, annotation := range map[string]string{
 			"an unknown profile":                  "nothing/v1",
-			"the profile that is not enabled":     runtimeProfileControlPlaneNormalShell,
-			"a known profile in another case":     "Control-Plane-Normal-Shell/v1",
+			"a retired profile":                   retiredControlPlaneNormalShellProfile,
+			"the default profile in another case": "Static-Script/Default",
 			"the default profile's name":          runtimeProfileDefaultStaticScript,
 			"a profile name with a newline in it": "static-script/default\n",
 		} {

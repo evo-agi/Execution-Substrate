@@ -1,24 +1,32 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"execution-substrate/internal/callerauth"
+	"execution-substrate/internal/secretstore/storeconfig"
 )
 
-func validTestConfig(t *testing.T) Config {
-	t.Helper()
+func testPublicKeyHex() string {
 	seed := make([]byte, ed25519.SeedSize)
 	for i := range seed {
 		seed[i] = byte(i + 1)
 	}
-	key := ed25519.NewKeyFromSeed(seed)
+	return hex.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
+}
+
+func validTestConfig(t *testing.T) Config {
+	t.Helper()
 	return Config{
 		HTTP:          HTTPConfig{BindAddress: "127.0.0.1", Port: 8444, ReadTimeoutSeconds: 5, WriteTimeoutSeconds: 5, ShutdownTimeoutSeconds: 5},
 		TLS:           TLSConfig{CertFile: "/etc/ags/tls/server.pem", KeyFile: "/etc/ags/tls/server-key.pem", ClientCAFile: "/etc/ags/tls/client-ca.pem"},
@@ -32,12 +40,292 @@ func validTestConfig(t *testing.T) Config {
 			RootCAFile:     "/etc/ags/tls/runtime-ca.pem",
 			TimeoutSeconds: 5,
 		}},
-		Signer: SignerConfig{
-			Algorithm:     "ed25519",
-			KeyID:         "ags-artifact-fact-signer",
-			PrivateKeyHex: hex.EncodeToString(seed),
-			PublicKeyHex:  hex.EncodeToString(key.Public().(ed25519.PublicKey)),
+		Signer:      SignerConfig{Algorithm: "ed25519", KeyID: "ags-artifact-fact-signer", KeyName: "ags-signing-1", PublicKeyHex: testPublicKeyHex()},
+		SecretStore: testSecretStore,
+	}
+}
+
+var testSecretStore = storeconfig.Config{Type: "vault", BaseURL: "https://127.0.0.1:8200", ServerName: "127.0.0.1", RootCAFile: "/etc/ags/store/vault-ca.pem", ClientCertFile: "/etc/ags/store/ags.pem", ClientKeyFile: "/etc/ags/store/ags-key.pem", Role: "ags", TimeoutSeconds: 9}
+
+// The limit for the http timeouts has its test in internal/timeoutlimit.
+func TestRegistryTimeoutIsAtMostOneHour(t *testing.T) {
+	const field = "dependencies.artifact_registry.timeout_seconds"
+	for seconds, want := range map[int]string{
+		0:    field + " must be greater than 0",
+		1:    "",
+		3600: "",
+		3601: field + " is 3601, above the limit of 3600: lower it",
+	} {
+		cfg := validTestConfig(t)
+		cfg.Dependencies.ArtifactRegistry.TimeoutSeconds = seconds
+		got := ""
+		if err := cfg.Validate(); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("%s = %d: %q, want %q", field, seconds, got, want)
+		}
+	}
+}
+
+// Validate refuses each missing or malformed setting, and admits its boundaries.
+func TestValidateChecksEverySettingAndItsBoundaries(t *testing.T) {
+	const blank = "   "
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{"blank bind address", func(c *Config) { c.HTTP.BindAddress = blank }, "http.bind_address is required"},
+		{"negative port", func(c *Config) { c.HTTP.Port = -1 }, "http.port must be between 0 and 65535"},
+		{"port 0", func(c *Config) { c.HTTP.Port = 0 }, ""},
+		{"port 65535", func(c *Config) { c.HTTP.Port = 65535 }, ""},
+		{"port 65536", func(c *Config) { c.HTTP.Port = 65536 }, "http.port must be between 0 and 65535"},
+		{"zero read timeout", func(c *Config) { c.HTTP.ReadTimeoutSeconds = 0 }, "http.read_timeout_seconds must be greater than 0"},
+		{"zero write timeout", func(c *Config) { c.HTTP.WriteTimeoutSeconds = 0 }, "http.write_timeout_seconds must be greater than 0"},
+		{"zero shutdown timeout", func(c *Config) { c.HTTP.ShutdownTimeoutSeconds = 0 }, "http.shutdown_timeout_seconds must be greater than 0"},
+		{"one-second timeouts", func(c *Config) {
+			c.HTTP.ReadTimeoutSeconds = 1
+			c.HTTP.WriteTimeoutSeconds = 1
+			c.HTTP.ShutdownTimeoutSeconds = 1
+			c.Dependencies.ArtifactRegistry.TimeoutSeconds = 1
+		}, ""},
+		{"blank TLS cert", func(c *Config) { c.TLS.CertFile = blank }, "tls.cert_file is required"},
+		{"blank TLS key", func(c *Config) { c.TLS.KeyFile = blank }, "tls.key_file is required"},
+		{"blank TLS client CA", func(c *Config) { c.TLS.ClientCAFile = blank }, "tls.client_ca_file is required"},
+		{"blank bootstrap issuer", func(c *Config) { c.Security.BootstrapIssuerCommonName = blank }, "security.bootstrap_issuer_common_name is required"},
+		{"blank registry URL", func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = blank }, "dependencies.artifact_registry.base_url is required"},
+		{
+			"http registry URL",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = "http://ars.internal:8443" },
+			"dependencies.artifact_registry.base_url must be a valid absolute https URL",
 		},
+		{
+			"registry URL without host",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = "https:///path" },
+			"dependencies.artifact_registry.base_url must be a valid absolute https URL",
+		},
+		{
+			"malformed registry URL",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.BaseURL = "https://%zz" },
+			"dependencies.artifact_registry.base_url must be a valid absolute https URL",
+		},
+		{
+			"blank registry server name",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.ServerName = blank },
+			"dependencies.artifact_registry.server_name is required",
+		},
+		{
+			"blank registry client cert",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.ClientCertFile = blank },
+			"dependencies.artifact_registry.client_cert_file is required",
+		},
+		{
+			"blank registry client key",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.ClientKeyFile = blank },
+			"dependencies.artifact_registry.client_key_file is required",
+		},
+		{"blank registry root CA", func(c *Config) { c.Dependencies.ArtifactRegistry.RootCAFile = blank }, "dependencies.artifact_registry.root_ca_file is required"},
+		{
+			"zero registry timeout",
+			func(c *Config) { c.Dependencies.ArtifactRegistry.TimeoutSeconds = 0 },
+			"dependencies.artifact_registry.timeout_seconds must be greater than 0",
+		},
+		{"wrong signer algorithm", func(c *Config) { c.Signer.Algorithm = "ed448" }, "signer.algorithm must be ed25519"},
+		{"upper-case signer algorithm", func(c *Config) { c.Signer.Algorithm = "ED25519" }, "signer.algorithm must be ed25519"},
+		{"padded signer algorithm and key", func(c *Config) {
+			c.Signer.Algorithm = " ed25519 "
+			c.Signer.PublicKeyHex = "\t" + c.Signer.PublicKeyHex + " "
+		}, ""},
+		{"blank key id", func(c *Config) { c.Signer.KeyID = blank }, "signer.key_id is required"},
+		{"no key name", func(c *Config) { c.Signer.KeyName = "" }, `signer.key_name "" is not 1 to 63 lower-case letters`},
+		{"a path as key name", func(c *Config) { c.Signer.KeyName = "../egs-signing-1" }, `signer.key_name "../egs-signing-1" is not`},
+		{"no secret store", func(c *Config) { c.SecretStore = storeconfig.Config{} }, `secret_store.type must be "vault"`},
+		{"no login key", func(c *Config) { c.SecretStore.ClientKeyFile = "" }, "secret_store.client_key_file must be an absolute path"},
+		{"blank public key", func(c *Config) { c.Signer.PublicKeyHex = blank }, "signer.public_key_hex is required"},
+		{"public key not hex", func(c *Config) { c.Signer.PublicKeyHex = "zz" }, "signer.public_key_hex must be valid hex"},
+		{
+			"public key of 31 bytes",
+			func(c *Config) { c.Signer.PublicKeyHex = strings.Repeat("ab", 31) },
+			"signer.public_key_hex must be a 32-byte Ed25519 public key",
+		},
+		{
+			"public key of 33 bytes",
+			func(c *Config) { c.Signer.PublicKeyHex = strings.Repeat("ab", 33) },
+			"signer.public_key_hex must be a 32-byte Ed25519 public key",
+		},
+		{
+			"public key of small order",
+			func(c *Config) { c.Signer.PublicKeyHex = strings.Repeat("00", ed25519.PublicKeySize) },
+			"signer.public_key_hex is a key anyone can sign for",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig(t)
+			tc.edit(&cfg)
+			err := cfg.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("Validate = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate = %v, want an error containing %q", err, tc.want)
+			}
+			t.Logf("Validate refused %s: %v", tc.name, err)
+		})
+	}
+}
+
+// Load refuses bad input and propagates validation.
+func TestLoadChecksItsInputAndValidation(t *testing.T) {
+	encoded, err := json.Marshal(validTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, data []byte) string {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	invalid := validTestConfig(t)
+	invalid.HTTP.Port = 70000
+	invalidJSON, err := json.Marshal(invalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"empty path", "", "config path is required"},
+		{"blank path", "   ", "config path is required"},
+		{"missing file", filepath.Join(t.TempDir(), "missing.json"), "open config"},
+		{"trailing data", write("trailing.json", append(append([]byte{}, encoded...), []byte("{}")...)), "trailing data"},
+		{"invalid field", write("invalid.json", invalidJSON), "http.port must be between 0 and 65535"},
+		{"a private key", write("private.json", bytes.Replace(encoded, []byte(`"key_name":`), []byte(`"private_key_hex":"00","key_name":`), 1)), `unknown field "private_key_hex"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(tc.path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load = %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Load maps every JSON field from text, with distinct values, into its field.
+func TestLoadMapsEveryJSONField(t *testing.T) {
+	issuerDigest := strings.Repeat("ab", 32)
+	text := fmt.Sprintf(`{
+  "http": {
+    "bind_address": "127.0.0.1",
+    "port": 8444,
+    "read_timeout_seconds": 5,
+    "write_timeout_seconds": 6,
+    "shutdown_timeout_seconds": 7
+  },
+  "tls": {
+    "cert_file": "/etc/ags/tls/server.pem",
+    "key_file": "/etc/ags/tls/server-key.pem",
+    "client_ca_file": "/etc/ags/tls/client-ca.pem"
+  },
+  "security": {
+    "bootstrap_issuer_common_name": "bootstrap-ca",
+    "namespace_issuers": [
+      {"path_prefix": "user", "issuer_certificate_sha256": %q}
+    ]
+  },
+  "authorization": {
+    "allowed_spiffe_path_prefixes": ["operator/local", "service/release-bot"]
+  },
+  "dependencies": {
+    "artifact_registry": {
+      "base_url": "https://ars.internal:8443",
+      "server_name": "server.artifact-registry.internal",
+      "client_cert_file": "/etc/ags/tls/client.pem",
+      "client_key_file": "/etc/ags/tls/client-key.pem",
+      "root_ca_file": "/etc/ags/tls/runtime-ca.pem",
+      "timeout_seconds": 8
+    }
+  },
+  "signer": {
+    "algorithm": "ed25519",
+    "key_id": "ags-artifact-fact-signer",
+    "key_name": "ags-signing-1",
+    "public_key_hex": %q
+  },
+  "secret_store": {
+    "type": "vault",
+    "base_url": "https://127.0.0.1:8200",
+    "server_name": "127.0.0.1",
+    "root_ca_file": "/etc/ags/store/vault-ca.pem",
+    "client_cert_file": "/etc/ags/store/ags.pem",
+    "client_key_file": "/etc/ags/store/ags-key.pem",
+    "role": "ags",
+    "timeout_seconds": 9
+  }
+}`, issuerDigest, testPublicKeyHex())
+	path := filepath.Join(t.TempDir(), "ags.json")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load = %v", err)
+	}
+	want := Config{
+		HTTP: HTTPConfig{
+			BindAddress:            "127.0.0.1",
+			Port:                   8444,
+			ReadTimeoutSeconds:     5,
+			WriteTimeoutSeconds:    6,
+			ShutdownTimeoutSeconds: 7,
+		},
+		TLS: TLSConfig{
+			CertFile:     "/etc/ags/tls/server.pem",
+			KeyFile:      "/etc/ags/tls/server-key.pem",
+			ClientCAFile: "/etc/ags/tls/client-ca.pem",
+		},
+		Security: SecurityConfig{
+			BootstrapIssuerCommonName: "bootstrap-ca",
+			NamespaceIssuers: []callerauth.NamespaceIssuerConfig{
+				{PathPrefix: "user", IssuerCertificateSHA256: issuerDigest},
+			},
+		},
+		Authorization: AuthorizationConfig{
+			AllowedSPIFFEPathPrefixes: []string{"operator/local", "service/release-bot"},
+		},
+		Dependencies: DependenciesConfig{ArtifactRegistry: DependencyConfig{
+			BaseURL:        "https://ars.internal:8443",
+			ServerName:     "server.artifact-registry.internal",
+			ClientCertFile: "/etc/ags/tls/client.pem",
+			ClientKeyFile:  "/etc/ags/tls/client-key.pem",
+			RootCAFile:     "/etc/ags/tls/runtime-ca.pem",
+			TimeoutSeconds: 8,
+		}},
+		Signer:      SignerConfig{Algorithm: "ed25519", KeyID: "ags-artifact-fact-signer", KeyName: "ags-signing-1", PublicKeyHex: testPublicKeyHex()},
+		SecretStore: testSecretStore,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Load = %+v, want %+v", got, want)
+	}
+}
+
+// The configured timeouts are durations of seconds.
+func TestTimeoutAccessorsAreSeconds(t *testing.T) {
+	cfg := validTestConfig(t)
+	cfg.HTTP.ReadTimeoutSeconds = 5
+	cfg.HTTP.WriteTimeoutSeconds = 6
+	cfg.HTTP.ShutdownTimeoutSeconds = 7
+	if cfg.ReadTimeout() != 5*time.Second ||
+		cfg.WriteTimeout() != 6*time.Second ||
+		cfg.ShutdownTimeout() != 7*time.Second {
+		t.Fatalf("timeouts = %v, %v, %v, want 5s, 6s, 7s",
+			cfg.ReadTimeout(), cfg.WriteTimeout(), cfg.ShutdownTimeout())
 	}
 }
 
@@ -147,6 +435,48 @@ func TestSignerConfigValidateRejectsWrongPublicKeyLength(t *testing.T) {
 			if err == nil || err.Error() != wantErr {
 				t.Fatalf("Validate() = %v, want %q", err, wantErr)
 			}
+		})
+	}
+}
+
+// authorization.allowed_spiffe_path_prefixes is checked with the shared
+// caller-allowlist rule, and each refused entry is named by its field and
+// index.
+func TestValidateRejectsAnEntryOfTheAuthorizationAllowlist(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prefixes []string
+		want     string
+	}{
+		{
+			name:     "too broad prefix",
+			prefixes: []string{"service"},
+			want:     "authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must have at least 2 path segments",
+		},
+		{
+			name:     "prefix with a leading slash",
+			prefixes: []string{"/operator/local"},
+			want:     "authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must be the path of a SPIFFE ID",
+		},
+		{
+			name:     "workload prefix",
+			prefixes: []string{"workload/codex-agent"},
+			want:     `authorization.allowed_spiffe_path_prefixes[0]: callerallowlist: a path prefix must not start with the segment "workload"`,
+		},
+		{
+			name:     "second entry is too broad",
+			prefixes: []string{"operator/local", "service"},
+			want:     "authorization.allowed_spiffe_path_prefixes[1]: callerallowlist: a path prefix must have at least 2 path segments",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig(t)
+			cfg.Authorization.AllowedSPIFFEPathPrefixes = tc.prefixes
+			err := cfg.Validate()
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want an error starting %q", err, tc.want)
+			}
+			t.Logf("Validate refused the authorization allowlist: %v", err)
 		})
 	}
 }

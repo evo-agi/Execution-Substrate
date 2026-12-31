@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -17,8 +18,9 @@ import (
 // The record of ES's admission decisions (.docs/execution_lifecycle/contracts.md,
 // section 5C) lives in the installation database, one row for each entry. An
 // entry is one JSON object, stored and hashed as the exact bytes written. Each
-// entry names the SHA-256 of the entry before it, so an entry cannot be
-// changed, dropped or put in without changing every later one.
+// entry names the SHA-256 of the entry before it, so no entry can be changed,
+// put in between two others or taken out from between them without changing
+// every later one.
 
 const (
 	// DecisionSchemaName and DecisionSchemaVersion are the schema of the
@@ -29,14 +31,15 @@ const (
 	earlierDecisionSchemaVersion = "v1"
 	// MaxDecisions is how many entries the record holds. ES deletes none by
 	// itself: at the limit AppendDecision refuses with ErrRecordFull until the
-	// owner trims the record.
+	// owner trims the record. Only the entry that follows a run's admit is stored
+	// past this limit and the next.
 	MaxDecisions = 1_000_000
 	// MaxDecisionsPerCaller is how many of them are of one caller, so that no
 	// caller can fill the record alone: at the limit AppendDecision refuses that
 	// caller's decisions with ErrCallerRoomUsed until a trim removes some.
 	MaxDecisionsPerCaller = MaxDecisions / 10
 	// MaxDecisionBytes is the longest entry the record takes.
-	MaxDecisionBytes = 32 << 10
+	MaxDecisionBytes = 64 << 10
 
 	decisionTimeFormat = "2006-01-02T15:04:05.000Z"
 	digestLabel        = "sha256:"
@@ -73,18 +76,21 @@ type Decision struct {
 	Outcome   string `json:"outcome"`
 	// Stage and Answer say where ES stopped and what it answered. An admit has
 	// neither.
-	Stage          string             `json:"stage,omitempty"`
-	Answer         *DecisionAnswer    `json:"answer,omitempty"`
-	Run            *DecisionRun       `json:"run,omitempty"`
-	Caller         string             `json:"caller,omitempty"`
-	Request        DecisionRequest    `json:"request"`
-	Artifact       *DecisionArtifact  `json:"artifact,omitempty"`
-	Mounts         []DecisionArtifact `json:"mounts,omitempty"`
-	RuntimeProfile string             `json:"runtime_profile,omitempty"`
-	Policy         *DecisionPolicy    `json:"policy,omitempty"`
-	Trust          *DecisionTrust     `json:"trust,omitempty"`
-	Config         *DecisionConfig    `json:"config,omitempty"`
-	Release        *DecisionRelease   `json:"release,omitempty"`
+	Stage          string            `json:"stage,omitempty"`
+	Answer         *DecisionAnswer   `json:"answer,omitempty"`
+	Run            *DecisionRun      `json:"run,omitempty"`
+	Caller         string            `json:"caller,omitempty"`
+	Request        DecisionRequest   `json:"request"`
+	Artifact       *DecisionArtifact `json:"artifact,omitempty"`
+	Mounts         []DecisionMount   `json:"mounts,omitempty"`
+	RuntimeProfile string            `json:"runtime_profile,omitempty"`
+	Limits         *DecisionLimits   `json:"limits,omitempty"`
+	// EgressLane is empty for a run that gets no network.
+	EgressLane string           `json:"egress_lane,omitempty"`
+	Policy     *DecisionPolicy  `json:"policy,omitempty"`
+	Trust      *DecisionTrust   `json:"trust,omitempty"`
+	Config     *DecisionConfig  `json:"config,omitempty"`
+	Release    *DecisionRelease `json:"release,omitempty"`
 }
 
 // DecisionAnswer is the refusal ES answered with.
@@ -116,6 +122,22 @@ type DecisionArtifact struct {
 	Publisher      string `json:"publisher,omitempty"`
 	SignerKeyID    string `json:"signer_key_id,omitempty"`
 	NetworkAccess  bool   `json:"network_access,omitempty"`
+}
+
+// DecisionMount is one mount of the request: its artifact, as far as ES judged
+// it, and where the run would find it.
+type DecisionMount struct {
+	DecisionArtifact
+	TargetPath string `json:"target_path"`
+}
+
+// DecisionLimits are the limits the run gets, also where the request leaves
+// them out. TimeoutSeconds is 0, and then not in the entry, for a run without a
+// time limit.
+type DecisionLimits struct {
+	CPUMHz         int `json:"cpu_mhz"`
+	MemoryMB       int `json:"memory_mb"`
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 }
 
 // DecisionPolicy names the revision of the owner's policy that ES asked, and
@@ -207,15 +229,16 @@ func (r DecisionRange) Count() int64 {
 }
 
 // DecisionRoom is how many more entries the record takes: of all callers
-// together, and of the caller of the entry it was returned with.
+// together, and of the caller of the entry it was returned with. It is below
+// zero by the entries stored past a limit.
 type DecisionRoom struct {
 	Record, Caller int64
 }
 
 // DecisionRecord is the port to the record of ES's admission decisions. Its
-// entries are only ever added at the end and removed from the start. ES adds
-// to it and reads nothing back: no admission, answer or claim depends on what
-// an entry says, only on whether the record has room for one more.
+// entries are only ever added at the end and removed from the start. No
+// admission, answer or claim depends on what an entry says, only on whether the
+// record has room for one more, in all and of the caller.
 type DecisionRecord interface {
 	// AppendDecision stores decision as the next entry and returns that entry
 	// once the disk holds it, with the room that is then left. Any error means
@@ -223,12 +246,13 @@ type DecisionRecord interface {
 	// entry may be stored all the same: after it this record takes no further
 	// entry until it is opened again, because an entry added on top of one the
 	// disk may not hold could be left without it. The entry that follows a run's
-	// admit is stored even when its caller has no room left.
+	// admit is stored even when its caller or the whole record has no room left.
 	AppendDecision(ctx context.Context, decision Decision) (StoredDecision, DecisionRoom, error)
-	// CheckDecisionRecord returns nil when the record takes entries, and
-	// otherwise why it takes none, from any caller. After an entry that the
-	// disk had no room for, it tries the disk again, so that the answer does
-	// not wait for the next entry. It adds nothing to the record.
+	// CheckDecisionRecord returns why the record takes no entry from any caller,
+	// as far as the store knows, and otherwise nil: only the next entry shows
+	// whether it is stored. After an entry that the disk refused to write, it
+	// tries the disk again with a file of its own, so that the answer does not
+	// wait for the next entry. It adds nothing to the record.
 	CheckDecisionRecord(ctx context.Context) error
 	// DecisionRange returns the range of entries the record holds.
 	DecisionRange(ctx context.Context) (DecisionRange, error)
@@ -283,8 +307,11 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	var caller string
 	var held int64
 	err = s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// What became of an admitted run is not left out for want of room: each
+		// admit has room of its own, and at most one such entry.
+		followsAdmit := decision.Run != nil && decision.Outcome != DecisionAdmit
 		installation, before, previous, err := s.loadDecisionEnd(ctx, tx)
-		if err != nil {
+		if err != nil && !(followsAdmit && errors.Is(err, ErrRecordFull)) {
 			return err
 		}
 		var salt [16]byte
@@ -293,9 +320,6 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 		if err != nil {
 			return err
 		}
-		// What became of an admitted run is not left out for want of room: each
-		// admit has room of its own, and at most one such entry.
-		followsAdmit := decision.Run != nil && decision.Outcome != DecisionAdmit
 		caller = decisionCaller(entry)
 		if held := s.entriesOf[caller]; held >= s.maxDecisionsPerCaller && !followsAdmit {
 			return fmt.Errorf("%w: %s has %d entries", ErrCallerRoomUsed, caller, held)
@@ -322,7 +346,7 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	}
 	s.decisionFailure = nil
 	s.entriesOf[caller]++
-	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: max(s.maxDecisionsPerCaller-s.entriesOf[caller], 0)}, nil
+	return stored, DecisionRoom{Record: s.maxDecisions - held, Caller: s.maxDecisionsPerCaller - s.entriesOf[caller]}, nil
 }
 
 func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
@@ -339,8 +363,13 @@ func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
 	}
 	if errors.Is(s.decisionFailure, errWriteRefused) {
 		// An entry changes a few pages of the database and of its journal beside
-		// the ones it fills.
-		if err := tryWrite(s.dir, 2*MaxDecisionBytes); err != nil {
+		// the ones it fills. The try writes where the database ends, because a
+		// limit on the size of a file refuses only what lies past it.
+		size, err := fileSize(filepath.Join(s.dir, FileName))
+		if err != nil {
+			return err
+		}
+		if err := tryWrite(s.dir, size, 2*MaxDecisionBytes); err != nil {
 			return err
 		}
 		s.decisionFailure = nil
@@ -358,9 +387,10 @@ func (s *sqliteStore) decisionsStopped() error {
 }
 
 // loadDecisionEnd reads what the next entry follows: the installation, the
-// range of entries and the hash of the newest, zero when there is none. It
-// refuses a record that is full, and a database of an older format: an older ES
-// would call the record damaged by an entry of this one.
+// range of entries and the hash of the newest, zero when there is none. With a
+// record that is full it returns ErrRecordFull beside all of them. It refuses a
+// database of an older format: an older ES would call the record damaged by an
+// entry of this one.
 func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installation Installation, held DecisionRange, newest [32]byte, err error) {
 	if format, err := loadFormat(ctx, q); err != nil {
 		return installation, held, newest, err
@@ -373,9 +403,6 @@ func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installat
 	if held, err = loadDecisionRange(ctx, q); err != nil {
 		return installation, held, newest, err
 	}
-	if held.Count() >= s.maxDecisions {
-		return installation, held, newest, fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
-	}
 	if held.Last > 0 {
 		var last int64
 		var entry []byte
@@ -383,6 +410,9 @@ func (s *sqliteStore) loadDecisionEnd(ctx context.Context, q queryer) (installat
 			return installation, held, newest, err
 		}
 		newest = sha256.Sum256(entry)
+	}
+	if held.Count() >= s.maxDecisions {
+		return installation, held, newest, fmt.Errorf("%w: it holds %d entries", ErrRecordFull, held.Count())
 	}
 	return installation, held, newest, nil
 }
