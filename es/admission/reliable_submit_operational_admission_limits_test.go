@@ -13,10 +13,10 @@ package admission
 // refusals. L4, from audit 01 of PR #109 (F1), a sequence that a
 // confirmation saw but no process advanced to, was closed by the trust floor
 // of the installation database, and its test now pins the refusal too.
-// CP-RELEASE is answered now: L3 pins what is left of it, one executable started with
-// another runtime setting, and
-// TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences pins the
-// answer.
+// CP-RELEASE is answered now: a process started with a non-empty GODEBUG has
+// no admission content and cannot join, the proof hook below stays outside
+// the digest, and TestOperationalAdmissionAnotherReleaseCannotJoinAndItsAdvanceFences
+// pins the answer for another release.
 
 import (
 	"bytes"
@@ -258,15 +258,13 @@ func (operationalLimitRefuseAll) Evaluate(context.Context, AdmissionPolicyContex
 	return AdmissionPolicyDecision{Allow: false, PolicyID: "red-team-new-release", ReasonCode: "denied"}
 }
 
-// CP-RELEASE (L3), what the answer leaves. The digest covers the release, the
-// build information of the ES binary and the SHA-256 of its executable, and
-// not what the executable reads when it runs outside ES's configuration. A
-// process of the same executable whose policy refuses what the old process
-// allows, because it was started with another runtime setting such as
-// GODEBUG, presents the same digest, joins the old generation and fences
-// nobody. The stricter proof evaluator stands in for the changed behaviour:
-// like such a setting, it is outside the digest. Such a process runs the same
-// executable, so it presents the release of the first.
+// CP-RELEASE (L3), what is left after GODEBUG. The digest covers the release,
+// the build information of the ES binary and the SHA-256 of its executable.
+// A process of the same executable started with a non-empty GODEBUG has no
+// admission content and stays closed. The stricter proof evaluator stands in
+// for changed behaviour outside the digest: it is a proof hook, runs the same
+// executable and presents the release of the first, so it joins the old
+// generation and fences nobody.
 func TestOperationalLimitSameReleaseJoinsAndDoesNotFence(t *testing.T) {
 	ctx := context.Background()
 	f, _, _ := operationalSeedAt(t, reliablesubmit.OperationalAssign)
