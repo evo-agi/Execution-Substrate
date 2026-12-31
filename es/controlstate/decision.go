@@ -265,6 +265,9 @@ func (s *sqliteStore) AppendDecision(ctx context.Context, decision Decision) (St
 	if s.closed {
 		return StoredDecision{}, DecisionRoom{}, ErrClosed
 	}
+	if err := s.checkPath(); err != nil {
+		return StoredDecision{}, DecisionRoom{}, err
+	}
 	if err := s.decisionsStopped(); err != nil {
 		return StoredDecision{}, DecisionRoom{}, err
 	}
@@ -345,6 +348,9 @@ func (s *sqliteStore) CheckDecisionRecord(ctx context.Context) error {
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
+	}
+	if err := s.checkPath(); err != nil {
+		return err
 	}
 	if err := s.decisionsStopped(); err != nil {
 		return err
@@ -464,6 +470,9 @@ func (s *sqliteStore) TrimDecisions(ctx context.Context, through int64, hash [32
 	defer s.mu.Unlock()
 	if s.closed {
 		return DecisionRange{}, ErrClosed
+	}
+	if err := s.checkPath(); err != nil {
+		return DecisionRange{}, err
 	}
 	var held DecisionRange
 	var removed map[string]int64

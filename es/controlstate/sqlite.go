@@ -127,6 +127,9 @@ type sqliteStore struct {
 	db     *sql.DB
 	conn   *sql.Conn
 	closed bool
+	// identity is the folder and database file that the path named when the
+	// store opened them. A write compares it with what the path names now.
+	identity pathIdentity
 	// decisionFailure is why the record did not take an entry, for a reason that
 	// also stops the next one: nil once it takes one, or once CheckDecisionRecord
 	// sees that a disk which refused a write takes one again. After
@@ -143,28 +146,43 @@ type sqliteStore struct {
 }
 
 // Open opens the installation database in dir, which must exist. It refuses
-// a folder or file that is not safe (checkFolder, checkFile), a database of
-// another kind or format, one that fails SQLite's quick check or this
-// package's rules, and one that another process holds. It brings a database
-// of format 1 or 2 to the current format, in one transaction; an ES that
-// reads only the older format refuses it from then on.
+// a folder or file that is not safe (checkFolder, checkFile), a folder or
+// file that changed while it opened it, a database of another kind or format,
+// one that fails SQLite's quick check or this package's rules, and one that
+// another process holds. It brings a database of format 1 or 2 to the current
+// format, in one transaction; an ES that reads only the older format refuses
+// it from then on.
 func Open(ctx context.Context, dir string) (Database, error) {
-	path, err := databasePath(dir)
+	path, folder, err := databaseTarget(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkFile(path, true); err != nil {
+	file, err := checkFileID(path, true)
+	if err != nil {
 		return nil, err
 	}
-	store, err := openSQLite(ctx, path)
+	identity := pathIdentity{folder: folder, file: file}
+	store, err := openSQLiteWithIdentity(ctx, path, identity)
 	if err != nil {
 		return nil, err
 	}
 	if err := store.upgrade(ctx); err != nil {
+		changed := changedPath(filepath.Dir(path), path, identity)
 		_ = store.Close()
+		if changed != nil {
+			return nil, changed
+		}
 		return nil, err
 	}
 	if err := store.verify(ctx, schemaVersion, schema); err != nil {
+		changed := changedPath(filepath.Dir(path), path, identity)
+		_ = store.Close()
+		if changed != nil {
+			return nil, changed
+		}
+		return nil, err
+	}
+	if err := store.recheckOpened(path, identity); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
@@ -221,7 +239,7 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 	if err := checkTrustFloor(trustFloor); err != nil {
 		return Installation{}, Floor{}, err
 	}
-	path, err := databasePath(dir)
+	path, folder, err := databaseTarget(dir)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
@@ -243,11 +261,25 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 		}
 		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
+	// Note the file's identity from its open descriptor before closing it, so
+	// that no exchange fits between creating it and noting its values.
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		removeDatabaseFiles(path)
+		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	fileID, err := fileIdentityOfInfo(path, info)
+	if err != nil {
+		_ = file.Close()
+		removeDatabaseFiles(path)
+		return Installation{}, Floor{}, err
+	}
 	if err := file.Close(); err != nil {
 		removeDatabaseFiles(path)
 		return Installation{}, Floor{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
-	installation, floor, err := initSchema(ctx, path, id, trustFloor)
+	installation, floor, err := initSchema(ctx, path, pathIdentity{folder: folder, file: fileID}, id, trustFloor)
 	if err != nil {
 		removeDatabaseFiles(path)
 		return Installation{}, Floor{}, err
@@ -258,8 +290,8 @@ func Init(ctx context.Context, dir string, trustFloor int64) (Installation, Floo
 	return installation, floor, nil
 }
 
-func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64) (Installation, Floor, error) {
-	store, err := openSQLite(ctx, path)
+func initSchema(ctx context.Context, path string, identity pathIdentity, id [32]byte, trustFloor int64) (Installation, Floor, error) {
+	store, err := openSQLiteWithIdentity(ctx, path, identity)
 	if err != nil {
 		return Installation{}, Floor{}, err
 	}
@@ -295,6 +327,9 @@ func initSchema(ctx context.Context, path string, id [32]byte, trustFloor int64)
 	}
 	floor, err := store.Floor(ctx, FloorTrustSequence)
 	if err != nil {
+		return Installation{}, Floor{}, err
+	}
+	if err := store.recheckOpened(path, store.identity); err != nil {
 		return Installation{}, Floor{}, err
 	}
 	return installation, floor, nil
@@ -392,6 +427,9 @@ func (s *sqliteStore) RaiseFloor(ctx context.Context, name FloorName, expectedRe
 	if s.closed {
 		return Floor{}, ErrClosed
 	}
+	if err := s.checkPath(); err != nil {
+		return Floor{}, err
+	}
 	ctx, err := uncancelable(ctx)
 	if err != nil {
 		return Floor{}, err
@@ -445,6 +483,9 @@ func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expected
 	if s.closed {
 		return Floor{}, ErrClosed
 	}
+	if err := s.checkPath(); err != nil {
+		return Floor{}, err
+	}
 	var stored Floor
 	err := s.transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, confirmFloorSQL, string(name), expectedRevision)
@@ -456,6 +497,9 @@ func (s *sqliteStore) ConfirmFloor(ctx context.Context, name FloorName, expected
 			return err
 		}
 		if affected != 1 {
+			if _, err := loadFloorTx(ctx, tx, name); err != nil {
+				return err
+			}
 			return ErrStale
 		}
 		stored, err = loadFloorTx(ctx, tx, name)
@@ -482,12 +526,31 @@ func (s *sqliteStore) Close() error {
 	return mapError(dbErr)
 }
 
-// openSQLite opens path on one connection, sets and checks the
-// connection's settings, and takes the database's lock, which the
-// connection keeps until Close.
+// openSQLite notes the folder and file at path, opens path on one connection
+// with openSQLiteWithIdentity, sets and checks the connection's settings, and
+// takes the database's lock, which the connection keeps until Close.
 func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
+	identity, err := pathIdentityOf(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	return openSQLiteWithIdentity(ctx, path, identity)
+}
+
+// openSQLiteWithIdentity opens path, where before is the folder and file
+// identity noted before the open. Once SQLite holds the lock, it compares
+// what the path names then with before, checks the folder and the file once
+// more, and refuses when either differs.
+func openSQLiteWithIdentity(ctx context.Context, path string, before pathIdentity) (*sqliteStore, error) {
+	dir := filepath.Dir(path)
 	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
+		if changed := changedPath(dir, path, before); changed != nil {
+			return nil, changed
+		}
 		return nil, mapError(err)
 	}
 	db.SetMaxOpenConns(1)
@@ -497,14 +560,43 @@ func openSQLite(ctx context.Context, path string) (*sqliteStore, error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		_ = db.Close()
+		if changed := changedPath(dir, path, before); changed != nil {
+			return nil, changed
+		}
 		return nil, mapError(err)
 	}
-	store := &sqliteStore{dir: filepath.Dir(path), db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	if err := store.settle(ctx); err != nil {
+		changed := changedPath(dir, path, before)
+		_ = store.Close()
+		if changed != nil {
+			return nil, changed
+		}
+		return nil, err
+	}
+	if err := store.recheckOpened(path, before); err != nil {
 		_ = store.Close()
 		return nil, err
 	}
 	return store, nil
+}
+
+// recheckOpened compares the folder and file that path names after SQLite
+// opened the database with what before noted, checks them once more, and
+// refuses when either differs. It records before as the identity that later
+// writes compare with.
+func (s *sqliteStore) recheckOpened(path string, before pathIdentity) error {
+	if err := changedPath(s.dir, path, before); err != nil {
+		return err
+	}
+	if _, err := checkFolderID(s.dir); err != nil {
+		return err
+	}
+	if _, err := checkFileID(path, true); err != nil {
+		return err
+	}
+	s.identity = before
+	return nil
 }
 
 func dsn(path string) string {
@@ -824,6 +916,119 @@ func databasePath(dir string) (string, error) {
 	return filepath.Join(dir, FileName), nil
 }
 
+// databaseTarget checks dir, names the database in it, and returns the
+// identity of the folder from the same look that checked it.
+func databaseTarget(dir string) (string, folderIdentity, error) {
+	folder, err := checkFolderID(dir)
+	if err != nil {
+		return "", folderIdentity{}, err
+	}
+	return filepath.Join(dir, FileName), folder, nil
+}
+
+// fileIdentity is the device, inode and kind of the installation database
+// file. folderIdentity is the device and inode of its folder. pathIdentity is
+// what a store noted when it opened them, and compares with what their paths
+// name before each write.
+type fileIdentity struct {
+	dev, ino uint64
+	kind     fs.FileMode
+}
+
+type folderIdentity struct {
+	dev, ino uint64
+}
+
+type pathIdentity struct {
+	folder folderIdentity
+	file   fileIdentity
+}
+
+// deviceAndInode reads the device and inode of info. Its caller has already
+// checked that the file or folder passes its rules.
+func deviceAndInode(name string, info fs.FileInfo) (dev, ino uint64, err error) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, fmt.Errorf("%w: cannot read the device and inode of %s", ErrUnsafe, name)
+	}
+	return uint64(stat.Dev), uint64(stat.Ino), nil
+}
+
+func folderIdentityOfInfo(name string, info fs.FileInfo) (folderIdentity, error) {
+	dev, ino, err := deviceAndInode(name, info)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	return folderIdentity{dev: dev, ino: ino}, nil
+}
+
+func fileIdentityOfInfo(name string, info fs.FileInfo) (fileIdentity, error) {
+	dev, ino, err := deviceAndInode(name, info)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	return fileIdentity{dev: dev, ino: ino, kind: info.Mode().Type()}, nil
+}
+
+func lstatFolder(name string) (folderIdentity, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return folderIdentity{}, err
+	}
+	return folderIdentityOfInfo(name, info)
+}
+
+func lstatFile(name string) (fileIdentity, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	return fileIdentityOfInfo(name, info)
+}
+
+func pathIdentityOf(path string) (pathIdentity, error) {
+	folder, err := lstatFolder(filepath.Dir(path))
+	if err != nil {
+		return pathIdentity{}, err
+	}
+	file, err := lstatFile(path)
+	if err != nil {
+		return pathIdentity{}, err
+	}
+	return pathIdentity{folder: folder, file: file}, nil
+}
+
+// replacedError is the refusal when the folder or file at path is no longer
+// the one the store opened.
+func replacedError(path string) error {
+	return fmt.Errorf("%w: another file is at %s now; stop ES, look which of the two is the right one, and start it again", ErrUnsafe, path)
+}
+
+// changedPath refuses when the folder or database file at path is not what
+// before noted, and returns nil when they are.
+func changedPath(dir, path string, before pathIdentity) error {
+	now, err := pathIdentityOf(path)
+	if err != nil {
+		if _, folderErr := lstatFolder(dir); folderErr != nil {
+			return replacedError(dir)
+		}
+		return replacedError(path)
+	}
+	if now.folder != before.folder {
+		return replacedError(dir)
+	}
+	if now.file != before.file {
+		return replacedError(path)
+	}
+	return nil
+}
+
+// checkPath refuses when the folder or database file that the store opened is
+// not what its path names now. The caller holds mu.
+func (s *sqliteStore) checkPath() error {
+	return changedPath(s.dir, filepath.Join(s.dir, FileName), s.identity)
+}
+
 // databaseFiles are the database and the files SQLite may keep beside it.
 func databaseFiles(path string) []string {
 	return []string{path, path + "-wal", path + "-shm", path + "-journal"}
@@ -840,26 +1045,36 @@ func removeDatabaseFiles(path string) {
 // can read, write or enter, below folders that checkParents accepts, on a
 // file system that checkFileSystem accepts.
 func checkFolder(dir string) error {
+	_, err := checkFolderID(dir)
+	return err
+}
+
+// checkFolderID is checkFolder, and returns the identity of the folder from
+// the same look that checked it.
+func checkFolderID(dir string) (folderIdentity, error) {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-		return fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
+		return folderIdentity{}, fmt.Errorf("%w: %q is not an absolute, clean path", ErrUnsafe, dir)
 	}
 	info, parents := checkParents(dir)
 	if info == nil {
 		if parents == nil || errors.Is(parents, fs.ErrNotExist) {
-			return fmt.Errorf("%w: the folder %s does not exist", ErrUnsafe, dir)
+			return folderIdentity{}, fmt.Errorf("%w: the folder %s does not exist", ErrUnsafe, dir)
 		}
-		return parents
+		return folderIdentity{}, parents
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
+		return folderIdentity{}, fmt.Errorf("%w: %s is not a folder", ErrUnsafe, dir)
 	}
 	if err := checkOwnerAndMode(dir, info); err != nil {
-		return err
+		return folderIdentity{}, err
 	}
 	if parents != nil {
-		return parents
+		return folderIdentity{}, parents
 	}
-	return checkFileSystem(dir, "put state.dir on one of them")
+	if err := checkFileSystem(dir, "put state.dir on one of them"); err != nil {
+		return folderIdentity{}, err
+	}
+	return folderIdentityOfInfo(dir, info)
 }
 
 // checkParents holds the folders above dir to the parent-folder rule
@@ -882,33 +1097,46 @@ func checkParents(dir string) (info fs.FileInfo, err error) {
 // file system that checkFileSystem accepts. The files SQLite keeps beside
 // the database are held to the same rules when they exist.
 func checkFile(path string, required bool) error {
+	_, err := checkFileID(path, required)
+	return err
+}
+
+// checkFileID is checkFile, and returns the identity of the database file
+// from the same look that checked it.
+func checkFileID(path string, required bool) (fileIdentity, error) {
+	var id fileIdentity
 	for i, name := range databaseFiles(path) {
 		info, err := os.Lstat(name)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				if i == 0 && required {
-					return ErrNotFound
+					return fileIdentity{}, ErrNotFound
 				}
 				continue
 			}
-			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+			return fileIdentity{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, name)
+			return fileIdentity{}, fmt.Errorf("%w: %s is not a regular file", ErrUnsafe, name)
 		}
 		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || stat.Nlink != 1 {
-			return fmt.Errorf("%w: %s has more than one name", ErrUnsafe, name)
+			return fileIdentity{}, fmt.Errorf("%w: %s has more than one name", ErrUnsafe, name)
 		}
 		if err := checkOwnerAndMode(name, info); err != nil {
-			return err
+			return fileIdentity{}, err
 		}
 		// A file mounted over its name in the folder is on its own file
 		// system, whatever the folder's is.
 		if err := checkFileSystem(name, "mount nothing over the files in state.dir"); err != nil {
-			return err
+			return fileIdentity{}, err
+		}
+		if i == 0 {
+			if id, err = fileIdentityOfInfo(name, info); err != nil {
+				return fileIdentity{}, err
+			}
 		}
 	}
-	return nil
+	return id, nil
 }
 
 func checkOwnerAndMode(name string, info fs.FileInfo) error {
