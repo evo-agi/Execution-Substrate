@@ -1357,30 +1357,20 @@ remote_alpha_ars_hardening_refuse_restarting_units() {
     echo "cannot ask systemd which units need ${unit}; ${unit} was not restarted" >&2
     return 1
   fi
-  # Bash compares here by itself: a program that fails would look like a unit
-  # that is no trouble. The first line is ARS itself.
-  {
-    read -r name
-    while read -r name; do
-      if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
-        echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
-        return 1
-      fi
-      case $'\n'"${shown}"$'\n' in
-        *$'\nActiveState=inactive\n'* | *$'\nActiveState=failed\n'* | *$'\nRestart=no\n'*) continue ;;
-      esac
-      delay="${shown##*RestartUSec=}"
-      delay="${delay%%$'\n'*}"
-      # Less than a second: nothing, or milliseconds or microseconds alone.
-      case "${delay}" in
-        *" "*) continue ;;
-        0 | *[0-9][mu]s) ;;
-        *) continue ;;
-      esac
-      quick="${quick} ${name} (RestartSec=${delay})"
-      command="${command} $(printf '%q' "${name}")"
-    done
-  } <<<"${needing}"
+  # The first line is ARS itself.
+  while read -r name; do
+    if ! shown="$(systemctl show "${name}" -p ActiveState -p Restart -p RestartUSec)"; then
+      echo "cannot ask systemd when it restarts ${name}; ${unit} was not restarted" >&2
+      return 1
+    fi
+    if grep -Eqx 'ActiveState=(inactive|failed)|Restart=no' <<<"${shown}"; then
+      continue
+    fi
+    # Less than a second.
+    delay="$(grep -Ex 'RestartUSec=(0|[0-9.]+[mu]s)' <<<"${shown}")" || continue
+    quick="${quick} ${name} (RestartSec=${delay#*=})"
+    command="${command} $(printf '%q' "${name}")"
+  done < <(tail -n +2 <<<"${needing}")
   [[ -n "${quick}" ]] || return 0
   echo "systemd restarts these units at once when they end, and starts ${unit} with them:${quick}; stop them with: ${command}; run this tool again; then start them and what stopped with them; ${unit} was not restarted" >&2
   return 1

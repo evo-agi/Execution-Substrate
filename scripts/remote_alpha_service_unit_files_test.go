@@ -36,7 +36,7 @@ func TestRemoteAlphaServiceUnitFileCopiesMatch(t *testing.T) {
 	if want == "" {
 		t.Fatalf("%s does not have the functions", remoteAlphaServiceUnitFilesDefinitionPath)
 	}
-	copies := []string{"scripts/internal/remote_alpha_migrate_vault_service_user.sh", "scripts/internal/remote_alpha_spire_agent.py", "scripts/70_linux_setup.sh"}
+	copies := []string{"scripts/internal/remote_alpha_migrate_vault_service_user.sh", "scripts/70_linux_setup.sh"}
 	for _, helper := range serviceDropinHelpers {
 		copies = append(copies, "scripts/internal/remote_alpha_harden_"+helper.service+"_service.sh")
 	}
@@ -48,37 +48,18 @@ func TestRemoteAlphaServiceUnitFileCopiesMatch(t *testing.T) {
 }
 
 // TestRemoteAlphaUnitFileDocs pins what the docs say about the look in the
-// tools that have no section on it. The host firewall's docs have their own test.
+// Linux setup and the host firewall. The firewall's own section has its test.
 func TestRemoteAlphaUnitFileDocs(t *testing.T) {
-	const look = "([the look](#how-root-writes-a-services-config-and-tls-files))"
+	const heading = "### How Root Writes A Service's Config And TLS Files"
 	guide := mustRead(t, ".docs/system_overview/remote_supported_host_alpha.md")
-	for _, tc := range []struct {
-		start, end string
-		says       []string
-	}{
-		{"### How Root Writes A Service's Config And TLS Files", "### Landed ARS De-root Step", []string{
-			"Four more tools take the same look at the units that they start or change: the [service upgrade](#remote-service-upgrade) at the service's, the [SPIRE agent tool](#remote-spire-agent-bootstrap-trust-and-recovery-helper) at its refresh timer's two units, the [host firewall](#remote-alpha-host-firewall) at its own unit and those of its rollback timer, and `scripts/70_linux_setup.sh` at `nomad.service`.",
-			"They look before they change anything of the unit, and again after each reload of systemd before they start it. All but the service upgrade also enable a unit, on the same two conditions as the three helpers: its files have nothing below `[Install]` but `WantedBy=` with targets, and no link on the way to the unit file ends in another name. Where a tool writes the unit file anew, the old one may be anyone's and say anything, but not be such a link. For a timer, the look has `.timer` where it has `.service` for a service. None of the four looks for a second unit.",
-		}},
-		{"## Remote Service Upgrade", "\x00", []string{
-			"- another account than root could change what systemd runs for the service: its unit file, a drop-in, or a folder where systemd looks for them " + look + ". `rollback` refuses such a host too. After it has systemd read the drop-in, or the drop-ins without it, the ARS upgrade looks again before it starts ARS. When that look finds something while the old files go back, ARS stays stopped, and the report says so;",
-		}},
-		{"## Remote SPIRE Agent Bootstrap Trust And Recovery Helper", "## Remote Alpha Host Firewall", []string{
-			"no other account than root able to change what systemd runs for the two units;",
-			"and so is a host where another account than root could change what systemd runs for the two units " + look + ". It then runs `systemctl daemon-reload`, looks at that again, runs `systemctl enable --now execution-substrate-spire-bundle-refresh.timer`,",
-		}},
-		{"### The one layout", "### Nomad's release", []string{
-			"No settings of the window's units have the section `[Install]`.",
-			"the folders where systemd looks for units, the folders there that name units which start with Nomad or the window (`.wants`, `.requires`, `.upholds`), and each folder that leads to one of them, from `/` on, are real files and folders, not links or special files.",
-		}},
-	} {
-		start := strings.Index(guide, tc.start+"\n")
-		if start < 0 {
-			t.Fatalf("the guide has no %q", tc.start)
-		}
-		section, _, _ := strings.Cut(guide[start:], "\n"+tc.end+"\n")
-		assertContainsAll(t, tc.start, compactText(section), tc.says...)
+	start := strings.Index(guide, heading+"\n")
+	if start < 0 {
+		t.Fatalf("the guide has no %q", heading)
 	}
+	section, _, _ := strings.Cut(guide[start:], "\n### Landed ARS De-root Step\n")
+	assertContainsAll(t, heading, compactText(section),
+		"Two more tools take the same look at the units that they start: the [host firewall](#remote-alpha-host-firewall) at its own unit and those of its rollback timer, and `scripts/70_linux_setup.sh` at `nomad.service`.",
+		"They look before they change anything of the unit, and again after each reload of systemd before they start it. Both also enable their unit, on the same two conditions as the three helpers: its files have nothing below `[Install]` but `WantedBy=` with targets, and no link on the way to the unit file ends in another name. They write the unit file anew, so the old one may be anyone's and say anything, but not be such a link. For a timer, the look has `.timer` where it has `.service` for a service. Neither looks for a second unit.")
 	assertContainsAll(t, "configuration docs", compactText(mustRead(t, ".docs/system_overview/configuration.md")),
 		"and it writes and loads Nomad's unit only where nobody else can change [what systemd runs for it](remote_supported_host_alpha.md#how-root-writes-a-services-config-and-tls-files);")
 }

@@ -1,10 +1,10 @@
 # The one definition of unit_file_problem.
 #
-# The service upgrade and the host firewall load this file. The hardening
-# helpers, the Vault service-user migration, the SPIRE agent tool and the Linux
-# setup run on the host as a single file, so each carries a copy of the
-# functions below. TestRemoteAlphaServiceUnitFileCopiesMatch keeps every copy
-# identical to this one; change it here and then in the copies.
+# The host firewall loads this file. The hardening helpers, the Vault
+# service-user migration and the Linux setup run on the host as a single file,
+# so each carries a copy of the functions below.
+# TestRemoteAlphaServiceUnitFileCopiesMatch keeps every copy identical to this
+# one; change it here and then in the copies.
 import errno
 import os
 import re

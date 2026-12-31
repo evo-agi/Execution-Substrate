@@ -5789,19 +5789,16 @@ one that names the Vault user, the migration knows a Vault that ran as that
 user before. The folder of the tool's own drop-in gets mode `0755`, whether it
 is new or not and whatever the caller's umask is.
 
-Four more tools take the same look at the units that they start or change: the
-[service upgrade](#remote-service-upgrade) at the service's, the [SPIRE agent
-tool](#remote-spire-agent-bootstrap-trust-and-recovery-helper) at its refresh
-timer's two units, the [host firewall](#remote-alpha-host-firewall) at its own
-unit and those of its rollback timer, and `scripts/70_linux_setup.sh` at
-`nomad.service`. They look before they change anything of the unit, and again
-after each reload of systemd before they start it. All but the service upgrade
-also enable a unit, on the same two conditions as the three helpers: its files
-have nothing below `[Install]` but `WantedBy=` with targets, and no link on the
-way to the unit file ends in another name. Where a tool writes the unit file
-anew, the old one may be anyone's and say anything, but not be such a link. For
-a timer, the look has `.timer` where it has `.service` for a service. None of
-the four looks for a second unit.
+Two more tools take the same look at the units that they start: the [host
+firewall](#remote-alpha-host-firewall) at its own unit and those of its
+rollback timer, and `scripts/70_linux_setup.sh` at `nomad.service`. They look
+before they change anything of the unit, and again after each reload of systemd
+before they start it. Both also enable their unit, on the same two conditions
+as the three helpers: its files have nothing below `[Install]` but `WantedBy=`
+with targets, and no link on the way to the unit file ends in another name.
+They write the unit file anew, so the old one may be anyone's and say anything,
+but not be such a link. For a timer, the look has `.timer` where it has
+`.service` for a service. Neither looks for a second unit.
 
 A wide umask of the caller's does not let a group or others write to what the
 hardening helpers and the Vault migration make. These four leave the right to
@@ -8164,8 +8161,7 @@ in `/etc/systemd/system`, with no drop-in and nothing changed on disk since
 it last loaded them, as `systemctl show` reports `LoadState`,
 `FragmentPath`, `DropInPaths` and `NeedDaemonReload`, so a masked unit or
 one that systemd refuses for a bad setting is attention; systemd 255 shows
-a drop-in added since its last `daemon-reload` only after the next one; no
-other account than root able to change what systemd runs for the two units; the
+a drop-in added since its last `daemon-reload` only after the next one; the
 timer enabled and active; for any of these `status` runs `pin`'s own
 checks in step 5 below: where they would refuse, it names that refusal as a
 fix by hand before `pin --apply`; where `pin` would change nothing for the
@@ -8234,12 +8230,9 @@ valid SVID and an unbanned server record. In this order it:
    `execution-substrate-spire-bundle-refresh.timer` in `/etc/systemd/system`
    (`root:root 0644`), each starting with a marker line; a file of that name
    without the marker, a drop-in for either unit, or a unit of that name
-   that systemd loads from another directory is refused for a hand check, and so
-   is a host where another account than root could change what systemd runs for
-   the two units ([the look](#how-root-writes-a-services-config-and-tls-files)).
-   It then runs `systemctl daemon-reload`, looks at that again, runs `systemctl
-   enable --now execution-substrate-spire-bundle-refresh.timer`, and requires
-   both units
+   that systemd loads from another directory is refused for a hand check. It
+   then runs `systemctl daemon-reload` and `systemctl enable --now
+   execution-substrate-spire-bundle-refresh.timer`, and requires both units
    loaded from their files with no drop-in and the timer enabled and active.
    The service is a oneshot that runs `/usr/bin/python3 -I -B -S
    /usr/local/libexec/execution-substrate/remote_alpha_spire_agent.py
@@ -9764,13 +9757,6 @@ the key order is kept. A config that needs no change is not written at all.
 - the unit does not have exactly one `ExecStart`, whose program (systemd's
   `path=`) is the binary and whose arguments are the binary and
   `-config /etc/execution-substrate/<service>.json`;
-- another account than root could change what systemd runs for the service: its
-  unit file, a drop-in, or a folder where systemd looks for them
-  ([the look](#how-root-writes-a-services-config-and-tls-files)). `rollback`
-  refuses such a host too. After it has systemd read the drop-in, or the drop-ins
-  without it, the ARS upgrade looks again before it starts ARS. When that look
-  finds something while the old files go back, ARS stays stopped, and the report
-  says so;
 - the service's main process does not see, at the binary's path and at the
   config's, the very file the host has there, compared as the rotation
   compares them, or the service has no main process;
@@ -10369,9 +10355,8 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
   where systemd looks for units (`systemctl show -p UnitPath`): under its name,
   another name of it, or for services in general (`service.d`), whether systemd
   has read them yet or not. No unit file of its name, or of the window's, is in
-  a folder that comes before `/etc/systemd/system`. No settings of the window's
-  units have the section `[Install]`. HashiCorp's apt package `nomad` is not
-  installed;
+  a folder that comes before `/etc/systemd/system`. HashiCorp's apt package
+  `nomad` is not installed;
 - in `/etc/nomad.d`, `nomad.hcl` is the only entry whose name ends in `.hcl` or
   `.json`. Other files, such as `nomad.env`, `tls/` and older copies of
   `nomad.hcl`, may be there;
@@ -10386,12 +10371,11 @@ upgrade replaced. The tool gets both from one layout of the host, the one that
   writes, whatever else is in `/usr/local/libexec/execution-substrate`,
   settings that an operator gave the window's units, the window's note and
   record in `/var/lib/execution-substrate-update-window`, the folders where
-  systemd looks for units, the folders there that name units which start with
-  Nomad or the window (`.wants`, `.requires`, `.upholds`), and each folder that
-  leads to one of them, from `/` on, are real files and folders, not links or
-  special files. Each belongs to root, gives group and others no write, and has
-  no ACL. None is immutable, append-only or, for a folder, read-only, and
-  nothing is mounted on one, except on a folder that leads to them.
+  systemd looks for units, and each folder that leads to one of them, from `/`
+  on, are real files and folders, not links or special files. Each belongs to
+  root, gives group and others no write, and has no ACL. None is immutable,
+  append-only or, for a folder, read-only, and nothing is mounted on one,
+  except on a folder that leads to them.
 
 What a host lacks is no difference: Nomad may not be installed yet, and a
 rollback makes a file or a state folder that is gone.

@@ -84,7 +84,6 @@ import json
 import os
 import pwd
 import re
-import runpy
 import secrets
 import selectors
 import shutil
@@ -919,27 +918,6 @@ def lost_record_problems():
             "and roll back again"]
 
 
-def unit_file_problems():
-    """Why another account than root could change what systemd runs, as root,
-    when it starts the service: its unit file, its drop-ins, and the folders
-    where systemd looks for them. The rule is the one of the hardening
-    helpers, in a file next to this one."""
-    unit = f"{SERVICE.name}.service"
-    rule = runpy.run_path(os.path.join(SCRIPTS_DIR, "internal", "remote_alpha_service_unit_files.py"))
-    problem = rule["unit_file_problem"](
-        unit, systemctl("show", unit, "-p", "Names", "-p", "FragmentPath", "-p", "DropInPaths"),
-        systemctl("show", "-p", "UnitPath", "--value"), host(SERVICE.drop_in_dir))
-    return [problem] if problem else []
-
-
-def require_unit_files_of_root():
-    """systemd knows only after a reload what changed on disk since the last
-    one, so look again before the service starts with it."""
-    problems = unit_file_problems()
-    if problems:
-        raise Refusal("; ".join(problems))
-
-
 def load_drop_in():
     """Have systemd read the drop-in just written, and require the settings
     it asks for to be the ones in effect."""
@@ -947,7 +925,6 @@ def load_drop_in():
     problems = drop_in_setting_problems()
     if problems:
         raise Refusal("; ".join(problems))
-    require_unit_files_of_root()
 
 
 def exec_start_problems():
@@ -2004,7 +1981,6 @@ def inspect(mode, payload_dir, commit):
     try:
         problems += exec_start_problems()
         problems += unit_problems()
-        problems += unit_file_problems()
     except Refusal as exc:
         problems.append(str(exc))
     problems += runtime_dir_problems() + failed_sync_problems()
@@ -2702,7 +2678,7 @@ def hold_until_reboot():
     os.makedirs(host(parent), 0o755, exist_ok=True)
     replace_host_file(SERVICE.hold, SERVICE.hold_data, root_uid(), root_gid(), DROP_IN_MODE)
     systemctl("daemon-reload")
-    if host(SERVICE.hold) not in unit_properties("DropInPaths").get("DropInPaths", "").split():
+    if SERVICE.hold not in unit_properties("DropInPaths").get("DropInPaths", "").split():
         raise Refusal(f"systemd did not read {SERVICE.hold}")
     systemctl("stop", SERVICE.name)
 
@@ -2791,9 +2767,7 @@ def restore(report, doc, entries, leftovers, needed):
     if restart:
         if any(entry["path"] == SERVICE.drop_in for entry, _ in entries):
             worked &= take_step(steps, "systemctl daemon-reload", lambda: systemctl("daemon-reload"), True)
-            restart = take_step(steps, f"look at the unit files of {SERVICE.name}", require_unit_files_of_root, True)
-            worked &= restart
-        if restart and "failed_sync" not in report:
+        if "failed_sync" not in report:
             restarted = take_step(steps, f"restart {SERVICE.name}", restart_service, True)
     if not worked or not restart:
         if SERVICE.runtime_dir and not restart:
@@ -3071,7 +3045,7 @@ def cmd_rollback(args):
         raise Refusal(f"{backup_dir} was rolled back already (result {result}): its files are back, so nothing was "
                       f"changed{hint}")
     # After a failed sync the reboot is the one next step.
-    problems = failed_sync_problems() or lost_record_problems() or unit_file_problems()
+    problems = failed_sync_problems() or lost_record_problems()
     if problems:
         raise Refusal("; ".join(problems) + "; nothing was changed")
     copies = {entry["path"]: copy for entry, copy in entries}
