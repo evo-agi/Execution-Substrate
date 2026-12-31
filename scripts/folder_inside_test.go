@@ -22,7 +22,7 @@ m.HOST_ROOT = base
 def said(ask, *given):
     try:
         ask(*given)
-    except (m.Refusal, OSError) as exc:
+    except (getattr(m, "Refusal", OSError), getattr(m, "Failure", OSError), OSError) as exc:
         return [str(exc)]
     return []
 print(json.dumps("; ".join(eval(check)).replace(base, "")))
@@ -91,7 +91,14 @@ os.stat = go_in
 		"/way/auto cannot be entered; repair or end what mounts a file system there"}
 	either := layout
 	either.name, either.check = "a folder where the layout may have a file", `[m.entry_problem("/way/auto", "file", "folder") or ""]`
+	const trusted, enters = "/way/auto must be a folder that belongs to root and that only root can change", "[Errno 2] No such file or directory: '/way/auto/.'"
+	vault := []judged{
+		{"on the way", `said(m.require_trusted_folder, m.Layout(uid=me), auto + "/deep")`, "", trusted, "", enters},
+		{"the folder itself", `said(m.require_trusted_folder, m.Layout(uid=me), auto)`, "", trusted, trusted, enters},
+		{"above what is not there yet", `said(m.require_trusted_place, m.Layout(uid=me), auto + "/new")`, "", trusted, trusted, enters},
+	}
 	for script, checks := range map[string][]judged{
+		vaultSetupPython:        vault,
 		deployBuildPython:       build,
 		upgradeServicePython:    append([]judged{chain}, build...),
 		rotateSigningKeysPython: {chain},
@@ -141,6 +148,7 @@ os.chmod(auto, int(mode, 8))
 		build   = "/way/auto is writable by its group or others (%s)"
 		chain   = "the folder " + build
 		payload = "the payload directory must be a directory that root owns (root:root) and group and others cannot write"
+		vault   = "/way/auto must be a folder that belongs to root and that only root can change"
 	)
 	type judged struct {
 		name, check string
@@ -159,6 +167,10 @@ os.chmod(auto, int(mode, 8))
 		upgradeServicePython:    append([]judged{chains}, builds...),
 		rotateSigningKeysPython: {chains},
 		upgradeESPython:         append([]judged{{"the payload", `said(m.load_payload, auto, "a" * 40)`, "0777", 1, payload}}, builds...),
+		vaultSetupPython: {
+			{"on the way", `said(m.require_trusted_folder, m.Layout(uid=me), auto + "/deep")`, "0777", 1, vault},
+			{"the folder itself", `said(m.require_trusted_folder, m.Layout(uid=me), auto)`, "1777", 1, vault},
+		},
 		hostUpdatesTool: {{"a folder of the layout", `[(m.entry_problem("/way/auto", "folder") or "").partition(" (")[0]]`, "0777", 1,
 			"someone other than root can change /way/auto"}},
 	} {
@@ -172,6 +184,25 @@ os.chmod(auto, int(mode, 8))
 					t.Errorf("%q, want %q", got, check.want)
 				}
 			})
+		}
+	}
+}
+
+// The Vault setup refuses a folder that others can change by its name, also when
+// whoever goes in comes into one that only root can change.
+func TestVaultSetupJudgesAFolderByItsNameToo(t *testing.T) {
+	t.Parallel()
+
+	const probe = insideProbe + `
+real = os.stat
+os.stat = lambda name, *given, **named: real(base + "/way" if name == auto + "/." else name, *given, **named)
+os.chmod(auto, 0o777)
+` + insideAnswer
+	for _, folder := range []string{`auto`, `auto + "/deep"`} {
+		var got string
+		upgradeProbe(t, vaultSetupPython, probe, &got, nil, insideTree(t), "", `said(m.require_trusted_folder, m.Layout(uid=me), `+folder+`)`)
+		if want := "/way/auto must be a folder that belongs to root and that only root can change"; got != want {
+			t.Errorf("%s: %q, want %q", folder, got, want)
 		}
 	}
 }

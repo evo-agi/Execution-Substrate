@@ -51,6 +51,7 @@ import os
 import pwd
 import re
 import select
+import shlex
 import shutil
 import signal
 import ssl
@@ -212,14 +213,17 @@ def run(argv: list[str], stdin: bytes | None = None, check: bool = True) -> subp
 
 
 def require_trusted_folder(L: Layout, path: str) -> None:
-    """Nobody but root may be able to change path or a folder above it."""
+    """Nobody but root may be able to change path or a folder above it. Each is
+    judged by its name first, and then from inside, by its entry ".": a file
+    system can be mounted there when somebody goes in."""
     parts = [part for part in path.split("/") if part]
     for count in range(len(parts) + 1):
         folder = "/" + "/".join(parts[:count])
-        info = os.lstat(folder)
-        shared = info.st_mode & 0o022 and not (count < len(parts) and info.st_mode & stat.S_ISVTX)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, L.uid) or shared:
-            raise Failure(f"{folder} must be a folder that belongs to root and that only root can change")
+        for look, at in ((os.lstat, folder), (os.stat, os.path.join(folder, "."))):
+            info = look(at)
+            shared = info.st_mode & 0o022 and not (count < len(parts) and info.st_mode & stat.S_ISVTX)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, L.uid) or shared:
+                raise Failure(f"{folder} must be a folder that belongs to root and that only root can change")
 
 
 def follow(L: Layout, path: str) -> str:
@@ -951,9 +955,41 @@ def unit_folders(L: Layout, unit: Unit, what: str) -> list[str]:
     return found + [f"{folder}/{kind}.{what}" for folder in unit.searched]
 
 
+def second_unit_problem(L: Layout, unit: Unit) -> str:
+    """Which other unit starts with the host and runs this Vault, or ''. It has
+    nothing of what this script sets, and at the next boot it can be the one
+    that gets the port. Paths are compared as they are written."""
+    # The host starts the target, and with it Vault's unit, which this script
+    # enables. Then come all that a unit here asks for, triggers, or starts when
+    # it ends.
+    names = ["default.target", L.unit]
+    for name in names:
+        answers = []
+        for settings in (["ExecStart"], ["Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"]):
+            shown = run([L.systemctl, "show", *(word for setting in settings for word in ("-p", setting)), "--value", "--", name], check=False)
+            if shown.returncode:
+                return f"cannot ask systemd about {shlex.quote(name)}"
+            answers.append(shown.stdout.decode("utf-8", "replace"))
+        # Whole words, because a longer path is another program or another file.
+        words = {word.rstrip("/") for word in re.split(r"[^\w./-]+", answers[0])}
+        # Vault takes a folder with config files too.
+        if name != L.unit and unit.binary in words and words.intersection((L.config, L.server_dir)):
+            return (f"{shlex.quote(name)} starts with the host too, and runs the same program with the same config file as {L.unit}, but without what "
+                    f"this script sets. Look what it is for, and run systemctl disable --now {shlex.quote(name)}")
+        # systemctl shows a list as words of a shell.
+        names += dict.fromkeys(other for other in shlex.split(answers[1]) if other not in names)
+    return ""
+
+
 def foreign_problem(L: Layout, unit: Unit) -> str:
     """What somebody else has to do with how the unit starts Vault, or ''.
     This script neither repairs that nor writes it into its own files."""
+    # This comes first, because the advice for anything else would change the
+    # link, and systemctl disable needs it as it was.
+    file = next((path for path in (f"{folder}/{L.unit}" for folder in unit.searched) if os.path.lexists(path)), "")
+    if os.path.islink(file) and os.path.realpath(file) != "/dev/null":  # which switches the unit off
+        return (f"{file} is a link, so systemctl enable can enable another unit instead, and can have done so before. Read the file that it "
+                f"leads to, run systemctl disable {L.unit} while the link is there, then put the file itself in its place")
     others = [path for path in unit.dropins if path != L.dropin and not says_only_the_account(path)]
     if others:
         return (f"{', '.join(others)} changes {L.unit} too, so Vault may do something else than this script set up. "
@@ -977,7 +1013,7 @@ def foreign_problem(L: Layout, unit: Unit) -> str:
     for path in (f"{folder}/{name}" for folder in started_too for name in entries(folder)):
         if os.lstat(path).st_uid not in (0, L.uid):
             return f"{path} starts something together with {L.unit}, and does not belong to root. Look what it is for, and remove it"
-    return ""
+    return second_unit_problem(L, unit)
 
 
 def last_change(path: str) -> float:

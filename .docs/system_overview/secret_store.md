@@ -269,10 +269,27 @@ operator are in the runbook
   change one of them, put another in its place, or turn a link that leads to
   it. The same goes for the folder of Vault's configuration, and for every
   folder in which systemd looks for the unit, for its drop-ins or for what to
-  start with it, also when that folder is empty or not there yet. A link that
-  starts something with Vault must belong to root too. Otherwise `check` names
-  it, and the other actions refuse. What belongs to the whole host, such as
-  systemd's own settings or `/usr/bin/python3`, is not looked at.
+  start with it, also when that folder is empty or not there yet. The script
+  judges each folder by its name and from inside, because a file system can be
+  mounted there when somebody goes in. A link that starts something with Vault
+  must belong to root too. Otherwise `check` names it, and the other actions
+  refuse. What belongs to the whole host, such as systemd's own settings or
+  `/usr/bin/python3`, is not looked at.
+- **The unit file is no link.** `systemctl enable`, which the script runs,
+  follows a link and can enable another unit instead. So `check` names a unit
+  file that is a link, and the other actions refuse.
+- **No other unit runs this Vault.** Another unit that starts with the host and
+  runs Vault's program with this configuration file, or with its folder, would
+  have nothing of what the script sets, and could be the one that gets Vault's
+  port. `check` names it, and the other actions refuse. The script asks systemd
+  about `default.target`, `vault.service` and each unit that one of these asks
+  for, directly or through other units, that a timer, a socket or a path among
+  them starts, or that `OnSuccess=` or `OnFailure=` starts when one of them
+  ends. It does not see a unit that names the program or the file through a
+  link or a variable, what a program starts by itself, what `udev` starts for a
+  device, what a socket with `Accept=yes` starts for a connection, what only
+  another target starts that the kernel command line names (`systemd.unit=`),
+  or what a unit asks for with `Upholds=` where systemd does not tell it (249).
 - **What lies there is what systemd has read.** A unit file, a drop-in or
   another name for the unit can be new, or changed since systemd read its
   files. Then the next start takes it, and systemd does not always say so.

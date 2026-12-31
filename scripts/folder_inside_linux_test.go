@@ -31,7 +31,7 @@ grep -q " ${top}/tracing " /proc/self/mountinfo || exit 78
 auto = sys.argv[2]
 try:
     print(` + body + `)
-except (m.Refusal, OSError) as exc:
+except (getattr(m, "Refusal", OSError), getattr(m, "Failure", OSError), OSError) as exc:
     print(exc)
 `, repoPath(script)}
 	}
@@ -49,6 +49,7 @@ except (m.Refusal, OSError) as exc:
 		{"the ES deployment's build", python(deployBuildPython, build), true},
 		{"the key rotation's folders", python(rotateSigningKeysPython, folders), true},
 		{"the host updates' folders", python(hostUpdatesTool, `m.entry_problem(auto, "folder")`), true},
+		{"the Vault setup's folders", python(vaultSetupPython, `m.require_trusted_folder(m.Layout(uid=0), auto)`), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			top, err := filepath.EvalSymlinks(t.TempDir())

@@ -11,8 +11,8 @@
 # In unit.json, unknown_settings are names in a drop-in that this systemd does
 # not know, and silent are names that it shows without a value. With notify, a
 # start waits until the program says that it is ready, and fails when it ends
-# before, as systemd does with Type=notify. The folder cgroups stands in for
-# /sys/fs/cgroup.
+# before, as systemd does with Type=notify. others has what it shows of other
+# units, by unit and setting. The folder cgroups stands in for /sys/fs/cgroup.
 import datetime
 import json
 import os
@@ -99,6 +99,9 @@ def main(action, unit):
         unit["variables"] = dict(re.findall(r"^Environment=(\w+)=(.*)$", text, re.MULTILINE))
         unit["settings"] = {name.replace("Sec", "USec"): value for name, value in re.findall(r"^(\w+)=([\w:]+)$", text, re.MULTILINE)
                             if name not in unit["unknown_settings"]}
+    elif action == "show" and "--" in sys.argv:
+        shown = unit.get("others", {}).get(sys.argv[-1], {})
+        print(*(shown.get(name, "") for option, name in zip(sys.argv, sys.argv[1:]) if option == "-p"), sep="\n")
     elif action == "show":
         # systemd looks again for drop-ins only in the folders that it knows.
         read = [unit["dropins"], unit["written"]] == [dropins_now(unit["folders"]), written([unit["file"], *unit["dropins"]])]

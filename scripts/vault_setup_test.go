@@ -50,6 +50,8 @@ import (
 	"execution-substrate/internal/testports"
 )
 
+const vaultSetupPython = "scripts/internal/vault_setup.py"
+
 // vaultHost is a host as the tool sees it, in a folder of its own.
 type vaultHost struct {
 	folder   string
@@ -127,7 +129,7 @@ func newHostWithoutVault(t *testing.T, binary string) *vaultHost {
 		"systemd/journalctl.py": "testdata/vault_setup/journalctl.py",
 		// The tool runs only from a copy that no other account can change.
 		"tool/vault_setup.sh":          "scripts/vault_setup.sh",
-		"tool/internal/vault_setup.py": "scripts/internal/vault_setup.py",
+		"tool/internal/vault_setup.py": vaultSetupPython,
 	} {
 		data, err := os.ReadFile(filepath.Join(executionSubstrateRepoRoot, from))
 		if err != nil {
@@ -2445,7 +2447,7 @@ print(tool.listens(place, os.getpid()))
 ended = subprocess.Popen(["/bin/true"])
 ended.wait()
 print(tool.start_difference(place, types.SimpleNamespace(pid=ended.pid, binary="/bin/true")))
-`, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
+`, repoPath(vaultSetupPython))
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	if err != nil || string(output) != "True False\nFalse\nhas ended\n" {
@@ -2473,13 +2475,105 @@ for method, status, text in [("GET", 200, b""), ("GET", 200, b'{"data": {"keys":
         print(*tool.Vault(tool.Layout()).request(method, "sys/x?list=true"))
     except tool.Failure as exc:
         print(exc)
-`, filepath.Join(executionSubstrateRepoRoot, "scripts/internal/vault_setup.py"))
+`, repoPath(vaultSetupPython))
 	command.Dir = t.TempDir()
 	output, err := command.CombinedOutput()
 	const half = " sys/x cannot be read or is too long: see the runbook\n"
 	want := strings.Repeat("Vault's answer to GET"+half, 3) + "Vault's answer to PUT" + half + "204 {}\n200 {'a': 1}\n404 {}\n503 {}\n"
 	if err != nil || string(output) != want {
 		t.Errorf("%v: %s\nwant %s", err, output, want)
+	}
+}
+
+// secondVaultRefusal is what the tool says about another unit that runs Vault.
+func secondVaultRefusal(unit string) string {
+	return unit + " starts with the host too, and runs the same program with the same config file as vault.service, but without what this script sets. " +
+		"Look what it is for, and run systemctl disable --now " + unit
+}
+
+// The tool asks systemd which units start with the host, and names one that
+// runs this Vault. Here a stand-in answers for systemd.
+func TestVaultSetupLooksForAnotherUnitThatRunsVault(t *testing.T) {
+	t.Parallel()
+
+	const (
+		config = "/etc/execution-substrate/vault-server/vault.hcl"
+		folder = "/etc/execution-substrate/vault-server"
+		probe  = `
+import types
+shows = json.loads(sys.argv[2])
+def run(argv, stdin=None, check=True):
+    if argv[:2] != ["/usr/bin/systemctl", "show"] or argv[-3:-1] != ["--value", "--"] or check:
+        raise SystemExit(f"asked {argv}")
+    shown = shows.get(argv[-1], {})
+    lines = [shown.get(name, "") + "\n" for option, name in zip(argv, argv[1:]) if option == "-p"]
+    return types.SimpleNamespace(returncode=int("fails" in shown), stdout="".join(lines).encode())
+m.run = run
+print(json.dumps(m.second_unit_problem(m.Layout(), types.SimpleNamespace(binary="/usr/bin/vault"))))
+`
+	)
+	type units = map[string]map[string]string
+	vault := systemctlExecStart("/usr/bin/vault", "server", "-config="+config)
+	for _, tc := range []struct {
+		name  string
+		units units
+		// second is the unit that the tool names, and want another answer.
+		second, want string
+	}{
+		{name: "nothing else", units: units{"default.target": {"Requires": "multi-user.target"}, "multi-user.target": {"Wants": "vault.service ssh.service"}, "vault.service": {"ExecStart": vault}}},
+		{name: "a unit that nothing asks for", units: units{"second.service": {"ExecStart": vault}}},
+		{name: "units that ask for each other", units: units{"default.target": {"Wants": "a.service"}, "a.service": {"Wants": "b.service"}, "b.service": {"Requires": "a.service vault.service"}}},
+		{name: "through two other units", units: units{"default.target": {"Requires": "a.target"}, "a.target": {"Wants": "b.service second.service"}, "second.service": {"ExecStart": vault}}, second: "second.service"},
+		{name: "that Vault's own unit asks for", units: units{"vault.service": {"Wants": "second.service", "ExecStart": vault}, "second.service": {"ExecStart": vault}}, second: "second.service"},
+		{name: "with a name that systemd puts in quotes", units: units{"default.target": {"Wants": `a.service "b\\x2dc.service"`}, `b\x2dc.service`: {"ExecStart": vault}}, second: `'b\x2dc.service'`},
+		{name: "that systemd says nothing about", units: units{"default.target": {"Wants": "second.service"}, "second.service": {"fails": ""}}, want: "cannot ask systemd about second.service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.second != "" {
+				tc.want = secondVaultRefusal(tc.second)
+			}
+			requireSecondVault(t, probe, tc.units, tc.want)
+		})
+	}
+	for _, how := range []string{"Requires", "Requisite", "Wants", "BindsTo", "Upholds", "Triggers", "OnSuccess", "OnFailure"} {
+		t.Run("by "+how, func(t *testing.T) {
+			requireSecondVault(t, probe, units{"default.target": {"Wants": "a.service"}, "a.service": {how: "second.service"}, "second.service": {"ExecStart": vault}}, secondVaultRefusal("second.service"))
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		command []string
+		same    bool
+	}{
+		{name: "the config file after a blank", command: []string{"/usr/bin/vault", "server", "-config", config}, same: true},
+		{name: "the config file's folder", command: []string{"/usr/bin/vault", "server", "-config=" + folder}, same: true},
+		{name: "the config file's folder with a slash", command: []string{"/usr/bin/vault", "server", "-config=" + folder + "/"}, same: true},
+		{name: "a shell between", command: []string{"/bin/sh", "-c", `exec "/usr/bin/vault" server -config="` + config + `"`}, same: true},
+		{name: "another config file in the folder", command: []string{"/usr/bin/vault", "agent", "-config=" + folder + "/agent.hcl"}},
+		{name: "another folder", command: []string{"/usr/bin/vault", "server", "-config=" + folder + ".old"}},
+		{name: "another program", command: []string{"/usr/bin/other", "-config=" + config}},
+		{name: "a program with a longer path", command: []string{"/opt/usr/bin/vault", "-config=" + config}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := ""
+			if tc.same {
+				want = secondVaultRefusal("second.service")
+			}
+			requireSecondVault(t, probe, units{"default.target": {"Wants": "second.service"}, "second.service": {"ExecStart": systemctlExecStart(tc.command...)}}, want)
+		})
+	}
+}
+
+func requireSecondVault(t *testing.T, probe string, units map[string]map[string]string, want string) {
+	t.Helper()
+	shows, err := json.Marshal(units)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	upgradeProbe(t, vaultSetupPython, probe, &got, nil, string(shows))
+	if got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 
@@ -2561,6 +2655,39 @@ func TestVaultSetupNamesWhatElseStartsVault(t *testing.T) {
 		}
 		know()
 		h.run(t, "check").requireGood(t)
+	})
+
+	t.Run("a unit file that is a link", func(t *testing.T) {
+		text := h.read(t, unitFile)
+		h.remove(t, unitFile)
+		if err := os.Symlink(h.path("tool/other.service"), h.path(unitFile)); err != nil {
+			t.Fatal(err)
+		}
+		wanted := h.path(unitFile) + " is a link, so systemctl enable can enable another unit instead, and can have done so before. Read the file that it leads to, " +
+			"run systemctl disable vault.service while the link is there, then put the file itself in its place"
+		h.run(t, "check").requireFailure(t, running+wanted) // the link leads nowhere yet
+		h.write(t, "tool/other.service", text)
+		h.systemctl(t, "daemon-reload")
+		everyAction(t, wanted)
+		h.remove(t, unitFile)
+		h.write(t, unitFile, text)
+		h.configure(t).requireGood(t)
+	})
+
+	t.Run("another unit that runs Vault", func(t *testing.T) {
+		program, _, _ := strings.Cut(command, " ")
+		unit := h.unit(t)
+		unit["others"] = map[string]map[string]string{
+			"default.target": {"Wants": "second.service"},
+			"second.service": {"ExecStart": systemctlExecStart(program, "agent", "-config="+h.path("etc/vault/agent.hcl"))},
+		}
+		h.writeUnit(t, unit)
+		h.run(t, "check").requireGood(t)
+		unit["others"].(map[string]map[string]string)["second.service"]["ExecStart"] = systemctlExecStart(program, "server", "-config="+h.path("etc/vault/vault.hcl"))
+		h.writeUnit(t, unit)
+		everyAction(t, secondVaultRefusal("second.service"))
+		delete(unit, "others")
+		h.writeUnit(t, unit)
 	})
 
 	t.Run("a program that others can change", func(t *testing.T) {
