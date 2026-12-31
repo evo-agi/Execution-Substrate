@@ -33,6 +33,7 @@ import (
 	esapp "execution-substrate/es/app"
 	esconfig "execution-substrate/es/config"
 	"execution-substrate/es/controlstate"
+	"execution-substrate/internal/callerauth/callerauthtest"
 )
 
 func StartRulesCaptureStderr(t *testing.T) (func(want ...string) string, func() string) {
@@ -807,6 +808,8 @@ func TestStartRulesESAppDefaultErrorLog(t *testing.T) {
 		t.Error(closeErr)
 	}
 	waitForLog("es-http: ", "http: TLS handshake error from ")
+	callerauthtest.SendCertificateNaming(t, service.Addr(), callerauthtest.ForgingName())
+	waitForLog("certificate signed by unknown authority")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := service.Shutdown(shutdownCtx); err != nil {
@@ -814,6 +817,7 @@ func TestStartRulesESAppDefaultErrorLog(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 	captured := finish()
+	callerauthtest.CheckRefusalLine(t, captured, "es-http: ", "http: TLS handshake error from 127.0.0.1:")
 	if strings.Contains(captured, "es serve error") {
 		t.Fatalf("clean shutdown logged a serve error: %q", captured)
 	}
@@ -1162,6 +1166,20 @@ func TestStartRulesESCommand(t *testing.T) {
 		if code != 1 || stdout != "" || !strings.Contains(stderr, "start app:") {
 			t.Fatalf("server cert file with no certificate: exit %d stdout %q stderr %q, want start app refusal", code, stdout, stderr)
 		}
+	})
+
+	// Whoever answers at EGS's address cannot shape the line that says why ES
+	// did not start.
+	t.Run("another server at the address of EGS", func(t *testing.T) {
+		cfg := buildESConfig(stack, func(cfg *esconfig.Config) {
+			cfg.State.Dir = newESStateFolder(t)
+			cfg.Dependencies.ExecutionGovernance.BaseURL = "https://" + callerauthtest.ServeCertificateNaming(t, fixture.egsServerName, callerauthtest.ForgingName())
+		})
+		stdout, stderr, code := StartRulesRunCommand(t, bin, "-config", StartRulesWriteESConfig(t, cfg))
+		if code != 1 || stdout != "" {
+			t.Fatalf("exit %d stdout %q, want a refusal to start", code, stdout)
+		}
+		callerauthtest.CheckRefusalLine(t, stderr, "", "start app: fetch trust model v2: ")
 	})
 
 	t.Run("signal stops cleanly", func(t *testing.T) {
