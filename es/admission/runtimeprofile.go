@@ -9,21 +9,14 @@ import (
 )
 
 const (
-	runtimeProfileAnnotationKey           = "execution_substrate.runtime_profile"
-	runtimeProfileDefaultStaticScript     = "static-script/default"
-	runtimeProfileControlPlaneNormalShell = "control-plane-normal-shell/v1"
-	runtimeProfileAgent                   = "agent/v1"
-	codexCredentialSourceWorkloadVault    = "workload_vault"
-	codexCLIPathEnvKey                    = "EXEC_CODEX_CLI_PATH"
-	codexCredentialSourceEnvKey           = "EXEC_CODEX_CREDENTIAL_SOURCE"
-	codexCredentialVaultSecretPathEnvKey  = "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH"
-	codexCredentialVaultSecretFieldEnvKey = "EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD"
+	runtimeProfileAnnotationKey       = "execution_substrate.runtime_profile"
+	runtimeProfileDefaultStaticScript = "static-script/default"
+	runtimeProfileAgent               = "agent/v1"
 )
 
 type executionRuntimeProfile struct {
 	name  string
 	image string
-	env   map[string]string
 	// agent holds the run's limits when the profile is the agent profile, and
 	// is nil for every other profile. A run whose profile has it gets the
 	// agent container and no workload identity (contracts.md section 6, agent
@@ -56,37 +49,11 @@ func resolveExecutionRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareReq
 	}
 
 	switch requested {
-	case runtimeProfileControlPlaneNormalShell:
-		return resolveControlPlaneNormalShellRuntimeProfile(cfg, artifact)
 	case runtimeProfileAgent:
 		return resolveAgentRuntimeProfile(cfg, req, artifact)
 	default:
 		return executionRuntimeProfile{}, unsupportedRuntimeProfileError(fmt.Sprintf("unsupported runtime profile %q", requested))
 	}
-}
-
-func resolveControlPlaneNormalShellRuntimeProfile(cfg esconfig.ExecutionConfig, artifact preparedArtifact) (executionRuntimeProfile, *Error) {
-	profileCfg := cfg.RuntimeProfiles.ControlPlaneNormalShell
-	if !profileCfg.Enabled {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 is not enabled")
-	}
-	if artifact.manifest.ArtifactType != "static-script" {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 requires static-script artifacts")
-	}
-	if !artifact.networkAccess {
-		return executionRuntimeProfile{}, unsupportedRuntimeProfileError("runtime profile control-plane-normal-shell/v1 requires network_access=true")
-	}
-
-	return executionRuntimeProfile{
-		name:  runtimeProfileControlPlaneNormalShell,
-		image: strings.TrimSpace(profileCfg.Image),
-		env: map[string]string{
-			codexCLIPathEnvKey:                    strings.TrimSpace(profileCfg.CodexCLIPath),
-			codexCredentialSourceEnvKey:           codexCredentialSourceWorkloadVault,
-			codexCredentialVaultSecretPathEnvKey:  strings.TrimSpace(profileCfg.CredentialVaultSecretPath),
-			codexCredentialVaultSecretFieldEnvKey: strings.TrimSpace(profileCfg.CredentialVaultSecretField),
-		},
-	}, nil
 }
 
 func resolveAgentRuntimeProfile(cfg esconfig.ExecutionConfig, req PrepareRequest, artifact preparedArtifact) (executionRuntimeProfile, *Error) {

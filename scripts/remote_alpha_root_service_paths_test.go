@@ -945,7 +945,6 @@ func byPathOwnershipChangeLines(source string) []string {
 var byPathOwnershipChangeAllowance = map[string]int{
 	"scripts/70_linux_setup.sh":                                       10,
 	"scripts/72_supported_local_setup.sh":                             3,
-	"scripts/73_supported_local_proof.sh":                             1,
 	"scripts/internal/bringup.sh":                                     2,
 	"scripts/internal/client_failures.sh":                             1,
 	"scripts/internal/control_plane.sh":                               5,

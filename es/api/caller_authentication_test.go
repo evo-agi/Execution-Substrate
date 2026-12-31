@@ -25,7 +25,7 @@ func TestESRoutesApplyTheSharedCallerAuthenticationRule(t *testing.T) {
 	reached := func() int {
 		return producerContractCalls + prepareCalls + submitCalls + statusCalls + logsCalls + resultCalls + cancelCalls
 	}
-	server := NewServer(service, "bootstrap-ca", []string{"service/control-plane"}, func() bool { return true })
+	server := NewServer(service, "bootstrap-ca", []string{"service/release-bot"}, func() bool { return true })
 
 	for _, route := range []callerauthtest.Route{
 		{Name: "contract", Method: http.MethodGet, Target: "/v1/executions:contract"},
@@ -36,10 +36,10 @@ func TestESRoutesApplyTheSharedCallerAuthenticationRule(t *testing.T) {
 		{Name: "result", Method: http.MethodGet, Target: "/v1/executions/run-1/result"},
 		{Name: "cancel", Method: http.MethodPost, Target: "/v1/executions/run-1:cancel"},
 	} {
-		for _, allowed := range []string{"service/control-plane", "service/control-plane/provider"} {
+		for _, allowed := range []string{"service/release-bot", "service/release-bot/provider"} {
 			route := route
 			route.AllowedPath = allowed
-			if allowed != "service/control-plane" {
+			if allowed != "service/release-bot" {
 				route.Name += "_subpath"
 			}
 			callerauthtest.CheckConnectionRoute(t, server.Handler(), route, "bootstrap-ca", reached)
@@ -54,11 +54,11 @@ func TestESRoutesApplyTheSharedCallerAuthenticationRule(t *testing.T) {
 func TestESAllowlistPrefixThatFailsTheSharedRuleMatchesNothing(t *testing.T) {
 	var producerContractCalls int
 	service := fakeLifecycleService{producerContractCalls: &producerContractCalls}
-	server := NewServer(service, "bootstrap-ca", []string{"service", "/service/control-plane", "service/control-plane/"}, func() bool { return true })
-	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{}, callerauthtest.SPIFFEID("service/control-plane"))
+	server := NewServer(service, "bootstrap-ca", []string{"service", "/service/release-bot", "service/release-bot/"}, func() bool { return true })
+	credential := callerauthtest.IssueCredential(t, callerauthtest.RuntimeIssuer, callerauthtest.LeafProfile{}, callerauthtest.SPIFFEID("service/release-bot"))
 	response := callerauthtest.ServeConnection(t, server.Handler(), http.MethodGet, "/v1/executions:contract", "", credential)
 	if response.Code != http.StatusForbidden || response.Body.String() != "Caller not authorized for this operation" {
-		t.Fatalf("contract as service/control-plane: %d %q", response.Code, response.Body.String())
+		t.Fatalf("contract as service/release-bot: %d %q", response.Code, response.Body.String())
 	}
 	if producerContractCalls != 0 {
 		t.Fatalf("the caller reached the service %d times", producerContractCalls)

@@ -39,7 +39,6 @@ const (
 	bindingMountRecord
 	bindingEntryRecord
 	bindingAuthorityRecord
-	bindingCodexRecord
 	bindingVaultRecord
 	bindingTrustFlagsRecord
 	bindingSupportRecord
@@ -318,34 +317,13 @@ func bindingRecordFields(encoder *bindingEncoder, kind bindingRecordKind, resolv
 		if err := bindingEmitString(encoder, 2, plan.authority.runtimeProfileName); err != nil {
 			return err
 		}
-		if err := bindingEmitRecord(encoder, 3, bindingCodexRecord, resolved, family, 0, 0); err != nil {
+		if err := bindingEmitRecord(encoder, 3, bindingVaultRecord, resolved, family, 0, 0); err != nil {
 			return err
 		}
-		if err := bindingEmitRecord(encoder, 4, bindingVaultRecord, resolved, family, 0, 0); err != nil {
+		if err := bindingEmitString(encoder, 4, plan.authority.workloadZoneVaultConfigDigest); err != nil {
 			return err
 		}
-		if err := bindingEmitString(encoder, 5, plan.authority.workloadZoneVaultConfigDigest); err != nil {
-			return err
-		}
-		return bindingEmitRecord(encoder, 6, bindingTrustFlagsRecord, resolved, family, 0, 0)
-	case bindingCodexRecord:
-		location := plan.authority.codexCredential
-		if !location.applicable {
-			return bindingEmitState(encoder, 1, bindingStateInapplicable)
-		}
-		if err := bindingEmitState(encoder, 1, bindingStatePresent); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 2, location.cliPath); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 3, location.credentialSource); err != nil {
-			return err
-		}
-		if err := bindingEmitString(encoder, 4, location.vaultSecretPath); err != nil {
-			return err
-		}
-		return bindingEmitString(encoder, 5, location.vaultSecretField)
+		return bindingEmitRecord(encoder, 5, bindingTrustFlagsRecord, resolved, family, 0, 0)
 	case bindingVaultRecord:
 		vault := plan.authority.workloadVault
 		if err := bindingEmitString(encoder, 1, vault.mode); err != nil {

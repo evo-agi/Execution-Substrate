@@ -51,7 +51,7 @@ In particular, before continuing:
   - `vault_config.auth_role`
   - `vault_config.jwt_audience`
 
-For this proof, set that workload-zone Vault blob so `vault_config.address` points at the proof-scoped Vault dev/test target you start in step 3. Do not replace the bounded auth fields with broader or custom ones for this slice.
+For this proof, set that workload-zone Vault blob so `vault_config.address` points at the proof-scoped Vault dev/test target you start in step 2. Do not replace the bounded auth fields with broader or custom ones for this slice.
 
 The workload artifact lives at:
 
@@ -65,25 +65,9 @@ The operator execute-loop input for this workload is:
 
 Run command examples from the repository root unless a step says otherwise. The output to expect is taken from the scripts in this repository; Test Evidence says what has been run.
 
-### 1. On the Mac VM: run the wrapper
+### 1. Bring up the stack
 
-The Mac VM was the supported local reference host until the owner retired it as an ES host on 2026-12-18, and no host is qualified for this wrapper now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5). On that VM, the repo-owned path for this proof was:
-
-```bash
-scripts/73_supported_local_proof.sh run
-```
-
-That wrapper records the proof under `.out/es-proof-<id>/`, runs supported-host qualification first, then runs this useful credential-flow workload through the real operator path. Before bootstrap it explicitly removes stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs, stages a fresh snapshot of the current host worktree into guest bootstrap scratch, and preserves the host `.out/es-proof-<id>/` evidence record as the canonical proof output.
-
-Expect it to exit with status 0 and leave its evidence under `.out/es-proof-<id>/`. A failing phase prints `supported-local proof phase failed:` and the phase's name.
-
-With the wrapper, you are done. Steps 2 to 6 remain the lower-level breakdown for debugging or for non-wrapper environments.
-
-### 2. Bring up the stack
-
-On the Mac VM, step 1's wrapper replaced this lower-level sequence.
-
-For lower-level debugging or non-wrapper environments, use the normal bring-up/readiness path that preserves the supported-host truth:
+Use the normal bring-up/readiness path that preserves the supported-host truth. No host is qualified for the setup script now ([host qualification](../../.docs/system_overview/supported_linux_host_qualification.md) section 5):
 
 ```bash
 scripts/72_supported_local_setup.sh setup
@@ -95,11 +79,9 @@ BRINGUP_PROFILE=full scripts/01_bringup.sh check
 
 Expect `bring-up complete` from `up`, then the readiness report from `check`. Do not continue unless the check reports `submit-ready: true`.
 
-### 3. Start the proof-scoped Vault dev/test target
+### 2. Start the proof-scoped Vault dev/test target
 
-On the Mac VM, the wrapper already starts and configures the proof-scoped Vault dev/test target through `scripts/72_supported_local_setup.sh setup`, writes the generated bootstrap material to `managed-secrets.conf`, aligns the workload-zone Vault blob for this proof, and treats guest `/tmp/es-proof-*` as transient proof-owned scratch rather than as canonical evidence.
-
-For lower-level debugging or non-wrapper environments, use that same repo-owned bootstrap layer rather than an ad hoc mock:
+`scripts/72_supported_local_setup.sh setup` starts and configures the proof-scoped Vault dev/test target, writes the generated bootstrap material to `managed-secrets.conf` and aligns the workload-zone Vault blob for this proof. Use it rather than an ad hoc mock:
 
 ```bash
 scripts/72_supported_local_setup.sh setup
@@ -129,7 +111,7 @@ Expect Vault's status table, with `Sealed` `false`.
 
 This target is deliberately proof-scoped and dev/test only. It is real Vault, but it does **not** make Execution Substrate a production Vault integrator, a long-lived token broker, or a general infra manager. Long-lived Vault ownership still belongs to the larger ecosystem outside this bounded proof tooling. The proof still relies on the dev root token plus Vault's built-in system mounts for bootstrap, but the workload-facing JWT auth path and KV v2 secret mount are now established explicitly by the repo-owned proof setup.
 
-### 4. Align the workload-zone Vault blob
+### 3. Align the workload-zone Vault blob
 
 Before submitting the workload, ensure the workload-zone Vault blob referenced by `ES_CONFIG.runtime_config.workload_zone_vault_config_ref.digest` has these bounded values:
 
@@ -145,9 +127,9 @@ Before submitting the workload, ensure the workload-zone Vault blob referenced b
 }
 ```
 
-The canonical supported-local wrapper now performs that alignment through the same repo-owned proof setup path. Do not bypass the configured runtime-config reference with workload-owned overrides.
+The setup script performs that alignment. Do not bypass the configured runtime-config reference with workload-owned overrides.
 
-### 5. Execute the proof through the normal operator path
+### 4. Execute the proof through the normal operator path
 
 Package the workload:
 
@@ -167,7 +149,7 @@ scripts/60_execute_loop.sh ".examples/execution_loop/runtime_identity_vault_succ
 
 Expect `workdir=` and the run's work directory, `publish: success artifact_digest=sha256:…`, `prepare: success`, `submit: accepted run_id=run-…`, and last `execution: success run_id=run-… exit_code=0`. The work directory holds a structured summary and the captured logs.
 
-### 6. Check the success markers
+### 5. Check the success markers
 
 Successful workload logs include:
 
@@ -186,17 +168,12 @@ The final log line is a JSON status object containing:
 ## Notes
 
 - The workload archive is a generated local proof artifact, not tracked repo authority. Rebuild it with `package.sh` when needed.
-- The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`, but on the Mac VM the wrapper was the canonical supported-local validation path because it stages and exercises a fresh host-worktree snapshot inside the guest and records the proof evidence under `.out/es-proof-<id>/`.
-- For the wrapper:
-  - stale proof-owned guest `/tmp/es-proof-*` scratch from earlier wrapper runs is cleaned automatically before a new proof starts
-  - the current run's guest `/tmp/es-proof-*` scratch is removed after a successful host evidence copy
-  - host `.out/es-proof-<id>/` remains the preserved canonical proof record and is not auto-deleted
-  - old Nomad `exec-*` job history is left alone because fresh `run_id` values isolate new proof submissions from that dead history
+- The repo also carries a native-Linux bootstrap validation at `go test ./es/app -run TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget -count=1`.
 
 ## Test Evidence
 
 - **Automated, in CI on every pull request:** the Linux workflow `go.yml`, whose required check is "build, vet and test", runs `TestSubmitFlowUsesPlatformOwnedIdentityForVaultLoginAndSecretRead`, which submits this runbook's workload, `.examples/runtime_identity_vault_login/entrypoint`, through ES to a real Nomad agent and Docker, with a mock Vault-compatible server in place of the Vault dev/test target. It also runs `TestSupportedLocalSetupScriptBootstrapsRealSPIREAndVaultDevTarget`, the native-Linux bootstrap validation named in Notes.
-- **Not run:** the wrapper and the manual steps above, as written, were not run end to end when this runbook was restructured into this layout on 2026-11-25; no step's commands changed then.
+- **Not run:** the manual steps above, as written, were not run end to end when this runbook was restructured into this layout on 2026-11-25; no step's commands changed then.
 
 ## History
 
@@ -204,3 +181,4 @@ The final log line is a JSON status object containing:
 - **2026-04-19:** came into this repository as `v1_submit_runtime_identity_vault_login.md` (PR #1).
 - **2026-11-23:** renamed to its current name (PR #37).
 - **2026-11-25:** restructured into the layout of the project's other runbooks (What is it?, What do I need?, How to use it? with numbered steps and the output to expect, Notes, Test Evidence, History), with the former sections "What This Flow Proves" and "What This Does Not Prove" under "What does it prove?"; the bring-up runbook was renamed to `Governed Execution ES System Bring-Up.md`. No command changed.
+- **2026-12-23:** step 1, the supported-local proof wrapper `scripts/73_supported_local_proof.sh`, left with the script, and the other steps moved up by one.

@@ -812,7 +812,7 @@ cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 execution = cfg.get("execution") or {}
 runtime_profiles = execution.get("runtime_profiles") or {}
 
-for key in ("control_plane_normal_shell", "agent"):
+for key in ("agent",):
     profile = runtime_profiles.get(key) or {}
     if profile.get("enabled") is True:
         image = profile.get("image")

@@ -2367,7 +2367,7 @@ func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
 			{"enabled": 1, "image": "image:tag"},
 		} {
 			path := BringupChecksRulesProfileConfig(t, map[string]any{
-				"runtime_profiles": map[string]any{"control_plane_normal_shell": profile},
+				"runtime_profiles": map[string]any{"agent": profile},
 			})
 			run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
 			BringupChecksRulesRequireSuccess(t, run)
@@ -2383,10 +2383,10 @@ func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
 				profile["image"] = image
 			}
 			path := BringupChecksRulesProfileConfig(t, map[string]any{
-				"runtime_profiles": map[string]any{"control_plane_normal_shell": profile},
+				"runtime_profiles": map[string]any{"agent": profile},
 			})
 			run := BringupChecksRulesCall(t, "runtime_profile_images_from_es_config", []string{path}, nil, nil)
-			BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
+			BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.agent.image")
 		}
 	})
 	t.Run("missing execution block yields no image", func(t *testing.T) {
@@ -2400,7 +2400,7 @@ func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
 	t.Run("docker readiness requires enabled image in daemon", func(t *testing.T) {
 		path := BringupChecksRulesProfileConfig(t, map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{"enabled": true, "image": "image:tag"},
+				"agent": map[string]any{"enabled": true, "image": "image:tag"},
 			},
 		})
 		logFile := filepath.Join(dir, "docker-present.log")
@@ -2421,13 +2421,13 @@ func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
 	t.Run("missing enabled image is refused", func(t *testing.T) {
 		path := BringupChecksRulesProfileConfig(t, map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{"enabled": true, "image": "image:tag"},
+				"agent": map[string]any{"enabled": true, "image": "image:tag"},
 			},
 		})
 		logFile := filepath.Join(dir, "docker-missing.log")
 		env := map[string]string{"BCR_DOCKER_LOG": logFile, "BCR_DOCKER_EXIT": "1"}
 		run := BringupChecksRulesCall(t, "check_runtime_profile_images_once", []string{path}, env, map[string]string{"docker": BringupChecksRulesDockerStandIn})
-		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing image:tag (execution.runtime_profiles.control_plane_normal_shell.image)")
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing image:tag (execution.runtime_profiles.agent.image)")
 		if run.stdout != "" {
 			t.Fatalf("missing image wrote stdout %q", run.stdout)
 		}
@@ -2442,13 +2442,13 @@ func TestBringupChecksRulesRuntimeProfileImages(t *testing.T) {
 	t.Run("invalid config is refused and calls no docker", func(t *testing.T) {
 		path := BringupChecksRulesProfileConfig(t, map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{"enabled": true},
+				"agent": map[string]any{"enabled": true},
 			},
 		})
 		logFile := filepath.Join(dir, "docker-invalid.log")
 		env := map[string]string{"BCR_DOCKER_LOG": logFile, "BCR_DOCKER_EXIT": "0"}
 		run := BringupChecksRulesCall(t, "check_runtime_profile_images_once", []string{path}, env, map[string]string{"docker": BringupChecksRulesDockerStandIn})
-		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.agent.image")
 		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
 			t.Fatalf("invalid config called docker: %v", err)
 		}
@@ -2500,7 +2500,7 @@ func TestBringupChecksRulesRuntimeProfileGCDurability(t *testing.T) {
 	BringupChecksRulesUseSharedStandIns(t)
 	profilePath := BringupChecksRulesProfileConfig(t, map[string]any{
 		"runtime_profiles": map[string]any{
-			"control_plane_normal_shell": map[string]any{"enabled": true, "image": "image:tag"},
+			"agent": map[string]any{"enabled": true, "image": "image:tag"},
 		},
 	})
 	agent := func(plugins string) string {
@@ -2551,14 +2551,14 @@ func TestBringupChecksRulesRuntimeProfileGCDurability(t *testing.T) {
 	t.Run("invalid config is refused and calls no Nomad", func(t *testing.T) {
 		badProfile := BringupChecksRulesProfileConfig(t, map[string]any{
 			"runtime_profiles": map[string]any{
-				"control_plane_normal_shell": map[string]any{"enabled": true},
+				"agent": map[string]any{"enabled": true},
 			},
 		})
 		path := BringupChecksRulesWriteAgentSelf(t, agent(`[{"Name":"docker","Config":{"gc":{"image":false}}}]`))
 		logFile := filepath.Join(t.TempDir(), "curl.log")
 		env := BringupChecksRulesGCPolicyEnv(t, path, logFile)
 		run := BringupChecksRulesRunGCPolicy(t, badProfile, env)
-		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.control_plane_normal_shell.image")
+		BringupChecksRulesRequireRefusal(t, run, "runtime profile image: missing execution.runtime_profiles.agent.image")
 		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
 			t.Fatalf("invalid config called Nomad: %v", err)
 		}

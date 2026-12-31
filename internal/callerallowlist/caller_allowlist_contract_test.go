@@ -74,7 +74,7 @@ func TestARSAGSAndESCheckAllowlistPrefixesWithTheSharedRule(t *testing.T) {
 	}{
 		{prefixes: []string{"operator/local"}},
 		{prefixes: []string{"service/execution", "service/artifact-governance", "operator/local"}},
-		{prefixes: []string{"service/control-plane/provider"}},
+		{prefixes: []string{"service/release-bot/provider"}},
 		{prefixes: []string{"service"}, want: callerallowlist.ErrTooBroad},
 		{prefixes: []string{"operator/local", "operator"}, want: callerallowlist.ErrTooBroad},
 		{prefixes: []string{"spiffe://execution.internal/operator/local"}, want: callerallowlist.ErrNotCanonical},

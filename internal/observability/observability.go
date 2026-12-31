@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -253,6 +256,8 @@ func randomHex(size int) string {
 	return hex.EncodeToString(bytes)
 }
 
+// routeLabel names a request in the log. Both parts are the caller's, so they
+// pass through LogText.
 func routeLabel(method string, path string) string {
 	method = strings.TrimSpace(method)
 	path = strings.TrimSpace(path)
@@ -260,9 +265,9 @@ func routeLabel(method string, path string) string {
 		path = "/"
 	}
 	if method == "" {
-		return path
+		return LogText(path)
 	}
-	return method + " " + path
+	return LogText(method + " " + path)
 }
 
 func classifyInboundStatus(statusCode int) string {
@@ -295,6 +300,67 @@ func isTimeout(err error) bool {
 	}
 	var netError net.Error
 	return errors.As(err, &netError) && netError.Timeout()
+}
+
+// MaxLogTextBytes is how much of a text LogText keeps. Docker cuts a line after
+// 16 KiB and journald after 48 KiB, and a journal makes an entry of each part.
+// So a line that carries such a text must stay below 16 KiB, also when JSON
+// writes each byte of the text as six.
+const MaxLogTextBytes = 2048
+
+// LogText returns text as a log line may carry it when someone else chose any
+// part of it, a caller for example: each character that is not printable ASCII
+// becomes its Go escape, such as \n or \u202e, and a text that is longer than
+// MaxLogTextBytes then ends there with "...". So it can neither begin another
+// line or journal entry nor bring a terminal command with it.
+func LogText(text string) string {
+	var safe strings.Builder
+	for _, character := range text {
+		part := string(character)
+		if character < ' ' || character > '~' {
+			quoted := strconv.QuoteRuneToASCII(character)
+			part = quoted[1 : len(quoted)-1]
+		}
+		if safe.Len()+len(part) > MaxLogTextBytes {
+			return safe.String() + "..."
+		}
+		safe.WriteString(part)
+	}
+	return safe.String()
+}
+
+// LogTextError returns err with the LogText of its text as its text, for an
+// error that ends in a log. errors.Is and errors.As still find err.
+func LogTextError(err error) error {
+	return logTextError{err}
+}
+
+type logTextError struct{ err error }
+
+func (e logTextError) Error() string { return LogText(e.err.Error()) }
+func (e logTextError) Unwrap() error { return e.err }
+
+// NewServerErrorLog returns the error log of a service's HTTP server, which
+// writes to standard error. What Go writes there can quote what a client sent,
+// such as a name in a certificate that the server refused, so each line passes
+// through LogText. The lines after the first, as in the stack trace of a
+// panic, begin with "| ", so that none of them looks like a log line of its
+// own.
+func NewServerErrorLog(prefix string) *log.Logger {
+	return log.New(serverErrorWriter{os.Stderr}, prefix, log.LstdFlags)
+}
+
+type serverErrorWriter struct{ output io.Writer }
+
+func (w serverErrorWriter) Write(message []byte) (int, error) {
+	lines := strings.Split(strings.TrimSuffix(string(message), "\n"), "\n")
+	for i, line := range lines {
+		lines[i] = LogText(line)
+	}
+	if _, err := io.WriteString(w.output, strings.Join(lines, "\n| ")+"\n"); err != nil {
+		return 0, err
+	}
+	return len(message), nil
 }
 
 func emit(payload any) {

@@ -17,6 +17,7 @@ import (
 	"execution-substrate/egs/config"
 	"execution-substrate/egs/contract"
 	"execution-substrate/egs/sign"
+	"execution-substrate/internal/observability"
 	"execution-substrate/internal/pathtrust"
 )
 
@@ -75,7 +76,7 @@ func New(cfg config.Config) (*App, error) {
 		Handler:      server.Handler(),
 		ReadTimeout:  cfg.ReadTimeout(),
 		WriteTimeout: cfg.WriteTimeout(),
-		ErrorLog:     log.New(os.Stderr, "egs-http: ", log.LstdFlags),
+		ErrorLog:     observability.NewServerErrorLog("egs-http: "),
 	}
 
 	return app, nil

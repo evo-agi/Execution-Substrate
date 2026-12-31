@@ -277,91 +277,35 @@ func TestReliableSubmitBindingEmptyUnresolvedAndApplicability(t *testing.T) {
 		t.Fatal("nil and concrete empty mount collections encoded differently")
 	}
 	resolution, err := a.boundPlan.Witness().Resolution(reliablesubmit.EffectivePlanCategoryAuthorityHandoffApplicability)
-	if err != nil || resolution != reliablesubmit.EffectivePlanResolved || base.plan.authority.codexCredential.applicable {
-		t.Fatal("current unconditional handoff and optional Codex location were conflated")
+	if err != nil || resolution != reliablesubmit.EffectivePlanResolved {
+		t.Fatal("the unconditional authority handoff is not a resolved category")
 	}
 	missing := reliableBindingCloneResolved(base)
 	missing.plan.outputID = ""
 	reliableBindingMustRefuse(t, missing, family, key)
-	contradictoryCodex := reliableBindingCloneResolved(base)
-	contradictoryCodex.plan.authority.codexCredential.cliPath = "/private/cli"
-	reliableBindingMustRefuse(t, contradictoryCodex, family, key)
 	missingFamily := family
 	missingFamily.validated = false
 	reliableBindingMustRefuse(t, base, missingFamily, key)
 
-	// This positive path uses the real resolver and signed synthetic evidence.
-	// No runtime, Codex executable, or real credential is involved.
-	fixture := newPreparedArtifactFixture(t)
-	payload := buildAdmissionPolicyStaticScriptArchive(t, map[string][]byte{
-		staticScriptEntrypointName: []byte(benignPolicyFixtureText()),
-	})
-	bindSignedPayload(t, &fixture, payload)
-	service, _, _ := newAdmissionTestService(t, fixture)
-	service.cfg.Execution.RuntimeProfiles = controlPlaneNormalShellProfileExecutionConfig().RuntimeProfiles
-	service.arsClient = newResolvedPlanDependencyClient(t, resolvedPlanArtifactHandler(t, fixture, payload, nil))
-	service.nomadClient = newResolvedPlanNomadClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("unwired control-plane binding registered a job")
-	}))
-	request := fixture.prepareRequest()
-	request.Invocation.Annotations = map[string]string{runtimeProfileAnnotationKey: runtimeProfileControlPlaneNormalShell}
-	profiled, resolveErr := service.resolveExecutionForSubmit(testCallerContext(), request)
-	if resolveErr != nil {
-		t.Fatalf("resolve signed synthetic control-plane profile: %v", resolveErr)
-	}
-	if profiled.plan.runtimeProfile.name != runtimeProfileControlPlaneNormalShell || !profiled.plan.authority.codexCredential.applicable ||
-		profiled.plan.authority.runtimeProfileName != profiled.plan.runtimeProfile.name {
-		t.Fatal("applicable Codex location did not derive from admitted profile")
-	}
-	location := profiled.plan.authority.codexCredential
-	for field, expected := range map[string]string{
-		codexCLIPathEnvKey:                    location.cliPath,
-		codexCredentialSourceEnvKey:           location.credentialSource,
-		codexCredentialVaultSecretPathEnvKey:  location.vaultSecretPath,
-		codexCredentialVaultSecretFieldEnvKey: location.vaultSecretField,
+	// The binding knows the default profile only, and the plan and the
+	// authority handoff must name the same one.
+	for name, change := range map[string]func(*resolvedExecution){
+		"a retired profile": func(v *resolvedExecution) {
+			v.plan.runtimeProfile.name = retiredControlPlaneNormalShellProfile
+			v.plan.authority.runtimeProfileName = retiredControlPlaneNormalShellProfile
+		},
+		"an unknown profile": func(v *resolvedExecution) {
+			v.plan.runtimeProfile.name = "unknown/v1"
+			v.plan.authority.runtimeProfileName = "unknown/v1"
+		},
+		"another profile in the plan only":      func(v *resolvedExecution) { v.plan.runtimeProfile.name = "unknown/v1" },
+		"another profile in the authority only": func(v *resolvedExecution) { v.plan.authority.runtimeProfileName = "unknown/v1" },
 	} {
-		if expected == "" || profiled.plan.semanticEnvironment[field] != expected {
-			t.Fatalf("applicable Codex location/environment mismatch: %s", field)
-		}
-	}
-	profiledAssessment := reliableBindingMustBuild(t, profiled, family, key)
-	if profiledAssessment.effectReady || profiledAssessment.boundPlan.EqualBinding(a.boundPlan.Binding()) {
-		t.Fatal("applicable profile was effect-ready or indistinct from default profile")
-	}
-	for _, change := range []struct {
-		name  string
-		field string
-		apply func(*resolvedCodexCredentialLocation)
-	}{
-		{"CLI path", codexCLIPathEnvKey, func(v *resolvedCodexCredentialLocation) { v.cliPath = "/opt/synthetic/codex" }},
-		{"secret path", codexCredentialVaultSecretPathEnvKey, func(v *resolvedCodexCredentialLocation) { v.vaultSecretPath = "proof-secrets/data/other" }},
-		{"secret field", codexCredentialVaultSecretFieldEnvKey, func(v *resolvedCodexCredentialLocation) { v.vaultSecretField = "other_key" }},
-	} {
-		t.Run(change.name, func(t *testing.T) {
-			other := reliableBindingCloneResolved(profiled)
-			change.apply(&other.plan.authority.codexCredential)
-			switch change.field {
-			case codexCLIPathEnvKey:
-				other.plan.semanticEnvironment[change.field] = other.plan.authority.codexCredential.cliPath
-			case codexCredentialVaultSecretPathEnvKey:
-				other.plan.semanticEnvironment[change.field] = other.plan.authority.codexCredential.vaultSecretPath
-			case codexCredentialVaultSecretFieldEnvKey:
-				other.plan.semanticEnvironment[change.field] = other.plan.authority.codexCredential.vaultSecretField
-			}
-			if profiledAssessment.boundPlan.EqualBinding(reliableBindingMustBuild(t, other, family, key).boundPlan.Binding()) {
-				t.Fatal("coherently changed applicable location retained binding")
-			}
+		t.Run(name, func(t *testing.T) {
+			other := reliableBindingCloneResolved(base)
+			change(&other)
+			reliableBindingMustRefuse(t, other, family, key)
 		})
-	}
-	for _, change := range []func(*resolvedExecution){
-		func(v *resolvedExecution) { v.plan.authority.codexCredential.applicable = false },
-		func(v *resolvedExecution) { v.plan.runtimeProfile.name = runtimeProfileDefaultStaticScript },
-		func(v *resolvedExecution) { v.plan.semanticEnvironment[codexCLIPathEnvKey] = "/different/cli" },
-		func(v *resolvedExecution) { v.plan.authority.codexCredential.credentialSource = "unreviewed_source" },
-	} {
-		contradiction := reliableBindingCloneResolved(profiled)
-		change(&contradiction)
-		reliableBindingMustRefuse(t, contradiction, family, key)
 	}
 }
 
@@ -906,23 +850,22 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		"01720000000000000020455845435f574f524b4c4f41445f5641554c545f4a57545f41554449454e4345000000000000000176000000000000000d455845435f" +
 		"574f524b5f44495200000000000000132f657865637574696f6e2f72756e2f776f726b000000000000000a534552564943455f49440000000000000009657865" +
 		"637574696f6e000000000000000a5641554c545f41444452000000000000000968747470733a2f2f76000c0500000000000000080000000000000000000d0300" +
-		"0000000000000100000e04000000000000011a00010800000000000000010100020100000000000000157374617469632d7363726970742f64656661756c7400" +
-		"0304000000000000000c000108000000000000000102000404000000000000005700010100000000000000127661756c745f6964656e746974795f6a77740002" +
-		"01000000000000000968747470733a2f2f7600030100000000000000036a77740004010000000000000001720005010000000000000001760005010000000000" +
-		"0000477368613235363a636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363" +
-		"636363636363636363630006040000000000000018000103000000000000000100000203000000000000000100000f0400000000000000a70001010000000000" +
-		"0000477368613235363a386465306233633437663131326335393734356637313761363236393332323634633432326137353633393534383732653233376232" +
-		"32336166346164363433000204000000000000004a0001080000000000000001010002020000000000000008000000000000000100030700000000000000208d" +
-		"e0b3c47f112c59745f717a626932264c422a7563954872e237b223af4ad64300100200000000000000080000000000100000001104000000000000014f000101" +
-		"00000000000000056261746368000201000000000000000567726f75700003020000000000000008000000000000000100040100000000000000047461736b00" +
-		"05010000000000000006646f636b65720006010000000000000003303a3000070300000000000000010000080500000000000000210000000000000001000000" +
-		"00000000116e6f2d6e65772d70726976696c65676573000904000000000000004800010200000000000000080000000000000000000201000000000000000466" +
-		"61696c00030200000000000000080000000df8475800000402000000000000000800000002540be400000a040000000000000058000102000000000000000800" +
-		"00000000000000000203000000000000000100000302000000000000000800000000000000000004010000000000000008636f6e7374616e7400050200000000" +
-		"000000080000000000000000001204000000000000002e000104000000000000000c000108000000000000000100000204000000000000000c00010800000000" +
-		"0000000100"
-	const canonicalSHA256 = "0bd66cac18d8becbd0e6f98ff6bcc64777454866c8eaf0e47df600a00ea6680d"
-	const bindingHex = "455352532d504200010009676f6c64656e2d763146e0edc396b581619e55e6e62e48bf6f2b6f51acd1d271683f5b2d0f54909c60"
+		"0000000000000100000e04000000000000010300010800000000000000010100020100000000000000157374617469632d7363726970742f64656661756c7400" +
+		"0304000000000000005700010100000000000000127661756c745f6964656e746974795f6a7774000201000000000000000968747470733a2f2f760003010000" +
+		"0000000000036a777400040100000000000000017200050100000000000000017600040100000000000000477368613235363a63636363636363636363636363" +
+		"63636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636300050400000000000000180001" +
+		"03000000000000000100000203000000000000000100000f0400000000000000a700010100000000000000477368613235363a38646530623363343766313132" +
+		"633539373435663731376136323639333232363463343232613735363339353438373265323337623232336166346164363433000204000000000000004a0001" +
+		"080000000000000001010002020000000000000008000000000000000100030700000000000000208de0b3c47f112c59745f717a626932264c422a7563954872" +
+		"e237b223af4ad64300100200000000000000080000000000100000001104000000000000014f0001010000000000000005626174636800020100000000000000" +
+		"0567726f75700003020000000000000008000000000000000100040100000000000000047461736b0005010000000000000006646f636b657200060100000000" +
+		"00000003303a300007030000000000000001000008050000000000000021000000000000000100000000000000116e6f2d6e65772d70726976696c6567657300" +
+		"090400000000000000480001020000000000000008000000000000000000020100000000000000046661696c00030200000000000000080000000df847580000" +
+		"0402000000000000000800000002540be400000a0400000000000000580001020000000000000008000000000000000000020300000000000000010000030200" +
+		"0000000000000800000000000000000004010000000000000008636f6e7374616e7400050200000000000000080000000000000000001204000000000000002e" +
+		"000104000000000000000c000108000000000000000100000204000000000000000c000108000000000000000100"
+	const canonicalSHA256 = "b85860ae8fdb3bbe9d363ecc5ebda1ed5eacce17cde406bfbe241bcdb4fc57b6"
+	const bindingHex = "455352532d504200010009676f6c64656e2d76319f8518ddbea70d0ba55460237d729bd031a5b54b03ce0319c042f2f9ddf31196"
 	artifactDigest := "sha256:" + strings.Repeat("a", 64)
 	vault := resolvedWorkloadVaultPlan{mode: "vault_identity_jwt", address: "https://v", authMount: "jwt", authRole: "r", jwtAudience: "v"}
 	resolved := resolvedExecution{
@@ -967,7 +910,7 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	measured, err := bindingMeasureCanonical(resolved, family)
-	if err != nil || measured != int64(len(wantCanonical)) || measured != 2373 {
+	if err != nil || measured != int64(len(wantCanonical)) || measured != 2350 {
 		t.Fatalf("canonical counted length changed: measured=%d err=%v", measured, err)
 	}
 	var actual bytes.Buffer
@@ -1013,8 +956,8 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 	// The following literal vectors describe a synthetic encoding fixture.
 	// Its mount bytes are deliberately not a parsed archive; it proves framing,
 	// states and MAC inputs only, and does not establish admission.
-	const nonemptyCanonicalLength = 3762
-	const nonemptyCanonicalSHA256 = "915d6f6ba3a679a8c9e2bb549c591b3e1fa01a684f667406654c42f55816b22b"
+	const nonemptyCanonicalLength = 3401
+	const nonemptyCanonicalSHA256 = "69cde3121a45035ce81eee1cbd0a81e962e62421a9278df99950ee92f634c88f"
 	const mountHex = "000c05000000000000030e000000000000000100000000000002fe00010100000000000000477368613235363a616161616161616161616161616161" +
 		"616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610002010000000000000047" +
 		"7368613235363a6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161" +
@@ -1029,33 +972,22 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 		"000000000000000372756e0002010000000000000007726567756c6172000302000000000000000800000000000001ed000404000000000000004a00" +
 		"01080000000000000001010002020000000000000008000000000000000100030700000000000000204b68ab3847feda7d6c62c1fbcbeebfa35eab73" +
 		"51ed5e78f4ddadea5df64b8015"
-	const authorityHex = "000e04000000000000017a000108000000000000000101000201000000000000001d636f6e74726f6c2d706c616e652d6e6f726d616c2d7368656c6c" +
-		"2f76310003040000000000000064000108000000000000000101000201000000000000000a2f6f70742f636f646578000301000000000000000e776f" +
-		"726b6c6f61645f7661756c7400040100000000000000117365637265742f646174612f636f64657800050100000000000000036b6579000404000000" +
-		"000000005700010100000000000000127661756c745f6964656e746974795f6a7774000201000000000000000968747470733a2f2f76000301000000" +
-		"00000000036a777400040100000000000000017200050100000000000000017600050100000000000000477368613235363a63636363636363636363" +
-		"636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363000604000000" +
-		"0000000018000103000000000000000101000203000000000000000101"
+	const authorityHex = "000e04000000000000010300010800000000000000010100020100000000000000157374617469632d7363726970742f64656661756c740003040000" +
+		"00000000005700010100000000000000127661756c745f6964656e746974795f6a7774000201000000000000000968747470733a2f2f760003010000" +
+		"0000000000036a777400040100000000000000017200050100000000000000017600040100000000000000477368613235363a636363636363636363" +
+		"636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363630005040000" +
+		"000000000018000103000000000000000101000203000000000000000101"
 	const trustHex = "00120400000000000000aa000104000000000000004a0001080000000000000001010002020000000000000008000000000000000200030700000000" +
 		"000000204b650e5c4785025dee7bd65e3c5c527356717d7a1c0bfef5b4ada8ca1e9cbe17000204000000000000004a00010800000000000000010100" +
 		"0202000000000000000800000000000000030003070000000000000020d1c18ec0b109268324269c2da5f0c0dfafbe1058ea4af5653284d714064904" +
 		"a1"
-	const bindingVectorV1 = "455352532d504200010009766563746f722d76313cdd6025a861b98edfac7006303c348242d673fab7797e97775e4b3c5880fb75"
-	const bindingVectorV2 = "455352532d504200010009766563746f722d7632e3058260941fe083ee77df8c6b97edc1f8af16ccceb5f1832600ae8647dc4a30"
+	const bindingVectorV1 = "455352532d504200010009766563746f722d763134c76a67d7ecf9d55ca835be74cb8ab4dec03e178c3c98f38af58fe07d901006"
+	const bindingVectorV2 = "455352532d504200010009766563746f722d7632f561c742ab7abd3bb9544ed9b9c8c5804cb20a05f1ee4d051179732969c9c5fb"
 	nonempty := reliableBindingCloneResolved(resolved)
-	nonempty.plan.runtimeProfile = resolvedRuntimeProfile{name: "control-plane-normal-shell/v1", image: "example:profile"}
+	nonempty.plan.runtimeProfile = resolvedRuntimeProfile{name: runtimeProfileDefaultStaticScript, image: "example:profile"}
 	nonempty.plan.networkAccess = true
-	nonempty.plan.authority.runtimeProfileName = "control-plane-normal-shell/v1"
-	nonempty.plan.authority.codexCredential = resolvedCodexCredentialLocation{
-		applicable: true, cliPath: "/opt/codex", credentialSource: "workload_vault",
-		vaultSecretPath: "secret/data/codex", vaultSecretField: "key",
-	}
 	nonempty.plan.authority.trustMaterial.vaultCACert = true
 	nonempty.plan.authority.trustMaterial.workloadTLSBundle = true
-	nonempty.plan.semanticEnvironment["EXEC_CODEX_CLI_PATH"] = "/opt/codex"
-	nonempty.plan.semanticEnvironment["EXEC_CODEX_CREDENTIAL_SOURCE"] = "workload_vault"
-	nonempty.plan.semanticEnvironment["EXEC_CODEX_CREDENTIAL_VAULT_SECRET_PATH"] = "secret/data/codex"
-	nonempty.plan.semanticEnvironment["EXEC_CODEX_CREDENTIAL_VAULT_SECRET_FIELD"] = "key"
 	nonempty.plan.semanticEnvironment["VAULT_CACERT"] = "/execution/run/platform/workload-vault-ca.pem"
 	nonempty.plan.semanticEnvironment["SSL_CERT_FILE"] = "/execution/run/platform/workload-tls-bundle.pem"
 	nonempty.plan.mounts = []resolvedMountPlan{{
@@ -1083,7 +1015,7 @@ func TestReliableSubmitBindingCanonicalGoldenVectors(t *testing.T) {
 	checkLiteralField("mount and ordered entries", mountHex, func(e *bindingEncoder) error {
 		return bindingEmitMountSequence(e, 12, nonempty, family)
 	})
-	checkLiteralField("present Codex location", authorityHex, func(e *bindingEncoder) error {
+	checkLiteralField("authority with both trust flags", authorityHex, func(e *bindingEncoder) error {
 		return bindingEmitRecord(e, 14, bindingAuthorityRecord, nonempty, family, 0, 0)
 	})
 	checkLiteralField("present trust descriptors", trustHex, func(e *bindingEncoder) error {
