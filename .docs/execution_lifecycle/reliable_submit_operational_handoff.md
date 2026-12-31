@@ -1498,6 +1498,30 @@ link, a special file or another owner, refuses with `OperationalIntegrity`
 until it is removed; the same key then completes. ES deletes and renames
 nothing in the stage, and the run keeps its one stage and one capacity charge.
 
+### When an object in a stage blocks a keyed submit
+
+ES writes one log line for each refused try. The line begins `es submit
+refused:` and names the folder below `execution.staging_root_dir`, which starts
+with the run's stage folder, the object's name in it, and what is wrong with
+it, for example `es submit refused: staging folder "esoh-…/payload" holds
+object "extra": a name too many`. A `.` folder names the staging root itself.
+The folder and the object name are written with Go quoting (`%q`), and at most
+the first 255 bytes of the object name are used, so a name with a line break or
+non-UTF-8 bytes stays on the one line. A resend that finds the same object
+writes the line again.
+
+Look at only that object without following a symbolic link:
+`ls -ld -- "<execution.staging_root_dir>/<folder>/<name>"` shows the entry
+itself (a link, pipe, folder or file) without resolving a link; do not read,
+open or run it. Remove only that entry by its path, for example
+`rm -- "<execution.staging_root_dir>/<folder>/<name>"`, or with `rm -r --`
+when the log named a folder that does not belong in the stage. Never remove
+the link's target, the run's stage folder, the staging root, another run's
+stage folder, or any other entry in the stage: a named folder goes with what it
+holds, and nothing else goes. The stage belongs to one run, and another attempt
+or a sent run may still need the rest of it. When the named object is gone,
+send the same key and body again; the next try completes the stage and the run.
+
 The stage ref S binds what was staged and not which inodes hold it, so in one
 realm every attempt at one original measures the same S. An attempt writes the
 stamp only into a row that has none. With a retained stamp it continues only if

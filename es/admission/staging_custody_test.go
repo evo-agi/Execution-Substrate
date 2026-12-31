@@ -1018,7 +1018,7 @@ func TestExpectedDirectoryEnumerationIsLedgerBounded(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			reader := &scriptedDirectoryEntryReader{entries: scriptedDirectoryEntries(test.observed...)}
 			validated := 0
-			err := validateExpectedDirectoryEntries(reader, test.expected, func(name string, expected *custodyExpectedNode) error {
+			err := validateExpectedDirectoryEntries("run-1/payload", reader, test.expected, func(name string, expected *custodyExpectedNode) error {
 				validated++
 				if test.expected[name] != expected {
 					t.Fatalf("validation projection for %q changed expected-node identity", name)
@@ -1047,7 +1047,7 @@ func TestExpectedDirectoryEnumerationRejectsWithoutConsumingAll257Entries(t *tes
 		names[index] = "untrusted-entry"
 	}
 	reader := &scriptedDirectoryEntryReader{entries: scriptedDirectoryEntries(names...)}
-	err := validateExpectedDirectoryEntries(reader, expectedFileChildren(), func(string, *custodyExpectedNode) error {
+	err := validateExpectedDirectoryEntries("run-1/payload", reader, expectedFileChildren(), func(string, *custodyExpectedNode) error {
 		t.Fatal("unexpected entry reached identity validation")
 		return nil
 	})
