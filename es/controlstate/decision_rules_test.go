@@ -104,13 +104,18 @@ func openDecisionRulesFailingStore(t *testing.T, failures *failDecisionRules) *s
 	ctx := context.Background()
 	dir := newFolder(t)
 	initAt(t, dir, 0)
-	driver := failDecisionRulesDriver{path: filepath.Join(dir, FileName), failures: failures}
+	path := filepath.Join(dir, FileName)
+	identity, err := pathIdentityOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver := failDecisionRulesDriver{path: path, failures: failures}
 	db := sql.OpenDB(driver)
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &sqliteStore{dir: dir, db: db, conn: conn, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
+	store := &sqliteStore{dir: dir, db: db, conn: conn, identity: identity, maxDecisions: MaxDecisions, maxDecisionsPerCaller: MaxDecisionsPerCaller, now: time.Now}
 	t.Cleanup(func() { _ = store.Close() })
 	if err := store.verify(ctx, schemaVersion, schema); err != nil {
 		t.Fatal(err)
